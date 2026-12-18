@@ -206,12 +206,20 @@ enum Found {
 }
 
 /// Reads the whole file and matches `key` among its complete lines. A found line is synced before its receipt
-/// returns, which covers a line whose appender stopped between its write and its sync.
-fn find(mut file: &File, key: &[u8]) -> Result<Found, PortError> {
+/// returns, which covers a line whose appender stopped between its write and its sync. When `HOOKED` is true,
+/// `find` reads at most `HookedDestination::BOUND + 1` bytes and returns `Unavailable` if it reaches that limit.
+fn find<const HOOKED: bool>(mut file: &File, key: &[u8]) -> Result<Found, PortError> {
     let mut text = Vec::new();
+    let limit = HookedDestination::BOUND + 1;
     file.seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_to_end(&mut text))
+        .and_then(|_| match HOOKED {
+            true => file.take(limit).read_to_end(&mut text),
+            false => file.read_to_end(&mut text),
+        })
         .map_err(|error| failed(PortErrorKind::Unavailable, "read", &error))?;
+    if HOOKED {
+        within(text.len() as u64)?;
+    }
     let end = text
         .iter()
         .rposition(|&byte| byte == b'\n')
@@ -288,7 +296,7 @@ fn append_once<const HOOKED: bool>(
     payload: &[u8],
 ) -> Result<Delivery, PortError> {
     let length = if HOOKED { bounded(file)? } else { 0 };
-    let lines = match find(file, key.as_bytes())? {
+    let lines = match find::<HOOKED>(file, key.as_bytes())? {
         Found::Held(receipt) => return Ok(Delivery::Held(receipt)),
         Found::Absent { lines } => lines,
         Found::Torn | Found::TornUnderKey => return Err(partial_line()),
@@ -334,12 +342,12 @@ impl Destination for FileDestination {
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
-        self.lookup_locked(operation, |_| Ok(()))
+        self.lookup_locked::<false>(operation, |_| Ok(()))
     }
 }
 
 impl FileDestination {
-    fn lookup_locked(
+    fn lookup_locked<const HOOKED: bool>(
         &self,
         operation: &Operation,
         check: impl FnOnce(&File) -> Result<(), PortError>,
@@ -349,7 +357,7 @@ impl FileDestination {
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock_shared()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let found = check(file).and_then(|()| find(file, key.as_bytes()));
+        let found = check(file).and_then(|()| find::<HOOKED>(file, key.as_bytes()));
         let released = file.unlock();
         match settle(&mut handle, released, found, |_| false)? {
             Found::Held(receipt) => Ok(Some(receipt)),
@@ -536,7 +544,7 @@ impl Destination for HookedDestination {
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         self.record().push(Call::Lookup(operation.id));
         self.plain
-            .lookup_locked(operation, |file| bounded(file).map(|_| ()))
+            .lookup_locked::<true>(operation, |file| bounded(file).map(|_| ()))
     }
 }
 
@@ -714,7 +722,7 @@ mod tests {
             .open(&scratch.file)
             .unwrap();
         probe.set_len(super::HookedDestination::BOUND + 1).unwrap();
-        let checked = destination.lookup_locked(&operation("fresh", b""), |file| {
+        let checked = destination.lookup_locked::<true>(&operation("fresh", b""), |file| {
             assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
             probe.try_lock_shared().expect("lookups may share the lock");
             probe.unlock().unwrap();
@@ -725,6 +733,33 @@ mod tests {
             Err(PortErrorKind::Unavailable)
         );
         assert!(lock_is_free(&scratch.file));
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_hooked_lookup_refuses_a_sink_that_grew_one_byte_past_the_bound_behind_its_length_check() {
+        let scratch = Scratch::new("lookup-scan");
+        let plain = Arc::new(scratch.open());
+        let hooked = super::HookedDestination::over(plain.clone(), Box::new(|_, _, _| {}));
+        let held = operation("post", b"one");
+        let line_1 = hooked.deliver(&held, b"one").expect("a write");
+        let grown = File::options().write(true).open(&scratch.file).unwrap();
+        let shared = plain.handle().as_ref().map(File::try_clone);
+        let mut shared = shared.expect("a live handle").expect("a clone");
+        let bound = super::HookedDestination::BOUND;
+        let refused = PortErrorKind::Unavailable;
+        for (past, answer) in [(0, Ok(Some(line_1))), (1, Err(refused)), (2, Err(refused))] {
+            grown.set_len(bound - 1).unwrap();
+            let scanned = plain.lookup_locked::<true>(&held, |file| {
+                let checked = super::bounded(file).map(|_| ());
+                grown.set_len(bound + past).unwrap();
+                checked
+            });
+            let scanned = scanned.map_err(|error| error.kind());
+            assert_eq!(scanned, answer, "{past} past the bound behind the check");
+            let read = shared.stream_position().unwrap();
+            assert_eq!(read, bound + past.min(1), "{past} past: the scan's bytes");
+        }
         scratch.finish();
     }
 
@@ -768,7 +803,7 @@ mod tests {
             }
             Verb::Lookup => {
                 file.lock_shared().expect("take the shared lock");
-                let found = find(file, key.as_bytes());
+                let found = find::<false>(file, key.as_bytes());
                 settle(&mut handle, failed_release(), found, |_| false).map(|found| match found {
                     Found::Held(receipt) => Some(receipt),
                     Found::Absent { .. } | Found::Torn | Found::TornUnderKey => None,

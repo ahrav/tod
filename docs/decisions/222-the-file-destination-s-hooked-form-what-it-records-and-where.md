@@ -41,7 +41,13 @@ differs only beside a live appender, which a case cannot order without a wall-cl
 beside a live appender relies on the lock, as the method's rustdoc states.
 
 The same bound holds the hooked form's `deliver` and `lookup`. Each checks the length of its descriptor under
-the lock it holds through the scan: exclusive for delivery, shared for lookup. A fresh delivery also checks
+the lock it holds through the scan: exclusive for delivery, shared for lookup. The scan behind that check reads
+at most the bound and one byte more and answers `Unavailable` where it read that byte, so a file that grows
+outside the lock protocol between the check and the scan holds the hooked form to the bound and one byte in
+memory; the unit case `a_hooked_lookup_refuses_a_sink_that_grew_one_byte_past_the_bound_behind_its_length_check`
+grows the file inside a lookup's length check, where the lookup answers the held receipt at the bound and
+`Unavailable` one byte and two bytes past it with the descriptor's offset at the bound and one byte, and no case
+orders such a growth inside a `deliver`, whose check and scan stand in one function. A fresh delivery also checks
 that the existing bytes plus the complete encoded line fit before it writes. An exact fit is accepted. A
 refusal returns `Unavailable`, appends nothing and leaves the arm available. The hooked form can recover an
 accepted line after a lost answer while the file remains within the bound, including an exact fit. The limit applies
