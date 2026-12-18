@@ -1,17 +1,18 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{
-    Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
+    CommitError, Expect, PageLimit, Record, RecordKind, RecordStore, Transaction,
 };
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, EventId, EventKind, RunId, Scope, ScopeId,
-    SourceCursor, SourceId, Statement, Timestamp, WorkerId,
+    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Timestamp, WorkerId,
 };
 use tod_core::trace::{TraceContext, TraceLabel, TracePayload};
 use tod_core::verbs::Question;
@@ -310,6 +311,138 @@ fn the_kernel_over_each_variant() {
         let seen = scenario(Arc::new(WallClock::system()), draws(fault), &|_| {});
         line(&format!("{fault:?}"), &seen);
     }
+}
+
+fn bound_by_four(
+    clock: &dyn Fn() -> Arc<dyn Clock>,
+    draws: &dyn Fn() -> Arc<dyn Entropy>,
+) -> String {
+    let (ports, source, _, _) = world();
+    let worker = |n: u128| WorkerId::mint(at(), n).expect("a time inside the id range");
+    let taker = Kernel::new(ports.ports(), worker(2));
+    let mut events = Vec::new();
+    while events.len() < ARRIVALS {
+        let taken = taker.intake(&source, COMMIT_BOUND);
+        events.extend(taken.expect("the intake answers").stored);
+    }
+    let kernels: Vec<Kernel> = (0..4)
+        .map(|n| {
+            let mut wired = ports.ports();
+            wired.clock = clock();
+            wired.entropy = draws();
+            Kernel::new(wired, worker(3 + n))
+        })
+        .collect();
+    let answers: Vec<_> = std::thread::scope(|threads| {
+        let binding: Vec<_> = kernels
+            .into_iter()
+            .enumerate()
+            .map(|(n, kernel)| {
+                let mine: Vec<EventId> = events.iter().copied().skip(n).step_by(4).collect();
+                threads.spawn(move || {
+                    mine.into_iter()
+                        .map(|event| kernel.bind(event))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        binding
+            .into_iter()
+            .flat_map(|thread| thread.join().expect("no bind panics"))
+            .collect()
+    });
+    let mut errors = Vec::new();
+    let mut tasks = BTreeSet::new();
+    for answer in answers {
+        match answer {
+            Ok(Some(task)) => drop(tasks.insert(task)),
+            Ok(None) => {}
+            Err(error) => count(&mut errors, &error),
+        }
+    }
+    format!(
+        "{} of {ARRIVALS} events bound to a task of their own, errors {errors:?}; the store holds {} tasks",
+        tasks.len(),
+        stored(&ports, RecordKind::Task)
+    )
+}
+
+#[test]
+fn four_kernels_that_bind_at_once_over_each_variant() {
+    let shared = |clock: Arc<dyn Clock>, draws: Arc<dyn Entropy>| {
+        bound_by_four(&|| Arc::clone(&clock), &|| Arc::clone(&draws))
+    };
+    let memory = shared(fixed_clock(), Arc::new(InMemoryEntropy::new(7)));
+    println!("  one in-memory entropy for the four, a clock that stands: {memory}");
+    let device = Arc::new(DeviceDraws::system().expect("the random device opens"));
+    let mine = shared(Arc::new(WallClock::system()), device);
+    println!("  one WallClock and one DeviceDraws for the four: {mine}");
+    assert_eq!(mine, memory);
+
+    println!("clock variants, one value for the four, over a source that moves between two times");
+    for fault in ClockFault::ALL {
+        let time = Settable::default();
+        time.set(START);
+        let clock: Arc<dyn Clock> = Arc::new(BrokenClock::over(fault, time.source()));
+        let stop = AtomicBool::new(false);
+        let seen = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    time.set(START - 5_000);
+                    time.set(START);
+                }
+            });
+            let seen = shared(Arc::clone(&clock), Arc::new(InMemoryEntropy::new(7)));
+            stop.store(true, Ordering::SeqCst);
+            seen
+        });
+        println!("  {fault:?}: {seen}");
+    }
+    println!("draw variants, one value for the four, at a clock that stands");
+    for fault in DrawFault::ALL {
+        println!("  {fault:?}: {}", shared(fixed_clock(), draws(fault)));
+    }
+    println!("draw variants, a value for each of the four, at a clock that stands");
+    for fault in DrawFault::ALL {
+        let clock = fixed_clock();
+        let seen = bound_by_four(&|| Arc::clone(&clock), &|| draws(fault));
+        println!("  {fault:?}: {seen}");
+    }
+}
+
+#[test]
+fn two_events_under_one_id_are_an_invalid_transaction() {
+    let clock = fixed_clock();
+    let draws = draws(DrawFault::Low80Zero);
+    let mint =
+        || EventId::mint(clock.now(), draws.next_u128()).expect("a time inside the id range");
+    let (first, second) = (mint(), mint());
+    assert_eq!(
+        first, second,
+        "two draws that differ above bit 80 alone mint one id at one reading"
+    );
+
+    let (ports, source, scope, compartment) = world();
+    let hash = ports.ports().blob_store.put(compartment, b"event");
+    let hash = hash.expect("the blob store takes the payload");
+    let event = |id: EventId, key: &str| {
+        let key = DeliveryKey::new(key).expect("a valid key");
+        let delivery = DeliveryId::new(source.clone(), key);
+        let kind = EventKind::new("feed.a").expect("a valid label");
+        Record::Event(Event::new(
+            id,
+            delivery,
+            kind,
+            hash,
+            scope,
+            compartment,
+            at(),
+        ))
+    };
+    let put = Transaction::new()
+        .put(event(first, "made-a"), Expect::Absent)
+        .put(event(second, "made-b"), Expect::Absent);
+    assert_eq!(ports.record_store().commit(put), Err(CommitError::Invalid));
 }
 
 #[test]

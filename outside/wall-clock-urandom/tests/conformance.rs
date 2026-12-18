@@ -1,5 +1,6 @@
 use tod_core::ports::clock::{Clock, conformance as clock_suite};
 use tod_core::ports::entropy::{Entropy, conformance as entropy_suite};
+use tod_core::records::TaskId;
 use wall_clock_urandom::sequence::{Stream, zigzag};
 use wall_clock_urandom::{DeviceDraws, SeededDraws, WallClock};
 
@@ -81,4 +82,18 @@ fn the_draws_of_a_seed() {
 fn a_reading_of_the_host_time_is_inside_the_id_range() {
     let reading = WallClock::system().now().as_millis();
     assert!(reading > 1_600_000_000_000 && reading < 1 << 48);
+}
+
+#[test]
+fn the_clock_at_the_ends_of_the_id_range() {
+    let start = WallClock::over(|| 0);
+    clock_suite(&start);
+    assert_eq!(start.now().as_millis(), 0);
+    let late = WallClock::over(|| 1 << 48);
+    clock_suite(&late);
+    assert_eq!(late.now().as_millis(), 1 << 48);
+    assert!(
+        TaskId::mint(late.now(), 0).is_none(),
+        "a reading of 2^48 milliseconds mints no id"
+    );
 }
