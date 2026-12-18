@@ -2609,6 +2609,7 @@ mod acceptance {
                 (128, 3, false),
                 (192, 4, false),
                 (256, 1, true),
+                (320, 2, true),
             ];
             for (resting, pages, idle) in rows {
                 let row = format!("behind {resting} tasks at the bound");
