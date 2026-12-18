@@ -48,7 +48,8 @@ From `221-a-drill-s-directory-and-its-world.md`:
   inode than that descriptor's file. The holder is a second process that reaches the sink by that path, so a
   path that names another file means the holder's write and the parent's reading are of two files. The cases
   `a_sink_whose_path_names_another_file_fails_the_snapshot` and
-  `a_sink_longer_than_the_hooks_bound_fails_the_snapshot` hold both.
+  `a_sink_longer_than_the_bound_fails_the_snapshot` hold both; the second is the case of #221, which reads the
+  hooked form's bound.
 - "so a position past the last append keeps its own count and `Position::START` reads 0, while a position
   below the base fails the snapshot". In its place: `Position::START` reads 0, and a stored cursor or an
   acknowledged position below the base or past the spool's last position for the source (`IntakeSpool::last`,
