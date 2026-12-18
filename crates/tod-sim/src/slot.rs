@@ -665,9 +665,8 @@ pub const REREAD: &str = "finish.reread";
 
 const ALONE: bool = false;
 
-/// One whole walk of an index entry: the positions of its first and last page in the reads, and its rows.
+/// `last` indexes the most recent page for this walk in `reads`.
 struct Walk<'a> {
-    first: usize,
     last: usize,
     rows: Vec<&'a Versioned>,
 }
@@ -700,7 +699,6 @@ fn walks<'a>(reads: &'a [Reading], entry: &IndexEntry) -> Option<Vec<Walk<'a>>> 
         let cursor = |walk: &Walk<'a>| walk.rows.last().map(|held| held.record().key());
         let mut walk = match (after, open.take()) {
             (None, None) => Walk {
-                first: at,
                 last: at,
                 rows: Vec::new(),
             },
@@ -757,11 +755,7 @@ fn reread(
         return Err("reads.links");
     }
     if counts {
-        let result = results.first().filter(|walk| walk.first > first.last);
-        let result = result.ok_or("reads.results")?;
-        if links[1].first < result.last {
-            return Err("reads.links");
-        }
+        let result = results.first().ok_or("reads.results")?;
         if result.rows.len() >= PAGE_BOUND && !same(&results) {
             return Err("reads.results");
         }
@@ -2276,9 +2270,10 @@ mod tests {
             let differs = with(3, page(&links, None, vec![moved(&link)]));
             assert_eq!(check(&differs, 64), Err("reads.links"));
             let early = [&whole[..2], &whole[3..], &whole[2..3]].concat();
-            assert_eq!(check(&early, 64), Err("reads.links"));
+            assert_eq!(check(&early, 64), Ok(()));
             let late = [&whole[..1], &whole[2..3], &whole[1..2], &whole[3..]].concat();
-            assert_eq!(check(&late, 64), Err("reads.results"));
+            assert_eq!(check(&late, 64), Ok(()));
+            assert_eq!(check(&whole[..1], 64), Err("reads.plan"));
             assert_eq!(check(&whole, 0), Err("reads.room"));
             let again =
                 |held: &Versioned, version| Reading::Row(held.record().key(), Some(version));
