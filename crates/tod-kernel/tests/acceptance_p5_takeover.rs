@@ -4814,7 +4814,8 @@ mod acceptance {
             let policy = priced(&mut draws);
             let calls = [drawn_bytes(&mut draws, 1, 40)];
             let amounts: [u64; 7] = std::array::from_fn(|_| draws.between(1, 1 << 20));
-            let world = World::new();
+            let mut world = World::new();
+            let answers = world.keep_answers();
             world.set_cap(ROOMY);
             let (first, second) = (world.task("first"), world.task("second"));
             let (caller, _, _) = world.second();
@@ -4861,21 +4862,27 @@ mod acceptance {
             let (ends, later) = (world.expiry(first), world.expiry(second));
             assert!(ends < later, "the first task's lease ends first");
             world.at(ends + 1);
-            let mut waker = world.hand(64, Some(&policy), |store| store);
-            waker.play(seed, |_| finisher());
+            let mut waker = calling_hand(&world, seed, &policy, &calls);
             waker.start();
             let rule = "every hold stands behind the first task's waking pass";
             assert_eq!(held(), all, "{rule}");
             assert_eq!(turn(waker.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(turn(waker.did(), RequestKind::ModelCall).refused, None);
+            let answer = answers.one();
+            assert_eq!(waker.answered(2), RunReply::Model(answer.output));
+            let paid = answer.cost.billionths();
+            assert!(paid > 0);
+            let after_call = (all.0, paid);
+            assert_eq!(held(), after_call, "the call leaves every prior hold");
             assert_eq!(waker.did(), PassKind::Ended(EndCause::Finished));
             assert_eq!(world.rig.task(first).0.state, TaskState::Done);
             let rule = "every hold stands behind the first task's finish";
-            assert_eq!(held(), all, "{rule}");
+            assert_eq!(held(), after_call, "{rule}");
             world.at(later + 1);
             waker.start();
             assert_eq!(world.rig.task(second).0.state, TaskState::Running);
             let rule = "the second task's wake settles its dead turn's hold alone, at nothing";
-            assert_eq!(held(), (reserved, 0), "{rule}");
+            assert_eq!(held(), (reserved, paid), "{rule}");
         }
 
         fn taken_over_leg(seed: u64) {
