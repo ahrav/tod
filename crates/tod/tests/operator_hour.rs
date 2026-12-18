@@ -541,16 +541,20 @@ fn status(case: &str, place: &str, data: &Path, from: u64) -> Told {
     read
 }
 
+/// The tests use the steps file to detect task completion.
 fn road(
     case: &str,
     word: &str,
     root: &Path,
     data: &Path,
-    live: Live,
+    mut live: Live,
     deadline: Duration,
 ) -> (Live, Told, Said) {
     let beside = say(case, word, data);
     assert_eq!(beside.code, 3, "{case}: tod {word} beside the live service");
+    while now_ms().saturating_sub(live.rest()) > idle_ms() / 2 {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let sent = now_ms();
     let steps = live.tail.path.clone();
     let tail = live.stop(case, &format!("for-the-{word}"), root);
