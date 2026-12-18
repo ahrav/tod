@@ -63,10 +63,9 @@ impl FsBlobStore {
         map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
         let mut state = self.lock();
-        let used = state.open.get(&compartment).is_some_and(|entry| entry.used);
         if let Some(fault) = state.fault
-            && !used
             && STEPS.contains(&fault.step)
+            && !state.open.get(&compartment).is_some_and(|entry| entry.used)
         {
             return Err(quarantined(fault));
         }

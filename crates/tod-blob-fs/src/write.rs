@@ -399,7 +399,8 @@ fn compare(
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let (frames, copied) = (word(16), word(96));
-    if index[..48] != index[48..96] {
+    let native = summed(cfg!(target_endian = "big"), &index[..40], (0, 0));
+    if index[..48] != index[48..96] || index[12] != 1 || native != (word(40), word(44)) {
         return Err(refused());
     }
     if frames == 0 {

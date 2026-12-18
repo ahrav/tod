@@ -119,6 +119,10 @@ impl FsBlobStore {
     /// handle holds its lock during the checks and throughout `put`, `put_batch`, `get`, and `get_within`.
     /// A connection hook that calls or waits on this handle deadlocks, even for `fault` or another compartment.
     /// Hooks on two handles that call each other can form a lock cycle.
+    /// `INDEXES` holds at most one descriptor per index file, which `Share::header` opens and the last `Share` of that
+    /// file closes when it drops behind its `connection`. That close releases the POSIX locks of every connection of
+    /// this process on the index, so a connection that the caller keeps open on the file past the store's last
+    /// connection there loses its locks on the index.
     ///
     /// # Errors
     ///
@@ -212,7 +216,7 @@ impl FsBlobStore {
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
-            let share = Share::take(&path);
+            let share = Some(Share::keyed(&file, &path));
             let entry = Compartment::new(open_file(&path)?, share);
             entry
                 .connection
@@ -658,30 +662,36 @@ fn indexes() -> MutexGuard<'static, BTreeMap<(u64, u64), Index>> {
 
 impl Share {
     pub(crate) fn take(path: &Path) -> Option<Self> {
-        let found = fs::symlink_metadata(path).ok()?;
+        Some(Self::keyed(&fs::symlink_metadata(path).ok()?, path))
+    }
+
+    pub(crate) fn keyed(found: &Metadata, path: &Path) -> Self {
         let key = (found.dev(), found.ino());
         indexes().entry(key).or_default().shares += 1;
-        Some(Self {
+        Self {
             key,
             index: sidecar(path, "-shm"),
-        })
+        }
     }
 
     pub(crate) fn header(&self) -> Option<[u8; 100]> {
         let mut list = indexes();
         let entry = list.get_mut(&self.key)?;
         let named = fs::symlink_metadata(&self.index).ok()?;
-        let same = |held: Metadata| (held.dev(), held.ino()) == (named.dev(), named.ino());
-        if !entry
-            .file
-            .as_ref()
-            .is_some_and(|file| file.metadata().is_ok_and(same))
-        {
-            entry.file = Some(File::open(&self.index).ok()?);
+        let same = |held: &Metadata| (held.dev(), held.ino()) == (named.dev(), named.ino());
+        match entry.file.as_ref().map(File::metadata).transpose().ok()? {
+            Some(held) if same(&held) => {}
+            Some(held) if held.nlink() > 0 => return None,
+            _ => entry.file = Some(File::open(&self.index).ok()?),
         }
         let mut header = [0; 100];
         let file = entry.file.as_ref()?;
         file.read_exact_at(&mut header, 0).ok()?;
+        // The reader rereads the copied count from most to least significant byte, so a peer's checkpoint that
+        // raises the count during the read leaves a value at or under the raised count.
+        for at in 0x0001_0203_u32.to_ne_bytes().map(|at| 96 + usize::from(at)) {
+            file.read_exact_at(&mut header[at..=at], at as u64).ok()?;
+        }
         Some(header)
     }
 }
