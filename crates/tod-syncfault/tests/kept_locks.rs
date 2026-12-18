@@ -73,18 +73,24 @@ fn synced(dir: &Path, name: &str) -> usize {
     passed.count()
 }
 
-fn read_locks(holder: u32, inode: u64) -> usize {
+fn read_locks(holder: u32, inode: u64) -> Vec<String> {
     let table = fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
     let suffix = format!(":{inode}");
-    let held = table.lines().filter(|line| {
+    let held = table.lines().filter_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        matches!(
-            fields.as_slice(),
-            [_, "POSIX", "ADVISORY", "READ", pid, file, ..]
-                if pid.parse() == Ok(holder) && file.ends_with(&suffix)
-        )
+        match fields.as_slice() {
+            [_, "POSIX", "ADVISORY", "READ", pid, file, range @ ..]
+                if pid.parse() == Ok(holder) && file.ends_with(&suffix) =>
+            {
+                Some(range.join(" "))
+            }
+            _ => None,
+        }
     });
-    held.count()
+    let mut ranges: Vec<String> = held.collect();
+    ranges.sort();
+    ranges.dedup();
+    ranges
 }
 
 fn holder_keeps_its_shared_lock(store: &str) {
@@ -128,8 +134,9 @@ fn holder_keeps_its_shared_lock(store: &str) {
         "the holder's first-use step synced the main file"
     );
     assert_eq!(
-        held, 1,
-        "the holder's shared lock on {name} in the kernel's lock table, behind {passed} passed syncs"
+        held.len(),
+        1,
+        "the byte ranges of {name} that the holder read-locks in the kernel's lock table, behind {passed} passed syncs: {held:?}"
     );
 }
 

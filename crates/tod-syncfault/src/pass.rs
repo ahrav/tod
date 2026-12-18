@@ -426,6 +426,7 @@ pub fn run(args: &[&str]) -> ExitCode {
                 std::process::exit(1);
             };
             line(&log, "O\tOK");
+            wait(std::env::var_os("PASS_START").map(PathBuf::from));
             grow(&store, &dir, &log, 0, ahead);
             wait(std::env::var_os("PASS_WAIT").map(PathBuf::from));
             grow(&store, &dir, &log, ahead, behind);

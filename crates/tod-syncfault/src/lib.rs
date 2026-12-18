@@ -49,6 +49,10 @@
 //! `SYNCFAULT_FAIL_EVENT`, where it is a truncation or a `pwrite`, sets `errno` to `EIO` and returns -1 ahead of
 //! the underlying call, and its line of `events.log` ends with `FAIL`.
 //!
+//! When `SYNCFAULT_FAIL_TRUNCATION` is nonzero, each process counts from 1 the zero-length truncations of
+//! tracked logs that reach `refused_truncation`. The truncation numbered `SYNCFAULT_FAIL_TRUNCATION` sets
+//! `errno` to `EIO` and returns -1 ahead of the underlying call, and `sync.log` holds one line for it.
+//!
 //! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
 //! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
@@ -117,6 +121,9 @@ struct Config {
     /// `fail_event` selects the 1-based event at which `ftruncate` or `pwrite` fails with `EIO`; 0 disables
     /// event-based failure injection.
     fail_event: usize,
+    /// `fail_truncation` selects the 1-based zero-length truncation of a tracked log that fails with `EIO`;
+    /// 0 disables this failure injection.
+    fail_truncation: usize,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
     /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
@@ -146,6 +153,7 @@ static AIMED: AtomicUsize = AtomicUsize::new(0);
 /// The descriptors this process opened with `O_DIRECT` on tracked files, each with its file's identity.
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
+static TRUNCATIONS: AtomicUsize = AtomicUsize::new(0);
 static ROOM: AtomicUsize = AtomicUsize::new(0);
 static NAMES: AtomicUsize = AtomicUsize::new(0);
 const BLOCK: u64 = 4096;
@@ -176,6 +184,7 @@ fn load() -> Option<Config> {
         events: !text("SYNCFAULT_EVENTS").is_empty(),
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
         fail_event: text("SYNCFAULT_FAIL_EVENT").parse().unwrap_or(0),
+        fail_truncation: text("SYNCFAULT_FAIL_TRUNCATION").parse().unwrap_or(0),
         full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
         full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
         full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
@@ -969,9 +978,34 @@ fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
     done
 }
 
+fn refused_truncation(fd: c_int, length: off_t) -> bool {
+    let refused = track(|config| {
+        let name = descriptor_name(fd);
+        let log = name.ends_with("-wal") && matches!(config.fid_of_fd(fd), Some((_, false)));
+        if config.fail_truncation == 0 || length != 0 || !log {
+            return false;
+        }
+        let number = TRUNCATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+        if number != config.fail_truncation {
+            return false;
+        }
+        let step = config.step();
+        config.append(
+            "sync.log",
+            &format!("-\tftruncate\tfile\t{name}\t{step}\tFAIL\n"),
+        );
+        true
+    });
+    let refused = refused.unwrap_or(false);
+    if refused {
+        unsafe { *libc::__errno_location() = libc::EIO };
+    }
+    refused
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
-    if event(fd, "ftruncate", length, 0) {
+    if event(fd, "ftruncate", length, 0) || refused_truncation(fd, length) {
         return -1;
     }
     truncated(
@@ -986,7 +1020,7 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
-    if event(fd, "ftruncate", length, 0) {
+    if event(fd, "ftruncate", length, 0) || refused_truncation(fd, length) {
         return -1;
     }
     truncated(
