@@ -4,15 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tod_core::message::is_owner_bound;
 use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    CompartmentId, CorrelationId, EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, OperationId,
+    Origin, Scope, ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb, hold};
+use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -120,6 +123,13 @@ impl SlotContext {
 
     pub fn clock(&self) -> Timestamp {
         self.shared.world.slot_time(self.slot)
+    }
+
+    /// The slot's wrapped record store, the one its kernel commits through. A role that acts as the host
+    /// itself, with a commit that is no kernel verb, calls it; each call takes its grant from the engine as a
+    /// verb's does, outside every verb mark.
+    pub fn store(&self) -> &Arc<dyn RecordStore> {
+        &self.filled.store
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
@@ -310,6 +320,10 @@ impl SlotContext {
     pub fn drop_lease(&mut self) {
         self.lease = None;
     }
+
+    pub fn window(&self, stage: Stage) -> Option<Window> {
+        self.shared.engine.window(self.slot, stage)
+    }
 }
 
 /// A verb's start mark as the engine records it.
@@ -417,6 +431,286 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
         }
     }
     tally
+}
+
+/// `chain` returns the scopes in `snapshot` from `scope` to the root, in that order. It returns `None` for a
+/// chain with an absent or ill-formed row, a repeated scope, or the store's own scope.
+fn chain(snapshot: &Snapshot, scope: ScopeId) -> Option<Vec<&Scope>> {
+    let (mut chain, mut next) = (Vec::<&Scope>::new(), Some(scope));
+    while let Some(id) = next {
+        if id == ScopeId::STORE || chain.iter().any(|held| held.id == id) {
+            return None;
+        }
+        let held = snapshot.records().get(&Key::Scope(id))?;
+        let Record::Scope(held) = held.record() else {
+            return None;
+        };
+        next = held.is_well_formed().then_some(held.parent)?;
+        chain.push(held);
+    }
+    Some(chain)
+}
+
+fn store_paused(snapshot: &Snapshot) -> bool {
+    let store = snapshot.records().get(&Key::Scope(ScopeId::STORE));
+    store.is_some_and(
+        |held| matches!(held.record(), Record::Scope(scope) if scope.paused_at.is_some()),
+    )
+}
+
+pub type Counted = Vec<(Key, u64)>;
+
+pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
+    let task = snapshot.task(task)?;
+    let Serves::Finding(finding) = task.serves else {
+        return Some(Vec::new());
+    };
+    let chain = chain(snapshot, task.scope)?;
+    let mut rows = Vec::new();
+    for scope in &chain {
+        let key = Key::Scope(scope.id);
+        let version = snapshot.records().get(&key)?.version();
+        rows.push((key, version));
+    }
+    let counts = |link: &Link| {
+        link.to == finding
+            && link.origin == Origin::Owner
+            && link.kind.as_str() == "judges"
+            && chain
+                .iter()
+                .all(|scope| scope.authority.can_read(link.compartment))
+    };
+    for (key, held) in snapshot.records() {
+        let Record::Link(link) = held.record() else {
+            continue;
+        };
+        if !counts(link) {
+            continue;
+        }
+        let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+        let mut blobs = link.evidence.iter().filter(blob);
+        let (Some(copy), None) = (blobs.next(), blobs.next()) else {
+            return None;
+        };
+        let results: Vec<(&Key, u64, ClaimState)> = snapshot
+            .records()
+            .iter()
+            .filter_map(|(key, held)| match held.record() {
+                Record::Claim(claim)
+                    if claim.subject == finding && claim.evidence.first() == Some(copy) =>
+                {
+                    Some((key, held.version(), claim.state))
+                }
+                _ => None,
+            })
+            .collect();
+        if results.iter().any(|row| row.2 == ClaimState::Disputed) {
+            return None;
+        }
+        let verified = results.iter().find(|row| row.2 == ClaimState::Verified)?;
+        rows.push((key.clone(), held.version()));
+        rows.push((verified.0.clone(), verified.1));
+    }
+    Some(rows)
+}
+
+pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
+    counted(snapshot, task).is_some()
+}
+
+/// `holds` tests whether `snapshot` supports the refusal on this ground.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ground {
+    Unproven(TaskId),
+    Denied(OperationId),
+    /// A chain of `least` scopes from `scope` puts the verb's commit past `TRANSACTION_BOUND`.
+    TooLarge {
+        scope: ScopeId,
+        least: usize,
+    },
+}
+
+impl Ground {
+    #[must_use]
+    pub const fn stage(&self) -> Stage {
+        match self {
+            Self::Unproven(_) => Stage::Protected,
+            Self::Denied(_) => Stage::Denied,
+            Self::TooLarge { .. } => Stage::Size,
+        }
+    }
+
+    #[must_use]
+    pub fn holds(&self, snapshot: &Snapshot) -> bool {
+        match self {
+            Self::Unproven(task) => !protected(snapshot, *task),
+            Self::Denied(id) => denied(snapshot, *id),
+            Self::TooLarge { scope, least } => {
+                chain(snapshot, *scope).is_some_and(|chain| chain.len() >= *least)
+            }
+        }
+    }
+}
+
+/// `denied` tests the send gate for operation `id`. A denial requires both the operation row and its task row.
+#[must_use]
+pub fn denied(snapshot: &Snapshot, id: OperationId) -> bool {
+    let Some(operation) = snapshot.operation(id) else {
+        return false;
+    };
+    let Some(task) = snapshot.task(operation.task) else {
+        return false;
+    };
+    let to = &operation.destination;
+    let granted = chain(snapshot, task.scope).is_some_and(|chain| {
+        chain
+            .iter()
+            .all(|scope| scope.paused_at.is_none() && scope.authority.can_publish(to))
+    });
+    store_paused(snapshot) || !granted || (task.exposed && task.read_private)
+}
+
+/// `Bind` and leased `Dispatch` commits count four entries besides the scope chain toward `TRANSACTION_BOUND`.
+#[must_use]
+pub fn grounds(
+    verb: &Verb,
+    lease: Option<&Lease>,
+    snapshot: &Snapshot,
+    judged: bool,
+) -> Vec<Ground> {
+    let least = |beside: usize| (TRANSACTION_BOUND + 1).saturating_sub(beside);
+    let mut grounds = Vec::new();
+    match (verb, lease) {
+        (Verb::Bind(event), _) => {
+            if let Some(event) = snapshot.event(*event) {
+                let scope = event.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (Verb::Dispatch(id), Some(lease)) => {
+            let held = snapshot.operation(*id);
+            if held.is_some_and(|held| !is_owner_bound(&held.destination)) {
+                grounds.push(Ground::Denied(*id));
+            }
+            if let Some(task) = snapshot.task(lease.task) {
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (
+            Verb::CommitStep {
+                then: StepEnd::Finish,
+                handled,
+                waits,
+                ..
+            },
+            Some(lease),
+        ) => {
+            if judged {
+                grounds.push(Ground::Unproven(lease.task));
+            }
+            if let Some(task) = snapshot.task(lease.task) {
+                let chained = matches!(task.serves, Serves::Finding(_));
+                let beside = 2 + handled.len() + waits.len();
+                let least = if chained { least(beside) } else { usize::MAX };
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge { scope, least });
+            }
+        }
+        _ => {}
+    }
+    grounds
+}
+
+pub const PAST_ROOM: &str = "finish.past_room";
+
+pub const UNCOUNTED: &str = "finish.uncounted";
+
+fn stands(rows: &[(Key, u64)], after: &Snapshot, room: usize) -> bool {
+    let same = |(key, version): &&(Key, u64)| {
+        let held = after.records().get(key);
+        held.is_some_and(|held| held.version() == *version)
+    };
+    let scope = |(key, _): &&(Key, u64)| matches!(key, Key::Scope(_));
+    let (scopes, results): (Vec<_>, Vec<_>) = rows.iter().partition(scope);
+    scopes.iter().all(same) && results.iter().take(room).all(same)
+}
+
+pub fn finished(mark: &Mark, after: &Snapshot, passing: &[Counted], room: usize) -> Tally {
+    const NAME: &str = "finished";
+    let finish = matches!(
+        mark.verb,
+        Verb::CommitStep {
+            then: StepEnd::Finish,
+            ..
+        }
+    );
+    let Some(lease) = mark.lease.as_ref().filter(|_| finish) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    if protected(after, lease.task) {
+        return tally;
+    }
+    let held = |room| passing.iter().any(|rows| stands(rows, after, room));
+    if held(usize::MAX) {
+        tally.accepted.insert(UNCOUNTED, 1);
+    } else if held(room) {
+        tally.accepted.insert(PAST_ROOM, 1);
+    } else {
+        fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+    }
+    tally
+}
+
+/// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
+///
+/// A paused store fails `Dispatch(id)`. Dispatch also requires an operation at `id` whose task's chain
+/// resolves, holds no pause time and grants the operation's destination in every scope. A failure is clause
+/// `admitted.mark` at the operation's key.
+///
+/// A paused store fails `Bind(event)`. Bind also requires a stored event whose chain, where it resolves,
+/// holds no pause time. A failure is clause `admitted.bind` at the event's key.
+///
+/// Each `Dispatch` or `Bind` mark counts one premise.
+pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
+    const NAME: &str = "admitted";
+    let unpaused = |chain: &[&Scope]| chain.iter().all(|scope| scope.paused_at.is_none());
+    match &mark.verb {
+        Verb::Dispatch(id) => {
+            let mut tally = rule(NAME, true);
+            let operation = after.operation(*id);
+            let task = operation.and_then(|operation| after.task(operation.task));
+            let granted = operation.zip(task).is_some_and(|(operation, task)| {
+                let to = &operation.destination;
+                chain(after, task.scope).is_some_and(|chain| {
+                    unpaused(&chain) && chain.iter().all(|scope| scope.authority.can_publish(to))
+                })
+            });
+            if store_paused(after) || !granted {
+                fail(&mut tally, NAME, "admitted.mark", Key::Operation(*id));
+            }
+            tally
+        }
+        Verb::Bind(event) => {
+            let mut tally = rule(NAME, true);
+            let scope = after.event(*event).map(|event| event.scope);
+            let paused = scope
+                .and_then(|scope| chain(after, scope))
+                .is_some_and(|chain| !unpaused(&chain));
+            if store_paused(after) || scope.is_none() || paused {
+                fail(&mut tally, NAME, "admitted.bind", Key::Event(*event));
+            }
+            tally
+        }
+        _ => rule(NAME, false),
+    }
 }
 
 fn settles(
@@ -1118,14 +1412,19 @@ mod tests {
         use tod_core::ports::record_store::{Record, Versioned};
         use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
-            CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            EventId, EventKind, EventStatus, FencingToken, Key, Operation, OperationId, ScopeId,
-            Serves, SourceId, Task, TaskId, Trigger, Wait, WaitState,
+            Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
+            CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventKind, EventStatus,
+            EvidenceRef, FencingToken, Key, Link, LinkId, LinkKind, Operation, OperationId, Origin,
+            RunId, Scope, ScopeId, Serves, SourceId, Statement, SubjectId, Task, TaskId, Trigger,
+            Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, commit_step, registration};
+        use super::super::{
+            Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, admitted, commit_step, counted, denied,
+            finished, grounds, registration,
+        };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1221,6 +1520,311 @@ mod tests {
             found
                 .map(|violation| (violation.clause, violation.concern.clone()))
                 .collect()
+        }
+
+        fn root() -> ScopeId {
+            ScopeId::mint(START, 8).expect("a time inside the id range")
+        }
+
+        fn granting(id: ScopeId) -> Scope {
+            let authority = Authority::empty().with_publish(to(0));
+            let budget = Budget::capped_at(Cost::from_billionths(0));
+            let mut held = Scope::new(id, authority, budget, CompartmentId::of(id), START);
+            held.parent = (id == scope()).then(root);
+            held
+        }
+
+        type Edit = Box<dyn FnOnce(&mut Vec<Scope>)>;
+
+        fn admitting(edit: impl FnOnce(&mut Vec<Scope>)) -> Snapshot {
+            let mut scopes = vec![granting(scope()), granting(root())];
+            edit(&mut scopes);
+            let mut event = event(4, "k1");
+            event.task = None;
+            let held = Task::new(task(), Serves::Goal, scope(), home(), START);
+            let rows = [
+                Record::Event(event),
+                Record::Task(held),
+                Record::Operation(operation()),
+            ];
+            let scopes = scopes.into_iter().map(Record::Scope);
+            snapshot(rows.into_iter().chain(scopes).collect())
+        }
+
+        fn marks() -> [Mark; 2] {
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            let mark = |verb, lease| Mark {
+                slot: SlotId(0),
+                verb,
+                lease,
+            };
+            [
+                mark(Verb::Dispatch(operation().id), Some(lease)),
+                mark(Verb::Bind(event(4, "k1").id), None),
+            ]
+        }
+
+        #[test]
+        fn admitted_passes_a_mark_and_a_bind_under_the_fixture_s_grant() {
+            let held = admitting(|_| ());
+            for mark in marks() {
+                let tally = admitted(&mark, &held);
+                assert_eq!(concerns(&tally), [], "{:?}", mark.verb);
+                assert_eq!(tally.premises["admitted"], 1);
+            }
+            let other = admitted(&step_mark(&[]), &held);
+            assert_eq!((concerns(&other), other.premises["admitted"]), (vec![], 0));
+        }
+
+        #[test]
+        fn admitted_fails_a_mark_and_a_bind_by_each_pause() {
+            let paused = |scope: &mut Scope| scope.paused_at = Some(START);
+            let mut store = Scope::store(START);
+            paused(&mut store);
+            let edits: [Edit; 3] = [
+                Box::new(move |scopes| paused(&mut scopes[0])),
+                Box::new(move |scopes| paused(&mut scopes[1])),
+                Box::new(move |scopes| scopes.push(store)),
+            ];
+            let [mark, bind] = marks();
+            let (sent, bound) = (
+                Key::Operation(operation().id),
+                Key::Event(event(4, "k1").id),
+            );
+            for edit in edits {
+                let held = admitting(edit);
+                let failed = concerns(&admitted(&mark, &held));
+                assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
+                let failed = concerns(&admitted(&bind, &held));
+                assert_eq!(failed, [("admitted.bind", Concern::Key(bound.clone()))]);
+            }
+        }
+
+        #[test]
+        fn admitted_fails_a_mark_alone_by_a_missing_grant_and_a_broken_chain() {
+            let narrowed = |scope: &mut Scope| scope.authority = Authority::empty();
+            let edits: [Edit; 4] = [
+                Box::new(move |scopes| narrowed(&mut scopes[0])),
+                Box::new(move |scopes| narrowed(&mut scopes[1])),
+                Box::new(|scopes| scopes.truncate(1)),
+                Box::new(|scopes| scopes[1].parent = Some(scope())),
+            ];
+            let [mark, bind] = marks();
+            let sent = Key::Operation(operation().id);
+            for edit in edits {
+                let held = admitting(edit);
+                let failed = concerns(&admitted(&mark, &held));
+                assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
+                assert_eq!(concerns(&admitted(&bind, &held)), []);
+            }
+        }
+
+        #[test]
+        fn a_denial_holds_by_each_pause_a_missing_grant_and_a_broken_chain() {
+            let paused = |scope: &mut Scope| scope.paused_at = Some(START);
+            let narrowed = |scope: &mut Scope| scope.authority = Authority::empty();
+            let mut store = Scope::store(START);
+            paused(&mut store);
+            let edits: [Edit; 7] = [
+                Box::new(move |scopes| paused(&mut scopes[0])),
+                Box::new(move |scopes| paused(&mut scopes[1])),
+                Box::new(move |scopes| scopes.push(store)),
+                Box::new(move |scopes| narrowed(&mut scopes[0])),
+                Box::new(move |scopes| narrowed(&mut scopes[1])),
+                Box::new(|scopes| scopes.truncate(1)),
+                Box::new(|scopes| scopes[1].parent = Some(scope())),
+            ];
+            let sent = operation().id;
+            assert!(!denied(&admitting(|_| ()), sent));
+            for (at, edit) in edits.into_iter().enumerate() {
+                assert!(denied(&admitting(edit), sent), "edit {at}");
+            }
+            let held = admitting(|_| ());
+            let absent = OperationId::derive(home(), task(), Serves::Goal, &kind(), &to(1));
+            assert!(!denied(&held, absent));
+        }
+
+        fn kind() -> EffectKind {
+            EffectKind::new("send").expect("a valid label")
+        }
+
+        #[test]
+        fn the_grounds_of_a_mark_a_bind_and_a_finish_count_the_entries_beside_the_chain() {
+            let held = admitting(|_| ());
+            let [mark, bind] = marks();
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+            let size = |least| Ground::TooLarge {
+                scope: scope(),
+                least,
+            };
+            assert_eq!(of(&mark), [Ground::Denied(operation().id), size(61)]);
+            assert_eq!(of(&bind), [size(61)]);
+            assert_eq!(of(&step_mark(&[])), []);
+            let finish = |handled: Vec<EventId>| Mark {
+                verb: Verb::CommitStep {
+                    then: super::StepEnd::Finish,
+                    handled,
+                    waits: Vec::new(),
+                    destinations: Vec::new(),
+                },
+                ..step_mark(&[])
+            };
+            let unchained = [Ground::Unproven(task()), size(usize::MAX)];
+            assert_eq!(of(&finish(Vec::new())), unchained);
+            let serving = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &serving, false);
+            assert_eq!(of(&finish(Vec::new())), [size(63)]);
+            assert_eq!(of(&finish(vec![event(4, "k1").id])), [size(62)]);
+            assert!(size(2).holds(&held));
+            assert!(!size(3).holds(&held));
+        }
+
+        type Judged = Box<dyn FnOnce(&mut Vec<Scope>, &mut Link, &mut Claim)>;
+
+        fn finding() -> SubjectId {
+            SubjectId::mint(START, 20).expect("a time inside the id range")
+        }
+
+        fn judging(serves: Serves, edit: Judged) -> Snapshot {
+            let judges = CompartmentId::of(ScopeId::mint(START, 21).expect("a time in range"));
+            let reading = |id| {
+                let mut held = granting(id);
+                held.authority = held.authority.with_read(judges);
+                held
+            };
+            let mut scopes = vec![reading(scope()), reading(root())];
+            let copy = EvidenceRef::Blob(ContentHash::of(b"copy"));
+            let id = LinkId::mint(START, 22).expect("a time inside the id range");
+            let from = SubjectId::mint(START, 23).expect("a time inside the id range");
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let owner = Origin::Owner;
+            let mut link = Link::new(id, from, finding(), kind, owner, root(), judges, START);
+            link.evidence = vec![copy];
+            let id = ClaimId::mint(START, 24).expect("a time inside the id range");
+            let run = RunId::mint(START, 25).expect("a time inside the id range");
+            let said = Statement::new("the verifier ran the copy").expect("a valid statement");
+            let mut claim = Claim::new(id, finding(), said, run, false, root(), judges, START);
+            claim.state = ClaimState::Verified;
+            claim.evidence = vec![copy];
+            edit(&mut scopes, &mut link, &mut claim);
+            let held = Task::new(task(), serves, scope(), home(), START);
+            let rows = [Record::Task(held), Record::Link(link), Record::Claim(claim)];
+            let scopes = scopes.into_iter().map(Record::Scope);
+            snapshot(rows.into_iter().chain(scopes).collect())
+        }
+
+        fn finish_mark() -> Mark {
+            let verb = Verb::CommitStep {
+                then: super::StepEnd::Finish,
+                handled: Vec::new(),
+                waits: Vec::new(),
+                destinations: Vec::new(),
+            };
+            Mark {
+                verb,
+                ..step_mark(&[])
+            }
+        }
+
+        fn unread(scope: &mut Scope) {
+            scope.authority = Authority::empty();
+        }
+
+        #[test]
+        fn finished_passes_a_counted_link_with_its_verified_result_and_a_link_no_scope_reads() {
+            let passing: [Judged; 5] = [
+                Box::new(|_, _, _| ()),
+                Box::new(|scopes, _, claim| {
+                    unread(&mut scopes[0]);
+                    claim.state = ClaimState::Disputed;
+                }),
+                Box::new(|scopes, link, _| {
+                    unread(&mut scopes[1]);
+                    link.evidence.clear();
+                }),
+                Box::new(|_, link, claim| {
+                    link.origin = Origin::Agent;
+                    claim.state = ClaimState::Claimed;
+                }),
+                Box::new(|_, link, claim| {
+                    link.kind = LinkKind::new("cites").expect("a valid label");
+                    claim.state = ClaimState::Disputed;
+                }),
+            ];
+            for edit in passing {
+                let held = judging(Serves::Finding(finding()), edit);
+                let tally = finished(&finish_mark(), &held, &[], 64);
+                assert_eq!((concerns(&tally), tally.premises["finished"]), (vec![], 1));
+            }
+            let disputed: Judged = Box::new(|_, _, claim| claim.state = ClaimState::Disputed);
+            let goal = judging(Serves::Goal, disputed);
+            assert_eq!(concerns(&finished(&finish_mark(), &goal, &[], 64)), []);
+        }
+
+        #[test]
+        fn finished_fails_a_counted_link_by_its_result_its_blobs_and_a_broken_chain() {
+            let other = EvidenceRef::Blob(ContentHash::of(b"another copy"));
+            let second = other;
+            let failing: [Judged; 6] = [
+                Box::new(|_, _, claim| claim.state = ClaimState::Disputed),
+                Box::new(|_, _, claim| claim.state = ClaimState::Claimed),
+                Box::new(move |_, _, claim| claim.evidence.insert(0, other)),
+                Box::new(move |_, link, _| link.evidence.push(second)),
+                Box::new(|_, link, _| link.evidence.clear()),
+                Box::new(|scopes, _, _| scopes.truncate(1)),
+            ];
+            let done = Key::Task(task());
+            let failure = [("admitted.finish", Concern::Key(done))];
+            let passing = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let stood = counted(&passing, task()).expect("a snapshot that passes");
+            let kinds: Vec<bool> = stood
+                .iter()
+                .map(|(key, _)| matches!(key, Key::Scope(_)))
+                .collect();
+            assert_eq!(kinds, [true, true, false, false], "{stood:?}");
+            let (mut scope_moved, mut result_moved) = (stood.clone(), stood.clone());
+            scope_moved[0].1 += 1;
+            result_moved[3].1 += 1;
+            for (at, edit) in failing.into_iter().enumerate() {
+                let held = judging(Serves::Finding(finding()), edit);
+                let judged = |passing: &[Counted], room| {
+                    let tally = finished(&finish_mark(), &held, passing, room);
+                    let accepted = [UNCOUNTED, PAST_ROOM].map(|state| tally.accepted_count(state));
+                    (concerns(&tally), tally.premises["finished"], accepted)
+                };
+                assert_eq!(judged(&[], 64), (failure.to_vec(), 1, [0, 0]), "edit {at}");
+                let chain = at == 5;
+                let uncounted = if chain {
+                    (failure.to_vec(), 1, [0, 0])
+                } else {
+                    (vec![], 1, [1, 0])
+                };
+                assert_eq!(
+                    judged(std::slice::from_ref(&stood), 64),
+                    uncounted,
+                    "edit {at}"
+                );
+                let moved = std::slice::from_ref(&result_moved);
+                assert_eq!(
+                    judged(moved, 64),
+                    (failure.to_vec(), 1, [0, 0]),
+                    "edit {at}"
+                );
+                let past = if chain {
+                    (failure.to_vec(), 1, [0, 0])
+                } else {
+                    (vec![], 1, [0, 1])
+                };
+                assert_eq!(judged(moved, 1), past, "edit {at}");
+                let scoped = std::slice::from_ref(&scope_moved);
+                assert_eq!(
+                    judged(scoped, 0),
+                    (failure.to_vec(), 1, [0, 0]),
+                    "edit {at}"
+                );
+                let other = finished(&step_mark(&[]), &held, &[], 64);
+                assert_eq!((concerns(&other), other.premises["finished"]), (vec![], 0));
+            }
         }
 
         #[test]
