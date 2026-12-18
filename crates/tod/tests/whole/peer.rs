@@ -11,6 +11,7 @@ use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd, ToolRequest, WaitRequest};
 use tod_runner_child::wire;
 
+use crate::agent::Share;
 use crate::{NAP_MS, PEER_LOG, Plan, RETOOL, effect, plan};
 
 fn note(root: &Path, line: &str) {
@@ -106,6 +107,28 @@ pub fn play(root: &Path) -> ! {
             "think",
             Step::new(vec![], vec![], vec![], StepEnd::Continue),
         );
+    }
+    let parks = plan() == Plan::Wait || plan().tools();
+    let seen = |state| context.waits.iter().any(|wait| wait.state == state);
+    let share = if !parks || stored.is_some() || seen(WaitState::Completed) {
+        Share::Whole
+    } else if context.waits.is_empty() {
+        Share::Half
+    } else if seen(WaitState::Open) {
+        Share::Skip
+    } else {
+        Share::Whole
+    };
+    let task = context.task.id.to_string();
+    let turns = crate::agent::work(
+        root,
+        &task,
+        share,
+        &|request| ask(root, request),
+        &|line| note(root, line),
+    );
+    if let Err(reply) = turns {
+        refused(root, "work", &reply);
     }
     let mut pending = context.pending_events;
     let model_turn = |turn: u32| {

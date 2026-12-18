@@ -1,3 +1,5 @@
+#[path = "agent.rs"]
+mod agent;
 #[path = "crowd.rs"]
 mod crowd;
 #[path = "entry.rs"]

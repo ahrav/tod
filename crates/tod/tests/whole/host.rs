@@ -255,6 +255,11 @@ pub fn run(root: &Path) -> i32 {
             std::env::var(crate::feed::THINK_MS).unwrap_or_default(),
         )
         .env(PLAN, plan);
+    let pass = |launch: Launch, name: &str| launch.env(name, std::env::var(name).unwrap_or_default());
+    let launch = pass(launch, crate::agent::WORK);
+    let launch = pass(launch, crate::agent::THINK);
+    let launch = pass(launch, crate::agent::STEP_EVERY);
+    let launch = pass(launch, "TOD_SEED");
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,
         Err(refusal) => {

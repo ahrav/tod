@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
+use tod_core::records::TaskState;
 use tod_intake_spool::IntakeSpool;
 
 use crate::fixture::{goal_arrival, goal_key};
@@ -26,6 +27,7 @@ const KILLS: &str = "TOD_WHOLE_FEED_KILLS";
 const KILL_MIN_MS: &str = "TOD_WHOLE_FEED_KILL_MIN_MS";
 const KILL_MAX_MS: &str = "TOD_WHOLE_FEED_KILL_MAX_MS";
 const STATUS_MS: &str = "TOD_WHOLE_FEED_STATUS_MS";
+const STAND: &str = "TOD_WHOLE_FEED_STAND";
 const FEED_LOG: &str = "feed.err";
 const STATUS_LOG: &str = "status.log";
 
@@ -85,9 +87,11 @@ fn word<'a>(line: &'a str, name: &str) -> Option<&'a str> {
 }
 
 struct Peer {
+    pid: String,
     start: Option<u64>,
     task: Option<String>,
     end: Option<u64>,
+    last: (String, Option<u64>),
 }
 
 fn spread(name: &str, values: &mut [u64]) -> String {
@@ -119,15 +123,19 @@ fn peers_of(root: &Path) -> Vec<Peer> {
         if rest.starts_with("start") {
             live.insert(pid.to_owned(), peers.len());
             peers.push(Peer {
+                pid: pid.to_owned(),
                 start: at,
                 task: None,
                 end: None,
+                last: (String::new(), at),
             });
             continue;
         }
         let Some(peer) = live.get(pid).and_then(|&nth| peers.get_mut(nth)) else {
             continue;
         };
+        let said = rest.split(" at_ms=").next().unwrap_or_default();
+        peer.last = (said.to_owned(), at);
         if rest.starts_with("wake ") {
             peer.task = word(rest, "task=").map(str::to_owned);
         } else if rest.starts_with("end finished") {
@@ -252,6 +260,33 @@ pub fn times(root: &Path) -> Vec<String> {
         }
     }
     lines.push(format!("~ notes of another kind={others}"));
+    let all = std::env::var(TIMES).is_ok_and(|set| set == "all" || set == "runs");
+    for row in opened.records.scan(RecordKind::Task).unwrap_or_default() {
+        if let Record::Task(task) = row.record()
+            && (all || task.state != TaskState::Done)
+        {
+            lines.push(format!(
+                "~ task {} state={:?} grants={} token={}",
+                task.id,
+                task.state,
+                task.grants_since_step,
+                task.fencing_token.get()
+            ));
+        }
+    }
+    if all {
+        let since = |at: Option<u64>| at.map_or(-1, |at| at as i128 - i128::from(first));
+        for peer in &peers {
+            lines.push(format!(
+                "~ run pid={} task={} start={} last={} {:?}",
+                peer.pid,
+                peer.task.as_deref().unwrap_or("-"),
+                since(peer.start),
+                since(peer.last.1),
+                peer.last.0
+            ));
+        }
+    }
     if std::env::var(TIMES).is_ok_and(|set| set == "all") {
         lines.extend(each);
     }
@@ -276,6 +311,20 @@ fn brief(line: &str) -> String {
     )
 }
 
+fn standing(root: &Path) -> Vec<String> {
+    let Ok(opened) = stores::open(&root.join(STORES)) else {
+        return Vec::new();
+    };
+    let rows = opened.records.scan(RecordKind::Task).unwrap_or_default();
+    let live = rows.iter().filter_map(|row| match row.record() {
+        Record::Task(task) if !matches!(task.state, TaskState::Done | TaskState::Cancelled) => {
+            Some(task.id.to_string())
+        }
+        _ => None,
+    });
+    live.collect()
+}
+
 pub fn fed_root_settles() {
     let run = new_run();
     let shape = Shape::of_env();
@@ -287,7 +336,7 @@ pub fn fed_root_settles() {
     let every = number(STATUS_MS).map(|millis| Duration::from_millis(millis as u64));
     let began = Instant::now();
     let over = AtomicBool::new(false);
-    let (ends, samples) = std::thread::scope(|scope| {
+    let (ends, samples, mut acts) = std::thread::scope(|scope| {
         let feeder = (fed() > 0).then(|| {
             let root = &root;
             scope.spawn(move || {
@@ -314,6 +363,10 @@ pub fn fed_root_settles() {
                 samples
             })
         });
+        let operated = {
+            let (root, over) = (&root, &over);
+            scope.spawn(move || crate::agent::operate(root, shape, began, over))
+        };
         let mut ends = Vec::new();
         for nth in 0..kills {
             let lives = least + draw(&mut state) % (most - least + 1);
@@ -323,17 +376,55 @@ pub fn fed_root_settles() {
         }
         let none = &mut (None, Vec::new());
         ends.push(run_host(&root, shape, &Cut::None, "fed-last", none));
+        let mut stood = Vec::new();
+        if std::env::var_os(STAND).is_some() {
+            let at = |what: &str, line: &str| {
+                format!("stand {what} at_ms={} {line}", began.elapsed().as_millis())
+            };
+            stood.push(at("status", &operator(&root, "status", None)));
+            for task in standing(&root) {
+                let line = operator(&root, "cancel", Some(&task));
+                stood.push(at(&format!("cancel-standing task={task}"), &line));
+            }
+            let none = &mut (None, Vec::new());
+            ends.push(run_host(&root, shape, &Cut::None, "fed-after", none));
+            stood.push(at("status", &operator(&root, "status", None)));
+        }
         over.store(true, Ordering::SeqCst);
         if let Some(feeder) = feeder {
             let fed = feeder.join().expect("the feeder's thread");
             assert!(fed.is_ok_and(|status| status.success()), "the feeder ends");
         }
         let samples = reader.map(|reader| reader.join().expect("the reader's thread"));
-        (ends, samples.unwrap_or_default())
+        let mut acts = operated.join().expect("the operator's thread");
+        acts.extend(stood);
+        (ends, samples.unwrap_or_default(), acts)
     });
     std::fs::write(root.join(STATUS_LOG), samples.join("\n")).expect("the status log is written");
+    std::fs::write(root.join(crate::agent::OPS_LOG), acts.join("\n")).expect("the operator's log");
     let lines = report(&root, shape);
-    let mut differing = differences(&lines, &shape.settled());
+    let named: std::collections::BTreeSet<String> = acts
+        .iter()
+        .filter(|act| act.contains(" cancel-") && act.contains("status Some(0)"))
+        .filter_map(|act| word(act, "task=").map(str::to_owned))
+        .collect();
+    let mut differing = if named.is_empty() {
+        differences(&lines, &shape.settled())
+    } else {
+        let tasks = lines.iter().find(|line| line.starts_with("tasks "));
+        let count = |name: &str| tasks.and_then(|line| field(line, name)).unwrap_or(u64::MAX);
+        let (total, done, cancelled) = (count("total="), count("done="), count("cancelled="));
+        let whole = total == shape.goals as u64
+            && done.checked_add(cancelled) == Some(total)
+            && cancelled == named.len() as u64;
+        let kept = |line: &&String| {
+            (line.starts_with("tasks ") && !whole)
+                || (line.starts_with("oracle ") && !line.ends_with("end=[]"))
+                || (line.starts_with("spool ") && line.as_str() != "spool drained=true unread=Ok(0)")
+                || (line.starts_with("cursor ") && line.as_str() != "cursor failure=false")
+        };
+        lines.iter().filter(kept).cloned().collect()
+    };
     let last = ends.last().expect("a last host");
     if last.code != Some(0) {
         differing.insert(0, format!("the last host's status {:?}", last.code));
@@ -352,6 +443,11 @@ pub fn fed_root_settles() {
     for line in lines.iter().chain(&times(&root)) {
         println!("  {line}");
     }
+    acts.sort_by_key(|act| field(act, "at_ms="));
+    for act in &acts {
+        println!("  {act}");
+    }
+    println!("  cancels accepted={}", named.len());
     let mut shown = String::new();
     for (nth, sample) in samples.iter().enumerate() {
         let state = sample.split(" state=").nth(1).unwrap_or_default();
