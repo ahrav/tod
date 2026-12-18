@@ -182,7 +182,11 @@ impl Observer {
 }
 
 fn guarded(transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, u64) {
-    match transaction.guards() {
+    let guards = match transaction.guards() {
+        [rest @ .., Guard::Check(Key::TraceEntry(_), Expect::Absent)] => rest,
+        all => all,
+    };
+    match guards {
         [
             Guard::Fence(task, token),
             Guard::Check(Key::Scope(id), Expect::Version(version)),
@@ -192,7 +196,8 @@ fn guarded(transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, 
             Guard::Fence(task, token),
         ] if *id == scope => (*task, *token, *version),
         _ => panic!(
-            "a guarded spend put holds one fence and one check of its scope row: {transaction:?}"
+            "a guarded spend put holds one fence, one check of its scope row and at most one absence check \
+             of a trace entry behind them: {transaction:?}"
         ),
     }
 }

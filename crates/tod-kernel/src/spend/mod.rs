@@ -51,6 +51,7 @@ impl Kernel {
     /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. After
     /// `Admit::Admitted`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
     /// existing entry is `Contended` before any write. It returns the scope whose spend row took the hold.
+    /// The spend put carries an `Expect::Absent` check of the supplied `input` entry's key.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -105,11 +106,16 @@ impl Kernel {
             let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
-                    if let Some(input) = input
-                        && self.load::<TraceEntry>(&Key::TraceEntry(input))?.is_some()
+                    let vacant = input.map(Key::TraceEntry);
+                    if let Some(taken) = &vacant
+                        && self.load::<TraceEntry>(taken)?.is_some()
                     {
                         return Err(KernelError::Contended);
                     }
+                    let guarded = match vacant {
+                        Some(vacant) => fenced.check(vacant, Expect::Absent),
+                        None => fenced,
+                    };
                     // The put takes one store version of the row, and each hold's settle takes one more.
                     let holds = u64::try_from(grown.holds.len()).ok();
                     let last = expect
@@ -120,7 +126,7 @@ impl Kernel {
                         if !still_eligible()? {
                             return Ok(Plan::Retry);
                         }
-                        let put = fenced.put(Record::Spend(grown), expect);
+                        let put = guarded.put(Record::Spend(grown), expect);
                         return Ok(Plan::Commit(put, Ok(scope_id)));
                     }
                     KernelError::OutOfRange

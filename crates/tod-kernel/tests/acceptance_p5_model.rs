@@ -1328,6 +1328,49 @@ mod acceptance {
                 let rule = "the position holds the dead turn's input";
                 assert_eq!(case.payload(&input), winner, "{rule}");
             }
+            {
+                let (store, dying) = (handle.worker.hooked(), case.handle());
+                let legs = [
+                    ("a put under the derived id", false),
+                    ("a put under a minted id", true),
+                ];
+                for (at, (name, held)) in (position + 3..).zip(legs) {
+                    if held {
+                        let records = dying.records();
+                        records.kill_after(records.commits() + 1);
+                        let answer = dying.call(&case, &lease, &winner);
+                        let rule = "a first turn died behind its reservation";
+                        assert!(records.killed(), "{name}: {rule}: {answer:?}");
+                    }
+                    let mut entry = case.entry(TraceLabel::Input, at - 1).unwrap();
+                    entry.id = run_entry_id(run, TraceLabel::Input, at);
+                    let (taken, peer) = (Key::TraceEntry(entry.id), rig.worker_store());
+                    store.before_commit(move || {
+                        let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                        assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                    });
+                    let row = spend_of(rig, case.scope).unwrap();
+                    let tried = store.commit_attempts().len();
+                    let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                    let answer = handle.call(&case, &lease, &lost);
+                    let rule = "the position's input landed at the reservation's put";
+                    assert_eq!(answer, Err(KernelError::Contended), "{name}: {rule}");
+                    let rule =
+                        "the turn's one commit, its reservation, is refused at the input's key";
+                    let refused = [Err(CommitError::Conflict(taken))];
+                    assert_eq!(store.commit_attempts()[tried..], refused, "{name}: {rule}");
+                    let rule = "the spend row took no hold and kept its version";
+                    assert_eq!(spend_of(rig, case.scope).unwrap(), row, "{name}: {rule}");
+                    let rule =
+                        "the turn sent nothing and minted one id behind a hold under its first";
+                    let after = (case.stand_in().calls().len(), handle.draws.drawn());
+                    assert_eq!(
+                        after,
+                        (logged, minted + usize::from(held)),
+                        "{name}: {rule}"
+                    );
+                }
+            }
 
             // An output limit below the stand-in's 32-byte answer cuts it.
             let mut short = case.policy.clone();
