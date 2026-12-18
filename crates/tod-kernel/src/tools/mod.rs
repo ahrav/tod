@@ -347,7 +347,10 @@ impl Kernel {
             return Ok(None);
         };
         let note = self.load::<Note>(&Key::Note(id))?;
-        let Some((note, _)) = note.filter(|(note, _)| note.compartment == wait.compartment) else {
+        let serves = |(note, _): &(Note, u64)| {
+            note.compartment == wait.compartment && note.sources == [Key::Wait(job)]
+        };
+        let Some((note, _)) = note.filter(serves) else {
             return Ok(None);
         };
         let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));

@@ -6080,5 +6080,98 @@ mod acceptance {
             assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
             assert!(putting(&commits, &Key::Wait(job)).is_empty());
         }
+
+        #[test]
+        fn note_that_cites_another_wait_drives_no_recovery() {
+            let seed = tod_seed();
+            let name = "note_that_cites_another_wait_drives_no_recovery";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let cite = |world: &World, job: CorrelationId, cites: &str| {
+                let made = world.rig.wait(job).created_at;
+                let id = call_note_id(CallKind::Tool, job, made).unwrap();
+                let row = world.rig.row(&Key::Note(id)).into_record();
+                let Record::Note(mut note) = row else {
+                    panic!("a note under the call's note key: {row:?}");
+                };
+                assert_eq!(
+                    note.sources,
+                    [Key::Wait(job)],
+                    "{cites}: run_tool's note cites its wait alone"
+                );
+                let other = Key::Wait(world.rig.correlation());
+                note.sources = match cites {
+                    "another wait" => vec![other],
+                    "its wait and another" => vec![Key::Wait(job), other],
+                    _ => vec![],
+                };
+                world.rig.put(Record::Note(note));
+            };
+            for cites in ["another wait", "its wait and another", "no source"] {
+                let mut world = World::new();
+                let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(probed.clone());
+                let stored = dead_call(&world, &input, None);
+                let (task, job) = (stored.task, stored.job);
+                cite(&world, job, cites);
+                let mut fresh = world.plain(64);
+                fresh.play_with(reader(vec![]));
+                let commits = applied(&fresh);
+                fresh.start();
+                assert!(
+                    probed.probes().is_empty(),
+                    "{cites}: the waking pass probes no call whose note cites other than its wait alone"
+                );
+                assert!(probed.sent().is_empty(), "{cites}: no repeat");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{cites}");
+                assert!(
+                    putting(&commits, &Key::Wait(job)).is_empty(),
+                    "{cites}: no cancel"
+                );
+                assert_eq!(
+                    job_lines(&world, task),
+                    Vec::<String>::new(),
+                    "{cites}: the checkpoint lists no job"
+                );
+
+                for lost in [false, true] {
+                    let mut world = World::new();
+                    let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                    world.sandbox = Some(probed.clone());
+                    let (task, job, _) = parked_call(&world, cites, &input, !lost);
+                    let probed = match lost {
+                        true => restart(&mut world).0,
+                        false => probed,
+                    };
+                    cite(&world, job, cites);
+                    let row = world.rig.row(&Key::Task(task));
+                    let mut walker = world.plain(64);
+                    let commits = applied(&walker);
+                    walker.worker.take_in();
+                    assert!(
+                        probed.probes().is_empty(),
+                        "{cites}, instance lost {lost}: the walk probes no such call"
+                    );
+                    assert!(
+                        probed.sent().is_empty(),
+                        "{cites}, instance lost {lost}: no repeat"
+                    );
+                    assert_eq!(
+                        walker.store.reads(&Key::Wait(job)),
+                        0,
+                        "{cites}, instance lost {lost}: the walk reads the wait's row no further"
+                    );
+                    assert_eq!(world.rig.wait(job).state, WaitState::Open, "{cites}");
+                    assert_eq!(
+                        world.rig.row(&Key::Task(task)),
+                        row,
+                        "{cites}, instance lost {lost}: the task's row stands"
+                    );
+                    assert!(
+                        putting(&commits, &Key::Wait(job)).is_empty(),
+                        "{cites}, instance lost {lost}: no cancel"
+                    );
+                }
+            }
+        }
     }
 }

@@ -19,7 +19,10 @@ lease's task in the waking pass, the parked task whose row the walk read), stand
 holds a deadline after its creation. A wait whose deadline lies at or before its creation gets no submit and no
 cancel and is left to the settlement of due waits, since the walk runs even in a take-in whose due page failed.
 The probe itself is made only for a call whose note stands in its wait's compartment, as the checkpoint's reader
-`probed_wait_stands` requires, and `jobs` answers `Unavailable` for a page row that is no `Open` wait of the
+`probed_wait_stands` requires, and holds that wait's key as its one source, the list `run_tool` writes. A note of
+the same compartment that cites another wait, a further key beside the wait's or no source gets no report, so
+neither the waking pass nor the walk probes, repeats or cancels its call; the check reads the note already loaded
+and no further row. `jobs` answers `Unavailable` for a page row that is no `Open` wait of the
 task it reads, so the wake ends ahead of any probe of that row. The rule reads `Compute::held` of the wait's task and looks for the instance whose
 limit equals the wait's deadline, which is the limit of the call's own instance, since `run_tool` stores that limit
 as the deadline. Among several instances of that limit it takes the greatest handle, as `run_tool`'s own choice of
@@ -107,7 +110,7 @@ starts once one period has passed since that page's clock reading.
 - For each wait of a page, in order, the crate-private `Kernel::serve_parked` reads the wait's task row and goes on
   only where it reads `Waiting` and is well formed, both lease fields stored or neither (`Task::is_well_formed`, the
   guard of the take-in's retire); it derives the tool-call note's id and goes on only where that note stands in the
-  wait's compartment; it probes the job; where the probe reads `Gone` it reads the wait again and goes on only where
+  wait's compartment and cites that wait alone; it probes the job; where the probe reads `Gone` it reads the wait again and goes on only where
   it reads `Open` and stands as the rule asks; and it then applies the rule with the note's command hash. A wait of a
   task in another state, a wait with no tool-call note, a job that reads `Live` or `Unknown` and a wait that left
   `Open` are left as they are, and of these only a parked tool call is probed.
@@ -144,7 +147,7 @@ itself, a cancel behind an expired kept lease) the period is the added delay its
 the figure. A take-in in which no walk is due makes one read of the store's clock more than before and no other
 call. A walk makes one page read of the due index for each page of open waits inside the bound; for each of those
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
-parked tool call whose note stands in its wait's compartment one probe of the sandbox. A call that reads `Gone`
+parked tool call whose note stands in its wait's compartment and cites it alone one probe of the sandbox. A call that reads `Gone`
 costs one point read of its wait and one read of the instances. Where an instance of its limit stands it then costs
 one blob read, where the blob store holds the command one clock read, where the limit lies after the clock one
 point read of the task, and where the task does not read `Cancelled` one submit. Where none stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
@@ -172,7 +175,7 @@ with no job in the states of limits 1, 2, 4 and 5 below.
   such call again, as before. The kernel submits it again under its own id where its probe reads `Gone`, and
   cancels its wait where the task holds no instance of the wait's limit and the search finds no pending completion.
   The same entry's "It pages the task's `Open` waits to the end and reports, for each at whose derived tool-call id a
-  note stands": `jobs` now reports a note in its wait's compartment alone and answers `Unavailable` for a page row
+  note stands": `jobs` now reports a note that stands in its wait's compartment and cites that wait alone, and answers `Unavailable` for a page row
   that is no `Open` wait of its task.
 - `81-a-refused-or-unavailable-submit-is-a-second-writer-of-cancel.md`: "Probes settle no wait: a call whose wait
   is `Open` is not made again, whatever the probe of its job reads", narrowed as the sentence above; and that
@@ -334,3 +337,7 @@ and the store wrapper of `crates/tod-kernel/tests/worker_inbox.rs` that
 `a_due_page_outside_the_ports_contract_settles_nothing_and_keeps_the_cursor` and
 `a_failed_due_walk_keeps_the_observed_completion` share, which bends and logs the reads of the open waits' due index
 whose bound is the store's clock, the due walk's, and passes the walk's reads on.
+Further cases of the same file hold the changes that the decision panel asked behind review round 2.
+`note_that_cites_another_wait_drives_no_recovery` holds a call note of the wait's compartment that cites another
+wait, its wait beside another, or no source: no probe, no repeat and no cancel, in the waking pass and in the walk,
+beside a standing instance and a lost one, and the walk reads the wait's row no further.
