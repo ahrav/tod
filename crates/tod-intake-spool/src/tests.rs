@@ -6102,6 +6102,7 @@ thread_local! {
     static AFTER_METADATA: std::cell::RefCell<AfterMetadata> = const { std::cell::RefCell::new(None) };
     static POSITIONED: std::cell::RefCell<Positioned> = const { std::cell::RefCell::new(None) };
     static PROBED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static REFUSE: std::cell::Cell<Option<(&'static str, u64, i32)>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) mod recorded {
@@ -6115,12 +6116,26 @@ pub(super) mod recorded {
     impl FileExt for File {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             super::note((super::lock_at("read"), offset, buf.len()));
+            super::refused("read", offset)?;
             std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)
         }
 
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
             super::note((super::lock_at("write"), offset, buf.len()));
+            super::refused("write", offset)?;
             std::os::unix::fs::FileExt::write_all_at(self, buf, offset)
+        }
+    }
+}
+
+fn refused(call: &'static str, offset: u64) -> std::io::Result<()> {
+    match REFUSE.take() {
+        Some((armed, at, code)) if (armed, at) == (call, offset) => {
+            Err(std::io::Error::from_raw_os_error(code))
+        }
+        other => {
+            REFUSE.set(other);
+            Ok(())
         }
     }
 }
@@ -11639,9 +11654,19 @@ fn an_index_whose_name_is_gone_at_the_step_refuses_the_open() {
     case.remove();
 }
 
-#[test]
-fn the_comparison_reads_both_copies_of_a_made_index_header() {
-    let mut case = case("made-index");
+struct MadeIndex {
+    case: Scratch,
+    main: PathBuf,
+    connection: Connection,
+    index: PathBuf,
+    log: PathBuf,
+    bytes: Vec<u8>,
+    descriptor: File,
+    share: Option<super::Share>,
+}
+
+fn made_index(name: &str) -> MadeIndex {
+    let mut case = case(name);
     let main = case.database(case.path().join("made.db"));
     let connection = Connection::open(&main).expect("open a file in the rollback journal mode");
     let index = super::sidecar(&main, "-shm");
@@ -11654,7 +11679,150 @@ fn the_comparison_reads_both_copies_of_a_made_index_header() {
         .open(&log)
         .expect("open the log");
     let share = super::Share::take(&main);
-    let key = share.as_ref().expect("a share of the made file").0;
+    MadeIndex {
+        case,
+        main,
+        connection,
+        index,
+        log,
+        bytes,
+        descriptor,
+        share,
+    }
+}
+
+fn valid_header(admitted: u32, copied: u32) -> Vec<u8> {
+    made_header(admitted, copied, 3_007_000, 1, (0, 0)).to_vec()
+}
+
+fn differing_header(admitted: u32) -> Vec<u8> {
+    let mut header = valid_header(admitted, 0);
+    header[48 + 8] ^= 1;
+    header
+}
+
+#[test]
+fn the_comparison_reads_both_copies_of_a_made_index_header() {
+    let made = made_index("made-index");
+    let syncs = std::cell::Cell::new(0);
+    let sync = |handle: &File| {
+        syncs.set(syncs.get() + 1);
+        handle.sync_all()
+    };
+    let malformed = |version, init, off| made_header(0, 0, version, init, off).to_vec();
+    for (header, answer, calls, leg) in [
+        (
+            valid_header(0, 0),
+            Ok(()),
+            vec![],
+            "equal copies at a count of 0",
+        ),
+        (
+            differing_header(0),
+            Err(COMPARED),
+            vec![],
+            "copies that differ at a count of 0",
+        ),
+        (
+            differing_header(1),
+            Err(COMPARED),
+            vec![],
+            "copies that differ at a count of 1",
+        ),
+        (
+            valid_header(0, 1),
+            Ok(()),
+            vec![],
+            "equal copies at a count of 0 under a copied count of 1",
+        ),
+        (
+            valid_header(1, 1),
+            Err(COMPARED),
+            vec![("read", 0, 32)],
+            "equal copies at a count of 1 under a copied count of 1, refused at the log header's salts",
+        ),
+        (vec![0; 100], Err(COMPARED), vec![], "equal copies of zeros"),
+        (
+            malformed(3_007_000, 0, (0, 0)),
+            Err(COMPARED),
+            vec![],
+            "byte 12 at 0",
+        ),
+        (
+            malformed(3_007_000, 2, (0, 0)),
+            Err(COMPARED),
+            vec![],
+            "byte 12 at 2",
+        ),
+        (
+            malformed(3_006_000, 1, (0, 0)),
+            Err(COMPARED),
+            vec![],
+            "an earlier version",
+        ),
+        (
+            malformed(3_008_000, 1, (0, 0)),
+            Err(COMPARED),
+            vec![],
+            "a later version",
+        ),
+        (
+            malformed(3_007_000, 1, (1, 0)),
+            Err(COMPARED),
+            vec![],
+            "the first checksum word one off",
+        ),
+        (
+            malformed(3_007_000, 1, (0, 1)),
+            Err(COMPARED),
+            vec![],
+            "the second checksum word one off",
+        ),
+        (
+            valid_header(0, 0)[..96].to_vec(),
+            Err(COMPARED),
+            vec![],
+            "an index of 96 bytes",
+        ),
+    ] {
+        std::fs::write(&made.index, &header).expect("write the made index");
+        drop(positioned());
+        assert_eq!(
+            (
+                super::rewrite(
+                    &made.connection,
+                    made.share.as_ref(),
+                    &made.main,
+                    &made.descriptor,
+                    &sync
+                ),
+                positioned(),
+                syncs.replace(0),
+                std::fs::read(&made.log).expect("read the log")
+            ),
+            (answer, calls, 0, made.bytes.clone()),
+            "{leg}: the answer and the log's calls, with the log unsynced and unchanged"
+        );
+        assert!(
+            made.connection.is_autocommit(),
+            "{leg}: no transaction stays open"
+        );
+    }
+    let MadeIndex {
+        case,
+        connection,
+        descriptor,
+        share,
+        ..
+    } = made;
+    drop((connection, descriptor, share));
+    case.remove();
+}
+
+#[test]
+fn the_step_keeps_one_descriptor_for_each_index_inode_until_the_last_share_drops() {
+    let mut made = made_index("made-index-descriptors");
+    let key = made.share.as_ref().expect("a share of the made file").0;
     let held = || {
         let list = super::indexes();
         list.get(&key).map_or(0, |entry| entry.descriptors.len())
@@ -11664,134 +11832,80 @@ fn the_comparison_reads_both_copies_of_a_made_index_header() {
         syncs.set(syncs.get() + 1);
         handle.sync_all()
     };
-    let valid = |admitted, copied| made_header(admitted, copied, 3_007_000, 1, 0).to_vec();
-    let differing = |admitted| {
-        let mut header = valid(admitted, 0);
-        header[48 + 8] ^= 1;
-        header
+    let target = made.case.file(made.case.path().join("index-target"));
+    std::fs::write(&target, valid_header(0, 0)).expect("write the link's target");
+    std::os::unix::fs::symlink(&target, &made.index).expect("link the index's name");
+    let step = |made: &MadeIndex, share: Option<&super::Share>| {
+        drop(positioned());
+        let answer = super::rewrite(&made.connection, share, &made.main, &made.descriptor, &sync);
+        let unchanged = std::fs::read(&made.log).expect("read the log") == made.bytes;
+        (answer, positioned(), syncs.replace(0), unchanged, held())
     };
-    let target = case.file(case.path().join("index-target"));
-    std::fs::write(&target, valid(0, 0)).expect("write the link's target");
-    std::os::unix::fs::symlink(&target, &index).expect("link the index's name");
-    drop(positioned());
     assert_eq!(
-        (
-            super::rewrite(&connection, share.as_ref(), &main, &descriptor, &sync),
-            positioned(),
-            held()
-        ),
-        (Err(COMPARED), vec![], 0),
+        step(&made, made.share.as_ref()),
+        (Err(COMPARED), vec![], 0, true, 0),
         "an index name that is a link: the refusal, with no descriptor kept on the link's target"
     );
-    std::fs::remove_file(&index).expect("remove the link");
-    for (header, shared, answer, calls, leg) in [
-        (
-            valid(0, 0),
-            true,
-            Ok(()),
-            vec![],
-            "equal copies at a count of 0",
-        ),
-        (
-            differing(0),
-            true,
-            Err(COMPARED),
-            vec![],
-            "copies that differ at a count of 0",
-        ),
-        (
-            differing(1),
-            true,
-            Err(COMPARED),
-            vec![],
-            "copies that differ at a count of 1",
-        ),
-        (
-            valid(0, 1),
-            true,
-            Ok(()),
-            vec![],
-            "equal copies at a count of 0 under a copied count of 1",
-        ),
-        (
-            valid(1, 1),
-            true,
-            Err(COMPARED),
-            vec![("read", 0, 32)],
-            "equal copies at a count of 1 under a copied count of 1, refused at the log header's salts",
-        ),
-        (
-            vec![0; 100],
-            true,
-            Err(COMPARED),
-            vec![],
-            "equal copies of zeros",
-        ),
-        (
-            made_header(0, 0, 3_007_000, 0, 0).to_vec(),
-            true,
-            Err(COMPARED),
-            vec![],
-            "equal copies whose byte 12 is 0",
-        ),
-        (
-            made_header(0, 0, 3_006_000, 1, 0).to_vec(),
-            true,
-            Err(COMPARED),
-            vec![],
-            "equal copies of another version",
-        ),
-        (
-            made_header(0, 0, 3_007_000, 1, 1).to_vec(),
-            true,
-            Err(COMPARED),
-            vec![],
-            "equal copies whose checksum is one off",
-        ),
-        (
-            valid(0, 0)[..96].to_vec(),
-            true,
-            Err(COMPARED),
-            vec![],
-            "an index of 96 bytes",
-        ),
-        (
-            valid(0, 0),
-            false,
-            Err(COMPARED),
-            vec![],
-            "a kept connection that holds no share",
-        ),
+    std::fs::remove_file(&made.index).expect("remove the link");
+    std::fs::write(&made.index, valid_header(0, 0)).expect("write the made index");
+    for leg in [
+        "the first step over the made index",
+        "a second step over the same inode",
     ] {
-        std::fs::write(&index, &header).expect("write the made index");
-        drop(positioned());
-        let share = if shared { share.as_ref() } else { None };
         assert_eq!(
-            (
-                super::rewrite(&connection, share, &main, &descriptor, &sync),
-                positioned(),
-                syncs.replace(0),
-                std::fs::read(&log).expect("read the log"),
-                held()
-            ),
-            (answer, calls, 0, bytes.clone(), 1),
-            "{leg}: the answer and the log's calls, with the log unsynced and unchanged and one descriptor kept"
-        );
-        assert!(
-            connection.is_autocommit(),
-            "{leg}: no transaction stays open"
+            step(&made, made.share.as_ref()),
+            (Ok(()), vec![], 0, true, 1),
+            "{leg}: the answer, with one descriptor kept"
         );
     }
-    std::fs::remove_file(&index).expect("remove the made index's name");
-    std::fs::write(&index, differing(0)).expect("make a new index at the name");
     assert_eq!(
-        (
-            super::rewrite(&connection, share.as_ref(), &main, &descriptor, &sync),
-            held()
-        ),
-        (Err(COMPARED), 2),
+        step(&made, None),
+        (Err(COMPARED), vec![], 0, true, 1),
+        "a call with no share beside a share that holds the entry: the refusal, with no descriptor added"
+    );
+    std::fs::remove_file(&made.index).expect("remove the made index's name");
+    std::fs::write(&made.index, differing_header(0)).expect("make a new index at the name");
+    assert_eq!(
+        step(&made, made.share.as_ref()),
+        (Err(COMPARED), vec![], 0, true, 2),
         "a new inode at the index's name: its own answer, with the old descriptor kept beside its own"
     );
+    let rollbacks = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&rollbacks);
+    let denied = move |context: AuthContext<'_>| {
+        let rollback = TransactionOperation::Rollback;
+        if matches!(context.action, AuthAction::Transaction { operation } if operation == rollback)
+        {
+            counted.fetch_add(1, Ordering::Relaxed);
+            return Authorization::Deny;
+        }
+        Authorization::Allow
+    };
+    made.connection
+        .authorizer(Some(denied))
+        .expect("install the authorizer");
+    assert_eq!(
+        (
+            step(&made, made.share.as_ref()).0,
+            rollbacks.load(Ordering::Relaxed)
+        ),
+        (Err(COMPARED), 1),
+        "a denied ROLLBACK behind a failed comparison: the comparison's refusal, behind one ROLLBACK"
+    );
+    made.connection
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+        .expect("remove the authorizer");
+    made.connection
+        .execute_batch("ROLLBACK")
+        .expect("end the transaction that the denied ROLLBACK left");
+    assert!(made.connection.is_autocommit(), "no transaction stays open");
+    let MadeIndex {
+        case,
+        connection,
+        descriptor,
+        share,
+        ..
+    } = made;
     drop((connection, descriptor, share));
     assert!(
         super::indexes().get(&key).is_none(),
@@ -11800,17 +11914,77 @@ fn the_comparison_reads_both_copies_of_a_made_index_header() {
     case.remove();
 }
 
-fn made_header(admitted: u32, copied: u32, version: u32, init: u8, off: u32) -> [u8; 100] {
+fn made_header(admitted: u32, copied: u32, version: u32, init: u8, off: (u32, u32)) -> [u8; 100] {
     let mut header = [0_u8; 100];
     header[..4].copy_from_slice(&version.to_ne_bytes());
     header[12] = init;
     header[16..20].copy_from_slice(&admitted.to_ne_bytes());
     let (first, second) = sums((0, 0), &header[..40], cfg!(target_endian = "big"));
-    header[40..44].copy_from_slice(&first.wrapping_add(off).to_ne_bytes());
-    header[44..48].copy_from_slice(&second.to_ne_bytes());
+    header[40..44].copy_from_slice(&first.wrapping_add(off.0).to_ne_bytes());
+    header[44..48].copy_from_slice(&second.wrapping_add(off.1).to_ne_bytes());
     header.copy_within(..48, 48);
     header[96..100].copy_from_slice(&copied.to_ne_bytes());
     header
+}
+
+#[test]
+fn a_refused_read_or_write_back_of_a_piece_refuses_the_open_at_the_logs_sync() {
+    for (call, leg) in [
+        ("read", "a refused read of the first piece"),
+        ("write", "a refused write-back of the first piece"),
+    ] {
+        let mut case = case("piece-refused");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        let main = dir.join(FILE_NAME);
+        let connection = other(&dir, Duration::ZERO);
+        connection
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at close");
+        let share = super::Share::take(&main);
+        let descriptor = File::options()
+            .read(true)
+            .write(true)
+            .open(super::sidecar(&main, "-wal"))
+            .expect("open the log");
+        let syncs = std::cell::Cell::new(0);
+        let sync = |handle: &File| {
+            syncs.set(syncs.get() + 1);
+            handle.sync_all()
+        };
+        let piece = before.1.len() - 32;
+        let mut calls = vec![("read", 0, 32), ("write", 0, 32), ("read", 32, piece)];
+        if call == "write" {
+            calls.push(("write", 32, piece));
+        }
+        let failed = OpenError::Failed {
+            step: "sync the spool's log",
+            code: 5,
+        };
+        drop(positioned());
+        REFUSE.set(Some((call, 32, 5)));
+        assert_eq!(
+            (
+                super::rewrite(&connection, share.as_ref(), &main, &descriptor, &sync),
+                positioned(),
+                syncs.get(),
+                REFUSE.take()
+            ),
+            (Err(failed), calls, 0, None),
+            "{leg}: the log's sync text with the system's code, the calls through the refused one, and no sync"
+        );
+        assert!(
+            connection.is_autocommit(),
+            "{leg}: no transaction stays open"
+        );
+        drop((connection, descriptor, share));
+        assert_eq!(
+            files(&dir),
+            before,
+            "{leg}: the file and the log keep their bytes"
+        );
+        case.remove();
+    }
 }
 
 #[test]
@@ -11984,10 +12158,9 @@ fn the_shared_descriptor_closes_with_the_last_handle_and_behind_a_refusal() {
     {
         let (seen, at_dir) = (Arc::clone(&closed), dir.clone());
         let close = AtClose(move || {
-            let (entries, descriptors) = shared_index(&at_dir);
-            let links = index_links(&at_dir);
+            let reading = std::panic::catch_unwind(|| counts(&at_dir));
             if let Ok(mut seen) = seen.lock() {
-                seen.push((entries, descriptors, links));
+                seen.push(reading.ok());
             }
         });
         let kept = handle.lock();
@@ -12010,7 +12183,7 @@ fn the_shared_descriptor_closes_with_the_last_handle_and_behind_a_refusal() {
             closed.lock().expect("the counts' lock").clone(),
             counts(&dir)
         ),
-        (vec![(1, 1, 1)], (0, 0, 0)),
+        (vec![Some((1, 1, 1))], (0, 0, 0)),
         "inside the connection's close the share keeps its descriptor beside no link of the engine; behind the \
          handle's drop nothing stands"
     );
@@ -12047,16 +12220,10 @@ fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index() {
     let name = source("producer");
     let first = IntakeSpool::open(&dir).expect("a first open beside no log");
     first.append(&name, &arrival("a")).expect("append");
-    let shared = || {
-        let locks = record_locks(&index).into_iter();
-        locks
-            .filter(|(_, start, _)| start == "128")
-            .collect::<Vec<_>>()
-    };
-    let byte = vec![("READ".to_owned(), "128".to_owned(), "128".to_owned())];
-    assert_eq!(shared(), byte, "ahead");
+    let byte = dms_row();
+    assert_eq!(dms_lock(&index), byte, "ahead");
     drop(IntakeSpool::open(&dir).expect("a second open joins"));
-    assert_eq!(shared(), byte, "between");
+    assert_eq!(dms_lock(&index), byte, "between");
     let live = File::open(&dir).expect("open the spool directory");
     let stepped = IntakeSpool::admit(
         connect(&main).expect("a connection of its own"),
@@ -12070,7 +12237,7 @@ fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index() {
     .expect("an admission that runs the step");
     drop(stepped);
     assert_eq!(
-        (shared(), shared_index(&dir)),
+        (dms_lock(&index), shared_index(&dir)),
         (byte, (1, 1)),
         "behind the second handle's drop: the lock, and the descriptor that its step opened"
     );
@@ -12093,6 +12260,11 @@ fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index() {
 fn dms_lock(index: &Path) -> Vec<(String, String, String)> {
     let locks = record_locks(index).into_iter();
     locks.filter(|(_, start, _)| start == "128").collect()
+}
+
+#[cfg(target_os = "linux")]
+fn dms_row() -> Vec<(String, String, String)> {
+    vec![("READ".to_owned(), "128".to_owned(), "128".to_owned())]
 }
 
 #[cfg(target_os = "linux")]
@@ -12124,7 +12296,7 @@ fn a_join_keeps_its_lock_on_the_index_where_a_stepped_handle_drops_ahead_of_its_
     };
     let join = IntakeSpool::enter(&dir, dropping, |at: &Path| File::open(at), &File::sync_all)
         .expect("an open that joins the stepped handle");
-    let byte = vec![("READ".to_owned(), "128".to_owned(), "128".to_owned())];
+    let byte = dms_row();
     assert_eq!(
         seen.take(),
         Some((byte, (1, 1))),
@@ -12160,9 +12332,14 @@ fn a_public_join_keeps_the_descriptor_and_its_lock_behind_the_stepped_handles_dr
     stepped
         .append(&name, &arrival("c"))
         .expect("append behind the step");
+    let appended = log_length(&dir);
     let join = IntakeSpool::open(&dir).expect("an open that joins the stepped handle");
+    assert!(
+        appended > 0 && log_length(&dir) == appended,
+        "the log holds the append and keeps its length across the join, which runs no step"
+    );
     drop(stepped);
-    let byte = vec![("READ".to_owned(), "128".to_owned(), "128".to_owned())];
+    let byte = dms_row();
     assert_eq!(
         (dms_lock(&index), shared_index(&dir)),
         (byte, (1, 1)),

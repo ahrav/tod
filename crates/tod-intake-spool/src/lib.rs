@@ -328,7 +328,8 @@ impl IntakeSpool {
             ],
         )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
-        // Holding `_share` across `lay` keeps the share count for `path` above zero before `connect` opens it.
+        // Where `Share::take` answers `Some`, `_share` keeps the share count for `path` above zero across `lay`,
+        // including before `connect` opens the file.
         let _share = Share::take(&path);
         Self::lay(
             connect(&path)?,
@@ -510,8 +511,8 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
-                // Holding `_attempt` across `check_quiescent` keeps the share count for `path` above zero even if
-                // another handle drops its `Share`.
+                // Where `Share::take` answers `Some`, `_attempt` keeps the share count for `path` above zero from
+                // before `kept` or `joined` opens the kept connection until `admit` holds that connection's share.
                 let _attempt = Share::take(&path);
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
@@ -1289,6 +1290,8 @@ fn rewrite(
     ended.map_err(OpenError::engine(EMPTY))
 }
 
+/// `checksum` continues the sum `(first, second)` over each whole 8-byte pair of `bytes`, reading the pair's two
+/// 32-bit words in big-endian order when `big` is true and little-endian order otherwise.
 fn checksum((mut first, mut second): (u32, u32), bytes: &[u8], big: bool) -> (u32, u32) {
     for pair in bytes.as_chunks::<8>().0 {
         let word = |at: usize| {
