@@ -31,13 +31,12 @@ fn failed_building_waives_a_shell_exec_failure() {
         b"#!/bin/sh\necho >> \"$PATH/ran\"\n[ $# = 0 ] || shift 2\n\"$@\"\nexit 126\n";
     let sends_done: &[u8] =
         b"#!/bin/sh\necho >> \"$PATH/ran\"\necho 'tod-blob-fs-protocol done;'\nexit 126\n";
-    for (code, stub, runs) in [
-        (127, None, 3),
-        (126, None, 6),
-        (126, Some(runs_the_child), 9),
-        (126, Some(sends_done), 12),
+    for (code, child, stub, runs) in [
+        (127, false, None, 3),
+        (126, false, None, 6),
+        (126, true, Some(runs_the_child), 9),
+        (126, true, Some(sends_done), 12),
     ] {
-        let child = stub.is_some();
         if let Some(stub) = stub {
             fs::write(&sh, stub).unwrap();
         } else if code == 126 {
@@ -563,6 +562,13 @@ mod acceptance {
                     !self.frames(&[word], what).is_empty()
                 }
 
+                /// `after_first` returns true if `word` occurs in `frames` at or after the first occurrence of
+                /// `first`.
+                fn after_first(frames: &[&str], first: &str, word: &str) -> bool {
+                    let mut run = frames.iter().skip_while(|&&held| held != first);
+                    run.any(|&held| held == word)
+                }
+
                 fn finish(self, what: &str) {
                     let end = Instant::now() + self.deadline;
                     let late = "the child's pipe reaches its end within the deadline";
@@ -669,6 +675,16 @@ mod acceptance {
                 let pipe = drained(twice.into_bytes(), DEADLINE);
                 let held = pipe.frames(&["started", "done"], what);
                 assert_eq!(held, ["done", "started", "done"]);
+                for (held, complete) in [
+                    (&[][..], false),
+                    (&["started"][..], false),
+                    (&["done", "started"][..], false),
+                    (&["started", "done"][..], true),
+                    (&["done", "started", "done"][..], true),
+                ] {
+                    let after = Protocol::after_first(held, "started", "done");
+                    assert_eq!(after, complete, "{held:?}");
+                }
 
                 let mut malformed = b"x\xff\n".to_vec();
                 malformed.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
@@ -3808,6 +3824,7 @@ mod acceptance {
             /// After its assertions, the limited child calls `report(DONE)` to emit `{TOKEN} done;`. If the
             /// child succeeds but its pipe lacks `{TOKEN} done;`, the parent invokes `waived_arm!` with
             /// `failed-building`.
+            /// The parent counts a `{TOKEN} done;` only at or after the first `{TOKEN} started;`.
             #[test]
             fn a_failed_building_removes_its_files() {
                 const CASE: &str = "a_failed_building_removes_its_files";
@@ -3904,8 +3921,7 @@ mod acceptance {
                     let status = running.wait();
                     let frames = protocol.frames(&[STARTED, DONE], &running.what);
                     protocol.finish(&running.what);
-                    let mut run = frames.iter().skip_while(|&&word| word != STARTED);
-                    let framed = run.any(|&word| word == DONE);
+                    let framed = Protocol::after_first(&frames, STARTED, DONE);
                     (!frames.is_empty() || !matches!(status.code(), Some(126 | 127)))
                         .then_some((status, framed))
                 });

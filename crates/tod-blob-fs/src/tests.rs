@@ -524,12 +524,11 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
     let control = Path::new("/proc/sys/vm/compact_memory");
     assert!(control.exists(), "the host holds {}", control.display());
     let at = compartment(12);
-    let dir = fresh("the_first_put_answers_a_log_that_cannot_be_opened");
-    let root = dir.join("root");
-    made_store(&dir, &root, &[at]);
-    let made = created(&dir, &root, Durability::Full);
-    assert_eq!(made.put(at, b"w"), Ok(ContentHash::of(b"w")));
-    drop(made);
+    let (dir, root) = stored(
+        "the_first_put_answers_a_log_that_cannot_be_opened",
+        at,
+        b"w",
+    );
     let store = open(&root);
     assert_eq!(
         store.get(at, &ContentHash::of(b"w")),
@@ -554,8 +553,8 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
         .fault()
         .expect("a failed open of the log quarantines the handle");
     assert_eq!(
-        (fault.step, fault.code),
-        ("sync the compartment's log", 13),
+        (fault.step, fault.class, fault.code),
+        ("sync the compartment's log", crate::ErrorClass::Io, 13),
         "{fault}"
     );
     assert_eq!(
