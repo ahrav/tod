@@ -137,7 +137,7 @@ mod acceptance {
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
 
-            fn seed() -> u64 {
+            pub(super) fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
                     Err(std::env::VarError::NotPresent) => 0,
                     Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
@@ -4040,6 +4040,10 @@ mod acceptance {
                 !fields.is_empty() && fields != ["0", "0", "4294967295"]
             }
 
+            fn foreign(found: &fs::Metadata, own: u32) -> bool {
+                found.is_file() && found.uid() != own && found.mode() & 0o004 != 0
+            }
+
             fn refused<T: std::fmt::Debug>(answer: Result<T, PortError>, row: &str) {
                 let error = answer.expect_err(row);
                 assert_eq!(error.kind(), PortErrorKind::Refused, "{row}: {error}");
@@ -4054,32 +4058,46 @@ mod acceptance {
                 );
             }
 
-            fn mount(args: &[&std::ffi::OsStr]) {
-                let program = if args.len() == 1 { "umount" } else { "mount" };
-                let ran = Command::new(program)
-                    .args(args)
+            fn bind(target: &Path) {
+                let ran = Command::new("mount")
+                    .args(["--bind".as_ref(), OTHER.as_ref(), target.as_os_str()])
                     .status()
                     .expect("run mount");
-                assert!(ran.success(), "{program} {args:?}");
+                assert!(ran.success(), "mount --bind {OTHER} {target:?}");
+            }
+
+            fn unmount(target: &Path) {
+                let ran = Command::new("umount")
+                    .arg(target)
+                    .status()
+                    .expect("run umount");
+                assert!(ran.success(), "umount {target:?}");
             }
 
             fn child(case: &Path) {
-                let parent = std::env::var_os(PARENT);
+                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
+                    .expect("resolve the scratch root");
+                let resolved = fs::canonicalize(case).expect("resolve the case's directory");
                 assert!(
-                    mapped() && parent.is_some() && mount_namespace() != parent,
+                    resolved.starts_with(&base) && resolved != base,
+                    "refused handoff: the case's directory {} lies outside the scratch root {}",
+                    resolved.display(),
+                    base.display()
+                );
+                let (parent, own) = (std::env::var_os(PARENT), mount_namespace());
+                assert!(
+                    mapped() && parent.is_some() && own.is_some() && own != parent,
                     "refused handoff: the child runs in a mapped user namespace with a mount namespace of its own"
                 );
                 let (file_root, log_root) = (case.join("file"), case.join("log"));
                 let (file, log) = (file_of(&file_root), log_of(&log_root));
-                let bind =
-                    |target: &Path| mount(&["--bind".as_ref(), OTHER.as_ref(), target.as_os_str()]);
                 bind(&file);
                 let found = fs::symlink_metadata(&file).expect("read the bound file");
                 let own = fs::symlink_metadata(case)
                     .expect("read the case's directory")
                     .uid();
                 assert!(
-                    found.is_file() && found.uid() != own && found.mode() & 0o077 != 0,
+                    foreign(&found, own),
                     "the bound file is of another owner, with a group or other bit"
                 );
                 let store = FsBlobStore::open(&file_root).expect("open the store");
@@ -4101,7 +4119,7 @@ mod acceptance {
                 );
                 assert!(listing(&file_root) == before, "the root as found");
                 assert_eq!(store.fault(), None);
-                mount(&[file.as_os_str()]);
+                unmount(&file);
                 reads(&store, "behind the unmount the same handle reads");
                 bind(&log);
                 let store = FsBlobStore::open(&log_root).expect("open the store");
@@ -4115,7 +4133,7 @@ mod acceptance {
                     "put beside another owner's log",
                 );
                 assert!(listing(&log_root) == before, "the root as found");
-                mount(&[log.as_os_str()]);
+                unmount(&log);
                 reads(&store, "behind the unmount the same handle reads");
             }
 
@@ -4131,6 +4149,7 @@ mod acceptance {
 
             #[test]
             fn a_file_or_a_log_of_another_owner_is_refused() {
+                let seed = super::repeated_payload_stored_once::seed();
                 if let Some(case) = std::env::var_os(CHILD) {
                     child(Path::new(&case));
                     return;
@@ -4138,7 +4157,7 @@ mod acceptance {
                 let dir = Scratch::new(
                     Path::new(env!("CARGO_TARGET_TMPDIR")),
                     "another_owner",
-                    None,
+                    Some(seed),
                 );
                 let (file_root, log_root) = (stored(&dir, "file"), stored(&dir, "log"));
                 let log = log_of(&log_root);
@@ -4158,15 +4177,14 @@ mod acceptance {
                 let own = fs::symlink_metadata(&*dir)
                     .expect("read the case's directory")
                     .uid();
-                let another = fs::symlink_metadata(OTHER)
-                    .is_ok_and(|found| found.is_file() && found.uid() != own);
-                if probe && another {
+                let another = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
+                if let (true, Some(parent)) = (probe && another, mount_namespace()) {
                     let run = Command::new("unshare")
                         .args(NAMESPACE)
                         .arg(std::env::current_exe().expect("the test binary's path"))
                         .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
                         .env(CHILD, &*dir)
-                        .env(PARENT, mount_namespace().expect("read the mount namespace"))
+                        .env(PARENT, parent)
                         .stdin(Stdio::null())
                         .output()
                         .expect("run the child");

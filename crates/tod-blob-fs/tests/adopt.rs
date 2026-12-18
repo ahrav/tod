@@ -718,8 +718,20 @@ mod adopt {
     #[test]
     fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
         use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::AtomicUsize;
         const LINKED: &str = "refuse a linked compartment's file";
         const PAYLOAD: &[u8] = b"the adopted payload";
+        let counted = |file: &Path, statements: &Arc<AtomicUsize>| {
+            let mut caller = engine_open(file);
+            let seen = Arc::clone(statements);
+            caller
+                .authorizer(Some(move |_: AuthContext<'_>| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+            caller
+        };
         let rows = [
             ("alias.db", false),
             ("alias.db", true),
@@ -741,10 +753,16 @@ mod adopt {
                 crate::scratch::listing(&root),
                 crate::scratch::listing(&outside),
             );
+            let statements = Arc::new(AtomicUsize::new(0));
             assert_eq!(
-                store.adopt(at, engine_open(&file)),
+                store.adopt(at, counted(&file, &statements)),
                 Err(OpenError::Unsupported { check: LINKED }),
                 "{name}, outside the root: {far}"
+            );
+            assert_eq!(
+                statements.load(Ordering::SeqCst),
+                0,
+                "{name}, outside the root: {far}: the refusal comes ahead of the admission's first statement"
             );
             assert!(
                 (
@@ -755,8 +773,12 @@ mod adopt {
             );
             fs::remove_file(&second).expect("remove the second name");
             store
-                .adopt(at, engine_open(&file))
+                .adopt(at, counted(&file, &statements))
                 .expect("the file of one name is adopted");
+            assert!(
+                statements.load(Ordering::SeqCst) > 0,
+                "the authorizer sees the admission's statements"
+            );
             assert_eq!(
                 store.get(at, &ContentHash::of(PAYLOAD)),
                 Ok(Some(PAYLOAD.to_vec()))
@@ -781,6 +803,35 @@ mod adopt {
             fs::symlink_metadata(&file).expect("read the file").nlink(),
             1
         );
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Ok(Some(PAYLOAD.to_vec()))
+        );
+        drop(store);
+        dir.finish();
+        let at = compartment(311);
+        let (dir, root) = stored("adopt_refuses_a_link_at_the_compartments_name", at, PAYLOAD);
+        let file = file_of(&root, at);
+        let caller = engine_open(&file);
+        let moved = dir.made_file(dir.join("moved.db"));
+        fs::rename(&file, &moved).expect("move the file aside");
+        std::os::unix::fs::symlink(&moved, &file).expect("link the compartment's name to it");
+        let store = open(&root);
+        let before = crate::scratch::listing(&root);
+        assert_eq!(
+            store.adopt(at, caller),
+            Err(OpenError::NotRegularFile),
+            "a link at the compartment's name"
+        );
+        assert!(
+            crate::scratch::listing(&root) == before,
+            "the root as found"
+        );
+        fs::remove_file(&file).expect("remove the link");
+        fs::rename(&moved, &file).expect("put the file back");
+        store
+            .adopt(at, engine_open(&file))
+            .expect("the file at its name is adopted");
         assert_eq!(
             store.get(at, &ContentHash::of(PAYLOAD)),
             Ok(Some(PAYLOAD.to_vec()))

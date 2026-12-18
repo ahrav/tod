@@ -273,9 +273,12 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
-    /// With `Durability::Full` and `entry.synced` unset, `sync_log` syncs the log descriptor after the preceding step succeeds.
+    /// Under `Durability::Full`, if `entry.synced` is false, `write` calls `sync_log` on the log descriptor
+    /// after the preceding step succeeds; `new` sets `sync_log` to `File::sync_all`.
     sync_log: fn(&File) -> std::io::Result<()>,
-    /// `remove` unlinks the private name.
+    /// `remove_private_name` calls `remove` for the builder's own private name in `build` and for each
+    /// leftover in `sweep_or_refuse`; `new` installs a `remove` callback that forwards its path to
+    /// `std::fs::remove_file`.
     remove: fn(&std::path::Path) -> std::io::Result<()>,
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.

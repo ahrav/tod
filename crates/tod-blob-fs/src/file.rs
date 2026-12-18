@@ -16,6 +16,7 @@ use tod_core::records::CompartmentId;
 
 use crate::build::private;
 use crate::root::OWNER_FILE;
+use crate::write::SMALLEST_FRAME;
 use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
@@ -52,6 +53,7 @@ const LOG_LENGTH: &str = "check the log's length";
 pub(crate) const LINKED_ENGINE: &str = "refuse a linked engine file";
 /// `MAX_FRAMES` in `crates/tod-store-sqlite/src/lib.rs` uses the same bound.
 pub(crate) const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
+pub(crate) const LOG_HEADER: u64 = 32;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -196,23 +198,23 @@ impl FsBlobStore {
                     linked |= second_name(&found);
                     journal |= suffix == "-journal";
                     if suffix == "-wal" {
-                        log = Some((found.uid(), found.len()));
+                        log = Some(found.clone());
                     }
                     if found.len() == 0 && bits & 0o777 != OWNER_FILE {
                         masked.push((sidecar(&path, suffix), found));
                     } else {
-                        let unread = suffix == "-wal" && found.len() > 0 && bits & 0o400 == 0;
-                        protected |= bits & 0o200 == 0 || unread;
+                        protected |= bits & 0o200 == 0;
                     }
                 }
             }
-            owned(&file, log.map(|(owner, _)| owner))?;
+            owned(&file, log.as_ref())?;
             if mode & 0o077 != 0 {
                 return Err(OpenError::ModeBits);
             }
             self.bound.length(file.len())?;
-            if log.is_some_and(|(_, len)| len.saturating_sub(32) / 536 > MAX_FRAMES) {
-                return Err(OpenError::unsupported(LOG_LENGTH));
+            if let Some(log) = &log {
+                bounded(log)?;
+                protected |= log.len() > 0 && log.mode() & 0o400 == 0;
             }
             if journal {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
@@ -223,7 +225,7 @@ impl FsBlobStore {
             if linked {
                 return Err(OpenError::unsupported(LINKED_ENGINE));
             }
-            self.alone(&path, &file)?;
+            self.sweep_or_refuse(&path, &file)?;
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
@@ -299,9 +301,12 @@ impl FsBlobStore {
         if adopted {
             let path = self.path(compartment);
             let file = fs::symlink_metadata(&path).map_err(OpenError::io(METADATA))?;
+            if !file.is_file() {
+                return Err(OpenError::NotRegularFile);
+            }
             owned(&file, None)?;
             self.bound.length(file.len())?;
-            self.alone(&path, &file)?;
+            self.sweep_or_refuse(&path, &file)?;
         }
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
@@ -392,8 +397,8 @@ impl FsBlobStore {
         )
     }
 
-    /// `alone` admits `file` where each name beside `path` is a `private` name in the root, and unlinks those names.
-    pub(crate) fn alone(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
+    /// `sweep_or_refuse` admits `file` where each name beside `path` is a `private` name in the root, and unlinks those names.
+    pub(crate) fn sweep_or_refuse(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
         if !second_name(file) {
             return Ok(());
         }
@@ -403,7 +408,7 @@ impl FsBlobStore {
             if !private(&entry.file_name()) {
                 continue;
             }
-            match fs::symlink_metadata(entry.path()) {
+            match entry.metadata() {
                 Ok(found) if (found.dev(), found.ino()) == (file.dev(), file.ino()) => {
                     leftovers.push(entry.path());
                 }
@@ -423,12 +428,8 @@ impl FsBlobStore {
             return Err(OpenError::unsupported(LINKED));
         }
         for leftover in leftovers {
-            match (self.remove)(&leftover) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(OpenError::io(SWEEP)(error));
-                }
-                _ => {}
-            }
+            self.remove_private_name(&leftover)
+                .map_err(OpenError::io(SWEEP))?;
         }
         Ok(())
     }
@@ -602,12 +603,26 @@ pub(crate) fn second_name(found: &Metadata) -> bool {
     found.nlink() > 1
 }
 
-fn owned(file: &Metadata, log: Option<u32>) -> Result<(), OpenError> {
-    let (read, _) = std::io::pipe().map_err(OpenError::io(USER))?;
-    let read = File::from(OwnedFd::from(read));
-    let user = read.metadata().map_err(OpenError::io(USER))?.uid();
-    if file.uid() != user || log.is_some_and(|log| log != user) {
+fn owned(file: &Metadata, log: Option<&Metadata>) -> Result<(), OpenError> {
+    let user = run_user().map_err(OpenError::io(USER))?;
+    if file.uid() != user || log.is_some_and(|log| log.uid() != user) {
         return Err(OpenError::unsupported(OWNER));
+    }
+    Ok(())
+}
+
+/// A new pipe's owner is the user under which this process creates files.
+fn run_user() -> std::io::Result<u32> {
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+/// `bounded` returns `OpenError::unsupported(LOG_LENGTH)` when the log holds more than `MAX_FRAMES` whole
+/// frames after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its
+/// 24-byte header, so the count is at least the engine's.
+fn bounded(log: &Metadata) -> Result<(), OpenError> {
+    if log.len().saturating_sub(LOG_HEADER) / SMALLEST_FRAME > MAX_FRAMES {
+        return Err(OpenError::unsupported(LOG_LENGTH));
     }
     Ok(())
 }
