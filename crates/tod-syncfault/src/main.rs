@@ -6,6 +6,7 @@ mod pass;
 mod price;
 mod race;
 mod root;
+mod serve;
 mod setup;
 mod sweep;
 mod work;
@@ -81,6 +82,8 @@ fn main() -> ExitCode {
         ["order", rest @ ..] => order::run(rest),
         ["pass", rest @ ..] => pass::run(rest),
         ["setup", rest @ ..] => setup::run(rest),
+        ["serve", rest @ ..] => serve::serve(rest),
+        ["feed", rest @ ..] => serve::feed(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
