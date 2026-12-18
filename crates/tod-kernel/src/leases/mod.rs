@@ -15,8 +15,7 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
-/// `restart_alert` uses the token from the grant that brought `grants_since_step` to `RESTART_BOUND`. For a stand
-/// at the bound, `claim` writes a single alert and `status` lists that same alert.
+/// The alert token is the fencing token minus the grants above `RESTART_BOUND`, floored at zero.
 pub(crate) fn restart_alert(task: &Task) -> Alert {
     let excess = task.grants_since_step.saturating_sub(RESTART_BOUND);
     let token = task.fencing_token.get().checked_sub(u64::from(excess));
@@ -121,13 +120,6 @@ impl Kernel {
         })?
     }
 
-    /// The refusal of `held` at the bound, whose commit starts from `unpaused`, the check of the store's row.
-    /// For a stand (one task at one fencing token), a refusal that finds the note absent puts the restart alert's
-    /// text into the task's compartment and commits the alert's note, expected absent, under a check of the
-    /// task's version, so a step that commits inside the call conflicts the note's commit and the next attempt
-    /// reads the count the step set. Finding an existing note ends the refusal before commit. A failed blob put
-    /// or note lookup is
-    /// `Unavailable`, and an id past the id range `OutOfRange`.
     fn refuse_at_restart_bound(
         &self,
         unpaused: Transaction,

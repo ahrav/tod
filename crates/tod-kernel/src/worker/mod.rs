@@ -1,8 +1,3 @@
-//! The caller steps `Worker` one pass at a time for one untrusted run. Each pass seeks work, follows the wake
-//! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the
-//! run under the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's
-//! clock at its top.
-
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
