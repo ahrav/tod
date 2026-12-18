@@ -4099,6 +4099,8 @@ mod acceptance {
         use tod_core::ports::record_store::InMemoryRecordStore;
         use tod_core::records::{TraceEntry, TraceId};
 
+        type Plant = (TraceLabel, TraceLabel, bool);
+
         const INPUT_COMMIT: u64 = 2;
         const REQUEST_COMMIT: u64 = 3;
         const OUTPUT_COMMIT: u64 = 4;
@@ -4219,15 +4221,8 @@ mod acceptance {
                 0 => run_entry_id(run, TraceLabel::Checkpoint, 0),
                 _ => run_entry_id(run, TraceLabel::Input, at - 1),
             };
-            let spend = world.spend().expect("the dead turn's spend row");
-            let ids: Vec<_> = spend
-                .holds
-                .iter()
-                .map(|hold| hold.correlation.to_bytes())
-                .collect();
             let rule = "the hold's id is the entry the turn stands behind";
-            assert_eq!(ids, [anchor.to_bytes()], "{name}: {rule}");
-            let conflict = planted.is_some() && applied >= OUTPUT_COMMIT;
+            assert_eq!(hold_ids(&world), [anchor.to_bytes()], "{name}: {rule}");
             if let Some((slot, label)) = planted {
                 let request = entry_at(&world, run_entry_id(run, TraceLabel::Request, at));
                 let mut entry = request.expect("the dead turn's request entry");
@@ -4252,18 +4247,18 @@ mod acceptance {
                 fresh.store.fail_get_of(Key::Spend(scope), fault);
             }
             world.at(world.expiry(task) + 1);
+            let before = world.rig.row(&Key::Spend(scope));
             fresh.start();
             let failed = fresh.store.ran().read_faults;
             assert_eq!(failed, usize::from(read_fails), "{name}: the failed reads");
-            let left = if conflict {
-                (vec![hold], paid)
-            } else {
-                (vec![], paid + charge)
-            };
+            if read_fails {
+                let rule = "a waking pass whose read failed leaves the row";
+                assert_eq!(world.rig.row(&Key::Spend(scope)), before, "{name}: {rule}");
+            }
             let want = if read_fails {
                 (vec![hold], paid)
             } else {
-                left.clone()
+                (vec![], paid + charge)
             };
             let row = spend_row(observer, scope);
             assert_eq!(row, want, "{name}: the row behind the fresh waking pass");
@@ -4277,7 +4272,7 @@ mod acceptance {
             let own = runs.iter().map(|entry| entry.run).find(|&own| own != run);
             let own = own.expect("the fresh run");
             let cost = cost_at(&world, own, TraceLabel::Output, 0).expect("the fresh output");
-            let want = (left.0, left.1 + cost);
+            let want = (vec![], paid + charge + cost);
             let row = spend_row(observer, scope);
             assert_eq!(row, want, "{name}: the row behind the fresh run's finish");
         }
@@ -4314,7 +4309,6 @@ mod acceptance {
             let seed = tod_seed();
             let fault = Some((TraceLabel::Fault, TraceLabel::Fault));
             let late = Some((TraceLabel::LateOutput, TraceLabel::LateOutput));
-            let mislabeled = Some((TraceLabel::LateOutput, TraceLabel::Fault));
             let legs = [
                 ("kill 1", 1, 0, false, None),
                 ("kill 2", 2, 0, false, None),
@@ -4327,13 +4321,111 @@ mod acceptance {
                 ("kill 1, read failed", 1, 0, true, None),
                 ("kill 3, fault", 3, 0, false, fault),
                 ("kill 3, late output", 3, 0, false, late),
-                ("kill 4, a second outcome", 4, 0, false, fault),
-                ("kill 4, a mislabeled outcome", 4, 0, false, mislabeled),
             ];
             for leg in legs {
                 killed_turn_leg(seed, leg);
             }
             two_left_holds_leg(seed);
+            use TraceLabel::{Fault, LateOutput, Request};
+            let standing: [(&str, u64, &[Plant], bool); 8] = [
+                (
+                    "kill 4, a second outcome",
+                    4,
+                    &[(Fault, Fault, false)],
+                    false,
+                ),
+                (
+                    "kill 4, a mislabeled outcome",
+                    4,
+                    &[(LateOutput, Fault, false)],
+                    false,
+                ),
+                (
+                    "kill 3, a lone mislabeled outcome",
+                    3,
+                    &[(LateOutput, Fault, false)],
+                    false,
+                ),
+                (
+                    "kill 3, a fault and a late output",
+                    3,
+                    &[(Fault, Fault, false), (LateOutput, LateOutput, false)],
+                    false,
+                ),
+                (
+                    "kill 3, a fault of another scope",
+                    3,
+                    &[(Fault, Fault, true)],
+                    false,
+                ),
+                (
+                    "kill 4, a request of another scope",
+                    4,
+                    &[(Request, Request, true)],
+                    false,
+                ),
+                (
+                    "kill 3, a request of another scope",
+                    3,
+                    &[(Request, Request, true)],
+                    false,
+                ),
+                ("kill 3, a doubled hold", 3, &[], true),
+            ];
+            for leg in standing {
+                standing_hold_leg(seed, leg);
+            }
+        }
+
+        fn standing_hold_leg(
+            seed: u64,
+            (name, applied, plants, doubled): (&str, u64, &[Plant], bool),
+        ) {
+            let label = format!("a_killed_turns_hold_is_settled_at_its_tasks_next_wake/{name}");
+            let mut draws = Stream::new(seed, &label);
+            let policy = priced(&mut draws);
+            let calls = [drawn_bytes(&mut draws, 1, 40)];
+            let world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("standing");
+            let key = Key::Spend(world.rig.scope);
+            let mut first = calling_hand(&world, seed, &policy, &calls);
+            first.start();
+            assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
+            killed_call(&mut first, applied);
+            let run = entries_of(&world, task, TraceLabel::Checkpoint)[0].run;
+            let request = entry_at(&world, run_entry_id(run, TraceLabel::Request, 0));
+            let request = request.expect("the dead turn's request entry");
+            let elsewhere = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
+            for &(slot, kind, moved) in plants {
+                let mut entry = request.clone();
+                entry.id = run_entry_id(run, slot, 0);
+                entry.kind = kind.kind();
+                if moved {
+                    entry.scope = elsewhere;
+                }
+                world.rig.put(Record::TraceEntry(entry));
+            }
+            if doubled {
+                let mut spend = world.spend().expect("the dead turn's spend row");
+                spend.holds.push(spend.holds[0].clone());
+                world.rig.put(Record::Spend(spend));
+            }
+            let before = world.rig.row(&key);
+            assert_eq!(
+                hold_ids(&world).len(),
+                1 + usize::from(doubled),
+                "{name}: the holds"
+            );
+            world.at(world.expiry(task) + 1);
+            let mut fresh = calling_hand(&world, seed, &policy, &[]);
+            fresh.start();
+            let rule = "the row stands behind the fresh waking pass";
+            assert_eq!(world.rig.row(&key), before, "{name}: {rule}");
+            assert_eq!(turn(fresh.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
+            let rule = "the row stands behind the fresh run's finish";
+            assert_eq!(world.rig.row(&key), before, "{name}: {rule}");
         }
 
         #[test]
@@ -4423,12 +4515,11 @@ mod acceptance {
                 }
                 let refused = turn(hand.did(), RequestKind::ModelCall).refused;
                 assert_eq!(refused, None, "{name}: turn {position} returns an outcome");
-                let mut ends = [TraceLabel::Output, TraceLabel::Fault].into_iter();
-                let cost = ends.find_map(|end| cost_at(&world, run, end, position));
-                let cost = cost.expect("an outcome entry");
-                if position == at
-                    && let Some(fault) = fault
-                {
+                let armed = fault.filter(|_| position == at);
+                let end = armed.map_or(TraceLabel::Output, |_| TraceLabel::Fault);
+                let cost = cost_at(&world, run, end, position);
+                let cost = cost.expect("the outcome entry of the leg's call");
+                if let Some(fault) = armed {
                     let output = cost_at(&world, run, TraceLabel::Output, position);
                     assert_eq!(output, None, "{name}: the armed fault met the call");
                     let free = fault == ModelFault::Throttled;
@@ -4510,7 +4601,10 @@ mod acceptance {
             let label = "a_turn_whose_settle_failed_leaves_no_hold_behind_the_finish/reservation";
             let mut draws = Stream::new(seed, label);
             let policy = priced(&mut draws);
-            let calls = [drawn_bytes(&mut draws, 1, 40)];
+            let calls = [
+                drawn_bytes(&mut draws, 1, 40),
+                drawn_bytes(&mut draws, 1, 40),
+            ];
             let world = World::new();
             world.set_cap(ROOMY);
             let task = world.task("reserved");
@@ -4527,20 +4621,31 @@ mod acceptance {
             let attempts = hand.store.commit_attempts();
             let rule = "the reservation's reply was lost and the turn committed nothing more";
             assert_eq!(attempts[from..], [Err(CommitError::Unavailable)], "{rule}");
-            let spend = world.spend().expect("the reservation's spend row");
-            let ids: Vec<_> = spend
-                .holds
-                .iter()
-                .map(|hold| hold.correlation.to_bytes())
-                .collect();
             let anchor = run_entry_id(run, TraceLabel::Checkpoint, 0).to_bytes();
-            assert_eq!(ids, [anchor], "one hold stands, under the turn's id");
-            assert!(stand_in.calls().is_empty(), "the turn sent nothing");
+            assert_eq!(
+                hold_ids(&world),
+                [anchor],
+                "one hold stands, under the turn's id"
+            );
+            let (held, _) = spend_row(observer, scope);
+            world.set_cap(held[0]);
+            let refused = turn(hand.did(), RequestKind::ModelCall).refused;
+            let denied = Some(KernelError::Denied(DenialKind::Budget));
+            let rule = "the second reservation at the position, under a minted id, is refused";
+            assert_eq!(refused, denied, "{rule}");
+            assert_eq!(hold_ids(&world), [anchor], "the first hold alone stands");
+            assert!(stand_in.calls().is_empty(), "neither turn sent");
             let inputs = entries_of(&world, task, TraceLabel::Input);
-            assert!(inputs.is_empty(), "the turn wrote no input");
+            assert!(inputs.is_empty(), "neither turn wrote an input");
             assert_eq!(hand.did(), PassKind::Ended(EndCause::Finished));
             let rule = "the finishing step releases the hold at nothing";
             assert_eq!(spend_row(observer, scope), (vec![], 0), "{rule}");
+        }
+
+        fn hold_ids(world: &World) -> Vec<[u8; 16]> {
+            let spend = world.spend().expect("a spend row");
+            let ids = spend.holds.iter().map(|hold| hold.correlation.to_bytes());
+            ids.collect()
         }
 
         fn others_leg(seed: u64) {
@@ -4548,7 +4653,7 @@ mod acceptance {
                 Stream::new(seed, "a_waking_pass_leaves_the_holds_of_other_turns/others");
             let policy = priced(&mut draws);
             let calls = [drawn_bytes(&mut draws, 1, 40)];
-            let amounts: [u64; 5] = std::array::from_fn(|_| draws.between(1, 1 << 20));
+            let amounts: [u64; 7] = std::array::from_fn(|_| draws.between(1, 1 << 20));
             let world = World::new();
             world.set_cap(ROOMY);
             let (first, second) = (world.task("first"), world.task("second"));
@@ -4556,19 +4661,22 @@ mod acceptance {
             let lease = caller.claim(first).unwrap();
             let named = |id: TraceId| id.to_string().parse::<CorrelationId>().unwrap();
             let bound = |task| named(world.rig.entry(task, "bind", &[]).id);
-            let mislabeled = |label: TraceLabel, anchor: TraceLabel| {
-                let mut entry = world.rig.entry(first, "bind", &[]);
-                entry.id = run_entry_id(entry.run, anchor, 0);
+            let mislabeled = |task, (slot, position): (TraceLabel, u64), label: TraceLabel| {
+                let mut entry = world.rig.entry(task, "bind", &[]);
+                entry.id = run_entry_id(entry.run, slot, position);
                 entry.kind = label.kind();
                 world.rig.put(Record::TraceEntry(entry.clone()));
                 named(entry.id)
             };
+            let (checkpoint, input) = ((TraceLabel::Checkpoint, 0), (TraceLabel::Input, 0));
             let kept = [
                 world.rig.correlation(),
                 bound(first),
                 bound(second),
-                mislabeled(TraceLabel::Output, TraceLabel::Checkpoint),
-                mislabeled(TraceLabel::Checkpoint, TraceLabel::Input),
+                mislabeled(first, checkpoint, TraceLabel::Output),
+                mislabeled(first, input, TraceLabel::Checkpoint),
+                mislabeled(first, (TraceLabel::Input, 1), TraceLabel::Output),
+                mislabeled(second, checkpoint, TraceLabel::Input),
             ];
             for (id, amount) in kept.into_iter().zip(amounts) {
                 let amount = Cost::from_billionths(amount);
@@ -4584,10 +4692,10 @@ mod acceptance {
                 (spend.holds, spend.settled.billionths())
             };
             let all = held();
-            assert_eq!(all.0[..5], reserved, "the caller's holds stand first");
+            assert_eq!(all.0[..7], reserved, "the caller's holds stand first");
             assert_eq!(
                 (all.0.len(), all.1),
-                (6, 0),
+                (8, 0),
                 "the dead turn's hold stands behind them"
             );
             let (ends, later) = (world.expiry(first), world.expiry(second));
@@ -4626,6 +4734,7 @@ mod acceptance {
             wakes_and_dies(&world, seed, &policy, &calls);
             let held = spend_row(observer, scope);
             assert_eq!((held.0.len(), held.1), (1, 0), "the later holder's hold");
+            let before = world.rig.row(&Key::Spend(scope));
             let fault = PortErrorKind::Unavailable;
             stale.store.fail_get_of(Key::Task(task), fault);
             let pass = stale.worker.pass();
@@ -4638,7 +4747,7 @@ mod acceptance {
                 "the stale wake runs nothing"
             );
             let rule = "a waking pass under the lease that was taken over settles nothing";
-            assert_eq!(spend_row(observer, scope), held, "{rule}");
+            assert_eq!(world.rig.row(&Key::Spend(scope)), before, "{rule}");
         }
 
         fn taken_inside_leg(seed: u64, hooked: TraceLabel) {

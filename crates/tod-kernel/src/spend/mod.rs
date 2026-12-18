@@ -13,6 +13,15 @@ use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
 
+fn repeats_an_id(holds: &[Hold]) -> bool {
+    let mut ids: Vec<_> = holds
+        .iter()
+        .map(|hold| hold.correlation.to_bytes())
+        .collect();
+    ids.sort_unstable();
+    ids.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 impl Kernel {
     /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
@@ -178,6 +187,9 @@ impl Kernel {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
+            if fence.is_some() && repeats_an_id(&row.holds) {
+                return Err(KernelError::Contended);
+            }
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),

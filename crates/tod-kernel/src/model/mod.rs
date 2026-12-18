@@ -281,14 +281,17 @@ impl Kernel {
             let id = recast(hold.correlation.to_bytes(), TraceId::mint);
             let (run, positions) = match self.load::<TraceEntry>(&Key::TraceEntry(id))? {
                 Some((entry, _)) if entry.task != task.id => continue,
-                Some((entry, _)) if entry.kind == TraceLabel::Checkpoint.kind() => {
+                Some((entry, _)) if entry.kind.as_str() == TraceLabel::Checkpoint.as_str() => {
                     (entry.run, 0..=0)
                 }
-                Some((entry, _)) if entry.kind == TraceLabel::Input.kind() => {
+                Some((entry, _)) if entry.kind.as_str() == TraceLabel::Input.as_str() => {
                     (entry.run, 1..=MOST_PARTS as u64)
                 }
                 _ => continue,
             };
+            if id.to_bytes()[..6] != run.to_bytes()[..6] {
+                continue;
+            }
             let Some(position) = positions.into_iter().find(|&at| behind(run, at) == id) else {
                 continue;
             };
@@ -307,19 +310,29 @@ impl Kernel {
     ) -> Result<Cost, KernelError> {
         let turn_entry =
             |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
-        match turn_entry(TraceLabel::Request)? {
-            Some(request) if request.scope == task.scope => {}
-            _ => return Ok(NOTHING),
-        }
-        let mut outcomes = Vec::with_capacity(OUTCOMES.len());
+        let Some(request) = turn_entry(TraceLabel::Request)? else {
+            return Ok(NOTHING);
+        };
+        let placed = |entry: &TraceEntry| {
+            (entry.scope, entry.compartment) == (request.scope, request.compartment)
+        };
+        let (mut outcome, mut conflict) = (None, false);
         for label in OUTCOMES {
-            outcomes.extend(turn_entry(label)?);
+            if let Some(entry) = turn_entry(label)? {
+                conflict |= outcome.is_some() || !placed(&entry);
+                outcome = Some(entry.cost);
+            }
         }
-        match &outcomes[..] {
-            [] => Ok(hold),
-            [outcome] => Ok(outcome.cost),
-            _ => Err(KernelError::Contended),
+        if conflict {
+            return Err(KernelError::Contended);
         }
+        if request.scope != task.scope {
+            return match turn_entry(TraceLabel::Input)? {
+                Some(input) if placed(&input) => Ok(NOTHING),
+                _ => Err(KernelError::Contended),
+            };
+        }
+        Ok(outcome.unwrap_or(hold))
     }
 
     fn turn(

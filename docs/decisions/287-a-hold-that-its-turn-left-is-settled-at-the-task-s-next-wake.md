@@ -50,24 +50,32 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
 
   | The turn's entries at its position | The charge |
   |---|---|
-  | no request entry, or a request entry of another scope | nothing: no call was sent under this row's hold |
-  | a request entry and one output, fault or late-output entry | the `cost` that entry stores: the answer's cost, or the fault's charge |
-  | a request entry and none of the three | the hold's amount: the call may have been billed |
+  | no request entry | nothing: the turn sent nothing |
+  | a request entry of another scope, beside an input entry of the same scope and compartment | nothing: no call was sent under this row's hold |
+  | a request entry of the row's scope and one output, fault or late-output entry of its scope and compartment | the `cost` that entry stores: the answer's cost, or the fault's charge |
+  | a request entry of the row's scope and none of the three | the hold's amount: the call may have been billed |
 
   A turn's entries carry the scope whose row took its hold: the turn reserves in the scope of its task snapshot,
-  and each of its commits checks the task row's version, so a task that moved ends the turn `Contended`. A
-  request entry of another scope is therefore the entry of a turn that reserved in another row, and this row's
-  hold sent nothing. A position that holds more than one of the three outcome entries ends the pass there with
-  `Contended`, as it ends the turn's own walk of its history. A row at one of the turn's ids that names another
-  task, another run or another label ends the pass there with `WrongTask`, as it ends the turn's own walk. At
-  either end that hold stays, and so does every hold behind it in the row, until the row is gone. The model
-  path's own writes never put such rows, since each derives its id from its run, its label and its position. A
-  host's `record_trace` or `record_model_request` puts an entry at a minted id under `Expect::Absent`, which lands
-  on a turn's vacant id only where the host's clock reads the run's millisecond and its entropy draw holds that
-  id's 80 digest bits, and a store write can put any row. The first read, at the hold's bytes, is no such case:
-  an entry of another task there means a hold of another task's turn, which the pass leaves. A hold that another
-  writer removed between the pass's read and its settle posts nothing. The first failed read or settle, a settle
-  that the fence refuses among them, ends the pass with its earlier settles standing and returns the error.
+  and its reservation plan refuses a task found outside that scope or compartment with `Contended`; every entry of
+  the turn takes its scope and compartment from that one snapshot, and its input and request commits check the
+  task row's version. A coherent request entry of another scope is therefore the entry of a turn that reserved in
+  another row, and this row's hold sent nothing. The pass refuses with `Contended`, and so ends there, a position
+  whose outcome entries number more than one or name another scope or compartment than its request entry, and a
+  request entry of another scope whose input entry names another placement; the turn's own walk of its history
+  refuses an output beside a fault or a late output and reads neither id where no output stands, so the pass alone
+  refuses a fault beside a late output. The pass's settle refuses a spend row that holds two holds under one id
+  with `Contended`, ahead of any write, since one charge would then be posted for each copy. A row at one of the
+  turn's ids that names another task, another run or another label ends the pass there with `WrongTask`, as it
+  ends the turn's own walk. At each such end that hold stays, and so does every hold behind it in the row, until
+  the row is gone. The model path's own writes never put such rows, since each derives its id from its run, its
+  label and its position, and `Spend::admit` refuses an id that stands. A host's `record_trace` or
+  `record_model_request` puts an entry at a minted id under `Expect::Absent`, which lands on a turn's vacant id
+  only where the host's clock reads the run's millisecond and its entropy draw holds that id's 80 digest bits,
+  and a store write can put any row. Matching placements show that the rows read agree, and nothing on who wrote
+  them. The first read, at the hold's bytes, is no such case: an entry of another task there means a hold of
+  another task's turn, which the pass leaves. A hold that another writer removed between the pass's read and its
+  settle posts nothing. The first failed read or settle, a settle that the fence refuses among them, ends the pass
+  with its earlier settles standing and returns the error.
 - **The fence.** The pass's settle is the plan of `settle_spend` with one guard added, the fence of the caller's
   lease: the crate-private settle takes an optional lease, and `settle_spend` and a turn's settle of its own hold
   pass none and stay unfenced. The holder of the task's newest lease may sort a turn it did not make, and no one
@@ -79,33 +87,36 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   it settles nothing of the later holder's turn. Without the fence it could: a worker whose renewal answers
   `Unavailable` or `Contended` goes on into its waking pass under the lease it has, and `wake_context` checks no
   lease. A turn under an older token that had committed its request entry may still send and write its outcome.
-  The pass posts the hold's amount for it; that turn's own late settle then finds no hold, posts nothing and
-  reports the hold's amount as its charge, as decision 80 has it for a hold that another writer removed. By the
-  decision panel's ruling of 16 December (3 of 3), which the published body of issue 287 holds, a turn answered
-  after a takeover is charged its hold's amount; limit 2 states what that costs.
+  Where the pass reads the turn's entries before its outcome entry commits and the pass's settle lands first, the
+  pass posts the hold's amount for it; that turn's own late settle then finds no hold, posts nothing and reports
+  the hold's amount as its charge, as decision 80 has it for a hold that another writer removed. By the decision
+  panel's ruling of 16 December (3 of 3), which the published body of issue 287 holds, a turn answered after a
+  takeover is charged so; limit 2 states when and what that costs.
 - **Where the worker runs the pass.** At two points, and the pass's error is dropped at both: a pass that fails
   leaves the hold for the next one, and while the worker's store handle stays usable neither a wake nor a finish
   gains a way to fail (limit 9 names the handle that a damaged row quarantines). The pass guards nothing: a hold
   that it does not settle still counts, and the cap is judged at each reservation. A settle below its hold frees
   room, and limit 5 names a charge above the hold, which raises the row's sum. In the waking pass that prepares a
-  run, once
-  a wake, behind `reconcile_task` and `wake_context` and ahead of the mints of the submit's id and of the run id,
-  with the worker's lease and the task row that `wake_context` returned, so ahead of the run's first reservation;
-  the waking pass reads the task row no more often than before. And ahead of each finishing step: the relay,
-  behind its checks of the step's waits and ahead of the step's verb, reads the task row under the lease's token
-  and runs the pass with that lease where the read answers. A step that parks or continues runs no pass, and
+  run, once a wake, behind `reconcile_task` and `wake_context` and ahead of the mints of the submit's id and of the
+  run id, with the worker's lease and the task row that `wake_context` returned, so ahead of the run's first
+  reservation; the waking pass reads the task row no more often than before. And ahead of each finishing step: the
+  relay, behind its checks of the step's waits and ahead of the step's verb, reads the task row under the lease's
+  token and runs the pass with that lease where the read answers. A step that parks or continues runs no pass, and
   neither does a seeking pass or the take-in. The worker makes one request of a run at a time and holds no run in
   a waking pass, so no turn under the worker's own token is under way at either point. The wake serves a kill: the
   next holder settles what the dead turn left before its own first reservation. The finishing step serves a
   settle that the store refused inside a run that then ends, which has no later wake.
 - **What it costs.** A waking pass makes one key read more, of the spend row, and one key read for each hold of
-  the row. A finishing step makes those and one read of the task row. A left hold of the task costs one digest for
-  each position up to its turn's and, for a settle whose plan meets no conflict (each `Conflict` plans again, up
-  to eight plans), one commit and two further key reads where no request entry of the row's scope stands, or five
-  where one does: the request entry, the three outcome entries and the spend row of the settle's plan. A position
-  with more than one outcome entry ends the pass after four further reads and no commit. A hold whose bytes name
-  an input entry of the task and fit no position costs 61,676 digests at each pass; a hold under an entry of the
-  task of another label costs none. The count of holds in a row is the
+  the row that it visits before it ends. A finishing step makes those and one read of the task row; where that
+  read meets a token other than the lease's it makes a guard-only commit attempt and runs no pass. A visited left
+  hold of the task costs one digest for each position up to its turn's and, for a settle whose first plan still
+  finds the hold (each `Conflict` plans again, up to eight plans), one commit and two further key reads where no
+  request entry stands, five where a request entry of the row's scope stands (the request entry, the three
+  outcome entries and the spend row of the settle's plan), and six where a request entry of another scope stands
+  (the input entry too). A settle whose reread finds the hold gone costs its spend read and no commit, and a
+  position that the pass refuses ends it with no commit. A hold under an input entry of the task whose id carries
+  the time of the entry's run and fits no position costs 61,676 digests at each pass; a hold under an entry of
+  the task of another label, or of another run's time, costs none. The count of holds in a row is the
   count of turns in flight in the scope, one for each worker that runs a task of it, plus the holds that no pass
   settles (the limits below); the stored form bounds a row's body at 1 MiB, about 40,000 holds. The pass's reads
   grow with the row as each reserve and each settle already does, which rewrites the whole row.
@@ -130,13 +141,15 @@ reads as this entry says.
   entry is that rule for a hold that the settling pass reaches and places, at its task's next wake or ahead of
   its finishing step. The hold's derived id is the link to its turn, and no record gains a field. The holds of
   limits 3, 4, 6 and 9 still stay.
-- From the same entry: "A recovery other than stop permits a new call under a fresh id and a fresh reservation".
-  The new turn's id is fresh because its position is new.
+- From `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`: "A recovery other than stop permits
+  a new call under a fresh id and a fresh reservation". The new turn's id is fresh because its position is new.
 - From `79-reserve-spend-and-settle-spend-hold-a-request-s-spend-and-se.md`: "a correlation id is single use
-  within a scope, and once its hold is settled no reservation of that scope uses it again". A turn's id is
-  reserved again only by a later turn at the same position of the same run, after the earlier hold was released
-  at nothing. No call was made under the earlier reservation: `call` follows the input entry's commit and the
-  request entry's, and an input entry put under `Expect::Absent` would have moved the position. Where the settling
+  within a scope, and once its hold is settled no reservation of that scope uses it again". Where a run's turns
+  are made one after another, as the worker makes them, a turn's id is reserved again only by a later turn at the
+  same position of the same run, after the earlier hold was released at nothing, and no call was made under the
+  earlier reservation: `call` follows the input entry's commit and the request entry's, and an input entry put
+  under `Expect::Absent` would have moved the position. Limit 5 states what a caller of the public `model_call`
+  that overlaps two turns of one run reaches. Where the settling
   pass released the earlier hold on its turn's behalf, that turn's own release can still be outstanding: a turn
   under an older token that stalls ahead of its input commit keeps its unfenced release of the id. The worker
   mints a fresh run id at each wake, so its turns never reserve the id of another worker's run; limit 10 states
@@ -182,9 +195,9 @@ reads as this entry says.
    spend row's `settled` can stand above the bill wherever a hold's amount was posted for a call: by the settling
    pass, or by a turn's own settle of a fault that charges the hold. `settled` with the standing holds covers the
    bill where each billed call's hold covers its charge and that charge is posted once to its own row, or its hold
-   still stands; limit 10 names a call that neither covers. `settled` alone covers it once no hold of a billed
-   call stands. An operator sees none of this but the row itself: no command of the binary prints a spend row.
-   By a recorded ruling of the project the conservative rule of decision 80 stays.
+   still stands; limit 10 names a call that neither covers. Where that condition holds and no hold of a billed
+   call stands, `settled` alone covers it. An operator sees none of this but the row itself: no command of the
+   binary prints a spend row. By a recorded ruling of the project the conservative rule of decision 80 stays.
 2. A turn whose worker lost the lease after its request entry is charged its hold's amount and not its cost where
    the next holder's settling pass reads the turn's entries before the turn's outcome entry commits, and the
    pass's fenced settle commits before the turn's own settle: the turn's own settle then finds no hold. The
@@ -202,8 +215,11 @@ reads as this entry says.
    answer `RestartBound`, so that no worker wakes it after its last holder died in a model turn (a committed step
    under the last grant's token or an operator's cancel ends the stand, and a cancel settles nothing); and a task
    whose finishing step's settling pass failed. So does a hold at or behind a row that ends the settling pass: a
-   position with more than one outcome entry, or a row at a turn's id that names another task, run or label, which
-   the model path's own writes never put.
+   position with more than one outcome entry or with entries of disagreeing placements, a spend row with two holds
+   under one id, or a row at a turn's id that names another task, run or label, which the model path's own writes
+   never put. So does a reservation whose commit answered `Unavailable` and that a store applies after it answered,
+   behind the finishing step's pass, on a task that no pass reaches again; the stores of this repository apply or
+   refuse a commit before they answer.
 4. A hold under a minted id stays where its turn does not settle it: one made by a caller of the public
    `reserve_spend`, and one of a second reservation at one position.
 5. Where a second turn ran at a position under a minted id, the settling pass sorts the first try's hold by that
@@ -214,7 +230,9 @@ reads as this entry says.
    turn's cost once more for the first hold. A caller of the public `model_call` that overlaps two turns of one
    run can also reserve a turn's id again after the first turn's settle at its cost; the second turn's input
    commit then meets the first turn's entry, so it sends nothing and releases its hold at nothing, and a kill
-   between those two commits leaves a hold that the settling pass charges at the first turn's cost once more.
+   between those two commits leaves a hold that the settling pass charges at the first turn's cost once more. It
+   needs no kill where the second turn's reservation commit applied and its reply was lost: the turn returns with
+   its hold standing, and the pass charges that hold at the first turn's cost once more.
    Where that cost is above the first hold's amount, as a second call with a longer append can quote, the post
    raises the row's sum above what its reservations held, and it can carry the sum above the cap, where each
    later reservation of the scope is refused.
