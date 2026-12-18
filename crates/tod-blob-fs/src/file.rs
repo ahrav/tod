@@ -678,19 +678,22 @@ impl Share {
         let mut list = indexes();
         let entry = list.get_mut(&self.key)?;
         let named = fs::symlink_metadata(&self.index).ok()?;
-        let same = |held: &Metadata| (held.dev(), held.ino()) == (named.dev(), named.ino());
         match entry.file.as_ref().map(File::metadata).transpose().ok()? {
-            Some(held) if same(&held) => {}
+            Some(held) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => {}
             Some(held) if held.nlink() > 0 => return None,
             _ => entry.file = Some(File::open(&self.index).ok()?),
         }
-        let mut header = [0; 100];
         let file = entry.file.as_ref()?;
-        file.read_exact_at(&mut header, 0).ok()?;
-        // The reader rereads the copied count from most to least significant byte, so a peer's checkpoint that
+        Self::read(|bytes, at| file.read_exact_at(bytes, at).ok())
+    }
+
+    pub(crate) fn read(mut at: impl FnMut(&mut [u8], u64) -> Option<()>) -> Option<[u8; 100]> {
+        let mut header = [0; 100];
+        at(&mut header[..96], 0)?;
+        // The reader reads the copied count from most to least significant byte, so a peer's checkpoint that
         // raises the count during the read leaves a value at or under the raised count.
-        for at in 0x0001_0203_u32.to_ne_bytes().map(|at| 96 + usize::from(at)) {
-            file.read_exact_at(&mut header[at..=at], at as u64).ok()?;
+        for byte in 0x0001_0203_u32.to_ne_bytes().map(|at| 96 + usize::from(at)) {
+            at(&mut header[byte..=byte], byte as u64)?;
         }
         Some(header)
     }
