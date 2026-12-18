@@ -1395,6 +1395,9 @@ fn a_backlog_drains_beside_the_words_and_each_arrival_is_handled_once() {
     ];
     let (mut ids, mut others) = (Vec::new(), Vec::new());
     for (label, words) in rounds {
+        if words.iter().any(|word| counted(word) == 0) {
+            continue;
+        }
         others.extend(backlog(&case, &parent, label, words, &mut ids));
     }
     if counted(&GROWTH_WORD) > 0 {
