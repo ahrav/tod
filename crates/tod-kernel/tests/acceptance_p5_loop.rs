@@ -2759,10 +2759,11 @@ mod acceptance {
                 let start = claimable_pages(&fx);
                 assert_eq!(fx.did(), PassKind::Claimed, "{what}: the next pass");
                 let read = claimable_pages(&fx) - start;
-                assert_eq!(
-                    read, 1,
-                    "{what}: the next pass reads behind the kept cursor"
-                );
+                let (expected, next) = match cause {
+                    KernelError::Paused => (2, "reads from the first page, the cursor dropped"),
+                    _ => (1, "reads behind the kept cursor"),
+                };
+                assert_eq!(read, expected, "{what}: the next pass {next}");
             }
         }
 
