@@ -19,6 +19,7 @@ pub const GAP_MS: &str = "TOD_WHOLE_FEED_GAP_MS";
 pub const DRAWN: &str = "TOD_WHOLE_FEED_DRAWN";
 pub const TIMES: &str = "TOD_WHOLE_TIMES";
 pub const SETTLED_MS: &str = "TOD_WHOLE_SETTLED_MS";
+pub const PAGE: &str = "TOD_WHOLE_PAGE";
 const KILLS: &str = "TOD_WHOLE_FEED_KILLS";
 const KILL_MIN_MS: &str = "TOD_WHOLE_FEED_KILL_MIN_MS";
 const KILL_MAX_MS: &str = "TOD_WHOLE_FEED_KILL_MAX_MS";

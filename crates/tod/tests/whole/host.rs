@@ -327,7 +327,7 @@ pub fn run(root: &Path) -> i32 {
         inner: Arc::new(runner),
         sites: Arc::clone(&sites),
     });
-    let page = PageLimit::new(8).expect("a page of eight rows");
+    let page = PageLimit::new(crate::number(crate::feed::PAGE).unwrap_or(8)).expect("a page inside the bound");
     let limits = RunLimits::new(16, 20_000, page);
     let build = |spool: Option<IntakeSpool>| -> Result<Worker, String> {
         let mut ports = ports.clone();
