@@ -10427,8 +10427,6 @@ fn open_refuses_an_index_that_is_no_regular_file() {
         assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
         assert_eq!(entry(), before, "{row}: the entry stands with its mode");
         assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
-        assert_eq!(super::owner_only(&index), Ok(()), "{row}: the repair");
-        assert_eq!(entry(), before, "{row}: the repair leaves the entry");
         drop(ends);
         if before.0.is_dir() {
             std::fs::remove_dir(&index).expect("remove the directory");
@@ -10512,6 +10510,18 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
             }
         }
     }
+    case.remove();
+}
+
+#[test]
+fn the_repair_leaves_a_named_pipe_at_a_masked_mode() {
+    let mut case = case("index-named-pipe");
+    let index = case.file(case.path().join("spool.db-shm"));
+    mkfifo(&index);
+    set_mode(&index, 0o400);
+    let planted = observed(&index).expect("the planted pipe");
+    assert_eq!(super::owner_only(&index), Ok(()), "a named pipe at 0400");
+    assert_eq!(observed(&index), Some(planted), "the same pipe at 0400");
     case.remove();
 }
 
