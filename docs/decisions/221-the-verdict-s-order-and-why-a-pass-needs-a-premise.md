@@ -52,7 +52,9 @@ played:
   the registration and the first settlement's state with that task and deadline after the cancel and at the end,
   the task is `Running` under the lease's token
   before the cancel and `Cancelled` with a fencing token past it after the cancel, unchanged by the later calls,
-  each `AlreadySettled` answer carries the first settlement's state, and each take-in stores its one arrival as
+  each `AlreadySettled` answer carries the first settlement's state, the completion's event reads `Handled` and
+  bound to the wait's task after the registration of an early run and after each completion call, and each take-in
+  stores its one arrival as
   exactly one event, with no duplicate, the one whose id the script uses; a take-in that misses this, or a bind
   that answers no task, ends the script as a step's error does, before the fault was seen. `unseen` stands from the
   script's first step until the script observes its fault, so a step that errs before that reads `invalid`.

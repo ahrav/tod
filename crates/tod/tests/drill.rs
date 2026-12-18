@@ -15,7 +15,7 @@ use tod::drill::{self, Drill, Recovery, cancel_wait, stop_intake};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{Snapshot, SourceLog};
-use tod_core::records::{Alert, DeliveryKey, Key, Position, Timestamp, WaitState};
+use tod_core::records::{Alert, DeliveryKey, EventStatus, Key, Position, Timestamp, WaitState};
 use tod_core::verbs::{HealthState, IntakeHealth};
 
 use support::{Case, START, StoreClock};
@@ -425,6 +425,9 @@ mod dr_6_cancel_wait_first_settlement_stands {
             );
             let completion = last.events().find(|event| event.correlation_id.is_some());
             let completion = completion.expect("the completion event");
+            let taken = (completion.status, completion.task);
+            let handled = (EventStatus::Handled, Some(wait.task));
+            assert_eq!(taken, handled, "seed {seed}: the offered completion");
             let before_timeout = completion.created_at < wait.deadline;
             let expected = schedule.early || schedule.completion_first;
             assert_eq!(before_timeout, expected, "seed {seed}: the drawn order");

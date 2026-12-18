@@ -38,7 +38,8 @@ before its call, and the store's clock moves to the deadline before the timeout.
 end the stored wait must carry the claimed task and the drawn deadline. Each of the two later calls must
 answer `AlreadySettled` with the first settlement's state, and the stored wait's state must equal it: `Completed`
 for an early run and `Cancelled` for a late one. Each take-in must store its one arrival as exactly one event,
-whose id the script binds or settles with. What it claims: over the stores on disk, the cancel takes effect, the
+whose id the script binds or settles with. The completion's event must read `Handled` and bound to the wait's
+task after the registration of an early run and after each completion call. What it claims: over the stores on disk, the cancel takes effect, the
 first settlement stands and no
 later call rewrites the wait, which `i3_c` judges at each step behind it, and `end_waits` finds the wait settled.
 The drawn order shows in the stores of a late run alone, where the completion's event is taken in before the
@@ -54,4 +55,6 @@ What each drill leaves to the sealed cases of `crates/tod-core/tests/invariants.
   is the drill `kill-after-accept` of PR7b.
 - The orders of settlement. `cancel-wait` plays the cancel first, then one completion and one timeout over one
   wait; the sealed cases `first_settlement_wins` and `early_completion_matched_at_registration` hold the rule over
-  the other orders and the registration's match of an early completion.
+  the other orders and the registration's match of an early completion. The timeout meets a wait that the
+  registration or the cancel settled, with the store's clock at the deadline, so the drill claims nothing for the
+  instant at which a timeout comes due; the kernel's case `due_wait_times_out_once` holds a due wait.

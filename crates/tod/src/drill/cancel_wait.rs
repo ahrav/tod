@@ -2,7 +2,7 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::records::CancelRule::WithTask;
 use tod_core::records::Trigger::CompletionEvent;
-use tod_core::records::{CorrelationId, EventId, TaskState, Timestamp, WaitState};
+use tod_core::records::{CorrelationId, EventId, EventStatus, TaskState, Timestamp, WaitState};
 use tod_core::verbs::{SettleOutcome, Settlement, WaitRequest};
 
 use super::Recovery;
@@ -65,6 +65,12 @@ pub(super) fn script(
     };
     let held = |judge: &Judge| judge.last()?.task(task).map(|t| (t.state, t.fencing_token));
     facts.missed |= wait(judge) != Some((registered_as, task, deadline));
+    let offered = |judge: &Judge, id: EventId| {
+        let event = judge.last()?.event(id)?;
+        Some((event.status, event.task))
+    };
+    let handled = Some((EventStatus::Handled, Some(task)));
+    facts.missed |= completion.is_some_and(|id| offered(judge, id) != handled);
     let mut settled = 0;
     if played {
         facts.missed |= held(judge) != Some((TaskState::Running, lease.token));
@@ -91,6 +97,9 @@ pub(super) fn script(
             facts.unseen = settled != 2;
             world.observe(judge)?;
             facts.missed |= held(judge) != cancelled;
+            if let Settlement::Completion(id) = settlement {
+                facts.missed |= offered(judge, id) != handled;
+            }
         }
     }
     facts.missed |= wait(judge) != Some((first, task, deadline));
