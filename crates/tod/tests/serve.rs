@@ -207,16 +207,19 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
-        "hold staging" | "hold renamed" => {
-            let staging = role == "hold staging";
+        "hold staging" | "hold renamed" | "hold written" => {
+            let at = role["hold ".len()..].to_owned();
             let stops = support::stops(move |stop| {
                 let point = match stop {
-                    Stop::Staging(_) if staging => "staging".to_owned(),
-                    Stop::Renamed if !staging => "renamed".to_owned(),
+                    Stop::Staging(_) => "staging",
+                    Stop::Renamed => "renamed",
+                    Stop::Written(Status::Starting) => "written",
                     _ => return,
                 };
-                println!("\n@held {point}");
-                held();
+                if point == at {
+                    println!("\n@held {point}");
+                    held();
+                }
             });
             (dir.clone(), stops)
         }
@@ -4917,11 +4920,50 @@ mod cq_17_a_root_has_one_owning_process {
     }
 
     #[test]
+    fn a_second_start_leaves_the_temporary_health_file_of_a_first_start_in_place() {
+        let case = Case::new("serve-own-temporary");
+        let layout = case.layout();
+        let mut first = holder(&case, "hold written");
+        first.line(OUT, "@held written");
+        let written = std::fs::read(layout.health_new()).expect("the first start's temporary file");
+        let listed = support::listing(layout.tod());
+        let tod = [layout.tod().to_path_buf()];
+        let end = case.root().join("watch-end");
+        let (second, events) = watch::during(&end, &tod, watch::USES | watch::NAMES, || {
+            second_start(&case)
+        });
+        second_refused(&second);
+        assert_eq!(
+            events,
+            watch::looked(layout.tod()),
+            "the second start's lock of var/tod alone"
+        );
+        assert_eq!(
+            std::fs::read(layout.health_new()).expect("the first start's temporary file"),
+            written
+        );
+        assert_eq!(
+            support::listing(layout.tod()),
+            listed,
+            "the temporary file keeps its name and its inode"
+        );
+        released(first);
+        assert_eq!(support::status(&layout), support::gate());
+        case.finish();
+    }
+
+    #[test]
     fn a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store() {
         let case = Case::new("serve-own-held-data");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
         let lease = stores::lock(layout.data()).expect("the case's lease");
+        let beside_the_health_file = || {
+            let mut listed = support::listing(layout.tod());
+            listed.retain(|(name, _)| name != tod::serve::layout::HEALTH);
+            listed
+        };
+        let listed = beside_the_health_file();
         let (beside, events) = watched(&case, &[], || {
             support::spawn("child", "ready", case.root(), &LINE)
         });
@@ -4943,9 +4985,40 @@ mod cq_17_a_root_has_one_owning_process {
             watch::looked(layout.data()),
             "the lease's look alone"
         );
+        assert_eq!(
+            beside_the_health_file(),
+            listed,
+            "the refused start leaves no entry beside data and the health file"
+        );
         drop(lease);
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&layout), support::gate());
+        case.finish();
+    }
+
+    #[test]
+    fn a_start_refused_at_either_lock_ends_ahead_of_its_bind_of_a_taken_port() {
+        let case = Case::new("serve-own-taken-port");
+        let layout = case.layout();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
+        let port = taken.local_addr().expect("the port").port().to_string();
+        let words = line_with("--port", &port);
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        second_refused(&support::spawn("child", CHILD, case.root(), &words));
+        released(holder);
+        let lease = stores::lock(layout.data()).expect("the case's lease");
+        let beside = support::spawn("child", "ready", case.root(), &words);
+        assert_eq!(beside.status.code(), Some(1), "{beside:?}");
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        drop(lease);
+        let control = support::spawn("child", "ready", case.root(), &words);
+        assert_eq!(control.status.code(), Some(1), "{control:?}");
+        assert_eq!(
+            support::status(&layout),
+            support::unhealthy("listener"),
+            "the control: a start that reaches its bind meets the taken port"
+        );
         case.finish();
     }
 
@@ -5015,6 +5088,17 @@ mod cq_17_a_root_has_one_owning_process {
             "beside the lock of var/tod alone",
         );
         drop(lock);
+        let mode = |bits: u32| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(bits);
+            std::fs::set_permissions(&data, mode).expect("the mode of data");
+        };
+        mode(0o300);
+        let unread = command("status", &data);
+        mode(0o700);
+        assert_eq!(unread.status.code(), Some(1), "{unread:?}");
+        let err = String::from_utf8_lossy(&unread.stderr);
+        assert_eq!(err, "tod status: the stores did not open\n");
+        assert!(unread.stdout.is_empty(), "{unread:?}");
         let absent = command("status", &case.root().join("absent"));
         assert_eq!(absent.status.code(), Some(1), "{absent:?}");
         let err = String::from_utf8_lossy(&absent.stderr);

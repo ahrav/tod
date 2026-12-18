@@ -1008,10 +1008,16 @@ mod sv_05_setup_acts_by_what_it_finds {
         let target = case.dir().join("target");
         fs::create_dir(&target).expect("a directory outside var/tod");
         symlink(&target, case.data()).expect("a link at data");
+        let listed = listing(&case.tod());
         let (refused, used) = uses(&case, std::slice::from_ref(&target), || {
             set_up(&case, &no_stops()).err()
         });
         assert_eq!(refused, Some(Reason::Stores));
+        assert_eq!(
+            listing(&case.tod()),
+            listed,
+            "the set-up builds nothing beside the link"
+        );
         assert_eq!(
             used,
             Vec::new(),
@@ -2617,6 +2623,11 @@ mod cq_17_one_lock_a_directory_at_a_time {
         drop(stores::lock(&moved).expect("the moved directory's lock once the holder dropped"));
         let (absent, file) = (case.dir().join("absent"), case.dir().join("file"));
         fs::write(&file, "x").expect("a regular file");
+        assert_eq!(
+            stores::lock(Path::new("")).err(),
+            Some(Unlocked::Failed(ErrorKind::InvalidInput)),
+            "the empty path does not resolve"
+        );
         assert_eq!(
             stores::lock(&absent).err(),
             Some(Unlocked::Failed(ErrorKind::NotFound))
