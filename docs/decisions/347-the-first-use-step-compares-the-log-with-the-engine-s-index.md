@@ -244,8 +244,9 @@ command and no second process: with the service alone on a root, a kill behind i
 gone behind the next start's validation leave the same end, 5 of 5 rows on the default branch, and the lease of issue
 305 excludes none of it (finding 53). Under this ticket's comparison the seat's prototype refused once and the next
 start opened (3 of 3), and lost nothing at 3,629 cuts. The seat's cases whose names hold `the_service_alone`, on the
-branch `tod/tod-1/outside/explore-store-sync-faults/bet-19`, had not run at this head when this entry was written;
-the probe step runs them.
+branch `tod/tod-1/outside/explore-store-sync-faults/bet-19` at `ceae726e`, ran once over the base's record store and
+once over this ticket's in a scratch copy, and both runs read the same: the record store's two cases pass on each, so
+that run tells the base from the head on no row, and the probe step reads the rows again.
 
 ## What changes for a caller
 
