@@ -66,9 +66,20 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
     new.map(|(_, held)| held)
         .filter(|(target, _)| !target.starts_with(tod))
         .map(|(target, read_only)| match listening(&target) {
-            true => (PathBuf::from(LISTENER), read_only),
-            false => (target, read_only),
+            Some(_) => (PathBuf::from(LISTENER), read_only),
+            None => (target, read_only),
         })
+        .collect()
+}
+
+/// `ports` returns the local port of each descriptor that `outside` names as a listener.
+fn ports(before: &Held, tod: &Path) -> Vec<u16> {
+    let new = descriptors()
+        .into_iter()
+        .filter(|(fd, held)| before.get(fd) != Some(held));
+    new.map(|(_, (target, _))| target)
+        .filter(|target| !target.starts_with(tod))
+        .filter_map(|target| listening(&target))
         .collect()
 }
 
@@ -101,21 +112,21 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
     found
 }
 
-fn listening(target: &Path) -> bool {
+/// `listening` returns the local port when `/proc/self/net/tcp` lists `target`'s socket inode in the state
+/// LISTEN on 127.0.0.1.
+fn listening(target: &Path) -> Option<u16> {
     let inode = target
         .to_str()
         .and_then(|target| target.strip_prefix("socket:["));
-    let Some(inode) = inode.and_then(|inode| inode.strip_suffix(']')) else {
-        return false;
-    };
+    let inode = inode.and_then(|inode| inode.strip_suffix(']'))?;
     let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
     let local = format!("{:08X}:", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
-    table.lines().skip(1).any(|line| {
+    table.lines().skip(1).find_map(|line| {
         let fields: Vec<&str> = line.split_whitespace().collect();
-        let loopback = fields
-            .get(1)
-            .is_some_and(|address| address.starts_with(&local));
-        loopback && fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
+        let port = fields.get(1)?.strip_prefix(&local)?;
+        let listens = fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode);
+        let port = u16::from_str_radix(port, 16).expect("the table's port");
+        listens.then_some(port)
     })
 }
 
@@ -164,6 +175,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     };
     let fresh = wired();
     let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
+    assert_eq!(
+        ports(&before, &tod),
+        [fresh.listener.address().port()],
+        "the first wiring's one new listening socket holds the port of the listener's address"
+    );
     drop(fresh);
     let Wired {
         layout,
@@ -203,6 +219,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     }
     assert_eq!(layout.tod(), tod);
     assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        ports(&before, &tod),
+        [listener.address().port()],
+        "the one new listening socket holds the port of the listener's address"
+    );
     assert!(
         listener.wired(),
         "the gate holds the trust anchor that the reader read"
