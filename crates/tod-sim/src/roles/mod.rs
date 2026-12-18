@@ -377,7 +377,7 @@ pub fn windowed(
         KernelError::Denied(DenialKind::Publish) => {
             denied.is_none_or(|window| cut(window.refused, window.fresh))
         }
-        KernelError::TooLarge => size.is_none_or(|window| window.refused),
+        KernelError::TooLarge => size.is_none_or(|window| cut(window.refused, window.ahead)),
         _ => return classify(error, false),
     };
     if supported {
@@ -2091,14 +2091,20 @@ mod tests {
             fresh: at(false),
             ..window
         });
+        let late = window(true, true).map(|window| Window {
+            ahead: at(false),
+            ..window
+        });
         let (holds, mixed, stands) = (window(false, true), window(true, true), window(true, false));
         let refused = [
             (&denial, None, None),
             (&denial, holds, stands),
             (&denial, mixed, None),
+            (&denial, late, None),
             (&KernelError::TooLarge, stands, holds),
             (&KernelError::TooLarge, None, mixed),
             (&KernelError::TooLarge, holds, None),
+            (&KernelError::TooLarge, None, stale),
             (&KernelError::LeaseLost, stands, stands),
         ];
         for (error, denied, size) in refused {
@@ -2107,6 +2113,7 @@ mod tests {
         let unclassified = [
             (&denial, stands, holds),
             (&denial, stale, None),
+            (&KernelError::TooLarge, None, late),
             (&KernelError::TooLarge, holds, stands),
             (&KernelError::Denied(DenialKind::Oversight), holds, holds),
         ];
