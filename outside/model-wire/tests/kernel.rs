@@ -1,0 +1,409 @@
+use std::sync::{Arc, Mutex, PoisonError};
+
+use model_wire::broken::{FLAWS, Flaw, Sentence};
+use model_wire::compare::arm_stand_in;
+use model_wire::further::Event;
+use model_wire::rig::{self, Subject};
+use tod_core::port_error::PortError;
+use tod_core::ports::model_access::{
+    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
+};
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::records::{
+    Authority, Budget, CompartmentId, CorrelationId, Cost, Key, ModelVersion, RunId, Scope,
+    ScopeId, Serves, Task, TaskId, Timestamp, WorkerId,
+};
+use tod_core::trace::{TraceLabel, run_entry_id};
+use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
+use tod_kernel::Kernel;
+
+const START: u64 = 1_800_000_000_000;
+const NO_LIMIT: Cost = Cost::from_billionths(u64::MAX);
+const ROOMY: u64 = 1 << 50;
+
+struct Holds {
+    inner: Arc<dyn ModelAccess>,
+    last: Mutex<Cost>,
+}
+
+impl ModelAccess for Holds {
+    fn submit(&self, correlation: CorrelationId, request: &[u8]) -> Result<Submitted, PortError> {
+        self.inner.submit(correlation, request)
+    }
+
+    fn quote(&self, model: &ModelVersion, prompt_len: u64, max_output: u32) -> Cost {
+        let quote = self.inner.quote(model, prompt_len, max_output);
+        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = quote;
+        quote
+    }
+
+    fn call(
+        &self,
+        correlation: CorrelationId,
+        request: &ModelRequest<'_>,
+    ) -> Result<ModelAnswer, ModelError> {
+        self.inner.call(correlation, request)
+    }
+}
+
+struct World {
+    memory: InMemoryPorts,
+    kernel: Kernel,
+    holds: Arc<Holds>,
+    scope: ScopeId,
+    lease: Lease,
+    run: RunId,
+    position: u64,
+}
+
+fn at() -> Timestamp {
+    Timestamp::from_millis(START)
+}
+
+fn world(model: Arc<dyn ModelAccess>, cap: u64) -> World {
+    let memory = InMemoryPorts::new(7);
+    memory.record_store().set(at());
+    let scope = ScopeId::mint(at(), 1).expect("a time inside the id range");
+    let home = CompartmentId::of(scope);
+    let authority = Authority::empty().with_read(home);
+    let budget = Budget::capped_at(Cost::from_billionths(cap));
+    let task = TaskId::mint(at(), 2).expect("a time inside the id range");
+    for record in [
+        Record::Scope(Scope::new(scope, authority, budget, home, at())),
+        Record::Task(Task::new(task, Serves::Goal, scope, home, at())),
+    ] {
+        let put = Transaction::new().put(record, Expect::Absent);
+        assert_eq!(memory.record_store().commit(put), Ok(()));
+    }
+    let holds = Arc::new(Holds {
+        inner: model,
+        last: Mutex::new(Cost::from_billionths(0)),
+    });
+    let mut ports = memory.ports();
+    ports.model_access = holds.clone();
+    let worker = WorkerId::mint(at(), 3).expect("a time inside the id range");
+    let kernel = Kernel::new(ports, worker);
+    let lease = kernel.claim(task).expect("a new task is claimable");
+    let run = RunId::mint(at(), 4).expect("a time inside the id range");
+    kernel.begin_run(&lease, run, &[]).expect("the run begins");
+    World {
+        memory,
+        kernel,
+        holds,
+        scope,
+        lease,
+        run,
+        position: 0,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    event: Event,
+    outcome: String,
+    charge: &'static str,
+    entry: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Figures {
+    turns: usize,
+    charged: u64,
+    held: u64,
+    above: usize,
+    settled: u64,
+    holds_left: usize,
+}
+
+impl World {
+    fn entry(&self, label: TraceLabel) -> Option<String> {
+        let id = run_entry_id(self.run, label, self.position);
+        let row = self.memory.record_store().get(&Key::TraceEntry(id));
+        let Record::TraceEntry(entry) = row.expect("a read")?.into_record() else {
+            panic!("a trace key holds a trace entry");
+        };
+        let model = entry.model_version.map(|model| model.as_str().to_owned());
+        let cost = entry.cost.billionths();
+        Some(format!("{} of {model:?} at {cost}", label.as_str()))
+    }
+
+    fn turn(&mut self, event: Event, policy: &ModelPolicy, limit: Cost, sum: &mut Figures) -> Row {
+        let append = format!("turn {}: what is next?", self.position);
+        let (kernel, lease) = (&self.kernel, &self.lease);
+        let outcome = kernel.model_call(lease, self.run, policy, append.as_bytes(), limit);
+        let hold = *self
+            .holds
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (text, charge) = match &outcome {
+            Ok(ModelOutcome::Answered { stop, charge, .. }) => {
+                (format!("Answered {stop:?}"), Some(*charge))
+            }
+            Ok(ModelOutcome::Faulted { recovery, charge }) => {
+                (format!("Faulted {recovery:?}"), Some(*charge))
+            }
+            Ok(ModelOutcome::OverLimit) => ("OverLimit".to_owned(), None),
+            Err(error) => (format!("Err({error:?})"), None),
+        };
+        let class = match charge {
+            None => "no charge",
+            Some(charge) if charge.billionths() == 0 => "zero",
+            Some(charge) if charge == hold => "the hold",
+            Some(charge) if charge < hold => "under the hold",
+            Some(_) => "above the hold",
+        };
+        let entries = [
+            TraceLabel::Output,
+            TraceLabel::Fault,
+            TraceLabel::LateOutput,
+        ];
+        let entries: Vec<String> = entries
+            .iter()
+            .filter_map(|&label| self.entry(label))
+            .collect();
+        let amount = charge.map_or(0, Cost::billionths);
+        let entry = entries
+            .join(", ")
+            .replace(&format!("at {amount}"), "at the charge");
+        if self.entry(TraceLabel::Input).is_some() {
+            self.position += 1;
+        }
+        if charge.is_some() {
+            sum.turns += 1;
+            sum.charged += amount;
+            sum.held += hold.billionths();
+            sum.above += usize::from(class == "above the hold");
+        }
+        Row {
+            event,
+            outcome: text,
+            charge: class,
+            entry,
+        }
+    }
+
+    fn close(&self, sum: &mut Figures) {
+        let row = self.memory.record_store().get(&Key::Spend(self.scope));
+        if let Some(Record::Spend(spend)) = row.expect("a read").map(|row| row.into_record()) {
+            sum.settled += spend.settled.billionths();
+            sum.holds_left += spend.holds.len();
+        }
+    }
+}
+
+const SHARED: [Event; 11] = [
+    Event::Plain,
+    Event::Refuses,
+    Event::ServedBy("medium"),
+    Event::Fills,
+    Event::RateLimited,
+    Event::Capacity,
+    Event::TooLong,
+    Event::ServerFailed,
+    Event::NoReply,
+    Event::Rejected,
+    Event::Denied,
+];
+const WIRE_ALONE: [Event; 2] = [Event::OddStop, Event::Overrun];
+
+fn policy(model: &str, limit: u32) -> ModelPolicy {
+    let text = b"Answer in one line.\n".to_vec();
+    ModelPolicy::new(rig::model(model), rig::rules(), text, limit)
+}
+
+fn scenario(
+    model: Arc<dyn ModelAccess>,
+    arm: &dyn Fn(Event),
+    policy: &ModelPolicy,
+    wire: bool,
+    sum: &mut Figures,
+) -> Vec<Row> {
+    let mut world = world(model, ROOMY);
+    let extra: &[Event] = if wire { &WIRE_ALONE } else { &[] };
+    let mut rows = Vec::new();
+    for &event in SHARED.iter().chain(extra) {
+        arm(event);
+        rows.push(world.turn(event, policy, NO_LIMIT, sum));
+    }
+    arm(Event::Plain);
+    rows.push(world.turn(Event::Plain, policy, Cost::from_billionths(1), sum));
+    rows.push(world.turn(Event::Plain, policy, NO_LIMIT, sum));
+    world.close(sum);
+    rows
+}
+
+fn over_the_wire(subject: &Subject, policy: &ModelPolicy, sum: &mut Figures) -> Vec<Row> {
+    let provider = &subject.provider;
+    let arm = |event| rig::arm(provider, event);
+    scenario(subject.model.clone(), &arm, policy, true, sum)
+}
+
+#[test]
+fn the_kernel_records_the_same_over_the_wire_adapter_and_the_stand_in() {
+    let policy = policy("small", 64);
+    let stand_in = Arc::new(InMemoryModelAccess::new(11));
+    let arm = |event| arm_stand_in(&stand_in, event);
+    let mut theirs = Figures::default();
+    let reference = scenario(stand_in.clone(), &arm, &policy, false, &mut theirs);
+    let subject = rig::sound();
+    let provider = &subject.provider;
+    let arm = |event| rig::arm(provider, event);
+    let mut ours = Figures::default();
+    let rows = scenario(subject.model.clone(), &arm, &policy, false, &mut ours);
+    for (ours, theirs) in rows.iter().zip(&reference) {
+        println!(
+            "{:?}\t{}\t{}\t{}",
+            ours.event, ours.outcome, ours.charge, ours.entry
+        );
+        assert_eq!(ours, theirs);
+    }
+    let billed: u64 = provider.billed().iter().sum();
+    println!("in-memory: {theirs:?}");
+    println!("wire: {ours:?}, the provider billed {billed}");
+    assert_eq!((rows.len(), reference.len()), (13, 13));
+    assert_eq!((ours.turns, theirs.turns), (12, 12));
+    assert_eq!((ours.settled, ours.holds_left), (ours.charged, 0));
+    assert_eq!((theirs.settled, theirs.holds_left), (theirs.charged, 0));
+    assert!(billed <= ours.settled && ours.above == 0);
+}
+
+#[derive(Default)]
+struct Run {
+    rows: Vec<Row>,
+    sum: Figures,
+    billed: u64,
+    requests: usize,
+    other_roles: usize,
+}
+
+fn run_over(make: &dyn Fn() -> Subject) -> Run {
+    let mut run = Run::default();
+    for policy in [policy("small", 64), policy("small", 8), policy("large", 8)] {
+        let subject = make();
+        let rows = over_the_wire(&subject, &policy, &mut run.sum);
+        run.rows.extend(rows);
+        run.billed += subject.provider.billed().iter().sum::<u64>();
+        let requests = subject.provider.requests();
+        run.requests += requests.len();
+        let other = requests
+            .iter()
+            .filter(|sent| sent.system != policy.instruction_text);
+        run.other_roles += other.count();
+    }
+    run
+}
+
+fn the_suites_pass(flaw: Flaw) -> bool {
+    let suites = || rig::suites(&|| rig::broken(flaw));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(suites)).is_ok()
+}
+
+const CAP: u64 = 1_500_000;
+
+fn capped(subject: &Subject, event: Event, policy: &ModelPolicy) -> (usize, String, Figures, u64) {
+    let mut world = world(subject.model.clone(), CAP);
+    let mut sum = Figures::default();
+    let mut end = "200 turns".to_owned();
+    for _ in 0..200 {
+        rig::arm(&subject.provider, event);
+        let row = world.turn(event, policy, NO_LIMIT, &mut sum);
+        if row.charge == "no charge" {
+            end = row.outcome;
+            break;
+        }
+    }
+    world.close(&mut sum);
+    let billed = subject.provider.billed().iter().sum();
+    (sum.turns, end, sum, billed)
+}
+
+#[test]
+fn a_model_with_no_price_under_the_kernel() {
+    let policy = policy("nameless", 64);
+    let stand_in: Arc<dyn ModelAccess> = Arc::new(InMemoryModelAccess::new(11));
+    let (sound, most) = (rig::sound(), rig::broken(Flaw::UnpricedModelQuotesTheMost));
+    let subjects = [
+        ("in-memory", stand_in),
+        ("the wire adapter", sound.model.clone()),
+        ("UnpricedModelQuotesTheMost", most.model.clone()),
+    ];
+    for (name, model) in subjects {
+        let mut world = world(model, ROOMY);
+        let mut sum = Figures::default();
+        let limits = [NO_LIMIT, Cost::from_billionths(1_000_000)];
+        let rows = limits.map(|limit| world.turn(Event::Plain, &policy, limit, &mut sum));
+        world.close(&mut sum);
+        for row in rows {
+            println!("{name}\t{}\t{}\t{}", row.outcome, row.charge, row.entry);
+        }
+        println!(
+            "{name}\tsettled {}, holds left {}",
+            sum.settled, sum.holds_left
+        );
+    }
+    let sent = sound.provider.requests().len() + most.provider.requests().len();
+    assert_eq!(sent, 0);
+}
+
+#[test]
+fn the_kernel_over_each_variant() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let green: Vec<bool> = FLAWS
+        .iter()
+        .map(|&(flaw, _)| the_suites_pass(flaw))
+        .collect();
+    std::panic::set_hook(hook);
+    let base = run_over(&rig::sound);
+    let line = |name: &str, run: &Run| {
+        let sum = &run.sum;
+        format!(
+            "{name}\tsettled {}\tbilled {}\theld {}\tabove the hold {}\tholds left {}\trequests {}\tof them with another instruction text {}",
+            sum.settled,
+            run.billed,
+            sum.held,
+            sum.above,
+            sum.holds_left,
+            run.requests,
+            run.other_roles
+        )
+    };
+    println!("{}", line("the wire adapter", &base));
+    assert!(base.billed <= base.sum.settled && base.sum.above == 0 && base.sum.holds_left == 0);
+    let plain = (Event::Plain, policy("small", 64));
+    let overrun = (Event::Overrun, policy("large", 8));
+    let caps = |make: &dyn Fn() -> Subject| {
+        let rows = [&plain, &overrun].map(|(event, policy)| {
+            let (turns, end, sum, billed) = capped(&make(), *event, policy);
+            let settled = sum.settled;
+            format!("{event:?}: {turns} turns, then {end}; settled {settled}, billed {billed}")
+        });
+        rows.join(" | ")
+    };
+    println!("\tunder a cap of {CAP}: {}", caps(&rig::sound));
+    for (&(flaw, sentence), green) in FLAWS.iter().zip(green) {
+        let run = run_over(&|| rig::broken(flaw));
+        let differ = run
+            .rows
+            .iter()
+            .zip(&base.rows)
+            .filter(|(ours, theirs)| ours != theirs);
+        let differ: Vec<_> = differ.collect();
+        let suites = if green { "pass" } else { "red" };
+        let name = format!(
+            "{sentence:?}\t{flaw:?}\tsuites {suites}\t{} rows differ",
+            differ.len()
+        );
+        println!("{}", line(&name, &run));
+        for (ours, theirs) in differ.iter().take(4) {
+            let was = format!("{} / {} / {}", theirs.outcome, theirs.charge, theirs.entry);
+            let is = format!("{} / {} / {}", ours.outcome, ours.charge, ours.entry);
+            println!("\t{:?}: {was} -> {is}", ours.event);
+        }
+        if sentence != Sentence::Guess || green {
+            println!("\tunder a cap of {CAP}: {}", caps(&|| rig::broken(flaw)));
+        }
+    }
+}
