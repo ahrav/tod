@@ -616,6 +616,23 @@ mod tests {
             ended.status.success() && !ended.stdout.is_empty(),
             "the driver returns the finished run's status and its drained output: {ended:?}"
         );
+        struct Cut;
+        impl Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the pipe was cut"))
+            }
+        }
+        let cut = silence::drain(b"running 1 test\n".as_slice().chain(Cut));
+        let failed = std::panic::catch_unwind(move || silence::drained(cut))
+            .expect_err("a pipe whose read fails ahead of its end gives no capture");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the capture's failure holds its message");
+        assert!(
+            message.contains("the run's pipe reads to its end")
+                && message.contains("the pipe was cut"),
+            "the capture fails with the helper's expectation and the read's own error: {message}"
+        );
     }
 
     #[test]

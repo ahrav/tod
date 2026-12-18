@@ -1,6 +1,6 @@
 //! `check` runs each other case alone and compares its normalized stdout with the control case's.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -72,10 +72,6 @@ pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
         run.kill().expect("the stalled run is killed");
         run.wait().expect("the killed run is collected")
     });
-    let drained = |pipe: mpsc::Receiver<Vec<u8>>| {
-        pipe.recv_timeout(HANG_GUARD)
-            .expect("the run's pipe closes inside the hang guard")
-    };
     let output = Output {
         status,
         stdout: drained(stdout),
@@ -88,14 +84,20 @@ pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
     }
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+pub fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        let _ = done.send(bytes);
+        let read = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = done.send(read);
     });
     drained
+}
+
+pub fn drained(pipe: mpsc::Receiver<io::Result<Vec<u8>>>) -> Vec<u8> {
+    pipe.recv_timeout(HANG_GUARD)
+        .expect("the run's pipe closes inside the hang guard")
+        .expect("the run's pipe reads to its end")
 }
 
 fn alone(exe: &std::path::Path, case: &str, control: bool) -> Output {
