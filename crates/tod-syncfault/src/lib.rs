@@ -90,6 +90,11 @@
 //! `fit` extend the refusal to name-making calls numbered above a nonzero `SYNCFAULT_FULL_NAME`.
 //! `full.log` of the shadow directory holds one line for each numbered call, and the file named by
 //! `SYNCFAULT_NOTE` takes one line for each refused call, with the calling thread's id.
+//!
+//! When `SYNCFAULT_CLOCK` is nonempty, `clock.log` in the shadow directory records one line per numbered
+//! event, one per return of a sync call on a tracked file or directory, and one per name removed from a
+//! tracked directory: the process id, the kind, the file's name and the `CLOCK_MONOTONIC` reading in
+//! nanoseconds.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -167,6 +172,7 @@ struct Config {
     full_fit: bool,
     full_file: Option<String>,
     note: Option<PathBuf>,
+    clock: bool,
     page: u64,
 }
 
@@ -226,6 +232,7 @@ fn load() -> Option<Config> {
         full_fit: text("SYNCFAULT_FULL_SHAPE") == "fit",
         full_file: Some(text("SYNCFAULT_FULL_FILE")).filter(|suffix| !suffix.is_empty()),
         note: std::env::var_os("SYNCFAULT_NOTE").map(PathBuf::from),
+        clock: !text("SYNCFAULT_CLOCK").is_empty(),
         quiet: Some(text("SYNCFAULT_QUIET")).filter(|word| !word.is_empty()),
         cached: text("SYNCFAULT_DIRECT") == "cache",
         log: if text("SYNCFAULT_ROLE") == "child" {
@@ -334,6 +341,20 @@ impl Config {
             .unwrap_or_else(fatal("open a state file"));
         file.write_all(line.as_bytes())
             .unwrap_or_else(fatal("append to a state file"));
+    }
+
+    fn clock(&self, kind: &str, name: &str) {
+        if !self.clock {
+            return;
+        }
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+        let nanos = i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec);
+        let own = std::process::id();
+        self.append("clock.log", &format!("{own}\t{kind}\t{name}\t{nanos}\n"));
     }
 
     fn dirty(&self, fid: u64, start: u64, end: u64) {
@@ -466,6 +487,7 @@ fn event(fd: c_int, kind: &str, at: i64, count: u64) -> bool {
         let cut = number == config.cut_event;
         let failed = number == config.fail_event && matches!(kind, "ftruncate" | "pwrite");
         let (name, step) = (descriptor_name(fd), config.step());
+        config.clock(kind, &name);
         let mark = match (cut, failed) {
             (true, _) => "CUT",
             (false, true) => "FAIL",
@@ -565,12 +587,14 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         } else if config.drop {
             let _ = fs::remove_file(config.shadow.join(format!("dirty/{fid}")));
         }
-        record(match (failed, skipped, passed) {
+        let result = match (failed, skipped, passed) {
             (true, ..) => "FAIL",
             (false, true, _) => "SKIP",
             (false, false, true) => "ok",
             (false, false, false) => "FAIL by the kernel",
-        });
+        };
+        record(result);
+        config.clock(&format!("{kind} returned {result}"), &descriptor_name(fd));
         if (failed && config.crash) || hit(config.cut) {
             unsafe { libc::_exit(0) };
         }
@@ -1241,7 +1265,10 @@ fn made(entry: &Entry) {
 }
 
 fn gone(entry: &Entry) {
-    track(|config| config.removed(entry.parent, &entry.name));
+    track(|config| {
+        config.clock("unlink", &entry.name.to_string_lossy());
+        config.removed(entry.parent, &entry.name);
+    });
 }
 
 /// The flags of the real call: where the library models the page cache, an open drops `O_DIRECT`.
