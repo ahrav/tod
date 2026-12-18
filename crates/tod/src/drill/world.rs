@@ -259,12 +259,13 @@ mod tests {
     use std::path::Path;
 
     use tod_core::ports::destination::Destination;
+    use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::ports::intake::{Arrival, Intake};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::HeldWrite;
     use tod_core::records::{
         Alert, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Key, Operation,
-        OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp,
+        OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
     };
 
     use super::{
@@ -272,7 +273,7 @@ mod tests {
         played,
     };
     use crate::drill::verdict::{Judge, Judged, Verdict};
-    use crate::drill::{Drill, Recovery};
+    use crate::drill::{Drill, Recovery, cancel_wait};
     use crate::serve::layout::SINK;
     use crate::serve::setup;
     use crate::serve::wire;
@@ -606,6 +607,44 @@ mod tests {
         assert!(!facts.violated && !facts.unpremised, "{judged:?}");
         assert_eq!(judged.verdict(), Verdict::Fail);
         assert!(played.world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_stored_wait_one_tick_off_the_scheduled_deadline_reads_fail_by_a_missed_answer_alone() {
+        let case = case("drill-deadline");
+        let drawn = |seed: u64| cancel_wait::Schedule::draw(&InMemoryEntropy::new(seed));
+        let late = |seed: &u64| !drawn(*seed).early && drawn(*seed).completion_first;
+        let seed = (0..64)
+            .find(late)
+            .expect("a late run with the completion first");
+        let world = World::build(case.path(), Drill::CancelWait, !seed).expect("a world");
+        let reference = played(Drill::CancelWait, seed, world, Recovery::Played);
+        let last = reference.judge.last().expect("a snapshot");
+        let stored = last.waits().next().expect("the wait").clone();
+        let deadline = START.as_millis() + drawn(seed).deadline_ms;
+        assert_eq!(stored.deadline, Timestamp::from_millis(deadline));
+        let judged = reference.judge.judged(Drill::CancelWait, reference.facts);
+        assert_eq!(judged.verdict(), Verdict::Pass, "{judged:?}");
+        assert!(reference.world.remove(), "the run's names are removed");
+        for (shift, verdict) in [(0, Verdict::Pass), (1, Verdict::Fail)] {
+            let world = World::build(case.path(), Drill::CancelWait, !seed).expect("a world");
+            let mut planted = stored.clone();
+            planted.state = WaitState::Open;
+            planted.deadline = Timestamp::from_millis(deadline + shift);
+            let put = Transaction::new().put(Record::Wait(planted), Expect::Absent);
+            world.opened.records.commit(put).expect("a commit");
+            let played = played(Drill::CancelWait, seed, world, Recovery::Played);
+            let judged = played.judge.judged(Drill::CancelWait, played.facts);
+            let facts = judged.facts();
+            assert_eq!(facts.missed, shift == 1, "shift {shift}: {judged:?}");
+            assert!(
+                !facts.unseen && !facts.violated && !facts.unpremised,
+                "shift {shift}: {judged:?}"
+            );
+            assert_eq!(judged.verdict(), verdict, "shift {shift}: {judged:?}");
+            assert!(played.world.remove(), "the run's names are removed");
+        }
         finish(&case);
     }
 }

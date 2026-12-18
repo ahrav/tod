@@ -34,7 +34,8 @@ before the registration (an early run), the order of the completion and the time
 early, the registration stores the wait `Completed`, and otherwise `Open`. Three settlement calls follow:
 `cancel_task` first, then the completion and the timeout in the drawn order; a late completion is taken in just
 before its call, and the store's clock moves to the deadline before the timeout. The cancel must leave the task
-`Cancelled` with a fencing token past the claimed lease's. Each of the two later calls must
+`Cancelled` with a fencing token past the claimed lease's. After the registration, after the cancel and at the
+end the stored wait must carry the claimed task and the drawn deadline. Each of the two later calls must
 answer `AlreadySettled` with the first settlement's state, and the stored wait's state must equal it: `Completed`
 for an early run and `Cancelled` for a late one. Each take-in must store its one arrival as exactly one event,
 whose id the script binds or settles with. What it claims: over the stores on disk, the cancel takes effect, the

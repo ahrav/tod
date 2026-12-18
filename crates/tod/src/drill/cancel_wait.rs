@@ -58,9 +58,13 @@ pub(super) fn script(
     let request = WaitRequest::new(correlation, CompletionEvent, deadline, WithTask);
     facts.missed |= world.kernel.register_wait(&lease, request)? != registered_as;
     world.observe(judge)?;
-    let wait = |j: &Judge| j.last()?.wait(correlation).map(|w| (w.state, w.task));
+    let wait = |j: &Judge| {
+        j.last()?
+            .wait(correlation)
+            .map(|w| (w.state, w.task, w.deadline))
+    };
     let held = |judge: &Judge| judge.last()?.task(task).map(|t| (t.state, t.fencing_token));
-    facts.missed |= wait(judge) != Some((registered_as, task));
+    facts.missed |= wait(judge) != Some((registered_as, task, deadline));
     let mut settled = 0;
     if played {
         facts.missed |= held(judge) != Some((TaskState::Running, lease.token));
@@ -69,7 +73,7 @@ pub(super) fn script(
         let cancelled = held(judge);
         let fenced = cancelled.is_some_and(|(_, token)| token > lease.token);
         facts.missed |= !fenced || cancelled.map(|(state, _)| state) != Some(TaskState::Cancelled);
-        facts.missed |= wait(judge) != Some((first, task));
+        facts.missed |= wait(judge) != Some((first, task, deadline));
         for completion_now in [schedule.completion_first, !schedule.completion_first] {
             let settlement = match (completion_now, completion) {
                 (true, Some(id)) => Settlement::Completion(id),
@@ -89,7 +93,7 @@ pub(super) fn script(
             facts.missed |= held(judge) != cancelled;
         }
     }
-    facts.missed |= wait(judge) != Some((first, task));
+    facts.missed |= wait(judge) != Some((first, task, deadline));
     Ok(())
 }
 

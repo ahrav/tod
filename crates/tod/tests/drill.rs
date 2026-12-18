@@ -415,6 +415,12 @@ mod dr_6_cancel_wait_first_settlement_stands {
             };
             assert_eq!(states, [first], "seed {seed}");
             let wait = last.waits().next().expect("the wait");
+            let deadline = tod::drill::world::START.as_millis() + schedule.deadline_ms;
+            let deadline = Timestamp::from_millis(deadline);
+            assert_eq!(
+                wait.deadline, deadline,
+                "seed {seed}: the scheduled deadline"
+            );
             let completion = last.events().find(|event| event.correlation_id.is_some());
             let completion = completion.expect("the completion event");
             let before_timeout = completion.created_at < wait.deadline;
