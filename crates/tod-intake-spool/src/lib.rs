@@ -228,8 +228,8 @@ impl IntakeSpool {
     /// `main.user_version` mismatch, `Schema` for a `schema` mismatch, or `Failed` with its step for any other
     /// failure. A failed call keeps
     /// what it made. If `create` makes `dir` and then fails before the layout transaction commits, `open`
-    /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
-    /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
+    /// rejects the incomplete spool; after that commit `open` runs its admission checks on it, and producers may
+    /// have appended to it. The operator removes the directory only where `open` rejects it and no producer has had its path.
     /// After a failed directory sync the caller removes what the call left only where that call made it and the
     /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
@@ -345,7 +345,7 @@ impl IntakeSpool {
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
     /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. In `sound`, a
-    /// `spool.db` with owner `user`, one hard link, and a length of zero or one byte yields
+    /// `spool.db` with the same UID as a new pipe, one hard link, and a length of zero or one byte yields
     /// `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
     /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
     /// than one hard link.
@@ -365,7 +365,7 @@ impl IntakeSpool {
     /// If the check passes and the log is nonempty, `empty_log` calls `rewrite` and then truncates the log before
     /// `open` returns the handle.
     /// Under the exclusive lock, after `check_quiescent` succeeds and before `kept` opens the connection, `repair`
-    /// sets mode 0600 by path when the log is an empty regular file with one hard link, its UID equals `user`, and
+    /// sets mode 0600 by path when the log is an empty regular file with one hard link, the same UID as a new pipe, and
     /// its low nine permission bits differ from 0600.
     /// Admission compares the stored schema rows with the layout's expected rows in the same read transaction, after
     /// validating `main.user_version` and before reading `base.position`. A mismatch immediately returns
@@ -1484,7 +1484,8 @@ fn schema(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> 
 
 /// `layout_rows` derives the expected schema rows by applying `layout::STEP_1` to an in-memory database. The rows
 /// stay in `ROWS` for later calls. A failing call maps the error with `OpenError::engine(SCRATCH)` and returns
-/// before `ROWS.get_or_init`.
+/// before `ROWS.get_or_init`. If `schema` yields an empty row, `layout_rows` likewise leaves the result uncached and
+/// returns `Failed` at `SCRATCH` with code 0.
 fn layout_rows() -> Result<&'static [String], OpenError> {
     static ROWS: OnceLock<Vec<String>> = OnceLock::new();
     if let Some(rows) = ROWS.get() {
@@ -1496,6 +1497,12 @@ fn layout_rows() -> Result<&'static [String], OpenError> {
             schema(&scratch, i64::MAX)
         })
         .map_err(OpenError::engine(SCRATCH))?;
+    if built.iter().any(String::is_empty) {
+        return Err(OpenError::Failed {
+            step: SCRATCH,
+            code: 0,
+        });
+    }
     Ok(ROWS.get_or_init(|| built))
 }
 

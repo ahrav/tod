@@ -123,16 +123,29 @@ fn open_refuses_a_second_name_of_the_spool_file_and_keeps_every_name() {
     let late = case.file(elsewhere.join("late"));
     for at_connect in [false, true] {
         let before = (found(&dir), found(&elsewhere));
-        let link = || fs::hard_link(&file, &late).expect("give spool.db a second name");
+        let planted = std::cell::RefCell::new(None);
+        let link = || {
+            fs::hard_link(&file, &late).expect("give spool.db a second name");
+            planted.replace(Some((found(&dir), found(&elsewhere))));
+        };
+        let statements = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let connections = Cell::new(0);
         let answer = IntakeSpool::enter(
             &dir,
             |at: &Path| {
+                let mut connection = connect(at)?;
                 connections.set(connections.get() + 1);
                 if at_connect {
                     link();
                 }
-                connect(at)
+                let seen = std::sync::Arc::clone(&statements);
+                connection
+                    .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        rusqlite::hooks::Authorization::Allow
+                    }))
+                    .expect("count the kept connection's statements");
+                Ok(connection)
             },
             |at: &Path| {
                 if !at_connect {
@@ -143,9 +156,19 @@ fn open_refuses_a_second_name_of_the_spool_file_and_keeps_every_name() {
             &File::sync_all,
         );
         assert_eq!(
-            (answer.map(drop), connections.get()),
-            (Err(failed(crate::ONE_NAME)), usize::from(at_connect)),
-            "a second name made behind the first read (at the kept connection: {at_connect})"
+            (
+                answer.map(drop),
+                connections.get(),
+                statements.load(std::sync::atomic::Ordering::Relaxed)
+            ),
+            (Err(failed(crate::ONE_NAME)), usize::from(at_connect), 0),
+            "a second name made behind the first read (at the kept connection: {at_connect}), \
+             refused ahead of every statement"
+        );
+        assert_eq!(
+            Some((found(&dir), found(&elsewhere))),
+            planted.take(),
+            "both directories as the late name left them (at the kept connection: {at_connect})"
         );
         fs::remove_file(&late).expect("remove the late name");
         assert_eq!(
@@ -193,20 +216,20 @@ fn sound_refuses_a_user_other_than_the_files_owner_at_the_owners_step_and_passes
     let before = found(&dir);
     assert_eq!(
         crate::sound(&path, owner.wrapping_add(1)),
-        Err(failed(crate::OWNER)),
+        Err(OpenError::Failed {
+            step: "find the spool's files under this process's user",
+            code: 0
+        }),
         "the main file's owner is judged ahead of its count of names"
     );
-    assert_eq!(crate::sound(&path, owner), Err(failed(crate::ONE_NAME)));
+    assert_eq!(
+        crate::sound(&path, owner),
+        Err(OpenError::Failed {
+            step: "find the spool file under one name",
+            code: 0
+        })
+    );
     assert_eq!(found(&dir), before, "the refusals change nothing");
-    let text = |answer: Result<(u64, u64), OpenError>| answer.map_err(|error| error.to_string());
-    assert_eq!(
-        text(crate::sound(&path, owner.wrapping_add(1))),
-        Err("find the spool's files under this process's user failed with code 0".to_owned())
-    );
-    assert_eq!(
-        text(crate::sound(&path, owner)),
-        Err("find the spool file under one name failed with code 0".to_owned())
-    );
     File::options()
         .write(true)
         .open(&path)
@@ -288,6 +311,29 @@ fn open_refuses_a_log_with_frames_that_lacks_an_owner_bit_ahead_of_every_connect
         );
     }
     mode(&log, 0o600);
+    for bits in [0o640, 0o700] {
+        let framed = stored(&mut case, &format!("framed-{bits:o}"), &["a"]);
+        let handle = IntakeSpool::open(&framed).expect("open");
+        handle
+            .lock()
+            .as_ref()
+            .expect("a live connection")
+            .set_db_config(crate::HOLD, true)
+            .expect("keep the log at close");
+        handle
+            .append(&source("producer"), &arrival("b"))
+            .expect("append");
+        drop(handle);
+        let framed_log = sidecar(&framed.join(FILE_NAME), "-wal");
+        assert!(
+            fs::symlink_metadata(&framed_log).is_ok_and(|log| log.len() > 32),
+            "the log holds frames"
+        );
+        mode(&framed_log, bits);
+        let handle = IntakeSpool::open(&framed).expect("a log of bytes with both owner bits opens");
+        reads(&handle, &["a", "b"]);
+        drop(handle);
+    }
     assert_eq!(
         fs::read(&log).expect("read the log"),
         bytes,
@@ -481,14 +527,24 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
     let gone = plant(&absent, &[]);
     fs::remove_file(&absent).expect("remove the name behind the first read");
     let other_user = user.wrapping_add(1);
+    let growing = case.file(dir.join("growing"));
+    let grown = File::create_new(&growing).expect("make a file");
+    mode(&growing, 0o400);
+    let empty = stat(&growing);
+    std::io::Write::write_all(&mut &grown, b"frames").expect("write bytes behind the first read");
+    let fifo = case.file(dir.join("fifo"));
+    super::mkfifo(&fifo);
+    mode(&fifo, 0o400);
     let rows = [
         ("bytes at both reads", &bytes, both, user),
         ("bytes at the first read", &emptied, full, user),
+        ("bytes at the second read", &growing, empty, user),
         ("a second name at the first read", &linked, two, user),
         ("a second name at the second read", &linking, one, user),
         ("another inode at the name", &replaced, moved, user),
         ("an absent name", &absent, gone, user),
         ("another user", &owned, plant(&owned, &[]), other_user),
+        ("a FIFO", &fifo, stat(&fifo), user),
     ];
     for (row, path, seen, user) in rows {
         let before = found(&dir);
@@ -500,26 +556,6 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
         );
     }
     assert!(crate::absent(&absent), "the absent name stays absent");
-    let growing = case.file(dir.join("growing"));
-    let grown = File::create_new(&growing).expect("make a file");
-    mode(&growing, 0o400);
-    let empty = stat(&growing);
-    std::io::Write::write_all(&mut &grown, b"frames").expect("write bytes behind the first read");
-    let fifo = case.file(dir.join("fifo"));
-    super::mkfifo(&fifo);
-    mode(&fifo, 0o400);
-    for (row, path, seen) in [
-        ("bytes at the second read", &growing, empty),
-        ("a FIFO", &fifo, stat(&fifo)),
-    ] {
-        let before = found(&dir);
-        assert_eq!(crate::repair(path, &seen, user), Ok(()), "{row}");
-        assert_eq!(
-            found(&dir),
-            before,
-            "{row}: every name, mode and byte as found"
-        );
-    }
     let failing = case.file(dir.join("failing"));
     let seen = plant(&failing, &[]);
     let before = found(&dir);
@@ -756,31 +792,40 @@ fn the_schema_read_copies_a_cell_up_to_its_bound_and_a_failed_read_answers_at_th
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let scratch = rusqlite::Connection::open_in_memory().expect("open a scratch connection");
-    for (length, copied) in [(1_024_i64, true), (1_025, false)] {
-        let sql = format!(
-            "DROP TABLE IF EXISTS cell; CREATE TABLE cell (x TEXT DEFAULT '{}')",
-            "a".repeat(usize::try_from(length - 37).expect("a length"))
-        );
+    let rows = [
+        ("a".repeat(987), 1_024_i64, true),
+        ("a".repeat(988), 1_025, false),
+        (format!("{}a", "\u{e9}".repeat(493)), 1_024, true),
+        ("\u{e9}".repeat(494), 1_025, false),
+    ];
+    for (payload, length, copied) in rows {
+        let sql =
+            format!("DROP TABLE IF EXISTS cell; CREATE TABLE cell (x TEXT DEFAULT '{payload}')");
         scratch.execute_batch(&sql).expect("make the table");
-        let stored: i64 = scratch
+        let stored: (i64, i64) = scratch
             .query_row(
-                "SELECT length(sql) FROM sqlite_schema WHERE name = 'cell'",
+                "SELECT octet_length(sql), length(sql) FROM sqlite_schema WHERE name = 'cell'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .expect("read the text's length");
-        assert_eq!(stored, length, "the table's text holds {length} bytes");
+        assert!(
+            stored.0 == length && stored.1 <= length,
+            "the table's text holds {length} bytes: {stored:?}"
+        );
         let rows = crate::schema(&scratch, 2).expect("read the schema");
         assert_eq!(
             rows.iter().map(|row| !row.is_empty()).collect::<Vec<_>>(),
             [copied],
-            "{length} bytes: the one row is copied ({copied}) or reads as a mismatch"
+            "{length} bytes in {} characters: the one row is copied ({copied}) or reads as a mismatch",
+            stored.1
         );
     }
     assert_eq!(
         OpenError::Schema.to_string(),
         "the spool file's schema differs from the layout's"
     );
+    assert_eq!(crate::SCRATCH, "build the scratch layout");
     let mut case = case("schema-read-fails");
     let dir = stored(&mut case, "spool", &["a"]);
     let mut connection = other(&dir, Duration::from_secs(5));
@@ -849,6 +894,7 @@ fn a_schema_change_behind_the_check_meets_the_kept_connections_check_ahead_of_th
             });
             let edited = std::cell::RefCell::new(None);
             let connections = Cell::new(0);
+            let checkpoints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let answer = IntakeSpool::enter(
                 &dir,
                 |at: &Path| {
@@ -862,17 +908,32 @@ fn a_schema_change_behind_the_check_meets_the_kept_connections_check_ahead_of_th
                         drop(edit);
                     }
                     edited.replace(Some(listed(&dir, &["spool.db-shm"])));
-                    connect(at)
+                    let mut connection = connect(at)?;
+                    let seen = std::sync::Arc::clone(&checkpoints);
+                    connection
+                        .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                            if let rusqlite::hooks::AuthAction::Pragma {
+                                pragma_name: "wal_checkpoint",
+                                ..
+                            } = context.action
+                            {
+                                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            rusqlite::hooks::Authorization::Allow
+                        }))
+                        .expect("count the kept connection's checkpoints");
+                    Ok(connection)
                 },
                 |at: &Path| File::open(at),
                 &File::sync_all,
             );
             let route = if shared { "shared" } else { "exclusive" };
+            let checkpoints = checkpoints.load(std::sync::atomic::Ordering::Relaxed);
             if changed {
                 assert_eq!(
-                    (answer.map(drop), connections.get()),
-                    (Err(OpenError::Schema), 1),
-                    "under the {route} lock the kept connection's check refuses the change"
+                    (answer.map(drop), connections.get(), checkpoints),
+                    (Err(OpenError::Schema), 1, 0),
+                    "under the {route} lock the kept connection's check refuses the change ahead of every checkpoint"
                 );
                 assert_eq!(
                     Some(listed(&dir, &["spool.db-shm"])),
@@ -881,6 +942,10 @@ fn a_schema_change_behind_the_check_meets_the_kept_connections_check_ahead_of_th
                 );
             } else {
                 let handle = answer.expect("the layout's own file opens");
+                assert!(
+                    checkpoints > 0 && fs::symlink_metadata(&log).is_ok_and(|log| log.len() == 0),
+                    "under the {route} lock the control's open empties the log through a checkpoint"
+                );
                 reads(&handle, &["a", "b"]);
                 drop(handle);
             }
@@ -900,6 +965,38 @@ const OTHER_OWNER_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_own
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OWNERS: [&str; 5] = ["main", "log", "empty", "unwritable", "control"];
 const UNWRITABLE: &str = "/sys/devices/system/cpu/online";
+const HANDED: [(&str, &str); 2] = [
+    ("mnt", OTHER_OWNER_PARENT),
+    ("user", OTHER_OWNER_PARENT_USER),
+];
+const BIND: &str = "mount --bind \"$1\" \"$2\" && mount --bind \"$3\" \"$4\" && mount --bind \"$5\" \"$6\" && \
+     mount --bind \"$7\" \"$8\" && shift 8 && exec \"$@\"";
+
+fn targets(case: &Path) -> [(PathBuf, &'static str, bool); 4] {
+    let [main, log, empty, unwritable, _] = OWNERS.map(|name| case.join(name));
+    [
+        (main.join(FILE_NAME), "/etc/passwd", true),
+        (sidecar(&log.join(FILE_NAME), "-wal"), "/etc/passwd", true),
+        (
+            sidecar(&empty.join(FILE_NAME), "-wal"),
+            "/proc/version",
+            false,
+        ),
+        (
+            sidecar(&unwritable.join(FILE_NAME), "-wal"),
+            UNWRITABLE,
+            true,
+        ),
+    ]
+}
+
+fn of_another(seen: &fs::Metadata, own: u32, bytes: bool) -> bool {
+    seen.is_file()
+        && seen.nlink() == 1
+        && seen.uid() != own
+        && seen.mode() & 0o077 != 0
+        && (seen.len() > 0) == bytes
+}
 
 fn namespace(kind: &str) -> Option<OsString> {
     fs::read_link(format!("/proc/self/ns/{kind}"))
@@ -911,11 +1008,17 @@ fn host_binds(case: &Path) -> bool {
     let Ok(own) = fs::symlink_metadata(case).map(|found| found.uid()) else {
         return false;
     };
-    let another = |path: &str, empty: bool| {
-        fs::symlink_metadata(path)
-            .is_ok_and(|found| found.is_file() && found.uid() != own && (found.len() == 0) == empty)
+    let another = |path: &str, bytes: bool| {
+        fs::symlink_metadata(path).is_ok_and(|seen| of_another(&seen, own, bytes))
     };
     let unwritable = fs::symlink_metadata(UNWRITABLE).is_ok_and(|found| found.mode() & 0o200 == 0);
+    if !(another("/etc/passwd", true)
+        && another("/proc/version", false)
+        && another(UNWRITABLE, true)
+        && unwritable)
+    {
+        return false;
+    }
     let target = case.join("probe");
     File::create_new(&target).expect("make the probe's target");
     let binds = ["/etc/passwd", "/proc/version", UNWRITABLE]
@@ -932,10 +1035,13 @@ fn host_binds(case: &Path) -> bool {
         });
     fs::remove_file(&target).expect("remove the probe's target");
     binds
-        && another("/etc/passwd", false)
-        && another("/proc/version", true)
-        && another(UNWRITABLE, false)
-        && unwritable
+}
+
+fn apart(own: &[Option<OsString>; 2], parent: &[Option<OsString>; 2], map: Option<&str>) -> bool {
+    own.iter()
+        .zip(parent)
+        .all(|(own, parent)| own.is_some() && parent.is_some() && own != parent)
+        && map.is_some_and(|map| map.split_whitespace().ne(["0", "0", "4294967295"]))
 }
 
 fn handed(named: &std::ffi::OsStr) -> PathBuf {
@@ -943,23 +1049,14 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
         .expect("resolve the scratch root");
     let resolved = fs::canonicalize(named).ok();
     let beneath = resolved.filter(|case| *case != root && case.starts_with(&root));
-    let kinds = [
-        ("mnt", OTHER_OWNER_PARENT),
-        ("user", OTHER_OWNER_PARENT_USER),
-    ];
-    let own = kinds.map(|(kind, _)| namespace(kind));
-    let parent = kinds.map(|(_, variable)| std::env::var_os(variable));
-    let apart = own
-        .iter()
-        .zip(&parent)
-        .all(|(own, parent)| own.is_some() && parent.is_some() && own != parent);
-    let mapped = fs::read_to_string("/proc/self/uid_map")
-        .is_ok_and(|map| map.split_whitespace().ne(["0", "0", "4294967295"]));
+    let own = HANDED.map(|(kind, _)| namespace(kind));
+    let parent = HANDED.map(|(_, variable)| std::env::var_os(variable));
+    let map = fs::read_to_string("/proc/self/uid_map").ok();
     match beneath {
-        Some(case) if apart && mapped => case,
+        Some(case) if apart(&own, &parent, map.as_deref()) => case,
         _ => panic!(
             "refused handoff: the case directory {named:?} beneath {root:?}, in the namespaces \
-             {own:?} beside the parent's {parent:?}, with a user map of its own: {mapped}"
+             {own:?} beside the parent's {parent:?}, with the user map {map:?}"
         ),
     }
 }
@@ -974,35 +1071,10 @@ fn bound_and_refused(case: &Path) {
         own,
         "the case's files read as this process's user"
     );
-    let targets = [
-        (main.join(FILE_NAME), "/etc/passwd", true),
-        (sidecar(&log.join(FILE_NAME), "-wal"), "/etc/passwd", true),
-        (
-            sidecar(&empty.join(FILE_NAME), "-wal"),
-            "/proc/version",
-            false,
-        ),
-        (
-            sidecar(&unwritable.join(FILE_NAME), "-wal"),
-            UNWRITABLE,
-            true,
-        ),
-    ];
-    for (target, other, bytes) in &targets {
-        let bound = std::process::Command::new("mount")
-            .arg("--bind")
-            .arg(other)
-            .arg(target)
-            .status()
-            .expect("run mount");
-        assert!(bound.success(), "bind {other} over {}", target.display());
+    for (target, _, bytes) in &targets(case) {
         let seen = fs::symlink_metadata(target).expect("read the bound file");
         assert!(
-            seen.is_file()
-                && seen.nlink() == 1
-                && seen.uid() != own
-                && seen.mode() & 0o077 != 0
-                && (seen.len() > 0) == *bytes,
+            of_another(&seen, own, *bytes),
             "{}: a regular file of one name and another owner, with a group or other bit",
             target.display()
         );
@@ -1063,33 +1135,61 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
             .env_remove(OTHER_OWNER_PARENT)
             .env_remove(OTHER_OWNER_PARENT_USER)
             .stdin(std::process::Stdio::null());
-        for (kind, variable) in [
-            ("mnt", OTHER_OWNER_PARENT),
-            ("user", OTHER_OWNER_PARENT_USER),
-        ] {
+        for (kind, variable) in HANDED {
             if let Some(parent) = namespace(kind) {
                 command.env(variable, parent);
             }
         }
         command.output()
     };
-    if !super::privileged() {
-        let refused = launch(std::process::Command::new(&binary))
-            .expect("run the child in this mount namespace");
-        assert!(
-            !refused.status.success()
-                && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
-            "a child in the parent's own mount namespace refuses its handoff"
-        );
-        assert_eq!(
-            dirs.each_ref().map(|dir| found(dir)),
-            before,
-            "a refused handoff changes nothing"
-        );
+    let (one, two) = (Some(OsString::from("one")), Some(OsString::from("two")));
+    let own = [one.clone(), one.clone()];
+    let others = [two.clone(), two.clone()];
+    let map = Some("0 1000 1");
+    assert!(
+        apart(&own, &others, map),
+        "namespaces apart from the parent's, with a user map of their own"
+    );
+    for (row, parent, map) in [
+        (
+            "the parent's mount namespace",
+            [one.clone(), two.clone()],
+            map,
+        ),
+        (
+            "the parent's user namespace",
+            [two.clone(), one.clone()],
+            map,
+        ),
+        ("no parent value", [None, two.clone()], map),
+        (
+            "the initial user map",
+            others.clone(),
+            Some("0 0 4294967295"),
+        ),
+        ("no user map", others.clone(), None),
+    ] {
+        assert!(!apart(&own, &parent, map), "{row}: the handoff is refused");
     }
+    let refused =
+        launch(std::process::Command::new(&binary)).expect("run the child in this mount namespace");
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
+        "a child in the parent's own mount namespace refuses its handoff"
+    );
+    assert_eq!(
+        dirs.each_ref().map(|dir| found(dir)),
+        before,
+        "a refused handoff changes nothing"
+    );
     if host_binds(case.path()) {
         let mut command = std::process::Command::new("unshare");
-        command.args(NAMESPACE).arg(&binary);
+        command.args(NAMESPACE).args(["sh", "-c", BIND, "sh"]);
+        for (target, source, _) in targets(case.path()) {
+            command.arg(source).arg(target);
+        }
+        command.arg(&binary);
         let run = launch(command).expect("run the child in a namespace");
         let out = String::from_utf8_lossy(&run.stdout);
         assert!(

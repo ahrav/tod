@@ -31,9 +31,10 @@ and the engine would open such a file with another user's mode bits deciding wha
 `Failed` at "find the spool's log as a regular file" with code 0, the spool's answer for a log that is no regular
 file or has a second hard link. For an opener that the mode bits bind, the engine cannot open a log without its
 owner's read bit, so each open of such a spool failed with the engine's code. Without the write bit the engine
-opens the log for reading alone: a first handle's open then failed at "sync the spool's log" with the system's
-code, since the step that empties the log opens it for reading and writing, and a joining open returned a handle
-whose first append failed. The refusal now comes ahead of every connection, for every opener, and the log keeps
+opens the log for reading alone: a first handle's open, and a joining open whose check passed, then failed at
+"sync the spool's log" with the system's code, since the step that empties the log opens it for reading and
+writing, and a joining open whose check met a live handle's lock returned a handle whose first append failed.
+The refusal now comes ahead of every connection, for every opener, and the log keeps
 every byte. An empty log
 passes the entries' read whatever its owner's bits.
 
@@ -49,7 +50,8 @@ metadata". The repair opens no descriptor on the log, changes no length and remo
 directory's lock is held exclusively, so no other handle of the spool lives, and the file held no byte at either
 read, so it holds no frame; a log that holds bytes is never changed, whatever its mode. A change of mode by path
 changes nothing for a descriptor that is open, and 0600 is the mode that `create` gives the spool's files; the
-engine gives an empty log that it opens the low nine bits of the main file's mode, which are 0600 for a spool that
+engine gives an empty log that it opens the low nine bits of the main file's mode where those bits are not 0 and
+its change of mode succeeds, which are 0600 for a spool that
 `create` made. A first handle's open that repairs a log so returns with the log at 0600 where `spool.db` stands
 at 0600, and at the low nine bits of the mode of `spool.db` where it stands at another mode that the open admits,
 such as 0700. An open under the shared lock runs no repair, since beside a live
@@ -91,7 +93,8 @@ step with the engine's code, as the check's other reads do.
   `Schema` returns at once on every route, as `ApplicationId` and `Layout` do; the record store's and the blob
   store's open errors each hold a reason of that name.
 - `Failed` at "build the scratch layout", the blob store's string for the same failure, against the check's step,
-  which an open under the shared lock repeats. No case reaches it.
+  which an open under the shared lock repeats where the check of the file under the directory's lock gives it.
+  A built row that the cell's bound cuts answers the same step with code 0 and is not kept. No case reaches it.
 
 **How this process's user is read.** The owner of a new pipe is the user under which the process creates files,
 and the binary's own set-up reads it that way (`run_user` of `crates/tod/src/stores.rs`); the layers keep an
@@ -107,11 +110,13 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
 | `67-the-spool-takes-six-file-rules.md`: "the record store's further rules (the journal-mode, schema, engine-file and file-length checks, the adoption of a caller's connection) wait for their evidence" | The schema check no longer waits: the check compares the stored schema with the fixed layout and refuses a difference as `OpenError::Schema`. The journal-mode check and the adoption of a caller's connection still wait. |
 | `162-replace-a-spool-through-one-checked-call-on-its-handle.md`: "`OpenError` has eight reasons; `NowNotLater` is the eighth, and only `replacement` answers it, while `create` and `open` answer the seven earlier ones." | It has nine, with `Schema`, which `create` and `open` answer; `NowNotLater` stays `replacement`'s alone. |
 | `67-what-the-spool-defends.md`: a writer that is no spool handle "changes no counter, delivery, id, layout number, base or schema object, triggers and foreign keys included" | That duty stands; a changed, missing or extra schema object is now also refused at the next open. A foreign-key setting is no row of the schema and stays the writer's duty. |
-| `183-the-spool-s-open-refuses-a-log-or-an-index-with-a-second-har.md`: "A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a second spool" and "The copy is not opened, and every name of it is removed, `spool.db`'s included." | `open` now refuses a spool whose `spool.db` has a second name, so an open of such a copy, and of the spool beside it, answers `Failed` at "find the spool file under one name" until every name of the copy is removed. The way out stands as that entry gives it. |
+| `183-the-spool-s-open-refuses-a-log-or-an-index-with-a-second-har.md`: "A copy of the directory by hard links also shares `spool.db` with the spool, and no way out above makes it a second spool" and "The copy is not opened, and every name of it is removed, `spool.db`'s included." | `open` now refuses a spool whose `spool.db` has a second name, so an open of such a copy, and of the spool beside it, answers `Failed` at "find the spool file under one name" while `spool.db` has a second name. Removing every name of the copy, the way out that entry gives, ends it. |
+| `183-the-spool-s-open-refuses-a-log-or-an-index-with-a-second-har.md`: "`open` refuses the spool while the name of its log or index has a second link, and the refusal ends once each such name is gone or has one link, which the next `open` reads." | Where the copy also shares `spool.db`, the refusal ends once `spool.db` has one name as well; a log or an index with a second link keeps its own answer at the log's step. |
 | `245-without-its-store-watch-the-burst-fails-unless-tod-p2-waived.md`: "The variable has one key, `store-watch`.", "The package 2 acceptance tests alone read the variable. Its one reader is `unwatched` of `shared.rs`" and "no case outside package 2 reads this one" | The variable has a second key, `other-owner`, for the arm of the spool's case of a file of another owner: the host gives the process no user namespace with a mount over a file of another owner. A unit case of the spool's crate reads the variable inline, in the case's own body. The key `store-watch`, the variable's form and the failure's message stand as written. |
 | `161-an-opener-holds-spool-lock-for-the-length-of-open.md`, of the case of a lock file with a second hard link: it "puts a second name of `spool.db` at the lock file's name while no handle is open" and "The handle that `open` returns holds the lock that a handle under a lock file of one link holds" | That fixture is now refused at the one-name step; the case holds its assertions on an admitted handle over a lock file of its own inode with a second name. |
-| `161-an-opener-holds-spool-lock-for-the-length-of-open.md`: "A copy of a spool directory made of hard links leaves `spool.lock` with two links, and each of the two directories then admits one handle at a time until a new empty file replaces its `spool.lock`." | Such a copy also shares `spool.db`, so both directories now answer `Failed` at "find the spool file under one name" until every name of the copy is removed, whether or not `spool.lock` is replaced. A `spool.lock` with a spare name beside a `spool.db` of one name still admits one handle at a time. |
-| `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`: "a log or index that a kill left in the masked moment is refused at the next open until its mode is repaired." | For the spool's log, a first handle's open now sets an empty log at a masked mode, of this process's user and of one name, to 0600 behind a passed check and goes on. The limit stands for the spool's index, for a log that holds bytes, for an open under the shared lock and for the record store. |
+| `161-an-opener-holds-spool-lock-for-the-length-of-open.md`: "A copy of a spool directory made of hard links leaves `spool.lock` with two links, and each of the two directories then admits one handle at a time until a new empty file replaces its `spool.lock`." | Such a copy also shares `spool.db`, so both directories now answer `Failed` at "find the spool file under one name" while `spool.db` has a second name, whether or not `spool.lock` is replaced; removing every name of the copy, as entry 183 gives it, is the way out. A `spool.lock` with a spare name beside a `spool.db` of one name still admits one handle at a time. |
+| `161-an-opener-holds-spool-lock-for-the-length-of-open.md`: "is a regular file with more than one hard link, or cannot be opened, for any error of the kind's read or of the open, `open` works under the directory's exclusive lock alone, one handle at a time." | A `spool.lock` that is a second name of `spool.db` is refused at the one-name step ahead of that course; a lock file of its own inode with a spare name still takes it. |
+| `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`: "a log or index that a kill left in the masked moment is refused at the next open until its mode is repaired." | For the spool's log, a first handle's open now sets an empty log at a masked mode, of this process's user and of one name, to 0600 behind a passed check and goes on. An open under the shared lock runs no repair and keeps the engine's answer that limit 3 gives. The limit stands for the spool's index, for a log that holds bytes and for the record store. |
 | `163-a-spool-at-its-size-budget-refuses-an-append-and-every-store.md`: "with a repeated delivery row and no unique index", and `67-the-spool-s-tests.md`: "replace the two tables with ones that carry no CHECK constraint" | Those cases keep their rows and their assertions under the layout's own schema text, since an open now refuses the changed schema: a repeated row stands under an index whose text says `UNIQUE`, and a base or a source row that the layout's checks forbid is written with the engine's check constraints switched off for the writing connection. |
 | `67-what-the-spool-defends.md`, the list that opens "At admission `open` refuses a directory or `spool.db` that is missing, no directory or no regular file, or carries a group or other mode bit" | The list gains a `spool.db` with a second name or of another owner, a log of another owner, a log that holds bytes without an owner's bit, and a schema that differs from the layout's. |
 
@@ -122,7 +127,8 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
 - a file of another owner: the spool stays unopened until a person who may change a file's owner has put the files
   under the user that the spool's processes run as;
 - a log that holds bytes without an owner's bit: its owner sets the bit;
-- a schema that differs: the spool stays unopened, its file and log are kept as found for a person to read with
+- a schema that differs: the spool stays unopened, its file and log are kept as found, apart from what limit 9
+  gives for an opener at effective user 0, for a person to read with
   the engine's own tools, and the producers write to a replacement spool.
 
 **The limits.**
@@ -157,29 +163,34 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    the inode number.
 7. A file's owner is read from its metadata by name. Where the spool's directory stands behind a mount that maps
    owners, the check judges the owner as that view shows it. In a user namespace that maps neither this process's
-   user nor the file's owner, both read as the kernel's overflow user, and the check passes the file; the engine's
-   own access then rests on the process's real user. Where a namespace maps this process's user to the number of
+   user nor the file's owner, both read as the kernel's overflow user, and the check passes the file; the kernel
+   then decides the engine's access by the process's own credentials and not by the numbers that the namespace
+   shows. Where a namespace maps this process's user to the number of
    the overflow user and leaves the file's owner unmapped, the two read alike as well, and the check passes a file
    of another owner.
 8. The repair's change of mode is a change by path, which follows a symbolic link that stands at the log's name
    after the second read. The caller keeps the directory and its entries as they are for the span of the call, as
    for limit 2, and no other writer of the spool's directory stands beside an open.
-9. An opener at effective user 0. The engine's open of a log or of an index by a process at effective user 0 sets
-   the file's owner and group to those of `spool.db`, also in an open that the check then refuses. For a log that
-   holds bytes such a refusal can so change the log's group, its change time and a set-id bit, while its owner and
-   its bytes stay, since the entries' read admits a log of this process's user alone; for an index it can change
-   the owner too. The mode bits do not bind such an opener, so the engine's answers for a log's mode that limit 3
-   and the paragraph on the log's owner bits give are those of an opener that the mode bits bind; the spool's
-   refusal of a log that holds bytes without an owner's bit holds for every opener.
+9. An opener at effective user 0. The engine's open of a log by a process at effective user 0, where the low nine
+   bits of the mode of `spool.db` are not 0, and its first attachment of an index in a process, try to set that
+   file's owner and group to those of `spool.db`, also in an open that the check then refuses, and the engine
+   ignores a failure of that change. For a log that holds bytes such a refusal can so change the log's group, its
+   change time and a set-id bit, while its owner and its bytes stay, since the entries' read admits a log of this
+   process's user alone; for an index it can change the owner too. An opener whose credentials override the mode
+   bits, as effective user 0 usually does, is not bound by them, so the engine's answers for a log's mode that
+   limit 3 and the paragraph on the log's owner bits give are those of an opener that the mode bits bind; the
+   spool's refusal of a log that holds bytes without an owner's bit holds for every opener.
 
 **The cases.** Twelve unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
-starts its own test binary again through `unshare --user --map-root-user --mount`; the child binds `/etc/passwd`
+starts its own test binary again through `unshare --user --map-root-user --mount`: the command that `unshare`
+starts in the new namespaces binds `/etc/passwd`
 over a `spool.db` and over a log that holds bytes, `/proc/version`, which holds 0 bytes by its metadata, over
 an empty log, and `/sys/devices/system/cpu/online`, which holds bytes by its metadata and lacks its owner's write
-bit, over a third log, so that the log's owner is judged ahead of the log's mode. The child takes its handoff
-only where its mount and user namespaces differ from the parent's and its user map is its own. Where the host
-gives no such namespace, no bind of each of those files over a file of the case inside it, or no such file of
-another owner, or the case runs as the
+bit, over a third log, so that the log's owner is judged ahead of the log's mode, and then runs the test binary.
+The child issues no mount: it checks the bound files and takes its handoff only where its mount and user
+namespace links differ from the values that the parent hands it and its user map is not the initial one. Where
+the host gives no such namespace, no bind of each of those files over a file of the case inside it, or no such
+file of one name and another owner with a group or other bit, or the case runs as the
 host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
 `TOD_P2_WAIVED_ARMS` lists `other-owner`; with the key it writes `passed over: <arm>` to standard error and runs
 its controls. Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
