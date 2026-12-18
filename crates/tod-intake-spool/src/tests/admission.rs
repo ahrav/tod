@@ -1346,6 +1346,7 @@ const HANDED: [(&str, &str); 2] = [
     ("user", OTHER_OWNER_PARENT_USER),
 ];
 const BIND: &str = "while [ \"$1\" != -- ]; do mount --bind \"$1\" \"$2\" || exit 1; shift 2; done; shift; exec \"$@\"";
+const READ: &str = "mount --bind \"$1\" \"$2\" && exec cat \"$2\"";
 
 fn owner_bindings(mut available: impl FnMut(&str) -> bool) -> Option<bool> {
     (available("/etc/passwd") && available("/proc/version")).then(|| available(UNWRITABLE))
@@ -1446,7 +1447,7 @@ fn host_binds(case: &Path) -> Option<bool> {
                 && (source != UNWRITABLE || seen.mode() & 0o200 == 0)
         }) && std::process::Command::new("unshare")
             .args(NAMESPACE)
-            .args(["mount", "--bind", source])
+            .args(["sh", "-c", READ, "sh", source])
             .arg(&target)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
