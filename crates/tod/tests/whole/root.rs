@@ -68,6 +68,7 @@ const TIMED: &str = "TOD_WHOLE_TIMED";
 const RACES: &str = "TOD_WHOLE_RACES";
 const CUTS: &str = "TOD_WHOLE_CUTS";
 const LIMITS: &str = "TOD_WHOLE_LIMITS";
+const FEED_EXE: &str = "TOD_WHOLE_FEED_EXE";
 pub const STORES: &str = "stores";
 pub const SPOOL: &str = "spool";
 pub const DESTINATION_FILE: &str = "destination.jsonl";
@@ -250,7 +251,10 @@ fn role(root: &Path, role: &str, shape: Shape) -> Command {
 /// take one of its files past `bytes` is cut there and the role then ends by `SIGXFSZ`. With `(bytes, true)`
 /// the limit is the soft one alone and the role ignores `SIGXFSZ`, so that write fails and the role runs on.
 fn role_within(root: &Path, role: &str, shape: Shape, limit: Option<(u64, bool)>) -> Command {
-    let exe = std::env::current_exe().expect("the test binary's path");
+    let exe = match std::env::var_os(FEED_EXE) {
+        Some(path) if role == "feed" => PathBuf::from(path),
+        _ => std::env::current_exe().expect("the test binary's path"),
+    };
     let held =
         HELD.get_or_init(|| tod::descriptors::inherited().expect("the descriptor table reads"));
     let shell = if held.iter().all(|fd| *fd <= 9) {
