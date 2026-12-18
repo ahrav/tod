@@ -1303,14 +1303,18 @@ mod acceptance {
                 let (kernel, store) = (dying.worker.kernel.clone(), dying.worker.store.clone());
                 let (raced_lease, raced_policy) = (lease.clone(), case.policy.clone());
                 let append = winner.clone();
-                let reserving = handle.worker.store.inner();
-                reserving.before_get(Key::Spend(case.scope), move || {
+                let (reserving, spend) = (handle.worker.store.clone(), Key::Spend(case.scope));
+                let (second, read_again) = (reserving.clone(), spend.clone());
+                let first_turn = move || {
                     let records = store.inner().records();
                     records.kill_after(records.commits() + INPUT_COMMIT as u64);
                     let outcome =
                         kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
                     let rule = "the first turn died behind its input commit";
                     assert!(records.killed(), "{rule}: {outcome:?}");
+                };
+                reserving.inner().before_get(spend, move || {
+                    second.inner().before_get(read_again, first_turn);
                 });
                 let (_, version) = spend_of(rig, case.scope).unwrap();
                 let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
@@ -1370,6 +1374,41 @@ mod acceptance {
                         "{name}: {rule}"
                     );
                 }
+            }
+            {
+                let (store, dying) = (handle.worker.hooked(), case.handle());
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&case, &lease, &winner);
+                let rule = "a first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let mut entry = case.entry(TraceLabel::Input, position + 4).unwrap();
+                entry.id = run_entry_id(run, TraceLabel::Input, position + 5);
+                let peer = rig.worker_store();
+                store.before_get(Key::Spend(case.scope), move || {
+                    let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                    assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                });
+                let row = spend_of(rig, case.scope).unwrap();
+                let tried = store.commit_attempts().len();
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the position's input stands at the plan under the derived id";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let rule =
+                    "the input is judged ahead of the hold under the turn's id: no id is minted";
+                assert_eq!(handle.draws.drawn(), minted, "{rule}");
+                let rule = "the turn tried no commit, and the row keeps its holds and its version";
+                let after = (
+                    store.commit_attempts().len(),
+                    spend_of(rig, case.scope).unwrap(),
+                );
+                assert_eq!(after, (tried, row), "{rule}");
+                assert_eq!(
+                    case.stand_in().calls().len(),
+                    logged,
+                    "the turn sent nothing"
+                );
             }
 
             // An output limit below the stand-in's 32-byte answer cuts it.
@@ -3147,6 +3186,54 @@ mod acceptance {
                 "the second refusal sends nothing"
             );
             assert_eq!(case.entry(TraceLabel::Input, 0), None);
+
+            let taken = Case::new(case.policy.clone(), ROOMY);
+            let rig = &taken.rig;
+            let handle = taken.handle();
+            let lease = handle.worker.lease(rig, taken.scope);
+            handle.kernel().begin_run(&lease, taken.run, &[]).unwrap();
+            let first = taken.first_prefix().len() + first_append.len();
+            let cap = taken.quote(first).billionths() - short;
+            let version = set_cap(rig, &taken.observer, taken.scope, cap);
+            let note = budget_note(rig, taken.scope, version);
+            let landing = |position: u64| {
+                let mut entry = taken.entry(TraceLabel::Checkpoint, 0).unwrap();
+                entry.id = run_entry_id(taken.run, TraceLabel::Input, position);
+                entry.kind = TraceLabel::Input.kind();
+                let (key, peer) = (Key::TraceEntry(entry.id), rig.worker_store());
+                let lands = move || {
+                    let put = Transaction::new().put(Record::TraceEntry(entry), Expect::Absent);
+                    assert_eq!(peer.commit(put), Ok(()), "the position's input lands");
+                };
+                (key, lands)
+            };
+            let store = handle.worker.hooked();
+            let alert = [b"tod alert v1: budget".to_vec()];
+            let (puts, tried) = (handle.blobs.puts().len(), store.commit_attempts().len());
+            store.before_get(Key::Spend(taken.scope), landing(0).1);
+            let answer = handle.call(&taken, &lease, &first_append);
+            let rule = "an input that stands at the plan is answered ahead of the cap";
+            assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+            let rule = "the turn put no blob, tried no commit and left no alert note";
+            let wrote = (handle.blobs.puts().len(), store.commit_attempts().len());
+            assert_eq!(wrote, (puts, tried), "{rule}");
+            assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+            let (input, lands) = landing(1);
+            store.before_commit(lands);
+            let answer = handle.call(&taken, &lease, &second_append);
+            let rule = "an input that lands at the alert note's commit refuses that commit";
+            assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+            let refused = [Err(CommitError::Conflict(input))];
+            assert_eq!(store.commit_attempts()[tried..], refused, "{rule}");
+            assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+            let rule = "the alert's text, put ahead of that commit, is the one blob put";
+            assert_eq!(handle.blobs.puts()[puts..], alert, "{rule}");
+            let answer = handle.call(&taken, &lease, &second_append);
+            let rule = "with no input in its way the next turn is over the cap and leaves the note";
+            let denied = Err(KernelError::Denied(DenialKind::Budget));
+            let noted = rig.observer().get(&note).unwrap().map(|row| row.version());
+            assert_eq!((answer, noted), (denied, Some(1)), "{rule}");
+            assert!(taken.stand_in().calls().is_empty(), "no turn sent");
         }
 
         #[test]

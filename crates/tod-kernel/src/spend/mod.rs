@@ -48,10 +48,11 @@ impl Kernel {
     }
 
     /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
-    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. After
-    /// `Admit::Admitted`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
+    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. Ahead of
+    /// `Spend::admit`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
     /// existing entry is `Contended` before any write. It returns the scope whose spend row took the hold.
-    /// The spend put carries an `Expect::Absent` check of the supplied `input` entry's key.
+    /// The spend put and the budget note's put each carry an `Expect::Absent` check of the supplied `input`
+    /// entry's key.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
@@ -97,6 +98,13 @@ impl Kernel {
             let fenced = Transaction::new()
                 .fence(lease.task, lease.token)
                 .check(scope_key.clone(), Expect::Version(vs));
+            let fenced = match input.map(Key::TraceEntry) {
+                None => fenced,
+                Some(taken) if self.load::<TraceEntry>(&taken)?.is_some() => {
+                    return Err(KernelError::Contended);
+                }
+                Some(vacant) => fenced.check(vacant, Expect::Absent),
+            };
             // A task version change can leave the lease valid. The reservation may proceed if
             // the lease still passes fencing and the task is running in the original scope.
             let still_eligible = || -> Result<bool, KernelError> {
@@ -106,16 +114,6 @@ impl Kernel {
             let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
-                    let vacant = input.map(Key::TraceEntry);
-                    if let Some(taken) = &vacant
-                        && self.load::<TraceEntry>(taken)?.is_some()
-                    {
-                        return Err(KernelError::Contended);
-                    }
-                    let guarded = match vacant {
-                        Some(vacant) => fenced.check(vacant, Expect::Absent),
-                        None => fenced,
-                    };
                     // The put takes one store version of the row, and each hold's settle takes one more.
                     let holds = u64::try_from(grown.holds.len()).ok();
                     let last = expect
@@ -126,7 +124,7 @@ impl Kernel {
                         if !still_eligible()? {
                             return Ok(Plan::Retry);
                         }
-                        let put = guarded.put(Record::Spend(grown), expect);
+                        let put = fenced.put(Record::Spend(grown), expect);
                         return Ok(Plan::Commit(put, Ok(scope_id)));
                     }
                     KernelError::OutOfRange
