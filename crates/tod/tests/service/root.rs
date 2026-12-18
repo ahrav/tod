@@ -27,6 +27,12 @@ use rustls::pki_types::CertificateDer;
 
 use super::{Case, LINE};
 
+#[cfg(feature = "listener-https")]
+#[path = "stand_in.rs"]
+mod stand_in;
+#[cfg(feature = "listener-https")]
+pub use stand_in::*;
+
 #[derive(Clone)]
 pub struct StoreClock(Arc<AtomicU64>);
 

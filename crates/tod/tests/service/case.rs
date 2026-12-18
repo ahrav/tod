@@ -6,6 +6,7 @@
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tod::stores::Scratch;
 
@@ -25,6 +26,8 @@ pub const LINE: [&str; 10] = [
     "--region",
     "test-1",
 ];
+
+pub const DEADLINE: Duration = Duration::from_secs(60);
 
 pub struct Case {
     dir: PathBuf,
