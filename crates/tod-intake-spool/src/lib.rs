@@ -144,6 +144,8 @@ impl std::ops::DerefMut for LiveConnection {
     }
 }
 
+/// `INDEXES` holds at most one `Index` for each `key`, and its `descriptors` stay open until the last `Share` of
+/// that `key` drops and closes them while the `list` guard holds the `INDEXES` lock.
 struct Index {
     key: (u64, u64),
     shares: usize,
@@ -421,10 +423,14 @@ impl IntakeSpool {
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
     /// errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
-    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
-    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// checkpoint returns `Failed` at "empty the spool's log" with code 5; another engine error of
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
-    /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
+    /// engine's code. Under the write lock `rewrite` compares the log with the engine's index header, and a log
+    /// whose header salts or `checksum` over the admitted frames differ from the index header's, a log shorter
+    /// than those frames, a copied count above an admitted count of 1 or more, two copies of the index header
+    /// that differ, and an index header that `indexed` cannot read return `Failed` at "compare the log with the
+    /// engine's index" with code 0 before log sync or checkpointing. A failed open, read, write or sync
+    /// of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
     /// The mode checks resolve entries by name, so the
@@ -559,6 +565,8 @@ impl IntakeSpool {
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
+    /// `admit` keeps the share that `Share::take(path)` returns in the `LiveConnection` until after `db` closes.
+    /// `LiveConnection` drops `db` before `live`, so the connection closes before the directory's lock is released.
     /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
     fn admit(
         connection: Connection,
