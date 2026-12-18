@@ -24,6 +24,18 @@ const SIZES: &str = "TOD_WHOLE_LOOKUP_SIZES";
 const TAKEN: &str = "TOD_WHOLE_LOOKUP_TAKEN";
 const READ: &str = "TOD_WHOLE_LOOKUP_READ";
 const ROUNDS: usize = 3;
+const COLD: &str = "TOD_WHOLE_LOOKUP_COLD";
+
+fn uncache(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).expect("the directory lists") {
+        let path = entry.expect("an entry").path();
+        let dropped = std::process::Command::new("dd")
+            .arg(format!("if={}", path.display()))
+            .args(["iflag=nocache", "count=0", "status=none"])
+            .status();
+        assert!(dropped.is_ok_and(|status| status.success()), "{path:?}");
+    }
+}
 
 struct Unacked(Arc<IntakeSpool>);
 
@@ -103,35 +115,50 @@ pub fn cost() {
         let began = Instant::now();
         let root = scratch(&run, &format!("lookup-{n}"), shape);
         let laid = began.elapsed();
-        let opened = stores::open(&root.join(STORES)).expect("the stores open");
-        let records: Arc<dyn RecordStore> = Arc::new(opened.records);
-        let spool = Arc::new(IntakeSpool::open(&root.join(SPOOL)).expect("the spool opens"));
+        let open = || {
+            let opened = stores::open(&root.join(STORES)).expect("the stores open");
+            let records: Arc<dyn RecordStore> = Arc::new(opened.records);
+            let spool = Arc::new(IntakeSpool::open(&root.join(SPOOL)).expect("the spool opens"));
+            (records, Arc::new(opened.blobs), spool)
+        };
+        let (records, blobs, spool) = open();
         let began = Instant::now();
         let wanted = n * percent / 100;
-        let taken = take_in(Arc::clone(&records), Arc::new(opened.blobs), &spool, wanted);
+        let taken = take_in(Arc::clone(&records), blobs, &spool, wanted);
         let took_in = began.elapsed();
         println!(
             "lookup n={n}: laid in {} ms, {taken} taken in with no acknowledgement in {} ms",
             laid.as_millis(),
             took_in.as_millis()
         );
+        let cold = std::env::var_os(COLD).is_some();
+        let mut handles = Some((records, spool));
         for (round, max) in batches.split(',').flat_map(|max| (1..=ROUNDS).map(move |round| (round, max))) {
+            if cold {
+                drop(handles.take());
+                uncache(&root.join(SPOOL));
+                uncache(&root.join(STORES).join(stores::RECORDS));
+                let (records, _, spool) = open();
+                handles = Some((records, spool));
+            }
+            let (records, spool) = handles.as_ref().expect("the handles stand");
             let max: usize = max.parse().expect("a batch size");
             let (began, cpu) = (Instant::now(), pace::cpu_ms());
-            let [reads, read, ..] = walk(&spool, None, max);
+            let [reads, read, ..] = walk(spool, None, max);
             let alone = began.elapsed();
             let began = Instant::now();
-            let [_, _, found, missing] = walk(&spool, Some(records.as_ref()), max);
+            let [_, _, found, missing] = walk(spool, Some(records.as_ref()), max);
             let both = began.elapsed();
             let each = both.as_micros() as f64 / read.max(1) as f64;
             println!(
-                "lookup n={n} round={round} batch={max}: {reads} reads of {read} deliveries in {} ms; with the \
-                 lookups {} ms, {each:.1} us a delivery, found={found} missing={missing}, cpu_ms={}",
+                "lookup n={n} round={round} batch={max} cold={cold}: {reads} reads of {read} deliveries in {} ms; \
+                 with the lookups {} ms, {each:.1} us a delivery, found={found} missing={missing}, cpu_ms={}",
                 alone.as_millis(),
                 both.as_millis(),
                 pace::cpu_ms() - cpu
             );
         }
+        let (_, spool) = handles.as_ref().expect("the handles stand");
         let source = source();
         let last = spool.last(&source).expect("the last position reads");
         let began = Instant::now();
