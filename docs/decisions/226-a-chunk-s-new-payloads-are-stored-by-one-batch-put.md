@@ -40,13 +40,23 @@ of the port. In order:
   batch takes no write lock, commits nothing and answers the hashes.
 - Otherwise the batch is one `BEGIN IMMEDIATE` transaction at the handle's sync level: for each payload that the
   first probe did not find stored, in input order, the upsert and a second probe of the written row, then, behind
-  the last upsert, one more probe of each of those rows ahead of the last, then one `COMMIT`. A later row's upsert
-  can remove or change an earlier row of the batch through a trigger that a peer creates after the handle's schema
-  check; the probe behind the last upsert then finds that row unwritten, and the batch fails at the step "check the
-  written payload", answers `Unavailable`, quarantines the handle and rolls back (finding C42 of the review round on
-  the change as merged with ticket 292's branch). A put, a list of one row, takes no added probe. The added probes
-  read the rows that the batch wrote and no other, so a trigger's change to any other row stays unseen: a row
-  outside the batch, and the row of a payload of the batch that the first probe found stored, which stays advice.
+  the last upsert, one more probe of every row of the call other than the last written row, the rows that the
+  first probe found stored among them, then one `COMMIT`. So every payload of the batch, written or found stored,
+  is read behind the batch's last write, under the write lock that the transaction holds; the last written row's
+  own second probe already stands there. A row's upsert can remove or change another row of the batch through a
+  trigger that a peer creates after the handle's schema check, and another connection can remove a row between the
+  first probe that found it stored and the batch's write lock; the probe behind the last upsert then finds that row
+  missing or with other bytes, and the batch fails at the step "check the written payload", answers `Unavailable`,
+  quarantines the handle and rolls back. For a row that the batch wrote this answers finding C42 of the review
+  round on the change as merged with ticket 292's branch; for a row that the first probe found stored it is the
+  change that the decision panel named on 17 December, when it ruled on the declines of the findings C1 and C48 of
+  the first review round and C1 and C18 of the second. One prepared statement serves those probes, and a put, a
+  list of one row, prepares and runs no added statement. A trigger's change to a row outside the batch stays
+  unseen. The limit that stays: a batch whose every payload the first probe finds stored opens no transaction, as
+  a put's repeat opens none, and answers from probes that ran outside a transaction, so a row that another
+  connection removes behind its probe stays absent behind that `Ok`. The port holds no call that removes a blob
+  and the adapter no statement that removes a row; a recheck that writes a missing row again, in place of the
+  refusal, belongs to the first writer that removes a blob row.
   No statement sets a sync
   level. Two equal payloads in one batch are one row and two equal hashes.
 - Each failure takes `put`'s class, quarantine and fault: a payload over the length limit answers `Refused` and
@@ -262,19 +272,25 @@ that the storage made the bytes durable. No check observes: a power loss; a miss
 engine's commit, a checkpoint or the build of a file; a kill of a writer that started beside a killed writer's
 frames, since each killed child starts from an empty log and the parent's batch beside that log runs to its end;
 a put of an adapter that fails under the default body, where the port's unit case fails the put of a recording
-double alone; another writer
-between a batch's probe and its write lock, where a row that writer removes stays absent behind the batch's `Ok`,
-as behind a put's repeat; a busy lock, the page cap, an engine error of a later row's second probe and a failed
+double alone; a row that another writer removes behind the probes of a batch whose every payload is found stored,
+which stays absent behind the batch's `Ok`, as behind a put's repeat; the count of the probes behind a batch's
+last upsert, where a pass that reads the last written row as well passes every case; a busy lock, the page cap,
+an engine error of a later row's second probe and a failed
 sync met by a batch of several rows, and that a first batch of stored payloads in the mode with no sync makes no sync of the
 log, all of which `put`'s cases hold only while the write path is shared; a failed batch of a plan narrowed
 behind a refused arrival, where the kernel's case reads the batch calls of a sound store; a call of an empty batch
 on a sound handle that opens no compartment and leaves the root's names as they stand, such as a sync of the root;
 that a wiring hands the kernel a store whose batch
 reaches the override, which the trace's 88 payload commits show for the bench's wiring alone; a hash index that
-misses a stored hash, or holds two entries for one hash; a trigger's change to a row that the batch did not write. A second
+misses a stored hash, or holds two entries for one hash; a trigger's change to a row outside the batch. A second
 probe that finds the payload unwritten is
 observed over a hash index that names a row of another stored hash, the probe behind the last upsert that finds an
-earlier row removed or rewritten by its own case, whose trigger a peer creates after the handle's schema check, and
+earlier written row removed or rewritten by its own case, whose trigger a peer creates after the handle's schema
+check, that probe on a row that the first probe found stored by two cases: under such a trigger, with the stored
+payload ahead of the new one and behind it, in
+`a_batch_whose_write_removes_or_rewrites_a_row_its_first_probe_found_stored_fails_and_stores_none_of_it`, and
+behind a peer that removes the stored row as the batch prepares its `BEGIN`, through an adopted connection's
+authorizer, in `a_batch_fails_where_a_peer_removes_a_stored_row_between_its_first_probes_and_its_write_lock`, and
 a log hook's error behind the commit by
 its own case.
 
@@ -335,9 +351,14 @@ leave the span stand nowhere else in the trace.
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`, with the byte counts of `140dd3a`. The measure gate's five
 runs of each bench on the hardware class, base against this change's last code head, give the burst pair's
-readings and their distances from those limits. They are owed: a documents step behind the gate's run writes them
-here with the measured commit. Runs on a host outside the hardware class are a rehearsal that grades nothing, and
-this entry takes no distance from them. Close would be 216,436 events/s or more and 0.0088 s or less.
+readings and their distances from those limits. The gate measured the commit `62e00f98` against its base
+`965a5b39`, and `62e00f98` is the last head whose code lines equal this change's final head's, as issue 226's
+definition of a decision entry has it. `burst_intake` read 571.559667 events/s at the base and 2723.222031
+events/s at the head, and `oldest_pending_age` read 3.296 s at the base and 0.687 s at the head. The head's
+`burst_intake` stands at 1.13 percent of its limit, the limit 88.3 times the reading, and the head's
+`oldest_pending_age` at 85.9 times its limit. Runs on a host outside the hardware class are a rehearsal that
+grades nothing, and this entry takes no distance from them. Close would be 216,436 events/s or more and 0.0088 s
+or less. Neither reading reaches them, at the base or at the head.
 
 The burst pair reads `owed`. Behind this change the span holds 272 synced commits, where the stair behind the
 acknowledgement's ticket is 184 and the derived limit counts 18. The terms that remain, each with the rung of
