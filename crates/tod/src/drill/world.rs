@@ -65,7 +65,7 @@ impl World {
         let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
         let compartment = wire::registered(&opened, &publish).ok()?;
-        let base = opened.spool.acked(&setup::source()).ok()?;
+        let base = fresh_base(&opened)?;
         let ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
         Some(Self {
             run,
@@ -174,6 +174,14 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn fresh_base(opened: &Opened) -> Option<Position> {
+    let (source, base) = (setup::source(), START.as_millis().checked_mul(1 << 20)?);
+    let base = Position::new(base)?;
+    let found = [opened.spool.last(&source), opened.spool.acked(&source)];
+    let fresh = found.iter().all(|at| at.as_ref().ok() == Some(&base));
+    fresh.then_some(base)
+}
+
 pub(super) fn arrival(key: &str) -> Result<Arrival, Missed> {
     let delivery = DeliveryKey::new(key).map_err(|_| Missed)?;
     let kind = EventKind::new(KIND).map_err(|_| Missed)?;
@@ -257,9 +265,11 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::sync::Arc;
 
+    use tod_core::ports::clock::Clock;
     use tod_core::ports::destination::Destination;
-    use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::ports::intake::{Arrival, Intake};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::predicates::HeldWrite;
@@ -268,14 +278,19 @@ mod tests {
         OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
     };
 
+    use tod_store_sqlite::HostClock;
+
     use super::{
-        DESTINATION, Missed, START, World, arrival, held_write, held_writes, hex, judge, judged,
-        played,
+        DESTINATION, Missed, START, World, arrival, fresh_base, held_write, held_writes, hex,
+        judge, judged, played,
     };
     use crate::drill::verdict::{Judge, Judged, Verdict};
     use crate::drill::{Drill, Recovery, cancel_wait};
+    use crate::load;
+    use crate::serve::Stops;
     use crate::serve::layout::SINK;
     use crate::serve::setup;
+    use crate::serve::stop::Stop;
     use crate::serve::wire;
     use crate::stores::Scratch;
 
@@ -407,7 +422,7 @@ mod tests {
         let case = case("drill-ordinals");
         let mut world = World::build(case.path(), Drill::StopIntake, 2).expect("a world");
         let source = setup::source();
-        let base = world.opened.spool.acked(&source).unwrap();
+        let base = world.base;
         world.append(&arrival("k").unwrap()).unwrap();
         let tail = Position::new(base.get() + 1).unwrap();
         world.opened.spool.ack(&source, tail).unwrap();
@@ -645,6 +660,45 @@ mod tests {
             assert_eq!(judged.verdict(), verdict, "shift {shift}: {judged:?}");
             assert!(played.world.remove(), "the run's names are removed");
         }
+        finish(&case);
+    }
+
+    #[test]
+    fn a_spool_that_holds_an_append_or_an_acknowledgement_gives_no_base() {
+        let case = case("drill-base");
+        let mut world = World::build(case.path(), Drill::StopIntake, 8).expect("a world");
+        let source = setup::source();
+        let base = Position::new(START.as_millis() << 20).unwrap();
+        assert_eq!(world.base, base, "the creation time times 2^20");
+        assert_eq!(fresh_base(&world.opened), Some(base), "an untouched spool");
+        world.append(&arrival("k").unwrap()).unwrap();
+        assert_eq!(fresh_base(&world.opened), None, "one append");
+        let tail = Position::new(base.get() + 1).unwrap();
+        world.opened.spool.ack(&source, tail).unwrap();
+        assert_eq!(world.cursor().unwrap().position, Position::START);
+        let World {
+            run,
+            layout,
+            clock,
+            opened,
+            kernel,
+            compartment,
+            ..
+        } = world;
+        drop((kernel, opened));
+        let read = clock.clone();
+        let store_clock: HostClock = Arc::new(move || read.now());
+        let entropy = InMemoryEntropy::new(8);
+        let publish = BTreeSet::from([DestinationId::new(DESTINATION).unwrap()]);
+        let stops: Stops = Arc::new(|_: Stop<'_>| {});
+        let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &entropy);
+        let reopened = setup::set_up(&layout, &store_clock, &publish, ids, &stops);
+        let reopened = reopened.expect("the root opens again");
+        let found = [reopened.spool.last(&source), reopened.spool.acked(&source)];
+        assert_eq!(found.map(Result::ok), [Some(tail); 2], "a drained source");
+        assert_eq!(fresh_base(&reopened), None, "one append, acknowledged");
+        drop(reopened);
+        assert!(load::removed(&run, compartment).is_ok(), "the run's names");
         finish(&case);
     }
 }

@@ -63,8 +63,10 @@ the sink one after another, so it holds one state of the world where no write ru
 scripts ensure: each observes between its own steps, and no thread of the kernel, the stores or the serve wiring
 writes behind them. It holds every record of the store, by a scan of each record kind, at the store's time; the
 source's log, the keys the drill appended to the spool in append order, with the stored and acknowledged lengths
-the cursor's position and the spool's `acked` less the spool's base, which `World::build` reads before the first
-append, so a position past the last append keeps its own count and `Position::START` reads 0, while a position
+the cursor's position and the spool's `acked` less the spool's base, the spool's creation time
+`drill::world::START` in milliseconds times 2^20, which `World::build` takes only where the source's last and
+acknowledged positions both stand at it, so a spool that holds an append or an acknowledgement builds no world; a
+position past the last append keeps its own count and `Position::START` reads 0, while a position
 below the base fails the snapshot; and the log of the destination `test`, whose held writes are the sink's
 complete lines in file order, each with its operation id and its receipt, and whose sends are empty. A complete
 line is a held write only where it equals, byte for byte, the line the file destination writes for its key, the
