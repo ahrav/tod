@@ -2524,10 +2524,21 @@ fn front(name: &str) -> Front {
 }
 
 fn authority(count: usize) -> (String, Vec<Front>) {
+    let (root, leaves) = issuing(count);
+    (root.pem, leaves)
+}
+
+/// `issuing` returns an authority's self-signed certificate with its key, and `count` leaves that it signs.
+fn issuing(count: usize) -> (Front, Vec<Front>) {
     let key = KeyPair::generate().expect("a key");
     let mut params = named("case authority");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let pem = params.self_signed(&key).expect("the authority").pem();
+    let cert = params.self_signed(&key).expect("the authority");
+    let root = Front {
+        pem: cert.pem(),
+        der: cert.der().clone(),
+        key: key.serialize_der(),
+    };
     let issuer = Issuer::new(params, key);
     let leaf = |at: usize| {
         let key = KeyPair::generate().expect("a key");
@@ -2539,7 +2550,7 @@ fn authority(count: usize) -> (String, Vec<Front>) {
             key: key.serialize_der(),
         }
     };
-    (pem, (0..count).map(leaf).collect())
+    (root, (0..count).map(leaf).collect())
 }
 
 fn presenting(
@@ -3000,6 +3011,60 @@ mod gt_6_verified_connection_only {
             assert_eq!(refusals.read().direct + refusals.read().verified, 0);
         }
         assert_eq!(seen(&served.log), Vec::new());
+        let none = Refused {
+            direct: 0,
+            verified: 0,
+        };
+        assert_eq!(served.refusals.read(), none, "the gate counts no refusal");
+    }
+
+    #[test]
+    fn the_authority_of_the_bundle_presented_as_a_leaf_reads_the_librarys_alert_and_no_admission() {
+        let keys = keys();
+        let (root, leaves) = issuing(1);
+        let bundle = format!("{}{}", root.pem, leaves[0].pem);
+        let served = serve_wired(&keys, &bundle);
+        for version in VERSIONS {
+            let leaf = presenting(&keys, version, &leaves[0]);
+            assert_eq!(
+                talk(served.address, &leaf, &probe()),
+                (answered(), Ok(())),
+                "{version:?}: the control: the bundle's leaf is admitted"
+            );
+            let config = presenting(&keys, version, &root);
+            let mut stream = taped(served.address, &config);
+            let (completed, error) = shaken(&mut stream);
+            assert_eq!(
+                completed,
+                version.version == TLS13.version,
+                "{version:?}: the alert ends the handshake over TLS 1.2 and the first read over TLS 1.3"
+            );
+            let refused = rustls::Error::AlertReceived(AlertDescription::CertificateUnknown);
+            assert_eq!(
+                alert(&error),
+                Some(&refused),
+                "{version:?}: the library refuses a pinned authority as a client's leaf: {error:?}"
+            );
+            assert!(
+                !unframed(&stream.sock.read),
+                "{version:?}: no HTTP byte on the wire"
+            );
+
+            let (listener, refusals) = wired(&keys, &bundle);
+            let duplex = Duplex::new(&config, &probe(), usize::MAX, Duration::ZERO);
+            let outcome = duplex.served(&listener);
+            assert_eq!(outcome, Outcome::Closed(Closed::Handshake), "{version:?}");
+            assert!(
+                duplex.script().received.is_empty(),
+                "{version:?}: no HTTP byte"
+            );
+            assert_eq!(refusals.read().direct + refusals.read().verified, 0);
+        }
+        assert_eq!(
+            seen(&served.log).len(),
+            2,
+            "the two admissions of the bundle's leaf, and none of its authority"
+        );
         let none = Refused {
             direct: 0,
             verified: 0,
