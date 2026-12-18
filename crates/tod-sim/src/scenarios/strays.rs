@@ -58,7 +58,12 @@ fn unbound(push: Push) -> Push {
     }
 }
 
-fn strayed(case: &'static str, edit: fn(&mut Scenario), seed: u64, oracle: Oracle) -> Report {
+pub(crate) fn strayed(
+    case: &'static str,
+    edit: fn(&mut Scenario),
+    seed: u64,
+    oracle: Oracle,
+) -> Report {
     captured(case, seed, || {
         let plan = TaskPlan::new(&I1_STRAY_SHAPE, case, seed);
         let mut scenario = scenario(&plan, &I1_STRAY_SHAPE);
