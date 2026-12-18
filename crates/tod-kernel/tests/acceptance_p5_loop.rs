@@ -6194,21 +6194,21 @@ mod acceptance {
             fx.at(step);
             fresh(&fx);
             assert_eq!(fx.did(), PassKind::Claimed);
-            let claimed = fx.now();
-            fx.at(2 * step);
             fresh(&fx);
             assert_eq!(fx.did(), PassKind::Started);
-            (fx, task, claimed)
+            (fx, task, START + step)
         }
 
         fn fresh(fx: &Fixture) {
             let status = fx.rig.kernel.status().unwrap();
             let (cursor, _) = source_row(fx);
             let age = fx.now() - cursor.checked_at.unwrap_or(cursor.created_at).as_millis();
-            for source in &status.sources {
-                let state = source.health.state;
-                assert_ne!(state, HealthState::Stale, "a last good check {age} ms old");
-            }
+            let [listed] = &status.sources[..] else {
+                panic!("the rig's one source, listed {:?}", status.sources);
+            };
+            assert_eq!(listed.source, fx.rig.source);
+            let state = listed.health.state;
+            assert_ne!(state, HealthState::Stale, "a last good check {age} ms old");
             assert_eq!(status.alerts, [], "a last good check {age} ms old");
             let raised = fx.rig.kernel.raise_alerts(&fx.rig.source);
             assert_eq!(raised, Ok(vec![]), "a last good check {age} ms old");
@@ -6319,7 +6319,7 @@ mod acceptance {
             let page = stream.between(2, 16);
             let claimed = stream.between(1, 5_000);
             let refused = claimed + LEASE_TERM_MS / 3 + stream.between(0, 2_000);
-            let renews = refused + stream.between(0, 1_000);
+            let renews = refused + stream.between(0, TAKE_IN_MS - 1);
             let ends = renews + TAKE_IN_MS + stream.between(0, 5_000);
             let woke = claimed + TAKE_IN_MS;
             let mut fx = Fixture::new(limits(200, ends - woke, page), 0, &[]);
@@ -6336,18 +6336,19 @@ mod acceptance {
             let want = (PassKind::Quiet, true);
             assert_eq!((pass.did, took), want, "the run's first pass at the bound");
             assert_eq!(tried, [Ok(())], "the cursor's one commit");
+            let cursor = Key::SourceCursor(fx.rig.source.clone());
+            let reads = fx.store.reads(&cursor);
+            *locked(&fx.clocked.after_now) =
+                Some(Timestamp::from_millis(START + woke + TAKE_IN_MS));
             let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS - 1);
-            let want = (PassKind::Quiet, 0, false);
-            let short = "a pass one millisecond short of the bound commits nothing";
-            assert_eq!((pass.did, tried.len(), took), want, "{short}");
+            let (want, read) = ((PassKind::Quiet, 0, false, reads), fx.store.reads(&cursor));
+            let short = "a pass one millisecond short of the bound reads and commits nothing";
+            assert_eq!((pass.did, tried.len(), took, read), want, "{short}");
             let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS);
             assert_eq!((pass.did, took), (PassKind::Quiet, true), "at the bound");
             assert_eq!(tried, [Ok(())], "the cursor's one commit");
 
-            for _ in 0..8 {
-                let bump = bump_row(fx.rig.worker_store(), Key::Task(task));
-                fx.store.before_commit(bump);
-            }
+            contend(&fx, task);
             let (pass, tried, took) = placed(&mut fx, refused);
             let want = (true, PassKind::Quiet, false);
             assert_eq!((pass.renewed, pass.did, took), want, "a refused renewal");
