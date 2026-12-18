@@ -399,16 +399,16 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
 
     let long: Vec<u8> = bytes.iter().copied().cycle().take(65_537).collect();
     let long_hash = ContentHash::of(&long);
-    for _ in 0..3 {
+    for put in 1..=3 {
         assert_eq!(
             store.put(home, &long),
             Ok(long_hash),
-            "a long blob gives the hash of all its bytes on each of three puts in a row"
+            "a long blob gives the hash of all its bytes on put {put} of three in a row"
         );
         assert_eq!(
             get(home, &long_hash).map(|read| (read.len(), read == long)),
             Some((long.len(), true)),
-            "a long blob reads back whole after each of three puts in a row"
+            "a long blob reads back whole after put {put} of three in a row"
         );
     }
     assert_eq!(
@@ -419,11 +419,11 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
     let many: Vec<Vec<u8>> = (0..96)
         .map(|number| format!("conformance blob {run:x} number {number}").into_bytes())
         .collect();
-    for blob in &many {
+    for (number, blob) in many.iter().enumerate() {
         assert_eq!(
             store.put(home, blob),
             Ok(ContentHash::of(blob)),
-            "each of many blobs in one compartment gives the hash of its bytes"
+            "blob number {number} of many in one compartment gives the hash of its bytes"
         );
     }
     for (number, blob) in many.iter().enumerate() {
