@@ -22,6 +22,7 @@ use super::verdict::{Facts, Judge, Judged, Verdict, line};
 use super::{DESTINATION, Drill, Recovery, cancel_wait, stop_intake};
 use crate::load;
 use crate::serve::Stops;
+use crate::serve::host::HostFns;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup::{self, Opened};
 use crate::serve::stop::Stop;
@@ -68,7 +69,15 @@ impl World {
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let layout = Layout::new(run.path()).ok()?;
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &*entropy);
-        let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
+        let opened = setup::set_up(
+            &layout,
+            &store_clock,
+            &publish,
+            ids,
+            &stops,
+            HostFns::system(),
+        );
+        let opened = opened.ok()?;
         let sink = File::open(layout.data().join(SINK)).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
         let compartment = wire::registered(&opened, &publish).ok()?;
@@ -352,6 +361,7 @@ mod tests {
     use crate::drill::{Drill, Recovery, cancel_wait, stop_intake};
     use crate::load;
     use crate::serve::Stops;
+    use crate::serve::host::HostFns;
     use crate::serve::layout::SINK;
     use crate::serve::setup;
     use crate::serve::stop::Stop;
@@ -933,7 +943,8 @@ mod tests {
         let publish = BTreeSet::from([DestinationId::new(DESTINATION).unwrap()]);
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &entropy);
-        let reopened = setup::set_up(&layout, &store_clock, &publish, ids, &stops);
+        let fns = HostFns::system();
+        let reopened = setup::set_up(&layout, &store_clock, &publish, ids, &stops, fns);
         let reopened = reopened.expect("the root opens again");
         let found = [reopened.spool.last(&source), reopened.spool.acked(&source)];
         assert_eq!(found.map(Result::ok), [Some(tail); 2], "a drained source");

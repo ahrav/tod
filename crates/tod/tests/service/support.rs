@@ -111,7 +111,15 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: fns(),
     }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -246,12 +254,24 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let arrivals: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let item = arrival(id);
+            assert_eq!(item.key().as_str(), id, "the fixture's delivery key");
+            item
+        })
+        .collect();
+    delivered_arrivals(layout, clock, &arrivals);
+}
+
+pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) -> Vec<Event> {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    ended(&opened.records, ids.len());
+    ended(&opened.records, arrivals.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
-    for id in ids {
-        let expected = arrival(id);
-        let key = DeliveryKey::new(id).expect("a delivery key");
+    for expected in arrivals {
+        let id = expected.key().as_str();
+        let key = expected.key().clone();
         let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
         let found: Vec<&Event> = events
             .iter()
@@ -275,6 +295,7 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
             "{id}: the payload's bytes"
         );
     }
+    events
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {

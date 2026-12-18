@@ -1551,6 +1551,7 @@ mod acceptance {
             rig.put(Record::Note(event_note));
             let second = world.event_in(&rig.source, EventStatus::Pending, None);
             let plain = world.subject_in(rig.scope, world.home());
+            let beside_goal = second.clone();
             let mut untrusted = vec![
                 cited,
                 world.note_in(rig.scope, world.home(), vec![Key::Event(event), plain]),
@@ -1564,6 +1565,7 @@ mod acceptance {
                     }
                 }
             }
+            let mut reread = untrusted.clone();
             world.stream.borrow_mut().shuffle(&mut untrusted);
             for key in untrusted {
                 let task = world.clean_task();
@@ -1583,6 +1585,42 @@ mod acceptance {
                     all_but(after, &moved),
                     all_but(before, &moved),
                     "the read puts its task row alone"
+                );
+            }
+            let mut events = reread.iter().filter(|key| matches!(key, Key::Event(_)));
+            let last = events.next_back().expect("the matrix's events");
+            for key in events.chain([&beside_goal]) {
+                let Record::Event(mut event_row) = rig.row(key).into_record() else {
+                    unreachable!("an event key")
+                };
+                event_row.subjects.push(far);
+                rig.put(Record::Event(event_row));
+            }
+            let Record::Event(mut event_row) = rig.row(last).into_record() else {
+                unreachable!("an event key")
+            };
+            event_row.subjects.extend([fenced, absent]);
+            rig.put(Record::Event(event_row));
+            world.stream.borrow_mut().shuffle(&mut reread);
+            for key in reread {
+                let task = world.clean_task();
+                let before = snapshot(world.observer());
+                assert_eq!(
+                    world.kernel().read(task, &key),
+                    Ok(rig.row(&key).into_record()),
+                    "{key:?} is served as stored once the events hold subjects"
+                );
+                assert_eq!(
+                    world.facts(task),
+                    (true, false),
+                    "{key:?} exposes its reader once the events hold subjects"
+                );
+                let moved = Key::Task(task);
+                let after = snapshot(world.observer());
+                assert_eq!(
+                    all_but(after, &moved),
+                    all_but(before, &moved),
+                    "the read once the events hold subjects puts its task row alone"
                 );
             }
 

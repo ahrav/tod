@@ -1,3 +1,8 @@
+#![allow(
+    dead_code,
+    reason = "each test binary takes the part of the fixture it needs"
+)]
+
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -48,13 +53,24 @@ impl Case {
     }
 
     pub fn finish(self) {
+        self.unreplaced();
+        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
+    }
+
+    pub fn finish_empty(self, child: &str) {
+        self.unreplaced();
+        let inner = self.dir.join(child);
+        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
+        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
+    }
+
+    fn unreplaced(&self) {
         let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
         assert!(
             found.is_dir() && (found.dev(), found.ino()) == self.made,
             "{} is another directory than the one the case made",
             self.dir.display()
         );
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
     }
 }
 

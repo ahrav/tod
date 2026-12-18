@@ -3,11 +3,15 @@
     reason = "each test binary takes the part of the fixture it needs"
 )]
 
+use std::fs;
+#[cfg(feature = "listener-https")]
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(not(feature = "listener-https"))]
 use tod::serve::health::{HealthFile, Status};
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::setup::Opened;
 #[cfg(feature = "listener-https")]
 use tod::serve::wire::{self, Wired};
@@ -100,11 +104,24 @@ pub fn tls() -> Tls {
     keys().tls()
 }
 
+pub fn fns() -> HostFns {
+    HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: fs::File::sync_all,
+    }
+}
+
 #[cfg(feature = "listener-https")]
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
+    wired_at(case.root(), clock)
+}
+
+#[cfg(feature = "listener-https")]
+pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(LINE.map(Into::into)).expect("the deployment's line");
     let stops: Stops = Arc::new(|_: Stop<'_>| {});
-    let wired = wire::wire(&args, case.root(), &clock.host(), &stops, tls());
+    let wired = wire::wire(&args, root, &clock.host(), &stops, tls(), fns());
     wired.expect("the root wires")
 }
 
