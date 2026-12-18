@@ -3339,8 +3339,12 @@ fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound(
             let watch = Watch::default();
             let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
             let (asked, watched) = (Arc::clone(&log), Arc::clone(&watch));
+            let every: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
+            let handed = Arc::clone(&every);
             let hooks = Hooks {
                 instants: Some(Box::new(move |instants| {
+                    let list = instants.iter().map(|at| at.as_millis()).collect();
+                    hold(&handed, "every list").push(list);
                     let planted = hold(&watched, "watch").clone();
                     let Some((store, task)) = planted else { return };
                     let row = store.get(&Key::Task(task)).unwrap().unwrap();
@@ -3374,6 +3378,12 @@ fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound(
                 let bare = instants.contains(&expiry);
                 let instead = "the rest's end stands in place of the expiry";
                 assert!(rest == 0 || !bare, "{leg}, seed {seed}: {instead}");
+            }
+            let holds_end = |instants: &&Vec<u64>| instants.contains(&end);
+            for instants in hold(&every, "every list").iter().filter(holds_end) {
+                let what = "the rest's end stands in place of the expiry";
+                let bare = instants.contains(&expiry);
+                assert!(rest == 0 || !bare, "count {count}, seed {seed}: {what}");
             }
         }
         let what = "some call of the fault phase hands the plan its instants over the forged row";
