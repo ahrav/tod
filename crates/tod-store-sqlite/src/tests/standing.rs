@@ -585,6 +585,10 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
         let made = fs::DirBuilder::new().mode(0o700).create(&dir);
         made.expect("make the store directory");
         copy_store(Path::new(&from), &dir);
+        if std::env::var_os("TOD_STANDING_WARM").is_some() {
+            let read = fs::read(dir.join(FILE_NAME)).expect("read the copied store file");
+            assert!(!read.is_empty(), "the copied store file holds bytes");
+        }
         None
     } else {
         let store = SqliteStore::create(&dir, clock()).expect("create");
@@ -649,11 +653,18 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     let reading = Instant::now();
     let after = picture(&store);
     let picture_ms = reading.elapsed().as_millis();
+    let committing = Instant::now();
+    if at.is_none() {
+        put_all(&store, vec![subject(9_000_000)]);
+    }
+    let commit_ms = committing.elapsed().as_millis();
+    let (file_end, log_end) = lengths(&dir);
     drop(store);
     println!(
         "row step={step} events={events} subjects={subjects} smalls={smalls} records={} bytes={} \
          file_before={file_before} log_before={log_before} open_ms={open_ms} empty_ms={empty_ms} log_peak={} \
          log_grew_until_ms={} file_after={file_after} log_after={log_after} picture_ms={picture_ms} \
+         commit_ms={commit_ms} file_end={file_end} log_end={log_end} \
          hash={:016x} second_writer={probe:?}",
         after.records,
         after.bytes,
