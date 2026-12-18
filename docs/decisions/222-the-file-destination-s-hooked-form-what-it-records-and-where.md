@@ -33,7 +33,10 @@ bytes from its start. It takes the handle's mutex and the file's shared lock, as
 than the bound, for a failed lock, read or release, and on a retired handle. `BOUND` is 1,048,576 bytes. A passing
 `kill-after-accept` leaves 468 bytes in its sink, two lines of 234 bytes each, read at the seeds 0 to 11, so the
 bound stands above two thousand times what a drill writes, and one read holds at most the bound and one byte in
-memory. The drill's snapshot takes the sink's lines from this read.
+memory. The drill's snapshot takes the sink's lines from this read. No case holds that the read takes the shared
+lock: the drill reads the sink behind the holder's end, when no other handle appends, and a read with no lock
+differs only beside a live appender, which a case cannot order without a wall-clock bound; a caller that reads
+beside a live appender relies on the lock, as the method's rustdoc states.
 
 The same bound holds the hooked form's `deliver` and `lookup`. A `deliver` reads the file's length through the
 descriptor under the exclusive lock, ahead of `append_once`, and a `lookup` reads it ahead of the plain form's

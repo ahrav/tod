@@ -422,7 +422,8 @@ impl HookedDestination {
     }
 
     /// `read` returns the metadata of the handle's descriptor and the file's bytes from its start, read through
-    /// that descriptor under the file's shared lock.
+    /// that descriptor under the file's shared lock. The shared lock excludes an append through another handle
+    /// for the length of the read.
     ///
     /// # Errors
     ///
