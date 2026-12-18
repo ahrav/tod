@@ -17,7 +17,8 @@ back, its new function `rewrite` does four things in this order:
 2. It runs `BEGIN IMMEDIATE` on the kept connection, which takes the engine's write lock under the connection's
    busy timeout.
 3. It reads those bytes through its descriptor in pieces of at most 1 MiB and writes each piece back at its own
-   offset, then syncs the log through the function that takes the open's other syncs. Where the reading counts
+   offset, then syncs the log through the function that takes the open's other syncs. The size of a piece is
+   the lesser of the length left and 1 MiB on every target. Where the reading counts
    frames, a read that meets the end of the file before the last counted frame refuses the open at "sync the
    spool's log" with code 0, ahead of the log's sync and of the checkpoint, so no frame is copied; where it
    counts none, a read that meets the end of the file ends the write there.
@@ -59,10 +60,7 @@ keeps a writer
 from starting the log again under the write, which would put new frames where old bytes are written back, and it
 keeps out a checkpoint that restarts or truncates the log, since those hold the write lock too. Under the
 directory's exclusive lock no other handle of the spool lives. Under the shared lock the opening lock `spool.lock`
-keeps another opener out while the step runs, and the passed check shows that no connection held a lock on the
-file when the check read it. A handle's connection that stands idle between two calls holds none, so the check
-passes beside a producer that keeps the spool open, as the probe's row under "An emptied log whose sync failed
-beside a shared holder" shows; the
+keeps another opener out while the step runs, and the passed check shows that no connection held the file; the
 write lock orders the step with any writer that reaches the file all the same. The lock is released ahead
 of the checkpoint, which takes it again. The sync goes through the open's sync function, so a unit case observes
 it with the log's length, as case 7 of issue 278 observes the step's other sync. The engine keeps its record locks
@@ -75,8 +73,8 @@ crate's contract that its handles alone make or replace entries in the spool's d
 
 A busy `BEGIN IMMEDIATE` is the step's busy answer, `Failed` at "empty the spool's log" with code 5, with the
 spool usable and no byte written, and so is a reading that answers busy or a negative frame count, as the engine's
-reading does where it cannot read the index's header (the row 1, -1, -1); no case of the crate makes that
-reading, and the step reads such a row as busy whether or not a lock was contended. A reading of 0 frames with no
+reading does where it cannot read the index's header (the row 1, -1, -1). The step reads such a row as busy
+whether or not a lock was contended. A reading of 0 frames with no
 busy flag means that the engine's index counts no committed frame, whatever the file's length (a header alone,
 fewer than 32 bytes, or frames with no commit); the step then writes back at most the first 32 bytes, stopping
 at the end of the file, and goes on. An engine error of the reading, of the page size, of
@@ -231,8 +229,9 @@ shared; the step ran because this open's check found no engine connection on the
 shared and runs no step: beside a log of 0 bytes its check takes no engine lock and passes; it reads an entry of
 0 bytes, cannot tell it from an idle log, and admits
 reads with no sync behind the truncation, so a power loss can put an older prefix of frames back, by entry 278's
-mechanism. A producer in
-another process is such a holder, so the first deployment can reach the state. This rule keeps it as a stated
+mechanism. An idle producer of another process holds the engine's shared lock on the spool's file, so the next
+open's check answers busy beside a log that holds bytes and the open joins with no step; an open runs its step
+under the shared lock only beside a holder of the directory's lock that holds no connection. This rule keeps it as a stated
 limit, limit 3 of entry 278, and builds no barrier. A barrier would stand on a producer's open, which is on the append path: either the
 open whose sync failed leaves the next open a way to tell the state from an idle log, or a shared join syncs an
 empty entry it finds. No barrier was built on this rule's head and none was measured on the bench host.
@@ -242,8 +241,15 @@ sync-fault harness's model of the page cache (the harness of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-15` at `4eb7281c`; the cases stand on no branch). In each case
 an open runs the step beside a log that holds bytes and the sync of the emptied log fails, so the open returns no
 handle; the next open then reads every acknowledged append and appends three times. In one case the holder is a
-producer in another process that keeps the spool open behind one append: the step ran beside it, since the idle
-producer held the directory's lock and one lock on the log's index and none on the spool's file. In three cases
+producer in another process that keeps the spool open behind one append: the step ran beside it because that
+harness's library read a synced file through a second descriptor and closed it, and that close ended the
+producer's record lock on the spool's file (the seat's correction of 18 December). With no library an idle
+producer of another process holds the directory's lock, one lock on the log's index and the engine's shared lock
+on the spool's file, the next open's check answers the engine's busy code 5, and the open joins and runs no step:
+the kernel's lock table and the open read so in 3 of 3 runs on this rule's head on 18 December, beside a child of
+the crate's test binary that opens the spool, appends once and stands, and the case
+`an_open_beside_a_producer_of_another_process_joins_and_runs_no_step` of `tests/attached.rs` holds the open's
+side. In three cases
 the holder is a descriptor that keeps the directory's lock shared and holds no connection, behind a log whose
 every sync passed and behind a failed sync of the log that left its pages dirty or clean. In the fifth no holder
 stands, and the next open syncs the empty entry. Beside a holder the next open synced the directory alone, which

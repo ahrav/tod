@@ -9,7 +9,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 
-use tod_core::records::{ContentHash, EvidenceRef};
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
+use tod_core::records::{CompartmentId, ContentHash, EvidenceRef, ScopeId, Timestamp};
 use tod_core::trace::{Manifest, TraceError};
 
 /// The largest single allocation the armed allocator grants.
@@ -22,6 +23,7 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     /// When set, `ROOM` holds this thread's remaining allocation budget in bytes.
     static ROOM: Cell<Option<usize>> = const { Cell::new(None) };
+    static LARGEST: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Ceiling;
@@ -30,6 +32,11 @@ struct Ceiling;
 // contract allows as a refusal.
 unsafe impl GlobalAlloc for Ceiling {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = LARGEST.try_with(|cell| {
+            if let Some(largest) = cell.get() {
+                cell.set(Some(largest.max(layout.size())));
+            }
+        });
         let room = ROOM.try_with(Cell::get).ok().flatten();
         if ARMED.try_with(Cell::get).unwrap_or(false) && layout.size() > CEILING
             || room.is_some_and(|room| layout.size() > room)
@@ -417,4 +424,59 @@ fn the_offsets_are_live_while_the_first_buffer_grows() {
     assert_eq!(prompt.bytes(), &whole[..]);
     let offsets = [PART, 2 * PART].map(|at| u64::try_from(at).expect("a test offset fits u64"));
     assert_eq!(prompt.breakpoint_offsets(), &offsets);
+}
+
+/// During `get_within`, the armed allocation ceiling rules out a full-blob copy: the copy would require
+/// `4 * CEILING` bytes.
+#[test]
+fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
+    struct DefaultRead<'a>(&'a InMemoryBlobStore);
+    impl BlobStore for DefaultRead<'_> {
+        fn put(
+            &self,
+            at: CompartmentId,
+            bytes: &[u8],
+        ) -> Result<ContentHash, tod_core::port_error::PortError> {
+            self.0.put(at, bytes)
+        }
+        fn get(
+            &self,
+            at: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, tod_core::port_error::PortError> {
+            self.0.get(at, hash)
+        }
+    }
+    let store = InMemoryBlobStore::new();
+    let compartment = CompartmentId::of(
+        ScopeId::mint(Timestamp::from_millis(3), 1).expect("time 3 lies inside the id range"),
+    );
+    let blob = vec![0x5a_u8; 4 * CEILING];
+    let len = blob.len() as u64;
+    let hash = store
+        .put(compartment, &blob)
+        .expect("the store takes the blob");
+    assert!(
+        armed(|| Vec::<u8>::new().try_reserve_exact(blob.len())).is_err(),
+        "the armed thread refuses a block of the blob's length"
+    );
+    assert_eq!(
+        armed(|| store.get_within(compartment, &hash, len - 1)),
+        Ok(BoundedBlob::Longer(len)),
+        "the armed read within less answers the length"
+    );
+    let measure = |reader: &dyn BlobStore, bound| {
+        LARGEST.set(Some(0));
+        let answer = reader.get_within(compartment, &hash, bound);
+        (answer, LARGEST.take().unwrap())
+    };
+    let (answer, largest) = measure(&store, len - 1);
+    assert_eq!(answer, Ok(BoundedBlob::Longer(len)));
+    assert!(largest < blob.len());
+    let (answer, largest) = measure(&DefaultRead(&store), len - 1);
+    assert_eq!(answer, Ok(BoundedBlob::Longer(len)));
+    assert!(largest >= blob.len());
+    let (answer, largest) = measure(&store, len);
+    assert!(largest >= blob.len());
+    assert_eq!(answer, Ok(BoundedBlob::Within(blob)));
 }

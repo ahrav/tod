@@ -107,6 +107,10 @@ const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 /// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
 /// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
 /// handle holds in memory. A busy lock or [`LOG_FULL`] leaves the handle usable if its transaction ended.
+/// The handle also closes after a commit whose threshold checkpoint fails to read or restore the busy timeout,
+/// and after a busy lock, a refusal or a full answer whose rollback leaves the transaction open.
+/// After a commit, a failed `wal_checkpoint(NOOP)` query or a `wal_checkpoint(FULL)` statement that `checkpoint`
+/// answers as `Checkpoint::Failed` leaves the handle usable, and the call returns its committed result.
 /// Calls that use the same connection run one at a time. The busy timeout starts after the call acquires the
 /// handle and begins waiting for the engine's lock. Use a separate handle per producer thread to avoid waiting
 /// for the handle.
@@ -534,10 +538,7 @@ impl IntakeSpool {
         }
     }
 
-    /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
-    /// lock exclusive until the directory's `sync` has passed and `empty_log` has returned, and the connection
-    /// closes before `live` releases the lock. `path`
-    /// identifies the main database file.
+    /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.
     fn adopt(
         connection: Connection,
         path: &Path,
@@ -805,6 +806,14 @@ impl IntakeSpool {
             let (last, _) = self.range(connection, source)?;
             Ok((position(last)?, false))
         })
+    }
+
+    /// `is_dead` returns `true` once the handle closes its connection. Later calls that use the connection
+    /// return `Unavailable`; [`IntakeSpool`] lists the causes.
+    /// If another call holds the handle's lock, `is_dead` waits for that call to release it.
+    #[must_use]
+    pub fn is_dead(&self) -> bool {
+        self.lock().is_none()
     }
 
     /// `run` answers `Unavailable` on a failed handle before `body` runs, and settles `body`'s fault.
@@ -1197,7 +1206,7 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let size = |left: u64| usize::try_from(left).map_or(1 << 20, |left| left.min(1 << 20));
+    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
     let (held, frames) = connection
         .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))

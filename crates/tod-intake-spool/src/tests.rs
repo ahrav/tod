@@ -80,7 +80,9 @@ fn at(value: u64) -> Position {
 
 /// A connection of the test's own on the spool's file, with a busy timeout of `wait`.
 fn other(dir: &Path, wait: Duration) -> Connection {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let connection = Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open");
     connection.busy_timeout(wait).expect("set the busy timeout");
     connection
@@ -6144,6 +6146,7 @@ thread_local! {
     static PASS_METADATA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static AFTER_METADATA: std::cell::RefCell<AfterMetadata> = const { std::cell::RefCell::new(None) };
     static POSITIONED: std::cell::RefCell<Positioned> = const { std::cell::RefCell::new(None) };
+    static PROBED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(super) mod recorded {
@@ -6156,17 +6159,45 @@ pub(super) mod recorded {
 
     impl FileExt for File {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let call = super::lock_at("read");
             let read = std::os::unix::fs::FileExt::read_at(self, buf, offset)?;
-            super::note(("read", offset, read));
+            super::note((call, offset, read));
             Ok(read)
         }
 
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            let call = super::lock_at("write");
             std::os::unix::fs::FileExt::write_all_at(self, buf, offset)?;
-            super::note(("write", offset, buf.len()));
+            super::note((call, offset, buf.len()));
             Ok(())
         }
     }
+}
+
+const READ_LOCKED: &str = "read under the write lock";
+const WRITE_LOCKED: &str = "write under the write lock";
+
+/// The zero busy timeout lets `lock_at` sample write-lock contention before the file operation.
+fn lock_at(call: &'static str) -> &'static str {
+    let Some(dir) = PROBED.with_borrow(Clone::clone) else {
+        return call;
+    };
+    let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
+    match (call, probe) {
+        ("read", Err(error)) if super::busy(&error) => READ_LOCKED,
+        ("write", Err(error)) if super::busy(&error) => WRITE_LOCKED,
+        (_, Ok(())) => "call beside a free write lock",
+        (_, Err(_)) => "call beside a failed probe",
+    }
+}
+
+fn under_lock(calls: Vec<(&'static str, u64, usize)>) -> Vec<(&'static str, u64, usize)> {
+    let locked = |(call, at, length)| match call {
+        "read" => (READ_LOCKED, at, length),
+        "write" => (WRITE_LOCKED, at, length),
+        call => (call, at, length),
+    };
+    calls.into_iter().map(locked).collect()
 }
 
 fn note(call: (&'static str, u64, usize)) {
@@ -9610,10 +9641,18 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
     let found = log_length(&dir);
     let main = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
     let (cut, at_log) = (found - 100, super::sidecar(&dir.join(FILE_NAME), "-wal"));
+    let behind = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&behind);
     let hooked = move |at: &Path| {
-        let (log, mut read) = (at_log.clone(), false);
+        let (log, counted) = (at_log.clone(), Arc::clone(&counted));
+        let (mut read, mut short) = (false, false);
         watching(at, move |action| {
             match action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if short && checkpoint_pragma(pragma_name) =>
+                {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
                 AuthAction::Pragma {
                     pragma_name,
                     pragma_value,
@@ -9622,6 +9661,7 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
                     operation: TransactionOperation::Begin,
                 } if read => {
                     read = false;
+                    short = true;
                     set_len(&log, cut);
                 }
                 _ => {}
@@ -9632,7 +9672,10 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
     let calls = Calls::default();
     let sync = recording(&calls, &dir);
     settled(&dir);
+    PROBED.set(Some(dir.clone()));
+    drop(positioned());
     let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync).map(drop);
+    PROBED.set(None);
     let short = OpenError::Failed {
         step: "sync the spool's log",
         code: 0,
@@ -9641,6 +9684,20 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
         (refused, calls.take()),
         (Err(short), vec![("directory", found)]),
         "a log cut short of the reading's frames refuses the open ahead of the log's sync"
+    );
+    let kept = usize::try_from(cut).expect("a length");
+    assert_eq!(
+        (behind.load(Ordering::Relaxed), positioned()),
+        (
+            0,
+            under_lock(vec![
+                ("read", 0, kept),
+                ("write", 0, kept),
+                ("read", cut, 0)
+            ])
+        ),
+        "no checkpoint statement is compiled behind the cut, and the write lock is held ahead of the read of \
+         the log's prefix, of its write and of the read that meets the log's end"
     );
     assert_eq!(
         (
@@ -9708,7 +9765,10 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
                 _ => return Authorization::Allow,
             };
             match name {
-                "reading" => drop(positioned()),
+                "reading" => {
+                    drop(positioned());
+                    PROBED.set(Some(dir.clone()));
+                }
                 "BEGIN" => note(("BEGIN", 0, 0)),
                 _ => {}
             }
@@ -9721,6 +9781,7 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
         let (name, length) = synced(handle, &dir);
         let name = match name {
             "log" if length == found => {
+                PROBED.set(None);
                 *written.lock().expect("the calls' lock") = positioned();
                 let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
                 match (probe, std::fs::read(&log).expect("read the log") == planted) {
@@ -9761,9 +9822,23 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
     assert_eq!(
         written,
-        [vec![("BEGIN", 0, 0)], pieces(frames)].concat(),
+        [vec![("BEGIN", 0, 0)], under_lock(pieces(frames))].concat(),
         "from the reading to the log's sync: BEGIN, then each piece of the header and the counted frames read and \
-         written back at its own offset, and nothing of the zeros past them"
+         written back at its own offset with the write lock held ahead of each call, and nothing of the zeros \
+         past them"
+    );
+    let (_, acked, mut deliveries) = second_commit(false);
+    deliveries.extend(std::iter::repeat_n(large, 5));
+    let (last, read_acked, read) = account(&handle);
+    let brief = |arrivals: &[Arrival]| {
+        let each = |arrival: &Arrival| (arrival.key().as_str().to_owned(), arrival.payload().len());
+        arrivals.iter().map(each).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (last, read_acked, brief(&read), read == deliveries),
+        (at(BASE + 8), acked, brief(&deliveries), true),
+        "the handle reads back the second commit's deliveries and the five that span the pieces: the positions, \
+         each key with its payload's length, and whether every delivery equals the appended one"
     );
     drop(handle);
     case.remove();
@@ -9876,7 +9951,19 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
     let extent = std::fs::metadata(&log).expect("read the log").len();
     set_len(&log, extent + 65_536 + 24);
     let before = files(&dir);
-    let connection = other(&dir, Duration::ZERO);
+    let mut connection = other(&dir, Duration::ZERO);
+    let begins = Arc::new(AtomicU64::new(0));
+    let begun = Arc::clone(&begins);
+    let counted = move |context: AuthContext<'_>| {
+        let begin = TransactionOperation::Begin;
+        if matches!(context.action, AuthAction::Transaction { operation } if operation == begin) {
+            begun.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    };
+    connection
+        .authorizer(Some(counted))
+        .expect("install the authorizer");
     connection
         .set_db_config(super::HOLD, true)
         .expect("keep the log at close");
@@ -9980,6 +10067,11 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         );
         assert!(on.is_autocommit(), "{leg}: no transaction stays open");
     }
+    assert_eq!(
+        begins.swap(0, Ordering::Relaxed),
+        3,
+        "each of the three calls on the spool's connection compiled BEGIN IMMEDIATE once"
+    );
     let writer = other(&dir, Duration::ZERO);
     writer
         .set_db_config(super::HOLD, true)
@@ -10009,10 +10101,16 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         code: 5,
     };
     assert_eq!(
-        (reading, refused, calls.take(), positioned()),
-        (Ok((1, -1)), Err(busy), vec![], vec![]),
+        (
+            reading,
+            refused,
+            begins.load(Ordering::Relaxed),
+            calls.take(),
+            positioned()
+        ),
+        (Ok((1, -1)), Err(busy), 0, vec![], vec![]),
         "beside a writer and an index header whose two copies differ, the engine's reading answers busy with no \
-         frame count, and the write answers busy ahead of any read, write or sync"
+         frame count, and the write answers busy ahead of BEGIN IMMEDIATE and of any read, write or sync"
     );
     assert!(
         connection.is_autocommit(),
@@ -11013,4 +11111,166 @@ fn the_kept_connection_lists_the_size_check_as_deterministic() {
     }
     drop(handle);
     case.remove();
+}
+
+#[test]
+fn a_refusal_or_a_busy_or_full_answer_whose_transaction_ended_leaves_the_handle_alive() {
+    let mut case = case("alive-behind-busy-and-full");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let mut handle = short(&dir);
+    let name = source("producer");
+    let ended = |handle: &IntakeSpool| {
+        let kept = handle.lock();
+        kept.as_ref().is_some_and(|kept| kept.is_autocommit())
+    };
+    assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+    let key = DeliveryKey::new("long").expect("a key");
+    let kind = EventKind::new("failure-bundle").expect("a kind");
+    let long = Arrival::new(key, kind, Vec::new(), vec![0; MAX_BODY_LEN + 1]);
+    let refused = handle
+        .append(&name, &long)
+        .expect_err("a payload past the bound");
+    assert_eq!(refused.kind(), PortErrorKind::Refused, "a refusal");
+    assert!(!handle.is_dead(), "a refusal leaves the handle alive");
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let busy = handle
+        .append(&name, &arrival("b"))
+        .expect_err("the write lock is held");
+    assert_eq!(
+        (busy.kind(), busy.detail()),
+        (
+            PortErrorKind::Unavailable,
+            "begin the write failed with code 5"
+        ),
+        "a busy answer"
+    );
+    assert!(!handle.is_dead(), "a busy answer leaves the handle alive");
+    lock.execute_batch("COMMIT").expect("release the lock");
+    drop(lock);
+    assert_eq!(
+        handle.append(&name, &arrival("b")),
+        Ok(at(BASE + 2)),
+        "behind the busy answer the next call is served"
+    );
+    fill(&mut handle);
+    handle.frames += super::GROWTH;
+    let snapshot = reader(&dir);
+    let full = tod_core::port_error::PortError::new(PortErrorKind::Unavailable, super::LOG_FULL);
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Err(full),
+        "a full-log answer"
+    );
+    assert!(ended(&handle), "the full-log answer's transaction ended");
+    assert!(
+        !handle.is_dead(),
+        "a full-log answer leaves the handle alive"
+    );
+    drop(snapshot);
+    assert_eq!(
+        handle.last(&name),
+        Ok(at(BASE + 2)),
+        "behind the full-log answer the next call is served"
+    );
+    handle.frames = super::MAX_FRAMES;
+    handle.budget = pragma(&handle, "page_count");
+    assert_eq!(
+        handle.append(&name, &arrival("d")),
+        file_full(),
+        "a full-file answer"
+    );
+    assert!(ended(&handle), "the full-file answer's transaction ended");
+    assert!(
+        !handle.is_dead(),
+        "a full-file answer leaves the handle alive"
+    );
+    assert_eq!(
+        handle.last(&name),
+        Ok(at(BASE + 2)),
+        "behind the full-file answer the next call is served"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_failed_commit_leaves_the_handle_dead_behind_a_further_call() {
+    let mut case = case("dead-behind-commit");
+    let (_, handle) = spool(&mut case);
+    let name = source("producer");
+    handle.append(&name, &arrival("kept")).expect("append");
+    let refuse = Arc::new(AtomicBool::new(true));
+    let once = Arc::clone(&refuse);
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .commit_hook(Some(move || once.swap(false, Ordering::Relaxed)))
+        .expect("install the commit hook");
+    let answer = handle
+        .append(&name, &arrival("refused"))
+        .expect_err("the hook refuses the commit");
+    assert_eq!(answer.kind(), PortErrorKind::OutcomeUnknown, "{answer}");
+    assert!(
+        !refuse.load(Ordering::Relaxed),
+        "the hook refused one commit"
+    );
+    assert!(handle.is_dead(), "a failed commit leaves the handle dead");
+    assert!(
+        unavailable(handle.last(&name)),
+        "a further call answers unavailable"
+    );
+    assert!(
+        handle.is_dead(),
+        "the handle stays dead behind a further call"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_commit_whose_threshold_checkpoint_cannot_read_the_busy_timeout_leaves_the_handle_dead() {
+    for (denied, leg) in [(2, "ahead of the checkpoint"), (3, "behind the restore")] {
+        let mut case = case("dead-behind-timeout-read");
+        let (_, mut handle) = spool(&mut case);
+        let name = source("producer");
+        handle.threshold = 1;
+        assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+        let reads = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&reads);
+        handle
+            .lock()
+            .as_mut()
+            .expect("a live connection")
+            .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && seen.fetch_add(1, Ordering::Relaxed) + 1 == denied =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }))
+            .expect("install the authorizer");
+        assert_eq!(
+            handle.append(&name, &arrival("b")),
+            Ok(at(BASE + 2)),
+            "{leg}: the commit stands and the call answers its position"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            denied,
+            "{leg}: the reads of the busy timeout up to the denied one"
+        );
+        assert!(handle.is_dead(), "{leg}: the handle reads dead");
+        assert!(
+            unavailable(handle.last(&name)),
+            "{leg}: a further call answers unavailable"
+        );
+        drop(handle);
+        case.remove();
+    }
 }
