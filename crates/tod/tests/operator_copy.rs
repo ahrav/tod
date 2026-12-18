@@ -980,7 +980,7 @@ fn copies_of_a_live_root_with_the_stores_named_in_the_reverse_order() {
 #[test]
 fn a_copy_of_a_live_root_through_an_archive_starts_with_arrivals_gone_and_no_word_shows_it() {
     let sum = copies_of_a_live_root(Form::Archive, &SMALL);
-    assert!(sum.silent > 0, "{sum:?}");
+    assert_eq!(sum.silent, sum.cursor_behind_acked, "{sum:?}");
 }
 
 #[test]
