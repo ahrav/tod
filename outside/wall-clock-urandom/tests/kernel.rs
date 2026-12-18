@@ -445,6 +445,71 @@ fn two_events_under_one_id_are_an_invalid_transaction() {
     assert_eq!(ports.record_store().commit(put), Err(CommitError::Invalid));
 }
 
+fn health(clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) -> String {
+    let (ports, source, _, _) = world();
+    let mut wired = ports.ports();
+    wired.clock = clock;
+    wired.entropy = entropy;
+    let worker = WorkerId::mint(at(), 2).expect("a time inside the id range");
+    let kernel = Kernel::new(wired, worker);
+    let state = |kernel: &Kernel| match kernel.intake_health(&source) {
+        Ok(health) => format!("{:?} with {} pending", health.state, health.pending),
+        Err(error) => format!("{error:?}"),
+    };
+    let mut taken = 0;
+    for _ in 0..3 {
+        taken += kernel
+            .intake(&source, CHUNK)
+            .map_or(0, |outcome| outcome.stored.len());
+    }
+    let first = state(&kernel);
+    ports.record_store().advance(10_001);
+    taken += kernel
+        .intake(&source, CHUNK)
+        .map_or(0, |outcome| outcome.stored.len());
+    let second = state(&kernel);
+    let alerts = match kernel.raise_alerts(&source) {
+        Ok(notes) => format!("{} notes", notes.len()),
+        Err(error) => format!("{error:?}"),
+    };
+    format!(
+        "{taken} events of 4 calls; health {first}; past the staleness bound and one more call: health {second}; alerts: {alerts}"
+    )
+}
+
+#[test]
+fn the_health_of_a_source_behind_an_intake_that_stores_nothing() {
+    let memory = InMemoryPorts::new(7);
+    memory.clock().set(at());
+    let ports = memory.ports();
+    println!(
+        "  the in-memory clock and entropy: {}",
+        health(ports.clock, ports.entropy)
+    );
+    let device = Arc::new(DeviceDraws::system().expect("the random device opens"));
+    println!(
+        "  WallClock over the host's time, DeviceDraws: {}",
+        health(Arc::new(WallClock::system()), device)
+    );
+    for fault in [
+        DrawFault::Low80Zero,
+        DrawFault::OneReadCall,
+        DrawFault::Twice,
+    ] {
+        println!(
+            "  {fault:?} at a clock that stands: {}",
+            health(fixed_clock(), draws(fault))
+        );
+        let host = health(Arc::new(WallClock::system()), draws(fault));
+        println!("  {fault:?} over the host's time: {host}");
+    }
+    let micros = Arc::new(BrokenClock::system(ClockFault::Micros));
+    println!(
+        "  Micros: {}",
+        health(micros, Arc::new(InMemoryEntropy::new(7)))
+    );
+}
+
 #[test]
 fn the_worker_s_passes_over_each_variant() {
     let memory = InMemoryPorts::new(7);
