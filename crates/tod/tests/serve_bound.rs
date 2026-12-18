@@ -18,7 +18,7 @@ use tod::cli::Command;
 use tod::operator::{self, Exit};
 use tod::serve::Host;
 use tod::serve::health::Status;
-use tod::serve::layout::Layout;
+use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Faults, Stepped, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Wired};
@@ -36,6 +36,7 @@ use tod_core::records::{
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::trace::TraceLabel;
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
 use tod_store_sqlite::SqliteStore;
 
@@ -1847,22 +1848,36 @@ fn two_workers_behind_two_pages_of_tasks_at_the_bound_take_two_claims_in_two_idl
 
 const FAR: u64 = 100_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parks {
+    Never,
+    Pending,
+    Handled,
+}
+
 struct Parker {
-    parks: bool,
+    parks: Parks,
     salt: u128,
+}
+
+fn awaited(salt: u128) -> CorrelationId {
+    CorrelationId::mint(Timestamp::from_millis(START), salt).expect("a wait's id")
 }
 
 impl ScriptedPeer for Parker {
     fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
         match reply {
             None => PeerMove::Ask(RunRequest::WakeContext),
-            Some(RunReply::WakeContext(_)) if self.parks => {
-                let at = Timestamp::from_millis(START);
-                let id = CorrelationId::mint(at, self.salt).expect("a wait's id");
+            Some(RunReply::WakeContext(context)) if self.parks != Parks::Never => {
                 let deadline = Timestamp::from_millis(START + FAR * TERM);
                 let rule = CancelRule::WithTask;
-                let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, rule);
-                let step = Step::new(Vec::new(), vec![wait], Vec::new(), StepEnd::Park);
+                let trigger = Trigger::CompletionEvent;
+                let wait = WaitRequest::new(awaited(self.salt), trigger, deadline, rule);
+                let handled = match self.parks {
+                    Parks::Handled => context.pending_events.clone(),
+                    Parks::Never | Parks::Pending => Vec::new(),
+                };
+                let step = Step::new(handled, vec![wait], Vec::new(), StepEnd::Park);
                 PeerMove::Ask(RunRequest::CommitStep(step))
             }
             Some(RunReply::WakeContext(context)) => {
@@ -1875,8 +1890,10 @@ impl ScriptedPeer for Parker {
     }
 }
 
-fn parkers(parks: bool) -> Peers {
-    let salt = AtomicUsize::new(1_000);
+const SALT: usize = 1_000;
+
+fn parkers(parks: Parks) -> Peers {
+    let salt = AtomicUsize::new(SALT);
     Box::new(move |_| {
         let salt = salt.fetch_add(1, Ordering::SeqCst) as u128;
         Box::new(Parker { parks, salt })
@@ -1888,7 +1905,7 @@ fn parked_tasks(name: &str, parked: usize) -> (Case, StoreClock) {
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
     let (case, clock) = set_up(name, &ids);
     let mut course = Course::quiet(1, Box::new(|_| {}));
-    course.peers = Some(parkers(true));
+    course.peers = Some(parkers(Parks::Pending));
     assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
     let held = Held::read(&case.layout(), &clock);
     let pending = |event: &&Event| event.status == EventStatus::Pending;
@@ -1906,7 +1923,7 @@ fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize,
     let (case, clock) = parked_tasks("serve-park-behind", parked);
     support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
     let mut course = Course::quiet(waits, Box::new(|_| {}));
-    course.peers = Some(parkers(false));
+    course.peers = Some(parkers(Parks::Never));
     let row = measured(&case, &clock, course);
     let by_wait = by_wait(&row.claims());
     let count = passes(&row.steps);
@@ -1951,7 +1968,7 @@ fn lone_arrivals_behind_parked_tasks(parked: usize, lands: &[usize], waits: usiz
             }
         }),
     );
-    course.peers = Some(parkers(false));
+    course.peers = Some(parkers(Parks::Never));
     let row = measured(&case, &clock, course);
     let claims = row.claims();
     let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(claims.iter().copied()).collect();
@@ -1991,7 +2008,7 @@ fn arrivals_behind_parked_and_stood_tasks(parked: usize, stood: usize) -> BTreeM
     stand(&case, &clock, stood);
     support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
     let mut course = Course::quiet(4, Box::new(|_| {}));
-    course.peers = Some(parkers(false));
+    course.peers = Some(parkers(Parks::Never));
     let row = measured(&case, &clock, course);
     let by_wait = by_wait(&row.claims());
     eprintln!(
@@ -2020,6 +2037,104 @@ fn half_a_page_of_parked_tasks_and_half_a_page_at_the_bound_hold_a_batch_one_idl
     );
     let claims = arrivals_behind_parked_and_stood_tasks(half, half);
     assert_eq!(claims, BTreeMap::from([(1, 4)]), "a page of pending events");
+}
+
+fn park_handled(case: &Case, clock: &StoreClock, parked: usize, waits: usize) {
+    let ids: Vec<String> = (0..parked).map(|n| format!("w{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    support::append(&case.layout(), &ids);
+    let mut course = Course::quiet(waits, Box::new(|_| {}));
+    course.peers = Some(parkers(Parks::Handled));
+    assert_eq!(coursed(case, clock, course).0, 0, "the loop's status");
+    let held = Held::read(&case.layout(), clock);
+    assert_eq!(waiting(&held), parked, "each task parks");
+}
+
+/// Each of the `lands.len()` tasks handles its pending events and parks awaiting a completion. When `first` is
+/// true, these tasks park before the `stood` tasks stand; otherwise they park afterward.
+fn completions_behind_stood_tasks(stood: usize, first: bool, lands: &[usize]) -> Vec<usize> {
+    let (case, clock) = set_up("serve-stand-wake", &[]);
+    let pages = stood / tod::serve::run::PAGE.get();
+    if first {
+        park_handled(&case, &clock, lands.len(), 1);
+        stand(&case, &clock, stood);
+    } else {
+        stand(&case, &clock, stood);
+        park_handled(&case, &clock, lands.len(), lands.len() * pages + 2);
+    }
+    let (layout, at) = (case.layout(), lands.to_vec());
+    let waits = lands.last().map_or(0, |last| last + 4 * pages + 4);
+    let mut course = Course::quiet(
+        waits,
+        Box::new(move |waited| {
+            if let Some(nth) = at.iter().position(|land| *land == waited) {
+                let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("a spool handle");
+                let completion = support::arrival(format!("c{nth}").as_str())
+                    .with_correlation_id(awaited((SALT + nth) as u128));
+                spool
+                    .append(&support::source(), &completion)
+                    .expect("the append returns");
+            }
+        }),
+    );
+    course.peers = Some(parkers(Parks::Never));
+    let row = measured(&case, &clock, course);
+    let claims = row.claims();
+    let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(claims.iter().copied()).collect();
+    let idle = idle_waits(&pairs);
+    eprintln!(
+        "stand: {stood} tasks at the bound, {} tasks parked {} them, one completion inside each of the \
+         waits {lands:?}: the woken task claimed behind the waits {claims:?}, idle waits to each claim \
+         {idle:?}; waiting {}, at the bound {}, done {}",
+        lands.len(),
+        if first { "ahead of" } else { "behind" },
+        waiting(&row.held),
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    assert_eq!(claims.len(), lands.len(), "one claim a completion");
+    assert_eq!(
+        (waiting(&row.held), row.held.at_bound(), row.held.done()),
+        (0, stood, lands.len())
+    );
+    case.finish();
+    idle
+}
+
+#[test]
+fn a_completion_behind_a_page_at_the_bound_wakes_its_task_one_or_two_idle_waits_later() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_stood_tasks(page, true, &LATER),
+        [1, 2, 2, 1, 1, 2]
+    );
+}
+
+#[test]
+fn a_completion_of_a_task_parked_behind_a_page_at_the_bound_waits_one_or_two_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_stood_tasks(page, false, &LATER),
+        [2, 2, 1, 1, 2, 2]
+    );
+}
+
+#[test]
+fn a_completion_behind_two_pages_at_the_bound_wakes_its_task_two_to_five_idle_waits_later() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_stood_tasks(2 * page, true, &LANDS),
+        [5, 4, 3, 2, 4, 3]
+    );
+}
+
+#[test]
+fn a_completion_of_a_task_parked_behind_two_pages_at_the_bound_waits_two_to_five_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_stood_tasks(2 * page, false, &LANDS),
+        [4, 2, 3, 4, 5, 3]
+    );
 }
 
 #[test]
