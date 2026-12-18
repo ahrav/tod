@@ -134,6 +134,7 @@ impl Method {
             Grant::Proceed | Grant::Crash => true,
             Grant::FailBefore => fail_before,
             Grant::ApplyAndFail => apply_and_fail,
+            Grant::Refuse => matches!(self, Self::Deliver),
         }
     }
 }
@@ -202,6 +203,8 @@ pub struct Call {
     pub completions: Vec<Completion>,
     /// `handled` records correlation IDs from `Handled` events the commit puts, regardless of task association.
     pub handled: Vec<CorrelationId>,
+    /// The key a `Get` names.
+    pub read: Option<Key>,
 }
 
 impl Call {
@@ -289,7 +292,16 @@ impl Call {
             waits: Vec::new(),
             completions: Vec::new(),
             handled: Vec::new(),
+            read: None,
         }
+    }
+
+    /// A `Get` of `key`.
+    #[must_use]
+    pub fn get(key: &Key) -> Self {
+        let mut call = Self::plain(Method::Get);
+        call.read = Some(key.clone());
+        call
     }
 }
 
@@ -307,6 +319,9 @@ pub enum Grant {
     /// The slot dies: this call returns the port's unavailable error, and the slot's later fallible calls are
     /// dead calls.
     Crash,
+    /// For `deliver` alone: the request reaches the destination, which writes nothing, and the caller receives
+    /// `Refused`.
+    Refuse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +364,42 @@ pub trait Engine: Send + Sync {
     /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics
     /// with `LOCAL_BOUND_PANIC`.
     fn local(&self, slot: SlotId) -> bool;
+
+    fn window(&self, _slot: SlotId, _stage: Stage) -> Option<Window> {
+        None
+    }
+
+    /// For a live slot, the wrapper calls `reading` once after each qualifying read that returns `Ok`, including
+    /// empty pages and key misses. A qualifying read is a page of the entry `OwnerLinkTo` or `ResultOf`, or a
+    /// read of a task, a link or a claim by its key. An engine that keeps the read calls `read` for it.
+    fn reading(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Reading) {}
+}
+
+/// `Reading` captures the result of a live slot's wrapped record-store read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reading {
+    /// `after` holds the request cursor. `full` means the page contains at least `limit.get()` rows.
+    Page {
+        entry: IndexEntry,
+        after: Option<Key>,
+        full: bool,
+        rows: Vec<Versioned>,
+    },
+    Row(Key, Option<u64>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Protected,
+    Denied,
+    Size,
+}
+
+/// A valid refusal requires one store state during the call that contains all rows supporting the refusal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Window {
+    pub passed: bool,
+    pub refused: bool,
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.
@@ -421,6 +472,12 @@ impl Gate {
         }
     }
 
+    fn reading(&self, mut read: impl FnMut() -> Reading) {
+        if !self.is_dead() {
+            self.engine.reading(self.slot, &mut read);
+        }
+    }
+
     fn pass<T>(
         &self,
         call: &Call,
@@ -481,8 +538,12 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.gate
-            .pass(&Call::plain(Method::Get), |_| self.inner.get(key))
+        let held = self.gate.pass(&Call::get(key), |_| self.inner.get(key))?;
+        if matches!(key, Key::Task(_) | Key::Link(_) | Key::Claim(_)) {
+            let version = held.as_ref().map(Versioned::version);
+            self.gate.reading(|| Reading::Row(key.clone(), version));
+        }
+        Ok(held)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -534,8 +595,17 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let call = Call::plain(Method::RecordsWith);
-        self.gate
-            .pass(&call, |_| self.inner.records_with(entry, after, limit))
+        let read = |_| self.inner.records_with(entry, after, limit);
+        let rows = self.gate.pass(&call, read)?;
+        if matches!(entry, IndexEntry::OwnerLinkTo(_) | IndexEntry::ResultOf(_)) {
+            self.gate.reading(|| Reading::Page {
+                entry: entry.clone(),
+                after: after.cloned(),
+                full: rows.len() >= limit.get(),
+                rows: rows.clone(),
+            });
+        }
+        Ok(rows)
     }
 
     fn records_due(
@@ -624,6 +694,12 @@ impl Destination for Wrapper<InMemoryPorts> {
             match grant {
                 Grant::FailBefore => destination.drop_next_request(),
                 Grant::ApplyAndFail => destination.lose_next_response(),
+                Grant::Refuse => {
+                    destination.drop_next_request();
+                    let _ = destination.deliver(operation, payload);
+                    let detail = "the rig's destination refused the request";
+                    return Err(PortError::new(PortErrorKind::Refused, detail));
+                }
                 Grant::Proceed | Grant::Crash => {}
             }
             destination.deliver(operation, payload)
@@ -1030,6 +1106,7 @@ mod tests {
             waits: Vec::new(),
             completions: Vec::new(),
             handled: Vec::new(),
+            read: None,
         }
     }
 
@@ -1038,6 +1115,13 @@ mod tests {
             id: task.id,
             serves: task.serves,
             compartment: task.compartment,
+        }
+    }
+
+    fn get_call(task: &Task) -> Call {
+        Call {
+            read: Some(Key::Task(task.id)),
+            ..plain(Method::Get)
         }
     }
 
@@ -1159,7 +1243,7 @@ mod tests {
         );
         let expected = [
             before_after(A, &commit_call(&task), Outcome::Done),
-            before_after(A, &plain(Method::Get), Outcome::Done),
+            before_after(A, &get_call(&task), Outcome::Done),
         ]
         .concat();
         assert_eq!(rig.engine.seen(), expected);
@@ -1251,7 +1335,7 @@ mod tests {
         let unavailable = Outcome::Failed(PortErrorKind::Unavailable);
         let expected = [
             before_after(A, &plain(Method::Now), Outcome::Done),
-            before_after(A, &plain(Method::Get), Outcome::Done),
+            before_after(A, &get_call(&task), Outcome::Done),
             before_after(A, &plain(Method::Scan), Outcome::Done),
             before_after(A, &plain(Method::BlobPut), Outcome::Done),
             before_after(A, &plain(Method::BlobGet), Outcome::Done),
@@ -1590,7 +1674,7 @@ mod tests {
             "nothing acknowledged"
         );
         let expected = vec![
-            Seen::Before(A, plain(Method::Get)),
+            Seen::Before(A, get_call(&task)),
             Seen::Before(A, commit_call(&task)),
             Seen::Before(A, source_call(Method::Read)),
             Seen::Before(A, source_call(Method::Ack)),
@@ -1885,7 +1969,7 @@ mod tests {
             unavailable,
             "the armed read failure still waits"
         );
-        let seen = vec![Seen::Before(A, plain(Method::Get))];
+        let seen = vec![Seen::Before(A, get_call(&task))];
         assert_eq!(
             rig.engine.seen(),
             seen,
@@ -2326,10 +2410,10 @@ mod tests {
             "the nested commit lands before the read"
         );
         let expected = vec![
-            Seen::Before(A, plain(Method::Get)),
+            Seen::Before(A, get_call(&task)),
             Seen::Before(B, commit_call(&task)),
             Seen::After(B, commit_call(&task), Outcome::Done),
-            Seen::After(A, plain(Method::Get), Outcome::Done),
+            Seen::After(A, get_call(&task), Outcome::Done),
         ];
         assert_eq!(rig.engine.seen(), expected);
         assert_eq!(rig.engine.unused(), NONE);
@@ -2401,6 +2485,24 @@ mod tests {
         Method::Deliver,
         Method::Lookup,
     ];
+
+    #[test]
+    fn a_refuse_grant_is_legal_on_deliver_alone_and_leaves_a_send_with_no_write() {
+        for method in METHODS {
+            let legal = method == Method::Deliver;
+            assert_eq!(method.allows(Grant::Refuse), legal, "{method:?}");
+        }
+        let rig = rig();
+        let operation = operation(3, b"body");
+        rig.engine.grant(A, 0, Grant::Refuse);
+        let refused = rig.a.destination.deliver(&operation, b"body");
+        assert_eq!(failed(refused), Some(PortErrorKind::Refused));
+        let destination = rig.adapters.destination();
+        assert_eq!(destination.sends(&to()), vec![operation.id]);
+        assert!(destination.writes(&to()).is_empty());
+        assert_eq!(failed(rig.a.destination.deliver(&operation, b"body")), None);
+        assert_eq!(destination.writes(&to()).len(), 1);
+    }
 
     #[test]
     fn a_grant_that_the_table_rules_out_panics() {
@@ -2486,7 +2588,6 @@ mod tests {
     fn invoked(method: Method) -> Call {
         match method {
             Method::Now
-            | Method::Get
             | Method::Scan
             | Method::EventByDelivery
             | Method::PendingSummary
@@ -2496,6 +2597,7 @@ mod tests {
             | Method::RecordsDue
             | Method::BlobPut
             | Method::BlobGet => plain(method),
+            Method::Get => get_call(&task(2)),
             Method::Commit => commit_call(&task(2)),
             Method::Read | Method::Ack => source_call(method),
             Method::Deliver | Method::Lookup => operation_call(method, &operation(3, b"body")),
