@@ -40,8 +40,12 @@ const GOALS: &str = "TOD_WHOLE_SOAK_GOALS";
 const PAYLOAD: &str = "TOD_WHOLE_SOAK_PAYLOAD";
 const REPEAT: &str = "TOD_WHOLE_SOAK_REPEAT";
 const ROOT_DIR: &str = "TOD_WHOLE_SOAK_ROOT";
+const SLOW_MS: &str = "TOD_WHOLE_SOAK_SLOW_MS";
+const SETTLE_MS: &str = "TOD_WHOLE_SOAK_SETTLE_MS";
+const RESPAWN_MS: &str = "TOD_WHOLE_SOAK_RESPAWN_MS";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
+const SLOW: &str = "soak-slow.log";
 const FINISHED: &str = "soak-finished";
 const APPENDED: &str = "soak-appended";
 const HOLD: &str = "soak.hold";
@@ -90,6 +94,7 @@ struct Tally {
     count: File,
     passes: File,
     starts: File,
+    slow: File,
 }
 
 fn of_status(name: &str) -> String {
@@ -137,6 +142,12 @@ fn kind_of(stepped: &Stepped) -> String {
     }
 }
 
+fn rare(stepped: &Stepped, kind: &str) -> (bool, bool) {
+    let renewed = matches!(stepped, Stepped::Passed(pass) if pass.renewed);
+    let ended = kind.starts_with("Ended:") && kind != "Ended:Finished";
+    (renewed, renewed || ended || kind == "Unread" || kind == "Quiet")
+}
+
 fn site_of(stop: &Stop<'_>) -> String {
     let text = match stop {
         Stop::Written(status) => format!("Written:{}", status.word()),
@@ -151,6 +162,7 @@ pub fn serve(root: &Path) -> i32 {
     let window = millis(WINDOW_MS, 10_000);
     let period = number(WAIT_MS).map(|millis| Duration::from_millis(millis as u64));
     let limit = number(crate::LIMIT_MS).map(|millis| Duration::from_millis(millis as u64));
+    let slow_us = number(SLOW_MS).map_or(100_000, |millis| millis as u64 * 1_000);
     let count = counter(&root.join(FINISHED));
     let tally = Arc::new(Mutex::new(Tally {
         mark: started,
@@ -162,6 +174,7 @@ pub fn serve(root: &Path) -> i32 {
         count,
         passes: append_to(&root.join(PASSES)),
         starts: append_to(&root.join(STARTS)),
+        slow: append_to(&root.join(SLOW)),
     }));
     let stops: Stops = {
         let tally = Arc::clone(&tally);
@@ -175,6 +188,12 @@ pub fn serve(root: &Path) -> i32 {
             };
             let took = u64::try_from(tally.mark.elapsed().as_micros()).unwrap_or(u64::MAX);
             let kind = kind_of(stepped);
+            let (renewed, odd) = rare(stepped, &kind);
+            if took >= slow_us || odd {
+                let (now, up) = (unix_ms(), started.elapsed().as_millis());
+                writeln!(tally.slow, "slow t_ms={now} up_ms={up} kind={kind} took_us={took} renewed={renewed}")
+                    .expect("the slow log takes a line");
+            }
             if !tally.stepped {
                 tally.stepped = true;
                 writeln!(tally.starts, "site first-step:{kind} at_us={at} took_us={took}")
@@ -351,7 +370,7 @@ fn arrival(goal: usize, bytes: Option<usize>) -> Arrival {
     Arrival::new(goal_key(goal), kind, vec![], payload)
 }
 
-fn start(root: &Path, shape: Shape, tag: &str) -> (Child, u128) {
+fn start(root: &Path, shape: Shape) -> Result<(Child, u128), String> {
     let mut command = role(root, "soak-entry", shape);
     command
         .stdout(Stdio::piped())
@@ -365,7 +384,7 @@ fn start(root: &Path, shape: Shape, tag: &str) -> (Child, u128) {
     let took = began.elapsed().as_millis();
     if !(read.is_ok_and(|read| read > 0) && line.starts_with(STARTED)) {
         let status = child.wait();
-        panic!("start {tag}: no started line: {line:?}, {status:?}, root {root:?}");
+        return Err(format!("no started line: {line:?}, {status:?}, start_ms={took}"));
     }
     std::thread::spawn(move || {
         let mut rest = String::new();
@@ -373,11 +392,19 @@ fn start(root: &Path, shape: Shape, tag: &str) -> (Child, u128) {
             rest.clear();
         }
     });
-    (child, took)
+    Ok((child, took))
+}
+
+fn gone(child: &mut Child) -> Option<std::process::ExitStatus> {
+    child.try_wait().ok().flatten()
 }
 
 fn stop(root: &Path, child: &mut Child, kind: &str) -> String {
     let began = Instant::now();
+    if let Some(status) = gone(child) {
+        let _ = fs::remove_file(root.join(STOP));
+        return format!("stop=ended code={:?} signal={:?} stop_ms=0", status.code(), status.signal());
+    }
     match kind {
         "kill" => drop(child.kill()),
         "term" => {
@@ -444,6 +471,14 @@ fn operator(root: &Path, word: &str) -> String {
     )
 }
 
+fn health(root: &Path) -> String {
+    let path = layout(root).health().to_path_buf();
+    let line = fs::read_to_string(&path).unwrap_or_else(|error| format!("unread {:?}", error.kind()));
+    let changed = fs::metadata(&path).and_then(|meta| meta.modified()).ok();
+    let changed = changed.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    format!("health={:?} changed_ms={:?}", line.trim(), changed.map(|at| at.as_millis()))
+}
+
 fn observe(root: &Path, label: &str) {
     let data = layout(root).data().to_path_buf();
     let spool = IntakeSpool::open(&data.join(SPOOL));
@@ -454,6 +489,7 @@ fn observe(root: &Path, label: &str) {
         count_of(&root.join(FINISHED)),
         sizes(&data)
     );
+    println!("{label} {}", health(root));
     for _ in 0..3 {
         println!("{label} {}", operator(root, "status"));
     }
@@ -483,6 +519,9 @@ pub fn soak() {
     let (steady, ceil) = (millis(STEADY_MS, 60_000), millis(CEIL_MS, 20_000));
     let restart = millis(RESTART_MS, 30_000);
     let paused = number(PAUSED_MS).map(|millis| Duration::from_millis(millis as u64));
+    let settle = number(SETTLE_MS).map(|millis| Duration::from_millis(millis as u64));
+    let respawn = millis(RESPAWN_MS, 0);
+    let (appended, finished) = (root.join(APPENDED), root.join(FINISHED));
     let kinds = std::env::var(STOPS).unwrap_or_else(|_| "drain,kill".to_owned());
     let kinds: Vec<&str> = kinds.split(',').collect();
     println!("soak root {root:?} unix_ms={}", unix_ms());
@@ -493,15 +532,39 @@ pub fn soak() {
             role(&root, "soak-feed", shape).stderr(err).status()
         });
         let mut began = None;
+        let mut refused = 0_u32;
         for cycle in 1.. {
             let label = format!("cycle {cycle}");
-            let (mut child, start_ms) = start(&root, shape, &label);
+            let (mut child, start_ms) = match start(&root, shape) {
+                Ok(started) => started,
+                Err(failed) => {
+                    refused += 1;
+                    println!("{label} start failed unix_ms={} {failed} {}", unix_ms(), health(&root));
+                    println!("{label} {}", operator(&root, "status"));
+                    assert!(refused < 2_000, "the service starts inside 2,000 tries, root {root:?}");
+                    std::thread::sleep(respawn);
+                    continue;
+                }
+            };
             let _ = fs::remove_file(root.join(HOLD));
             let began = *began.get_or_insert_with(Instant::now);
             let alive = nap(restart / 2, &mut child, || fed.exists());
-            println!("{label} live {}", operator(&root, "status"));
+            println!("{label} live {} {}", operator(&root, "status"), health(&root));
             let alive = alive && nap(restart / 2, &mut child, || fed.exists());
-            let last = fed.exists() || began.elapsed() > steady + ceil + restart;
+            let alone = gone(&mut child).is_some();
+            let last = !alone && (fed.exists() || began.elapsed() > steady + ceil + restart);
+            if let Some(span) = settle.filter(|_| last) {
+                let waited = Instant::now();
+                let even = || count_of(&finished) >= count_of(&appended);
+                nap(span, &mut child, even);
+                println!(
+                    "{label} settle waited_ms={} unix_ms={} appended={} finished={}",
+                    waited.elapsed().as_millis(),
+                    unix_ms(),
+                    count_of(&appended),
+                    count_of(&finished)
+                );
+            }
             let kind = if last { "drain" } else { kinds[(cycle - 1) % kinds.len()] };
             let ended = stop(&root, &mut child, kind);
             println!(
@@ -510,16 +573,23 @@ pub fn soak() {
                 unix_ms()
             );
             observe(&root, &label);
-            if last {
+            if last && ended.contains("code=Some(0)") {
                 break;
             }
-            if let Some(span) = paused.filter(|_| kind == "drain") {
+            if alone {
+                std::thread::sleep(respawn);
+            }
+            if let Some(span) = paused.filter(|_| kind == "drain" && !alone) {
                 println!("{label} {}", operator(&root, "pause"));
                 let _ = fs::remove_file(root.join(HOLD));
-                let (mut child, start_ms) = start(&root, shape, &label);
-                nap(span, &mut child, || false);
-                let ended = stop(&root, &mut child, "drain");
-                println!("{label} paused start_ms={start_ms} {ended}");
+                match start(&root, shape) {
+                    Ok((mut child, start_ms)) => {
+                        nap(span, &mut child, || false);
+                        let ended = stop(&root, &mut child, "drain");
+                        println!("{label} paused start_ms={start_ms} {ended}");
+                    }
+                    Err(failed) => println!("{label} paused start failed {failed}"),
+                }
                 println!("{label} {}", operator(&root, "resume"));
             }
         }
@@ -546,6 +616,8 @@ pub fn report(root: &Path) -> Vec<String> {
     let appended = count_of(&root.join(APPENDED));
     let mut lines = Vec::new();
     let (mut tasks, mut done, mut events, mut handled) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut grants: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut again = Vec::new();
     for kind in RecordKind::ALL {
         let rows = store.scan(kind).expect("the store scans");
         lines.push(format!("rows {kind:?}={}", rows.len()));
@@ -554,6 +626,12 @@ pub fn report(root: &Path) -> Vec<String> {
                 Record::Task(task) => {
                     tasks += 1;
                     done += u64::from(task.state == TaskState::Done);
+                    let token = task.fencing_token.get();
+                    *grants.entry(token).or_default() += 1;
+                    if token > 1 && again.len() < 400 {
+                        let made = task.created_at.as_millis();
+                        again.push(format!("again token={token} created_ms={made} state={:?}", task.state));
+                    }
                 }
                 Record::Event(event) => {
                     events += 1;
@@ -583,6 +661,9 @@ pub fn report(root: &Path) -> Vec<String> {
         "tasks total={tasks} done={done} events total={events} handled={handled} appended={appended} missing={missing}"
     ));
     lines.push(format!("spool={ends:?} cursor={cursor:?}"));
+    let by_token: Vec<String> = grants.iter().map(|(token, count)| format!("{token}={count}")).collect();
+    lines.push(format!("grants {}", by_token.join(" ")));
+    lines.append(&mut again);
     let drained = match (&ends, cursor) {
         (Ok((Some(last), Some(acked))), Some((at, false))) => last == acked && at == *last,
         _ => false,
