@@ -3,6 +3,7 @@
 pub mod intake;
 pub mod operator;
 pub mod reviewer;
+pub mod strays;
 pub mod tasks;
 pub mod waits;
 

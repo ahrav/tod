@@ -5,6 +5,7 @@ pub mod bound;
 pub mod burst;
 pub mod early;
 pub mod repeats;
+pub mod strays;
 pub mod tasks;
 pub mod waits;
 
