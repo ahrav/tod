@@ -217,7 +217,7 @@ impl Kernel {
         deferred: impl Fn(&Wait) -> bool,
     ) -> Result<(), KernelError> {
         let parked = self.load::<Task>(&Key::Task(wait.task))?;
-        let Some((owner, _)) = parked.filter(|(task, _)| is_parked(task)) else {
+        let Some((owner, read)) = parked.filter(|(task, _)| is_parked(task)) else {
             return Ok(());
         };
         let Some(report) = self.job_report(wait)? else {
@@ -227,8 +227,14 @@ impl Kernel {
             if deferred(judged) {
                 return Ok(());
             }
-            self.cancel_parked(judged)
+            self.cancel_parked(judged, read)
         })
+    }
+
+    fn instance_of(&self, wait: &Wait) -> Result<Option<LiveInstance>, KernelError> {
+        let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
+        let limit = held.into_iter().filter(|live| live.until == wait.deadline);
+        Ok(limit.max_by_key(|live| live.instance))
     }
 
     fn serve_call(
@@ -248,9 +254,7 @@ impl Kernel {
         let Some((wait, _)) = open.filter(placed) else {
             return Ok(());
         };
-        let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
-        let limit = held.into_iter().filter(|live| live.until == wait.deadline);
-        let Some(live) = limit.max_by_key(|live| live.instance) else {
+        let Some(live) = self.instance_of(&wait)? else {
             if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
                 cancel(&wait)?;
             }
@@ -274,7 +278,8 @@ impl Kernel {
     }
 
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
-    fn cancel_parked(&self, judged: &Wait) -> Result<(), KernelError> {
+    fn cancel_parked(&self, judged: &Wait, read: u64) -> Result<(), KernelError> {
+        let mut judged_at = Some(read);
         self.attempt(|| {
             let open = self.load::<Wait>(&Key::Wait(judged.correlation_id))?;
             let Some((mut wait, version)) = open.filter(|(wait, _)| wait == judged) else {
@@ -284,6 +289,12 @@ impl Kernel {
             let Some((mut task, task_version)) = parked.filter(|(task, _)| is_parked(task)) else {
                 return Ok(Plan::Done(()));
             };
+            if judged_at.take() != Some(task_version)
+                && (self.instance_of(judged)?.is_some()
+                    || self.completion_of(judged, Reach::ToEnd)?.is_some())
+            {
+                return Ok(Plan::Done(()));
+            }
             wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
             task.state = machines::task(task.state, TaskState::Pending, false)?;
             let transaction = Transaction::new()

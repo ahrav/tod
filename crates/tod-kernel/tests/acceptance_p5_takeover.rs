@@ -6248,5 +6248,106 @@ mod acceptance {
             assert_eq!(world.rig.wait(job).state, WaitState::Completed);
             assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
         }
+
+        #[test]
+        fn walk_cancel_judges_again_behind_a_re_park() {
+            let seed = tod_seed();
+            let name = "walk_cancel_judges_again_behind_a_re_park";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let legs = [
+                ("an instance", "at the cancel's read"),
+                ("an instance", "at the cancel's commit"),
+                ("a completion", "at the cancel's read"),
+                ("a completion", "at the cancel's commit"),
+            ];
+            for (back, timing) in legs {
+                let leg = format!("{back} {timing}");
+                let mut world = World::new();
+                let (task, job, kept) = parked_call(&world, &leg, &input, false);
+                world.at(kept.expires_at.as_millis() + 1);
+                let open = world.rig.wait(job);
+                let finished = world.rig.ports.sandbox().finish(job, &result);
+                let arrive = peer_arrival(&world, finished, None);
+                let (probed, sandbox, compute) = restart(&mut world);
+                let (mut walker, gets) = paged_hand(&world, 64);
+                let commits = applied(&walker);
+                let (peer, _, _) = world.second();
+                let observer = world.rig.worker_store();
+                let parked = Arc::new(Mutex::new(None));
+                let (second, deadline) = (parked.clone(), open.deadline);
+                let reparked = move || {
+                    let lease = peer.claim(task).unwrap();
+                    park(&peer, &lease);
+                    let came = match back {
+                        "an instance" => Some(compute.provision(task, deadline).unwrap()),
+                        _ => {
+                            arrive();
+                            None
+                        }
+                    };
+                    let row = observer.get(&Key::Task(task)).unwrap();
+                    *locked(&second) = Some((row.expect("the parked row"), came));
+                };
+                if timing == "at the cancel's read" {
+                    let again = gets.clone();
+                    let at_cancel = move || again.arm(Key::Wait(job), reparked);
+                    probed.arm(job, move || gets.arm(Key::Wait(job), at_cancel));
+                } else {
+                    let store = walker.store.clone();
+                    probed.arm(job, move || store.before_commit(reparked));
+                }
+                walker.worker.take_in();
+                assert_eq!(
+                    probed.probes(),
+                    [(ResourceHandle::Job(job), Presence::Gone)],
+                    "{leg}"
+                );
+                let (second, came) = locked(&parked)
+                    .take()
+                    .unwrap_or_else(|| panic!("{leg}: a claim and a park ran"));
+                assert_eq!(
+                    world.rig.wait(job),
+                    open,
+                    "{leg}: a cancel that meets a later park judges again and leaves the wait"
+                );
+                assert_eq!(
+                    world.rig.row(&Key::Task(task)),
+                    second,
+                    "{leg}: the second park's row stands"
+                );
+                assert!(
+                    putting(&commits, &Key::Wait(job)).is_empty(),
+                    "{leg}: no cancel commits"
+                );
+                let attempts = walker.store.commit_attempts();
+                let conflicts = attempts.iter().filter(|attempt| attempt.is_err()).count();
+                let met = usize::from(timing == "at the cancel's commit");
+                assert_eq!(
+                    conflicts, met,
+                    "{leg}: the cancel's commits that met the park: {attempts:?}"
+                );
+                if let Some(instance) = came {
+                    let now = world.rig.observer().now().unwrap().as_millis();
+                    world.at(now + LEASE_TERM_MS);
+                    walker.worker.take_in();
+                    assert_eq!(
+                        probed.sent(),
+                        [(instance, job, input.input.clone())],
+                        "{leg}: the next walk repeats the call on the instance that came back"
+                    );
+                    assert_eq!(shape(&sandbox.submitted())[0].2, Ok(Submitted::New));
+                    assert_eq!(world.rig.wait(job), open, "{leg}");
+                } else {
+                    let took = walker.worker.take_in();
+                    assert_eq!(
+                        took.settled, 1,
+                        "{leg}: the next take-in settles the wait with the result"
+                    );
+                    assert_eq!(world.rig.wait(job).state, WaitState::Completed, "{leg}");
+                }
+            }
+        }
     }
 }
