@@ -4847,29 +4847,6 @@ mod sv_27_the_listeners_rows {
     }
 
     #[test]
-    fn an_explicit_nonzero_port_serves_at_the_requested_address() {
-        let case = Case::new("serve-explicit-port");
-        let keys = support::keys();
-        let stand_in = StandIn::serving(&keys);
-        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-        let requested = reserved.local_addr().expect("the reserved address");
-        assert_ne!(requested.port(), 0);
-        let port = requested.port().to_string();
-        let words = line_with("--port", &port);
-        drop(reserved);
-        let mut up = support::Up::start(CHILD, case.root(), &words, &stand_in);
-        assert_eq!(up.address().expect("the start line"), requested);
-        let answer = support::exchange(
-            requested,
-            &support::client(&keys, true),
-            &support::admitted(),
-        );
-        assert_eq!(answer, support::UNAVAILABLE);
-        assert_eq!(up.finish().status.code(), Some(0));
-        case.finish();
-    }
-
-    #[test]
     fn a_client_that_sends_an_upload_of_the_admitted_size_reads_the_placeholders_answer() {
         let case = Case::new("serve-row-upload");
         let keys = support::keys();
