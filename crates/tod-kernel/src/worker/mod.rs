@@ -166,6 +166,10 @@ pub struct Worker {
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
     held: Cell<Option<(CorrelationId, TaskId)>>,
+    /// `Some` once `claiming_woken` is called: the tasks whose runs this worker ended with a committed park,
+    /// oldest first, at most `limits.page` of them. A seeking pass claims the first of them that a settlement
+    /// stored `Pending`.
+    parked: Option<Vec<TaskId>>,
 }
 
 impl fmt::Debug for Worker {
@@ -217,6 +221,7 @@ impl Worker {
             model: None,
             phase: Phase::Seeking,
             held: Cell::new(None),
+            parked: None,
         })
     }
 
@@ -225,6 +230,16 @@ impl Worker {
     #[must_use]
     pub fn with_model(mut self, policy: ModelPolicy, wait_budget: Cost) -> Self {
         self.model = Some(Arc::new((policy, wait_budget)));
+        self
+    }
+
+    /// A prototype for a measured comparison. From this call on, a seeking pass first claims a task whose run
+    /// this worker parked and that a settlement has stored `Pending` since, while this worker's stored lease
+    /// on it stands. By default, a seeking pass claims such a task once the work queue lists it, one
+    /// millisecond past that lease's expiry.
+    #[must_use]
+    pub fn claiming_woken(mut self) -> Self {
+        self.parked = Some(Vec::new());
         self
     }
 
@@ -282,12 +297,65 @@ impl Worker {
                 let did = self.run(lease, run, rule);
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
+                    self.keep_parked(lease.task);
                 }
                 (phase, did?)
             }
         };
         self.phase = next;
         Ok(did)
+    }
+
+    fn keep_parked(&mut self, task: TaskId) {
+        let page = self.limits.page.get();
+        let Some(parked) = &mut self.parked else {
+            return;
+        };
+        parked.retain(|held| *held != task);
+        if parked.len() == page {
+            parked.remove(0);
+        }
+        parked.push(task);
+    }
+
+    /// Claims the first task this worker parked that stands `Pending` under this worker's stored lease. The
+    /// work queue lists such a task one millisecond past its stored expiry, and `claim` grants the holder's
+    /// claim before that. A task stays in the list while it stands `Waiting` under this worker's lease and the
+    /// store's clock has not passed that lease's expiry.
+    fn claim_woken(&mut self) -> Option<Lease> {
+        let listed = self.parked.as_mut().map(std::mem::take)?;
+        let Ok(now) = self.kernel.now() else {
+            self.parked = Some(listed);
+            return None;
+        };
+        let (mut kept, mut granted) = (Vec::new(), None);
+        for task in listed {
+            if granted.is_some() {
+                kept.push(task);
+                continue;
+            }
+            let row = match self.kernel.load::<Task>(&Key::Task(task)) {
+                Ok(Some((row, _))) => row,
+                Ok(None) => continue,
+                Err(_) => {
+                    kept.push(task);
+                    continue;
+                }
+            };
+            let own = row.lease_holder == Some(self.kernel.worker)
+                && row.lease_expires_at.is_some_and(|expiry| now <= expiry);
+            match row.state {
+                TaskState::Waiting if own => kept.push(task),
+                TaskState::Pending if own => match self.kernel.claim(task) {
+                    Ok(lease) => granted = Some(lease),
+                    Err(KernelError::Contended | KernelError::Unavailable) => kept.push(task),
+                    Err(_) => {}
+                },
+                _ => {}
+            }
+        }
+        self.parked = Some(kept);
+        granted
     }
 
     fn keep(&mut self, task: TaskId) {
@@ -300,6 +368,9 @@ impl Worker {
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
         self.take_in();
+        if let Some(lease) = self.claim_woken() {
+            return (Phase::Waking { lease, retry: None }, PassKind::Claimed);
+        }
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
         let after = self.claim_after.take();
