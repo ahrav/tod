@@ -74,8 +74,11 @@ From `221-a-drill-s-directory-and-its-world.md`:
   ahead of the stored cursor, which reads `I1.b`, and ends there.
 - "A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name
   with `load::removed`". In its place: a drill whose verdict is `pass` drops its handles, removes the marker file
-  `drill` by name where it stands, and then removes the run directory's files and directories by name with
-  `load::removed`.
+  `drill` by name where its own `World::mark` made it, and then removes the run directory's files and directories by
+  name with `load::removed`. A world that made no marker removes no such name: a `stop-intake` or `cancel-wait`
+  world runs the removal of ticket 221 as it stands, so a file at the name `drill` keeps the run directory and the
+  line reads `invalid`. The case
+  `a_stop_intake_world_with_a_file_at_the_markers_name_keeps_it_and_reads_invalid` holds it.
 
 From `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`:
 

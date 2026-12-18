@@ -11,7 +11,8 @@ the successor's `LeaseHeld` and the replay on a wall clock.
 
 The marker file is a regular file named `drill` (`drill::kill::MARKER`), made with mode 0600 by a call that fails
 where the name exists. The drill writes it into its run directory before it starts the holder, and a passing
-drill removes it by name before `load::removed` removes the rest. `World::build` opens the run directory once,
+drill removes it by name before `load::removed` removes the rest; the world removes that name only where its own
+`mark` made the file. `World::build` opens the run directory once,
 as soon as it is made, and keeps that handle. On Linux `World::mark` creates the marker through the handle's
 entry under `/proc/self/fd`, so the name resolves in the directory the world built and in no directory put under
 its name; where `/proc` is not mounted the marker is not made and the drill reads `invalid`. On a target other

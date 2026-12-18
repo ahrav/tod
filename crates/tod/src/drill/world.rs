@@ -58,6 +58,7 @@ pub struct World {
     pub(super) worker: WorkerId,
     pub(super) hook: Arc<HookedDestination>,
     pub(super) holder_send: Option<OperationId>,
+    marked: bool,
     base: Position,
     appended: Vec<DeliveryKey>,
     compartment: CompartmentId,
@@ -106,6 +107,7 @@ impl World {
             worker,
             hook,
             holder_send: None,
+            marked: false,
             base,
             appended: Vec::new(),
             compartment,
@@ -121,7 +123,7 @@ impl World {
     }
 
     /// On Linux the marker's name resolves in the directory that the handle `dir` holds.
-    pub(super) fn mark(&self) -> Result<(), Missed> {
+    pub(super) fn mark(&mut self) -> Result<(), Missed> {
         let held = format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), kill::MARKER);
         let place = match cfg!(target_os = "linux") {
             true => PathBuf::from(held),
@@ -132,6 +134,7 @@ impl World {
             .create_new(true)
             .mode(0o600)
             .open(place);
+        self.marked |= made.is_ok();
         made.map(drop).map_err(|_| Missed)
     }
 
@@ -274,9 +277,9 @@ impl World {
     }
 
     pub fn remove(self) -> bool {
-        let marker = self.marker();
+        let marker = Vec::from_iter(self.marked.then(|| self.marker()));
         drop((self.kernel, self.hook, self.opened, self.dir));
-        let unmarked = self.run.remove(&[marker], &[]);
+        let unmarked = self.run.remove(&marker, &[]);
         unmarked.is_ok() && load::removed(&self.run, self.compartment).is_ok()
     }
 }
@@ -694,7 +697,7 @@ mod tests {
         use crate::drill::kill::MARKER;
 
         let case = case("drill-marker");
-        let world = World::build(case.path(), Drill::KillAfterAccept, 10).expect("a world");
+        let mut world = World::build(case.path(), Drill::KillAfterAccept, 10).expect("a world");
         let run = world.run.path().to_path_buf();
         let moved = case.path().join("moved");
         fs::rename(&run, &moved).unwrap();
@@ -1854,6 +1857,23 @@ mod tests {
         assert_eq!(played.judge.tally(), &expected);
         assert_eq!(reads.get(), 14, "seven snapshots, each of two reads");
         assert!(played.world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_stop_intake_world_with_a_file_at_the_markers_name_keeps_it_and_reads_invalid() {
+        let case = case("drill-unmarked");
+        let world = World::build(case.path(), Drill::StopIntake, 0).expect("a world");
+        let run = world.run.path().to_path_buf();
+        let planted = run.join(crate::drill::kill::MARKER);
+        fs::write(&planted, b"kept").unwrap();
+        let played = played(Drill::StopIntake, 0, world, Recovery::Played, Path::new(""));
+        let found = played.judge.judged(Drill::StopIntake, played.facts);
+        assert_eq!(found.verdict(), Verdict::Pass, "{found:?}");
+        assert_eq!(judged(Drill::StopIntake, played), Judged::unbuilt());
+        assert_eq!(fs::read(&planted).unwrap(), b"kept");
+        fs::remove_file(&planted).unwrap();
+        fs::remove_dir(&run).unwrap();
         finish(&case);
     }
 }
