@@ -8997,9 +8997,21 @@ mod first_use {
         fn with_no_drop_a_first_get_runs_the_step() {
             let rig = rig("with_no_drop_a_first_get_runs_the_step", 165);
             drop(rig.dropped(usize::MAX));
+            assert!(
+                rig.stop
+                    .lock()
+                    .expect("lock the stop")
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at == "Begin"),
+                "the stop is armed at the step's BEGIN"
+            );
             assert_eq!(
                 rig.store.get(rig.at, &ContentHash::of(A)),
                 Ok(Some(A.to_vec()))
+            );
+            assert!(
+                rig.stop.lock().expect("lock the stop").is_none(),
+                "the stop ran at the step's BEGIN"
             );
             assert_eq!(
                 rig.recorded(),
