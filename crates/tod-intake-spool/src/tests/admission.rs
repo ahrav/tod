@@ -480,6 +480,45 @@ fn a_refused_open_leaves_an_empty_logs_mode() {
         "the refused open leaves the log's mode"
     );
     alone(&control);
+    let before = found(&control);
+    let failed_connect = failed("open the spool file");
+    let answer = IntakeSpool::enter(
+        &control,
+        |_| {
+            assert_eq!(log_mode(&logs[1]), (0o600, 0));
+            Err(failed_connect.clone())
+        },
+        |dir| File::open(dir),
+        &File::sync_all,
+    );
+    assert_eq!(answer.map(drop), Err(failed_connect.clone()));
+    assert_eq!(
+        found(&control),
+        before,
+        "a failed connect keeps the original mode"
+    );
+    for replaced in [false, true] {
+        let answer = IntakeSpool::enter(
+            &control,
+            |_| {
+                if replaced {
+                    let new = control.join("new-log");
+                    File::create_new(&new).expect("make a different empty log");
+                    mode(&new, 0o600);
+                    fs::rename(new, &logs[1]).expect("replace the repaired log");
+                } else {
+                    fs::write(&logs[1], b"frame").expect("grow the repaired log");
+                }
+                Err(failed_connect.clone())
+            },
+            |dir| File::open(dir),
+            &File::sync_all,
+        );
+        assert_eq!(answer.map(drop), Err(failed_connect.clone()));
+        assert_eq!(log_mode(&logs[1]), (0o600, if replaced { 0 } else { 5 }));
+        fs::write(&logs[1], []).expect("restore the empty fixture");
+        mode(&logs[1], 0o400);
+    }
     let handle = IntakeSpool::open(&control).expect("the control opens");
     reads(&handle, &["a"]);
     assert_eq!(
@@ -506,7 +545,10 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
     };
     let repaired = case.file(dir.join("empty"));
     let first = plant(&repaired, &[]);
-    assert_eq!(crate::repair(&repaired, &first, user), Ok(()));
+    assert_eq!(
+        crate::repair(&repaired, &first, user),
+        Ok(Some(((first.dev(), first.ino()), 0o400)))
+    );
     let now = stat(&repaired);
     assert_eq!(
         (now.mode() & 0o777, now.ino(), now.nlink(), now.len()),
@@ -559,7 +601,7 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
     ];
     for (row, path, seen, user) in rows {
         let before = found(&dir);
-        assert_eq!(crate::repair(path, &seen, user), Ok(()), "{row}");
+        assert_eq!(crate::repair(path, &seen, user), Ok(None), "{row}");
         assert_eq!(
             found(&dir),
             before,
@@ -807,6 +849,44 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
 }
 
 #[test]
+fn concurrent_schema_checks_retry_a_failed_scratch_build_and_share_one_success() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, OnceLock};
+
+    let rows = OnceLock::new();
+    let error = rusqlite::ffi::SQLITE_NOMEM;
+    assert_eq!(
+        crate::fill_layout_rows(&rows, || Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(error),
+            None,
+        ))),
+        Err(OpenError::Failed {
+            step: crate::SCRATCH,
+            code: error,
+        })
+    );
+
+    let missed = Barrier::new(2);
+    let builds = AtomicUsize::new(0);
+    let check = || {
+        assert!(rows.get().is_none());
+        missed.wait();
+        crate::fill_layout_rows(&rows, || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            rusqlite::Connection::open_in_memory()
+        })
+        .expect("a cold check gets the layout rows")
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(check);
+        let expected = check();
+        assert!(!expected.is_empty());
+        assert!(std::ptr::eq(expected, other.join().expect("second check")));
+    });
+    assert_eq!(builds.into_inner(), 1, "one successful scratch build");
+}
+
+#[test]
 fn the_schema_read_takes_the_same_steps_whatever_the_deliveries() {
     use rusqlite::StatementStatus;
     let mut case = case("schema-steps");
@@ -1027,14 +1107,69 @@ const OTHER_OWNER_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_own
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OWNERS: [&str; 5] = ["main", "log", "empty", "unwritable", "control"];
 const UNWRITABLE: &str = "/sys/devices/system/cpu/online";
+const OTHER_OWNER_ORDERING: &str = "TOD_SPOOL_OTHER_OWNER_ORDERING";
 const HANDED: [(&str, &str); 2] = [
     ("mnt", OTHER_OWNER_PARENT),
     ("user", OTHER_OWNER_PARENT_USER),
 ];
-const BIND: &str = "mount --bind \"$1\" \"$2\" && mount --bind \"$3\" \"$4\" && mount --bind \"$5\" \"$6\" && \
-     mount --bind \"$7\" \"$8\" && shift 8 && exec \"$@\"";
+const BIND: &str = "while [ \"$1\" != -- ]; do mount --bind \"$1\" \"$2\" || exit 1; shift 2; done; shift; exec \"$@\"";
 
-fn targets(case: &Path) -> [(PathBuf, &'static str, bool); 4] {
+fn owner_bindings(mut available: impl FnMut(&str) -> bool) -> Option<bool> {
+    (available("/etc/passwd") && available("/proc/version")).then(|| available(UNWRITABLE))
+}
+
+#[test]
+fn owner_bindings_require_only_the_main_and_empty_sources() {
+    for missing in ["/etc/passwd", "/proc/version"] {
+        assert_eq!(owner_bindings(|source| source != missing), None);
+    }
+    assert_eq!(owner_bindings(|_| true), Some(true));
+    let ordering = owner_bindings(|source| source != UNWRITABLE)
+        .expect("the mandatory sources still bind without sysfs");
+    let dirs: Vec<_> = targets(Path::new(""), ordering)
+        .map(|(path, _, _)| path.parent().unwrap().to_owned())
+        .collect();
+    assert_eq!(dirs, ["main", "log", "empty"].map(PathBuf::from));
+}
+
+fn owner_entries_unchanged(case: &Path, check: impl FnOnce()) -> bool {
+    let snapshot = || {
+        OWNERS.map(|name| {
+            let entries = found(&case.join(name));
+            for (file, _, bytes) in &entries {
+                assert!(
+                    !matches!(bytes, Some(Err(_))),
+                    "could not read {name}/{file:?}"
+                );
+            }
+            entries
+        })
+    };
+    let before = snapshot();
+    check();
+    before == snapshot()
+}
+
+#[test]
+fn owner_preservation_detects_a_same_length_change_in_a_sibling() {
+    let mut case = case("owner-preservation");
+    let dirs = OWNERS.map(|name| case.spool(name));
+    for dir in &dirs {
+        fs::create_dir(dir).expect("create the fixture directory");
+    }
+    let file = case.file(dirs[2].join("sample"));
+    fs::write(&file, b"one").expect("write the sample");
+    let unchanged = owner_entries_unchanged(case.path(), || {
+        fs::write(&file, b"two").expect("replace the sample's bytes");
+    });
+    case.remove();
+    assert!(
+        !unchanged,
+        "the changed bytes escaped the preservation check"
+    );
+}
+
+fn targets(case: &Path, ordering: bool) -> impl Iterator<Item = (PathBuf, &'static str, bool)> {
     let [main, log, empty, unwritable, _] = OWNERS.map(|name| case.join(name));
     [
         (main.join(FILE_NAME), "/etc/passwd", true),
@@ -1050,6 +1185,8 @@ fn targets(case: &Path) -> [(PathBuf, &'static str, bool); 4] {
             true,
         ),
     ]
+    .into_iter()
+    .filter(move |(_, source, _)| ordering || *source != UNWRITABLE)
 }
 
 fn of_another(seen: &fs::Metadata, own: u32, bytes: bool) -> bool {
@@ -1066,35 +1203,23 @@ fn namespace(kind: &str) -> Option<OsString> {
         .map(PathBuf::into_os_string)
 }
 
-fn host_binds(case: &Path) -> bool {
-    let Ok(own) = fs::symlink_metadata(case).map(|found| found.uid()) else {
-        return false;
-    };
-    let another = |path: &str, bytes: bool| {
-        fs::symlink_metadata(path).is_ok_and(|seen| of_another(&seen, own, bytes))
-    };
-    let unwritable = fs::symlink_metadata(UNWRITABLE).is_ok_and(|found| found.mode() & 0o200 == 0);
-    if !(another("/etc/passwd", true)
-        && another("/proc/version", false)
-        && another(UNWRITABLE, true)
-        && unwritable)
-    {
-        return false;
-    }
+fn host_binds(case: &Path) -> Option<bool> {
+    let own = fs::symlink_metadata(case).ok()?.uid();
     let target = case.join("probe");
     File::create_new(&target).expect("make the probe's target");
-    let binds = ["/etc/passwd", "/proc/version", UNWRITABLE]
-        .into_iter()
-        .all(|source| {
-            std::process::Command::new("unshare")
-                .args(NAMESPACE)
-                .args(["mount", "--bind", source])
-                .arg(&target)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        });
+    let binds = owner_bindings(|source| {
+        fs::symlink_metadata(source).is_ok_and(|seen| {
+            of_another(&seen, own, source != "/proc/version")
+                && (source != UNWRITABLE || seen.mode() & 0o200 == 0)
+        }) && std::process::Command::new("unshare")
+            .args(NAMESPACE)
+            .args(["mount", "--bind", source])
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    });
     fs::remove_file(&target).expect("remove the probe's target");
     binds
 }
@@ -1124,7 +1249,8 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
 }
 
 fn bound_and_refused(case: &Path) {
-    let [main, log, empty, unwritable, control] = OWNERS.map(|name| case.join(name));
+    let control = case.join("control");
+    let ordering = std::env::var_os(OTHER_OWNER_ORDERING).is_some();
     let own = fs::symlink_metadata(case)
         .expect("read the case directory")
         .uid();
@@ -1133,37 +1259,42 @@ fn bound_and_refused(case: &Path) {
         own,
         "the case's files read as this process's user"
     );
-    for (target, _, bytes) in &targets(case) {
-        let seen = fs::symlink_metadata(target).expect("read the bound file");
+    for (target, source, bytes) in targets(case, ordering) {
+        let seen = fs::symlink_metadata(&target).expect("read the bound file");
         assert!(
-            of_another(&seen, own, *bytes),
+            of_another(&seen, own, bytes),
             "{}: a regular file of one name and another owner, with a group or other bit",
             target.display()
         );
-    }
-    let held = fs::symlink_metadata(sidecar(&unwritable.join(FILE_NAME), "-wal"))
-        .expect("read the bound log");
-    assert_eq!(
-        held.mode() & 0o200,
-        0,
-        "a log of another owner that holds bytes and lacks its owner's write bit"
-    );
-    for dir in [&main, &log, &empty, &unwritable] {
-        let (answer, handles, connections) = entered(dir);
-        assert_eq!(
-            (answer.map(drop), handles, connections),
-            (Err(failed(crate::OWNER)), 0, 0),
-            "{}: refused at the owner's step with no directory handle and no connection",
-            dir.display()
-        );
-    }
-    for dir in [&log, &empty, &unwritable] {
-        assert_eq!(
-            crate::sound(&dir.join(FILE_NAME), own),
-            Err(failed(crate::OWNER)),
-            "{}: each run of the entries' read judges the log's owner",
-            dir.display()
-        );
+        if source == UNWRITABLE {
+            assert_eq!(
+                seen.mode() & 0o200,
+                0,
+                "a log of another owner that holds bytes and lacks its owner's write bit"
+            );
+        }
+        let dir = target.parent().expect("the bound entry's spool");
+        let unchanged = owner_entries_unchanged(case, || {
+            let (answer, handles, connections) = entered(dir);
+            assert_eq!(
+                (answer.map(drop), handles, connections),
+                (Err(failed(crate::OWNER)), 0, 0),
+                "{}: refused at the owner's step with no directory handle and no connection",
+                dir.display()
+            );
+        });
+        assert!(unchanged, "{}: open changed an entry", dir.display());
+        if !target.ends_with(FILE_NAME) {
+            let unchanged = owner_entries_unchanged(case, || {
+                assert_eq!(
+                    crate::sound(&dir.join(FILE_NAME), own),
+                    Err(failed(crate::OWNER)),
+                    "{}: each run of the entries' read judges the log's owner",
+                    dir.display()
+                );
+            });
+            assert!(unchanged, "{}: sound changed an entry", dir.display());
+        }
     }
     let handle = IntakeSpool::open(&control).expect("the control opens inside the namespace");
     reads(&handle, &["a"]);
@@ -1227,16 +1358,20 @@ fn driven(named: &std::ffi::OsStr) {
             && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
         "a child in the parent's own mount namespace refuses its handoff"
     );
-    if !host_binds(&case) {
+    let Some(ordering) = host_binds(&case) else {
         println!("{UNBOUND}");
         return;
-    }
+    };
     let mut command = std::process::Command::new("unshare");
     command.args(NAMESPACE).args(["sh", "-c", BIND, "sh"]);
-    for (target, source, _) in targets(&case) {
+    for (target, source, _) in targets(&case, ordering) {
         command.arg(source).arg(target);
     }
-    command.arg(&binary);
+    command.env_remove(OTHER_OWNER_ORDERING);
+    if ordering {
+        command.env(OTHER_OWNER_ORDERING, "1");
+    }
+    command.arg("--").arg(&binary);
     let run = launched(&case, command).expect("run the child in a namespace");
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(

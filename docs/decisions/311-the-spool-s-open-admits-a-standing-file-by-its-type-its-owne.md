@@ -56,8 +56,10 @@ its change of mode succeeds, which are 0600 for a spool that
 at 0600, and at the low nine bits of the mode of `spool.db` where it stands at another mode that the open admits,
 such as 0700. An open under the shared lock runs no repair, since beside a live
 handle the log is that handle's, and `create` runs none. The repair stands behind the passed check, so an open
-that the check refuses leaves the log's mode as found; a later refusal, by the kept connection's own run of the
-entries' read or of the check, leaves the log at 0600 or at the mode that the engine's open of it gave. The
+that the check refuses leaves the log's mode as found. If `kept` fails, `open` restores the previous permissions
+under the exclusive lock only if the same empty, single-link file of this user still has mode 0600. A failed
+metadata read or mode change during restoration returns its own error. After `kept` succeeds, a failure in
+`admit` can leave the log at 0600 or at the mode the engine gave it. The
 condition on the owner keeps the repair off a file of
 another owner, which the kept connection's entries' read then refuses.
 
@@ -71,9 +73,9 @@ step takes a check of its own, since a statement such as `ALTER TABLE` can leave
 statement. A missing, a changed or an extra table, index, trigger or view
 answers `OpenError::Schema`. The first check of a process builds the expected rows and keeps them, and later
 checks reuse them: a build at each check, the blob store's form, cost about a quarter of an open's time on the
-ticket's build. Checks that find no rows kept at the same moment can each build them, and one result is kept. A
-failed build is not kept and
-answers `Failed` at "build the scratch layout". The comparison reads no row of `base`, `source` or `delivery`. It
+ticket's build. Checks that find no rows kept take a mutex and check again before building. Once a build succeeds,
+later checks read the rows without taking the mutex. A failed build answers `Failed` at "build the scratch layout"
+and leaves the next check free to retry. The comparison reads no row of `base`, `source` or `delivery`. It
 runs wherever the check runs, ahead of the step that empties a log, so no checkpoint of an open copies a frame into
 a file whose schema the open refuses; inside the check's transaction it judges the schema of the same snapshot
 whose tags and base the check reads. A read of the schema that the engine fails answers `Failed` at the check's
@@ -179,27 +181,35 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    process's user alone; for an index it can change the owner too. An opener whose credentials override the mode
    bits, as effective user 0 usually does, is not bound by them, so the engine's answers for a log's mode that
    limit 3 and the paragraph on the log's owner bits give are those of an opener that the mode bits bind; the
-   spool's refusal of a log that holds bytes without an owner's bit holds for every opener.
+   spool's refusal of a log that holds bytes without an owner's bit holds for every opener. For such an opener the
+   engine sets the owner and group of the log it opens to those of `spool.db` at every open, on a refused schema
+   as on a passed one; the entries' read judges the owner's read bit and write bit of a log's mode alone and admits
+   a log whose mode holds a set-id or sticky bit, so an admitted log can lose a set-id bit by that change.
 
-**The cases.** Twelve unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
+**The cases.** Fifteen unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
 starts its own test binary once as a driver, which runs that case alone and makes every further launch, so that
 no other case of the test process meets a launch that copies its descriptors, and their locks, into a child for
 the span of the child's start. The driver starts the test binary again through
 `unshare --user --map-root-user --mount`: the command that `unshare`
 starts in the new namespaces binds `/etc/passwd`
-over a `spool.db` and over a log that holds bytes, `/proc/version`, which holds 0 bytes by its metadata, over
-an empty log, and `/sys/devices/system/cpu/online`, which holds bytes by its metadata and lacks its owner's write
-bit, over a third log, so that the log's owner is judged ahead of the log's mode, and then runs the test binary.
-The child issues no mount: it checks the bound files and takes its handoff only where its mount and user
-namespace links differ from the values that the parent hands it and its user map is not the initial one. Where
-the host gives no such namespace, no bind of each of those files over a file of the case inside it, or no such
-file of one name and another owner with a group or other bit, or the case runs as the
-host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
+over `spool.db` and over a log that holds bytes, and `/proc/version`, whose metadata reports 0 bytes, over an
+empty log. If `/sys/devices/system/cpu/online` also binds and has bytes by metadata but lacks its owner's write
+bit, the command binds it over a third log to check that `open` judges the owner ahead of the log's mode.
+The command then runs the test binary. The child takes its handoff only where its mount and user namespace
+links differ from the values that the parent hands it and its user map is not the initial one. It checks the
+bound files and compares all five spool directories immediately before and after each refusal by `open` or
+`sound`, while the bindings are visible. It compares entry names, modes (including kinds), inode numbers,
+link counts, lengths and every regular file's bytes. The parent separately compares the underlying entries
+around the driver's run. Only the `/etc/passwd` and `/proc/version` fixtures are required for the owner case.
+If the host gives no such namespace, either required source cannot bind or lacks the required metadata,
+or the case runs as the host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
 `TOD_P2_WAIVED_ARMS` lists `other-owner`; with the key it writes `passed over: <arm>` to standard error and runs
 its controls. Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
 gives them, and `the_size_check_runs_in_no_view_of_the_spool_file` stores its view through a connection of its own
 while the handle lives, since an open now refuses a file with an extra view, and keeps every assertion. Its old
 fixture, that view stored in a closed spool's file ahead of `open`, is the first change of the schema case, which
-expects `OpenError::Schema` for it. The schema case's change that makes `delivery` again with a `position` that may
-be NULL keeps the obligation of the landed `a_delivery_without_a_position_is_damage_in_every_call`: under the
-layout's `NOT NULL` text a row without a position stands in no file that the comparison admits.
+expects `OpenError::Schema` for it. The same case expects `OpenError::Schema` when `delivery.position` is nullable
+at open. `a_delivery_without_a_position_is_damage_in_every_call` opens six handles before it makes `position`
+nullable and inserts a delivery with a NULL position. Each call reports damage and closes its handle. The case
+then restores the layout's schema text, leaving the NULL on disk. Fresh handles pass the schema check and give
+the same answers. Neither set of calls changes the source counters or the delivery counts.

@@ -478,14 +478,24 @@ impl IntakeSpool {
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         let log = sidecar(&path, "-wal");
-                        let owed = match optional_metadata(&log)? {
-                            Some(found) => {
-                                repair(&log, &found, user)?;
-                                Owed::Stood
-                            }
-                            None => Owed::Made,
+                        let (owed, prior) = match optional_metadata(&log)? {
+                            Some(found) => (Owed::Stood, repair(&log, &found, user)?),
+                            None => (Owed::Made, None),
                         };
-                        let kept = kept(&connect, &path, user)?;
+                        let kept = match kept(&connect, &path, user) {
+                            Err(error) => {
+                                if let Some((identity, mode)) = prior
+                                    && let Some(now) = optional_metadata(&log)?
+                                    && empty_identity(&now, user) == Some(identity)
+                                    && now.permissions().mode() & 0o7777 == OWNER_FILE
+                                {
+                                    fs::set_permissions(&log, Permissions::from_mode(mode))
+                                        .map_err(OpenError::io(LOG))?;
+                                }
+                                return Err(error);
+                            }
+                            Ok(kept) => kept,
+                        };
                         return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
                     }
                     Ok((base, log)) => {
@@ -1455,25 +1465,27 @@ fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
 /// The engine gives an empty log that it opens the low nine bits of the main file's mode, which are 0600 for a spool
 /// that `create` made, so `repair` sets `OWNER_FILE` by path on an empty log left by a crash between creation and
 /// the mode change. Path-based chmod works even at mode 0000.
-fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
-    use std::os::unix::fs::MetadataExt;
-    let masked = |seen: &fs::Metadata| {
-        let mode = seen.permissions().mode() & 0o777;
-        seen.is_file()
-            && seen.nlink() == 1
-            && seen.len() == 0
-            && seen.uid() == user
-            && mode != OWNER_FILE
+fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<Option<RepairedMode>, OpenError> {
+    let Some(identity) = empty_identity(found, user) else {
+        return Ok(None);
     };
-    if !masked(found) {
-        return Ok(());
+    if found.permissions().mode() & 0o777 != OWNER_FILE
+        && let Some(now) = optional_metadata(log)?
+        && empty_identity(&now, user) == Some(identity)
+        && now.permissions().mode() & 0o777 != OWNER_FILE
+    {
+        fs::set_permissions(log, Permissions::from_mode(OWNER_FILE)).map_err(OpenError::io(LOG))?;
+        return Ok(Some((identity, now.permissions().mode() & 0o7777)));
     }
-    match optional_metadata(log)? {
-        Some(now) if masked(&now) && (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
-            fs::set_permissions(log, Permissions::from_mode(OWNER_FILE)).map_err(OpenError::io(LOG))
-        }
-        _ => Ok(()),
-    }
+    Ok(None)
+}
+
+type RepairedMode = ((u64, u64), u32);
+
+fn empty_identity(seen: &fs::Metadata, user: u32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    (seen.is_file() && seen.nlink() == 1 && seen.len() == 0 && seen.uid() == user)
+        .then(|| (seen.dev(), seen.ino()))
 }
 
 const SCHEMA_ROWS: &str =
@@ -1500,7 +1512,19 @@ fn layout_rows() -> Result<&'static [String], OpenError> {
     if let Some(rows) = ROWS.get() {
         return Ok(rows);
     }
-    let built = Connection::open_in_memory()
+    fill_layout_rows(&ROWS, Connection::open_in_memory)
+}
+
+fn fill_layout_rows(
+    rows: &OnceLock<Vec<String>>,
+    scratch: impl FnOnce() -> rusqlite::Result<Connection>,
+) -> Result<&[String], OpenError> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(kept) = rows.get() {
+        return Ok(kept);
+    }
+    let built = scratch()
         .and_then(|scratch| {
             scratch.execute_batch(layout::STEP_1)?;
             schema(&scratch, i64::MAX)
@@ -1512,7 +1536,7 @@ fn layout_rows() -> Result<&'static [String], OpenError> {
             code: 0,
         });
     }
-    Ok(ROWS.get_or_init(|| built))
+    Ok(rows.get_or_init(|| built))
 }
 
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which

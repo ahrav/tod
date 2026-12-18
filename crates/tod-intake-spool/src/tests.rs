@@ -2370,25 +2370,30 @@ fn connect_follows_no_link_to_a_spool_file() {
 
 /// Each of the six calls, on a fresh handle, answers the source `name` as damage and closes its handle.
 fn damage_in_every_call(dir: &Path, name: &SourceId) {
-    type Call = fn(&IntakeSpool, &SourceId) -> bool;
-    let calls: [(&str, Call); 6] = [
-        ("last", |handle, name| unavailable(handle.last(name))),
-        ("acked", |handle, name| unavailable(handle.acked(name))),
-        ("a read from the start", |handle, name| {
-            unavailable(handle.read(name, Position::START, 4))
-        }),
-        ("a read after B", |handle, name| {
-            unavailable(handle.read(name, at(BASE), 4))
-        }),
-        ("an ack", |handle, name| {
-            unavailable(handle.ack(name, at(BASE + 1)))
-        }),
-        ("an append", |handle, name| {
-            unavailable(handle.append(name, &arrival("new")))
-        }),
-    ];
-    for (what, call) in calls {
-        let handle = IntakeSpool::open(dir).expect("open");
+    check_damage_calls(name, || IntakeSpool::open(dir).expect("open"));
+}
+
+type DamageCall = fn(&IntakeSpool, &SourceId) -> bool;
+const DAMAGE_CALLS: [(&str, DamageCall); 6] = [
+    ("last", |handle, name| unavailable(handle.last(name))),
+    ("acked", |handle, name| unavailable(handle.acked(name))),
+    ("a read from the start", |handle, name| {
+        unavailable(handle.read(name, Position::START, 4))
+    }),
+    ("a read after B", |handle, name| {
+        unavailable(handle.read(name, at(BASE), 4))
+    }),
+    ("an ack", |handle, name| {
+        unavailable(handle.ack(name, at(BASE + 1)))
+    }),
+    ("an append", |handle, name| {
+        unavailable(handle.append(name, &arrival("new")))
+    }),
+];
+
+fn check_damage_calls(name: &SourceId, mut next: impl FnMut() -> IntakeSpool) {
+    for (what, call) in DAMAGE_CALLS {
+        let handle = next();
         assert!(call(&handle, name), "{what} answers damage");
         assert!(handle.lock().is_none(), "{what} closes the handle");
     }
@@ -3478,6 +3483,8 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
+    let live =
+        DAMAGE_CALLS.map(|_| IntakeSpool::open(&dir).expect("open before the schema changes"));
     other(&dir, Duration::from_secs(5))
         .execute_batch(
         "ALTER TABLE delivery RENAME TO kept;
@@ -3489,7 +3496,6 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
          INSERT INTO delivery SELECT source, NULL, key, kind, subjects, payload, correlation, task FROM delivery;",
     )
     .expect("store a delivery with no position");
-    layout_text(&dir);
     let rows = || {
         other(&dir, Duration::from_secs(5)).query_row(
             "SELECT (SELECT last || ' ' || acked FROM source), count(*), count(position) FROM delivery",
@@ -3500,6 +3506,15 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     };
     let before = rows();
     assert_eq!((before.1, before.2), (2, 1), "one delivery has no position");
+    let mut live = live.into_iter();
+    check_damage_calls(&name, || live.next().expect("one live handle per call"));
+    assert_eq!(rows(), before, "no live call wrote or pruned a row");
+    layout_text(&dir);
+    assert_eq!(
+        rows(),
+        before,
+        "restoring the schema text leaves the NULL on disk"
+    );
     damage_in_every_call(&dir, &name);
     assert_eq!(rows(), before, "no call wrote or pruned a row");
     case.remove();
