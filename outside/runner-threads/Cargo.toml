@@ -22,6 +22,8 @@ tod-core = { path = "../../crates/tod-core" }
 runner-threads = { path = ".", features = ["mutants"] }
 # `tests/kernel.rs` runs the kernel's `Worker` over the adapter and its variants.
 tod-kernel = { path = "../../crates/tod-kernel" }
+# `tests/shipped.rs` uses `tod-runner-child` to launch child processes.
+tod-runner-child = { path = "../../crates/tod-runner-child" }
 
 [profile.dev]
 opt-level = 1
@@ -29,3 +31,7 @@ opt-level = 1
 [[bin]]
 name = "differ"
 required-features = ["mutants"]
+
+[[test]]
+name = "shipped"
+harness = false

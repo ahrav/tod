@@ -120,6 +120,19 @@ impl Drop for Gone {
     }
 }
 
+#[must_use]
+pub fn pipe() -> (Requests, Replies, Receiver<RunRequest>, Sender<RunReply>) {
+    let (to_host, requests) = mpsc::channel();
+    let (replies, from_host) = mpsc::channel();
+    let rest = Rest::started();
+    (
+        Requests { to_host },
+        Replies { from_host, rest },
+        requests,
+        replies,
+    )
+}
+
 struct Run {
     task: TaskId,
     answered: u64,

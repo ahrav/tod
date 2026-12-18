@@ -125,6 +125,7 @@ dependencies = [
  "runner-threads",
  "tod-core",
  "tod-kernel",
+ "tod-runner-child",
 ]
 
 [[package]]
@@ -213,6 +214,15 @@ dependencies = [
 name = "tod-kernel"
 version = "0.1.0"
 dependencies = [
+ "tod-core",
+]
+
+[[package]]
+name = "tod-runner-child"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "postcard",
  "tod-core",
 ]
 

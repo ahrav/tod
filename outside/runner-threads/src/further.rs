@@ -292,7 +292,7 @@ impl Harness<'_> {
         self.port.stop(run, self.task())
     }
 
-    fn awaited(&self, run: CorrelationId) -> RunPoll {
+    fn awaited(&self, run: CorrelationId, awaited: &str) -> RunPoll {
         for _ in 0..self.idle_bound {
             match self.poll(run) {
                 Ok(RunPoll::Idle) => (self.pace)(),
@@ -300,7 +300,7 @@ impl Harness<'_> {
                 Err(error) => panic!("a poll of an accepted run failed: {error:?}"),
             }
         }
-        panic!("the idle bound passed while the case waited for a request or an end");
+        panic!("the idle bound passed while the case waited for {awaited}");
     }
 
     fn asked(&self, run: CorrelationId, seq: u64, request: &RunRequest, why: &str) {
@@ -308,7 +308,7 @@ impl Harness<'_> {
             seq,
             request: request.clone(),
         };
-        let found = self.awaited(run);
+        let found = self.awaited(run, &format!("request {seq}"));
         assert!(
             found == expected,
             "{why}: request {seq} differs or is absent"
@@ -316,7 +316,7 @@ impl Harness<'_> {
     }
 
     fn exited(&self, run: CorrelationId, why: &str) {
-        let found = self.awaited(run);
+        let found = self.awaited(run, "the run's end");
         assert_eq!(found, RunPoll::Ended(RunEnd::Exited), "{why}");
     }
 
