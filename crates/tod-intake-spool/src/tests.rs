@@ -10310,7 +10310,7 @@ fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
         .expect("install the commit hook");
     let (calling, refused) = (Arc::clone(&handle), name.clone());
     let call = std::thread::spawn(move || calling.append(&refused, &arrival("in flight")));
-    held.recv()
+    held.recv_timeout(Duration::from_secs(10))
         .expect("the call holds the handle inside its commit");
     let (named, tid) = mpsc::channel();
     let reading = Arc::clone(&handle);
@@ -10319,7 +10319,9 @@ fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
         named.send(task).expect("the case reads the thread's state");
         reading.is_dead()
     });
-    let task = tid.recv().expect("the reading thread's entry");
+    let task = tid
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the reading thread's entry");
     let stat = Path::new("/proc").join(task).join("stat");
     loop {
         if read.is_finished() {

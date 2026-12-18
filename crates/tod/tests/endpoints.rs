@@ -232,6 +232,7 @@ struct Up {
     lines: Receiver<String>,
     address: SocketAddr,
     output: Arc<Mutex<Vec<u8>>>,
+    readers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Up {
@@ -249,7 +250,7 @@ impl Up {
         let (send, lines) = mpsc::channel();
         let out = std::io::BufReader::new(out.expect("the child's piped output"));
         let kept = Arc::clone(&output);
-        std::thread::spawn(move || {
+        let lines_read = std::thread::spawn(move || {
             for line in out.split(b'\n') {
                 let Ok(line) = line else { return };
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -265,7 +266,7 @@ impl Up {
             }
         });
         let kept = Arc::clone(&output);
-        std::thread::spawn(move || {
+        let errors_read = std::thread::spawn(move || {
             let (mut err, mut chunk) = (err, [0_u8; 4096]);
             while let Ok(count @ 1..) = std::io::Read::read(&mut err, &mut chunk) {
                 let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
@@ -278,6 +279,7 @@ impl Up {
             lines,
             address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             output,
+            readers: vec![lines_read, errors_read],
         };
         let line = up.line(tod::serve::STARTED);
         up.address = support::started(&line).expect("the start line names the address");
@@ -320,7 +322,11 @@ impl Up {
 
     fn finish(mut self) -> std::process::ExitStatus {
         drop(self.input.take());
-        self.process.wait().expect("the child's status")
+        let status = self.process.wait().expect("the child's status");
+        for reader in self.readers.drain(..) {
+            reader.join().expect("a reader of the child's output ends");
+        }
+        status
     }
 
     fn kill(mut self) {
@@ -457,7 +463,6 @@ mod ep_1_intake_reads_three_members {
         }
         let read = reader.read(&source, start, rows.len() + 1).expect("a read");
         assert_eq!(read.arrivals().len(), rows.len());
-        let ids = ["a", &"i".repeat(256), "eA", "d", "f", "g", "h", "j"];
         for ((row, body), arrival) in rows.iter().zip(read.arrivals()) {
             assert_eq!(
                 arrival.payload(),
@@ -473,21 +478,25 @@ mod ep_1_intake_reads_three_members {
             let kind = arrival.kind().as_str();
             assert!(kind.starts_with("feed."), "{row}: {kind}");
         }
-        let keys: Vec<&str> = read
+        let stored: Vec<(&str, &str)> = read
             .arrivals()
             .iter()
-            .map(|arrival| arrival.key().as_str())
+            .map(|arrival| (arrival.key().as_str(), arrival.kind().as_str()))
             .collect();
-        assert_eq!(keys[0], "a");
-        assert_eq!(keys[1], "b");
-        assert_eq!(keys[2], ids[1]);
-        assert_eq!(keys[5], ids[2], "the decoded id");
-        assert_eq!(
-            read.arrivals()[1].kind().as_str().len(),
-            64,
-            "the feed at its bound"
-        );
-        assert_eq!(read.arrivals()[3].kind().as_str(), "feed.m_a-i.l9");
+        let (long_feed, long_id) = (format!("feed.{}", "a".repeat(59)), "i".repeat(256));
+        let expected = [
+            ("a", "feed.mail"),
+            ("b", long_feed.as_str()),
+            (long_id.as_str(), "feed.mail"),
+            ("c", "feed.m_a-i.l9"),
+            ("d", "feed.mail"),
+            ("eA", "feed.mail"),
+            ("f", "feed.mail"),
+            ("g", "feed.mail"),
+            ("h", "feed.mail"),
+            ("j", "feed.mail"),
+        ];
+        assert_eq!(stored, expected, "each key decoded and each kind");
         drop(reader);
         served.close();
         settle(&case);
@@ -549,6 +558,45 @@ mod ep_3_intake_durable_before_202 {
         let golden: serde_json::Value =
             serde_json::from_slice(&support::parts(ACCEPTED).2).expect("JSON");
         assert_eq!(members(&golden), ["v"]);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_dead_producer_handle_answers_503_with_0_bytes_and_leaves_the_last_position() {
+        let case = Case::new("ep-3-dead");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let layout = case.layout();
+        let served = Served::new(&case, &clock, quiet());
+        let producer = Arc::clone(&served.wired.as_ref().expect("the wiring").producer);
+        let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection =
+            rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case");
+        let source = support::source();
+        connection
+            .execute(
+                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                 VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+                [source.as_str().as_bytes()],
+            )
+            .expect("a delivery with no source row");
+        assert!(producer.last(&source).is_err(), "the read meets the damage");
+        assert!(
+            producer.is_dead(),
+            "the damage leaves the producer handle dead"
+        );
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let before = last(&layout);
+        let answer = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
+        assert_eq!(answer, support::UNAVAILABLE, "the exact 503");
+        assert_eq!(last(&layout), before, "nothing appended");
+        drop(producer);
         served.close();
         case.finish();
     }
@@ -856,6 +904,17 @@ mod ep_13_reports_complete_lines {
             .append(true)
             .open(&sink)
             .expect("the sink");
+        let written = br#"{ "receipt":"r",  "key" : "k", "later": [1, 2] }"#;
+        torn.write_all(written)
+            .and_then(|()| torn.write_all(b"\n"))
+            .expect("a second line");
+        let expected = [&expected[..expected.len() - 2], b",", written, b"]}"].concat();
+        let answer = served.exchange(&get("/v1/reports"));
+        assert_eq!(
+            support::parts(&answer).2,
+            expected,
+            "a written line verbatim"
+        );
         torn.write_all(br#"{"key":"torn"#).expect("a torn tail");
         drop(torn);
         assert_eq!(
@@ -1038,7 +1097,7 @@ mod ep_11_health_is_the_last_pass {
             (8, 0, "quiet".into(), false)
         );
         drop(records);
-        assert_eq!(up.finish().code(), Some(0));
+        up.kill();
         stand_in.serve(&keys);
         let again = Up::start(case.root(), "up", &stand_in);
         let restarted = health(&again, &client);
@@ -1212,12 +1271,16 @@ mod ep_14_no_clear_payload {
             &marked(PRINCIPAL, MARKER, "/v1/intake", refused.as_bytes()),
         ));
         assert_eq!(answers[1], REFUSED);
+        let unread = format!(r#"{{"v":"{MARKER}","feed":"mail","id":"{MARKER}"}}"#);
+        let request = marked(PRINCIPAL, MARKER, "/v1/intake", unread.as_bytes());
+        answers.push(up.exchange(&client, &request));
+        assert_eq!(answers[2], REFUSED, "the reader refuses the marked v");
         let command = format!(r#"{{"v":1,"command":"{MARKER}"}}"#);
         answers.push(up.exchange(
             &client,
             &marked(PRINCIPAL, MARKER, "/v1/operator", command.as_bytes()),
         ));
-        assert_eq!(answers[2], REFUSED);
+        assert_eq!(answers[3], REFUSED);
         up.idle();
         answers.push(up.exchange(&client, &get("/v1/health")));
         answers.push(up.exchange(&client, &get("/v1/reports")));

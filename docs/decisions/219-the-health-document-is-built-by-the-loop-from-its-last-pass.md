@@ -10,6 +10,8 @@ The loop builds the document once when the start settles, with the `status` and 
 and the entry starts the listener's workers behind that first document, through `Bound::serve`, the second of
 the listener's two calls. The loop builds it again after each step, ahead of the step's stop point. The health
 file stays as D14 of #209 states it: it changes with the state alone, and the figures stand on the endpoint.
+The document's `status` and `reason` are the settled start's: a fault that the loop's check reads ends the host,
+and the health file, which the loop writes `unhealthy` with `stores` on its way out, names it.
 
 ## Its members
 

@@ -30,6 +30,7 @@ pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read)
         return refused();
     };
     if let Err(error) = endpoints.producer.append(&source(), &arrival) {
+        (endpoints.wake)();
         return unappended(error.kind());
     }
     (endpoints.wake)();
@@ -42,12 +43,8 @@ pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read)
 
 /// `arrival` requires one UTF-8 JSON object and returns `None` if `v`, `feed`, or `id` appears more than once.
 fn arrival(bytes: Vec<u8>) -> Option<Arrival> {
-    let text = std::str::from_utf8(&bytes).ok()?;
-    if !text.trim_start().starts_with('{') {
-        return None;
-    }
-    let event: Event = serde_json::from_str(text).ok()?;
-    if event.v != 1 || event.feed.is_empty() || event.feed.len() > FEED_BYTES {
+    let event: Event = super::object(&bytes)?;
+    if event.v != 1 || event.feed.is_empty() {
         return None;
     }
     let kind = EventKind::new(&format!("{KIND_PREFIX}{}", event.feed)).ok()?;

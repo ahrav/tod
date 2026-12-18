@@ -17,7 +17,8 @@ action's bound.
   repeat of one of the three reads 400; every other member may hold any JSON value, repeat or be absent. The
   handler builds the arrival under the source `intake`, keyed by the decoded `id`, kinded `feed.<feed>`, with
   the body byte for byte as its payload and no subject, task or correlation id, calls the spool's `append` once
-  on the producer handle, signals the loop's wake after the append returned, and answers 202 with `{"v":1}`.
+  on the producer handle, signals the loop's wake after the append returned, and answers 202 with `{"v":1}`. An
+  append that fails signals the wake too, so the loop's fault check reads a dead producer handle behind it.
 - 202 says that the delivery is durable in the spool and will be handed to the kernel; it does not say that
   the event is new, bound or run. 400 with 0 bytes says that this body will never be taken and nothing was
   appended; an empty body and a body that does not read to its declared length read 400. 503 with 0 bytes is

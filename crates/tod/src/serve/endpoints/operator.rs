@@ -79,11 +79,7 @@ pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read)
 
 /// `words` returns `None` for a body outside the closed request: `v` 1, `command`, and `task` for `cancel` alone.
 fn words(bytes: &[u8], endpoints: &Endpoints) -> Option<Vec<OsString>> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    if !text.trim_start().starts_with('{') {
-        return None;
-    }
-    let request: Request = serde_json::from_str(text).ok()?;
+    let request: Request = super::object(bytes)?;
     let task = match (request.v, request.command, request.task) {
         (1, Word::Cancel, Some(task)) => Some(task),
         (1, Word::Status | Word::Pause | Word::Resume, None) => None,
