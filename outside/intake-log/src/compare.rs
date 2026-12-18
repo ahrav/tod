@@ -9,11 +9,10 @@
 //! read of every source from the start and a reading of its acknowledged position.
 
 use std::fs;
-use std::path::Path;
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Batch, InMemoryIntake, Intake};
-use tod_core::records::SourceId;
+use tod_core::records::{Position, SourceId};
 
 use crate::mutant::Mutant;
 use crate::scratch::Scratch;
@@ -66,12 +65,97 @@ struct Seen {
     pushed: Vec<u64>,
 }
 
-struct Pair<'a> {
-    path: &'a Path,
+/// One handle of the adapter that a run compares with the in-memory adapter.
+pub trait Handle {
+    fn intake(&self) -> &dyn Intake;
+
+    /// # Errors
+    ///
+    /// `push` propagates the adapter's push errors unchanged.
+    fn push(&self, source: &SourceId, arrival: Arrival) -> Result<Position, PortError>;
+
+    /// # Errors
+    ///
+    /// `acked` propagates the adapter's errors unchanged.
+    fn acked(&self, source: &SourceId) -> Result<Position, PortError>;
+
+    /// Sets the next `reads` reads of `source` on this handle to fail.
+    fn fail_next_reads(&self, source: &SourceId, reads: u64);
+}
+
+/// The adapter that a run compares with the in-memory adapter.
+pub trait Subject {
+    /// `create` makes a new store for one sequence and returns the base: its k-th position of a source is the
+    /// base plus k.
+    fn create(&mut self) -> u64;
+
+    /// A further handle of the store that the last `create` made.
+    fn open(&self) -> Box<dyn Handle>;
+
+    /// The runner drops all handles before calling `remove` on the store from the last `create`.
+    fn remove(&mut self);
+
+    /// Whether a handle has the control `fail_next_reads`.
+    fn fails(&self) -> bool;
+
+    /// Whether the adapter answers the base where the in-memory adapter answers the start position: as the
+    /// position an empty read of a source with no push reaches, and as that source's acknowledged position.
+    fn base_is_start(&self) -> bool {
+        false
+    }
+}
+
+impl Handle for IntakeLog {
+    fn intake(&self) -> &dyn Intake {
+        self
+    }
+
+    fn push(&self, source: &SourceId, arrival: Arrival) -> Result<Position, PortError> {
+        Self::push(self, source, arrival)
+    }
+
+    fn acked(&self, source: &SourceId) -> Result<Position, PortError> {
+        Self::acked(self, source)
+    }
+
+    fn fail_next_reads(&self, source: &SourceId, reads: u64) {
+        Self::fail_next_reads(self, source, reads);
+    }
+}
+
+/// `Logs` makes one log of this crate's adapter, or of a variant of it, for each sequence.
+struct Logs {
+    scratch: Scratch,
     mutant: Option<Mutant>,
     base: u64,
+}
+
+impl Subject for Logs {
+    fn create(&mut self) -> u64 {
+        let path = self.scratch.log();
+        drop(IntakeLog::create(&path, self.base, Durability::Unsynced).expect("a new log"));
+        self.base
+    }
+
+    fn open(&self) -> Box<dyn Handle> {
+        let path = self.scratch.log();
+        Box::new(IntakeLog::opened(&path, Durability::Unsynced, self.mutant).expect("the log"))
+    }
+
+    fn remove(&mut self) {
+        fs::remove_file(self.scratch.log()).expect("the sequence's log");
+    }
+
+    fn fails(&self) -> bool {
+        true
+    }
+}
+
+struct Pair<'a> {
+    subject: &'a dyn Subject,
+    base: u64,
     reference: InMemoryIntake,
-    handles: Vec<IntakeLog>,
+    handles: Vec<Box<dyn Handle>>,
     current: usize,
 }
 
@@ -110,12 +194,12 @@ fn brief(answer: &Answer) -> String {
 }
 
 impl Pair<'_> {
-    fn open(&self) -> IntakeLog {
-        IntakeLog::opened(self.path, Durability::Unsynced, self.mutant).expect("the log")
+    fn open(&self) -> Box<dyn Handle> {
+        self.subject.open()
     }
 
-    fn handle(&self) -> &IntakeLog {
-        &self.handles[self.current]
+    fn handle(&self) -> &dyn Handle {
+        self.handles[self.current].as_ref()
     }
 
     /// The adapter's position for the in-memory adapter's `at`: the start and the greatest stay, and every
@@ -129,10 +213,11 @@ impl Pair<'_> {
 
     /// The in-memory adapter's position for the adapter's `at`. A position at or below the base has none and
     /// maps to a number no sequence reaches.
-    const fn down(&self, at: u64) -> u64 {
+    fn down(&self, at: u64) -> u64 {
         match at {
             0 | u64::MAX => at,
             _ if at > self.base => at - self.base,
+            _ if at == self.base && self.subject.base_is_start() => 0,
             _ => u64::MAX - 1,
         }
     }
@@ -147,7 +232,10 @@ impl Pair<'_> {
 
     fn read(&self, source: &SourceId, after: u64, max: usize) -> (Answer, Answer) {
         let reference = self.reference.read(source, position(after), max);
-        let mine = self.handle().read(source, position(self.up(after)), max);
+        let mine = self
+            .handle()
+            .intake()
+            .read(source, position(self.up(after)), max);
         (self.fields(reference, false), self.fields(mine, true))
     }
 }
@@ -204,17 +292,16 @@ fn place(rng: &mut Rng, seen: &[Seen], source: usize, acked: u64, inside: bool) 
 
 /// One sequence over a new log at `path`. It returns the first call whose answers differ, with its number.
 fn sequence(
-    path: &Path,
-    (mutant, base, inside_only): (Option<Mutant>, u64, bool),
+    subject: &mut dyn Subject,
+    inside_only: bool,
     seed: u64,
     totals: &mut Totals,
 ) -> Option<Difference> {
     let mut rng = Rng::new(seed);
-    let first = IntakeLog::create(path, base, Durability::Unsynced).expect("a new log");
-    drop(first);
+    let base = subject.create();
+    let fails = subject.fails();
     let mut pair = Pair {
-        path,
-        mutant,
+        subject,
         base,
         reference: InMemoryIntake::new(),
         handles: Vec::new(),
@@ -269,18 +356,20 @@ fn sequence(
                 let acked = pair.reference.acked(source).get();
                 let (through, inside) = place(&mut rng, &seen, index, acked, inside_only);
                 let reference = kind_of(pair.reference.ack(source, position(through)));
-                let mine = kind_of(pair.handle().ack(source, position(pair.up(through))));
+                let raised = position(pair.up(through));
+                let mine = kind_of(pair.handle().intake().ack(source, raised));
                 totals.acks += 1;
                 totals.acks_outside += u64::from(!inside);
                 let what = format!("ack of source {index} through {through}");
                 differs(&mut found, inside, what, (&reference, &mine), shown);
             }
-            92..96 if one_handle => {
+            92..96 if one_handle && fails => {
                 let reads = rng.below(3);
                 pair.reference.fail_next_reads(source, reads);
                 pair.handle().fail_next_reads(source, reads);
                 totals.armed += 1;
             }
+            92..96 if one_handle => {}
             92..96 => {
                 pair.handles.clear();
                 for _ in 0..=rng.below(3) {
@@ -345,19 +434,28 @@ pub fn run(
     (base, duty): (u64, Duty),
     first_only: bool,
 ) -> (Totals, Vec<Difference>) {
-    let scratch = Scratch::new("compare");
-    let path = scratch.log();
+    let mut subject = Logs {
+        scratch: Scratch::new("compare"),
+        mutant,
+        base,
+    };
+    run_over(&mut subject, seed, sequences, duty, first_only)
+}
+
+/// `run_over` is `run` over the adapter `subject`.
+pub fn run_over(
+    subject: &mut dyn Subject,
+    seed: u64,
+    sequences: u64,
+    duty: Duty,
+    first_only: bool,
+) -> (Totals, Vec<Difference>) {
     let mut totals = Totals::default();
     let mut differences = Vec::new();
     for index in 1..=sequences {
         let seed = sequence::sequence_seed(seed, index);
-        let found = sequence(
-            &path,
-            (mutant, base, duty == Duty::Inside),
-            seed,
-            &mut totals,
-        );
-        fs::remove_file(&path).expect("the sequence's log");
+        let found = sequence(subject, duty == Duty::Inside, seed, &mut totals);
+        subject.remove();
         totals.sequences += 1;
         if let Some(mut difference) = found {
             difference.sequence = index;

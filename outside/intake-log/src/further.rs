@@ -418,3 +418,15 @@ pub fn further(intake: &dyn Intake, push: Push<'_>, run: u64) {
     a_read_past_the_end_is_refused_and_changes_nothing(intake, push, run);
     an_ack_at_the_start_keeps_the_acknowledgement(intake, push, run);
 }
+
+/// An arrival with a payload of `payload` bytes and `subjects` subjects, for the cases of an adapter's own
+/// push.
+#[must_use]
+pub fn sized(payload: usize, subjects: usize) -> Arrival {
+    Arrival::new(
+        DeliveryKey::new("door").expect("a valid key"),
+        kind("door"),
+        vec![subject(0, 7); subjects],
+        vec![0x5a; payload],
+    )
+}

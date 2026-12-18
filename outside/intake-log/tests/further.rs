@@ -1,4 +1,4 @@
-use intake_log::further::{a_failed_read_changes_nothing, further};
+use intake_log::further::{a_failed_read_changes_nothing, further, sized};
 use intake_log::open::open_points;
 use intake_log::reopening::Reopening;
 use intake_log::scratch::Scratch;
@@ -6,7 +6,7 @@ use intake_log::turns::Turns;
 use intake_log::{Durability, IntakeLog, MAX_PAYLOAD, MAX_SUBJECTS};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::intake::{Arrival, InMemoryIntake, Intake};
-use tod_core::records::{DeliveryKey, EventKind, Position, SourceId, SubjectId, Timestamp};
+use tod_core::records::{Position, SourceId};
 
 const UNSYNCED: Durability = Durability::Unsynced;
 
@@ -65,16 +65,6 @@ fn a_new_open_for_each_call() {
     };
     further(&intake, &push, 1);
     open_points(&intake, &push, 1);
-}
-
-fn sized(payload: usize, subjects: usize) -> Arrival {
-    let subject = SubjectId::mint(Timestamp::from_millis(0), 7).expect("time 0");
-    Arrival::new(
-        DeliveryKey::new("door").expect("a valid key"),
-        EventKind::new("door").expect("a valid label"),
-        vec![subject; subjects],
-        vec![0x5a; payload],
-    )
 }
 
 /// The adapter's own door: a payload a byte past a stored body and a subject past an event's room are refused

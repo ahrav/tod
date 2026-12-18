@@ -21,6 +21,8 @@ tod-core = { path = "../../crates/tod-core" }
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.
 intake-log = { path = ".", features = ["mutants"] }
+# The shipped spool adapter, which `tests/shipped.rs` runs under the further cases and the seeded comparison.
+tod-intake-spool = { path = "../../crates/tod-intake-spool" }
 
 [profile.dev]
 opt-level = 1
@@ -28,3 +30,6 @@ opt-level = 1
 [[bin]]
 name = "differ"
 required-features = ["mutants"]
+
+[[bin]]
+name = "pusher"

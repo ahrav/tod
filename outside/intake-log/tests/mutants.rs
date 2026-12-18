@@ -10,7 +10,7 @@ use intake_log::scratch::Scratch;
 use intake_log::turns::Turns;
 use intake_log::{Durability, IntakeLog, MAX_PAYLOAD, MAX_SUBJECTS};
 use tod_core::ports::intake::{Arrival, Intake, conformance};
-use tod_core::records::{DeliveryKey, EventKind, SourceId, SubjectId, Timestamp};
+use tod_core::records::SourceId;
 
 const UNSYNCED: Durability = Durability::Unsynced;
 
@@ -127,16 +127,6 @@ const CASES: [(&str, Case); 9] = [
     ),
 ];
 
-fn sized(payload: usize, subjects: usize) -> Arrival {
-    let subject = SubjectId::mint(Timestamp::from_millis(0), 7).expect("time 0");
-    Arrival::new(
-        DeliveryKey::new("door").expect("a valid key"),
-        EventKind::new("door").expect("a valid label"),
-        vec![subject; subjects],
-        vec![0x5a; payload],
-    )
-}
-
 /// The first of the further cases that panics over one handle of the variant, with its message: the six in
 /// the suite's form, the case that takes a control to fail a read, and the case of the adapter's own push.
 fn further_over(mutant: Mutant) -> Option<(&'static str, String)> {
@@ -162,9 +152,12 @@ fn further_over(mutant: Mutant) -> Option<(&'static str, String)> {
         return Some(("a_failed_read_changes_nothing", message));
     }
     let source = SourceId::new("door").expect("a valid source");
-    let door = [sized(MAX_PAYLOAD + 1, 0), sized(1, MAX_SUBJECTS + 1)]
-        .into_iter()
-        .all(|arrival| log.push(&source, arrival).is_err());
+    let door = [
+        further::sized(MAX_PAYLOAD + 1, 0),
+        further::sized(1, MAX_SUBJECTS + 1),
+    ]
+    .into_iter()
+    .all(|arrival| log.push(&source, arrival).is_err());
     (!door).then(|| {
         let message = "a push past a bound is refused".to_owned();
         ("a_push_past_the_bounds_is_refused", message)
