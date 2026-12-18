@@ -1,0 +1,39 @@
+[package]
+name = "tod-syncfault"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "Tod's sync-fault harness: a preloaded library that fails one sync call under the stores' engine and keeps the image a power loss would leave, and the binary that runs each store's workload at every fault point and prints the table."
+
+[package.metadata.tod]
+layer = "tool"
+
+# The dynamic linker loads the library through LD_PRELOAD into the workload's process, where its symbols
+# intercept the C library's file and sync calls.
+[lib]
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+
+[[bin]]
+name = "tod-syncfault"
+path = "src/main.rs"
+test = false
+
+# The binary `tod`, built from the binary crate's own `main.rs`: a test of this package takes the path of
+# a binary of its own package alone, and the cases run the operator's commands under the library.
+[[bin]]
+name = "tod-under-syncfault"
+path = "../tod/src/main.rs"
+test = false
+
+[dependencies]
+libc = { version = "0.2.191", default-features = false }
+rusqlite.workspace = true
+tod = { path = "../tod" }
+tod-blob-fs = { path = "../tod-blob-fs" }
+tod-core = { path = "../tod-core" }
+tod-destination-file = { path = "../tod-destination-file" }
+tod-intake-spool = { path = "../tod-intake-spool" }
+tod-kernel = { path = "../tod-kernel" }
+tod-store-sqlite = { path = "../tod-store-sqlite" }
