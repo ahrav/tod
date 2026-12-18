@@ -539,3 +539,34 @@ fn the_kernel_over_each_variant() {
         }
     }
 }
+
+#[test]
+#[cfg_attr(
+    not(billed_cost),
+    ignore = "red on main at c65e123f, where a fault carries no billed cost"
+)]
+fn a_reply_past_its_bounds_settles_the_provider_bill_over_the_wire_adapter() {
+    for (model, limit) in [("small", 64), ("small", 8), ("large", 8)] {
+        let policy = policy(model, limit);
+        let subject = rig::sound();
+        let mut world = world(subject.model.clone(), ROOMY);
+        let mut sum = Figures::default();
+        for _ in 0..3 {
+            rig::arm(&subject.provider, Event::Overrun);
+            let before = sum.charged;
+            let row = world.turn(Event::Overrun, &policy, NO_LIMIT, &mut sum);
+            let charge = sum.charged - before;
+            let bills = subject.provider.billed();
+            let bill = *bills.last().expect("a billed request");
+            println!(
+                "{model} {limit}\t{}\t{}\tcharge {charge}\tbill {bill}",
+                row.outcome, row.charge
+            );
+            assert_eq!(row.outcome, "Faulted Retry");
+            assert_eq!(charge, bill);
+        }
+        world.close(&mut sum);
+        let billed: u64 = subject.provider.billed().iter().sum();
+        assert_eq!((sum.settled, sum.holds_left), (billed, 0));
+    }
+}

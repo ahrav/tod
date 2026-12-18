@@ -12,7 +12,7 @@ use tod_core::records::{CorrelationId, Cost, ModelVersion};
 use crate::wire::{
     Job, Line, Prices, STOP_END, STOP_LIMIT, STOP_REFUSAL, WireReply, WireRequest, tokens,
 };
-use crate::{encode, fault_of, greatest_bill, in_shape};
+use crate::{billed, encode, fault_of, greatest_bill, in_shape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sentence {
@@ -313,7 +313,10 @@ impl BrokenModel {
             Some(bill) if counted && bill <= quote => bill,
             Some(bill) if flaw == F::PassesABillAboveTheQuote => bill,
             _ if flaw == F::OverBillIsAnAnswerCutToTheQuote => quote,
-            _ => return Err(fault(ModelFault::Server, "the reply passes its bounds")),
+            _ => {
+                let error = fault(ModelFault::Server, "the reply passes its bounds");
+                return Err(billed(error, bill));
+            }
         };
         if flaw == F::CostIsZero {
             cost = 0;

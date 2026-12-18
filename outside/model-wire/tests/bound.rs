@@ -271,7 +271,10 @@ fn an_answer_above_its_quote_settles_its_cost_whole() {
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"]
+#[cfg_attr(
+    not(billed_cost),
+    ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"
+)]
 fn an_answer_above_its_quote_raises_one_alert_with_its_quote_and_its_cost() {
     for flaw in ABOVE {
         let world = whole(flaw);
@@ -298,7 +301,10 @@ fn an_answer_above_its_quote_raises_one_alert_with_its_quote_and_its_cost() {
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"]
+#[cfg_attr(
+    not(billed_cost),
+    ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"
+)]
 fn a_second_alert_stands_once_the_scope_row_has_moved() {
     let world = whole(Flaw::CostIsTwiceTheQuote);
     assert_eq!(world.notes().len(), 1);

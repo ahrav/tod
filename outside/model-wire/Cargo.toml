@@ -28,3 +28,7 @@ opt-level = 1
 [[bin]]
 name = "differ"
 required-features = ["mutants"]
+
+[lints.rust]
+# `--cfg billed_cost` in RUSTFLAGS selects the code and the cases for a tree whose `ModelError` has `with_cost`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(billed_cost)'] }

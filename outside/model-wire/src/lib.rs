@@ -121,6 +121,19 @@ fn fault(class: ModelFault, detail: &str) -> ModelError {
     ModelError::new(class, detail)
 }
 
+#[cfg(billed_cost)]
+pub(crate) fn billed(error: ModelError, bill: Option<u64>) -> ModelError {
+    match bill {
+        Some(bill) => error.with_cost(Cost::from_billionths(bill)),
+        None => error,
+    }
+}
+
+#[cfg(not(billed_cost))]
+pub(crate) fn billed(error: ModelError, _bill: Option<u64>) -> ModelError {
+    error
+}
+
 fn answer_of(
     prices: &Prices,
     request: &ModelRequest<'_>,
@@ -163,10 +176,13 @@ fn answer_of(
             cost: Cost::from_billionths(bill),
             stop,
         }),
-        _ => Err(fault(
-            ModelFault::Server,
-            "the reply's counts or its bill pass the request's bounds",
-        )),
+        _ => {
+            let error = fault(
+                ModelFault::Server,
+                "the reply's counts or its bill pass the request's bounds",
+            );
+            Err(billed(error, bill))
+        }
     }
 }
 
