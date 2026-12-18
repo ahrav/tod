@@ -1298,6 +1298,52 @@ mod acceptance {
                 }
                 drop(store);
                 assert_eq!(rows(&root, home), model_rows([&target, &large]));
+                let empty = Vec::new();
+                let tiny = draws.bytes(1);
+                let len = draws.within(65_536, 131_072);
+                let long = draws.bytes(len);
+                let mut first = long.clone();
+                first[0] ^= mask;
+                let mut last = long.clone();
+                last[len - 1] ^= mask;
+                let store = open(&root);
+                for bytes in [&empty, &tiny, &long] {
+                    assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                }
+                drop(store);
+                for (original, damaged) in [
+                    (&empty, &[mask][..]),
+                    (&empty, target.as_slice()),
+                    (&tiny, &[tiny[0] ^ mask][..]),
+                    (&tiny, &[][..]),
+                    (&long, first.as_slice()),
+                    (&long, last.as_slice()),
+                    (&long, &long[..len - 1]),
+                    (&long, &long[..1]),
+                    (&long, &[][..]),
+                ] {
+                    let key = hash_of(original);
+                    assert_eq!(
+                        engine_open(&path)
+                            .execute(
+                                "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                                params![&key.as_bytes()[..], damaged],
+                            )
+                            .expect("replace the payload"),
+                        1
+                    );
+                    let store = open(&root);
+                    assert_eq!(kind(store.get(home, &key)), PortErrorKind::Refused);
+                    assert_eq!(kept(&key), damaged);
+                    assert_eq!(store.put(home, original), Ok(key));
+                    assert_eq!(store.get(home, &key), Ok(Some(original.clone())));
+                    drop(store);
+                    assert_eq!(open(&root).get(home, &key), Ok(Some(original.clone())));
+                }
+                assert_eq!(
+                    rows(&root, home),
+                    model_rows([&target, &large, &empty, &tiny, &long])
+                );
                 dir.finish();
             }
 

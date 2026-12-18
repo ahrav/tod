@@ -78,8 +78,8 @@ of the log beside a peer of another process that stays open, stands at every pag
 one owning process a root, a rule of the deployment that the adapter does not check, and that rule keeps the peer
 out. A file of pages larger than 1,024 bytes can reach a restart at a smaller log than before, since its pass is
 due at a smaller count, and so can a new file of 512-byte pages under an adopted connection whose caller kept the
-engine's automatic checkpoint, whose whole checkpoint at 1,000 frames lets the next writer restart the log at about
-half the log bytes of a file of 1,024-byte pages.
+engine's automatic checkpoint. With small commits, its 1,000-frame trigger can allow a restart at about half the
+log bytes of a file of 1,024-byte pages. A transaction can commit more frames before the engine checks the count.
 
 **The landed sentences this entry replaces.** The replaced entries keep their bytes, and a file of 1,024-byte pages
 keeps what they say of it.
@@ -99,7 +99,7 @@ keeps what they say of it.
 | `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`: "join those that wait in the log under the handle's threshold of 1,000 frames" | Join those that wait in the log under the handle's count for the file's page size, 2,000 frames at 512 bytes and 1,000 at 1,024. |
 | The same entry: "with 24 bytes of frame header for each 1,024-byte page" | With 24 bytes of frame header for each page of the file, 512 bytes on a file the store builds and 1,024 on an earlier file. |
 | The same entry: "where that reading shows at least 1,000 frames and more frames than the mark it runs one full pass" | Where that reading shows at least the handle's count for the file's page size, 2,000 frames at 512 bytes, and more frames than the mark, it runs one full pass. The gate of 536,000 bytes stands. |
-| `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`: "a peer's checkpoint at the engine's default threshold of 1,000 frames writes about 1 MiB with the store's 1 KiB pages" | A peer's checkpoint at the engine's default threshold of 1,000 frames copies the images of up to 1,000 frames, about 1 MiB on a file of 1,024-byte pages and about 512,000 bytes on a file of the 512-byte pages the store now builds, fewer where frames repeat a page. |
+| `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`: "a peer's checkpoint at the engine's default threshold of 1,000 frames writes about 1 MiB with the store's 1 KiB pages" | At the trigger, 1,000 frames hold 1,024,000 bytes of page images on a file of 1,024-byte pages and 512,000 bytes on a file of 512-byte pages. A commit can cross the trigger by any number of frames. A checkpoint copies only the latest eligible image of each page. |
 | The same entry: "about 1 MiB at the engine's default threshold of 1,000 frames with the store's 1 KiB pages" | Behind the store's own handles, whose pass is due at 1,024,000 bytes of pages, a log the step finds holds about 1 MiB of page images at every page size: 2,000 frames at 512 bytes, 1,000 at 1,024 and 250 at 4,096. Behind a connection at the engine's default threshold of 1,000 frames it holds about 512,000 bytes at 512-byte pages, about 1 MiB at 1,024, and more on an admitted file of larger pages. Neither figure is a cap: the step copies what the index has not marked as copied, and the rest of that sentence stands. |
 
 **The cases.** The case `a_built_file_holds_the_tickets_layout` reads a page size of 512 from the closed file of a
@@ -153,7 +153,9 @@ case rewrites its file behind the first store's drop and ahead of its read of th
 `a_flipped_byte_on_the_stores_512_byte_pages_is_refused_and_repaired` holds that obligation on the store's own layout:
 on a fresh store a payload of 200 to 400 bytes stands once, whole, on its row's page of a file of 512-byte pages; a
 byte flipped in the file is refused, leaves the damaged bytes as they were and is repaired by a put; and a payload of
-more than one page whose last byte is changed through the case's own connection is refused and repaired. No case
+more than one page whose last byte is changed through the case's own connection is refused and repaired. The
+512-byte case also checks all nine replacements of the landed case, including a long payload cut to one byte
+and an empty payload replaced with nonempty data. A fresh handle reads each repaired row. No case
 flips a byte of a continued page in the file itself at 512-byte pages: that leg changes it through the engine, and a
 search that follows the continuation chain is a row for the stores' list. By the same rulings the two cases of the
 read within a bound each
@@ -178,7 +180,7 @@ written where it was due at 1,000 frames: about four times as often at 4,096 byt
 crosses 1,000 frames runs one pass at either count.
 
 **What the smaller page costs beside the span.** The burst's payloads are a few hundred bytes and its span holds no
-pass, so the burst pair's `same` reading covers small payloads alone. By the page layout, with zero reserved bytes
+pass, so timings for this workload cover small payloads alone. By the page layout, with zero reserved bytes
 and a record of the payload and 37 bytes, a payload of 441 to 952 bytes, which lay on its row's page at 1,024-byte
 pages, now gains overflow pages, and a payload past its row's page at both sizes takes about twice the overflow
 pages at 512 bytes. A put of such a payload writes about twice the frames, and a pass that is due at 2,000 frames
@@ -240,6 +242,7 @@ What changes for a caller:
   frames at 4,096 bytes.
 - On a file of 512-byte pages the handle's pass is due at 2,000 frames, the same bytes of pages as 1,000 frames of
   1,024 bytes.
-- An adopted connection that keeps the engine's default automatic checkpoint of 1,000 frames on a new file runs that
-  checkpoint at 512,000 bytes of pages, ahead of the handle's pass at 2,000 frames; limits 1 and 2 of the entry of
-  ticket 292 cover that checkpoint, and no call reports its result.
+- An adopted connection that keeps the engine's default automatic checkpoint checks for at least 1,000 frames
+  after commit. On a new file the trigger represents 512,000 bytes of pages, below the handle's 2,000-frame
+  trigger. A single commit can cross both. Limits 1 and 2 of the entry of ticket 292 cover the automatic checkpoint,
+  and no call reports its result.

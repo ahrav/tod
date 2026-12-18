@@ -2888,7 +2888,7 @@ fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connecti
         .execute_batch(&format!("PRAGMA page_size = {page}"))
         .expect("set the page size");
     let mode: String = plain
-        .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .expect("switch to the write-ahead log");
     assert_eq!(mode, "wal");
     plain
