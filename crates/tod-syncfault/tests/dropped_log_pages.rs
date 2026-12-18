@@ -1022,6 +1022,9 @@ enum Opener {
     Refused,
     /// The service runs alone and pauses before its first write or sync of `store.db-wal`.
     Alone,
+    /// The holder fails to sync the source compartment's log. The service opens alone and pauses before its
+    /// first write or sync of that log.
+    Blob,
 }
 
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
@@ -1092,12 +1095,22 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     first.wait().expect("wait for the first start");
 
     fs::write(case.dir.join("step-holder"), "ahead").expect("write the holder's step");
+    let alone = matches!(opener, Opener::Alone | Opener::Blob);
+    let failed = if opener == Opener::Blob {
+        let listed = fs::read_dir(data.join("blobs")).expect("list the blob store");
+        let mut names = listed.filter_map(Result::ok).map(|entry| entry.file_name());
+        let file = names.find(|name| name.to_string_lossy().ends_with(".db"));
+        let file = file.expect("the source's compartment");
+        format!("{}-wal", file.to_string_lossy())
+    } else {
+        "store.db-wal".to_owned()
+    };
     let mut holder = serve("holder");
-    let failing = if opener == Opener::Alone { "1" } else { "2" };
+    let failing = if alone { "1" } else { "2" };
     holder
         .env("SYNCFAULT_QUIET", "ahead")
         .env("SYNCFAULT_FAIL", failing)
-        .env("SYNCFAULT_FAIL_FILE", "store.db-wal");
+        .env("SYNCFAULT_FAIL_FILE", &failed);
     if killed {
         holder.env("SYNCFAULT_EXIT", "crash");
     }
@@ -1128,7 +1141,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             .stdout(std::process::Stdio::null());
         command
     };
-    if opener != Opener::Alone {
+    if !alone {
         let ended = tod("pause")
             .env("SYNCFAULT_CUT_LOG_WRITES", "2")
             .env("SYNCFAULT_CUT_LOG", "store.db-wal")
@@ -1142,20 +1155,23 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         );
     }
 
+    if opener == Opener::Blob {
+        feed(&["b3".to_owned()]);
+    }
     fs::write(case.dir.join("step-holder"), "behind").expect("write the holder's step");
     fs::remove_file(notes("holder").with_extension("hold")).expect("release the holder");
     let ended = holder.wait().expect("wait for the holder");
     if killed {
         assert!(wal.exists(), "the holder's process ended and its log stays");
         let (cached, _, commit) = ends(&wal);
-        let whole = if opener == Opener::Alone {
-            cached > 2 && commit == cached
-        } else {
-            cached == 2 && commit == 2
+        let whole = match opener {
+            Opener::Alone => cached > 2 && commit == cached,
+            Opener::Blob => data.join("blobs").join(&failed).exists(),
+            _ => cached == 2 && commit == 2,
         };
         assert!(
             whole,
-            "the page cache holds the holder's commit of two frames: {cached}, {commit}"
+            "the page cache holds the holder's failed commit: {cached}, {commit}"
         );
     } else {
         assert_eq!(ended.code(), Some(1), "the holder's loop returns 1");
@@ -1169,11 +1185,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         stand_behind_recovery(&shadow, "store.db", 1);
         start
     } else {
-        let kind = if opener == Opener::Alone {
-            "any touch"
-        } else {
-            "any copy"
-        };
+        let kind = if alone { "any touch" } else { "any copy" };
         fs::write(shadow.join("hold.arm"), kind).expect("arm the gate");
         let mut first = match opener {
             Opener::Status => tod("status"),
@@ -1188,14 +1200,22 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         };
         let mut first = first.spawn().expect("start the first opener");
         let began = Instant::now();
-        while !shadow.join("hold.reached").exists()
-            && first.try_wait().expect("the opener's state").is_none()
-        {
-            assert!(
-                began.elapsed() < Duration::from_secs(120),
-                "the first opener reaches its gate or ends"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+        let reached = shadow.join("hold.reached");
+        loop {
+            while !reached.exists() && first.try_wait().expect("the opener's state").is_none() {
+                assert!(
+                    began.elapsed() < Duration::from_secs(120),
+                    "the first opener reaches its gate or ends"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let name = fs::read_to_string(&reached).unwrap_or_default();
+            if opener != Opener::Blob || name.is_empty() || name == failed {
+                break;
+            }
+            fs::remove_file(&reached).expect("clear the gate's mark");
+            fs::write(shadow.join("hold.arm"), kind).expect("arm the gate");
+            fs::write(shadow.join("hold.release"), "").expect("release the opener");
         }
         first
     };
@@ -1338,6 +1358,26 @@ fn the_service_alone_opens_where_the_logs_pages_leave_behind_its_validation_behi
         true,
         true,
         Opener::Alone,
+    ));
+}
+
+#[test]
+fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_a_blob_put() {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Blob,
+    ));
+}
+
+#[test]
+#[ignore = "fails on main at 46ecc01f: the blob store's first-use step copies frames the device never held into the compartment's file"]
+fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_a_blob_put()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Blob,
     ));
 }
 
