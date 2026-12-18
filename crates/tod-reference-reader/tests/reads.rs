@@ -6,7 +6,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -50,6 +50,19 @@ const PRINT: &str = "for name; do :; done\nexec /bin/cat \"{root}/pipes/$name\"\
 
 struct Scratch {
     root: PathBuf,
+    made: (u64, u64),
+    /// `owned` includes literal paths that `client` registers from the script body.
+    owned: Mutex<Vec<PathBuf>>,
+}
+
+struct Pipe {
+    path: PathBuf,
+    made: (u64, u64),
+}
+
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let held = fs::symlink_metadata(path)?;
+    Ok((held.dev(), held.ino()))
 }
 
 impl Scratch {
@@ -69,18 +82,22 @@ impl Scratch {
         let mut builder = DirBuilder::new();
         builder.mode(0o700);
         builder.create(&root).expect("a new scratch directory");
+        let made = identity(&root).expect("the scratch directory reads");
+        let scratch = Self {
+            root,
+            made,
+            owned: Mutex::default(),
+        };
         for tail in ["pipes", "home"] {
-            builder
-                .create(root.join(tail))
-                .expect("the scratch directory");
+            scratch.dir(tail);
         }
-        let text = root.to_str().expect("a UTF-8 scratch path");
+        let text = scratch.root.to_str().expect("a UTF-8 scratch path");
         assert!(
             text.bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)),
             "a scratch path that a script holds inside double quotes as it stands"
         );
-        Self { root }
+        scratch
     }
 
     fn path(&self, tail: &str) -> PathBuf {
@@ -91,23 +108,61 @@ impl Scratch {
         self.path("home")
     }
 
+    fn own(&self, tail: &str) -> PathBuf {
+        let path = self.path(tail);
+        self.owned.lock().expect("the record").push(path.clone());
+        path
+    }
+
+    fn dir(&self, tail: &str) -> PathBuf {
+        let path = self.own(tail);
+        let mut builder = DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(&path).expect("a directory of the scratch");
+        path
+    }
+
     /// `Scratch::new` restricts path characters so `body` can embed `{root}` inside shell double quotes.
     fn client(&self, name: &str, body: &str) -> PathBuf {
         let root = self.root.to_str().expect("a UTF-8 scratch path");
-        let path = self.path(name);
+        let named = body.split("\"{root}/").skip(1);
+        for (tail, _) in named.filter_map(|rest| rest.split_once('"')) {
+            if !tail.contains('$') {
+                self.own(tail);
+            }
+        }
+        let path = self.own(name);
         let script = format!("#!/bin/sh\n{}", body.replace("{root}", root));
         fs::write(&path, script).expect("the stand-in");
         fs::set_permissions(&path, Permissions::from_mode(0o700)).expect("the stand-in's mode");
         path
     }
 
+    fn fifo(&self, tail: &str) -> Pipe {
+        let path = self.own(tail);
+        let made = Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&path)
+            .status()
+            .expect("mkfifo starts");
+        assert!(made.success(), "mkfifo makes {}", path.display());
+        let made = identity(&path).expect("the pipe reads");
+        Pipe { path, made }
+    }
+
     /// The stand-in reads the answer for `reference` from this pipe.
-    fn pipe(&self, reference: &str) -> PathBuf {
-        let path = self.path("pipes").join(reference.trim_start_matches('/'));
-        fs::create_dir_all(path.parent().expect("the pipe's directory"))
-            .expect("the pipe's directory");
-        fifo(&path);
-        path
+    fn pipe(&self, reference: &str) -> Pipe {
+        let tail = Path::new("pipes").join(reference.trim_start_matches('/'));
+        let mut dir = PathBuf::new();
+        for part in tail.parent().expect("the pipe's directory").iter() {
+            dir.push(part);
+            let below = dir.to_str().expect("a UTF-8 reference");
+            if !self.path(below).is_dir() {
+                self.dir(below);
+            }
+        }
+        self.fifo(tail.to_str().expect("a UTF-8 reference"))
     }
 
     fn pid(&self) -> u32 {
@@ -118,20 +173,27 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if !thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
+        if thread::panicking() {
+            return;
         }
+        let held = fs::symlink_metadata(&self.root).expect("the scratch directory reads");
+        assert!(
+            held.is_dir() && (held.dev(), held.ino()) == self.made,
+            "{} is another directory than the one the fixture made",
+            self.root.display()
+        );
+        let mut owned = std::mem::take(&mut *self.owned.lock().expect("the record"));
+        owned.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for path in owned {
+            let _ = match fs::symlink_metadata(&path) {
+                Ok(held) if held.is_dir() => fs::remove_dir(&path),
+                Ok(_) => fs::remove_file(&path),
+                Err(_) => Ok(()),
+            };
+        }
+        fs::remove_dir(&self.root)
+            .expect("the scratch directory holds the fixture's entries alone");
     }
-}
-
-fn fifo(path: &Path) {
-    let made = Command::new("mkfifo")
-        .arg("-m")
-        .arg("600")
-        .arg(path)
-        .status()
-        .expect("mkfifo starts");
-    assert!(made.success(), "mkfifo makes {}", path.display());
 }
 
 fn guarded(client: &Path, home: &Path) -> Reader {
@@ -145,13 +207,15 @@ fn guarded(client: &Path, home: &Path) -> Reader {
     )
 }
 
-fn answer(pipe: &Path, bytes: Vec<u8>) -> JoinHandle<io::Result<()>> {
-    let pipe = pipe.to_path_buf();
+fn answer(pipe: &Pipe, bytes: Vec<u8>) -> JoinHandle<io::Result<()>> {
+    let (path, made) = (pipe.path.clone(), pipe.made);
     thread::spawn(move || {
-        OpenOptions::new()
-            .write(true)
-            .open(&pipe)?
-            .write_all(&bytes)
+        let mut opened = OpenOptions::new().write(true).open(&path)?;
+        let held = opened.metadata()?;
+        if !held.file_type().is_fifo() || (held.dev(), held.ino()) != made {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        opened.write_all(&bytes)
     })
 }
 
@@ -500,7 +564,7 @@ struct Judged {
 #[test]
 fn a_passed_deadline_gives_late_and_the_reader_kills_the_child() {
     let scratch = Scratch::new("late");
-    fifo(&scratch.path("pid"));
+    scratch.fifo("pid");
     let client = scratch.client("client", &[PID, PRINT].concat());
     scratch.pipe("tls-key");
     let seen = Arc::new(Mutex::new(None));
@@ -564,8 +628,8 @@ fn a_wait_that_reports_the_deadline_as_passed_over_an_output_it_holds_gives_late
 #[test]
 fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let scratch = Scratch::new("closed");
-    fifo(&scratch.path("hold"));
-    fifo(&scratch.path("closed"));
+    let hold = scratch.fifo("hold");
+    scratch.fifo("closed");
     let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\necho closed > \"{root}/closed\"\nexec /bin/cat \"{root}/hold\" > /dev/null\n";
     let client = scratch.client("client", &[PID, body].concat());
     let pipe = scratch.pipe("tls-key");
@@ -601,7 +665,7 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
         let closed = scratch.path("closed");
         thread::spawn(move || fs::read(&closed))
     };
-    let release = answer(&scratch.path("hold"), Vec::new());
+    let release = answer(&hold, Vec::new());
     let value = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
     written(writer);
     written(release);
@@ -621,7 +685,7 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
 #[test]
 fn a_wait_that_panics_leaves_the_child_killed_and_reaped() {
     let scratch = Scratch::new("panics");
-    fifo(&scratch.path("pid"));
+    scratch.fifo("pid");
     let client = scratch.client("client", &[PID, PRINT].concat());
     scratch.pipe("tls-key");
     let seen = Arc::new(Mutex::new(String::new()));
@@ -649,6 +713,15 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
     let (home, marker) = (scratch.home(), scratch.path("marker"));
     let reader = guarded(&client, &home);
     assert_eq!(OVERRIDES, [".aws/cli/alias", ".aws/models"]);
+    for tail in [
+        "home/.aws",
+        "home/.aws/cli",
+        "home/.aws/cli/cache",
+        "elsewhere",
+        "elsewhere/cli",
+    ] {
+        scratch.own(tail);
+    }
 
     fs::create_dir_all(home.join(".aws/cli")).expect("the client's directory");
     fs::write(home.join(".aws/cli/alias"), "[toplevel]\n").expect("an alias file");
@@ -695,7 +768,7 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
     fs::remove_file(home.join(".aws/cli")).expect("the file removed");
     fs::rename(scratch.path("cli"), home.join(".aws/cli")).expect("the directory moved back");
 
-    let linked = scratch.path("linked");
+    let linked = scratch.own("linked");
     std::os::unix::fs::symlink(&home, &linked).expect("a link to the home");
     let through = guarded(&client, &linked);
     fault(through.read("tls-key", Kind::Sealed), Fault::Home);
@@ -774,11 +847,92 @@ fn a_relative_client_or_home_starts_no_child() {
 #[test]
 fn the_scratch_directory_refuses_a_name_that_stands() {
     let scratch = Scratch::new("standing");
-    let sentinel = scratch.path("sentinel");
+    let sentinel = scratch.own("sentinel");
     fs::write(&sentinel, "kept").expect("the sentinel");
     let made = panic::catch_unwind(|| Scratch::made(scratch.root.clone()));
     assert!(made.is_err(), "a name that stands is refused");
     assert_eq!(fs::read_to_string(&sentinel).expect("the sentinel"), "kept");
+}
+
+#[test]
+fn the_scratch_directory_leaves_a_root_replaced_under_its_name_and_an_entry_it_did_not_make() {
+    let scratch = Scratch::new("replaced");
+    scratch.client("client", PRINT);
+    let (root, aside) = (scratch.root.clone(), scratch.root.with_extension("aside"));
+    fs::rename(&root, &aside).expect("the root moved aside");
+    fs::create_dir(&root).expect("another directory at the root's name");
+    fs::write(root.join("client"), "kept").expect("a file at a name the fixture owns");
+    let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(scratch)));
+    assert!(dropped.is_err(), "the drop refuses another directory");
+    assert_eq!(
+        fs::read_to_string(root.join("client")).expect("the file"),
+        "kept",
+        "a root replaced under its name keeps its entry"
+    );
+    assert!(
+        aside.join("client").is_file() && aside.join("home").is_dir(),
+        "the directory moved aside stands as it was"
+    );
+    fs::remove_file(root.join("client")).expect("the file removed");
+    fs::remove_file(aside.join("client")).expect("the stand-in removed");
+    for dir in [root.clone(), aside.join("pipes"), aside.join("home"), aside] {
+        fs::remove_dir(dir).expect("an empty directory removed");
+    }
+
+    let scratch = Scratch::new("foreign");
+    let (root, foreign) = (scratch.root.clone(), scratch.path("home/foreign"));
+    fs::create_dir(&foreign).expect("a directory that the fixture did not make");
+    fs::write(foreign.join("kept"), "kept").expect("a file in it");
+    let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(scratch)));
+    assert!(
+        dropped.is_err(),
+        "the drop names the entry that keeps the root"
+    );
+    assert_eq!(
+        fs::read_to_string(foreign.join("kept")).expect("the file"),
+        "kept",
+        "a directory that the fixture did not make is not entered"
+    );
+    assert!(
+        !root.join("pipes").exists(),
+        "the fixture's own empty directory is removed"
+    );
+    fs::remove_file(foreign.join("kept")).expect("the file removed");
+    for dir in [foreign, root.join("home"), root] {
+        fs::remove_dir(dir).expect("an empty directory removed");
+    }
+}
+
+#[test]
+fn an_answer_goes_to_the_pipe_that_the_fixture_made_and_to_no_other_file_at_its_name() {
+    let scratch = Scratch::new("renamed");
+    let pipe = scratch.pipe("tls-key");
+    let refused = |pipe: &Pipe| {
+        let written = answer(pipe, b"an answer".to_vec()).join();
+        written.expect("the writer").map_err(|error| error.kind())
+    };
+    fs::rename(&pipe.path, scratch.own("pipes/aside")).expect("the pipe moved aside");
+    fs::write(&pipe.path, "kept").expect("a file at the pipe's name");
+    assert_eq!(refused(&pipe), Err(io::ErrorKind::InvalidInput));
+    assert_eq!(
+        fs::read_to_string(&pipe.path).expect("the file"),
+        "kept",
+        "a file at the pipe's name takes no byte"
+    );
+    fs::remove_file(&pipe.path).expect("the file removed");
+
+    let other = scratch.fifo("pipes/other");
+    fs::rename(&other.path, &pipe.path).expect("another pipe at the pipe's name");
+    let reader = {
+        let path = pipe.path.clone();
+        thread::spawn(move || fs::read(path))
+    };
+    assert_eq!(refused(&pipe), Err(io::ErrorKind::InvalidInput));
+    assert_eq!(
+        reader.join().expect("the reader").expect("the read"),
+        b"",
+        "another pipe at the pipe's name takes no byte"
+    );
 }
 
 #[test]
@@ -1029,13 +1183,13 @@ fn after_a_read_no_file_holds_the_key() {
             "the control: the search finds the key's spelling"
         );
     }
-    let outside = scratch.path("outside");
+    let outside = scratch.own("outside");
     fs::write(&outside, &needles[0]).expect("a file outside the home");
     std::os::unix::fs::symlink(&outside, home.join("link")).expect("a link in the home");
     let scanned = panic::catch_unwind(|| holding(&home, &[], &needles));
     assert!(scanned.is_err(), "the control: the search refuses a link");
     fs::remove_file(home.join("link")).expect("the link removed");
-    fifo(&home.join("stray"));
+    scratch.fifo("home/stray");
     let scanned = panic::catch_unwind(|| holding(&home, &[], &needles));
     assert!(
         scanned.is_err(),
