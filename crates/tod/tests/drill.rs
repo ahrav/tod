@@ -997,7 +997,9 @@ mod dr_7_kill_after_accept_one_write {
         ];
         for (n, (words, reported)) in rows.into_iter().enumerate() {
             let program = case.root().join(format!("holder-{n}"));
-            fs::write(&program, format!("#!/bin/sh\n{words}\n")).expect("a planted holder");
+            let ran = case.root().join(format!("holder-{n}.ran"));
+            let lines = format!("#!/bin/sh\n: > \"$0.ran\"\n{words}\n");
+            fs::write(&program, lines).expect("a planted holder");
             fs::set_permissions(&program, Permissions::from_mode(0o700)).expect("the mode is set");
             let played = drill::world::play(
                 Drill::KillAfterAccept,
@@ -1007,6 +1009,10 @@ mod dr_7_kill_after_accept_one_write {
                 &program,
             );
             let played = played.expect("the world builds");
+            assert!(
+                ran.is_file(),
+                "{words:?}: the planted holder started and reached its line"
+            );
             assert_eq!(played.seen.reported, reported, "{words:?}");
             assert!(played.facts.unseen, "{words:?}");
             assert_eq!(played.seen.killed, None, "{words:?}: no operation");
@@ -1015,6 +1021,7 @@ mod dr_7_kill_after_accept_one_write {
             assert_eq!(judged.verdict(), Verdict::Invalid, "{words:?}: {judged:?}");
             assert!(played.world.remove(), "the run's names are removed");
             fs::remove_file(&program).expect("the planted holder is removed");
+            fs::remove_file(&ran).expect("the planted holder's mark is removed");
         }
         case.finish();
     }
