@@ -691,10 +691,47 @@ fn spool_reads_every_delivery_where_a_signal_ends_the_producer_that_kept_the_log
     reads_every_put(&behind_a_producer_that_a_kill_ended("", true, true));
 }
 
-/// The holder commits once and waits. A second process uses its own handle to attempt a commit of four
-/// notes of 768,000 bytes each. The harness terminates the second process mid-commit, leaving 345
-/// uncommitted frames in the log. The holder's next commit syncs the log's header.
-fn behind_a_transaction_that_a_kill_ended(evict: bool) -> String {
+/// `large` is the count of large notes in the second process's commit, `cut` names the library setting that
+/// ends that process and its value, and `whole` indicates whether the last log frame carries a commit mark
+/// after the cut.
+#[derive(Clone, Copy)]
+struct Dead {
+    large: &'static str,
+    cut: (&'static str, &'static str),
+    whole: bool,
+}
+
+const SPILLED: Dead = Dead {
+    large: "4",
+    cut: ("SYNCFAULT_CUT_EVENT", "700"),
+    whole: false,
+};
+
+const FIRST_FRAME: Dead = Dead {
+    large: "1",
+    cut: ("SYNCFAULT_CUT_LOG_WRITES", "2"),
+    whole: false,
+};
+
+const EVERY_FRAME: Dead = Dead {
+    large: "1",
+    cut: ("SYNCFAULT_CUT_LOG_WRITES", "380"),
+    whole: true,
+};
+
+const ONE_FRAME: Dead = Dead {
+    large: "0",
+    cut: ("SYNCFAULT_CUT_LOG_WRITES", "2"),
+    whole: true,
+};
+
+fn first_frame(log: &Path) -> Vec<u8> {
+    let bytes = fs::read(log).unwrap_or_default();
+    bytes.get(32..32 + 24 + 4096).unwrap_or_default().to_vec()
+}
+
+/// The holder remains open while the second process attempts the commit specified by `dead`.
+fn behind_a_transaction_that_a_kill_ended(dead: Dead, evict: bool) -> String {
     let case = Case::new();
     let started = case
         .puts("records", "30")
@@ -719,16 +756,18 @@ fn behind_a_transaction_that_a_kill_ended(evict: bool) -> String {
         .arg(case.dir.join("log"))
         .args(["0", "0"])
         .env("PASS_COMMIT", "1")
+        .env("PASS_LARGE", dead.large)
         .env("SYNCFAULT_STEP", case.dir.join("step-of-the-transaction"))
         .env("SYNCFAULT_EVENTS", "1")
-        .env("SYNCFAULT_CUT_EVENT", "700")
+        .env(dead.cut.0, dead.cut.1)
         .status()
         .expect("start the second process");
     assert!(ended.success(), "the second process ends at its cut");
-    let (left, left_chain, no_commit) = ends(&case.log());
+    let (left, left_chain, last_commit) = ends(&case.log());
+    let marked = if dead.whole { left } else { 0 };
     assert!(
-        left > 1 && left_chain == left && no_commit == 0,
-        "the log holds the transaction's frames and no commit: {left}, {left_chain}, {no_commit}"
+        left >= 1 && left_chain == left && last_commit == marked,
+        "the log holds the transaction's frames: {left}, {left_chain}, {last_commit}"
     );
     fs::write(&step, "behind").expect("write the holder's step");
     fs::write(&gate, "").expect("release the holder");
@@ -743,14 +782,20 @@ fn behind_a_transaction_that_a_kill_ended(evict: bool) -> String {
             .arg(&device),
     );
     let (_, cached_chain, cached_commit) = ends(&case.log());
-    let (_, device_chain, device_commit) = ends(&device.join("records/store.db-wal"));
+    let held = device.join("records/store.db-wal");
+    let (_, device_chain, device_commit) = ends(&held);
     assert_eq!(
         cached_chain, cached_commit,
         "the page cache holds the failed commit's frames"
     );
     assert!(
-        device_commit < cached_commit && device_chain >= cached_commit,
+        device_commit == marked && device_chain >= cached_commit,
         "the device holds the transaction's frames under the failed commit: {device_chain}, {device_commit}"
+    );
+    assert_ne!(
+        first_frame(&held),
+        first_frame(&case.log()),
+        "the device's first frame is the second process's"
     );
     let shadow = case.dir.join("shadow");
     fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
@@ -770,12 +815,46 @@ fn behind_a_transaction_that_a_kill_ended(evict: bool) -> String {
 
 #[test]
 fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_beside_a_holder() {
-    reads_every_put(&behind_a_transaction_that_a_kill_ended(false));
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(SPILLED, false));
 }
 
 #[test]
 #[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of a transaction that a kill ended"]
 fn record_store_reads_every_commit_where_the_device_holds_the_frames_of_a_transaction_that_a_kill_ended()
  {
-    reads_every_put(&behind_a_transaction_that_a_kill_ended(true));
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(SPILLED, true));
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_behind_its_first_frame() {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(FIRST_FRAME, false));
+}
+
+#[test]
+#[ignore = "fails on main at 9eeb3c66: the first-use step copies the first frame of a transaction that a kill ended"]
+fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_transaction_that_a_kill_ended()
+ {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(FIRST_FRAME, true));
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_ahead_of_its_sync() {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(EVERY_FRAME, false));
+}
+
+#[test]
+#[ignore = "fails on main at 9eeb3c66: the first-use step copies the first frame of a commit that a kill ended ahead of its sync"]
+fn record_store_reads_every_commit_where_the_device_holds_every_frame_of_a_transaction_that_a_kill_ended()
+ {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(EVERY_FRAME, true));
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_one_frame_commit_that_a_kill_ended_ahead_of_its_sync() {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(ONE_FRAME, false));
+}
+
+#[test]
+fn record_store_reads_every_commit_where_the_device_holds_a_one_frame_commit_that_a_kill_ended() {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(ONE_FRAME, true));
 }

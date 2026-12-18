@@ -58,6 +58,11 @@
 //! numbered `SYNCFAULT_CUT_HEADER`. Otherwise, on the call numbered `SYNCFAULT_FAIL_HEADER`, `refused_header`
 //! sets `errno` to `EIO` and returns `true`.
 //!
+//! With `SYNCFAULT_CUT_LOG_WRITES` set to N, each process keeps one count of its `pwrite` calls to tracked
+//! logs. A 32-byte `pwrite` at offset 0 of any tracked log starts the count at zero. The process ends ahead
+//! of the next sync or non-header `pwrite` on a tracked log when the count is N, and `sync.log` holds one
+//! line for the cut.
+//!
 //! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
 //! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
@@ -135,6 +140,9 @@ struct Config {
     /// `cut_header` selects the 1-based 32-byte `pwrite` at offset 0 of a tracked log ahead of which the
     /// process exits; 0 disables this exit.
     cut_header: usize,
+    /// `cut_log_writes` is the count of `pwrite` calls to tracked logs, behind the process's latest write of a
+    /// log header, at which the process exits before its next non-header `pwrite` or sync on a tracked log.
+    cut_log_writes: Option<usize>,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
     /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
@@ -166,6 +174,9 @@ static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 static TRUNCATIONS: AtomicUsize = AtomicUsize::new(0);
 static HEADERS: AtomicUsize = AtomicUsize::new(0);
+/// 0 until the process writes a log header; from then on, 1 plus its count of `pwrite` calls to tracked logs
+/// behind its latest header write.
+static LOG_WRITES: AtomicUsize = AtomicUsize::new(0);
 static ROOM: AtomicUsize = AtomicUsize::new(0);
 static NAMES: AtomicUsize = AtomicUsize::new(0);
 const BLOCK: u64 = 4096;
@@ -199,6 +210,7 @@ fn load() -> Option<Config> {
         fail_truncation: text("SYNCFAULT_FAIL_TRUNCATION").parse().unwrap_or(0),
         fail_header: text("SYNCFAULT_FAIL_HEADER").parse().unwrap_or(0),
         cut_header: text("SYNCFAULT_CUT_HEADER").parse().unwrap_or(0),
+        cut_log_writes: text("SYNCFAULT_CUT_LOG_WRITES").parse().ok(),
         full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
         full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
         full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
@@ -468,6 +480,7 @@ fn event(fd: c_int, kind: &str, at: i64, count: u64) -> bool {
 }
 
 fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
+    cut_behind_log_writes(fd, kind, None);
     let _ = event(fd, kind, 0, 0);
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
@@ -902,6 +915,7 @@ pub unsafe extern "C" fn pwrite(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
+    cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }
@@ -930,6 +944,7 @@ pub unsafe extern "C" fn pwrite64(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
+    cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }
@@ -990,6 +1005,39 @@ fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
     });
     unsafe { *libc::__errno_location() = errno };
     done
+}
+
+/// At the count `SYNCFAULT_CUT_LOG_WRITES` the process exits before its next sync or non-header `pwrite` of
+/// a tracked log. A header `pwrite` restarts the count.
+fn cut_behind_log_writes(fd: c_int, kind: &str, write: Option<(off_t, size_t)>) {
+    track(|config| {
+        let Some(wanted) = config.cut_log_writes else {
+            return;
+        };
+        let name = descriptor_name(fd);
+        if !name.ends_with("-wal") || !matches!(config.fid_of_fd(fd), Some((_, false))) {
+            return;
+        }
+        if write == Some((0, 32)) {
+            LOG_WRITES.store(1, Ordering::SeqCst);
+            return;
+        }
+        let seen = LOG_WRITES.load(Ordering::SeqCst);
+        if seen == 0 {
+            return;
+        }
+        if seen - 1 == wanted {
+            let step = config.step();
+            config.append(
+                "sync.log",
+                &format!("-\t{kind}\tfile\t{name}\t{step}\tCUT ahead\n"),
+            );
+            unsafe { libc::_exit(0) };
+        }
+        if write.is_some() {
+            LOG_WRITES.store(seen + 1, Ordering::SeqCst);
+        }
+    });
 }
 
 fn refused_header(fd: c_int, at: off_t, count: size_t) -> bool {
