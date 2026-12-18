@@ -235,15 +235,21 @@ pub fn times(root: &Path) -> Vec<String> {
     });
     let tenths: Vec<String> = tenths.collect();
     lines.push(format!("~ fed/done by tenth of {span} ms: {}", tenths.join(" ")));
+    let mut others = 0;
     for row in opened.records.scan(RecordKind::Note).unwrap_or_default() {
         if let Record::Note(note) = row.record() {
             let body = opened.blobs.get(note.compartment, &note.body).ok().flatten();
             let text = body.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
             let text: String = text.unwrap_or_default().chars().take(120).collect();
+            if !text.starts_with("tod alert") {
+                others += 1;
+                continue;
+            }
             let at = note.created_at.as_millis() as i128 - i128::from(first);
             lines.push(format!("~ note at {at} ms: {text:?}"));
         }
     }
+    lines.push(format!("~ notes of another kind={others}"));
     if std::env::var(TIMES).is_ok_and(|set| set == "all") {
         lines.extend(each);
     }
