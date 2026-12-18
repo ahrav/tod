@@ -9,6 +9,7 @@ pub mod burst;
 pub mod cli;
 pub mod connections;
 pub mod descriptors;
+pub mod drill;
 #[cfg(all(feature = "store-sqlite", feature = "blob-fs"))]
 pub mod footprint;
 pub mod load;

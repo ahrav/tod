@@ -294,6 +294,7 @@ fn shadow_child() {
                 blobs,
                 spool,
                 sink,
+                lease,
             },
         fixed:
             Fixed {
@@ -306,6 +307,7 @@ fn shadow_child() {
         entropy,
         reader,
         listener,
+        lock,
     } = wired(2);
     let mut live = live;
     live.push((outside(&before, &tod), observed(&case, &tod)));
@@ -342,7 +344,7 @@ fn shadow_child() {
         ["client", "data", "health.json"],
         "var/tod after a start"
     );
-    drop((health, records, blobs, spool, sink));
+    drop((health, records, blobs, spool, sink, lease));
     drop((
         runner,
         model_access,
@@ -352,7 +354,7 @@ fn shadow_child() {
         entropy,
         reader,
     ));
-    drop(listener);
+    drop((listener, lock));
     assert_eq!(
         outside(&before, &tod),
         Vec::new(),

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the command load, the wiring of the two stores, the fixed event mix, the footprint it takes in, the recovery driver, the burst driver, the service's parts and entry with its listener, and the bench targets of the six measures."
+description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the commands load and drill, the wiring of the two stores, the fixed event mix, the footprint it takes in, the recovery driver, the burst driver, the service's parts and entry with its listener, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
@@ -20,6 +20,10 @@ required-features = ["intake-spool", "host-os", "destination-file"]
 [[test]]
 name = "load"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
+
+[[test]]
+name = "drill"
+required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "start"
