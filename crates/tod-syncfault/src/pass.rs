@@ -404,6 +404,34 @@ pub fn run(args: &[&str]) -> ExitCode {
             sync_the_logs(&PathBuf::from(dir));
             ExitCode::SUCCESS
         }
+        ["reader", file, gate] => {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+            let connection =
+                rusqlite::Connection::open_with_flags(file, flags).expect("open the main file");
+            connection
+                .execute_batch("BEGIN")
+                .expect("begin the read transaction");
+            let _: i64 = connection
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .expect("read the schema");
+            wait(Some(PathBuf::from(gate)));
+            ExitCode::SUCCESS
+        }
+        ["grow", dir, log, ahead, behind] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let ahead: u64 = ahead.parse().expect("a count");
+            let behind: u64 = behind.parse().expect("a count");
+            let Ok(store) = held("records", &dir) else {
+                line(&log, "O\tERR");
+                std::process::exit(1);
+            };
+            line(&log, "O\tOK");
+            grow(&store, &dir, &log, 0, ahead);
+            wait(std::env::var_os("PASS_WAIT").map(PathBuf::from));
+            grow(&store, &dir, &log, ahead, behind);
+            wait(std::env::var_os("PASS_LINGER").map(PathBuf::from));
+            std::process::exit(0)
+        }
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let store = match held(store, &dir) {
@@ -425,10 +453,37 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass reader FILE GATE | pass grow DIR LOG AHEAD BEHIND | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
+    }
+}
+
+fn grow(store: &Held, dir: &Path, log: &Path, first: u64, count: u64) {
+    let Held::Records(records) = store else {
+        unreachable!("grow opens the record store");
+    };
+    let wal = dir.join("records/store.db-wal");
+    for round in first..first + count {
+        let from = next(log);
+        let began = std::time::Instant::now();
+        let small = puts(store, log, from, 1, u64::MAX);
+        let small_millis = began.elapsed().as_millis();
+        let mut notes = Transaction::new();
+        for at in 0..4 {
+            let draw = 1_000_000 + u128::from(from) * 100 + at;
+            notes = notes.put(large(draw), Expect::Absent);
+        }
+        let began = std::time::Instant::now();
+        let large = records.commit(notes);
+        let large_millis = began.elapsed().as_millis();
+        let length = std::fs::metadata(&wal).map_or(0, |found| found.len());
+        let small = if small { "OK" } else { "ERR" };
+        line(
+            log,
+            &format!("G\t{round}\t{small}\t{small_millis}\t{large:?}\t{large_millis}\t{length}"),
+        );
     }
 }
 
