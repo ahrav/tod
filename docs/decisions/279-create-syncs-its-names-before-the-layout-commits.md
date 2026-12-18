@@ -46,11 +46,12 @@ directory sync came sixth to eighth, and `create`'s two directory syncs ninth an
 
 - **The directory's sync or the parent's sync fails, or its handle could not be opened.** `create` answers
   `Failed` at that sync's step, with the class and code it answered before. No layout has committed: the
-  directory holds `store.db` with the header that the switch wrote, the index, and a log of 0 bytes. A later
-  `open` answers `ApplicationId { found: 0 }`. That refusal runs the cleanup of a refused open beside an empty log:
-  where no other connection holds the store, it removes the empty log and the index and keeps the bytes of
-  `store.db`, so a second `open` finds `store.db` alone and answers the same. A read behind the switch that fails
-  answers at the step `switch to the write-ahead log`, ahead of both syncs, and has committed no layout either.
+  directory holds `store.db` with the header that the switch wrote, the index, and a log of 0 bytes.
+  With no further fault, `open` answers `ApplicationId { found: 0 }`. Under an exclusive lock on the main file,
+  cleanup requires a successful sync of the empty log before it removes the index and lets SQLite remove the log
+  on close. If this sync fails, both files remain and `open` returns the original refusal. If cleanup succeeds,
+  a second `open` finds `store.db` alone and answers the same. A read behind the switch that fails answers at the
+  step `switch to the write-ahead log`, ahead of both syncs, and has committed no layout either.
 - **The layout's transaction fails before its commit,** by a busy start or an error of a layout step. No layout
   has committed, and a later `open` answers `ApplicationId { found: 0 }`. Both directory syncs have passed.
 - **The layout's commit fails behind its frames,** by a failed sync of the log inside `COMMIT`. `create` answers
@@ -74,7 +75,7 @@ no longer guards against a store that `open` admits behind a failed directory sy
 | Landed sentence | How it reads now |
 | --- | --- |
 | `160-the-record-store-syncs-its-directory-at-open-and-quarantines.md` lines 19 to 21: "Both syncs stand behind the layout commit, the directory's first, and a failed one returns `Failed` with that sync's step." | "Both syncs stand ahead of the layout commit and behind one read that makes the engine create the log and its index, the directory's first, and a failed one returns `Failed` with that sync's step." |
-| The same entry, lines 21 to 24: "Since the layout has committed, a `create` that failed at a directory sync leaves a store that a later `open` admits. The caller removes what such a call left only where that call made it and has had exclusive access since, and creates again." | "Since no layout has committed, a `create` that failed at a directory sync leaves a directory that a later `open` refuses with `ApplicationId { found: 0 }`, and that refusal removes the empty log and the index. The caller removes what such a call left only where that call made it and has had exclusive access since, and creates again." |
+| The same entry, lines 21 to 24: "Since the layout has committed, a `create` that failed at a directory sync leaves a store that a later `open` admits. The caller removes what such a call left only where that call made it and has had exclusive access since, and creates again." | "Since no layout has committed, a `create` that failed at a directory sync leaves a directory that a later `open` refuses with `ApplicationId { found: 0 }`. Successful cleanup removes the empty log and the index. A failed cleanup sync leaves both in place. The caller removes what such a call left only where that call made it and has had exclusive access since, and creates again." |
 
 These sentences of that entry stand as they are: lines 17 to 19, that each handle opens before the entry it
 covers; lines 32 to 33, that `open`'s sync "says nothing of the directory's own name, which rests on `create`'s
