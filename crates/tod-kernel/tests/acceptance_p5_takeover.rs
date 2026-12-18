@@ -4606,6 +4606,10 @@ mod acceptance {
                 })
                 .collect();
             let gone = &calls[1..];
+            assert_ne!(
+                calls[0], gone[0],
+                "the live call and the first gone call have ids of their own"
+            );
             let firsts = world.submitted();
             let first_of = |job: &CorrelationId| {
                 let first = firsts.iter().find(|submit| submit.correlation == *job);
@@ -5767,6 +5771,11 @@ mod acceptance {
                 "the walk's cancel holds no fence"
             );
             let mut keys: Vec<_> = cancel.puts().iter().map(|put| put.key()).collect();
+            assert_eq!(
+                keys,
+                [Key::Task(task), Key::Wait(job)],
+                "the cancel puts the task ahead of the wait"
+            );
             keys.sort();
             let mut want = vec![Key::Task(task), Key::Wait(job)];
             want.sort();
@@ -6099,6 +6108,10 @@ mod acceptance {
             probed.arm(job, peer_arrival(&world, woke, Some(awaited)));
             let mut walker = world.plain(64);
             let commits = applied(&walker);
+            let parked = world.rig.row(&Key::Task(task));
+            let mut woken = world.rig.task(task).0;
+            woken.state = TaskState::Pending;
+            let row = Versioned::new(Record::Task(woken), parked.version() + 1);
             walker.worker.take_in();
             assert_eq!(
                 probed.probes(),
@@ -6115,6 +6128,11 @@ mod acceptance {
                 "a task that woke behind the probe keeps its wait"
             );
             assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
+            assert_eq!(
+                world.rig.row(&Key::Task(task)),
+                row,
+                "a task that woke behind the probe keeps the row of its wake"
+            );
             assert!(
                 putting(&commits, &Key::Wait(job)).is_empty()
                     && putting(&commits, &Key::Task(task)).is_empty(),
@@ -6126,9 +6144,17 @@ mod acceptance {
             world.sandbox = Some(probed.clone());
             let (task, job, _) = parked_call(&world, "cancelled", &input, true);
             let (peer, _, _) = world.second();
-            probed.arm(job, move || peer.cancel_task(task).unwrap());
+            let closed = Arc::new(Mutex::new(None));
+            let read = closed.clone();
+            let observer = world.rig.worker_store();
+            probed.arm(job, move || {
+                peer.cancel_task(task).unwrap();
+                let row = observer.get(&Key::Wait(job)).unwrap();
+                *locked(&read) = Some(row.expect("the cancelled wait's row"));
+            });
             let submits = world.submitted();
             let mut walker = world.plain(64);
+            let commits = applied(&walker);
             walker.worker.take_in();
             assert_eq!(
                 probed.probes(),
@@ -6143,6 +6169,18 @@ mod acceptance {
                 world.submitted(),
                 submits,
                 "a wait that left open behind the probe gets no submit"
+            );
+            let closed = locked(&closed)
+                .take()
+                .expect("the hook read the wait's row behind the cancel");
+            assert_eq!(
+                world.rig.row(&Key::Wait(job)),
+                closed,
+                "the walk leaves the wait's row as the cancel inside the probe wrote it"
+            );
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no commit of the walker puts the wait that the cancel closed"
             );
 
             let mut world = World::new();
@@ -6492,9 +6530,18 @@ mod acceptance {
             world.sandbox = Some(probed.clone());
             let (task, job, _) = parked_call(&world, "completed", &input, true);
             let result = arrival("result").with_correlation_id(job);
-            probed.arm(job, peer_arrival(&world, result, Some(job)));
+            let settle = peer_arrival(&world, result, Some(job));
+            let closed = Arc::new(Mutex::new(None));
+            let read = closed.clone();
+            let observer = world.rig.worker_store();
+            probed.arm(job, move || {
+                settle();
+                let row = observer.get(&Key::Wait(job)).unwrap();
+                *locked(&read) = Some(row.expect("the settled wait's row"));
+            });
             let submits = world.submitted();
             let mut walker = world.plain(64);
+            let commits = applied(&walker);
             walker.worker.take_in();
             assert_eq!(
                 probed.probes(),
@@ -6509,6 +6556,18 @@ mod acceptance {
                 world.submitted(),
                 submits,
                 "a wait that settled behind the walk's probe is not submitted, beside a task that is not cancelled"
+            );
+            let closed = locked(&closed)
+                .take()
+                .expect("the hook read the wait's row behind the settle");
+            assert_eq!(
+                world.rig.row(&Key::Wait(job)),
+                closed,
+                "the walk leaves the wait's row as the settle inside the probe wrote it"
+            );
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no commit of the walker puts the wait that the settle closed"
             );
         }
 
