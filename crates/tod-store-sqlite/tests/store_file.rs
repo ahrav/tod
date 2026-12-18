@@ -615,6 +615,8 @@ fn the_earlier_reason_wins_when_two_hold() {
 
 #[test]
 fn open_refuses_other_bits_engine_files_and_irregular_paths() {
+    use std::os::fd::AsRawFd;
+
     let parent = fresh("paths");
     let base_dir = parent.join("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
@@ -674,14 +676,24 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     let log_directory = parent.join("log_directory");
     owner_store(&log_directory, &base);
     fs::create_dir(log_directory.join(format!("{FILE_NAME}-wal"))).expect("a directory at the log");
+    let index_directory = parent.join("index_directory");
+    owner_store(&index_directory, &base);
+    fs::create_dir(index_directory.join(format!("{FILE_NAME}-shm")))
+        .expect("a directory at the shared-memory file");
     let index_socket = parent.join("index_socket");
     owner_store(&index_socket, &base);
     let index = index_socket.join(format!("{FILE_NAME}-shm"));
-    let listener = std::os::unix::net::UnixListener::bind(&index).ok();
-    if listener.is_none() {
-        eprintln!("the socket path is too long to bind; the test puts a directory at the index");
-        fs::create_dir(&index).expect("a directory at the shared-memory file");
-    }
+    // Linux limits a Unix socket's pathname to 107 bytes. The bind names the index through `/proc/self/fd`
+    // and the descriptor of `held`, so the length of `index_socket` stays out of the bind's pathname.
+    let held = File::open(&index_socket).expect("hold the store directory");
+    let through = format!("/proc/self/fd/{}/{FILE_NAME}-shm", held.as_raw_fd());
+    let listener = std::os::unix::net::UnixListener::bind(through)
+        .expect("a socket at the shared-memory file");
+    assert_eq!(
+        entry(&index),
+        Entry::Other(0o140_000),
+        "a socket at the index"
+    );
     let journal_link = parent.join("journal_link");
     owner_store(&journal_link, &base);
     std::os::unix::fs::symlink(
@@ -697,6 +709,7 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         &linked_directory,
         &linked_directory.join(""),
         &log_directory,
+        &index_directory,
         &index_socket,
         &journal_link,
     ] {
@@ -710,6 +723,8 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     }
     drop(listener);
     SqliteStore::open(&base_dir, clock()).expect("the base store opens");
+    fs::remove_dir(index_directory.join(format!("{FILE_NAME}-shm")))
+        .expect("remove the empty directory at the index");
     remove(&parent);
 }
 

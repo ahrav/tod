@@ -210,6 +210,11 @@ fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
     for (deny, code) in [(false, 0), (true, 23)] {
         let dir = fresh("open-after-rollback");
         let (store, hooks) = adopt(&dir, clock());
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("the peer's connection");
+        connection
+            .busy_timeout(Duration::ZERO)
+            .expect("no busy timeout");
+        let peer = SqliteStore::from_connection(connection, clock()).expect("a peer");
         hooks.deny.store(deny, Ordering::SeqCst);
         hooks.target.store(ROLLBACK, Ordering::SeqCst);
         let transaction = put(subject(2)).put(subject(1), Expect::Absent);
@@ -218,6 +223,12 @@ fn a_rollback_that_leaves_the_transaction_open_retires_the_connection() {
             Err(CommitError::Unavailable),
             "deny {deny}"
         );
+        assert_eq!(
+            peer.commit(put(subject(5))),
+            Ok(()),
+            "deny {deny}: the failing call freed the write lock"
+        );
+        drop(peer);
         peer_commits(&dir, &subject(2), subject(3), &format!("deny {deny}"));
         let read = store
             .get(&subject(1).key())
