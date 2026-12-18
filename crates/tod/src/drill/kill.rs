@@ -402,6 +402,7 @@ mod tests {
     use tod_core::ports::clock::Clock;
     use tod_core::ports::destination::Destination;
     use tod_core::ports::entropy::InMemoryEntropy;
+    use tod_core::predicates::HeldWrite;
     use tod_core::records::{OperationState, Receipt, Timestamp};
     use tod_core::verbs::LEASE_TERM_MS;
     use tod_destination_file::{Accepted, Call};
@@ -540,6 +541,40 @@ mod tests {
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
         assert!(judged.violations().is_empty(), "no end check: {judged:?}");
         removed(case, world);
+    }
+
+    #[test]
+    fn a_reported_write_whose_holder_ended_by_no_signal_9_holds_its_line_and_reads_invalid() {
+        for signal in [None, Some(15)] {
+            let (ends, reported) = killed();
+            let mut stage = held("drill-unsignalled", ends);
+            assert!(!stage.confirmed, "the holder stored no outcome");
+            let observed = Seen { signal, ..reported };
+            assert!(observed.reported, "the report was read");
+            let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
+            let (facts, seen) = recovered(&mut stage, &schedule, observed);
+            let unseen = Facts {
+                unseen: true,
+                ..Facts::default()
+            };
+            assert_eq!(facts, unseen, "{signal:?}: {seen:?}");
+            let operation = seen.killed.as_ref().expect("the holder's operation");
+            assert_eq!(operation.state, OperationState::Dispatched, "{signal:?}");
+            assert_eq!(operation.receipt, None, "{signal:?}");
+            let last = stage.judge.last().expect("a snapshot");
+            let log = last.destinations().values().next().expect("the sink's log");
+            let line = HeldWrite::new(operation.id, Receipt::new("line-1").unwrap());
+            assert_eq!(log.writes, [line], "{signal:?}: the held line");
+            assert_eq!(log.sends, [operation.id], "{signal:?}: the reported send");
+            let claims = (seen.probed_at, seen.taken_at, seen.confirmed);
+            assert_eq!(claims, (None, None, None), "{signal:?}: no claim");
+            let calls = stage.world.hook.calls();
+            assert!(calls.is_empty(), "{signal:?}: the successor made no call");
+            let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
+            assert_eq!(judged.verdict(), Verdict::Invalid, "{signal:?}: {judged:?}");
+            assert!(judged.violations().is_empty(), "no end check: {judged:?}");
+            removed(stage.case, stage.world);
+        }
     }
 
     #[test]
