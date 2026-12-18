@@ -868,6 +868,16 @@ fn feed_rows(name: &str, feed: &Feed, tail: &Tail, at: &[u64], faults: &mut Faul
         .map(|(part, took)| spread(name, "claim-to-end", *part, took))
         .collect();
     let (first, last) = (means[0], means[means.len() - 1]);
+    let mut seeks: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for pair in tail.steps.windows(2) {
+        if is_end(&pair[0]) && pair[1].name == "claimed" {
+            let took = pair[1].at - pair[0].at;
+            seeks.entry(tenth(pair[1].at)).or_default().push(took);
+        }
+    }
+    for (part, took) in &seeks {
+        spread(name, "end-to-claim", *part, took);
+    }
     println!("pace: case={name} first_tenth_mean_us={first} last_tenth_mean_us={last}");
     faults.unless(
         !timed() || last < first * 2,
@@ -1114,6 +1124,134 @@ fn repeats_under_a_pause_keep_a_new_key_out_of_the_pending_count_one_idle_period
         wait,
         idle_ms() + MARGIN_MS,
     );
+    live.rest();
+    live.stop(name, "end", &root);
+    assert!(
+        whole(name, &data, &producer.ids),
+        "{name}: an arrival is no handled event"
+    );
+    case.finish();
+}
+
+const APPENDS: (&str, u64) = ("TOD_HOUR_APPENDS", 300);
+
+const RANGE: u64 = 1 << 20;
+
+const RANGE_NEW: u64 = 200;
+
+fn offer(name: &str, place: &str, data: &Path, id: &str) -> Result<u64, String> {
+    let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
+    let appended = spool.append(&support::source(), &arrival(id));
+    let left = spool.left(&support::source()).expect("the positions left");
+    let answer = appended
+        .map(|_| left)
+        .map_err(|refusal| refusal.to_string());
+    println!("offer: case={name} place={place} id={id} left={left} answer={answer:?}");
+    answer
+}
+
+fn told(name: &str, place: &str, root: &Path, data: &Path) -> String {
+    let said = say(name, "status", data);
+    assert_eq!(said.code, 0, "{name} {place}: the status word");
+    for line in said.out.lines() {
+        println!("said: case={name} place={place} {line}");
+    }
+    let health = std::fs::read_to_string(root.join("var/tod/health.json"));
+    let health = health.unwrap_or_default();
+    println!("health: case={name} place={place} {}", health.trim());
+    let source = said.out.lines().find(|line| line.starts_with("source="));
+    let position: u64 = field(source.unwrap_or("-"), "position=")
+        .parse()
+        .expect("the position of the source's line");
+    println!(
+        "position: case={name} place={place} acknowledged_in_the_range={} of={RANGE}",
+        position % RANGE
+    );
+    format!("{}\n{health}", said.out)
+}
+
+#[test]
+fn each_append_takes_one_position_of_the_spools_range_and_no_word_prints_what_is_left() {
+    let name = "range";
+    let asked = knob(APPENDS);
+    let case = Case::new("hour-range");
+    let (root, data) = made(&case);
+    let deadline = Duration::from_secs(900);
+    let mut live = begin(&root, &case.root().join("steps-1.log"), deadline);
+    let mut producer = Producer::over(&data);
+    for nth in 0..BASE {
+        producer.append(&format!("base-{nth:03}"));
+    }
+    producer.close();
+    live.ended(BASE, IDLE * 3);
+    live.rest();
+    live.stop(name, "ahead-of-the-appends", &root);
+    let source = support::source();
+    let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
+    let before = spool.left(&source).expect("the positions left");
+    let began = Instant::now();
+    let (mut accepted, mut refusal) = (0_u64, None);
+    for nth in 0..asked {
+        let id = if nth < RANGE_NEW {
+            format!("range-{nth:04}")
+        } else {
+            producer.ids[usize::try_from(nth).expect("a count") % BASE].clone()
+        };
+        match spool.append(&source, &arrival(&id)) {
+            Ok(_) if nth < RANGE_NEW => producer.ids.push(id),
+            Ok(_) => {}
+            Err(refused) => {
+                refusal = Some(refused.to_string());
+                break;
+            }
+        }
+        accepted += 1;
+        if accepted % 65_536 == 0 {
+            let elapsed = began.elapsed().as_millis();
+            println!("range: case={name} accepted={accepted} elapsed_ms={elapsed}");
+        }
+    }
+    let left = spool.left(&source).expect("the positions left");
+    drop(spool);
+    println!(
+        "range: case={name} asked={asked} accepted={accepted} left_before={before} left_behind={left} \
+         refusal={refusal:?} took_ms={}",
+        began.elapsed().as_millis()
+    );
+    assert_eq!(
+        (before, before - left),
+        (RANGE - BASE as u64, accepted),
+        "{name}: each append takes one position"
+    );
+    let exhausted = refusal.as_ref();
+    let exhausted = exhausted.is_some_and(|text| text.contains(tod_intake_spool::EXHAUSTED));
+    assert_eq!(
+        (exhausted, left == 0),
+        (asked > before, asked >= before),
+        "{name}: the refusal at the range's end"
+    );
+    let stopped = told(name, "stopped-root", &root, &data);
+    let word = now_ms();
+    let mut live = begin(&root, &case.root().join("steps-2.log"), deadline);
+    live.start_row(name, "behind-the-appends");
+    live.ended(producer.ids.len() - BASE, IDLE * 8);
+    sleep_until(word + WORD_GAP_MS);
+    let beside = told(name, "beside-the-service", &root, &data);
+    let names = |text: &String| text.contains("left") || text.contains("exhaust");
+    assert!(
+        !names(&stopped) && !names(&beside),
+        "{name}: a word or the health file names the range"
+    );
+    if exhausted {
+        let late = offer(name, "beside-the-service", &data, "late-0");
+        assert!(late.is_err(), "{name}: an append past the range");
+        live.rest();
+        live.stop(name, "exhausted", &root);
+        live = begin(&root, &case.root().join("steps-3.log"), deadline);
+        live.start_row(name, "next-start");
+        let late = offer(name, "behind-the-next-start", &data, "late-1");
+        assert!(late.is_err(), "{name}: an append behind the next start");
+    }
     live.rest();
     live.stop(name, "end", &root);
     assert!(
