@@ -48,8 +48,9 @@ mod acceptance {
         const WIDE_ROLE: &str = "wide-";
         /// The canary role asks a tool call, a model call and the reporting tool call.
         const CANARY_ROLE: &str = "canary";
-        /// The canary exit role issues the canary role's first three requests and exits after the reply to the
-        /// reporting tool call.
+        /// The canary exit role issues the canary role's first three requests and exits at its fourth call, after the
+        /// reply to the reporting tool call. At that call the canary role asks a fourth request once it has scanned
+        /// three reply frames with no canary hit.
         const CANARY_EXIT_ROLE: &str = "canary-exit";
         const PAGED: &str = "child_refused_too_large_pages_its_row_keys_and_reads_a_row";
         const PAGING_ROLE: &str = "paging";

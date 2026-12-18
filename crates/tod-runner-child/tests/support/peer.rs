@@ -460,7 +460,7 @@ fn parse_stat(stat: io::Result<Vec<u8>>) -> io::Result<Option<(char, u32, u32)>>
         return Ok(None);
     }
     let group = u32::try_from(group)
-        .unwrap_or_else(|_| panic!("a stat line holds a process group: {group}"));
+        .map_err(|_| io::Error::other(format!("a stat line holds a process group: {group}")))?;
     Ok(Some((state, parent, group)))
 }
 
