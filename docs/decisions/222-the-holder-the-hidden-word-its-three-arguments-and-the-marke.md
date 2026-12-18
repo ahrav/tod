@@ -79,7 +79,10 @@ holder ends with its parent, and exits with status 3. The wait ends on the end o
 failed read and reads no clock: the drill sends nothing on that pipe and holds it open up to the kill, and the
 case `a_byte_on_the_holders_pipe_ends_its_wait_as_the_end_of_the_stream_does` starts the built holder on a
 world's marked run directory and reads status 3 and the report from a pipe at its end and from a pipe that holds
-two bytes, of which the holder leaves the second. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
+two bytes, of which the holder leaves the second. The run directory is the drill's own and no root of a service:
+the world's process holds the lease on its data directory from the world's build to `World::remove`, as
+`305-a-root-has-one-owning-process.md` states for each caller of the set-up, and the holder opens the stores
+beside that lease through `stores::open_on`, which takes no lock. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
 seeded by the seed itself, where the world's draw from its complement, so the holder's worker id differs from the
 successor's; it mints its worker id before it opens the stores, and a reading past the worker id's range exits 1.
 It claims the one task of the store, requests one effect to `test` and dispatches it. A holder whose

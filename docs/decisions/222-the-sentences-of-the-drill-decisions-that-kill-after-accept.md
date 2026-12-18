@@ -45,6 +45,14 @@ From `221-a-drill-s-directory-and-its-world.md`:
   the ports the service builds." In its place: the kernel is `Kernel` over `serve::wire::service_ports` with its
   destination replaced by a hooked form over the handle of the sink that set-up opened, `HookedDestination::over`
   with a closure that does nothing; the world opens the sink once and holds one descriptor of it.
+- "the kernel with its clones of the set-up's four handles, then the set-up's handles with the lease on the data
+  directory last of them, then the descriptor the world keeps on the sink". In its place: the kernel with its
+  clones of the record store's, the blob store's and the spool's handles and of the hook, then the hook with its
+  clone of the sink's handle, then the set-up's four handles with the lease on the data directory last of them.
+  The declaration order of `World` holds that order for a world dropped whole, with `hook` between `kernel` and
+  `opened`, and `World::remove` drops the three in that order. The world keeps no descriptor of its own on the
+  sink. Its descriptor on the run directory takes no lock and stands outside that order: `World::remove` closes
+  it behind the lease, and a world dropped whole closes it first.
 - "and whose sends are empty". In its place: the log's sends are the holder's reported write, where the drill
   started a holder, followed by each operation id of a `deliver` in the hook's record, in call order; for
   `stop-intake` and `cancel-wait`, which send nothing, they stay empty.
