@@ -51,7 +51,9 @@ pub enum OpenError {
     PathExists,
     /// `open` found an absent, symbolic-link or non-directory store path, an absent or irregular `store.db`,
     /// or an engine file that is irregular or has more than one hard link. `from_connection` found an irregular
-    /// entry at the connection's main file path.
+    /// entry at the connection's main file path. `gate` or `empty_log` found a `-wal` entry that `regular`
+    /// refuses, or one that `shared` reports as having a second link or the device and inode of the store file or
+    /// the index.
     NotRegularFile,
     /// The directory, the store file or an engine file has a group or other mode bit.
     ModeBits,
@@ -205,7 +207,8 @@ fn failed(step: impl fmt::Display, class: ErrorClass, code: i32) -> String {
     format!("{step} failed: {class} error, code {code}")
 }
 
-/// The step of a commit, a read or a directory sync at which a handle met the fault that quarantined it.
+/// The step of a commit, a read, a directory sync or a checkpoint at which a handle met the fault that quarantined
+/// it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -234,6 +237,8 @@ pub enum Phase {
     Read,
     /// `open` or `from_connection` could not open the store directory's handle, or its sync failed.
     DirectorySync,
+    /// `checkpoint` returned an error in `room`, before the commit's write, or in `copy`, after the commit applied; or the `NOOP` read in `copy` returned an error whose primary code differs from `SQLITE_BUSY`.
+    Checkpoint,
 }
 
 impl fmt::Display for Phase {
@@ -248,6 +253,7 @@ impl fmt::Display for Phase {
             Self::Rollback => "rollback",
             Self::Read => "read",
             Self::DirectorySync => "directory sync",
+            Self::Checkpoint => "checkpoint",
         })
     }
 }
@@ -305,7 +311,8 @@ impl Fault {
         }
     }
 
-    /// The step of the commit, the read or the directory sync that met the fault.
+    /// The phase identifies the commit, read, directory sync, or checkpoint step at which the handle encountered
+    /// the fault that quarantined it.
     #[must_use]
     pub const fn phase(&self) -> Phase {
         self.phase

@@ -1134,6 +1134,7 @@ mod acceptance {
             let first = *walked.lock().unwrap();
             let walks = probe.reads_of(&owner);
             assert!(walks > first, "{rule}: the second plan walked the links");
+            assert_eq!(walks, 4, "{rule}: two plans, each walking the links twice");
         }
 
         /// A peer rewrites the last counted result, its value unchanged, just before each of seven plans reads it by
@@ -3183,9 +3184,25 @@ mod acceptance {
             assert!(earlier < later, "the wait takes the earlier completion");
             let (kernel, probe, hooked) = fx.probed(false);
             let commits = hooked.records().commits();
+            let recorded = applied(&hooked);
             let got = kernel.register_wait(&lease, wait_on(correlation, DEADLINE));
             assert_eq!(got, Ok(WaitState::Completed));
             assert_eq!(hooked.records().commits(), commits + 1, "one commit");
+            let keys: Vec<Vec<Key>> = recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|commit| commit.puts().iter().map(|put| put.key()).collect())
+                .collect();
+            assert_eq!(
+                keys,
+                [vec![
+                    Key::Task(lease.task),
+                    Key::Wait(correlation),
+                    Key::Event(earlier)
+                ]],
+                "the registering commit puts the task row, the wait and the completion, in that order"
+            );
             let reads = probe.log().correlation_reads;
             assert_eq!(reads, 1, "a wait stored `Completed` takes no further look");
             completed_by(&fx, earlier, correlation, lease.task);
@@ -4166,7 +4183,25 @@ mod acceptance {
             let taker = Kernel::new(wired, WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap());
             let source = fx.rig.source.clone();
             let taken = Arc::new(Mutex::new(vec![]));
-            let (woken, _) = watch_commits(&fx, &hooked, &taken);
+            let (mut watch, woken, _) = commit_watch(&fx, &taken);
+            let fence = Guard::Fence(lease.task, lease.token);
+            let mut first = true;
+            hooked.record_commits(move |transaction| {
+                watch(transaction);
+                if std::mem::take(&mut first) {
+                    assert!(
+                        transaction.puts().iter().any(|put| {
+                            put.key() == Key::Wait(correlation) && put.expect() == Expect::Absent
+                        }),
+                        "during: {during}: the first commit inserts the requested wait"
+                    );
+                    assert_eq!(
+                        transaction.guards(),
+                        std::slice::from_ref(&fence),
+                        "during: {during}: the registering commit's one guard is the fence"
+                    );
+                }
+            });
             let stored = taken.clone();
             let take = move || {
                 let outcome = taker.intake(&source, 8).unwrap();
@@ -5637,6 +5672,7 @@ mod acceptance {
         /// `commit_step` replaces an `Intended` operation's payload with the matching step effect's payload.
         /// For a sent operation, `commit_step` commits the step's mark and leaves the operation row and the
         /// blob store unchanged.
+        /// `commit_step` keeps the event's `delivered_by` value when it marks the event `Handled`.
         fn reworded_ahead(n: u64) {
             let fx = Fx::new(n);
             let lease = fx.task(Serves::Goal);
@@ -5659,10 +5695,15 @@ mod acceptance {
             assert_eq!(sent, Ok(OperationState::Confirmed));
             let confirmed = fx.rig.row(&Key::Operation(operation));
             let second = fx.event("second", Some(lease.task), None);
+            let mut unrecorded = fx.rig.event(second);
+            unrecorded.delivered_by = DeliveredBy::Unrecorded;
+            fx.rig.put(Record::Event(unrecorded));
             let later = fx.effect("comment", "a wording after the send");
             let step = proceed(vec![second], vec![later.clone()]);
             assert_eq!(fx.kernel().commit_step(&lease, step), Ok(()));
             assert_eq!(fx.rig.event_status(second), EventStatus::Handled);
+            let kept = fx.rig.event(second).delivered_by;
+            assert_eq!(kept, DeliveredBy::Unrecorded, "the step keeps what it read");
             assert_eq!(
                 fx.rig.row(&Key::Operation(operation)),
                 confirmed,
