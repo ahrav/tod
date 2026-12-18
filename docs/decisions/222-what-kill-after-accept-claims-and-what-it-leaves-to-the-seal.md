@@ -22,7 +22,13 @@ and the first `dispatch` must answer `Unknown`, the second the error `OutcomeUnk
 `Confirmed`; the hook's record from the arming must be one `deliver`, its `Synced` and one `lookup`, the first
 `dispatch` must leave the `deliver` and its `Synced` and the retry must add no call. The last snapshot's sink must
 hold one line of each of the two operations and its destination log one send of each, in that order. After each
-step a snapshot goes to the judge, also after a step whose verb failed and before the script ends on it; the
+step a snapshot goes to the judge, also after a step whose verb failed and before the script ends on it. The
+take-in is the one function the drill shares with `cancel-wait`, `cancel_wait::taken_in`: this drill calls it
+with `read_error` true, which reads that snapshot behind a take-in that failed, and `cancel_wait::taken` calls it
+with `read_error` false, so an error of a `cancel-wait` take-in ends the script ahead of any snapshot and one
+snapshot follows it, as on the branch of ticket 221. The case
+`an_intake_error_in_a_cancel_wait_run_is_followed_by_one_snapshot_as_on_ticket_221s_branch` holds that order by
+its tally. The
 snapshot after the kill is the first that holds the holder's operation, and its
 destination log already holds the holder's reported send. The drill derives that send's id from the one task
 that the snapshot ahead of the kill holds, so one snapshot behind the kill judges the cut whatever id `bind`

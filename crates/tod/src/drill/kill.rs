@@ -22,7 +22,7 @@ use tod_store_sqlite::HostClock;
 
 use super::DESTINATION;
 use super::Recovery;
-use super::cancel_wait::taken;
+use super::cancel_wait::taken_in;
 use super::verdict::{Facts, Judge};
 use super::world::{Missed, World, draw};
 use crate::cli::HOLDER;
@@ -143,7 +143,7 @@ pub(super) fn script(
     seen: &mut Seen,
 ) -> Result<(), Missed> {
     world.observe(judge)?;
-    let event = taken(world, judge, "trigger", None)?;
+    let event = taken_in(world, judge, "trigger", None, true)?;
     let bound = world.kernel.bind(event);
     world.observe(judge)?;
     let task = bound?.ok_or(Missed)?;
@@ -411,7 +411,7 @@ mod tests {
     use tod_destination_file::{Accepted, Call};
 
     use super::{Cut, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
-    use crate::drill::cancel_wait::taken;
+    use crate::drill::cancel_wait::taken_in;
     use crate::drill::verdict::{Facts, Judge, Verdict};
     use crate::drill::world::{Missed, World};
     use crate::drill::{Drill, Recovery};
@@ -447,7 +447,7 @@ mod tests {
         let drill = Drill::KillAfterAccept;
         let mut world = World::build(case.path(), drill, !SEED).expect("a world");
         let mut judge = Judge::default();
-        let event = taken(&mut world, &mut judge, "trigger", None).expect("an event");
+        let event = taken_in(&mut world, &mut judge, "trigger", None, true).expect("an event");
         let task = world.kernel.bind(event).expect("a bind").expect("a task");
         world.observe(&mut judge).unwrap();
         world.mark().expect("the marker");

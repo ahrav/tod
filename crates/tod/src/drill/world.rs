@@ -828,7 +828,7 @@ mod tests {
         put(&world, base + 1);
         assert_eq!(stored(&world), Err(Missed), "one past an empty spool");
         put(&world, base);
-        super::cancel_wait::taken(&mut world, &mut Judge::default(), "k", None).unwrap();
+        super::cancel_wait::taken_in(&mut world, &mut Judge::default(), "k", None, false).unwrap();
         assert_eq!(stored(&world), Ok(1), "the cursor at the last position");
         let mut prior = Judge::default();
         let log = super::SourceLog::new(source.clone(), world.appended.clone(), 1, 0);
@@ -1767,6 +1767,93 @@ mod tests {
             fs::rename(sink.with_extension("aside"), &sink).unwrap();
             assert!(played.world.remove(), "the run's names are removed");
         }
+        finish(&case);
+    }
+
+    struct Unreadable(Arc<dyn Intake>);
+
+    impl Intake for Unreadable {
+        fn read(
+            &self,
+            source: &SourceId,
+            after: Position,
+            max: usize,
+        ) -> Result<tod_core::ports::intake::Batch, PortError> {
+            let batch = self.0.read(source, after, max)?;
+            let refused = DeliveryKey::new("completion").expect("a key");
+            if batch.arrivals().iter().any(|held| *held.key() == refused) {
+                let kind = tod_core::port_error::PortErrorKind::Unavailable;
+                return Err(PortError::new(kind, "the case's source"));
+            }
+            Ok(batch)
+        }
+
+        fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+            self.0.ack(source, through)
+        }
+    }
+
+    fn unreadable(case: &Scratch, seed: u64) -> World {
+        let mut world = World::build(case.path(), Drill::CancelWait, !seed).expect("a world");
+        let entropy = Arc::new(InMemoryEntropy::new(seed));
+        let fixed = Fixed::default();
+        let mut ports = wire::service_ports(&world.opened, &fixed, world.clock.clone(), entropy);
+        ports.intake = Arc::new(Unreadable(ports.intake.clone()));
+        world.kernel = Kernel::new(ports, world.worker);
+        world
+    }
+
+    #[test]
+    fn an_intake_error_in_a_cancel_wait_run_is_followed_by_one_snapshot_as_on_ticket_221s_branch() {
+        let case = case("drill-intake-error");
+        let (seed, source) = (cancel_wait_seed(true), setup::source());
+        let schedule = cancel_wait::Schedule::draw(&InMemoryEntropy::new(seed));
+        let correlation = CorrelationId::mint(START, schedule.correlation).expect("an id");
+        let mut sibling = unreadable(&case, seed);
+        let mut by_hand = Judge::default();
+        let read = |world: &World, judge: &mut Judge| world.observe(judge).expect("a snapshot");
+        read(&sibling, &mut by_hand);
+        sibling
+            .append(&arrival("trigger").unwrap())
+            .expect("an append");
+        read(&sibling, &mut by_hand);
+        let took = sibling.kernel.intake(&source, super::TAKE);
+        read(&sibling, &mut by_hand);
+        let task = sibling.kernel.bind(took.expect("the trigger").stored[0]);
+        read(&sibling, &mut by_hand);
+        let lease = sibling.kernel.claim(task.expect("a bind").expect("a task"));
+        lease.expect("a lease");
+        read(&sibling, &mut by_hand);
+        let completion = arrival("completion").unwrap();
+        let completion = completion.with_correlation_id(correlation);
+        sibling.append(&completion).expect("an append");
+        read(&sibling, &mut by_hand);
+        let failed = sibling.kernel.intake(&source, super::TAKE);
+        assert!(failed.is_err(), "the completion's take-in: {failed:?}");
+        read(&sibling, &mut by_hand);
+        let expected = by_hand.tally().clone();
+        read(&sibling, &mut by_hand);
+        assert_ne!(
+            by_hand.tally(),
+            &expected,
+            "one more snapshot changes the tally"
+        );
+        assert!(sibling.remove(), "the sibling's names are removed");
+        let mut world = unreadable(&case, seed);
+        let reads = std::rc::Rc::new(Cell::new(0));
+        let count = reads.clone();
+        world.inspect = Box::new(move |_| count.set(count.get() + 1));
+        let played = played(
+            Drill::CancelWait,
+            seed,
+            world,
+            Recovery::Played,
+            Path::new(""),
+        );
+        assert!(played.facts.missed && played.facts.unseen, "the error");
+        assert_eq!(played.judge.tally(), &expected);
+        assert_eq!(reads.get(), 14, "seven snapshots, each of two reads");
+        assert!(played.world.remove(), "the run's names are removed");
         finish(&case);
     }
 }
