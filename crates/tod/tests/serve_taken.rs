@@ -4,6 +4,8 @@
 
 #[path = "../../tod-intake-spool/tests/support/kill.rs"]
 mod kill;
+#[path = "serve_taken/reads.rs"]
+mod reads;
 #[path = "service/support.rs"]
 mod support;
 
