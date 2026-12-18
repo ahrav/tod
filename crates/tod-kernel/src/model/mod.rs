@@ -663,9 +663,16 @@ impl Turn<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tod_core::port_error::PortError;
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+        Transaction, Versioned,
+    };
     use tod_core::records::{
-        CompartmentId, ContentHash, EvidenceRef, FencingToken, Key, ScopeId, Serves, Task, TaskId,
-        Timestamp, TraceId, WorkerId,
+        CompartmentId, ContentHash, CorrelationId, DeliveryId, EventId, EvidenceRef, FencingToken,
+        Key, ScopeId, Serves, SourceId, Task, TaskId, Timestamp, TraceId, WorkerId,
     };
     use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
     use tod_core::verbs::Lease;
@@ -902,6 +909,135 @@ mod tests {
         row.holds.remove(0);
         row.settled = charge;
         let rule = "the unfenced settle replaces the first copy by its charge";
+        assert_eq!(spend().into_record(), Record::Spend(row), "{rule}");
+    }
+
+    struct WriteAheadOfGet {
+        inner: Arc<dyn RecordStore>,
+        armed: Mutex<Option<(Key, Transaction)>>,
+    }
+
+    impl RecordStore for WriteAheadOfGet {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            let armed = self.armed.lock().unwrap().take_if(|(at, _)| at == key);
+            if let Some((_, write)) = armed {
+                self.inner.commit(write).expect("the armed write commits");
+            }
+            self.inner.get(key)
+        }
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_with(entry, after, limit)
+        }
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
+        }
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_another_id_doubled_behind_its_opening_read() {
+        use tod_core::ports::record_store::{Expect, Record};
+        use tod_core::records::{Cost, Hold};
+
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let token = FencingToken::new(1).unwrap();
+        let task = Task {
+            lease_holder: Some(WorkerId::mint(at, 4).unwrap()),
+            lease_expires_at: Some(at),
+            fencing_token: token,
+            ..Task::new(id, Serves::Goal, scope, home, at)
+        };
+        let stocked = with_left_hold(id, &task);
+        let store = stocked.ports.record_store.clone();
+        let spend = || store.get(&Key::Spend(scope)).unwrap().expect("a spend row");
+        let put = |row: &tod_core::records::Spend, version| {
+            let expect = Expect::Version(version);
+            Transaction::new().put(Record::Spend(row.clone()), expect)
+        };
+        let single = spend();
+        let Record::Spend(mut row) = single.clone().into_record() else {
+            panic!("a spend row under a spend key");
+        };
+        let left = row.holds[0].correlation;
+        let other = CorrelationId::mint(at, 9).unwrap();
+        let once = Hold::new(other, Cost::from_billionths(1), at);
+        row.holds.push(once.clone());
+        store.commit(put(&row, single.version())).unwrap();
+        let opened = spend().version();
+        row.holds.push(once);
+        let anchor = Key::TraceEntry(super::recast(left.to_bytes(), TraceId::mint));
+        let between = Arc::new(WriteAheadOfGet {
+            inner: store.clone(),
+            armed: Mutex::new(Some((anchor, put(&row, opened)))),
+        });
+        let mut ports = stocked.ports.clone();
+        ports.record_store = between.clone();
+        let kernel = crate::Kernel::new(ports, stocked.worker);
+        let lease = Lease::new(id, token, at);
+        let answer = kernel.settle_left_holds(&lease, &task);
+        assert_eq!(answer, Err(crate::KernelError::Contended));
+        let rule = "the other id was doubled behind the pass's opening read of the row";
+        assert!(between.armed.lock().unwrap().is_none(), "{rule}");
+        let stands = (spend().version(), spend().into_record());
+        let rule = "the settle wrote nothing behind the write that doubled the other id";
+        assert_eq!(stands, (opened + 1, Record::Spend(row.clone())), "{rule}");
+        let charge = Cost::from_billionths(3);
+        kernel.settle_spend(scope, other, charge).unwrap();
+        row.holds.remove(1);
+        row.settled = charge;
+        let rule = "the unfenced settle replaces the first copy of the doubled id by its charge";
+        assert_eq!(spend().into_record(), Record::Spend(row.clone()), "{rule}");
+        assert_eq!(kernel.settle_left_holds(&lease, &task), Ok(()));
+        row.holds.remove(0);
+        let rule = "with each id once in the row the pass releases the left hold at nothing";
         assert_eq!(spend().into_record(), Record::Spend(row), "{rule}");
     }
 
