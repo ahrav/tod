@@ -27,11 +27,13 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
     let Some(arrival) = arrival(bytes) else {
         return refused();
     };
+    let order = endpoints.shown.appending();
     let appended = endpoints.producer.append(&source(), &arrival);
     endpoints
         .shown
         .append_failed
         .store(appended.is_err(), std::sync::atomic::Ordering::Relaxed);
+    drop(order);
     (endpoints.wake)();
     if let Err(error) = appended {
         return unappended(error.kind());

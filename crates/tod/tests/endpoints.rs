@@ -2393,4 +2393,38 @@ mod figures_of_a_pass {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn an_append_refused_behind_an_accepted_one_whose_worker_stands_in_its_wake_reads_unreadable() {
+        let case = Case::new("figures-append-order");
+        let (entered, standing) = mpsc::channel();
+        let (release, go) = mpsc::channel::<()>();
+        let first = Mutex::new(Some((entered, go)));
+        let wake: Wake = Arc::new(move || {
+            let first = first.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some((entered, go)) = first {
+                entered.send(()).expect("the case waits for the first wake");
+                go.recv_timeout(support::DEADLINE)
+                    .expect("the case releases the first worker");
+            }
+        });
+        let served = Served::new(&case, &StoreClock::at(START), wake);
+        let base = i64::try_from(START << 20).unwrap();
+        let accepted = post("/v1/intake", &event("mail", "one", "body"));
+        let refused = post("/v1/intake", &event("mail", "two", "body"));
+        let (at, client) = (served.address, Arc::clone(&served.client));
+        let first = std::thread::spawn(move || support::exchange(at, &client, &accepted));
+        standing
+            .recv_timeout(support::DEADLINE)
+            .expect("the first worker stands in its wake");
+        source_row(&served.layout, base + (1 << 20));
+        assert_eq!(served.exchange(&refused), support::UNAVAILABLE);
+        release.send(()).expect("the first worker waits");
+        assert_eq!(first.join().expect("the first post's answer"), ACCEPTED);
+        served.board.post(&served.stepper, &served.health);
+        let doc = support::document(&served.exchange(&get("/v1/health")));
+        assert_eq!(intake(&doc)["state"], "unreadable");
+        served.close();
+        case.finish();
+    }
 }

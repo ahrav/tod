@@ -227,6 +227,7 @@ impl HealthFile {
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
     pub(super) append_failed: Arc<AtomicBool>,
+    appending: Arc<std::sync::Mutex<()>>,
 }
 
 impl Shown {
@@ -235,7 +236,16 @@ impl Shown {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
             append_failed: Arc::default(),
+            appending: Arc::default(),
         }
+    }
+
+    /// The intake's handler holds the guard of `appending` from its `append` through its store of
+    /// `append_failed`, so the stores of `append_failed` follow the order in which the appends end.
+    pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.appending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn show(&self, document: HealthDocument) {
