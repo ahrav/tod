@@ -17,7 +17,8 @@ back, its new function `rewrite` does four things in this order:
 2. It runs `BEGIN IMMEDIATE` on the kept connection, which takes the engine's write lock under the connection's
    busy timeout.
 3. It reads those bytes through its descriptor in pieces of at most 1 MiB and writes each piece back at its own
-   offset, then syncs the log through the function that takes the open's other syncs. Where the reading counts
+   offset, then syncs the log through the function that takes the open's other syncs. The size of a piece is
+   the lesser of the length left and 1 MiB on every target. Where the reading counts
    frames, a read that meets the end of the file before the last counted frame refuses the open at "sync the
    spool's log" with code 0, ahead of the log's sync and of the checkpoint, so no frame is copied; where it
    counts none, a read that meets the end of the file ends the write there.

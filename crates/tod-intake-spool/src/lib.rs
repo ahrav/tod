@@ -1145,7 +1145,7 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let size = |left: u64| usize::try_from(left).map_or(1 << 20, |left| left.min(1 << 20));
+    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
     let (held, frames) = connection
         .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
