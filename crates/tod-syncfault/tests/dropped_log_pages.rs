@@ -1312,7 +1312,6 @@ fn the_service_opens_behind_a_kill_inside_its_failed_commit_beside_a_pause_that_
 }
 
 #[test]
-#[ignore = "fails on main at 364b0c92: the first-use step copies the first frame of a command that a kill ended and a frame the device never held"]
 fn the_service_opens_where_the_device_holds_the_first_frame_of_a_pause_behind_a_kill_inside_its_failed_commit()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
