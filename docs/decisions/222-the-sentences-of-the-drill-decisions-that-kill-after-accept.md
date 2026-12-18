@@ -26,10 +26,16 @@ From `221-the-command-drill-its-words-its-statuses-and-its-line.md`:
   the existing usage line in every other form; every line whose first word is none of `load`, `drill` and
   `drill-holder` goes to `cli::parse`. `cli::line` routes the line to one of four arms, and a line of the hidden
   word calls `drill::kill::hold`.
-- "The library function `drill::world::run(drill, seed, parent, recovery, out)` takes any `u64` seed as an
-  argument". In its place: the library function is `drill::world::run(drill, seed, parent, recovery, holder, out)`,
-  where `holder` is the path of the binary the drill starts as its holder; it still takes any `u64` seed as an
-  argument, and `drill::world::play`, `played` and `judge` take the same path.
+- "The library function `drill::world::run(drill, seed, parent, recovery, out, err)` takes any `u64` seed as an
+  argument". In its place: the library function is
+  `drill::world::run(drill, seed, parent, recovery, holder, out, err)`, where `holder` is the path of the binary
+  the drill starts as its holder; it still takes any `u64` seed as an argument, and `drill::world::play`, `played`
+  and `judge` take the same path. The two writers are #221's: `out` takes the drill's line and `err` takes the one
+  line `tod drill: DIRECTORY was not removed`. A `pass` is written and flushed after `World::remove` removed the
+  run directory's names, the marker `drill` of `kill-after-accept` among them; a failure of that removal reads
+  `invalid` and writes nothing to `err`. The removal of the outer directory, the one `load::within` made under
+  the parent, follows the flushed `pass`; where it fails, `run` writes that one line to `err` and answers `Ok`, so
+  the `pass` line and the status 0 stand.
 
 From `221-a-drill-s-directory-and-its-world.md`:
 
@@ -90,6 +96,12 @@ From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
   ends that drill's script before the successor and runs no end condition.
 - "A step is one act of the script: an append to the spool, a call of a kernel verb or a health reading." In its
   place: a step is one of those acts, or the holder's start, report and kill, which the drill observes as one step.
+
+From `221-the-drill-s-cases-remove-their-case-directory-whole.md`:
+
+- "and one case builds a service's root". In its place: three cases build a service's root by the shared fixture
+  `service_root`: the case of DR-1 and the hidden word's two, whose private `wired` calls the fixture and then
+  reads the registered cursor from the stores and the status `starting` from the health file.
 
 The drill's world and the unit fixtures of `crates/tod/src/drill/kill.rs` and `crates/tod/src/drill/world.rs`
 use `stores::Scratch::fresh`. A directory name includes the case name, process id, per-process serial number and
