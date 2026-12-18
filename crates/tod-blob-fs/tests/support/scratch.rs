@@ -33,6 +33,31 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// The engine files that can stand beside a database file: the log, its index and a rollback journal.
 const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
+/// An entry of `listing`: its name, its mode with the bits of its kind, its count of hard links, and the bytes
+/// of a regular file that has its owner's read bit.
+pub type Listed = (std::ffi::OsString, u32, u64, Option<Vec<u8>>);
+
+/// `listing` returns `dir` (named `.`) and its immediate entries in name order. For each symlink, `listing`
+/// records the link's own metadata.
+pub fn listing(dir: &Path) -> Vec<Listed> {
+    let listed = |name: std::ffi::OsString, path: &Path| {
+        let found = fs::symlink_metadata(path).expect("read an entry's metadata");
+        let readable = found.is_file() && found.mode() & 0o400 != 0;
+        let bytes = readable.then(|| fs::read(path).expect("read a file's bytes"));
+        (name, found.mode(), found.nlink(), bytes)
+    };
+    let mut all: Vec<Listed> = fs::read_dir(dir)
+        .expect("list a directory")
+        .map(|entry| {
+            let entry = entry.expect("read a directory's entry");
+            listed(entry.file_name(), &entry.path())
+        })
+        .collect();
+    all.push(listed(".".into(), dir));
+    all.sort();
+    all
+}
+
 pub struct Scratch {
     dir: PathBuf,
     identity: (u64, u64),

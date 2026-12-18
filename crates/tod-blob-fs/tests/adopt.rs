@@ -714,4 +714,78 @@ mod adopt {
         drop(store);
         dir.finish();
     }
+
+    #[test]
+    fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
+        use std::os::unix::fs::MetadataExt;
+        const LINKED: &str = "refuse a linked compartment's file";
+        const PAYLOAD: &[u8] = b"the adopted payload";
+        let rows = [
+            ("alias.db", false),
+            ("alias.db", true),
+            (".new-x.db", false),
+        ];
+        for (draw, (name, far)) in (300..).zip(rows) {
+            let at = compartment(draw);
+            let (dir, root) = stored(&format!("adopt_refuses_a_second_name_{draw}"), at, PAYLOAD);
+            let file = file_of(&root, at);
+            let outside = dir.owner_dir(dir.join("outside"));
+            let second = dir.made_file(if far {
+                outside.join(name)
+            } else {
+                root.join(name)
+            });
+            fs::hard_link(&file, &second).expect("link a second name");
+            let store = open(&root);
+            let before = (
+                crate::scratch::listing(&root),
+                crate::scratch::listing(&outside),
+            );
+            assert_eq!(
+                store.adopt(at, engine_open(&file)),
+                Err(OpenError::Unsupported { check: LINKED }),
+                "{name}, outside the root: {far}"
+            );
+            assert!(
+                (
+                    crate::scratch::listing(&root),
+                    crate::scratch::listing(&outside)
+                ) == before,
+                "{name}, outside the root: {far}: both listings as found"
+            );
+            fs::remove_file(&second).expect("remove the second name");
+            store
+                .adopt(at, engine_open(&file))
+                .expect("the file of one name is adopted");
+            assert_eq!(
+                store.get(at, &ContentHash::of(PAYLOAD)),
+                Ok(Some(PAYLOAD.to_vec()))
+            );
+            drop(store);
+            dir.finish();
+        }
+        let at = compartment(310);
+        let (dir, root) = stored("adopt_sweeps_a_builders_private_name", at, PAYLOAD);
+        let file = file_of(&root, at);
+        let leftover = dir.made_file(root.join(".new-12-34.db"));
+        fs::hard_link(&file, &leftover).expect("link a builder's leftover");
+        let store = open(&root);
+        store
+            .adopt(at, engine_open(&file))
+            .expect("adopt beside a leftover");
+        assert!(
+            fs::symlink_metadata(&leftover).is_err(),
+            "the leftover is gone"
+        );
+        assert_eq!(
+            fs::symlink_metadata(&file).expect("read the file").nlink(),
+            1
+        );
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Ok(Some(PAYLOAD.to_vec()))
+        );
+        drop(store);
+        dir.finish();
+    }
 }
