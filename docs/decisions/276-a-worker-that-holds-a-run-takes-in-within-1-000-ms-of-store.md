@@ -231,9 +231,11 @@ one take-in of at most one page a source and one relay, as a seeking pass makes 
 4. A park behind a take-in that settled the task's last open wait, where the park registers no open wait, is refused,
    and so is a park that leaves unlisted the completion of a wait it registers, which a take-in stored ahead of the
    registration; an open wait does not waive the park's other checks. A peer that ends on such a refusal leaves its
-   task to a claim only below the restart bound, as stated above. No case of ticket 276 plants it: landed cases hold
-   that a park with no open wait is refused, and a rule that would let such a park store `Pending` changes a landed
-   decision of #174.
+   task to a claim only below the restart bound, as stated above. A leg of case 2 plants it for a timeout: the run's
+   own wait falls due at a running pass more than 1,000 ms behind the last take-in, the pass's take-in settles it
+   `TimedOut` ahead of the relay, and the run's park behind it is refused as `IllegalTransition` and answered
+   invalid. Landed cases hold that a park with no open wait is refused, and a rule that would let such a park store
+   `Pending` changes a landed decision of #174.
 5. A cursor whose staleness bound lies under the time between two take-ins still reads stale for a live host, and
    nothing clears a stored alert's note: the note records an onset, and the operator's read prints no line for it once
    the condition has ended.
@@ -254,7 +256,13 @@ one take-in of at most one page a source and one relay, as a seeking pass makes 
    as they stand in this change. A later change can make the absence of an eligible completion a condition of the
    timeout that the worker's due walk offers, in seeking and running passes alike. `settle_wait` and the due walk share
    one settling plan, and a caller's own `settle_wait` that offers a timeout first still settles `TimedOut`, the rule
-   of first settlement that the sealed invariant case holds; that later change keeps it.
+   of first settlement that the sealed invariant case holds; that later change keeps it. The leg of case 2 named in
+   limit 4 is this limit's case: the take-in beside a run reaches the run's own waits.
+9. The merge of the default branch after ticket 288 showed the same reach in a landed case of that ticket,
+   `stored_call_with_no_live_instance_of_its_limit_is_cancelled`: its legs at a stored call's limit placed the run's
+   first pass more than 1,000 ms behind the claiming pass's take-in, so that pass timed the run's own job wait out
+   ahead of the relay. By the lead's ruling those legs now claim one millisecond short of the call's limit, and every
+   assertion of the case stands.
 
 **The cases.** Two cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the rule.
 `held_run_stores_a_delivery_within_its_take_in_bound` holds a run more than four times a cursor's staleness bound of
@@ -269,5 +277,7 @@ behind its one reading, the pass at it, a pass whose renewal the store refuses, 
 the deadline. The claiming pass and the run's first pass move the clock behind their one reading too, so a worker
 that kept a later reading misses the next bound. A second leg holds three waking passes, one behind an unknown submit
 at the bound, one behind a second unknown submit a millisecond short of the renewal, and one that renews, to no read
-of the cursor and no due walk, and the run's first pass behind them to the cursor's one commit. Case 1 also pushes a
+of the cursor and no due walk, and the run's first pass behind them to the cursor's one commit. A third leg holds a
+run's own wait due at a running pass behind the bound: that pass's take-in settles it `TimedOut` ahead of the relay,
+the relayed wake context holds it `TimedOut`, and the park behind it is refused. Case 1 also pushes a
 page and one more arrival during the run and holds the next take-in to that page and the one behind it to the tail.
