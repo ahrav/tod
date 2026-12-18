@@ -13,10 +13,10 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::cli::Command;
 use tod::operator::{self, Exit};
@@ -41,6 +41,7 @@ const TERM: u64 = LEASE_TERM_MS + 1;
 const TEST: &str = "child";
 const TOKEN: &str = "@tod-kill ";
 const FULL: &str = "full ";
+const REAL: &str = "real ";
 const HOST: &str = "host";
 const SENDER: &str = "sender ";
 const UP: &str = "up";
@@ -180,6 +181,7 @@ struct Tally {
     steps: AtomicUsize,
     finished: AtomicUsize,
     failed: AtomicUsize,
+    causes: Mutex<Vec<String>>,
 }
 
 fn tallied(tally: &Arc<Tally>) -> Stops {
@@ -194,8 +196,10 @@ fn tallied(tally: &Arc<Tally>) -> Stops {
                 PassKind::Ended(EndCause::Finished) => {
                     tally.finished.fetch_add(1, Ordering::SeqCst);
                 }
-                PassKind::Ended(_) => {
+                PassKind::Ended(cause) => {
                     tally.failed.fetch_add(1, Ordering::SeqCst);
+                    let mut causes = tally.causes.lock().unwrap_or_else(PoisonError::into_inner);
+                    causes.push(format!("{cause:?}"));
                 }
                 _ => {}
             }
@@ -289,7 +293,16 @@ impl Hosted {
             self.tally.finished.load(Ordering::SeqCst),
             self.tally.failed.load(Ordering::SeqCst),
         );
-        format!("{ended}; steps {steps}, finished {finished}, ended otherwise {failed}")
+        let causes = self
+            .tally
+            .causes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let causes = match causes.as_slice() {
+            [] => String::new(),
+            causes => format!(" ({})", causes.join(", ")),
+        };
+        format!("{ended}; steps {steps}, finished {finished}, ended otherwise {failed}{causes}")
     }
 }
 
@@ -332,6 +345,83 @@ fn real(pace: &Arc<Pace>) -> Wait {
         std::thread::sleep(Duration::from_millis(1));
         Woke::Again
     })
+}
+
+fn system_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    u64::try_from(since.expect("a time past the epoch").as_millis()).expect("a count of ms")
+}
+
+fn timed(clock: &StoreClock, limit: Duration) -> Wait {
+    let (clock, start) = (clock.clone(), Instant::now());
+    Box::new(move |_| {
+        std::thread::sleep(Duration::from_millis(5));
+        clock.advance(system_ms().saturating_sub(clock.now()));
+        if start.elapsed() >= limit {
+            Woke::Done
+        } else {
+            Woke::Again
+        }
+    })
+}
+
+fn real_child(spec: &str) {
+    let [free, count, threads, len, seconds] = numbers(spec);
+    let root = kill::dir();
+    let (clock, keys) = (StoreClock::at(system_ms()), support::keys());
+    let layout = Layout::new(&root).expect("the root resolves");
+    let pace = Arc::new(Pace::default());
+    let first = hosted(&root, &clock, keys.tls(), real(&pace));
+    assert!(first.up.is_some(), "the first host serves on its volume");
+    pace.park();
+    fill_volume_but(&root.join("fill"), free);
+    pace.release();
+    let sent = produce(&layout, "a", count, threads, len);
+    pace.over.store(true, Ordering::SeqCst);
+    kill::report(&format!("first host: {}; {}", first.end(), kinds(&sent)));
+    let (began, mut starts, mut spent) = (Instant::now(), 0, 0);
+    let mut ends: BTreeMap<String, usize> = BTreeMap::new();
+    while began.elapsed() < Duration::from_secs(seconds as u64) {
+        let _ = filled_but(&root.join(format!("fill-{starts}")), free);
+        let next = hosted(
+            &root,
+            &clock,
+            keys.tls(),
+            timed(&clock, Duration::from_secs(40)),
+        );
+        let ended = next.end();
+        starts += 1;
+        spent += usize::from(!ended.ends_with("ended otherwise 0"));
+        let (status, _) = ended.split_once("; steps ").expect("a start's line");
+        *ends.entry(status.to_owned()).or_default() += 1;
+    }
+    kill::report(&format!(
+        "starts while full: {starts} in {} s, a run ended with no step in {spent}; {ends:?}",
+        began.elapsed().as_secs()
+    ));
+    std::fs::remove_file(root.join("fill")).expect("the fill file is removed");
+    for start in 0..starts {
+        std::fs::remove_file(root.join(format!("fill-{start}"))).expect("a fill file is removed");
+    }
+    kill::report(&format!("freed: {}", seen(&layout, &clock, &sent)));
+    let again = resent(&layout, &sent, len);
+    let last = hosted(
+        &root,
+        &clock,
+        keys.tls(),
+        timed(&clock, Duration::from_secs(45)),
+    );
+    kill::report(&format!(
+        "sent again: {}; new start: {}; health {}",
+        answers(&again),
+        last.end(),
+        health_line(&layout)
+    ));
+    kill::report(&format!(
+        "at the end: {}; {}",
+        seen(&layout, &clock, &sent),
+        alerts(&layout, &root, &clock)
+    ));
 }
 
 fn made(clock: &StoreClock) -> Wait {
@@ -669,6 +759,9 @@ fn child() {
     if let Some(spec) = role.strip_prefix(FULL) {
         return full_child(spec);
     }
+    if let Some(spec) = role.strip_prefix(REAL) {
+        return real_child(spec);
+    }
     if role == HOST {
         return host_child();
     }
@@ -872,6 +965,24 @@ fn a_sweep_of_free_pages_under_senders() {
         let role = format!("{FULL}{free} {count} {threads} {len} {stuck}");
         for line in on_a_volume(&case, &format!("vol-{free}"), &role) {
             eprintln!("taken: full: free {free}: {line}");
+        }
+    }
+    case.finish();
+}
+
+#[test]
+#[ignore = "rows on the system's clock: TOD_TAKEN_REAL holds the first, the last and the step of the count \
+            of free pages, the count of arrivals, the count of sender threads, the payload's length and \
+            the seconds of starts while the volume is full"]
+fn a_volume_that_stays_full_on_the_systems_clock() {
+    let spec = std::env::var("TOD_TAKEN_REAL").expect("TOD_TAKEN_REAL is set");
+    let [first, last, step, count, threads, len, seconds] = numbers(&spec);
+    assert!(namespaces(), "{NAMESPACE}");
+    let case = Case::new("serve-taken-real");
+    for free in (first..=last).step_by(step) {
+        let role = format!("{REAL}{free} {count} {threads} {len} {seconds}");
+        for line in on_a_volume(&case, &format!("vol-{free}"), &role) {
+            eprintln!("taken: real: free {free}: {line}");
         }
     }
     case.finish();
