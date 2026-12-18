@@ -8913,21 +8913,25 @@ mod first_use {
         fn the_engines_locks_on_the_index_stand_through_the_first_use() {
             let rig = rig("the_engines_locks_on_the_index_stand", 167);
             let index = sidecar(&rig.path, "-shm");
-            let ahead = super::super::directory_sync::posix_locks(&index);
+            let sorted = |path: &Path| {
+                let mut locks = super::super::directory_sync::posix_locks(path);
+                locks.sort();
+                locks
+            };
+            let ahead = sorted(&index);
             let at_rollback = Arc::new(Mutex::new(Vec::new()));
             let (seen, named) = (Arc::clone(&at_rollback), index.clone());
             rig.armed("Rollback", move || {
-                *seen.lock().expect("lock the locks") =
-                    super::super::directory_sync::posix_locks(&named);
+                *seen.lock().expect("lock the locks") = sorted(&named);
             });
             assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
             assert_eq!(
                 *at_rollback.lock().expect("lock the locks"),
-                ["WRITE 120 120", "READ 124 124", "READ 128 128"],
+                ["READ 124 124", "READ 128 128", "WRITE 120 120"],
                 "at the step's ROLLBACK the connection holds the write lock and two read locks"
             );
             assert_eq!(
-                super::super::directory_sync::posix_locks(&index),
+                sorted(&index),
                 ahead,
                 "behind the first use the process holds the locks it held ahead of it"
             );
