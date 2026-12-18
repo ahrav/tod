@@ -10526,6 +10526,33 @@ fn the_repair_leaves_a_named_pipe_at_a_masked_mode() {
 }
 
 #[test]
+fn the_repair_makes_one_read_of_an_index_at_0600_or_with_bytes_and_changes_nothing() {
+    for (row, length, bits) in [
+        ("an index of one byte at 0644", 1, 0o644),
+        ("an empty index at 0600", 0, 0o600),
+    ] {
+        let mut case = case("index-left");
+        let index = case.file(case.path().join("spool.db-shm"));
+        File::create_new(&index).expect("make an empty index");
+        set_len(&index, length);
+        set_mode(&index, bits);
+        let planted = observed(&index).expect("the planted index");
+        assert_eq!((planted.2, planted.3), (length, bits), "{row}");
+        PASS_METADATA.set(1);
+        FAIL_METADATA.set(Some(index.clone()));
+        assert_eq!(super::owner_only(&index), Ok(()), "{row}");
+        let unfired = FAIL_METADATA.take();
+        assert_eq!(
+            (PASS_METADATA.get(), unfired.as_deref()),
+            (0, Some(index.as_path())),
+            "{row}: one read of the index, and the failure armed for a second stays armed"
+        );
+        assert_eq!(observed(&index), Some(planted), "{row}: the same index");
+        case.remove();
+    }
+}
+
+#[test]
 fn a_failed_read_of_the_repair_leaves_the_index_s_mode() {
     for passed in [0, 1] {
         let mut case = case("index-read-fails");

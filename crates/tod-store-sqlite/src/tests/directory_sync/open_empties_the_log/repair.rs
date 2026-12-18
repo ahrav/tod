@@ -117,6 +117,44 @@ fn open_sets_0600_on_an_empty_index_at_a_masked_mode_and_every_record_reads() {
 }
 
 #[test]
+fn open_changes_nothing_of_an_empty_index_at_0600_ahead_of_the_engine() {
+    let dir = planted("empty-index-at-0600", 0o600);
+    let at = index(&dir);
+    let planted = fs::symlink_metadata(&at).expect("read the planted index");
+    let seen = Cell::new(None);
+    let opened = SqliteStore::enter(
+        &dir,
+        clock(),
+        &|path: &Path| {
+            let found = fs::symlink_metadata(&at).expect("read the index");
+            seen.set(Some((
+                file_of(&found),
+                found.len(),
+                found.permissions().mode() & 0o777,
+                (found.ctime(), found.ctime_nsec()),
+            )));
+            File::open(path)
+        },
+        &File::sync_all,
+    );
+    let store = opened.expect("open beside an empty index at 0600");
+    assert_eq!(
+        seen.get(),
+        Some((
+            file_of(&planted),
+            0,
+            0o600,
+            (planted.ctime(), planted.ctime_nsec())
+        )),
+        "the index ahead of the engine: its file, length, mode and time of change"
+    );
+    assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    store.commit(put(3)).expect("one more commit");
+    drop(store);
+    remove(&dir);
+}
+
+#[test]
 fn open_sets_0600_on_an_empty_index_beside_no_log_or_an_empty_log_and_the_handle_writes() {
     for log_stands in [false, true] {
         for bits in [0o400, 0o200, 0o000] {
