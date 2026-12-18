@@ -181,9 +181,13 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    shows. Where a namespace maps this process's user to the number of
    the overflow user and leaves the file's owner unmapped, the two read alike as well, and the check passes a file
    of another owner.
-8. The repair's change of mode is a change by path, which follows a symbolic link that stands at the log's name
-   after the second read. The caller keeps the directory and its entries as they are for the span of the call, as
-   for limit 2, and no other writer of the spool's directory stands beside an open.
+8. Each of the two changes of a log's mode, the repair's and the undo's, is a change by path behind a read by
+   name: the repair's behind its second read, the undo's behind its one read. Between that read and the change
+   the name can come to hold another file, and the change follows a symbolic link that stands there. The undo's
+   conditions (the same empty file of one name and of this process's user, at 0600) are what its read observed
+   and no guarantee at the instant of the change, as the repair's are. The caller keeps the directory and its
+   entries as they are for the span of the call, as for limit 2, and keeps the directory closed to other
+   writers: no other writer of the spool's directory stands beside an open.
 9. An opener at effective user 0. The engine's open of a log by a process at effective user 0, where the low nine
    bits of the mode of `spool.db` are not 0, and its first attachment of an index in a process, try to set that
    file's owner and group to those of `spool.db`, also in an open that the check then refuses, and the engine
@@ -192,10 +196,10 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    process's user alone; for an index it can change the owner too. An opener whose credentials override the mode
    bits, as effective user 0 usually does, is not bound by them, so the engine's answers for a log's mode that
    limit 3 and the paragraph on the log's owner bits give are those of an opener that the mode bits bind; the
-   spool's refusal of a log that holds bytes without an owner's bit holds for every opener. For such an opener the
-   engine sets the owner and group of the log it opens to those of `spool.db` at every open, on a refused schema
-   as on a passed one; the entries' read judges the owner's read bit and write bit of a log's mode alone and admits
-   a log whose mode holds a set-id or sticky bit, so an admitted log can lose a set-id bit by that change.
+   spool's refusal of a log that holds bytes without an owner's bit holds for every opener. For an opener at
+   effective user 0 the entries' read is no bar to that attempt: it judges the owner's read bit and write bit of a
+   log's mode alone and admits a log whose mode holds a set-id or sticky bit, and the engine's change of the owner
+   and group, where it is made and succeeds, can clear a set-id bit of such a log.
 
 **The cases.** Sixteen unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
 starts its own test binary once as a driver, which runs that case alone and makes every further launch, so that
@@ -211,10 +215,16 @@ links differ from the values that the parent hands it and its user map is not th
 bound files and compares all five spool directories immediately before and after each refusal by `open` or
 `sound`, while the bindings are visible. It compares entry names, modes (including kinds), inode numbers,
 link counts, lengths and every regular file's bytes. The parent separately compares the underlying entries
-around the driver's run. The `/etc/passwd` and `/proc/version` fixtures are required for the arms inside those
-namespaces; the arm of the owner judged ahead of the log's mode needs the third file to bind, and where the host
-does not bind it the case runs the other arms and fails unless `TOD_P2_WAIVED_ARMS` lists `other-owner`.
-If the host gives no such namespace, either required source cannot bind or lacks the required metadata,
+around the driver's run. The driver's probe binds each source over a file of the case and reads the bound file
+there, as the user that the child runs as in those namespaces, so a source that binds and refuses that read
+counts as one that does not bind. The child prints one line once it has judged the third log, and the driver
+requires that line where its probe bound the third file and no such line where it did not.
+The `/etc/passwd` and `/proc/version` fixtures are required for the arms inside those
+namespaces; the arm of the owner judged ahead of the log's mode needs the third file to bind and to read there,
+and where the host does not give that the case runs the other arms and fails unless `TOD_P2_WAIVED_ARMS` lists
+`other-owner`.
+If the host gives no such namespace, either required source cannot bind, refuses the probe's read or lacks the
+required metadata,
 or the case runs as the host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
 `TOD_P2_WAIVED_ARMS` lists `other-owner`; with the key it writes `passed over: <arm>` to standard error and runs
 its controls. The driver also starts the test binary through `unshare --user` for two rows of the repair: the
@@ -226,8 +236,10 @@ sets 0600. Where the host starts no such child or refuses the write of the map, 
 `TOD_P2_WAIVED_ARMS` lists `other-owner`.
 Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
 gives them, and `the_size_check_runs_in_no_view_of_the_spool_file` stores its view through a connection of its own
-while the handle lives, since an open now refuses a file with an extra view, and keeps every assertion. Its old
-fixture, that view stored in a closed spool's file ahead of `open`, is the first change of the schema case, which
+while the handle lives, since an open now refuses a file with an extra view, and keeps every assertion. An
+eleventh, `an_owed_step_without_the_directory_handle_refuses_the_open`, passes `admit` its absent directory
+handle by reference and keeps every assertion. The old fixture of the size check's case, that view stored in a
+closed spool's file ahead of `open`, is the first change of the schema case, which
 expects `OpenError::Schema` for it. The same case expects `OpenError::Schema` when `delivery.position` is nullable
 at open. `a_delivery_without_a_position_is_damage_in_every_call` opens six handles before it makes `position`
 nullable and inserts a delivery with a NULL position. Each call reports damage and closes its handle. The case
