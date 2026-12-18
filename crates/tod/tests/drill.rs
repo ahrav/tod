@@ -1,3 +1,5 @@
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
 #[path = "service/case.rs"]
 mod support;
 #[path = "service/watch.rs"]
@@ -514,6 +516,61 @@ mod dr_4_one_line_and_status {
                 "the replay's directory is gone"
             );
             case.finish();
+        }
+    }
+
+    fn without_comments(text: &str) -> String {
+        let lines = text.lines();
+        let kept: Vec<&str> = lines
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect();
+        kept.join("\n")
+    }
+
+    /// The `fnseed(` count catches a second `seed` in a nested module even when the expected clock call still
+    /// matches.
+    fn host_seeded(text: &str) -> bool {
+        let kept: String = without_comments(text).split_whitespace().collect();
+        let seed = "pubfnseed()->u64{seed_at(std::time::SystemTime::now())}";
+        kept.matches(seed).count() == 1 && kept.matches("fnseed(").count() == 1
+    }
+
+    fn drill_arm(text: &str) -> bool {
+        parent_arms::two_arms(&without_comments(text))
+    }
+
+    #[test]
+    fn seed_reads_the_hosts_clock_and_the_drills_arm_of_main_passes_it() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let module = fs::read_to_string(src.join("drill/mod.rs")).expect("the drill module");
+        assert!(
+            host_seeded(&module),
+            "seed() hands SystemTime::now() to seed_at"
+        );
+        let reading = "seed_at(std::time::SystemTime::now())";
+        let refused = [
+            module.replacen(reading, "seed_at(std::time::UNIX_EPOCH)", 1),
+            module.replacen(reading, "7", 1),
+            module.replacen(reading, "seed_at(started())", 1),
+            format!("{module}\nmod fixed {{\n    pub fn seed() -> u64 {{\n        7\n    }}\n}}\n"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, &module);
+            assert!(!host_seeded(planted), "{planted}");
+        }
+        let main = fs::read_to_string(src.join("main.rs")).expect("the binary's source");
+        assert!(drill_arm(&main), "the drill's arm passes drill::seed()");
+        parent_arms::check_relocations(&main, drill_arm);
+        let passed = "drill::seed(),";
+        assert_eq!(main.matches(passed).count(), 1, "one seed argument");
+        let refused = [
+            main.replacen(passed, "7,", 1),
+            main.replacen(passed, "drill::SEED_BOUND,", 1),
+            main.replacen(passed, "u64::from(std::process::id()),", 1),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, &main);
+            assert!(!drill_arm(planted), "{planted}");
         }
     }
 
