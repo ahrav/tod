@@ -6,9 +6,11 @@ names, and the rest of that file stands.
 
 "`Listener::new(key, chain, gate)` ... answers `ListenerError::Chain` where ..., and `ListenerError::Key` for every
 other refusal": from this change it answers `ListenerError::Anchor` where the TLS library builds no client
-verifier over a wired gate's trust anchor, and `ListenerError::Key` for every other refusal. `Gate::anchored`
-answers `ListenerError::Anchor` where the bundle is longer than `ANCHOR_BYTES`, the PEM parser refuses the bundle,
-the bundle holds no certificate, or the TLS library refuses one of its certificates as a trust anchor.
+verifier over a wired gate's trust anchor or that verifier rules out every certificate of the anchor as a
+client's leaf, `ListenerError::Chain` also for a chain that the two checks below refuse, and `ListenerError::Key`
+for every other refusal. `Gate::anchored` answers `ListenerError::Anchor` where the bundle is longer than
+`ANCHOR_BYTES`, the PEM parser refuses the bundle, the bundle holds no certificate, or the TLS library refuses one
+of its certificates as a trust anchor.
 
 The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
 base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the

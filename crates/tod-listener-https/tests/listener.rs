@@ -4386,6 +4386,10 @@ mod gt_5_admission_through_the_anchor {
             format!("{}{}", anchor.pem, second.pem),
             format!("{}\n{}", anchor.pem, second.pem),
             format!("front one\n{}front two\n{}", anchor.pem, second.pem),
+            format!(
+                "-----BEGIN NOTE-----\nfront one\n-----END NOTE-----\n{}",
+                anchor.pem
+            ),
         ];
         for bundle in held {
             let gate = Gate::anchored(&bundle);
