@@ -27,6 +27,7 @@ use crate::{CUTS, HostEnd, LIMIT_MS, Shape, TIMED, fed, goals, lines_of, new_run
 const SITES: &str = "entry-sites.log";
 const APPENDED: &str = "appended.log";
 const FED: &str = "feed.done";
+const OPERATOR: &str = "operator.log";
 const FEED_MS: &str = "TOD_WHOLE_ENTRY_FEED_MS";
 const LATER: usize = 4;
 
@@ -276,6 +277,37 @@ enum Cut {
     None,
     Site(u64),
     After(Duration, bool),
+    Pause(Duration, bool),
+}
+
+fn operator(root: &Path, word: &str) -> bool {
+    let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+        .arg(word)
+        .arg(layout(root).data())
+        .output()
+        .expect("the operator's binary runs");
+    let line = format!(
+        "tod {word}: status {:?} out {:?} err {:?}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).trim(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(OPERATOR))
+        .expect("the operator's log opens");
+    writeln!(log, "{line}").expect("the operator's log takes a line");
+    output.status.success()
+}
+
+fn resume(root: &Path) {
+    for _ in 0..5 {
+        if operator(root, "resume") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn host(root: &Path, shape: Shape, cut: Cut, tag: &str) -> HostEnd {
@@ -315,6 +347,17 @@ fn host(root: &Path, shape: Shape, cut: Cut, tag: &str) -> HostEnd {
                 let _ = child.kill();
             }
         }
+        Cut::Pause(delay, kill) => {
+            std::thread::sleep(delay);
+            operator(root, "pause");
+            if kill {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = child.kill();
+            } else {
+                std::thread::sleep(Duration::from_millis(300));
+                resume(root);
+            }
+        }
     }
     let status = child.wait().expect("the entry is collected");
     HostEnd {
@@ -341,6 +384,13 @@ fn cut_root(run: &Path, shape: Shape, name: &str, label: String, cut: Cut) -> Ou
             role(&root, "entry-feed", shape).stderr(err).status()
         });
         let mut ends = vec![host(&root, shape, cut, "first")];
+        if matches!(cut, Cut::Pause(_, true)) {
+            let root = &root;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                resume(root);
+            });
+        }
         let cut_short = !matches!(cut, Cut::None);
         for nth in 0..LATER {
             let last = ends.last().expect("a host ran");
@@ -358,10 +408,17 @@ fn cut_root(run: &Path, shape: Shape, name: &str, label: String, cut: Cut) -> Ou
         .output()
         .expect("the report role runs");
     let text = String::from_utf8_lossy(&lines.stdout).into_owned();
-    let (notes, judged): (Vec<String>, Vec<String>) = text
+    let (mut notes, judged): (Vec<String>, Vec<String>) = text
         .lines()
         .map(str::to_owned)
         .partition(|line| line.starts_with('~'));
+    let commands = lines_of(&root.join(OPERATOR));
+    let refused = commands.iter().filter(|line| !line.contains("status Some(0)"));
+    notes.push(format!(
+        "~ operator lines={} refused={}",
+        commands.len(),
+        refused.count()
+    ));
     let expected = settled();
     let mut differing: Vec<String> = judged
         .iter()
@@ -418,6 +475,14 @@ pub fn sweep() {
                     let delay = took * 2 * nth / timed.max(1);
                     let label = format!("{kind} {} us", delay.as_micros());
                     let cut = Cut::After(delay, kind == "term");
+                    cuts.push((format!("{kind}-{nth:03}"), label, cut));
+                }
+            }
+            "pause" | "pause-kill" => {
+                for nth in 0..timed {
+                    let delay = took * 2 * nth / timed.max(1);
+                    let label = format!("{kind} {} us", delay.as_micros());
+                    let cut = Cut::Pause(delay, kind == "pause-kill");
                     cuts.push((format!("{kind}-{nth:03}"), label, cut));
                 }
             }
