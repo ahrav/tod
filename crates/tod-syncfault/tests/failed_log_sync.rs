@@ -579,8 +579,7 @@ scenario!(
     inside_the_copy,
     "spool-closer",
     "b7",
-    Rest,
-    #[ignore = "fails on main at 7ba25e41: the first-use step copies a log that the device never received"]
+    Rest
 );
 scenario!(
     blob_store_keeps_its_puts_inside_the_next_handles_copy,
