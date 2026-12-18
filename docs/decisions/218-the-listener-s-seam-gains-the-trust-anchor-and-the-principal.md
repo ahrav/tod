@@ -19,6 +19,11 @@ block's label and its `-----END ` line as that reader does, so text outside bloc
 label pass as before. The key's text stays with the reader alone: the TLS library takes a key only where it and
 the leaf's public key are one key pair.
 
+`Listener::new` answers `ListenerError::Chain` ahead of any parse where the chain's text is longer than
+`CHAIN_BYTES`, 16 KiB. The service's entry reads the chain through the reader of referenced values, whose bound
+is the same 16 KiB, so a direct caller of the listener has the bound that the entry has. The figure is a working
+figure of the listener, as `ANCHOR_BYTES` is.
+
 "A handler is called with the gate's `Admission`, which shows the action and the declared length": from this
 change the admission also shows the principal's one value, `Admission::principal`, which no handler reads in this
 increment.

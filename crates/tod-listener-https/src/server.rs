@@ -33,6 +33,9 @@ pub const ANSWER: Duration = Duration::from_secs(40);
 /// sleeps `PAUSE` before its next `accept`, which limits retries while the descriptor table is full.
 pub const PAUSE: Duration = Duration::from_millis(100);
 
+/// The greatest length in bytes of the chain's PEM text.
+pub const CHAIN_BYTES: usize = 16 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
     Ok,
@@ -131,7 +134,7 @@ impl Listener {
     /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
     /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
-        if crate::gate::nested(chain) {
+        if chain.len() > CHAIN_BYTES || crate::gate::nested(chain) {
             return Err(ListenerError::Chain);
         }
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();

@@ -15,9 +15,9 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError,
-    Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER, Refusals, Refused,
-    Serving, Transport, WORKERS, WorkerClock,
+    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Gate, HEAD, Handler,
+    HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
+    Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1127,6 +1127,7 @@ mod ep_14_no_request_text_and_no_key {
         ];
         assert_eq!(block("body"), framed.concat());
         let decoded = base64(format!("{MARKER}\r\n").as_bytes());
+        let over = format!("{chain}{}", "\n".repeat(CHAIN_BYTES + 1 - chain.len()));
         vec![
             (other.to_owned(), chain.clone(), ListenerError::Key),
             (planted.to_owned(), chain.clone(), ListenerError::Key),
@@ -1148,6 +1149,7 @@ mod ep_14_no_request_text_and_no_key {
                 ListenerError::Chain,
             ),
             (key.clone(), restarted(&chain, "\r"), ListenerError::Chain),
+            (key.clone(), over, ListenerError::Chain),
             (key, format!("{chain}{JUNK}"), ListenerError::Chain),
         ]
     }
@@ -1161,6 +1163,12 @@ mod ep_14_no_request_text_and_no_key {
         let mut searched = needles(&keys.key);
         searched.extend(needles(&other));
         assert!(Listener::new(&keys.key, &keys.chain, Gate::unwired()).is_ok());
+        assert_eq!(CHAIN_BYTES, 16_384);
+        let at = "\n".repeat(CHAIN_BYTES - keys.chain.len()) + &keys.chain;
+        assert!(
+            Listener::new(&keys.key, &at, Gate::unwired()).is_ok(),
+            "the control: a chain at the bound"
+        );
         let rows = refusals(&keys, &other, &planted_key);
         let count = rows.len();
         for (key, chain, expected) in rows {
