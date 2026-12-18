@@ -1054,7 +1054,8 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let answer = ctx.call(finishing(), Some(&lease), |_| {
             Err::<(), _>(KernelError::Unavailable)
         });
-        let held = [Stage::Protected, Stage::Size, Stage::Denied].map(|stage| ctx.window(stage));
+        let held =
+            [Stage::Protected, Stage::Size, Stage::Denied].map(|stage| pair(&ctx.window(stage)));
         *hold(&sink, "the window") = Some(held);
         Some(taken(answer))
     });
@@ -1063,6 +1064,68 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     let _ = run(bare, CASE, 0, Oracle::On);
     let short = window(true, false);
     assert_eq!(*hold(&unlinked, "the window"), Some([None, short, None]));
+}
+
+/// The first post-commit read sets the `fresh` cut; the repeated read leaves the cut there.
+#[test]
+fn the_window_of_a_refusal_is_cut_at_the_last_new_read_of_its_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{ClaimState, Key};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        calls += 1;
+        if calls > 2 {
+            return None;
+        }
+        let judged = ctx.world().judged().expect("a fixture with links");
+        let key = Key::Claim(judged.last[0]);
+        let store = Arc::clone(ctx.store());
+        let again = calls == 1;
+        let answer = ctx.call(finishing(), Some(&lease), |_| {
+            let read = store.get(&key).expect("a read").expect("the result");
+            let Record::Claim(mut held) = read.record().clone() else {
+                panic!("a claim row");
+            };
+            held.state = match held.state {
+                ClaimState::Disputed => ClaimState::Verified,
+                _ => ClaimState::Disputed,
+            };
+            let expect = Expect::Version(read.version());
+            let put = Transaction::new().put(Record::Claim(held), expect);
+            store.commit(put).expect("the move");
+            store.get(&key).expect("a read");
+            if again {
+                store.get(&key).expect("a read");
+            }
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        hold(&sink, "the windows").push(ctx.window(Stage::Protected));
+        Some(taken(answer))
+    });
+    let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
+    linked.profile.drawn_crashes = false;
+    linked.fixture.links = 1;
+    let report = run(linked, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let disputed = Window {
+        passed: true,
+        refused: true,
+        fresh: at(true, true),
+        ahead: at(true, false),
+    };
+    let verified = Window {
+        passed: true,
+        refused: true,
+        fresh: at(false, false),
+        ahead: at(true, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(windows, [Some(disputed), Some(verified)], "{text}");
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

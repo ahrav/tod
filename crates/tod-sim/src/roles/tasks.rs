@@ -24,8 +24,8 @@ use crate::report::{Failure, FailureId, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
-    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    cut, step_verb, windowed,
+    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
+    finish, step_verb, windowed,
 };
 use crate::slot::{Attempt, Phase, SlotContext};
 

@@ -85,7 +85,6 @@ struct Flight {
     /// order, including repeats.
     reads: Option<Vec<Reading>>,
     finish: bool,
-    last_new: usize,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -2096,7 +2095,7 @@ impl Engine for Run {
             }
         );
         let bulk = matches!(verb, Verb::CommitStep { then, destinations, .. }
-            if *then != StepEnd::Finish && destinations.len() >= TRANSACTION_BOUND);
+            if *then != StepEnd::Finish && destinations.len() + 2 > TRANSACTION_BOUND);
         let windowed = finish || bulk || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
         let judged = self.world.judged().is_some();
         let finish = finish && judged && self.oracle == Oracle::On;
@@ -2133,7 +2132,6 @@ impl Engine for Run {
             completion_pending,
             reads,
             finish,
-            last_new: 0,
         };
         core.flights.insert(slot, flight);
     }
@@ -2141,28 +2139,22 @@ impl Engine for Run {
     fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
         let mut core = self.core();
         let core = &mut *core;
-        let Some(flight) = core.flights.get_mut(&slot) else {
-            return;
-        };
-        let Some(reads) = flight.reads.as_mut() else {
+        let Some(reads) = core.flights.get_mut(&slot).and_then(|f| f.reads.as_mut()) else {
             return;
         };
         let reading = read();
-        let first = reads.iter().position(|earlier| *earlier == reading);
-        if first.is_none() {
-            flight.last_new = reads.len();
-        }
+        let new = !reads.contains(&reading);
         reads.push(reading);
         for held in core.windows.get_mut(&slot).into_iter().flatten() {
             held.window.ahead = held.window.fresh;
-            if first.is_none() {
-                held.window.fresh = Cut {
-                    held: held.last,
-                    repeated: false,
-                };
-            } else if first == Some(flight.last_new) {
-                held.window.fresh.repeated = true;
-            }
+            held.window.fresh = Cut {
+                held: if new {
+                    held.last
+                } else {
+                    held.window.fresh.held
+                },
+                repeated: !new,
+            };
         }
     }
 

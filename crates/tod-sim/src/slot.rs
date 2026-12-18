@@ -653,7 +653,7 @@ pub fn grounds(
                 ..
             },
             Some(lease),
-        ) if *then != StepEnd::Finish && destinations.len() >= TRANSACTION_BOUND => {
+        ) if *then != StepEnd::Finish && destinations.len() + 2 > TRANSACTION_BOUND => {
             let park = *then == StepEnd::Park && waits.is_empty();
             let task = lease.task;
             grounds.push(Ground::Step { task, park });
