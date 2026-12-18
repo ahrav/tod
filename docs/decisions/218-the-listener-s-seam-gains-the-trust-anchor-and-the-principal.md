@@ -31,6 +31,17 @@ clock that its caller passes, as `Bound::serve_on` does for the workers. A readi
 `ListenerError::Anchor`: the library takes its time as a count of seconds from 1970, and the start converts the
 reading with that refusal in the place of the panic of the library's own clock call.
 
+The library is `rustls` 0.23.49 over `rustls-webpki` 0.103.17. It folds `CaUsedAsEndEntity` into
+`CertificateError::Other` beside the path's `NameConstraintViolation` and exports no name for the wrapped
+value's type, so the gate reads that answer by its text. The two authority rows of the listener's case
+`a_bundle_with_no_certificate_that_can_be_a_clients_leaf_wires_no_listener` are the guard: a change of the
+library's text turns them red. Two more values fold an answer of the certificate's own fields with an answer of
+the path, and each admits the start: `CertificateError::BadEncoding`, which holds a DER fault of the
+certificate's validity, basic constraints or extended key usage beside a DER fault of an anchor's name
+constraints, and `Other` with any other text, which holds an empty extended key usage extension and the
+parser's refusals of the certificate beside the faults of a name constraint. The handshake's verifier refuses
+such a certificate at each handshake as before.
+
 The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
 base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the
 listener's crate, `nested`, reads the text ahead of that reader: the bundle in `Gate::anchored`, where it answers
