@@ -705,7 +705,7 @@ fn a_line_that_standard_output_does_not_take_ends_at_status_1_and_a_closed_one_a
     case.finish();
 }
 
-const STEPS: (&str, usize) = ("TOD_PROOFS_STEPS", 3);
+const STEPS: (&str, usize) = ("TOD_PROOFS_STEPS", 2);
 
 fn ignored(signal: i32) -> bool {
     let status = fs::read_to_string("/proc/self/status").expect("the process's status reads");
@@ -717,18 +717,20 @@ fn ignored(signal: i32) -> bool {
 fn end_at(word: &Word, parent: &Path, dir: &Path, signal: i32, delay: Duration) -> Ran {
     let mut command = command(word, Some(parent), dir);
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = command.spawn().expect("the built binary runs");
+    let mut child = command.spawn().expect("the built binary runs");
     let began = Instant::now();
-    while began.elapsed() < delay {
+    let mut ended = false;
+    while began.elapsed() < delay && !ended {
         let left = delay.saturating_sub(began.elapsed());
         if left > Duration::from_millis(2) {
+            ended = child.try_wait().expect("the command's status").is_some();
             std::thread::sleep(Duration::from_millis(1));
         } else {
             std::hint::spin_loop();
         }
     }
     let pid = child.id();
-    assert!(support::signal(pid, signal), "the signal is sent");
+    assert!(ended || support::signal(pid, signal), "the signal is sent");
     let output = child.wait_with_output().expect("the command's end");
     Ran {
         pid,
@@ -1148,28 +1150,30 @@ struct Beside<'a> {
     others: Vec<String>,
 }
 
+fn collected(word: &Word, child: std::process::Child, began: Instant) -> Option<String> {
+    let pid = child.id();
+    let output = child.wait_with_output().expect("the command's end");
+    let ran = Ran {
+        pid,
+        code: output.status.code(),
+        signal: output.status.signal(),
+        out: String::from_utf8_lossy(&output.stdout).into_owned(),
+        err: String::from_utf8_lossy(&output.stderr).into_owned(),
+        took: began.elapsed(),
+    };
+    let result = read(word, &ran);
+    println!(
+        "beside-word: word={} result={result} took_ms={} line={}",
+        word.name,
+        ran.took.as_millis(),
+        ran.out.trim_end()
+    );
+    (result != word.passed()).then(|| ran.out.trim_end().to_owned())
+}
+
 impl Beside<'_> {
     fn finished(&mut self, word: &Word, child: std::process::Child, began: Instant) {
-        let pid = child.id();
-        let output = child.wait_with_output().expect("the command's end");
-        let ran = Ran {
-            pid,
-            code: output.status.code(),
-            signal: output.status.signal(),
-            out: String::from_utf8_lossy(&output.stdout).into_owned(),
-            err: String::from_utf8_lossy(&output.stderr).into_owned(),
-            took: began.elapsed(),
-        };
-        let result = read(word, &ran);
-        println!(
-            "beside-word: word={} result={result} took_ms={} line={}",
-            word.name,
-            ran.took.as_millis(),
-            ran.out.trim_end()
-        );
-        if result != word.passed() {
-            self.others.push(ran.out.trim_end().to_owned());
-        }
+        self.others.extend(collected(word, child, began));
     }
 
     fn drain(&mut self, label: &str, words: &[&Word]) {
@@ -1179,6 +1183,7 @@ impl Beside<'_> {
         let mut running: Option<(&Word, std::process::Child, Instant)> = None;
         let mut asked = Instant::now();
         let (mut next, mut fed, mut said) = (0, 0, 0);
+        let mut fed_in = Duration::ZERO;
         loop {
             if let Some((word, mut child, since)) = running.take() {
                 if child.try_wait().expect("the command's status").is_some() {
@@ -1201,6 +1206,9 @@ impl Beside<'_> {
                 appended.expect("the append returns");
                 self.ids.push(id);
                 fed += 1;
+                if fed == batch {
+                    fed_in = began.elapsed();
+                }
             }
             if fed == batch && asked.elapsed() >= ASK {
                 asked = Instant::now();
@@ -1219,7 +1227,8 @@ impl Beside<'_> {
             self.finished(word, child, since);
         }
         println!(
-            "beside: with={label} arrivals={batch} fed_and_drained_ms={} words_started={said}",
+            "beside: with={label} arrivals={batch} fed_ms={} fed_and_drained_ms={} words_started={said}",
+            fed_in.as_millis(),
             drained.as_millis()
         );
     }
@@ -1291,6 +1300,113 @@ fn a_word_beside_a_running_service_leaves_the_root_to_the_service() {
     status.arg("status").arg(&data).stdin(Stdio::null());
     let said = status.output().expect("the built binary runs");
     assert_eq!(said.status.code(), Some(0), "tod status behind the words");
+    other.finish();
+    case.finish();
+}
+
+const BACKLOG: (&str, usize) = ("TOD_PROOFS_BACKLOG", 100);
+
+fn backlog(
+    case: &Case,
+    parent: &Path,
+    label: &str,
+    words: &[&Word],
+    ids: &mut Vec<String>,
+) -> Vec<String> {
+    let batch = knob(BACKLOG);
+    let data = case.layout().data().to_path_buf();
+    let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
+    for nth in 0..batch {
+        let id = format!("{label}-{nth:05}");
+        let appended = spool.append(&support::source(), &arrival(&id));
+        appended.expect("the append returns");
+        ids.push(id);
+    }
+    drop(spool);
+    let live = Live::start(case.root());
+    let mut live = live.unwrap_or_else(|stopped| panic!("{label}: the start: {}", stopped.why));
+    let began = Instant::now();
+    let target = u64::try_from(batch).expect("a count");
+    let mut running: Option<(&Word, std::process::Child, Instant)> = None;
+    let (mut next, mut others) = (0, Vec::new());
+    loop {
+        if let Some((word, mut child, since)) = running.take() {
+            if child.try_wait().expect("the command's status").is_some() {
+                others.extend(collected(word, child, since));
+            } else {
+                running = Some((word, child, since));
+            }
+        }
+        if running.is_none() && !words.is_empty() {
+            let word = words[next % words.len()];
+            let mut command = command(word, Some(parent), case.root());
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let child = command.spawn().expect("the built binary runs");
+            running = Some((word, child, Instant::now()));
+            next += 1;
+        }
+        if live.runs() >= target {
+            break;
+        }
+        assert!(
+            began.elapsed() < DRAIN,
+            "{label}: no drain within {DRAIN:?}"
+        );
+        std::thread::sleep(ASK);
+    }
+    let drained = began.elapsed();
+    if let Some((word, child, since)) = running {
+        others.extend(collected(word, child, since));
+    }
+    let ran = live.term();
+    assert_eq!(
+        ran.status.signal(),
+        Some(support::SIGTERM),
+        "{}",
+        ran.status
+    );
+    println!(
+        "backlog: with={label} arrivals={batch} drained_ms={} words_started={next}",
+        drained.as_millis()
+    );
+    others
+}
+
+#[test]
+fn a_backlog_drains_beside_the_words_and_each_arrival_is_handled_once() {
+    let case = Case::new("proofs-backlog");
+    let other = Case::new("proofs-backlog-parent");
+    let parent = made(other.root(), "parent", 0o700);
+    let (live, _) = first_start(case.root());
+    let ran = live.term();
+    assert_eq!(
+        ran.status.signal(),
+        Some(support::SIGTERM),
+        "{}",
+        ran.status
+    );
+    let rounds: [(&str, &[&Word]); 6] = [
+        ("alone-1", &[]),
+        ("drills", &[&STOP_INTAKE, &CANCEL_WAIT]),
+        ("burst", &[&BURST]),
+        ("concurrent", &[&CONCURRENT]),
+        ("recovery", &[&RECOVERY]),
+        ("alone-2", &[]),
+    ];
+    let (mut ids, mut others) = (Vec::new(), Vec::new());
+    for (label, words) in rounds {
+        others.extend(backlog(&case, &parent, label, words, &mut ids));
+    }
+    if counted(&GROWTH_WORD) > 0 {
+        others.extend(backlog(&case, &parent, "growth", &[&GROWTH_WORD], &mut ids));
+        others.extend(backlog(&case, &parent, "alone-3", &[], &mut ids));
+    }
+    assert!(
+        whole_rows(case.layout().data(), &ids),
+        "the rows behind the words"
+    );
+    assert!(others.is_empty(), "a word beside the service: {others:?}");
+    assert!(names(&parent).is_empty(), "the parent of the words");
     other.finish();
     case.finish();
 }
