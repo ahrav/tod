@@ -626,7 +626,7 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     });
     let store = if later.is_empty() {
         SqliteStore::open(&dir, clock())
-    } else if at.is_some() {
+    } else if at.is_some() || std::env::var_os("TOD_STANDING_FROM").is_some() {
         SqliteStore::with_steps(raw(&dir), clock(), &after_steps(later))
     } else {
         SqliteStore::with_steps(connect(&dir), clock(), &after_steps(later))
