@@ -68,8 +68,10 @@
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
 //! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
-//! the kernel can have marked the log's pages clean. When `held` is true on a handle's first put, `rewrite`
-//! writes the same bytes to mark those pages dirty again and syncs the log before `empty` copies a frame.
+//! the kernel can have marked the log's pages clean. On the first put beside a nonempty log,
+//! `rewrite` writes the bytes it reads and syncs the log before `empty` copies a frame. If the kernel evicts
+//! a clean page after SQLite indexes its frames but before `rewrite` reads it, `empty` can copy older bytes
+//! from the device into the database and lose previously acknowledged payloads without a power loss.
 //! A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
 //! the compartment's file. Where writeback of that pass's pages then failed, as a later failed sync of the

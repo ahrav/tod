@@ -15,6 +15,18 @@ mod scratch;
 
 use scratch::Scratch;
 
+thread_local! {
+    static FAIL_FINAL_LOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn final_sync_file(log: fs::File) -> fs::File {
+    if FAIL_FINAL_LOG_SYNC.replace(false) {
+        fs::File::open("/dev/null").expect("open a device that refuses fsync")
+    } else {
+        log
+    }
+}
+
 /// The unit tests' scratch base, found at compile time.
 const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
 
@@ -4997,6 +5009,30 @@ mod first_use {
     }
 
     #[test]
+    fn a_failed_final_sync_after_truncation_leaves_first_use_owed() {
+        let peer = peer("failed_final_sync_after_truncation", 155, Durability::Full);
+        let store = adopted(&peer, no_wait);
+        assert!(log_len(&peer.path) > 0);
+        super::FAIL_FINAL_LOG_SYNC.set(true);
+        let answer = store.put(peer.at, B);
+        super::FAIL_FINAL_LOG_SYNC.set(false);
+        assert_eq!(log_len(&peer.path), 0);
+        let error = answer.expect_err("the final sync fails after the pass empties the log");
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        let fault = store
+            .fault()
+            .expect("the final sync quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class),
+            ("sync the compartment's log", ErrorClass::Io)
+        );
+        assert!(!store.lock().open[&peer.at].synced);
+        assert!(settings(&store, peer.at).1);
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
     fn a_failed_sync_beside_an_empty_log_sets_no_setting() {
         let at = compartment(88);
         let (dir, root) = super::stored("a_failed_sync_beside_an_empty_log", at, STORED);
@@ -7470,7 +7506,7 @@ mod first_use {
                 .map(|(end, start)| end - start);
             assert!(
                 pieces.is_some_and(|count| count >= log.div_ceil(1 << 20)),
-                "between BEGIN and ROLLBACK the thread writes pieces of at most 1 MiB: {pieces:?} write calls for {log} bytes"
+                "between BEGIN and ROLLBACK the thread makes {pieces:?} write calls for {log} bytes"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -7608,7 +7644,7 @@ mod first_use {
                     .zip(marks.first())
                     .map(|(end, start)| (end.0 - start.0, end.1 - start.1)),
                 Some((log, 3)),
-                "between BEGIN and ROLLBACK the thread writes the log's {log} bytes in three write calls, as pieces of at most 1 MiB take; pieces of one size above half of these bytes take two: {marks:?}"
+                "between BEGIN and ROLLBACK the thread writes {log} bytes in three calls: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");

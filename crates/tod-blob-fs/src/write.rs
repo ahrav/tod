@@ -116,6 +116,8 @@ impl FsBlobStore {
                 } else {
                     Ok(())
                 };
+                #[cfg(test)]
+                let log = crate::tests::final_sync_file(log);
                 let step = step.and_then(|()| log.sync_all().map_err(failed));
                 if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
                     drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
