@@ -1267,6 +1267,39 @@ mod acceptance {
             }
             {
                 let dying = case.handle();
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&case, &lease, &winner);
+                let rule = "the first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let anchor = run_entry_id(run, TraceLabel::Input, position + 1).to_bytes();
+                let held = || {
+                    let (spend, version) = spend_of(rig, case.scope).unwrap();
+                    let ids = spend.holds.iter().map(|hold| hold.correlation.to_bytes());
+                    (ids.collect::<Vec<_>>(), version)
+                };
+                let (dead, version) = held();
+                let rule = "the dead turn's hold stands under the bytes of the entry behind it";
+                assert_eq!(dead, [anchor], "{rule}");
+                let refused = PortError::new(PortErrorKind::Unavailable, "a refused put");
+                handle.blobs.fail_put_of(&lost, refused);
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn failed at its append's put";
+                assert_eq!(
+                    answer,
+                    Err(kind_alone(PortErrorKind::Unavailable)),
+                    "{rule}"
+                );
+                let rule = "the second turn reserved under a minted id";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                assert_eq!(case.stand_in().calls().len(), logged, "neither turn sent");
+                let rule = "the second turn released its own hold, and the dead turn's stands";
+                assert_eq!(held(), (dead, version + 2), "{rule}");
+                assert_eq!(case.entry(TraceLabel::Input, position + 2), None);
+            }
+            {
+                let dying = case.handle();
                 let (kernel, store) = (dying.worker.kernel.clone(), dying.worker.store.clone());
                 let (raced_lease, raced_policy) = (lease.clone(), case.policy.clone());
                 let append = winner.clone();
@@ -1290,7 +1323,7 @@ mod acceptance {
                 let (spend, now) = spend_of(rig, case.scope).unwrap();
                 let rule =
                     "the dead turn's reservation alone moved the row: the second reserved nothing";
-                assert_eq!((spend.holds.len(), now), (1, version + 1), "{rule}");
+                assert_eq!((spend.holds.len(), now), (2, version + 1), "{rule}");
                 let input = case.entry(TraceLabel::Input, position + 2).unwrap();
                 let rule = "the position holds the dead turn's input";
                 assert_eq!(case.payload(&input), winner, "{rule}");
