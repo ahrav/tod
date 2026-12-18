@@ -670,3 +670,85 @@ fn an_empty_key_reads_as_damage_in_every_paged_read() {
         remove(&dir);
     }
 }
+
+/// A handle with a busy timeout of 500 ms. A second connection holds the write lock from before each commit
+/// and releases it after the stated time.
+///
+/// With 0 further starts and a hold of 1,000 ms, the commit returns `Unavailable` with `fault()` none and the
+/// record stays absent. With 1 further start and a hold of 700 ms, the commit applies in its second start.
+/// With 1 further start and a hold of 2,000 ms, the commit returns `Unavailable` after both starts, at least
+/// 1,000 ms, with `fault()` none and the record absent, and the same transaction applies once the lock is
+/// free.
+#[test]
+fn a_busy_start_is_asked_again_for_the_rounds_set() {
+    let dir = fresh("again");
+    let open = |rounds: u32| {
+        let connection = Connection::open(dir.join(FILE_NAME)).expect("the case's connection");
+        connection
+            .busy_timeout(Duration::from_millis(500))
+            .expect("a busy timeout of 500 ms");
+        let adopted = SqliteStore::from_connection(connection, clock()).expect("adopt");
+        adopted.asking_again(rounds)
+    };
+    let hold = |millis: u64| {
+        let blocker = Connection::open(dir.join(FILE_NAME)).expect("the blocker's connection");
+        blocker
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the write lock");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(millis));
+            blocker
+                .execute_batch("ROLLBACK")
+                .expect("release the write lock");
+        })
+    };
+    let once = open(0);
+    let held = hold(1_000);
+    assert_eq!(
+        once.commit(put(subject(2))),
+        Err(CommitError::Unavailable),
+        "one start under a hold"
+    );
+    assert_eq!(once.fault(), None, "a busy start quarantines nothing");
+    held.join().expect("the blocker ends");
+    assert_eq!(once.get(&subject(2).key()), Ok(None), "nothing was put");
+    drop(once);
+
+    let twice = open(1);
+    let held = hold(700);
+    assert_eq!(
+        twice.commit(put(subject(2))),
+        Ok(()),
+        "the second start finds the lock free"
+    );
+    held.join().expect("the blocker ends");
+    let stored = twice.get(&subject(2).key()).expect("a read");
+    assert_eq!(
+        stored.map(|row| row.version()),
+        Some(1),
+        "the put landed once"
+    );
+
+    let held = hold(2_000);
+    let started = Instant::now();
+    assert_eq!(
+        twice.commit(put(subject(3))),
+        Err(CommitError::Unavailable),
+        "both starts under a hold"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_000),
+        "two starts of 500 ms each: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(twice.fault(), None, "two busy starts quarantine nothing");
+    held.join().expect("the blocker ends");
+    assert_eq!(twice.get(&subject(3).key()), Ok(None), "nothing was put");
+    assert_eq!(
+        twice.commit(put(subject(3))),
+        Ok(()),
+        "the same transaction applies once the lock is free"
+    );
+    drop(twice);
+    remove(&dir);
+}
