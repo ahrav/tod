@@ -371,12 +371,17 @@ fn looped(
 fn status_loop(stop: &Arc<AtomicBool>, data: &Path, gap: Duration) -> JoinHandle<Answers> {
     let data = data.to_path_buf();
     looped(stop, move |answers| {
+        let root = if data.exists() {
+            ""
+        } else {
+            " ahead-of-the-root"
+        };
         let said = say("status", &data, None);
         let alerts = said.out.lines().filter(|line| line.starts_with("alert "));
         let mut alerts: Vec<&str> = alerts.map(|line| field(line, "kind=")).collect();
         alerts.dedup();
         let state = field(&said.out, "state=");
-        let word = format!("status state={state} alerts={}", alerts.join("+"));
+        let word = format!("status{root} state={state} alerts={}", alerts.join("+"));
         answers.add(&word, &said, None);
         gap
     })
@@ -800,15 +805,16 @@ fn a_service_started_and_stopped_in_turn_beside_tod_status_in_loops_starts_each_
     let layout = case.layout();
     let data: PathBuf = layout.data().to_path_buf();
     println!("set: case=beside-starts starts={starts} body={body} gap={gap:?}");
+    note("tod status runs in loops from before the root stands");
+    let stop = Arc::new(AtomicBool::new(false));
+    let loops = (0..knob(STATUS_LOOPS)).map(|_| status_loop(&stop, &data, gap));
+    let loops: Vec<JoinHandle<Answers>> = loops.collect();
     note("a service starts over a new root and stops at the end of its wait");
     let live = up(case.root());
     gate(&layout, &live);
     assert_eq!(ended(&live.stop()), Some(0));
 
-    note("tod status runs in loops; a service starts, takes three arrivals and stops, in turn");
-    let stop = Arc::new(AtomicBool::new(false));
-    let loops = (0..knob(STATUS_LOOPS)).map(|_| status_loop(&stop, &data, gap));
-    let loops: Vec<JoinHandle<Answers>> = loops.collect();
+    note("a service starts, takes three arrivals and stops, in turn");
     let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
     let mut ids = Vec::new();
     let mut ends: BTreeMap<String, usize> = BTreeMap::new();
