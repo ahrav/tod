@@ -15,12 +15,15 @@ closure reports the accepted and synced write on the holder's standard output an
 line, kills the holder with `SIGKILL` and waits for it. The next snapshot must hold one operation, `Dispatched`
 with no receipt, and the sink's line under its id. The drill then moves the store's clock to `held_ms` past the
 holder's claim, at most the lease's expiry, where the successor's `claim`, the world's kernel with another worker
-id, must answer `LeaseHeld`; then to `past_ms` past the expiry, where its `claim` takes the lease and its `dispatch`
+id, must answer `LeaseHeld`, and the script ends there otherwise; then to `past_ms` past the expiry, where its `claim` takes the lease and its `dispatch`
 must answer `Confirmed`, and the hook's record from that claim through the dispatch must hold one lookup or more
 of that operation's id and nothing else. The lost answer follows under the successor's lease: a second effect is requested, the hook is armed,
 and the first `dispatch` must answer `Unknown`, the second the error `OutcomeUnknown`, and `reconcile` must answer
-`Confirmed`; the hook's record from the arming must be one `deliver`, its `Synced` and one `lookup`. After each step
-a snapshot goes to the judge; the snapshot after the kill is the first that holds the holder's operation, and its
+`Confirmed`; the hook's record from the arming must be one `deliver`, its `Synced` and one `lookup`, the first
+`dispatch` must leave the `deliver` and its `Synced` and the retry must add no call. The last snapshot's sink must
+hold one line of each of the two operations and its destination log one send of each, in that order. After each
+step a snapshot goes to the judge, also after a step whose verb failed and before the script ends on it; the
+snapshot after the kill is the first that holds the holder's operation, and its
 destination log already holds the holder's reported send. The snapshot's destination log takes its sends from the
 holder's reported write and the hook's `deliver` calls, in that order.
 
@@ -29,10 +32,15 @@ the snapshot after the kill held one operation, `Dispatched` with no receipt, wi
 sink (`drill::kill::unseen`, whose table the case
 `the_fault_is_seen_only_for_a_reported_write_ended_by_signal_9_and_held_unanswered` holds); a holder that returned
 from its dispatch exits 0 with no report, which leaves the fault unseen and prints `invalid`, and so does a holder
-that could not start or reported nothing. The operation's `created_at` is the reading the drill gave the holder.
+that could not start or reported nothing. An unseen fault ends the script after the snapshot that follows the
+holder's end, before any step of the successor, and the drill runs no end condition, so the line reads `invalid`
+unless a step check found a violation; the unit case
+`a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor` holds it for a holder whose
+dispatch confirmed its write. The operation's `created_at` is the reading the drill gave the holder.
 *missed* holds where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
-`Confirmed`, its record holds no lookup or anything other than a lookup of the operation, or an answer of the lost
-write departs from the list above. The control, `Recovery::Left`, plays the
+`Confirmed`, its record holds no lookup or anything other than a lookup of the operation (`drill::kill::resent`),
+a sum of a reading and an offset passes `u64`, or an answer, a record or the last snapshot's lines and sends of
+the lost write depart from the list above. The control, `Recovery::Left`, plays the
 kill and leaves the successor and the lost answer out: the operation stays `Dispatched` and its line is held with
 no confirmation, so the control reads `fail` with `I2.m` and `I2.i`. The case
 `kill_after_accept_without_its_successor_reads_fail_with_i2_m_and_i2_i_at_four_seeds` holds it at the seeds 0 to 3.
@@ -59,3 +67,8 @@ What it leaves to the sealed cases of `crates/tod-core/tests/invariants.rs` and 
   before the one `deliver` call, and a later `dispatch` looks the write up before any resend (the case
   `publisher::uncertain_write`, which kills no process); one held write is one line, synced before its receipt
   returns (the destination's suites and unit cases).
+- An open after a kill. The successor is the drill's own kernel over the handles the world opened before the
+  holder started, so no store or sink is opened after the kill; `crates/tod/tests/serve_kill.rs` holds the
+  service's starts after a kill.
+- A kill inside the append. The one cut stands after the line's sync, so a kill that leaves a partial last line,
+  which the sink does not repair, is not played.

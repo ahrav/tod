@@ -11,14 +11,23 @@ the successor's `LeaseHeld` and the replay on a wall clock.
 
 The marker file is a regular file named `drill` (`drill::kill::MARKER`), made with mode 0600 by a call that fails
 where the name exists. The drill writes it into its run directory before it starts the holder, and a passing
-drill removes it by name before `load::removed` removes the rest. The hidden word requires it: `drill::kill::hold`
-reads the type of `<directory>/drill`, without following a link, and on any other answer than a regular file it
+drill removes it by name before `load::removed` removes the rest. The hidden word requires it and the drill's
+private layout. Before it opens a store or the sink, `drill::kill::hold` reads by name, without following a link
+at the last component, that `<directory>/drill`, the record store's file and the sink are regular files of the
+run's user with one link and no group or other bits, that the data, records and blobs directories are private
+directories of the run's user, and that each directory from `<directory>` down to the data directory is a
+directory of the run's user that no group or other user can write (`stores::refused`). On any other answer it
 returns at once and opens nothing, so the binary prints the existing usage line, `cli::USAGE`, on standard error
-and exits 2, as it does for an unknown word. Every malformed form of the hidden word (a missing or extra argument,
+and exits 2, as it does for an unknown word. These reads are by name: they hold for a layout whose names stay in
+place from the check through the opens, and a rename by the run's user between the two stands outside them.
+Every malformed form of the hidden word (a missing or extra argument,
 a number with a sign or another character, a number past `u64`) reads the same. No usage line names the hidden
 word. The case `the_hidden_word_given_a_directory_with_no_marker_reads_status_2_and_opens_nothing` gives it a root
 that the service's wiring set up and that root's data directory, neither of which holds a marker, and reads each
-name, size and inode of the root unchanged.
+name, size and inode of the root unchanged. The case
+`the_hidden_word_refuses_a_marked_directory_whose_stores_or_sink_stand_behind_a_link` gives it a marked directory
+whose `var` is a link to a wired root, and a marked wired root whose sink is a link to another file, and reads
+status 2 with the wired root's names, sizes and inodes and the other file's bytes unchanged.
 
 With the marker in place the holder opens the stores of the drill's world under the directory alone, at
 `var/tod/data`: the record store and the blob store through `stores::open_on`, with the record store on a clock
@@ -27,12 +36,14 @@ line end on standard output where the record it is handed is that write's `Deliv
 report stands for one send of the holder; it then reads standard input to its end, so the holder ends with its
 parent, and exits with status 3. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
 seeded by the seed itself, where the world's draw from its complement, so the holder's worker id differs from the
-successor's. It claims the one task of the store, requests one effect to `test` and dispatches it. A holder whose
+successor's; it mints its worker id before it opens the stores, and a reading past the worker id's range exits 1.
+It claims the one task of the store, requests one effect to `test` and dispatches it. A holder whose
 dispatch returns exits 0 having printed no report, and any failure of a step exits 1 with nothing on standard
 error; `main` releases its lock of standard output before it calls `drill::kill::hold`.
 
 `drill::world::run`, `judge` and `play` take the path of the binary that they start as the holder. `main` passes
 its own path, from `std::env::current_exe`, and a case passes the built binary's, `CARGO_BIN_EXE_tod`. The drill
 starts the holder with standard input and standard output on pipes and standard error on the null device, reads
-one line, kills the holder with `SIGKILL` and waits for its exit. A drill waits on the holder's line and on its exit alone:
+at most the report's nine bytes, up to the first line end, kills the holder with `SIGKILL` and waits for its exit.
+The holder discards what it reads of standard input. A drill waits on the holder's line and on its exit alone:
 it reads no wall clock and sleeps nowhere.

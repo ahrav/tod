@@ -116,7 +116,7 @@ fn unclosed(staging: &Path) -> io::Result<Option<Reason>> {
     Ok(None)
 }
 
-fn private(path: &Path, dir: bool, uid: u32) -> bool {
+pub(crate) fn private(path: &Path, dir: bool, uid: u32) -> bool {
     let kind = |found: &fs::Metadata| match dir {
         true => found.is_dir() && found.mode() & 0o700 == 0o700,
         false => found.is_file() && found.nlink() == 1,

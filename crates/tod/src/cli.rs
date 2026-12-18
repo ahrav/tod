@@ -71,6 +71,24 @@ pub const DRILL_USAGE: &str =
 
 pub const HOLDER: &str = "drill-holder";
 
+fn hold(words: &[OsString]) -> Option<Hold> {
+    let [dir, at, seed] = words else {
+        return None;
+    };
+    let number = |word: &OsString| {
+        let text = word.to_str()?;
+        text.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then_some(())?;
+        text.parse::<u64>().ok()
+    };
+    Some(Hold {
+        dir: PathBuf::from(dir),
+        at: Timestamp::from_millis(number(at)?),
+        seed: number(seed)?,
+    })
+}
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
@@ -80,19 +98,7 @@ pub const HOLDER: &str = "drill-holder";
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
-        let digits = |text: &&str| text.bytes().all(|byte| byte.is_ascii_digit());
-        let number = |word: &OsString| word.to_str().filter(digits)?.parse::<u64>().ok();
-        return match &args[1..] {
-            [dir, at, seed] => match (number(at), number(seed)) {
-                (Some(at), Some(seed)) => Ok(Line::Hold(Hold {
-                    dir: PathBuf::from(dir),
-                    at: Timestamp::from_millis(at),
-                    seed,
-                })),
-                _ => Err(USAGE),
-            },
-            _ => Err(USAGE),
-        };
+        return hold(&args[1..]).map(Line::Hold).ok_or(USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {

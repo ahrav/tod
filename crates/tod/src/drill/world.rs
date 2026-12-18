@@ -12,8 +12,8 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    CompartmentId, DeliveryKey, DestinationId, EventKind, Key, OperationId, Position, Receipt,
-    SourceCursor, Timestamp, WorkerId,
+    CompartmentId, CorrelationId, DeliveryKey, DestinationId, EventId, EventKind, Key, OperationId,
+    Position, Receipt, SourceCursor, Timestamp, WorkerId,
 };
 use tod_destination_file::{Call, HookedDestination};
 use tod_kernel::{Kernel, KernelError};
@@ -56,7 +56,7 @@ pub struct World {
     opened: Opened,
     pub(super) kernel: Kernel,
     pub(super) hook: Arc<HookedDestination>,
-    pub(super) held: Vec<OperationId>,
+    holder_sends: Vec<OperationId>,
     appended: Vec<(Position, DeliveryKey)>,
     compartment: CompartmentId,
 }
@@ -86,7 +86,7 @@ impl World {
             opened,
             kernel: Kernel::new(ports, worker),
             hook,
-            held: Vec::new(),
+            holder_sends: Vec::new(),
             appended: Vec::new(),
             compartment,
         })
@@ -94,6 +94,11 @@ impl World {
 
     pub(super) fn root(&self) -> &Path {
         self.run.path()
+    }
+
+    /// The snapshot's destination log counts `id` as one send of the holder, ahead of the hook's sends.
+    pub(super) fn holder_sent(&mut self, id: OperationId) {
+        self.holder_sends.push(id);
     }
 
     fn marker(&self) -> PathBuf {
@@ -134,7 +139,7 @@ impl World {
         let log = SourceLog::new(source, pushed, through(stored), through(acked));
         let writes = held_writes(&self.layout.data().join(SINK))?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
-        let mut sends = self.held.clone();
+        let mut sends = self.holder_sends.clone();
         sends.extend(self.hook.calls().into_iter().filter_map(|call| match call {
             Call::Deliver(operation) => Some(operation),
             Call::Lookup(_) | Call::Synced(_) => None,
@@ -186,6 +191,23 @@ pub(super) fn arrival(key: &str) -> Result<Arrival, Missed> {
     Ok(Arrival::new(delivery, kind, Vec::new(), payload))
 }
 
+pub(super) fn taken(
+    world: &mut World,
+    judge: &mut Judge,
+    key: &str,
+    correlation: Option<CorrelationId>,
+) -> Result<EventId, Missed> {
+    let arrival = match correlation {
+        Some(id) => arrival(key)?.with_correlation_id(id),
+        None => arrival(key)?,
+    };
+    world.append(&arrival)?;
+    world.observe(judge)?;
+    let took = world.kernel.intake(&setup::source(), TAKE);
+    world.observe(judge)?;
+    took?.stored.first().copied().ok_or(Missed)
+}
+
 pub(super) fn draw(draws: &dyn Entropy, below: u64) -> u64 {
     (draws.next_u128() % u128::from(below)) as u64
 }
@@ -233,7 +255,9 @@ pub fn play(
         }
     };
     facts.missed |= played.is_err();
-    judge.end(drill.end());
+    if !(drill == Drill::KillAfterAccept && facts.unseen) {
+        judge.end(drill.end());
+    }
     Some(Played {
         world,
         judge,

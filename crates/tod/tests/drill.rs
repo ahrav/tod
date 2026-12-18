@@ -16,8 +16,9 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{Snapshot, SourceLog, end_intake};
 use tod_core::records::{DeliveryKey, OperationState, Position, Timestamp, WaitState};
-use tod_core::verbs::{HealthState, IntakeHealth};
+use tod_core::verbs::{HealthState, IntakeHealth, LEASE_TERM_MS};
 use tod_destination_file::Call;
+use tod_kernel::KernelError;
 
 use support::{Case, START, StoreClock};
 
@@ -241,6 +242,7 @@ mod dr_2_verdict_is_total {
                 "seed {seed}: the kill is played"
             );
             assert!(played.seen.successor.is_empty() && played.seen.lost.is_empty());
+            assert!(played.seen.reported && !played.facts.unseen, "seed {seed}");
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<OperationState> = last.operations().map(|held| held.state).collect();
             assert_eq!(states, [OperationState::Dispatched], "seed {seed}");
@@ -682,9 +684,8 @@ mod dr_7_kill_after_accept_one_write {
             let tally = played.judge.tally();
             let named = Drill::KillAfterAccept.named_predicates();
             assert_eq!(named, ["i2_a", "end_operations"]);
-            for name in named {
-                assert!(tally.premise_count(name) > 0, "seed {seed}: {name}");
-            }
+            let counts = named.map(|name| tally.premise_count(name));
+            assert_eq!(counts, [10, 2], "seed {seed}: the premise counts");
             let seen = &played.seen;
             assert!(seen.reported, "seed {seed}: the holder's hook reported");
             assert_eq!(
@@ -701,7 +702,15 @@ mod dr_7_kill_after_accept_one_write {
                 "seed {seed}: the given reading"
             );
             assert!(seen.lease_held, "seed {seed}: the successor read LeaseHeld");
+            let schedule = kill::Schedule::draw(&InMemoryEntropy::new(seed));
+            let start = drill::world::START.as_millis();
+            let probed = Timestamp::from_millis(start + schedule.held_ms);
+            let taken = Timestamp::from_millis(start + LEASE_TERM_MS + schedule.past_ms);
+            let readings = (seen.probed_at, seen.taken_at);
+            assert_eq!(readings, (Some(probed), Some(taken)), "seed {seed}");
             assert_eq!(seen.successor, [Call::Lookup(killed.id)], "seed {seed}");
+            let retried = Some(Err(KernelError::OutcomeUnknown));
+            assert_eq!(seen.retried, retried, "seed {seed}: the lost write's retry");
             let last = played.judge.last().expect("a snapshot");
             let mut ids: Vec<_> = last.operations().map(|held| held.id).collect();
             ids.retain(|id| *id != killed.id);
@@ -792,6 +801,60 @@ mod dr_7_kill_after_accept_one_write {
         }
         case.finish();
     }
+
+    #[test]
+    fn the_successor_resends_unless_its_record_is_lookups_of_the_killed_write_alone() {
+        let case = Case::new("drill-kill-resent");
+        let (played, _) = played(Drill::KillAfterAccept, 1, case.root(), Recovery::Played);
+        let id = played
+            .seen
+            .killed
+            .as_ref()
+            .expect("the holder's operation")
+            .id;
+        let other = played.seen.lost[0];
+        let Call::Deliver(other) = other else {
+            panic!("the lost write's first call: {other:?}");
+        };
+        for kept in [
+            vec![Call::Lookup(id)],
+            vec![Call::Lookup(id), Call::Lookup(id)],
+        ] {
+            assert!(!kill::resent(&kept, id), "{kept:?}");
+        }
+        for sent in [
+            vec![],
+            vec![Call::Deliver(id)],
+            vec![Call::Lookup(id), Call::Deliver(id)],
+            vec![Call::Lookup(id), Call::Synced(id)],
+            vec![Call::Lookup(other)],
+        ] {
+            assert!(kill::resent(&sent, id), "{sent:?}");
+        }
+        case.finish();
+    }
+
+    struct Draws(std::sync::Mutex<Vec<u128>>);
+
+    impl tod_core::ports::entropy::Entropy for Draws {
+        fn next_u128(&self) -> u128 {
+            self.0.lock().expect("the draws").remove(0)
+        }
+    }
+
+    #[test]
+    fn the_schedule_holds_held_ms_within_the_term_and_past_ms_from_1_to_the_term() {
+        let term = u128::from(LEASE_TERM_MS);
+        for (draws, held_ms, past_ms) in [
+            ([0, 0], 0, 1),
+            ([term, term - 1], LEASE_TERM_MS, LEASE_TERM_MS),
+            ([term + 1, term], 0, 1),
+        ] {
+            let schedule = kill::Schedule::draw(&Draws(std::sync::Mutex::new(draws.to_vec())));
+            let expected = kill::Schedule { held_ms, past_ms };
+            assert_eq!(schedule, expected, "{draws:?}");
+        }
+    }
 }
 
 mod dr_1_the_hidden_word {
@@ -846,15 +909,67 @@ mod dr_1_the_hidden_word {
         elsewhere.finish();
     }
 
+    fn marked(root: &Path) -> PathBuf {
+        let marker = root.join(kill::MARKER);
+        fs::write(&marker, b"").expect("a marker file");
+        fs::set_permissions(&marker, Permissions::from_mode(0o600)).expect("the mode is set");
+        marker
+    }
+
+    fn refused(root: &Path, tmp: &Path, cwd: &Path) {
+        let words = [HOLDER, root.to_str().expect("a UTF-8 path"), "0", "0"];
+        let output = binary(&words, tmp, cwd);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, b"", "{output:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(err, format!("{USAGE}\n"));
+    }
+
+    #[test]
+    fn the_hidden_word_refuses_a_marked_directory_whose_stores_or_sink_stand_behind_a_link() {
+        let (live, linked) = (
+            Case::new("drill-hidden-live"),
+            Case::new("drill-hidden-linked"),
+        );
+        let elsewhere = Case::new("drill-hidden-link-tmp");
+        drop(support::wired(&live, &StoreClock::at(START)));
+        let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
+        marked(linked.root());
+        let var = linked.root().join("var");
+        std::os::unix::fs::symlink(live.root().join("var"), &var).expect("a link named var");
+        let before = tree(live.root());
+        refused(linked.root(), &tmp, &cwd);
+        assert_eq!(tree(live.root()), before, "the linked root");
+        fs::remove_file(&var).expect("the link is removed");
+        let outside = elsewhere.root().join("outside.jsonl");
+        fs::write(&outside, b"").expect("an outside file");
+        let sink = live.layout().data().join(tod::serve::layout::SINK);
+        fs::remove_file(&sink).expect("the sink is removed");
+        std::os::unix::fs::symlink(&outside, &sink).expect("a link named as the sink");
+        let marker = marked(live.root());
+        let before = tree(live.root());
+        refused(live.root(), &tmp, &cwd);
+        assert_eq!(tree(live.root()), before, "the root whose sink is a link");
+        assert_eq!(fs::read(&outside).expect("the outside file"), b"");
+        for made in [marker, sink, outside] {
+            fs::remove_file(&made).expect("the case's file is removed");
+        }
+        assert_eq!(support::listing(&tmp), Vec::new());
+        assert_eq!(support::listing(&cwd), Vec::new());
+        for case in [live, linked, elsewhere] {
+            case.finish();
+        }
+    }
+
     #[test]
     fn no_file_of_the_service_names_the_hooked_form() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = vec![src.join("serve.rs")];
-        for entry in fs::read_dir(src.join("serve")).expect("a listing") {
-            files.push(entry.expect("an entry").path());
-        }
+        support::files_under(&src.join("serve"), &mut files);
         assert!(files.len() > 5, "{files:?}");
         for file in files {
+            let kind = fs::symlink_metadata(&file).expect("the name reads");
+            assert!(kind.is_file(), "{}", file.display());
             let text = fs::read_to_string(&file).expect("a source file");
             assert!(!text.contains("Hooked"), "{}", file.display());
         }

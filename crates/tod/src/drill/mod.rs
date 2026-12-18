@@ -77,14 +77,9 @@ impl Drill {
         match self {
             Self::StopIntake => end_intake,
             Self::CancelWait => end_waits,
-            Self::KillAfterAccept => operations_end,
+            Self::KillAfterAccept => |last| end_operations(last, &ExpectedWork::default()),
         }
     }
-}
-
-/// `kill-after-accept` uses `operations_end` as its end condition.
-fn operations_end(last: &Snapshot) -> Tally {
-    end_operations(last, &ExpectedWork::default())
 }
 
 /// `Recovery::Left` selects the control run for comparison with `Recovery::Played`.

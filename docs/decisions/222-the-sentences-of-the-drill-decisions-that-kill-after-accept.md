@@ -26,6 +26,9 @@ From `221-the-command-drill-its-words-its-statuses-and-its-line.md`:
   the existing usage line in every other form; every line whose first word is none of `load`, `drill` and
   `drill-holder` goes to `cli::parse`. `cli::line` routes the line to one of four arms, and a line of the hidden
   word calls `drill::kill::hold`.
+- "The library function `drill::world::run(drill, seed, parent, recovery, out)` takes the seed as an argument".
+  In its place: the library function is `drill::world::run(drill, seed, parent, recovery, holder, out)`, where
+  `holder` is the path of the binary the drill starts as its holder; it still takes the seed as an argument.
 
 From `221-a-drill-s-directory-and-its-world.md`:
 
@@ -55,5 +58,8 @@ From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
 
 - "`end_intake` for `stop-intake` and `end_waits` for `cancel-wait`". In its place: and `end_operations` for
   `kill-after-accept`.
+- "at the end it hands the last snapshot to its invariant's end condition". In its place: at the end it hands the
+  last snapshot to its invariant's end condition, except where `kill-after-accept` left its fault unseen, which
+  ends that drill's script before the successor and runs no end condition.
 - "A step is one act of the script: an append to the spool, a call of a kernel verb or a health reading." In its
   place: a step is one of those acts, or the holder's start, report and kill, which the drill observes as one step.

@@ -17,14 +17,18 @@ form's handle and lock and calls the module's own `append_once` and `settle`, as
 held key, a partial last line, a failed write, a failed sync and a failed release answer as the plain form
 answers them.
 
-Where its closure runs: after a `deliver` appended its key's line and the sync returned, the wrapper releases the
-file's exclusive lock and the handle's mutex and then calls the closure once, with the operation, its receipt and
-a copy of the record, which ends in that write's `Synced`. A `deliver` that finds its key's line returns its
+Where its closure runs: after a `deliver` appended its key's line and the sync returned, the wrapper records
+`Synced`, copies the record and takes the armed flag in one hold of the record's mutex, under the handle's mutex.
+It then releases the file's exclusive lock and the handle's mutex and calls the closure once, with the operation,
+its receipt and that copy of the record, which ends in that write's `Synced`. A `deliver` that finds its key's
+line returns its
 receipt and calls no closure, so the closure runs once for each new key and never for a repeat. The closure runs
 outside the file's lock, so inside it a lookup through any handle answers, and a kill of the process inside it
 leaves a complete, synced line. `HookedDestination::arm` makes the next `deliver` that appends answer
 `OutcomeUnknown` once the closure returns, and the synced line stands: the next `lookup` returns its receipt, and a
-repeat `deliver` returns it with no new line. A repeat of a held key leaves the flag armed.
+repeat `deliver` returns it with no new line. The append that took the flag is the one that loses its answer,
+whichever closure returns first, and an arm made while a closure runs goes to the next append. A repeat of a held
+key, a lookup and an append that fails leave the flag armed.
 
 What it is for: the drill `kill-after-accept` of `tod drill`. The holder child runs the kernel over the hooked
 form with a closure that reports the accepted write and blocks, so the drill kills the holder after the write is
@@ -40,7 +44,9 @@ hooked handles of one file, count the closure (1 for a new key, 0 for a repeat o
 in call order, and run a closure that takes the file's shared lock by a try that does not block on an open of its
 own, which must succeed, and then looks the write up through a second handle, which must return its receipt; a
 closure that ran under the exclusive lock fails the try, where a plain lookup would wait without end. An armed
-write answers `OutcomeUnknown`, runs the closure, and its line stands.
+write answers `OutcomeUnknown`, runs the closure, and its line stands; two cases hold a closure open on a channel
+and read which append loses its answer. A fresh key over a partial last line answers `Unavailable` and a failed
+sync answers `OutcomeUnknown`, each with the record `[Deliver]` and no closure run.
 
 This sentence of `216-the-file-destination-is-the-service-s-sink.md`, which keeps its bytes, takes an addition:
 "the crate's role is the file destination, which is the service's sink and the destination of the wired tests".
