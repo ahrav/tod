@@ -24,7 +24,9 @@ and the first `dispatch` must answer `Unknown`, the second the error `OutcomeUnk
 hold one line of each of the two operations and its destination log one send of each, in that order. After each
 step a snapshot goes to the judge, also after a step whose verb failed and before the script ends on it; the
 snapshot after the kill is the first that holds the holder's operation, and its
-destination log already holds the holder's reported send. The snapshot's destination log takes its sends from the
+destination log already holds the holder's reported send. The drill derives that send's id from the one task
+that the snapshot ahead of the kill holds, so one snapshot behind the kill judges the cut whatever id `bind`
+returned. The snapshot's destination log takes its sends from the
 holder's reported write and the hook's `deliver` calls, in that order. Before dispatch the stored task must name
 the successor, with the returned expiry and fencing token. That token must exceed the dead holder's token. The
 retry of the second effect must preserve the entire versioned `Unknown` row, including its absent receipt.
@@ -41,7 +43,10 @@ unless a step check found a violation; the unit case
 dispatch confirmed its write, and
 `a_holder_that_ended_after_its_sync_with_no_signal_9_reads_invalid_and_runs_no_end_check` for one that ended
 inside its closure and left the operation `Dispatched` with its line held. The operation's `created_at` is the reading the drill gave the holder.
-*missed* holds where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
+*missed* holds where the id that `bind` returned names no task of the snapshot after the kill, which ends the
+script behind the seen fault and ahead of the successor's first claim (the case
+`a_bind_that_returns_another_id_than_the_stored_tasks_reads_fail_with_the_cut_witnessed` reads `fail` with
+`I2.m` and `I2.i`), where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
 `Confirmed`, its record holds no lookup or anything other than a lookup of the operation (`drill::kill::resent`),
 a sum of a reading and an offset passes `u64`, or an answer, a record or the last snapshot's lines and sends of
 the lost write depart from the list above. `drill::kill::missed` judges the answers behind the kill together,

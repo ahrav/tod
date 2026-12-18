@@ -167,11 +167,8 @@ fn recover(
     facts: &mut Facts,
     seen: &mut Seen,
 ) -> Result<(), Missed> {
-    if seen.reported {
-        let task = judge
-            .last()
-            .and_then(|last| last.task(cut.task))
-            .ok_or(Missed)?;
+    let stored: Vec<_> = judge.last().into_iter().flat_map(Snapshot::tasks).collect();
+    if let (true, [task]) = (seen.reported, &stored[..]) {
         let write = request(KILLED)?;
         world.holder_send = Some(OperationId::derive(
             task.compartment,
@@ -409,7 +406,7 @@ mod tests {
     use tod_core::ports::destination::Destination;
     use tod_core::ports::entropy::InMemoryEntropy;
     use tod_core::predicates::HeldWrite;
-    use tod_core::records::{OperationState, Receipt, Timestamp};
+    use tod_core::records::{OperationState, Receipt, TaskId, Timestamp};
     use tod_core::verbs::LEASE_TERM_MS;
     use tod_destination_file::{Accepted, Call};
 
@@ -672,6 +669,35 @@ mod tests {
             .unwrap();
         assert_eq!(log.sends, [seen.killed.unwrap().id]);
         assert_eq!(reads.get(), 2, "one snapshot scans the stores twice");
+        removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn a_bind_that_returns_another_id_than_the_stored_tasks_reads_fail_with_the_cut_witnessed() {
+        let (ends, observed) = killed();
+        let mut stage = held("drill-other-id", ends);
+        let stored = stage.cut.task;
+        stage.cut.task = TaskId::mint(stage.cut.at, 1).expect("another id");
+        assert_ne!(stage.cut.task, stored, "the returned id");
+        let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
+        let (facts, seen) = recovered(&mut stage, &schedule, observed);
+        let missed = Facts {
+            missed: true,
+            ..Facts::default()
+        };
+        assert_eq!(facts, missed, "the cut is witnessed: {seen:?}");
+        let killed = seen.killed.as_ref().expect("the holder's operation");
+        assert_eq!(killed.task, stored, "the stored task's write");
+        assert_eq!(killed.state, OperationState::Dispatched);
+        let last = stage.judge.last().expect("a snapshot");
+        let log = last.destinations().values().next().expect("the sink's log");
+        assert_eq!(log.sends, [killed.id], "the reported send");
+        assert_eq!((seen.probed_at, seen.taken_at), (None, None), "no claim");
+        let calls = stage.world.hook.calls();
+        assert!(calls.is_empty(), "the successor made no call");
+        let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
+        assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert_eq!(judged.violations(), ["I2.m", "I2.i"]);
         removed(stage.case, stage.world);
     }
 
