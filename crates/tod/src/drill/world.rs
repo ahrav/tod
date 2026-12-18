@@ -309,19 +309,26 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
+    use tod_core::port_error::PortError;
     use tod_core::ports::clock::Clock;
     use tod_core::ports::destination::Destination;
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::ports::intake::{Arrival, Intake};
-    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+    use tod_core::ports::record_store::{
+        CommitError, DueIndex, Expect, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record,
+        RecordKind, RecordStore, Transaction, Versioned,
+    };
     use tod_core::predicates::{HeldWrite, check_state};
     use tod_core::records::{
-        Alert, CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
-        Event, EventId, EventKind, Key, Operation, OperationId, Position, Receipt, ScopeId, Serves,
-        TaskId, Timestamp, Wait, WaitState,
+        Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
+        EffectKind, Event, EventId, EventKind, EventStatus, Key, Note, Operation, OperationId,
+        Position, Receipt, ScopeId, Serves, SourceId, TaskId, TaskState, Timestamp, Wait,
+        WaitState, WorkerId,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
+    use tod_kernel::Kernel;
     use tod_store_sqlite::HostClock;
 
     use super::{
@@ -335,7 +342,7 @@ mod tests {
     use crate::serve::layout::SINK;
     use crate::serve::setup;
     use crate::serve::stop::Stop;
-    use crate::serve::wire;
+    use crate::serve::wire::{self, Fixed};
     use crate::stores::{RECORDS, Scratch};
 
     fn case(name: &str) -> Scratch {
@@ -968,5 +975,264 @@ mod tests {
         assert_eq!(found, (2, 2));
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
+    }
+
+    /// One fault of a record store. `Faulted` hands every other call to the store it wraps.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Fault {
+        /// The first read of a note's key that holds no row answers a note.
+        NoteShown,
+        /// A read of a cancelled wait answers it as timed out.
+        WaitMisread,
+        /// A put of a cancelled task stores the task as running.
+        TaskKept,
+        /// A commit of one handled event alone returns the event's cancelled task to pending.
+        TaskWoken,
+        /// `EventKept` stores each handled event as pending when the same transaction puts both the event and a
+        /// wait.
+        EventKept,
+        /// `EventUnbound` clears `event.task` when the transaction's sole put is a handled event.
+        EventUnbound,
+    }
+
+    struct Faulted {
+        real: Arc<dyn RecordStore>,
+        fault: Option<Fault>,
+        shown: AtomicBool,
+    }
+
+    impl Faulted {
+        fn stored(&self, record: &Record, puts: &[Put]) -> Record {
+            let beside_wait = puts
+                .iter()
+                .any(|put| put.record().kind() == RecordKind::Wait);
+            match (self.fault, record.clone()) {
+                (Some(Fault::TaskKept), Record::Task(mut task))
+                    if task.state == TaskState::Cancelled =>
+                {
+                    task.state = TaskState::Running;
+                    Record::Task(task)
+                }
+                (Some(Fault::EventKept), Record::Event(mut event))
+                    if event.status == EventStatus::Handled && beside_wait =>
+                {
+                    event.status = EventStatus::Pending;
+                    Record::Event(event)
+                }
+                (Some(Fault::EventUnbound), Record::Event(mut event))
+                    if event.status == EventStatus::Handled && puts.len() == 1 =>
+                {
+                    event.task = None;
+                    Record::Event(event)
+                }
+                (_, record) => record,
+            }
+        }
+
+        fn woken(&self, transaction: &Transaction) -> Option<Transaction> {
+            let [put] = transaction.puts() else {
+                return None;
+            };
+            let Record::Event(event) = put.record() else {
+                return None;
+            };
+            let row = self.real.get(&Key::Task(event.task?)).ok()??;
+            let version = row.version();
+            let Record::Task(mut task) = row.into_record() else {
+                return None;
+            };
+            let woken = event.status == EventStatus::Handled && task.state == TaskState::Cancelled;
+            task.state = TaskState::Pending;
+            woken.then(|| Transaction::new().put(Record::Task(task), Expect::Version(version)))
+        }
+    }
+
+    impl RecordStore for Faulted {
+        fn max_version(&self) -> u64 {
+            self.real.max_version()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.real.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            let found = self.real.get(key)?;
+            Ok(match (self.fault, key, found) {
+                (Some(Fault::NoteShown), Key::Note(id), None)
+                    if !self.shown.swap(true, Ordering::SeqCst) =>
+                {
+                    let store = CompartmentId::of(ScopeId::STORE);
+                    let note = Note::new(*id, ContentHash::of(&[]), ScopeId::STORE, store, START);
+                    Some(Versioned::new(Record::Note(note), 1))
+                }
+                (Some(Fault::WaitMisread), _, Some(row)) => {
+                    let version = row.version();
+                    let record = match row.into_record() {
+                        Record::Wait(mut wait) if wait.state == WaitState::Cancelled => {
+                            wait.state = WaitState::TimedOut;
+                            Record::Wait(wait)
+                        }
+                        record => record,
+                    };
+                    Some(Versioned::new(record, version))
+                }
+                (_, _, found) => found,
+            })
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.real.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.real.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.real.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.real
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.real.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.real.records_with(entry, after, limit)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.real.records_due(index, through, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            let mut stored = Transaction::new();
+            for guard in transaction.guards() {
+                stored = match guard.clone() {
+                    Guard::Check(key, expect) => stored.check(key, expect),
+                    Guard::Fence(task, token) => stored.fence(task, token),
+                };
+            }
+            for put in transaction.puts() {
+                let record = self.stored(put.record(), transaction.puts());
+                stored = stored.put(record, put.expect());
+            }
+            let woken = (self.fault == Some(Fault::TaskWoken)).then(|| self.woken(&transaction));
+            self.real.commit(stored)?;
+            woken
+                .flatten()
+                .map_or(Ok(()), |woken| self.real.commit(woken))
+        }
+    }
+
+    /// `played_over` plays `drill` at `seed` in a new world whose kernel is a second `Kernel` over the service's
+    /// ports, with the record store wrapped in `Faulted`, and answers the judged run.
+    fn played_over(case: &Scratch, drill: Drill, seed: u64, fault: Option<Fault>) -> Judged {
+        let mut world = World::build(case.path(), drill, !seed).expect("a world");
+        let entropy = Arc::new(InMemoryEntropy::new(!seed ^ (1 << 63)));
+        let fixed = Fixed::default();
+        let mut ports = wire::service_ports(&world.opened, &fixed, world.clock.clone(), entropy);
+        let (real, shown) = (ports.record_store.clone(), AtomicBool::new(false));
+        ports.record_store = Arc::new(Faulted { real, fault, shown });
+        world.kernel = Kernel::new(ports, WorkerId::mint(START, 1).expect("an id"));
+        let played = played(drill, seed, world, Recovery::Played);
+        let judged = played.judge.judged(drill, played.facts);
+        assert!(played.world.remove(), "the run's names are removed");
+        judged
+    }
+
+    /// The unfaulted world passes at `seed`, and the world under `fault` fails by a missed answer alone.
+    fn pinned(name: &str, drill: Drill, seed: u64, fault: Fault) {
+        let case = case(name);
+        let sibling = played_over(&case, drill, seed, None);
+        assert_eq!(sibling.verdict(), Verdict::Pass, "seed {seed}: {sibling:?}");
+        let judged = played_over(&case, drill, seed, Some(fault));
+        let facts = judged.facts();
+        assert!(facts.missed, "{fault:?} at seed {seed}: {judged:?}");
+        assert!(
+            !facts.unseen && !facts.violated && !facts.unpremised,
+            "{fault:?} at seed {seed}: {judged:?}"
+        );
+        assert_eq!(judged.verdict(), Verdict::Fail, "{fault:?}: {judged:?}");
+        finish(&case);
+    }
+
+    fn cancel_wait_seed(early: bool) -> u64 {
+        let drawn = |seed: &u64| cancel_wait::Schedule::draw(&InMemoryEntropy::new(*seed)).early;
+        let seed = (0..64).find(|seed| drawn(seed) == early);
+        seed.expect("an early and a late run among 64 seeds")
+    }
+
+    #[test]
+    fn a_status_that_lists_the_alert_recorded_ahead_of_the_raise_reads_fail_by_a_missed_answer() {
+        pinned("drill-pin-status", Drill::StopIntake, 0, Fault::NoteShown);
+    }
+
+    #[test]
+    fn a_losing_settlement_that_answers_another_state_reads_fail_by_a_missed_answer() {
+        let late = cancel_wait_seed(false);
+        pinned(
+            "drill-pin-answer",
+            Drill::CancelWait,
+            late,
+            Fault::WaitMisread,
+        );
+    }
+
+    #[test]
+    fn a_cancel_that_leaves_the_task_running_reads_fail_by_a_missed_answer() {
+        for early in [true, false] {
+            let seed = cancel_wait_seed(early);
+            pinned("drill-pin-cancel", Drill::CancelWait, seed, Fault::TaskKept);
+        }
+    }
+
+    #[test]
+    fn a_losing_completion_that_wakes_the_task_reads_fail_by_a_missed_answer() {
+        let late = cancel_wait_seed(false);
+        pinned("drill-pin-woken", Drill::CancelWait, late, Fault::TaskWoken);
+    }
+
+    #[test]
+    fn a_completion_whose_event_is_left_pending_or_unbound_reads_fail_by_a_missed_answer() {
+        let (early, late) = (cancel_wait_seed(true), cancel_wait_seed(false));
+        pinned(
+            "drill-pin-event",
+            Drill::CancelWait,
+            early,
+            Fault::EventKept,
+        );
+        pinned(
+            "drill-pin-event",
+            Drill::CancelWait,
+            late,
+            Fault::EventUnbound,
+        );
     }
 }
