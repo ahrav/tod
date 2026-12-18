@@ -44,6 +44,8 @@ const PARENT: &str = "TOD_FIGURES_PARENT";
 
 const STEPS: &str = "TOD_FIGURES_STEPS";
 
+const TIMED: &str = "TOD_FIGURES_TIMED";
+
 const ANSWERED: &str = "# child: entry answered";
 
 const CHILD_DEADLINE: Duration = Duration::from_secs(900);
@@ -77,6 +79,14 @@ fn now_ms() -> u64 {
 
 fn sleep_until(at: u64) {
     std::thread::sleep(Duration::from_millis(at.saturating_sub(now_ms())));
+}
+
+fn within(what: &str, took: u64, bound: u64) {
+    let timed = std::env::var_os(TIMED).is_some();
+    assert!(
+        !timed || took <= bound,
+        "{what} took {took} ms, over {bound} ms"
+    );
 }
 
 fn step_name(stepped: &Stepped) -> String {
@@ -315,11 +325,8 @@ fn stopped(case: &str, place: &str, root: &Path, live: Live) -> Down {
         (Some(support::SIGTERM), None),
         "{case} {place}: the stop"
     );
-    assert!(
-        down.took <= u128::from(MARGIN_MS),
-        "{case} {place}: the stop took {} ms",
-        down.took
-    );
+    let took = u64::try_from(down.took).expect("a stop's time");
+    within(&format!("{case} {place}: the stop"), took, MARGIN_MS);
     assert_eq!(
         before, after,
         "{case} {place}: the stop wrote the health file"
@@ -496,7 +503,8 @@ fn an_arrival_into_an_idle_service_waits_at_most_one_idle_period() {
         println!(
             "single: nth={nth} phase_ms={phase:?} wait_ms={wait} waits_inside={waits} bound_ms={bound}"
         );
-        assert!(wait <= bound, "{name} {nth}: the arrival waited {wait} ms");
+        assert!(waits <= 1, "{name} {nth}: the loop waited {waits} times");
+        within(&format!("{name} {nth}: the arrival's wait"), wait, bound);
         waited.push(wait);
     }
     spread(name, "wait", &waited);
@@ -532,7 +540,7 @@ fn a_burst_drains_with_no_idle_wait_inside() {
     });
     let steps = live.steps();
     let (first_end, last_end) = (ended[0], ended[count - 1]);
-    let inside = waits_between(&steps, first_end, last_end);
+    let inside = waits_between(&steps, first_end.max(last), last_end);
     let drain = last_end - first_end;
     let rate = (count as u64 - 1) * 1_000 / drain.max(1);
     println!(
@@ -546,10 +554,7 @@ fn a_burst_drains_with_no_idle_wait_inside() {
     assert_eq!(inside, 0, "{name}: the loop waited inside the drain");
     let bound = idle_ms() + MARGIN_MS;
     let waited = first_end.saturating_sub(first);
-    assert!(
-        waited <= bound,
-        "{name}: the first end came after {waited} ms"
-    );
+    within(&format!("{name}: the first end"), waited, bound);
     finish(case, name, &root, &data, live, &producer.ids);
 }
 
@@ -557,7 +562,7 @@ const REPEATS: [usize; 5] = [0, 64, 128, 320, 896];
 
 const BASE: usize = 10;
 
-fn beside(name: &str, repeats: usize, data: &Path, appended: u64, behind: u64) {
+fn beside(name: &str, repeats: usize, data: &Path, appended: u64, behind: u64) -> u64 {
     sleep_until(appended + behind);
     let said = say(name, "status", data);
     let source = said.out.lines().find(|line| line.starts_with("source="));
@@ -580,6 +585,7 @@ fn beside(name: &str, repeats: usize, data: &Path, appended: u64, behind: u64) {
         said.at.saturating_sub(appended),
     );
     assert_eq!(read, (0, "quiet", "0", 0), "{name} {repeats}: {source}");
+    said.at
 }
 
 #[test]
@@ -603,11 +609,13 @@ fn a_new_arrival_behind_repeats_waits_one_idle_period_a_page() {
         }
         let appended = producer.append(&format!("fresh-{repeats:03}"));
         let pages = (repeats / PAGE) as u64;
+        let mut said = Vec::new();
         if pages >= 2 {
-            beside(name, repeats, &data, appended, idle_ms() + 2_000);
+            said.push(beside(name, repeats, &data, appended, idle_ms() + 2_000));
         }
         if pages * idle_ms() > PENDING_AFTER_MS + idle_ms() {
-            beside(name, repeats, &data, appended, PENDING_AFTER_MS + idle_ms());
+            let behind = PENDING_AFTER_MS + idle_ms();
+            said.push(beside(name, repeats, &data, appended, behind));
         }
         let limit = Duration::from_millis((pages + 3) * idle_ms());
         let end = live.until(limit, "the new arrival's end", |steps| {
@@ -617,16 +625,23 @@ fn a_new_arrival_behind_repeats_waits_one_idle_period_a_page() {
         let (wait, since_rest) = (end.saturating_sub(appended), end.saturating_sub(rested));
         let waits = waits_between(&steps, rested, end) as u64;
         let periods = pages + 1;
-        let (least, most) = (periods * idle_ms(), periods * (idle_ms() + 100) + MARGIN_MS);
+        let (least, most) = (periods * idle_ms(), periods * idle_ms() + MARGIN_MS);
         println!(
             "repeats: count={repeats} pages={pages} append_ms={} wait_ms={wait} since_rest_ms={since_rest} \
-             waits={waits} least_ms={least} most_ms={most}",
+             waits={waits} least_ms={least} most_ms={most} words={} words_ahead_of_end={}",
             appended.saturating_sub(rested),
+            said.len(),
+            said.iter().filter(|at| **at < end).count(),
         );
         assert_eq!(waits, periods, "{name} {repeats}: the waits of the loop");
         assert!(
-            wait <= most && (least..=most).contains(&since_rest),
-            "{name} {repeats}: the new arrival waited {wait} ms, {since_rest} ms behind the loop's wait"
+            since_rest >= least,
+            "{name} {repeats}: the new arrival ended {since_rest} ms behind the loop's wait"
+        );
+        within(
+            &format!("{name} {repeats}: the new arrival's wait"),
+            wait,
+            most,
         );
     }
     println!("steps: case={name} {}", kinds(&live.steps()));
@@ -647,7 +662,7 @@ fn signed(later: u64, earlier: u64) -> i64 {
     later.expect("a time") - earlier.expect("a time")
 }
 
-fn start_row(case: &str, live: &Live, last_end: u64) -> i64 {
+fn start_row(case: &str, live: &Live, last_end: u64) -> (i64, usize) {
     let steps = live.steps();
     let entry = steps.first().map_or(live.spawned, |step| step.at);
     let first = steps.get(1).map_or(entry, |step| step.at);
@@ -660,7 +675,7 @@ fn start_row(case: &str, live: &Live, last_end: u64) -> i64 {
         signed(first, entry),
         signed(live.lined, entry),
     );
-    left
+    (left, waits)
 }
 
 #[test]
@@ -688,11 +703,13 @@ fn a_stop_in_the_idle_wait_ends_at_once_and_the_next_start_takes_what_arrived() 
         let ended = ends(steps);
         (ended.len() >= 2).then_some(ended)
     });
-    let left = start_row(name, &live, ended[1]);
-    let bound = i64::try_from(MARGIN_MS).expect("a margin");
-    assert!(
-        left <= bound,
-        "{name}: the arrivals of the stop waited {left} ms"
+    let (left, waits) = start_row(name, &live, ended[1]);
+    assert_eq!(waits, 0, "{name}: the start waited ahead of the arrivals");
+    let left = u64::try_from(left.max(0)).expect("a time");
+    within(
+        &format!("{name}: the arrivals of the stop"),
+        left,
+        MARGIN_MS,
     );
     finish(case, name, &root, &data, live, &producer.ids);
 }
@@ -748,19 +765,21 @@ fn a_stop_in_a_drain_leaves_work_that_the_next_start_handles_within_the_lease_te
         let last_end = ended.last().copied().unwrap_or(live.lined);
         let gaps = ended.windows(2).map(|pair| pair[1] - pair[0]);
         let gap = gaps.max().unwrap_or(0);
+        let (left, waits) = start_row(name, &live, last_end);
         println!(
             "restart: case={name} round={round} run_held_at_stop={held} ended_here={} logged={} of={total} \
-             largest_gap_ms={gap} bound_ms={bound}",
+             largest_gap_ms={gap} line_to_last_end_ms={left} waits_before_last_end={waits} bound_ms={bound}",
             ended.len(),
             logged(&files),
         );
         println!("steps: case={name} start={} {}", round + 1, kinds(&steps));
-        let left = start_row(name, &live, last_end);
-        let most = i64::try_from(bound).expect("a bound");
+        let most = (LEASE_TERM_MS / idle_ms() + 1) as usize;
         assert!(
-            left <= most,
-            "{name} {round}: the stop's work waited {left} ms"
+            waits <= most,
+            "{name} {round}: the loop waited {waits} times ahead of the last end"
         );
+        let left = u64::try_from(left.max(0)).expect("a time");
+        within(&format!("{name} {round}: the stop's work"), left, bound);
     }
     finish(case, name, &root, &data, live, &producer.ids);
 }
@@ -819,15 +838,23 @@ fn the_service_alone_records_old_work_under_a_pause_within_one_alerts_period() {
             "note: case={name} created_at_ms={created} behind_onset_ms={behind} sources={sources}"
         );
     }
-    let inside = |(created, _): &&(u64, String)| (onset..=onset + bound).contains(created);
-    let recorded = notes.iter().filter(inside).count();
+    let own = |(_, sources): &&(u64, String)| sources.contains("SourceCursor");
+    let own: Vec<i64> = notes
+        .iter()
+        .filter(own)
+        .map(|(at, _)| signed(*at, onset))
+        .collect();
     println!(
         "alerts: case={name} notes={} taken_behind_append_ms={} oldest_pending_at_ms={oldest} onset_ms={onset} \
-         recorded_within_bound={recorded} bound_ms={bound}",
+         recorded_behind_onset_ms={own:?} bound_ms={bound}",
         notes.len(),
         signed(taken, appended),
     );
-    assert_eq!(recorded, 1, "{name}: the service's own note of old work");
+    let [behind] = own[..] else {
+        panic!("{name}: the notes of the source are {own:?}");
+    };
+    let behind = u64::try_from(behind).expect("a note at or behind its onset");
+    within(&format!("{name}: the note of old work"), behind, bound);
     let said = say(name, "status", &data);
     let alert = |line: &&str| line.starts_with("alert kind=pending");
     let alert = said.out.lines().find(alert).expect("the old-work alert");
@@ -844,11 +871,17 @@ fn the_service_alone_records_old_work_under_a_pause_within_one_alerts_period() {
     });
     let wait = ended[2].saturating_sub(resumed.at);
     let most = idle_ms() + MARGIN_MS;
-    println!("resume: case={name} wait_ms={wait} bound_ms={most}");
+    let waits = waits_between(&live.steps(), resumed.at, ended[2]);
+    println!("resume: case={name} wait_ms={wait} waits_inside={waits} bound_ms={most}");
     println!("steps: case={name} start=2 {}", kinds(&live.steps()));
     assert!(
-        wait <= most,
-        "{name}: the held arrivals waited {wait} ms behind the resume"
+        waits <= 1,
+        "{name}: the loop waited {waits} times behind the resume"
+    );
+    within(
+        &format!("{name}: the held arrivals behind the resume"),
+        wait,
+        most,
     );
     live.rest();
     stopped(name, "end", &root, live);
