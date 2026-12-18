@@ -2496,6 +2496,17 @@ mod acceptance {
                     |key: &&Key| matches!(key, Key::Note(_)) || **key == Key::Task(pending);
                 gets[from..].iter().filter(looked).cloned().collect()
             };
+            let ahead = Arc::new(Mutex::new(Vec::new()));
+            let (seen, handle) = (ahead.clone(), fx.rig.worker_store());
+            fx.store.before_get(Key::Task(pending), move || {
+                *locked(&seen) = handle.scan(RecordKind::Note).unwrap();
+            });
+            let again = bound[stream.index(bound.len())];
+            let (rival, refused) = (fx.rig.other_worker(), Arc::new(Mutex::new(None)));
+            let answer = refused.clone();
+            fx.store.after_get(Key::Task(pending), move || {
+                *locked(&answer) = Some(rival.claim(again));
+            });
 
             let from = fx.store.gets().len();
             let pages = claimable_pages(&fx);
@@ -2519,6 +2530,22 @@ mod acceptance {
             let written = notes(&fx);
             let stored: Vec<Key> = written.iter().map(|row| row.record().key()).collect();
             assert_eq!(stored, keys, "each refused claim writes its stand's note");
+            let ran = fx.store.ran();
+            assert_eq!(
+                (ran.before_get, ran.after_get),
+                (1, 1),
+                "the two hooks at the pending task's claim ran"
+            );
+            assert_eq!(
+                *locked(&refused),
+                Some(Err(KernelError::RestartBound)),
+                "inside the pending task's claim, a second worker's claim of one stand is refused at the stand's note"
+            );
+            assert_eq!(
+                written,
+                *locked(&ahead),
+                "the 64 notes behind the grant stand as they stood ahead of it, each with its version and its payload"
+            );
             let texts = locked(&fx.blobs.puts).clone();
             assert_eq!(
                 texts,
