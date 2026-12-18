@@ -34,6 +34,8 @@ mod scan;
 mod serve;
 #[path = "sites.rs"]
 mod sites;
+#[path = "soak.rs"]
+mod soak;
 #[path = "standins.rs"]
 mod standins;
 #[path = "../service/support.rs"]
@@ -1443,7 +1445,8 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 28] = [
+const CASES: [Case; 29] = [
+    ("soak_of_the_entry_settles", true, soak::soak),
     ("fed_root_settles", true, feed::fed_root_settles),
     (
         "lookup_cost_of_unacknowledged_deliveries",
@@ -1579,6 +1582,11 @@ fn main() {
             Some("entry") => std::process::exit(entry::serve(&root)),
             Some("entry-feed") => entry::feed(&root),
             Some("entry-report") => entry::report(&root)
+                .iter()
+                .for_each(|line| println!("{line}")),
+            Some("soak-entry") => std::process::exit(soak::serve(&root)),
+            Some("soak-feed") => soak::feed(&root),
+            Some("soak-report") => soak::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),
             Some("create") => fixture::create(&root),

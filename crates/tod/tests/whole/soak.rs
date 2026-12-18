@@ -1,0 +1,551 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use tod::serve::host::HostFns;
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::run::{Stepped, Wait, Woke};
+use tod::serve::setup::source;
+use tod::serve::stop::Stop;
+use tod::serve::{Host, STARTED, Stops};
+use tod::stores;
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
+use tod_core::records::{DeliveryId, EventStatus, Key, TaskState};
+use tod_intake_spool::IntakeSpool;
+use tod_kernel::PassKind;
+use tod_store_sqlite::system_clock;
+
+use crate::feed::unix_ms;
+use crate::fixture::{goal_arrival, goal_key};
+use crate::host::TIMED_OUT;
+use crate::serve::WAIT_MS;
+use crate::{Shape, new_run, number, role};
+
+const STEADY_MS: &str = "TOD_WHOLE_SOAK_STEADY_MS";
+const RATE: &str = "TOD_WHOLE_SOAK_RATE";
+const CEIL_MS: &str = "TOD_WHOLE_SOAK_CEIL_MS";
+const AHEAD: &str = "TOD_WHOLE_SOAK_AHEAD";
+const RESTART_MS: &str = "TOD_WHOLE_SOAK_RESTART_MS";
+const WINDOW_MS: &str = "TOD_WHOLE_SOAK_WINDOW_MS";
+const PAUSED_MS: &str = "TOD_WHOLE_SOAK_PAUSED_MS";
+const STOPS: &str = "TOD_WHOLE_SOAK_STOPS";
+const PASSES: &str = "soak-passes.log";
+const STARTS: &str = "soak-starts.log";
+const FINISHED: &str = "soak-finished";
+const APPENDED: &str = "soak-appended";
+const HOLD: &str = "soak.hold";
+const STOP: &str = "soak.stop";
+const FED: &str = "soak-feed.done";
+
+fn layout(root: &Path) -> Layout {
+    Layout::new(root).expect("the root resolves")
+}
+
+fn millis(name: &str, default: u64) -> Duration {
+    Duration::from_millis(number(name).map_or(default, |millis| millis as u64))
+}
+
+fn count_of(path: &Path) -> u64 {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.trim().parse().unwrap_or(0)
+}
+
+fn keep(file: &File, count: u64) {
+    file.write_all_at(format!("{count:>12}\n").as_bytes(), 0)
+        .expect("the count's file takes its line");
+}
+
+fn append_to(path: &Path) -> File {
+    let opened = OpenOptions::new().create(true).append(true).open(path);
+    opened.expect("the log opens")
+}
+
+fn counter(path: &Path) -> File {
+    let opened = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path);
+    opened.expect("the count's file opens")
+}
+
+struct Tally {
+    mark: Instant,
+    from: Instant,
+    kinds: BTreeMap<String, (u64, u64, u64)>,
+    finished: u64,
+    stored: u64,
+    stepped: bool,
+    count: File,
+    passes: File,
+    starts: File,
+}
+
+fn of_status(name: &str) -> String {
+    let text = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = text.lines().find_map(|line| line.strip_prefix(name));
+    let value = line.and_then(|rest| rest.split_whitespace().next());
+    value.unwrap_or("?").to_owned()
+}
+
+impl Tally {
+    fn flush(&mut self, started: Instant) {
+        let kinds: Vec<String> = self
+            .kinds
+            .iter()
+            .map(|(kind, (count, sum, max))| format!("{kind} n={count} sum_us={sum} max_us={max}"))
+            .collect();
+        let fds = fs::read_dir("/proc/self/fd").map_or(0, Iterator::count);
+        let line = format!(
+            "w t_ms={} up_ms={} finished={} stored={} rss_kb={} hwm_kb={} threads={} fds={fds} | {}",
+            unix_ms(),
+            started.elapsed().as_millis(),
+            self.finished,
+            self.stored,
+            of_status("VmRSS:"),
+            of_status("VmHWM:"),
+            of_status("Threads:"),
+            kinds.join("; ")
+        );
+        writeln!(self.passes, "{line}").expect("the pass log takes a line");
+        self.kinds.clear();
+        self.from = Instant::now();
+    }
+}
+
+fn kind_of(stepped: &Stepped) -> String {
+    match stepped {
+        Stepped::Paused(took) if took.stored > 0 => "Paused".to_owned(),
+        Stepped::Paused(_) => "PausedNone".to_owned(),
+        Stepped::Unread => "Unread".to_owned(),
+        Stepped::Passed(pass) => match &pass.did {
+            PassKind::Relayed(turn) => format!("Relayed:{:?}", turn.request),
+            PassKind::Ended(cause) => format!("Ended:{cause:?}"),
+            other => format!("{other:?}"),
+        },
+    }
+}
+
+fn site_of(stop: &Stop<'_>) -> String {
+    let text = match stop {
+        Stop::Written(status) => format!("Written:{}", status.word()),
+        other => format!("{other:?}"),
+    };
+    let cut = text.find(['(', '{']).unwrap_or(text.len());
+    text[..cut].trim().to_owned()
+}
+
+pub fn serve(root: &Path) -> i32 {
+    let started = Instant::now();
+    let window = millis(WINDOW_MS, 10_000);
+    let period = number(WAIT_MS).map(|millis| Duration::from_millis(millis as u64));
+    let limit = number(crate::LIMIT_MS).map(|millis| Duration::from_millis(millis as u64));
+    let count = counter(&root.join(FINISHED));
+    let tally = Arc::new(Mutex::new(Tally {
+        mark: started,
+        from: started,
+        kinds: BTreeMap::new(),
+        finished: count_of(&root.join(FINISHED)),
+        stored: 0,
+        stepped: false,
+        count,
+        passes: append_to(&root.join(PASSES)),
+        starts: append_to(&root.join(STARTS)),
+    }));
+    let stops: Stops = {
+        let tally = Arc::clone(&tally);
+        Arc::new(move |stop: Stop<'_>| {
+            let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = started.elapsed().as_micros();
+            let Stop::Stepped(stepped) = stop else {
+                let site = site_of(&stop);
+                writeln!(tally.starts, "site {site} at_us={at}").expect("the start log takes a line");
+                return;
+            };
+            let took = u64::try_from(tally.mark.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let kind = kind_of(stepped);
+            if !tally.stepped {
+                tally.stepped = true;
+                writeln!(tally.starts, "site first-step:{kind} at_us={at} took_us={took}")
+                    .expect("the start log takes a line");
+            }
+            let entry = tally.kinds.entry(kind).or_insert((0, 0, 0));
+            *entry = (entry.0 + 1, entry.1 + took, entry.2.max(took));
+            if let Stepped::Paused(took) = stepped {
+                tally.stored += took.stored as u64;
+            }
+            let finished = matches!(
+                stepped,
+                Stepped::Passed(pass) if pass.did == PassKind::Ended(tod_kernel::EndCause::Finished)
+            );
+            if finished {
+                tally.finished += 1;
+                keep(&tally.count, tally.finished);
+            }
+            if tally.from.elapsed() >= window {
+                tally.flush(started);
+            }
+            if limit.is_some_and(|limit| started.elapsed() > limit) {
+                eprintln!("soak: the start passed its limit");
+                tally.flush(started);
+                std::process::exit(TIMED_OUT);
+            }
+            tally.mark = Instant::now();
+        })
+    };
+    let wait: Wait = {
+        let (tally, stop) = (Arc::clone(&tally), root.join(STOP));
+        let mut stopping = false;
+        Box::new(move |given: Duration| {
+            let until = Instant::now() + period.unwrap_or(given);
+            loop {
+                if stop.exists() {
+                    let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+                    if stopping {
+                        tally.flush(started);
+                        return Woke::Done;
+                    }
+                    stopping = true;
+                    tally.mark = Instant::now();
+                    return Woke::Again;
+                }
+                let Some(left) = until.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                std::thread::sleep(left.min(Duration::from_millis(20)));
+            }
+            let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+            if tally.from.elapsed() >= window {
+                tally.flush(started);
+            }
+            tally.mark = Instant::now();
+            Woke::Again
+        })
+    };
+    let host = Host {
+        store_clock: Arc::new(system_clock),
+        wait,
+        stops,
+        fns: HostFns::system(),
+    };
+    let tls = crate::support::tls();
+    {
+        let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = started.elapsed().as_micros();
+        writeln!(tally.starts, "site entry-called at_us={at} unix_ms={}", unix_ms())
+            .expect("the start log takes a line");
+    }
+    let status = tod::serve::entry(crate::support::line(), root, host, tls);
+    eprintln!("soak: the entry returned {status}");
+    i32::from(status)
+}
+
+fn spool_of(root: &Path, limit: Duration) -> IntakeSpool {
+    let dir = layout(root).data().join(SPOOL);
+    let started = Instant::now();
+    loop {
+        if dir.join(tod_intake_spool::FILE_NAME).exists()
+            && let Ok(spool) = IntakeSpool::open(&dir)
+        {
+            return spool;
+        }
+        if started.elapsed() > limit {
+            eprintln!("soak-feed: no spool inside {} s", limit.as_secs());
+            std::process::exit(TIMED_OUT);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+pub fn feed(root: &Path) {
+    let (steady, ceil) = (millis(STEADY_MS, 60_000), millis(CEIL_MS, 20_000));
+    let rate = number(RATE).unwrap_or(10) as u128;
+    let ahead = number(AHEAD).unwrap_or(64) as u64;
+    let (hold, finished) = (root.join(HOLD), root.join(FINISHED));
+    let mut spool = spool_of(root, Duration::from_secs(180));
+    let count = counter(&root.join(APPENDED));
+    let mut log = append_to(&root.join("soak-feed.log"));
+    let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
+    let mut noted = Instant::now();
+    loop {
+        let at = began.elapsed();
+        if at >= steady + ceil {
+            break;
+        }
+        let phase = if at < steady { "steady" } else { "ceiling" };
+        if noted.elapsed() >= Duration::from_secs(10) {
+            noted = Instant::now();
+            writeln!(log, "f t_ms={} at_ms={} phase={phase} appended={appended} refused={refused}", unix_ms(), at.as_millis())
+                .expect("the feeder's log takes a line");
+        }
+        let due = if at < steady {
+            u64::try_from(at.as_micros() * rate / 1_000_000).unwrap_or(u64::MAX) + 1
+        } else {
+            count_of(&finished) + ahead
+        };
+        if appended >= due || hold.exists() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let goal = usize::try_from(appended + 1).expect("a goal's number");
+        match spool.append(&source(), &goal_arrival(goal)) {
+            Ok(_) => {
+                appended += 1;
+                keep(&count, appended);
+            }
+            Err(error) => {
+                refused += 1;
+                if refused <= 20 || refused % 1_000 == 0 {
+                    eprintln!("soak-feed: goal {goal}: {:?} {}", error.kind(), error.detail());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                spool = spool_of(root, Duration::from_secs(180));
+            }
+        }
+    }
+    writeln!(log, "f t_ms={} done appended={appended} refused={refused}", unix_ms())
+        .expect("the feeder's log takes a line");
+    fs::write(root.join(FED), appended.to_string()).expect("the feeder's mark");
+}
+
+fn start(root: &Path, shape: Shape, tag: &str) -> (Child, u128) {
+    let mut command = role(root, "soak-entry", shape);
+    command
+        .stdout(Stdio::piped())
+        .stderr(append_to(&root.join("soak-entry.err")));
+    let began = Instant::now();
+    let mut child = command.spawn().expect("the service starts");
+    let out = child.stdout.take().expect("the service's output is piped");
+    let mut reader = BufReader::new(out);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line);
+    let took = began.elapsed().as_millis();
+    if !(read.is_ok_and(|read| read > 0) && line.starts_with(STARTED)) {
+        let status = child.wait();
+        panic!("start {tag}: no started line: {line:?}, {status:?}, root {root:?}");
+    }
+    std::thread::spawn(move || {
+        let mut rest = String::new();
+        while reader.read_line(&mut rest).is_ok_and(|read| read > 0) {
+            rest.clear();
+        }
+    });
+    (child, took)
+}
+
+fn stop(root: &Path, child: &mut Child, kind: &str) -> String {
+    let began = Instant::now();
+    match kind {
+        "kill" => drop(child.kill()),
+        "term" => {
+            let sent = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            assert!(sent.is_ok(), "the signal is sent");
+        }
+        _ => {
+            File::create(root.join(HOLD)).expect("the hold file");
+            std::thread::sleep(Duration::from_millis(100));
+            File::create(root.join(STOP)).expect("the stop file");
+        }
+    }
+    let status = child.wait().expect("the service is collected");
+    let _ = fs::remove_file(root.join(STOP));
+    format!(
+        "stop={kind} code={:?} signal={:?} stop_ms={}",
+        status.code(),
+        status.signal(),
+        began.elapsed().as_millis()
+    )
+}
+
+fn sum_of(path: &Path, sum: &mut (u64, u64, u64)) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            sum_of(&entry.path(), sum);
+        }
+    } else {
+        *sum = (sum.0 + 1, sum.1 + meta.len(), sum.2 + meta.blocks() * 512);
+    }
+}
+
+fn sizes(data: &Path) -> String {
+    let mut names: Vec<_> = fs::read_dir(data).into_iter().flatten().flatten().collect();
+    names.sort_by_key(fs::DirEntry::file_name);
+    let parts = names.iter().map(|entry| {
+        let mut sum = (0, 0, 0);
+        sum_of(&entry.path(), &mut sum);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        format!("{name}:files={}:bytes={}:disk={}", sum.0, sum.1, sum.2)
+    });
+    parts.collect::<Vec<_>>().join(" ")
+}
+
+fn operator(root: &Path, word: &str) -> String {
+    let began = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+        .arg(word)
+        .arg(layout(root).data())
+        .output()
+        .expect("the operator's binary runs");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().replace('\n', " / ");
+    format!(
+        "tod {word}: ms={} status={:?} out={:?} err={:?}",
+        began.elapsed().as_millis(),
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+fn observe(root: &Path, label: &str) {
+    let data = layout(root).data().to_path_buf();
+    let spool = IntakeSpool::open(&data.join(SPOOL));
+    let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
+    println!(
+        "{label} appended={} finished={} spool={ends:?} | {}",
+        count_of(&root.join(APPENDED)),
+        count_of(&root.join(FINISHED)),
+        sizes(&data)
+    );
+    for _ in 0..3 {
+        println!("{label} {}", operator(root, "status"));
+    }
+}
+
+fn nap(span: Duration, child: &mut Child, until: impl Fn() -> bool) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < span && !until() {
+        if child.try_wait().ok().flatten().is_some() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+pub fn soak() {
+    let shape = Shape::of_env();
+    let root = new_run().join("soak");
+    fs::create_dir_all(&root).expect("the root's directory is made");
+    let (steady, ceil) = (millis(STEADY_MS, 60_000), millis(CEIL_MS, 20_000));
+    let restart = millis(RESTART_MS, 30_000);
+    let paused = number(PAUSED_MS).map(|millis| Duration::from_millis(millis as u64));
+    let kinds = std::env::var(STOPS).unwrap_or_else(|_| "drain,kill".to_owned());
+    let kinds: Vec<&str> = kinds.split(',').collect();
+    println!("soak root {root:?} unix_ms={}", unix_ms());
+    let fed = root.join(FED);
+    std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| {
+            let err = File::create(root.join("soak-feed.err")).expect("the feeder's log");
+            role(&root, "soak-feed", shape).stderr(err).status()
+        });
+        let mut began = None;
+        for cycle in 1.. {
+            let label = format!("cycle {cycle}");
+            let (mut child, start_ms) = start(&root, shape, &label);
+            let _ = fs::remove_file(root.join(HOLD));
+            let began = *began.get_or_insert_with(Instant::now);
+            let alive = nap(restart / 2, &mut child, || fed.exists());
+            println!("{label} live {}", operator(&root, "status"));
+            let alive = alive && nap(restart / 2, &mut child, || fed.exists());
+            let last = fed.exists() || began.elapsed() > steady + ceil + restart;
+            let kind = if last { "drain" } else { kinds[(cycle - 1) % kinds.len()] };
+            let ended = stop(&root, &mut child, kind);
+            println!(
+                "{label} start_ms={start_ms} alive={alive} at_ms={} unix_ms={} {ended}",
+                began.elapsed().as_millis(),
+                unix_ms()
+            );
+            observe(&root, &label);
+            if last {
+                break;
+            }
+            if let Some(span) = paused.filter(|_| kind == "drain") {
+                println!("{label} {}", operator(&root, "pause"));
+                let _ = fs::remove_file(root.join(HOLD));
+                let (mut child, start_ms) = start(&root, shape, &label);
+                nap(span, &mut child, || false);
+                let ended = stop(&root, &mut child, "drain");
+                println!("{label} paused start_ms={start_ms} {ended}");
+                println!("{label} {}", operator(&root, "resume"));
+            }
+        }
+        let fed = feeder.join().expect("the feeder's thread");
+        assert!(fed.is_ok_and(|status| status.success()), "the feeder ends, root {root:?}");
+    });
+    let lines = role(&root, "soak-report", shape)
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("the report role runs");
+    let text = String::from_utf8_lossy(&lines.stdout).into_owned();
+    println!("{text}");
+    let settled = text.lines().any(|line| line == "soak settled=true");
+    assert!(settled, "the root settles behind the last stop, root {root:?}");
+}
+
+pub fn report(root: &Path) -> Vec<String> {
+    let data = layout(root).data().to_path_buf();
+    let opened = match stores::open(&data) {
+        Ok(opened) => opened,
+        Err(error) => return vec![format!("stores refused={error:?}")],
+    };
+    let store = &opened.records;
+    let appended = count_of(&root.join(APPENDED));
+    let mut lines = Vec::new();
+    let (mut tasks, mut done, mut events, mut handled) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for kind in RecordKind::ALL {
+        let rows = store.scan(kind).expect("the store scans");
+        lines.push(format!("rows {kind:?}={}", rows.len()));
+        for row in &rows {
+            match row.record() {
+                Record::Task(task) => {
+                    tasks += 1;
+                    done += u64::from(task.state == TaskState::Done);
+                }
+                Record::Event(event) => {
+                    events += 1;
+                    handled += u64::from(event.status == EventStatus::Handled);
+                }
+                _ => {}
+            }
+        }
+    }
+    let missing = (1..=appended)
+        .filter(|goal| {
+            let key = goal_key(usize::try_from(*goal).expect("a goal's number"));
+            let delivery = DeliveryId::new(source(), key);
+            !matches!(store.event_by_delivery(&delivery), Ok(Some(_)))
+        })
+        .count();
+    let spool = IntakeSpool::open(&data.join(SPOOL));
+    let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
+    let cursor = match store.get(&Key::SourceCursor(source())) {
+        Ok(Some(row)) => match row.record() {
+            Record::SourceCursor(cursor) => Some((cursor.position, cursor.last_failure.is_some())),
+            _ => None,
+        },
+        _ => None,
+    };
+    lines.push(format!(
+        "tasks total={tasks} done={done} events total={events} handled={handled} appended={appended} missing={missing}"
+    ));
+    lines.push(format!("spool={ends:?} cursor={cursor:?}"));
+    let drained = match (&ends, cursor) {
+        (Ok((Some(last), Some(acked))), Some((at, false))) => last == acked && at == *last,
+        _ => false,
+    };
+    let counted = [tasks, done, events, handled].iter().all(|count| *count == appended);
+    let settled = counted && missing == 0 && drained;
+    lines.push(format!("soak settled={settled}"));
+    lines
+}
