@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CorrelationId, EventId, EventStatus, Key, OperationId, OperationState, Receipt, Serves, TaskId,
-    TaskState, Timestamp, WaitState,
+    CorrelationId, EventId, EventStatus, Key, OperationId, OperationState, Receipt, Serves,
+    SourceId, TaskId, TaskState, Timestamp, WaitState,
 };
 use tod_core::verbs::{Lease, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::{CheckStage, KernelError};
@@ -42,10 +42,15 @@ pub enum Form {
     FinishEarly,
     DispatchUnknown,
     ReceiptFailed,
+    IntakeAbsent,
+    HealthAbsent,
+    FinishWaiting,
+    BindCompletion,
+    StepCompletion,
 }
 
 impl Form {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 21] = [
         Self::ClaimAbsent,
         Self::BindAbsent,
         Self::ReconcileAbsent,
@@ -62,6 +67,11 @@ impl Form {
         Self::FinishEarly,
         Self::DispatchUnknown,
         Self::ReceiptFailed,
+        Self::IntakeAbsent,
+        Self::HealthAbsent,
+        Self::FinishWaiting,
+        Self::BindCompletion,
+        Self::StepCompletion,
     ];
 
     #[must_use]
@@ -83,6 +93,11 @@ impl Form {
             Self::FinishEarly => "stray.finish_early",
             Self::DispatchUnknown => "stray.dispatch_unknown",
             Self::ReceiptFailed => "stray.receipt_failed",
+            Self::IntakeAbsent => "stray.intake_absent",
+            Self::HealthAbsent => "stray.health_absent",
+            Self::FinishWaiting => "stray.finish_waiting",
+            Self::BindCompletion => "stray.bind_completion",
+            Self::StepCompletion => "stray.step_completion",
         }
     }
 }
@@ -98,6 +113,8 @@ enum Call {
     Step(Vec<EventId>, StepEnd),
     Register(WaitRequest),
     Dispatch(OperationId),
+    Intake(SourceId),
+    Health(SourceId),
 }
 
 fn stranger() -> Option<(TaskId, EventId)> {
@@ -176,14 +193,14 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
             })?;
             Call::Step(vec![bare.id], StepEnd::Continue)
         }
-        Form::FinishEarly => {
+        Form::FinishEarly | Form::FinishWaiting => {
             let own = own?;
             let open = |state| matches!(state, Intended | Failed);
             let mut operations = view.operations();
             operations.find(|held| held.task == own && open(held.state))?;
             let waiting =
                 |wait: &tod_core::records::Wait| wait.task == own && wait.state == WaitState::Open;
-            if view.waits().any(waiting) {
+            if view.waits().any(waiting) != (form == Form::FinishWaiting) {
                 return None;
             }
             Call::Step(Vec::new(), StepEnd::Finish)
@@ -199,12 +216,47 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
         Form::ReceiptFailed => {
             Call::Receipt(view.operations().find(|held| held.state == Failed)?.id)
         }
+        Form::IntakeAbsent | Form::HealthAbsent => {
+            let source = SourceId::new("stray").ok()?;
+            if view.cursor(source.clone()).is_some() {
+                return None;
+            }
+            if form == Form::IntakeAbsent {
+                Call::Intake(source)
+            } else {
+                Call::Health(source)
+            }
+        }
+        Form::BindCompletion => {
+            let unbound = view.events().find(|event| {
+                event.correlation_id.is_some()
+                    && event.task.is_none()
+                    && event.status == EventStatus::Pending
+            })?;
+            Call::Bind(unbound.id)
+        }
+        Form::StepCompletion => {
+            let unsettled = |id: CorrelationId| {
+                view.wait(id)
+                    .is_none_or(|wait| wait.state == WaitState::Open)
+            };
+            let bound = view.events().find(|event| {
+                event.task.is_some_and(mine)
+                    && event.status == EventStatus::Pending
+                    && event.correlation_id.is_some_and(unsettled)
+            })?;
+            Call::Step(vec![bound.id], StepEnd::Continue)
+        }
     })
 }
 
 fn owed(form: Form, call: &Call) -> KernelError {
     use KernelError as E;
     match (form, call) {
+        (Form::BindCompletion, _) => E::NotBuilt,
+        (_, Call::Intake(source) | Call::Health(source)) => {
+            E::NotFound(Key::SourceCursor(source.clone()))
+        }
         (_, Call::Claim(task) | Call::Cancel(task)) => E::NotFound(Key::Task(*task)),
         (_, Call::Bind(event)) => E::NotFound(Key::Event(*event)),
         (Form::ReceiptFailed, _) => E::IllegalTransition,
@@ -268,6 +320,12 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
             });
             answer.map(|answer| answer.map(|_| ()))
         }
+        Call::Intake(source) => {
+            let verb = Verb::Intake(source.clone());
+            let answer = ctx.call(verb, None, |kernel| kernel.intake(&source, 1));
+            Some(answer.map(|_| ()))
+        }
+        Call::Health(source) => Some(ctx.probe(&source).map(|_| ())),
     }
 }
 
@@ -288,10 +346,18 @@ fn moved(form: Form, after: &Snapshot, task: Option<TaskId>) -> bool {
 
 fn settled(form: Form, call: &Call, after: &Snapshot) -> bool {
     let Call::Dispatch(id) = call else {
-        return false;
+        return form == Form::BindCompletion;
     };
     let stored = after.operation(*id).map(|held| held.state);
     form == Form::DispatchUnknown && stored.is_some_and(|state| state != OperationState::Unknown)
+}
+
+/// `Stray` skips error classification when `FinishWaiting` returns `Unproven(CheckStage::Evidence)` and the
+/// post-call snapshot contains zero `Open` waits for the task.
+fn passed(form: Form, error: &KernelError, after: &Snapshot, task: Option<TaskId>) -> bool {
+    let mut waits = after.waits();
+    let open = waits.any(|wait| Some(wait.task) == task && wait.state == WaitState::Open);
+    form == Form::FinishWaiting && *error == KernelError::Unproven(CheckStage::Evidence) && !open
 }
 
 #[derive(Default)]
@@ -330,9 +396,18 @@ impl Role for Stray {
                 Some(Err(error)) => {
                     ctx.count(OTHER);
                     let after = ctx.world().snapshot();
-                    Some(classify(&error, moved(form, &after, task))?)
+                    if passed(form, &error, &after, task) {
+                        None
+                    } else {
+                        Some(classify(&error, moved(form, &after, task))?)
+                    }
                 }
-                Some(Ok(())) if settled(form, &call, &ctx.world().snapshot()) => None,
+                Some(Ok(())) if settled(form, &call, &ctx.world().snapshot()) => {
+                    if form == Form::BindCompletion {
+                        ctx.count(form.name());
+                    }
+                    None
+                }
                 Some(Ok(())) => {
                     return Err(Failure {
                         id: FailureId::Clause(form.name().to_owned()),
