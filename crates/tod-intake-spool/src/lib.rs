@@ -350,6 +350,8 @@ impl IntakeSpool {
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
+    /// If the check passes and the log is nonempty, `empty_log` calls `rewrite` and then truncates the log before
+    /// `open` returns the handle.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -365,13 +367,24 @@ impl IntakeSpool {
     /// # Errors
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
-    /// errors. For other failures, `Failed` identifies the step. The mode checks resolve entries by name, so the
+    /// errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
+    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
+    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
+    /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
+    /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
+    /// `Failed` at "find the spool's log as a regular file" with code 0.
+    /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
     ///
     /// If the directory's sync fails, the engine attempts to remove the empty log when the last connection closes.
     /// A later successful `open` leaves both the earlier log's removal and the durability of its directory entry
-    /// uncertain.
+    /// uncertain. `admit` calls `empty_log` behind a successful `sync(live)`, so an `open` whose directory sync
+    /// fails returns before `rewrite` or the log checkpoint.
+    ///
+    /// A power loss after the `PRAGMA main.wal_checkpoint(TRUNCATE)` of `empty_log` and before its last `sync`
+    /// can leave the log's truncation unpersisted.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
         Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }
@@ -481,9 +494,7 @@ impl IntakeSpool {
         }
     }
 
-    /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
-    /// lock exclusive until `sync` has passed, and the connection closes before `live` releases the lock. `path`
-    /// identifies the main database file.
+    /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.
     fn adopt(
         connection: Connection,
         path: &Path,
@@ -494,6 +505,7 @@ impl IntakeSpool {
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
+    /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
     fn admit(
         connection: Connection,
         path: &Path,
@@ -1092,7 +1104,7 @@ fn empty_log(
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
     let (absent, stood) = match owed {
         Owed::Nothing => return Ok(()),
         Owed::Made => (true, false),
@@ -1100,13 +1112,22 @@ fn empty_log(
         Owed::Stood => (false, true),
     };
     let name = sidecar(path, "-wal");
-    match (optional_metadata(&name)?, absent) {
-        (Some(log), _) if log.is_file() && !has_second_link(&log) => {}
+    let checked = match (optional_metadata(&name)?, absent) {
+        (Some(log), _) if log.is_file() && !has_second_link(&log) => log,
         (None, true) => return Ok(()),
         _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
+    };
+    let log = File::options()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .map_err(OpenError::io(LOG_SYNC))?;
+    let opened = log.metadata().map_err(OpenError::io(LOG_SYNC))?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) || has_second_link(&opened) {
+        return Err(OpenError::Failed { step: LOG, code: 0 });
     }
-    let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
+        rewrite(connection, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1122,6 +1143,55 @@ fn empty_log(
         return Ok(());
     }
     sync(&log).map_err(OpenError::io(LOG_SYNC))
+}
+
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
+    let (held, frames) = connection
+        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(OpenError::engine(EMPTY))?;
+    let (0, Ok(frames)) = (held, u64::try_from(frames)) else {
+        return Err(OpenError::Failed {
+            step: EMPTY,
+            code: 5,
+        });
+    };
+    let page: i64 = connection
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(OpenError::engine(EMPTY))?;
+    let end = 32 + frames * (24 + page.unsigned_abs());
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
+        let code = if busy(&error) { 5 } else { code(&error) };
+        return Err(OpenError::Failed { step: EMPTY, code });
+    }
+    let written = (|| {
+        let mut piece = vec![0; size(end)];
+        let mut at = 0;
+        while at < end {
+            let read = log.read_at(&mut piece[..size(end - at)], at)?;
+            if read == 0 && frames > 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            } else if read == 0 {
+                break;
+            }
+            log.write_all_at(&piece[..read], at)?;
+            at += read as u64;
+        }
+        sync(log)
+    })();
+    let ended = connection.execute_batch("ROLLBACK");
+    written.map_err(OpenError::io(LOG_SYNC))?;
+    ended.map_err(OpenError::engine(EMPTY))
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
