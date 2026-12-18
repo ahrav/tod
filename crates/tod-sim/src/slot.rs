@@ -2137,11 +2137,12 @@ mod tests {
         fn the_grounds_of_a_mark_a_bind_and_a_finish_count_the_entries_beside_the_chain() {
             let held = admitting(|_| ());
             let [mark, bind] = marks();
-            let of = |mark: &Mark| {
-                let mut grounds = grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+            let beside = |mark: &Mark, view: &Snapshot, judged| {
+                let mut grounds = grounds(&mark.verb, mark.lease.as_ref(), view, judged);
                 grounds.retain(|ground| !matches!(ground, Ground::Plan { .. }));
                 grounds
             };
+            let of = |mark: &Mark| beside(mark, &held, true);
             let size = |least| Ground::TooLarge {
                 scope: scope(),
                 least,
@@ -2161,7 +2162,7 @@ mod tests {
             let unchained = [Ground::Unproven(task()), size(usize::MAX)];
             assert_eq!(of(&finish(Vec::new())), unchained);
             let serving = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
-            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &serving, false);
+            let of = |mark: &Mark| beside(mark, &serving, false);
             assert_eq!(of(&finish(Vec::new())), [size(63)]);
             assert_eq!(of(&finish(vec![event(4, "k1").id])), [size(62)]);
             assert!(size(2).holds(&held));

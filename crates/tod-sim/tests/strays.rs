@@ -4,6 +4,7 @@ use tod_sim::report::{Oracle, Report, SWEEP_SEEDS};
 use tod_sim::roles::knots::TIED;
 use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::SEND_DENIED;
+use tod_sim::roles::{PLAN_REFUSED, PLAN_STALE, PLAN_UNREPEATED};
 use tod_sim::scenarios::strays::{I1_STRAY, I3_UNBOUND, I4_KNOT, cases};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
@@ -46,6 +47,17 @@ fn every_dev_seed_passes_and_each_form_meets_its_own_answer() {
         .filter(|name| answered[name] == 0)
         .collect();
     assert_eq!(unmet, Vec::<&str>::new(), "{answered:?}");
+}
+
+#[test]
+fn every_dev_seed_holds_each_plan_refusal_at_the_last_new_read_of_its_call() {
+    let counted = swept(I1_STRAY, &[PLAN_REFUSED, PLAN_STALE, PLAN_UNREPEATED]);
+    assert!(counted[PLAN_REFUSED] >= 256, "{counted:?}");
+    assert_eq!(
+        counted[PLAN_STALE] + counted[PLAN_UNREPEATED],
+        0,
+        "{counted:?}"
+    );
 }
 
 #[test]

@@ -1128,6 +1128,63 @@ fn the_window_of_a_refusal_is_cut_at_the_last_new_read_of_its_call() {
     assert_eq!(windows, [Some(disputed), Some(verified)], "{text}");
 }
 
+/// A `Park` with an empty `waits` list retains its `Illegal` refusal ground until the call commits an open wait
+/// for the task. The read after that commit moves the `fresh` cut past the ground.
+#[test]
+fn the_window_of_a_plan_refusal_is_cut_at_the_last_new_read_of_its_call() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{CancelRule, Key, Wait};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut made = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut made, true) {
+            return None;
+        }
+        let store = Arc::clone(ctx.store());
+        let now = ctx.world().store_time();
+        let park = Verb::CommitStep {
+            then: StepEnd::Park,
+            handled: Vec::new(),
+            waits: Vec::new(),
+            destinations: Vec::new(),
+        };
+        let answer = ctx.call(park, Some(&lease), |_| {
+            let read = store.get(&Key::Task(lease.task)).expect("a read");
+            let Some(Record::Task(task)) = read.map(|held| held.record().clone()) else {
+                panic!("a task row");
+            };
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            let (scope, home) = (task.scope, task.compartment);
+            let wait = Wait::new(correlation(), task.id, trigger, now, rule, scope, home, now);
+            let put = Transaction::new().put(Record::Wait(wait), Expect::Absent);
+            store.commit(put).expect("the wait");
+            store.get(&Key::Wait(correlation())).expect("a read");
+            store.get(&Key::Wait(correlation())).expect("a read");
+            Err::<(), _>(KernelError::Unavailable)
+        });
+        let stages = [Stage::Illegal, Stage::Foreign, Stage::Absent];
+        hold(&sink, "the windows").push(stages.map(|stage| ctx.window(stage)));
+        Some(taken(answer))
+    });
+    let mut parked = scenario(vec![vec![pump(), role]], one_arrival());
+    parked.profile.drawn_crashes = false;
+    let report = run(parked, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |refused| Window {
+        passed: true,
+        refused,
+        fresh: at(false, true),
+        ahead: at(false, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let expected = [true, false, false].map(|refused| Some(window(refused)));
+    assert_eq!(windows, [expected], "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.
