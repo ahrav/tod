@@ -391,7 +391,6 @@ mod tests {
     use super::{
         DESTINATION, Missed, World, arrival, held_write, held_writes, hex, judge, judged, played,
     };
-    use crate::drill::kill::MARKER;
     use crate::drill::verdict::{Judge, Judged, Verdict};
     use crate::drill::{Drill, Recovery};
     use crate::serve::layout::SINK;
@@ -483,8 +482,7 @@ mod tests {
         let world = World::build(case.path(), Drill::KillAfterAccept, 6).expect("a world");
         let sink = world.layout.data().join(SINK);
         let made = fs::metadata(&sink).unwrap();
-        #[cfg(target_os = "linux")]
-        {
+        if cfg!(target_os = "linux") {
             let descriptors = fs::read_dir("/proc/self/fd").unwrap();
             let open = descriptors.filter(|entry| {
                 let found = fs::metadata(entry.as_ref().unwrap().path());
@@ -584,6 +582,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_marker_stands_in_the_directory_the_world_built_whatever_its_name_holds() {
+        use crate::drill::kill::MARKER;
+
         let case = case("drill-marker");
         let world = World::build(case.path(), Drill::KillAfterAccept, 10).expect("a world");
         let run = world.run.path().to_path_buf();
