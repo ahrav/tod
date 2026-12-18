@@ -11,7 +11,7 @@ use tod_core::ports::record_store::{RecordStore, Versioned};
 
 use super::super::super::{clock, connect, layout, remove};
 use super::{bytes, closed_store, holds, len, log, logged_store, plant, put, subject};
-use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, owner_only};
+use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, index_owner_only};
 
 const REFUSED: OpenError = OpenError::Failed {
     step: "open the store file",
@@ -475,7 +475,7 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     let owner = fs::metadata(dir.join(FILE_NAME))
         .expect("read the database")
         .uid();
-    let owner_only = |at: &Path, found: &fs::Metadata| owner_only(at, found, owner);
+    let owner_only = |at: &Path, found: &fs::Metadata| index_owner_only(at, found, owner);
     let pinned = File::open(&at).expect("hold the index's file");
     set_mode(&at, 0o000);
     let found = fs::symlink_metadata(&at).expect("the first read");
