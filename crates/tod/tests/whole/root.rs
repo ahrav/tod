@@ -1,5 +1,7 @@
 #[path = "crowd.rs"]
 mod crowd;
+#[path = "entry.rs"]
+mod entry;
 #[path = "fixture.rs"]
 mod fixture;
 #[path = "halt.rs"]
@@ -22,10 +24,14 @@ mod replace;
 mod retire;
 #[path = "scan.rs"]
 mod scan;
+#[path = "serve.rs"]
+mod serve;
 #[path = "sites.rs"]
 mod sites;
 #[path = "standins.rs"]
 mod standins;
+#[path = "../service/support.rs"]
+mod support;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -144,6 +150,9 @@ pub fn waits() -> bool {
 }
 
 pub fn source() -> SourceId {
+    if serve::chosen() {
+        return tod::serve::setup::source();
+    }
     SourceId::new("whole-source").expect("a source name")
 }
 
@@ -1428,7 +1437,12 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 25] = [
+const CASES: [Case; 26] = [
+    (
+        "entry_sweep_settles_each_root",
+        true,
+        entry::sweep,
+    ),
     ("lock_beside_producers", true, many::lock_beside_producers),
     (
         "log_growth_under_a_stalled_reader",
@@ -1550,6 +1564,11 @@ fn main() {
         match role.to_str() {
             Some("peer") => peer::play(&root),
             Some("host") => std::process::exit(host::run(&root)),
+            Some("entry") => std::process::exit(entry::serve(&root)),
+            Some("entry-feed") => entry::feed(&root),
+            Some("entry-report") => entry::report(&root)
+                .iter()
+                .for_each(|line| println!("{line}")),
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
             Some("pin") => halt::pin(&root),

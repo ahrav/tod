@@ -54,7 +54,7 @@ fn number(name: &str) -> Option<u64> {
 
 /// A root with a cancelled task is settled once the cursor stands at the spool's last position, so each
 /// completion the producer appended has been taken in.
-fn settled(root: &Path, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
+pub fn settled(root: &Path, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
     let Ok(tasks) = store.scan(RecordKind::Task) else {
         return false;
     };
@@ -261,6 +261,7 @@ pub fn run(root: &Path) -> i32 {
     };
     let records = hold::asking_again(records);
     let (store, blobs) = (Arc::new(records), Arc::new(blobs));
+    let (spool, file) = (Arc::new(spool), Arc::new(file));
     let records: Arc<dyn RecordStore> = store.clone();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -292,11 +293,11 @@ pub fn run(root: &Path) -> i32 {
         clock: Arc::new(InMemoryClock::new(system_clock())),
         entropy: Arc::new(InMemoryEntropy::new(seed)),
         intake: Arc::new(Sited::<dyn tod_core::ports::intake::Intake> {
-            inner: Arc::new(spool),
+            inner: spool.clone(),
             sites: Arc::clone(&sites),
         }),
         destination: Arc::new(Sited::<dyn tod_core::ports::destination::Destination> {
-            inner: Arc::new(file),
+            inner: file.clone(),
             sites: Arc::clone(&sites),
         }),
         sandbox: Arc::new(Sited::<dyn Sandbox> {
@@ -351,13 +352,6 @@ pub fn run(root: &Path) -> i32 {
             worker
         })
     };
-    let worker = match build(None) {
-        Ok(worker) => worker,
-        Err(error) => {
-            eprintln!("host: the worker refused: {error}");
-            return 24;
-        }
-    };
     let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         if waits() {
@@ -371,17 +365,37 @@ pub fn run(root: &Path) -> i32 {
         };
         let watch = watch.expect("the watcher's spool handle opens");
         let tally = &sites.tally;
-        let status = step(
-            worker,
-            &build,
-            steps.as_mut(),
-            root,
-            records.as_ref(),
-            &watch,
-            started,
-            limit,
-            tally,
-        );
+        let status = if crate::serve::chosen() {
+            let opened = tod::serve::setup::Opened {
+                records: store.clone(),
+                blobs: blobs.clone(),
+                spool: spool.clone(),
+                sink: file.clone(),
+            };
+            let (ports, runner) = (ports.clone(), Arc::clone(&runner));
+            let records = Arc::clone(&records);
+            crate::serve::run(
+                root, ports, runner, &opened, records, watch, started, limit, &sites,
+            )
+        } else {
+            match build(None) {
+                Ok(worker) => step(
+                    worker,
+                    &build,
+                    steps.as_mut(),
+                    root,
+                    records.as_ref(),
+                    &watch,
+                    started,
+                    limit,
+                    tally,
+                ),
+                Err(error) => {
+                    eprintln!("host: the worker refused: {error}");
+                    24
+                }
+            }
+        };
         stop.store(true, Ordering::Relaxed);
         tally.print();
         eprintln!("host: cpu_ms={}", pace::cpu_ms());

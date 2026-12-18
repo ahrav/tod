@@ -23,7 +23,7 @@ use crate::{
     sources,
 };
 
-fn goal_key(goal: usize) -> DeliveryKey {
+pub fn goal_key(goal: usize) -> DeliveryKey {
     DeliveryKey::new(&format!("goal-{goal}")).expect("a delivery key")
 }
 

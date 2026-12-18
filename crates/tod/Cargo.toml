@@ -28,7 +28,7 @@ required-features = ["runner-child"]
 [[test]]
 name = "whole"
 harness = false
-required-features = ["blob-fs", "store-sqlite", "intake-spool"]
+required-features = ["blob-fs", "store-sqlite", "intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "serve_parts"
