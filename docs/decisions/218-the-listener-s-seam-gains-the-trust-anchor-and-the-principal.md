@@ -12,6 +12,19 @@ for every other refusal. `Gate::anchored` answers `ListenerError::Anchor` where 
 `ANCHOR_BYTES`, the PEM parser refuses the bundle, the bundle holds no certificate, or the TLS library refuses one
 of its certificates as a trust anchor.
 
+The start asks the verifier about each certificate of the anchor with no intermediate, and the verifier rules a
+certificate out as a client's leaf where its answer rests on the certificate's own fields: an authority's
+certificate presented as an end entity (the library's `CaUsedAsEndEntity`, which it wraps in
+`CertificateError::Other` and which the gate reads by that name), an extended key usage that holds no client
+authentication (`InvalidPurpose`, `InvalidPurposeContext`), or a validity period that the start's clock reading
+stands outside (`Expired`, `ExpiredContext`, `NotValidYet`, `NotValidYetContext`). `Listener::new` answers
+`ListenerError::Anchor` where every certificate of the anchor is ruled out so. Every other answer of the library
+admits the start, an unknown issuer, a bad signature, a name constraint and the other answers of the path's
+building among them, since an intermediate that a client sends can give the certificate another path: a pinned
+leaf outside the name constraint of its issuer in the bundle is admitted with that issuer's certificate under a
+second root of the bundle. The handshake's verifier is unchanged and judges each chain that a client presents. A
+bundle whose every leaf is not yet valid, or a clock set wrong, keeps a start down until a valid leaf stands.
+
 The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
 base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the
 listener's crate, `nested`, reads the text ahead of that reader: the bundle in `Gate::anchored`, where it answers

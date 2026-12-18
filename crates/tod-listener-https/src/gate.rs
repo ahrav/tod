@@ -10,6 +10,10 @@ use crate::server::ListenerError;
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
+/// The TLS library reports `CaUsedAsEndEntity` as the text of a `CertificateError::Other` when a CA certificate
+/// serves as a leaf.
+const AUTHORITY: &str = "CaUsedAsEndEntity";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Intake,
@@ -272,17 +276,20 @@ impl Gate {
         Arc::clone(&self.roots)
     }
 
-    /// Client-supplied intermediates can resolve `UnknownIssuer`, `BadSignature`, or `Unsigned`, so `presentable`
-    /// treats the pinned certificate as a candidate leaf.
+    /// `presentable` treats each pinned certificate as a candidate client leaf unless `verify` reports a CA used
+    /// as a leaf, an invalid purpose, or a validity-period error.
     pub(crate) fn presentable<V>(
         &self,
         verify: impl Fn(&CertificateDer<'static>, UnixTime) -> Result<V, Error>,
     ) -> bool {
-        use CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext as Unsigned;
-        use CertificateError::{BadSignature, UnknownIssuer};
+        use CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
+        use CertificateError::{InvalidPurpose, InvalidPurposeContext, Other};
         let leaf = |pinned| match verify(pinned, UnixTime::now()) {
-            Err(Error::InvalidCertificate(UnknownIssuer | BadSignature | Unsigned { .. })) => true,
-            verified => verified.is_ok(),
+            Err(Error::InvalidCertificate(Expired | ExpiredContext { .. })) => false,
+            Err(Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })) => false,
+            Err(Error::InvalidCertificate(InvalidPurpose | InvalidPurposeContext { .. })) => false,
+            Err(Error::InvalidCertificate(Other(other))) => other.to_string() != AUTHORITY,
+            _ => true,
         };
         self.anchor.iter().any(leaf)
     }

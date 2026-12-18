@@ -4466,6 +4466,76 @@ mod gt_5_admission_through_the_anchor {
     }
 
     #[test]
+    fn a_bundle_whose_leaf_the_library_refuses_for_its_path_alone_wires_a_listener() {
+        let keys = keys();
+        let authority = |name: &str| {
+            let mut params = named(name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            (params, KeyPair::generate().expect("a key"))
+        };
+        let (mut issuer, issuer_key) = authority("case constrained issuer");
+        issuer.name_constraints = Some(rcgen::NameConstraints {
+            permitted_subtrees: vec![rcgen::GeneralSubtree::DnsName(
+                "permitted.example".to_owned(),
+            )],
+            excluded_subtrees: Vec::new(),
+        });
+        let issuer_pem = issuer.self_signed(&issuer_key).expect("the issuer").pem();
+        let leaf_key = KeyPair::generate().expect("a key");
+        let mut leaf = named("case leaf");
+        let outside = "outside.example".try_into().expect("a name");
+        leaf.subject_alt_names = vec![rcgen::SanType::DnsName(outside)];
+        let leaf = leaf
+            .signed_by(&leaf_key, &Issuer::from_params(&issuer, &issuer_key))
+            .expect("the leaf");
+        let (second, second_key) = authority("case second root");
+        let second_pem = second.self_signed(&second_key).expect("a root").pem();
+        let mut crossed = issuer.clone();
+        crossed.name_constraints = None;
+        let crossed = crossed
+            .signed_by(&issuer_key, &Issuer::new(second, second_key))
+            .expect("the issuer's certificate under the second root");
+
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let presenting = |chain: Vec<CertificateDer<'static>>| {
+            let key = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+            let config = versioned(&keys, &TLS13).with_client_auth_cert(chain, key.into());
+            Arc::new(config.expect("the client's chain"))
+        };
+        let alone = presenting(vec![leaf.der().clone()]);
+        let started = [
+            (
+                "a constrained issuer and a leaf outside its constraint",
+                format!("{issuer_pem}{}", leaf.pem()),
+            ),
+            (
+                "the same two and a second root",
+                format!("{issuer_pem}{second_pem}{}", leaf.pem()),
+            ),
+        ];
+        for (row, bundle) in &started {
+            let gate = Gate::anchored(bundle).expect("the bundle parses");
+            let listener = Listener::new(&keys.key, &keys.chain, gate);
+            let listener = listener.unwrap_or_else(|error| panic!("{row}: {error:?}"));
+            let duplex = Duplex::new(&alone, &probe, usize::MAX, Duration::ZERO);
+            assert_eq!(
+                duplex.served(&listener),
+                Outcome::Closed(Closed::Handshake),
+                "{row}: the library refuses the leaf's one path of the bundle at the handshake"
+            );
+            assert!(duplex.script().received.is_empty(), "{row}: no HTTP byte");
+        }
+
+        let served = serve_wired(&keys, &started[1].1);
+        let chain = presenting(vec![leaf.der().clone(), crossed.der().clone()]);
+        assert_eq!(
+            talk(served.address, &chain, &probe),
+            (answered(), Ok(())),
+            "the leaf with its issuer's certificate under the second root is admitted"
+        );
+    }
+
+    #[test]
     fn anchored_refuses_an_empty_bundle_a_text_with_no_certificate_and_a_bundle_the_parser_refuses()
     {
         let (anchor, second) = (front("case front"), front("case front two"));
