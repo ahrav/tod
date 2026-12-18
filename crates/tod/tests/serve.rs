@@ -2252,6 +2252,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let case = Case::new(name);
         let clock = StoreClock::at(START);
         let Wired {
+            lock: _lock,
             layout,
             mut health,
             opened,
@@ -2259,7 +2260,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             clock: host_clock,
             entropy,
             listener: _,
-            lock: _lock,
         } = support::wired(&case, &clock);
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
         health.write(settled).expect("the settled line");
@@ -2347,7 +2347,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             line,
             "the health file keeps its line"
         );
-        drop((health, opened, faults, producer, stops));
+        drop((health, faults, producer, stops, opened));
         let fresh = tod_intake_spool::IntakeSpool::open(&dir).expect("a fresh handle");
         assert_eq!(
             (fresh.acked(&source), fresh.last(&source)),
