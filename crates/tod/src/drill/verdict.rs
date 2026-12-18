@@ -73,7 +73,7 @@ impl Judged {
     }
 }
 
-pub fn line(drill: Drill, seed: u64, judged: &Judged) -> String {
+pub(super) fn line(drill: Drill, seed: u64, judged: &Judged) -> String {
     let list = |words: &[&str]| {
         let quoted: Vec<String> = words.iter().map(|word| format!(r#""{word}""#)).collect();
         format!("[{}]", quoted.join(","))
@@ -92,6 +92,7 @@ pub fn line(drill: Drill, seed: u64, judged: &Judged) -> String {
 pub struct Judge {
     last: Option<Snapshot>,
     tally: Tally,
+    asked: Option<(SourceId, IntakeHealth)>,
 }
 
 fn join(tally: &mut Tally, more: Tally) {
@@ -112,13 +113,16 @@ impl Judge {
         if let Some(before) = &self.last {
             join(&mut self.tally, check_step(before, &after));
         }
+        if let Some((source, answer)) = self.asked.take() {
+            join(&mut self.tally, i5_e(&after, &source, &answer));
+        }
         self.last = Some(after);
     }
 
+    /// At the next snapshot, `step` consumes the latest `(source, answer)` pair and passes it to `i5_e` for a
+    /// single check against that snapshot.
     pub fn health(&mut self, source: &SourceId, answer: &IntakeHealth) {
-        if let Some(last) = &self.last {
-            join(&mut self.tally, i5_e(last, source, answer));
-        }
+        self.asked = Some((source.clone(), answer.clone()));
     }
 
     pub fn end(&mut self, drill: Drill) {

@@ -14,7 +14,8 @@ directory, and removes it with `fs::remove_dir_all`.
 A drill's case runs the service's set-up through the drill's world, and the set-up makes names that the case does
 not choose: a staging directory for each set-up, named from the drill's entropy; the engines' log names of the two
 stores and of the spool; a compartment's file named from a scope id that the set-up mints. The cases also keep the
-worlds of failed controls, of an unwritten line and of the built binary's runs, and one case wires a service's root
+worlds of failed controls and of a failed drill, the emptied drill directory of a pass whose line was not written,
+in process and from the built binary, and one case wires a service's root
 whole. A list of those names would be read back from a listing of the directory at its end, which removes by name
 no more safely than one walk. Each case reads what it asserts of a kept world, its listing, its mode and its
 files, before `finish` runs.

@@ -37,18 +37,21 @@ A drill's stores stand beneath its directory, and on the deployment that directo
 six sentences that `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` quotes, which ask that every directory
 above a live store be writable by its owner alone, end for a store beneath a drill's directory as they end there
 for a load's: for the record store, the blob store and the spool inside the drill's `Scratch`. The caller's duty
-that file restates holds for the directory that `load::within` made and checked at mode 0700 alone: that directory
+that file restates holds for the directory that `load::within` made and checked at mode 0700, and for a directory
+that a caller of `World::build`, `play` or `judge` passes and `load::private` accepts: that directory
 and every directory beneath it stay in place and writable by their owner alone, each directory above it is owned
 by the run's user or by user 0 and writable by a group or others only where its sticky bit is set, and each path
 stays in place from its create or open until every handle drops and the last removal by name has run.
 
 A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name with
 `load::removed`, the removal of `load concurrent`, and then writes its line; `load::within` then removes the
-drill's directory with `fs::remove_dir`. A drill whose script reads `fail` or `invalid` starts no removal, writes
+drill's directory with `fs::remove_dir`. A drill whose script reads `fail` or `invalid`, or whose world was not
+built inside the directory that `load::within` made, starts no removal, writes
 its line and leaves its directory with everything in it, at mode 0700. A passing drill whose line could not be
 written leaves its drill directory, which its removal by name has emptied. A removal by name that fails turns the
-verdict to `invalid` before the line is written: `load::removed` unlinks the spool's files, the sink and the
-stores' files before it removes a directory, stops at its first error and restores nothing, so the directory then
+verdict to `invalid` before the line is written: `load::removed` runs three passes, the spool's files and its
+directory, then the two stores' files and directories, then the layout's directories and the run directory, each
+unlinking its files before its directories; it stops at its first error and restores nothing, so the directory then
 holds what the removal had not reached. The case
 `a_passing_world_whose_removal_fails_reads_invalid_and_keeps_its_directory` plants an unlisted file in the run
 directory and reads `invalid` with that file in place. The empty directory's own removal follows the line, so
@@ -58,10 +61,17 @@ makes nothing, and the drill prints `invalid`.
 One function builds the snapshot that the judge reads, `World::snapshot`. It reads the record store, the spool and
 the sink one after another, so it holds one state of the world where no write runs during the call, as the
 scripts ensure: each observes between its own steps, and no thread of the kernel, the stores or the serve wiring
-writes behind them. It holds every record of the store, by a scan of each record kind, at the store's time; the
+writes behind them. It makes that read twice in a row and answers the state that both reads found. Two reads that
+differ show a write during the call, and the snapshot then fails as a step's error, so the judge reads no state
+joined from the rows of one state and the cursor, the acknowledgement or the sink of another; the case
+`a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot` places a take-in between the scan of the
+records and the read of the cursor. It holds every record of the store, by a scan of each record kind, at the
+store's time; the
 source's log, the keys the drill appended to the spool in append order, with the stored and acknowledged lengths
-the cursor's position and the spool's `acked` less the spool's base, which `World::build` reads before the first
-append, so a position past the last append keeps its own count and `Position::START` reads 0, while a position
+the cursor's position and the spool's `acked` less the spool's base, the spool's creation time
+`drill::world::START` in milliseconds times 2^20, which `World::build` takes only where the source's last and
+acknowledged positions both stand at it, so a spool that holds an append or an acknowledgement builds no world; a
+position past the last append keeps its own count and `Position::START` reads 0, while a position
 below the base fails the snapshot; and the log of the destination `test`, whose held writes are the sink's
 complete lines in file order, each with its operation id and its receipt, and whose sends are empty. A complete
 line is a held write only where it equals, byte for byte, the line the file destination writes for its key, the
@@ -69,3 +79,27 @@ destination `test`, its payload, the payload's hash and the receipt `line-<n>` o
 lines; a line that differs, or a second line of one key, fails the snapshot, and a torn last line is left out.
 The drill `kill-after-accept` of PR7b calls the same function and takes its sends from the hooked destination's
 record.
+
+The snapshot reads the sink it pinned, within a bound. `World::build` opens the sink once `set_up` has returned,
+when the set-up has the sink under its final name, and the world keeps that descriptor beside the one the file
+destination writes through. Each read of a snapshot takes the sink's bytes through the kept descriptor from the
+file's start, at most `SINK_BOUND`, 1 MiB. A sink longer than the bound fails the snapshot as a step's error, and
+so does a descriptor of anything but a regular file and a sink path that, read without following a link, names
+another device and inode than the descriptor's, so a file or a link placed under the sink's name is never read
+as the drill's sink. The cases `a_sink_whose_path_names_another_file_fails_the_snapshot` and
+`a_sink_longer_than_the_bound_fails_the_snapshot` hold the two rules. Between the set-up's own check of the sink
+and the world's open, the name is replaceable by the run's user and user 0 alone, the boundary of
+`220-a-load-s-directory-under-tmpdir-or-var-tmp.md`; a name replaced there fails every snapshot, since its
+identity is compared at each read. The drill `kill-after-accept` of PR7b reads the sink through the hooked
+destination's own descriptor in the place of the world's, with the same bound and the same comparison.
+
+A byte budget stands ahead of the snapshot's scan. Before a read of a snapshot calls the record store, it reads
+by name the lengths of the store's file and of its log, `store.db` and `store.db-wal` under
+`var/tod/data/records`, and fails as a step's error where their sum stands above `STORE_BUDGET` or where a length
+cannot be read. The budget refuses a store and cuts none: a snapshot that reads holds every row of every kind, as
+before, and the record store's adapter is unchanged. `STORE_BUDGET` is 8 MiB, about 43 times the 193,312 bytes
+that the two files held behind the largest of the played runs of the two drills at the seeds 0 to 11. The case
+`a_store_past_the_byte_budget_fails_the_snapshot_ahead_of_any_scan` lengthens the log until the sum stands at the
+budget, where the snapshot reads every row, and one byte past it, where both reads of the snapshot end ahead of
+the hook that follows their scans. The lengths are read by name while the scan reads through the adapter's own
+descriptors; beneath the drill's directory the run's user and user 0 alone can put another file under either name.

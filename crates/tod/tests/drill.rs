@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use tod::cli::{DRILL_USAGE, HOLDER, LOAD_USAGE, USAGE};
-use tod::drill::verdict::{Facts, Judge, Judged, Verdict, line, verdict};
+use tod::drill::verdict::{Facts, Judge, Judged, Verdict, verdict};
 use tod::drill::world::World;
 use tod::drill::{self, Drill, Recovery, cancel_wait, kill, stop_intake};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{Snapshot, SourceLog};
 use tod_core::records::{
-    Alert, DeliveryKey, Key, OperationState, Position, Timestamp, WaitState, WorkerId,
+    Alert, DeliveryKey, EventStatus, Key, OperationState, Position, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, LEASE_TERM_MS};
 use tod_destination_file::Call;
@@ -165,6 +165,17 @@ fn line_words(drill: Drill) -> [&'static str; 5] {
     ["drill", name, "--destination", "test", "--json"]
 }
 
+/// `CONTRACT` supplies the reference values for checking the library's verdict line.
+fn expected(drill: Drill, result: &str, seed: u64, violations: &[&str]) -> String {
+    let row = CONTRACT.into_iter().find(|row| row.1 == drill);
+    let (name, _, invariants, faults, _) = row.expect("each drill stands in the contract");
+    let quoted: Vec<String> = violations.iter().map(|id| format!(r#""{id}""#)).collect();
+    let violations = quoted.join(",");
+    format!(
+        r#"{{"v":1,"drill":"{name}","result":"{result}","seed":{seed},"invariants":{invariants},"faults":{faults},"violations":[{violations}]}}"#
+    )
+}
+
 fn played(
     drill: Drill,
     seed: u64,
@@ -228,6 +239,8 @@ mod dr_2_verdict_is_total {
                 let source = tod::serve::setup::source();
                 let quiet = IntakeHealth::new(HealthState::Quiet, Position::START, 0);
                 judge.health(&source, &quiet);
+                assert_eq!(judge.tally().premise_count("i5_e"), 0, "held");
+                world.observe(&mut judge).expect("a snapshot");
                 assert_eq!(judge.tally().premise_count("i5_e"), 1);
                 let judged = judge.judged(drill, Facts::default());
                 assert!(
@@ -260,6 +273,26 @@ mod dr_2_verdict_is_total {
             if drill == Drill::CancelWait {
                 let wait = settled.waits().next().expect("a settled wait");
                 assert_ne!(wait.state, WaitState::Open);
+                let key = Key::Wait(wait.correlation_id);
+                let moved = settled.records().values().map(|row| match row.record() {
+                    Record::Wait(_) if settled.records().get(&key) == Some(row) => {
+                        Versioned::new(row.record().clone(), row.version() + 1)
+                    }
+                    _ => row.clone(),
+                });
+                let sources = settled.sources().values().cloned();
+                let sinks = settled.destinations().values().cloned();
+                let moved = Snapshot::new(settled.at(), moved.collect::<Vec<_>>(), sources, sinks);
+                let mut rewritten = Judge::default();
+                rewritten.step(settled.clone());
+                rewritten.step(moved);
+                let violations = rewritten.tally().violations.iter();
+                let clauses: Vec<&str> = violations.map(|violation| violation.clause).collect();
+                assert_eq!(
+                    clauses,
+                    ["I3.c"],
+                    "a settled wait put again under a higher version"
+                );
             }
             for (counted, absent) in [(end, step), (step, end)] {
                 let mut judge = Judge::default();
@@ -272,9 +305,11 @@ mod dr_2_verdict_is_total {
                 assert!(judge.tally().premise_count(counted) > 0, "{counted}");
                 assert_eq!(judge.tally().premise_count(absent), 0, "{absent}");
                 let judged = judge.judged(drill, Facts::default());
+                let facts = judged.facts();
+                assert!(facts.unpremised && !facts.violated, "{judged:?}");
                 assert_eq!(judged.verdict(), Verdict::Fail, "{counted} alone");
                 assert_eq!(
-                    judged.facts(),
+                    facts,
                     Facts {
                         unpremised: true,
                         ..Facts::default()
@@ -304,8 +339,6 @@ mod dr_2_verdict_is_total {
             let schedule = stop_intake::Schedule::draw(&InMemoryEntropy::new(seed));
             let clauses = vec!["I1.e"; schedule.burst + 1];
             assert_eq!(judged.violations(), clauses, "seed {seed}");
-            let line = line(Drill::StopIntake, seed, &judged);
-            assert!(line.contains(r#""result":"fail""#), "{line}");
         }
         case.finish();
     }
@@ -359,7 +392,7 @@ mod dr_2_verdict_is_total {
             assert_eq!(printed, seed, "{line}");
             let clauses = vec!["I1.e"; burst(printed) + 1];
             assert_eq!(value["violations"], serde_json::json!(clauses), "{line}");
-            assert_eq!(value["result"], "fail", "{line}");
+            assert_eq!(line, expected(Drill::StopIntake, "fail", seed, &clauses));
         }
         case.finish();
     }
@@ -467,8 +500,17 @@ mod dr_6_cancel_wait_first_settlement_stands {
             };
             assert_eq!(states, [first], "seed {seed}");
             let wait = last.waits().next().expect("the wait");
+            let deadline = tod::drill::world::START.as_millis() + schedule.deadline_ms;
+            let deadline = Timestamp::from_millis(deadline);
+            assert_eq!(
+                wait.deadline, deadline,
+                "seed {seed}: the scheduled deadline"
+            );
             let completion = last.events().find(|event| event.correlation_id.is_some());
             let completion = completion.expect("the completion event");
+            let taken = (completion.status, completion.task);
+            let handled = (EventStatus::Handled, Some(wait.task));
+            assert_eq!(taken, handled, "seed {seed}: the offered completion");
             let before_timeout = completion.created_at < wait.deadline;
             let expected = schedule.early || schedule.completion_first;
             assert_eq!(before_timeout, expected, "seed {seed}: the drawn order");
@@ -500,7 +542,8 @@ mod dr_4_one_line_and_status {
 
     #[test]
     fn the_built_binary_prints_one_passing_line_whose_seed_replays_byte_for_byte() {
-        for (name, drill, invariants, faults, _) in CONTRACT {
+        let mut seeds = BTreeSet::new();
+        for (name, drill, _, _, _) in CONTRACT {
             let case = Case::new("drill-binary");
             let (tmp, cwd) = (dir(&case, "tmp", 0o1777), dir(&case, "cwd", 0o700));
             let before = (support::listing(&tmp), support::listing(&cwd));
@@ -512,10 +555,11 @@ mod dr_4_one_line_and_status {
             let (line, value) = one_line(&output.stdout);
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert!(seed < 1 << 53, "a seed that a double holds exactly: {line}");
-            let expected = format!(
-                r#"{{"v":1,"drill":"{name}","result":"pass","seed":{seed},"invariants":{invariants},"faults":{faults},"violations":[]}}"#
+            assert!(
+                seeds.insert(seed),
+                "each start draws a seed of its own: {line}"
             );
-            assert_eq!(line, expected);
+            assert_eq!(line, expected(drill, "pass", seed, &[]));
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
             let mut replay = Vec::new();
@@ -555,9 +599,8 @@ mod dr_4_one_line_and_status {
                     })
                     .collect();
                 assert_eq!(runs[0], runs[1], "{drill:?} at {seed}");
-                let (line, value) = one_line(&runs[0]);
-                assert!(line.contains(&format!(r#""seed":{seed},"#)), "{line}");
-                assert_eq!(value["result"], "pass", "{line}");
+                let (line, _) = one_line(&runs[0]);
+                assert_eq!(line, expected(drill, "pass", seed, &[]));
             }
         }
         assert_eq!(
@@ -565,6 +608,27 @@ mod dr_4_one_line_and_status {
             Vec::new(),
             "each directory is gone"
         );
+        case.finish();
+    }
+
+    #[test]
+    fn two_plays_at_one_seed_end_in_equal_stores() {
+        let case = Case::new("drill-replay");
+        for drill in Drill::ALL {
+            let last = |seed: u64| {
+                let (played, judged) = played(drill, seed, case.root(), Recovery::Played);
+                assert_eq!(judged.verdict(), Verdict::Pass, "{drill:?}: {judged:?}");
+                let last = played.judge.last().expect("a snapshot").clone();
+                assert!(played.world.remove(), "the run's names are removed");
+                last
+            };
+            let (first, again, other) = (last(7), last(7), last(8));
+            assert_eq!(
+                first, again,
+                "{drill:?}: every record, log and time at seed 7"
+            );
+            assert_ne!(first, other, "{drill:?}: seed 8 plays another world");
+        }
         case.finish();
     }
 
@@ -600,16 +664,13 @@ mod dr_4_one_line_and_status {
             let output = binary(&line_words(drill), &open, &cwd, Stream::Out);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let (line, value) = one_line(&output.stdout);
-            assert_eq!(value["result"], "invalid", "{line}");
-            assert_eq!(value["violations"], serde_json::json!([]), "{line}");
+            let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(line, expected(drill, "invalid", seed, &[]));
             let mut out = Vec::new();
             drill::world::run(drill, 3, &open, Recovery::Played, holder(), &mut out)
                 .expect("a line");
-            let (line, value) = one_line(&out);
-            assert_eq!(value["seed"], 3, "{line}");
-            let judged = Judged::unbuilt();
-            assert_eq!(line, drill::verdict::line(drill, 3, &judged));
-            assert!(line.contains(r#""result":"invalid""#), "{line}");
+            let (line, _) = one_line(&out);
+            assert_eq!(line, expected(drill, "invalid", 3, &[]));
             assert_eq!(support::listing(&open), Vec::new(), "nothing is made");
             case.finish();
         }
@@ -628,14 +689,8 @@ mod dr_4_one_line_and_status {
             &mut out,
         );
         ran.expect("a line");
-        let (line, value) = one_line(&out);
-        assert_eq!(value["result"], "fail", "{line}");
-        assert_eq!(value["seed"], 2, "{line}");
-        assert_eq!(
-            value["violations"],
-            serde_json::json!(["end_waits"]),
-            "{line}"
-        );
+        let (line, _) = one_line(&out);
+        assert_eq!(line, expected(Drill::CancelWait, "fail", 2, &["end_waits"]));
         let kept = support::listing(case.root());
         assert_eq!(kept.len(), 1, "one directory stays: {kept:?}");
         let kept = case.root().join(&kept[0].0);
@@ -852,10 +907,11 @@ mod usage_lines {
             for entry in fs::read_dir(&dir).expect("a listing") {
                 let entry = entry.expect("an entry");
                 let (path, kind) = (entry.path(), entry.file_type().expect("a type"));
+                let plain = kind.is_dir() || kind.is_file();
+                assert!(plain, "{} is a directory or a regular file", path.display());
                 if kind.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    assert!(kind.is_file(), "{} is a regular file", path.display());
                     let text = fs::read_to_string(&path).expect("a source file");
                     assert!(!text.contains("TOD_SEED"), "{}", path.display());
                     read += 1;

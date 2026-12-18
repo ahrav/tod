@@ -10,6 +10,7 @@ use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::InMemoryIntake;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::Ports;
+use tod_core::predicates::Snapshot;
 use tod_core::records::{
     DestinationId, EffectKind, Key, Operation, OperationId, OperationState, TaskId, Timestamp,
     WorkerId,
@@ -152,6 +153,11 @@ pub(super) fn script(
     recover(world, judge, schedule, run, &Cut { task, at }, facts, seen)
 }
 
+fn observed<'a>(world: &World, judge: &'a mut Judge) -> Result<&'a Snapshot, Missed> {
+    world.observe(judge)?;
+    judge.last().ok_or(Missed)
+}
+
 fn recover(
     world: &mut World,
     judge: &mut Judge,
@@ -175,7 +181,7 @@ fn recover(
             &write.destination,
         ));
     }
-    let after = world.observe(judge)?;
+    let after = observed(world, judge)?;
     let operations: Vec<_> = after.operations().collect();
     let [operation] = operations[..] else {
         return Ok(());
@@ -205,7 +211,7 @@ fn recover(
         .clock
         .set(Timestamp::from_millis(probe.ok_or(Missed)?));
     let probed = world.kernel.claim(cut.task);
-    seen.probed_at = Some(world.observe(judge)?.at());
+    seen.probed_at = Some(observed(world, judge)?.at());
     seen.lease_held = probed == Err(KernelError::LeaseHeld);
     if !seen.lease_held {
         return Err(Missed);
@@ -214,7 +220,7 @@ fn recover(
     world.clock.set(Timestamp::from_millis(past));
     let from = world.hook.calls().len();
     let claimed = world.kernel.claim(cut.task);
-    let taken = world.observe(judge)?;
+    let taken = observed(world, judge)?;
     seen.taken_at = Some(taken.at());
     let lease = claimed?;
     let owner = taken.task(cut.task).ok_or(Missed)?;
@@ -252,7 +258,7 @@ fn lost(
     let from = world.hook.calls().len();
     world.hook.arm();
     let first = world.kernel.dispatch(lease, id);
-    let last = world.observe(judge)?;
+    let last = observed(world, judge)?;
     seen.first = Some(first?);
     let key = Key::Operation(id);
     let before = last.records().get(&key).ok_or(Missed)?.clone();
@@ -262,7 +268,7 @@ fn lost(
         return Err(Missed);
     }
     let retried = world.kernel.dispatch(lease, id);
-    let after = world.observe(judge)?;
+    let after = observed(world, judge)?;
     seen.retried = Some(retried);
     seen.resend = world.hook.calls().split_off(from + 2);
     if after.records().get(&key) != Some(&before) {

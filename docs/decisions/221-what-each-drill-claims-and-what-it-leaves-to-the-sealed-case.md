@@ -13,8 +13,9 @@ interval, reads `intake_health`, which must answer `Quiet`, and calls `intake` o
 the cursor's good check. Then the intake stops: the drill reads its own clock, the time of the last good check, and
 the cursor's stored good check must equal it; the burst is appended to the spool, the clock moves to that reading
 plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet` and `raise_alerts` must answer
-no note, and to one millisecond past it, where the reading must answer `Stale`, `raise_alerts` must answer the one
-note of the stale alert of `intake` whose onset is the bound and `status` must list that alert, recorded, as the
+no note, and to one millisecond past it, where the reading must answer `Stale`, `status` must list the stale
+alert of `intake` whose onset is the bound as unrecorded, `raise_alerts` must answer the one
+note of that alert and `status` must then list it, recorded, as the
 one standing stale alert of `intake`. One millisecond later, still stopped, `raise_alerts`
 must answer no note again. The recovery is one `intake` call, which must store the whole burst, each arrival as
 exactly one event whose payload reads back from the blob store as the bytes appended; a further
@@ -34,14 +35,21 @@ before the registration (an early run), the order of the completion and the time
 early, the registration stores the wait `Completed`, and otherwise `Open`. Three settlement calls follow:
 `cancel_task` first, then the completion and the timeout in the drawn order; a late completion is taken in just
 before its call, and the store's clock moves to the deadline before the timeout. The cancel must leave the task
-`Cancelled` with a fencing token past the claimed lease's. Each of the two later calls must
+`Cancelled` with a fencing token past the claimed lease's. After the registration, after the cancel and at the
+end the stored wait must carry the claimed task and the drawn deadline. Each of the two later calls must
 answer `AlreadySettled` with the first settlement's state, and the stored wait's state must equal it: `Completed`
 for an early run and `Cancelled` for a late one. Each take-in must store its one arrival as exactly one event,
-whose id the script binds or settles with. What it claims: over the stores on disk, the cancel takes effect, the
-first settlement stands and no
+whose id the script binds or settles with. The completion's event must read `Handled` and bound to the wait's
+task after the registration of an early run and after each completion call. At the script's end the store must
+hold exactly one wait. The record store removes no row, so one wait at the end is one wait at each snapshot behind
+the registration, and a kernel that registers a second wait of the task and cancels both reads `fail`; the case
+`a_second_stored_wait_of_the_task_reads_fail_by_a_missed_answer_alone` stores such a wait ahead of a late run,
+whose cancel settles both, and reads a missed answer alone. What it claims: over the stores on disk, the cancel
+takes effect, the first settlement stands and no
 later call rewrites the wait, which `i3_c` judges at each step behind it, and `end_waits` finds the wait settled.
-The drawn order shows in the stores of a late run alone, where the completion's event is taken in before or after
-the deadline; in an early run both later calls meet a wait that the registration settled.
+The drawn order shows in the stores of a late run alone, where the completion's event is taken in before the
+deadline when the completion goes first and at the deadline when the timeout goes first; in an early run both
+later calls meet a wait that the registration settled.
 
 What each drill leaves to the sealed cases of `crates/tod-core/tests/invariants.rs`:
 
@@ -52,4 +60,6 @@ What each drill leaves to the sealed cases of `crates/tod-core/tests/invariants.
   is the drill `kill-after-accept` of PR7b.
 - The orders of settlement. `cancel-wait` plays the cancel first, then one completion and one timeout over one
   wait; the sealed cases `first_settlement_wins` and `early_completion_matched_at_registration` hold the rule over
-  the other orders and the registration's match of an early completion.
+  the other orders and the registration's match of an early completion. The timeout meets a wait that the
+  registration or the cancel settled, with the store's clock at the deadline, so the drill claims nothing for the
+  instant at which a timeout comes due; the kernel's case `due_wait_times_out_once` holds a due wait.
