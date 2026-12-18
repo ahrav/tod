@@ -2609,6 +2609,12 @@ mod the_host_reads {
             None,
             "no type alone"
         );
+        let lone = ours(" xfs /dev/nvme0n1p1 rw");
+        assert_eq!(
+            mount_type(lone.as_bytes(), dev(259, 1)),
+            None,
+            "no separator alone"
+        );
         let wide = line("4100:70000", " - xfs /dev/wide rw");
         assert_eq!(
             mount_type(wide.as_bytes(), dev(4100, 70_000)).as_deref(),
@@ -2910,6 +2916,28 @@ mod the_file_system_at_the_set_up {
         );
         assert_eq!(asks, unheld(&dirs), "four asks ahead of the sink's check");
         fs::set_permissions(&sink, Permissions::from_mode(0o600)).expect("a mode");
+        let main = dirs[1].join(tod_store_sqlite::FILE_NAME);
+        let away = case.dir().join("records-main");
+        fs::rename(&main, &away).expect("the records main file moves away");
+        let (refused, asks) = answering(&case, &dirs[3], Some("ext4"));
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "the last ask refuses ahead of the check of a records main file that is absent"
+        );
+        assert_eq!(
+            asks,
+            unheld(&dirs),
+            "four asks ahead of the records main file's check"
+        );
+        let (refused, asks) = set_up_asked(&case);
+        assert_eq!(
+            refused.err(),
+            Some(Reason::Stores),
+            "the control: the records main file's own refusal"
+        );
+        assert_eq!(asks, unheld(&dirs), "the control asks four times");
+        fs::rename(&away, &main).expect("the records main file moves back");
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
     }
@@ -2961,6 +2989,21 @@ mod the_compartment_files_at_the_reopen {
             "the spool's checks stand ahead of the listing"
         );
         fs::remove_dir(&index).expect("the index's directory is removed");
+        let main = case.data().join("spool").join(tod_intake_spool::FILE_NAME);
+        fs::set_permissions(&main, Permissions::from_mode(0o400)).expect("a mode");
+        let (refused, used) = uses(&case, &blobs, || set_up(&case, &no_stops()).err());
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "a spool main file without its owner's write bit beside the link"
+        );
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the check of the spool's main file stands ahead of the listing"
+        );
+        fs::set_permissions(&main, Permissions::from_mode(0o600)).expect("a mode");
+        refused_ahead_of_every_open(&case, "the control: the link alone behind the spool's rows");
         fs::remove_file(&registered).expect("the link is removed");
         fs::rename(&away, &registered).expect("the file moves back");
         let scope = ScopeId::mint(Timestamp::from_millis(IDS), 9).expect("an id");
@@ -3089,5 +3132,55 @@ mod the_set_ups_syncs {
         assert_eq!(seen, [&synced[..], &asks[..]].concat(), "a later start");
         drop(opened);
         case.finish(&[], &[]);
+    }
+
+    type Handed = ((u64, u64), u32);
+
+    thread_local! {
+        static HANDED: RefCell<Vec<Handed>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn handed(file: &fs::File) -> std::io::Result<()> {
+        let found = file.metadata()?;
+        let handed = ((found.dev(), found.ino()), found.mode() & 0o7777);
+        HANDED.with_borrow_mut(|log| log.push(handed));
+        file.sync_all()
+    }
+
+    const MASKED: &str = "serve-parts-sync-mode-child";
+
+    #[test]
+    fn under_a_mask_that_takes_a_bit_from_the_owner_the_sink_is_synced_at_its_final_mode() {
+        const CASE: &str = "the_set_ups_syncs::under_a_mask_that_takes_a_bit_from_the_owner_the_sink_is_synced_at_its_final_mode";
+        if std::env::args().any(|arg| arg == MASKED) {
+            let case = Case::new("setup-sync-mode");
+            let fns = HostFns {
+                sync: handed,
+                ..fns()
+            };
+            drop(set_up_with(&case, START, fns, &no_stops()).expect("the set-up builds"));
+            let data = case.data();
+            let synced = [data.join("sink.jsonl"), data, case.tod()].map(|path| identity(&path));
+            let (at, modes): (Vec<_>, Vec<_>) = HANDED.take().into_iter().unzip();
+            assert_eq!(at, synced, "the sink, the staging directory and var/tod");
+            let modes = modes.iter().map(|mode| format!("{mode:o}"));
+            println!("{MASKED} {}", modes.collect::<Vec<_>>().join(" "));
+            case.finish(&[], &[]);
+            return;
+        }
+        for mask in [0o277, 0o477] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .arg(format!("{mask:04o}"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{mask:o}: {out} {err}");
+            let line = format!("{MASKED} 600 700 700\n");
+            assert!(out.contains(&line), "{mask:o}: {out}");
+        }
     }
 }
