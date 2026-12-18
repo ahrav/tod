@@ -61,7 +61,12 @@ makes nothing, and the drill prints `invalid`.
 One function builds the snapshot that the judge reads, `World::snapshot`. It reads the record store, the spool and
 the sink one after another, so it holds one state of the world where no write runs during the call, as the
 scripts ensure: each observes between its own steps, and no thread of the kernel, the stores or the serve wiring
-writes behind them. It holds every record of the store, by a scan of each record kind, at the store's time; the
+writes behind them. It makes that read twice in a row and answers the state that both reads found. Two reads that
+differ show a write during the call, and the snapshot then fails as a step's error, so the judge reads no state
+joined from the rows of one state and the cursor, the acknowledgement or the sink of another; the case
+`a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot` places a take-in between the scan of the
+records and the read of the cursor. It holds every record of the store, by a scan of each record kind, at the
+store's time; the
 source's log, the keys the drill appended to the spool in append order, with the stored and acknowledged lengths
 the cursor's position and the spool's `acked` less the spool's base, the spool's creation time
 `drill::world::START` in milliseconds times 2^20, which `World::build` takes only where the source's last and

@@ -104,12 +104,24 @@ impl World {
 
     /// A stable record store, spool and sink let `snapshot` observe one consistent state across sequential reads.
     pub fn snapshot(&self) -> Result<Snapshot, Missed> {
+        self.settled(&|| {})
+    }
+
+    /// Each read calls `scanned` after scanning the record kinds and before reading the cursor.
+    fn settled(&self, scanned: &dyn Fn()) -> Result<Snapshot, Missed> {
+        let first = self.read(scanned)?;
+        let again = self.read(scanned)?;
+        (first == again).then_some(first).ok_or(Missed)
+    }
+
+    fn read(&self, scanned: &dyn Fn()) -> Result<Snapshot, Missed> {
         let records = &*self.opened.records;
         let at = records.now()?;
         let mut rows = Vec::new();
         for kind in RecordKind::ALL {
             rows.extend(records.scan(kind)?);
         }
+        scanned();
         let source = setup::source();
         let ordinal = |at: Position| match at.get().checked_sub(self.base.get()) {
             Some(n) => usize::try_from(n).map_err(|_| Missed),
@@ -260,6 +272,7 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::BTreeSet;
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::Write;
@@ -272,7 +285,7 @@ mod tests {
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::ports::intake::{Arrival, Intake};
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::predicates::HeldWrite;
+    use tod_core::predicates::{HeldWrite, check_state};
     use tod_core::records::{
         Alert, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Key, Operation,
         OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
@@ -751,6 +764,46 @@ mod tests {
         let judged = judge.judged(Drill::StopIntake, facts);
         assert_eq!(judged.violations(), ["I5.e"], "{judged:?}");
         assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot() {
+        let case = case("drill-moved");
+        let mut world = World::build(case.path(), Drill::StopIntake, 10).expect("a world");
+        let source = setup::source();
+        for key in ["first", "second"] {
+            world.append(&arrival(key).unwrap()).unwrap();
+        }
+        let calls = Cell::new(0);
+        let take_one = || {
+            if calls.replace(calls.get() + 1) == 0 {
+                let took = world.kernel.intake(&source, 1).expect("a take-in");
+                assert_eq!(took.stored.len(), 1);
+            }
+        };
+        let joined = world.read(&take_one).expect("one read");
+        let found = (joined.events().count(), joined.sources()[&source].stored);
+        assert_eq!(
+            found,
+            (0, 1),
+            "the rows of one state, the cursor of the next"
+        );
+        let clauses = check_state(&joined).violations;
+        let clauses: Vec<&str> = clauses.iter().map(|violation| violation.clause).collect();
+        assert_eq!(clauses, ["I1.a"], "one read alone judges a joined state");
+        calls.set(0);
+        assert_eq!(world.settled(&take_one).err(), Some(Missed));
+        assert_eq!(calls.get(), 2, "two reads");
+        let mut judge = Judge::default();
+        world
+            .observe(&mut judge)
+            .expect("a snapshot of the settled world");
+        assert!(judge.tally().is_clean(), "{:?}", judge.tally());
+        let last = judge.last().expect("a snapshot");
+        let found = (last.events().count(), last.sources()[&source].stored);
+        assert_eq!(found, (2, 2));
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
