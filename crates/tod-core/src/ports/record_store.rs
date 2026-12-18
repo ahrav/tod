@@ -2464,6 +2464,14 @@ fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
     for deadline in [u64::MAX, 0] {
         unfenced_put_replaces_a_lease(store, mint, deadline);
     }
+    let task = mint.task();
+    put_new(store, &with_token(&task, 6));
+    let lowered = with_token(&task, 1);
+    let beside = Record::Subject(mint.subject());
+    let transaction = put(&lowered, Expect::Version(1)).put(beside.clone(), Expect::Absent);
+    lands(store, transaction, "an unfenced put ignores the token");
+    holds(store, &lowered, 2, "the put landed");
+    holds(store, &beside, 1, "the put landed");
 }
 
 fn unfenced_put_replaces_a_lease(store: &dyn RecordStore, mint: &mut Mint, deadline: u64) {
@@ -2688,11 +2696,16 @@ fn invalid_transaction_is_refused(store: &dyn RecordStore, mint: &mut Mint) {
     let puts_only = subjects(TRANSACTION_BOUND + 1);
     let mixed = subjects(TRANSACTION_BOUND / 2);
     let failing = subjects(TRANSACTION_BOUND - 1);
+    let unfenced = subjects(TRANSACTION_BOUND / 2);
     let over = [
         (put_all(&puts_only), &puts_only),
         (
             checks(Transaction::new(), TRANSACTION_BOUND + 1),
             &Vec::new(),
+        ),
+        (
+            checks(put_all(&unfenced), TRANSACTION_BOUND / 2 + 1),
+            &unfenced,
         ),
         (checks(fence(&mixed), TRANSACTION_BOUND / 2), &mixed),
         (fence(&failing).check(held.key(), Expect::Absent), &failing),

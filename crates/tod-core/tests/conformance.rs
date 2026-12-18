@@ -1531,11 +1531,15 @@ mod conformance {
                 let logged = model.calls().len();
                 let refused = model.call(spent, &second).unwrap_err();
                 assert_eq!(refused.fault(), ModelFault::Invalid);
+                assert_ne!(
+                    refused, scripted,
+                    "a spent call leaves the scripted fault armed"
+                );
                 assert_eq!(model.calls().len(), logged);
                 let correlation = fresh_id();
                 assert_eq!(
                     model.call(correlation, &first),
-                    Err(scripted),
+                    Err(scripted.clone()),
                     "quoting and rejecting a spent id leave the scripted fault armed"
                 );
                 let log = model.calls();
@@ -1544,6 +1548,7 @@ mod conformance {
                 for request in [&first, &second] {
                     let repeat = model.call(correlation, request).unwrap_err();
                     assert_eq!(repeat.fault(), ModelFault::Invalid);
+                    assert_ne!(repeat, scripted);
                 }
                 assert_eq!(model.calls().len(), logged + 1);
                 assert_eq!(
@@ -1889,13 +1894,22 @@ mod conformance {
                     Ok(snapshot.clone()),
                     "the refused commit changed no row"
                 );
+                assert_eq!(
+                    observer.get(&refused.key()),
+                    Ok(None),
+                    "the refused commit applied nothing"
+                );
                 for row in &rows {
                     let key = row.record().key();
+                    let rule = "earlier commits stay";
+                    assert_eq!(observer.get(&key), Ok(Some(row.clone())), "{rule}");
                     let rule = "a killed handle reads the landed rows";
                     assert_eq!(worker.get(&key), Ok(Some(row.clone())), "{rule}");
                 }
                 let rule = "a killed handle scans the landed rows";
                 assert_eq!(worker.scan(RecordKind::Subject), Ok(snapshot), "{rule}");
+                let rule = "a killed handle reads the clock";
+                assert_eq!(worker.now(), origin, "{rule}");
                 let after = subject(14);
                 let rule = "a second handle still commits";
                 assert_eq!(observer.commit(put(&after)), Ok(()), "{rule}");
@@ -2015,6 +2029,8 @@ mod conformance {
                     (0, true),
                     "nothing applied, the kill refused"
                 );
+                let rule = "the refused commit applied nothing";
+                assert_eq!(observer.get(&never.key()), Ok(None), "{rule}");
                 for (transaction, _) in failing() {
                     let doomed = observer.worker();
                     doomed.kill_after(0);
@@ -2087,6 +2103,8 @@ mod conformance {
                     (2, true),
                     "the earlier commits count toward the limit"
                 );
+                let rule = "the refused commit applied nothing";
+                assert_eq!(observer.get(&subject(35).key()), Ok(None), "{rule}");
                 let quiet = observer.worker();
                 quiet.kill_after(2);
                 let rule = "an empty commit counts";

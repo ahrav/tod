@@ -238,6 +238,11 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         }
     }
     assert_eq!(
+        get(other, &hash),
+        None,
+        "the other compartment still lacks the first blob"
+    );
+    assert_eq!(
         store.put(other, &bytes),
         Ok(hash),
         "the same bytes put in a second compartment give the same hash"
@@ -391,6 +396,54 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         Some(new),
         "a blob outside a batch of one empty payload keeps its bytes"
     );
+
+    let long: Vec<u8> = bytes.iter().copied().cycle().take(65_537).collect();
+    let long_hash = ContentHash::of(&long);
+    for _ in 0..3 {
+        assert_eq!(
+            store.put(home, &long),
+            Ok(long_hash),
+            "a long blob gives the hash of all its bytes on each of three puts in a row"
+        );
+        assert_eq!(
+            get(home, &long_hash).map(|read| (read.len(), read == long)),
+            Some((long.len(), true)),
+            "a long blob reads back whole after each of three puts in a row"
+        );
+    }
+    assert_eq!(
+        store.put(home, b""),
+        Ok(empty),
+        "a second put of empty bytes gives their hash"
+    );
+    let many: Vec<Vec<u8>> = (0..96)
+        .map(|number| format!("conformance blob {run:x} number {number}").into_bytes())
+        .collect();
+    for blob in &many {
+        assert_eq!(
+            store.put(home, blob),
+            Ok(ContentHash::of(blob)),
+            "each of many blobs in one compartment gives the hash of its bytes"
+        );
+    }
+    for (number, blob) in many.iter().enumerate() {
+        assert_eq!(
+            get(home, &ContentHash::of(blob)),
+            Some(blob.clone()),
+            "blob number {number} of many in one compartment reads back"
+        );
+    }
+    let later = CompartmentId::of(
+        ScopeId::mint(Timestamp::from_millis(1), (u128::from(run) << 16) | 1)
+            .expect("time 1 lies inside the id range"),
+    );
+    for key in [&hash, &empty, &long_hash] {
+        assert_eq!(
+            get(later, key),
+            None,
+            "a compartment that differs from another in its time bits alone holds none of its blobs"
+        );
+    }
 }
 
 #[cfg(test)]
