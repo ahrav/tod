@@ -1753,7 +1753,7 @@ mod tests {
         for (drill, seed) in [(Drill::StopIntake, 0), (Drill::CancelWait, late)] {
             let world = faulted(&case, drill, seed, Some(Fault::SinkCut));
             let sink = world.layout.data().join(SINK);
-            let played = played(drill, seed, world, Recovery::Played);
+            let played = played(drill, seed, world, Recovery::Played, Path::new(""));
             assert!(played.facts.unseen && played.facts.missed, "{drill:?}");
             let last = played.judge.last().expect("a snapshot ahead of the cut");
             let at_end = drill.end()(last);

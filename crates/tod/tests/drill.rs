@@ -188,7 +188,7 @@ fn run(
     out: &mut dyn std::io::Write,
 ) -> std::io::Result<()> {
     let mut err = Vec::new();
-    let ran = drill::world::run(drill, seed, parent, recovery, out, &mut err);
+    let ran = drill::world::run(drill, seed, parent, recovery, holder(), out, &mut err);
     assert_eq!(String::from_utf8_lossy(&err), "", "the error stream");
     ran
 }
@@ -416,7 +416,6 @@ mod dr_2_verdict_is_total {
                 seed,
                 case.root(),
                 Recovery::Left,
-                holder(),
                 &mut out,
             );
             ran.expect("a line");
@@ -829,7 +828,15 @@ mod dr_4_one_line_and_status {
             let parent = dir(&case, drill.name(), 0o700);
             let (parent, written) = (parent.as_path(), Vec::new());
             let (mut out, mut err) = (Planting { parent, written }, Vec::new());
-            let ran = drill::world::run(drill, 6, parent, Recovery::Played, &mut out, &mut err);
+            let ran = drill::world::run(
+                drill,
+                6,
+                parent,
+                Recovery::Played,
+                holder(),
+                &mut out,
+                &mut err,
+            );
             assert!(
                 ran.is_ok(),
                 "the answer that main ends at status 0: {ran:?}"
@@ -867,7 +874,6 @@ mod dr_4_one_line_and_status {
             0,
             case.root(),
             Recovery::Played,
-            holder(),
             &mut Refuses,
         );
         assert_eq!(
