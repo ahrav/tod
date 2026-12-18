@@ -8,6 +8,7 @@ pub use reports::Sink;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::de::DeserializeOwned;
 use tod_core::ports::wiring::Ports;
@@ -26,10 +27,15 @@ pub struct Endpoints {
     pub ports: Ports,
     pub root: PathBuf,
     pub sink: Sink,
+    pub settled: Arc<AtomicBool>,
 }
 
 pub fn handler(endpoints: Endpoints) -> Handler {
     Box::new(move |admission, body| match admission.action() {
+        Action::Intake | Action::Operator if !endpoints.settled.load(Ordering::Acquire) => {
+            let _ = read(admission, body);
+            unavailable()
+        }
         Action::Intake => intake::answer(&endpoints, admission, body),
         Action::Operator => operator::answer(&endpoints.root, &endpoints.ports, admission, body),
         Action::Health => health::answer(&endpoints.shown),

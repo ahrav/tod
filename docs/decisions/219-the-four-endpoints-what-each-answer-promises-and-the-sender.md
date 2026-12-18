@@ -9,6 +9,10 @@ service may add a member to any answer and a value to `status`, `reason` and a s
 ignores a member it does not know. Each handler reads an admitted body to the length its head declares before it
 selects its answer, so a client that is still sending ahead of the body's deadline is not cut off by an unread
 body; the gate bounds that length by the action's bound. The statuses below are the answers the handlers select.
+From the start of the listener's workers until the settled write of the health file succeeds, each of the two
+posts is read to its declared length and answered 503 with 0 bytes, with no append and no command run, while the
+two reads answer in that time too, `GET /v1/health` with the document of the status `starting` and
+`GET /v1/reports` with the sink's lines.
 The listener writes the selected answer within its answer deadline: a body still unread at the body's deadline,
 an answer that misses its deadline or a connection that ends closes with no answer, which the sender's rule reads
 as a closed connection. A missing answer says nothing on whether the append or the command ran.

@@ -19,6 +19,7 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
     time::Duration,
 };
@@ -177,6 +178,7 @@ pub fn entry(
         }
     });
     let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
+    let settled_flag = Arc::new(AtomicBool::new(false));
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
         wake: host.wake,
@@ -185,6 +187,7 @@ pub fn entry(
         ports,
         root: root.to_path_buf(),
         sink: Sink::new(&wired.layout.data().join(SINK)),
+        settled: settled_flag.clone(),
     });
     let address = wired.listener.address();
     let Ok(_serving) = wired.listener.serve(handler) else {
@@ -196,6 +199,7 @@ pub fn entry(
     if health.write(settled).is_err() {
         return 1;
     }
+    settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
     let receipt = announcer.release();
     let status = run::run(

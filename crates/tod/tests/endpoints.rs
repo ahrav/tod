@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -269,6 +269,7 @@ struct Served {
     calls: Calls,
     hold: Hold,
     reads: Receiver<(u64, u64)>,
+    settled: Arc<AtomicBool>,
 }
 
 impl Served {
@@ -297,6 +298,7 @@ impl Served {
             inner: ports.blob_store,
             calls: calls.clone(),
         });
+        let settled = Arc::new(AtomicBool::new(true));
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
             wake,
@@ -305,6 +307,7 @@ impl Served {
             ports,
             root: case.root().to_path_buf(),
             sink: Sink::new(&layout.data().join(SINK)),
+            settled: Arc::clone(&settled),
         });
         let hold: Hold = Arc::default();
         let (read, reads) = mpsc::channel();
@@ -336,6 +339,7 @@ impl Served {
             calls,
             hold,
             reads,
+            settled,
         }
     }
 
@@ -369,9 +373,9 @@ fn control(shared: &Shared) -> std::sync::MutexGuard<'_, Control> {
     shared.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn waking(clock: &StoreClock) -> (Wait, Wake) {
+fn waking(clock: &StoreClock) -> (Wait, Wake, Shared) {
     let shared: Shared = Arc::default();
-    let (read, at) = (Arc::clone(&shared), clock.clone());
+    let (read, at, lines) = (Arc::clone(&shared), clock.clone(), Arc::clone(&shared));
     std::thread::spawn(move || {
         for line in std::io::BufRead::lines(std::io::stdin().lock()) {
             let line = line.unwrap_or_default();
@@ -415,7 +419,18 @@ fn waking(clock: &StoreClock) -> (Wait, Wake) {
             held = shared.1.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
     });
-    (wait, wake)
+    (wait, wake, lines)
+}
+
+/// `held` prints `@at <mark>` and consumes one parent `pass`, waiting only if none is pending.
+fn held(lines: &Shared, mark: &str) {
+    println!("@at {mark}");
+    let mut held = control(lines);
+    while held.passes == 0 {
+        assert!(!held.done, "the parent closed its input at {mark}");
+        held = lines.1.wait(held).unwrap_or_else(PoisonError::into_inner);
+    }
+    held.passes -= 1;
 }
 
 fn claimed(stepped: &Stepped) -> bool {
@@ -443,13 +458,14 @@ fn child() {
     let dir = std::env::current_dir().expect("the child's working directory");
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
-    let (wait, wake) = waking(&clock);
+    let (wait, wake, lines) = waking(&clock);
     let woken = !matches!(role.as_str(), "appended" | "spooled");
     let stops = support::stops(move |stop| match (role.as_str(), stop) {
         ("appended", Stop::Appended) => park("appended"),
         ("claimed", Stop::Stepped(stepped)) if claimed(stepped) => park("claimed"),
         ("finished", Stop::Stepped(stepped)) if finished(stepped) => park("finished"),
         ("written", Stop::Written(Status::Healthy)) => park("written"),
+        ("held", Stop::Written(Status::Healthy)) => held(&lines, "written"),
         _ => {}
     });
     let (references, client) = support::given();
@@ -1678,6 +1694,79 @@ mod ep_11_health_is_the_last_pass {
             serde_json::json!({"refused_direct": 0, "refused_verified": 0})
         );
         assert_eq!(again.finish().status.code(), Some(0));
+        case.finish();
+    }
+}
+
+mod the_posts_wait_for_the_settled_write {
+    use super::*;
+
+    #[test]
+    fn ahead_of_the_settled_write_a_post_reads_503_and_behind_the_start_line_its_answer() {
+        let posts = [
+            post("/v1/intake", &event("mail", "a", "x")),
+            operator("pause", None),
+        ];
+
+        let case = Case::new("ep-posts-unsettled");
+        let clock = StoreClock::at(START);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let woken = Arc::clone(&wakes);
+        let wake: Wake = Arc::new(move || {
+            woken.fetch_add(1, Ordering::SeqCst);
+        });
+        let served = Served::new(&case, &clock, wake);
+        served.settled.store(false, Ordering::SeqCst);
+        let (calls, position) = (served.calls.count(), last(&served.layout));
+        for request in &posts {
+            assert_eq!(served.exchange(request), support::UNAVAILABLE);
+            let (declared, read) = served.handled();
+            assert!(declared > 0, "a post with a body");
+            assert_eq!(read, declared, "the body is read to its declared length");
+        }
+        assert_eq!(served.calls.count(), calls, "no store call");
+        assert_eq!(last(&served.layout), position, "no append");
+        assert_eq!(wakes.load(Ordering::SeqCst), 0, "no wake");
+        served.close();
+        case.finish();
+
+        let case = Case::new("ep-posts-settled");
+        let layout = case.layout();
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut child = spawned(case.root(), "held", &stand_in);
+        line_of(&mut child, "@at written");
+        let address = listening(child.id());
+        let file = support::health(&layout);
+        assert_eq!(file["status"], "starting", "the file before its rename");
+        let records = support::open_records(&layout, &clock);
+        let (rows, position) = (support::versioned(&records), last(&layout));
+        for request in &posts {
+            let answer = support::exchange(address, &client, request);
+            assert_eq!(answer, support::UNAVAILABLE, "ahead of the settled write");
+        }
+        assert_eq!(last(&layout), position, "no append");
+        assert_eq!(support::versioned(&records), rows, "no command ran");
+        let read = support::exchange(address, &client, &get("/v1/health"));
+        assert_eq!(support::document(&read)["status"], "starting");
+        let listed = support::exchange(address, &client, &get("/v1/reports"));
+        assert_eq!(
+            support::document(&listed),
+            serde_json::json!({"v": 1, "reports": []})
+        );
+        child.feed(b"pass\n");
+        let line = line_of(&mut child, tod::serve::STARTED);
+        assert_eq!(support::started(&line), Some(address));
+        let up = Up { child, address };
+        assert_eq!(up.exchange(&client, &posts[0]), ACCEPTED);
+        let ran = support::document(&up.exchange(&client, &posts[1]));
+        assert_eq!(ran["exit"], 0, "the pause ran: {ran}");
+        assert_eq!(last(&layout).get(), position.get() + 1, "one append");
+        let notes = support::rows(&records, RecordKind::Note);
+        assert_eq!(notes.len(), 1, "the pause's alert note: {notes:?}");
+        drop(records);
+        assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
 }
