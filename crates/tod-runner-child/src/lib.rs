@@ -616,6 +616,48 @@ mod tests {
             ended.status.success() && !ended.stdout.is_empty(),
             "the driver returns the finished run's status and its drained output: {ended:?}"
         );
+        struct Cut;
+        impl Read for Cut {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("the pipe was cut"))
+            }
+        }
+        let cut = silence::drain(b"running 1 test\n".as_slice().chain(Cut));
+        let failed = std::panic::catch_unwind(move || silence::drained(cut))
+            .expect_err("a pipe whose read fails ahead of its end gives no capture");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the capture's failure holds its message");
+        assert!(
+            message.contains("the run's pipe reads to its end")
+                && message.contains("the pipe was cut"),
+            "the capture fails with the helper's expectation and the read's own error: {message}"
+        );
+        let past = silence::drain(std::io::repeat(b'.').take(silence::CAPTURE + 1));
+        let failed = std::panic::catch_unwind(move || silence::drained(past).len())
+            .expect_err("a pipe that holds one byte past the capture bound gives no capture");
+        let message = failed
+            .downcast_ref::<String>()
+            .expect("the capture's failure holds its message");
+        assert!(
+            message.contains("the run's pipe reads to its end")
+                && message.contains(
+                    "the run's pipe held 1048577 bytes, past the capture bound of 1048576"
+                ),
+            "the capture fails with the helper's expectation and the bound's words: {message}"
+        );
+        let past = silence::drain(std::io::repeat(b'.').take(silence::CAPTURE + 2));
+        let error = past.recv_timeout(roles::HANG_GUARD).unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the run's pipe held 1048578 bytes, past the capture bound of 1048576"
+        );
+        let full = silence::drain(std::io::repeat(b'.').take(silence::CAPTURE));
+        assert_eq!(
+            u64::try_from(silence::drained(full).len()),
+            Ok(silence::CAPTURE),
+            "a pipe that holds the capture bound's bytes gives each of them as its capture"
+        );
     }
 
     #[test]
