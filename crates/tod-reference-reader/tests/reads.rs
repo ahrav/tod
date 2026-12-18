@@ -685,6 +685,7 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
         let expired = release.is_none();
         let writer = answer(&pipe, parameter(SECURE, "value"));
         let (closed, pid) = (scratch.path("closed"), scratch.path("pid"));
+        let ahead = std::time::Instant::now();
         let wait: Wait = Box::new(move |ended, _| {
             let line = checkpoint(closed.clone()).recv_timeout(GUARD);
             assert_eq!(
@@ -694,6 +695,10 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
             let pid = fs::read_to_string(&pid).expect("the stand-in's pid");
             let pid = pid.trim().parse().expect("a process id");
             assert!(!gone(pid), "the stand-in is alive after closing stdout");
+            assert!(
+                release.is_some() || !ended.within(ahead.elapsed()),
+                "a child that runs on behind the end of its output has not ended"
+            );
             let Some(hold) = &release else { return false };
             let release = answer(hold, b"release\n".to_vec());
             assert!(ended.within(GUARD), "the released child finishes");
@@ -747,6 +752,22 @@ fn a_checkpoint_that_no_stand_in_writes_ends_at_its_callers_guard() {
         "the helper ends where a writer opens and closes the pipe"
     );
     written(release);
+
+    let held = scratch.fifo("held");
+    let line = checkpoint(held.path.clone());
+    let writer = File::options().write(true).open(&held.path);
+    let writer = writer.expect("the helper's open of the pipe meets the writer's");
+    assert_eq!(
+        line.recv_timeout(Duration::ZERO).map(drop),
+        Err(RecvTimeoutError::Timeout),
+        "the helper holds no line while a writer holds the pipe open"
+    );
+    drop(writer);
+    assert_eq!(
+        line.recv_timeout(GUARD).ok().and_then(Result::ok),
+        Some(Vec::new()),
+        "the helper ends where the writer closes the pipe"
+    );
 }
 
 #[test]
@@ -821,6 +842,8 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         mode(&home.join(dir), 0o700);
     }
     mode(&home.join(".aws"), 0o000);
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(!marker.exists(), "no child started where a lookup fails");
     match fs::symlink_metadata(home.join(".aws/cli")) {
         Err(denied) => {
             assert_eq!(
