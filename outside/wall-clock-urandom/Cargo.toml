@@ -1,0 +1,34 @@
+[package]
+name = "wall-clock-urandom"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A clock over the host's wall time and sources of draws over the random device and over a seed, written from the documents and the conformance suites of the ports Clock and Entropy; with wrong variants of them and a seeded comparison with the in-memory adapters."
+
+# The crate defines its own workspace because the repository's workspace selects `crates/*`.
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` enables adapter variants that violate the `Clock` or `Entropy` contract.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+wall-clock-urandom = { path = ".", features = ["mutants"] }
+# `tests/kernel.rs` runs the kernel's `intake` and `bind` verbs over the adapters and their variants.
+tod-kernel = { path = "../../crates/tod-kernel" }
+# `tests/shipped.rs` runs the further cases over the workspace's host clock and entropy.
+tod-host-os = { path = "../../crates/tod-host-os" }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]
