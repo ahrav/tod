@@ -17,8 +17,10 @@ back, its new function `rewrite` does four things in this order:
 2. It runs `BEGIN IMMEDIATE` on the kept connection, which takes the engine's write lock under the connection's
    busy timeout.
 3. It reads those bytes through its descriptor in pieces of at most 1 MiB and writes each piece back at its own
-   offset, then syncs the log through the function that takes the open's other syncs. A read that meets the end
-   of the file ends the write there.
+   offset, then syncs the log through the function that takes the open's other syncs. Where the reading counts
+   frames, a read that meets the end of the file before the last counted frame refuses the open at "sync the
+   spool's log" with code 0, ahead of the log's sync and of the checkpoint, so no frame is copied; where it
+   counts none, a read that meets the end of the file ends the write there.
 4. It runs `ROLLBACK` on every path behind the `BEGIN IMMEDIATE`.
 
 Only then does the step run its truncating checkpoint through the spool's checkpoint function and sync the
@@ -97,8 +99,8 @@ acknowledged and 0 of 2 cuts losing, in each of two runs.
   their spool and open none beside a log that holds bytes, so the measure gate's reading is no reading of this
   cost.
 - The step's cost grows with the frame count: the write reads and writes back at most 32 bytes and, for each
-  counted frame, 24 bytes and one page, whether or not a later frame wrote the same page again, and stops at the
-  end of the file; the sync behind it syncs the log's file, whatever that write's range. The open holds the
+  counted frame, 24 bytes and one page, whether or not a later frame wrote the same page again; the sync behind
+  it syncs the log's file, whatever that write's range. The open holds the
   directory's lock and, where it stands, `spool.lock`, and holds the engine's write lock through the write and its
   sync. A log can hold up to the spool's frame bound. No first open beside more than 765 frames was timed, and
   another opener meets the opening locks for as long as the step runs.
@@ -132,8 +134,10 @@ recorded behind a failed sync, and no checkpoint; a writer that takes the write 
 the checkpoint holds the checkpoint back with code 5 and the file's and the log's bytes unchanged; a link or a
 second name of another file, another file or an empty file moved to the log's name, or a second name of the log
 itself, put behind the step's check, refuses the open at the entry with the file the step did not take unchanged;
-and a log of 31 bytes, whose read meets the end of the file, is emptied, its time moved by the write ahead of its
-first sync. A direct case of `rewrite` on a spool of 8,192-byte pages writes the counted frames and not the zeros
+and a log of 31 bytes, whose read meets the end of the file with no frame counted, is emptied, its time moved by
+the write ahead of its first sync; a log cut short of its counted frames between the reading and the write lock
+refuses the open at "sync the spool's log" with code 0, with the spool file's bytes unchanged and no checkpoint
+run. A direct case of `rewrite` on a spool of 8,192-byte pages writes the counted frames and not the zeros
 past them, and answers code 9 at "sync the spool's log" for a descriptor that refuses reads or writes and code 5
 for a reading with no frame count, with no sync and no open transaction behind each. A row that fails the log's
 sync and denies the `ROLLBACK` answers the log's error.

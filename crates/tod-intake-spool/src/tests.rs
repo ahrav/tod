@@ -9523,6 +9523,56 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
 }
 
 #[test]
+fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_copies_no_frame() {
+    let mut case = case("cut-log");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let main = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
+    let (cut, at_log) = (found - 100, super::sidecar(&dir.join(FILE_NAME), "-wal"));
+    let hooked = move |at: &Path| {
+        let (log, mut read) = (at_log.clone(), false);
+        watching(at, move |action| {
+            match action {
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } if checkpoint_mode(pragma_name, pragma_value, "noop") => read = true,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } if read => {
+                    read = false;
+                    set_len(&log, cut);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        })
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync).map(drop);
+    let short = OpenError::Failed {
+        step: "sync the spool's log",
+        code: 0,
+    };
+    assert_eq!(
+        (refused, calls.take()),
+        (Err(short), vec![("directory", found)]),
+        "a log cut short of the reading's frames refuses the open ahead of the log's sync"
+    );
+    assert_eq!(
+        (
+            std::fs::read(dir.join(FILE_NAME)).expect("read the spool file"),
+            log_length(&dir)
+        ),
+        (main, cut),
+        "the spool file keeps its bytes and no checkpoint ran on the log"
+    );
+    case.remove();
+}
+
+#[test]
 fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoint() {
     use std::sync::Mutex;
     let mut case = case("second-write");

@@ -1145,8 +1145,7 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    const PIECE: usize = 1 << 20;
-    let size = |left: u64| usize::try_from(left).map_or(PIECE, |left| left.min(PIECE));
+    let size = |left: u64| usize::try_from(left).map_or(1 << 20, |left| left.min(1 << 20));
     let (held, frames) = connection
         .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
@@ -1171,7 +1170,9 @@ fn rewrite(
         let mut at = 0;
         while at < end {
             let read = log.read_at(&mut piece[..size(end - at)], at)?;
-            if read == 0 {
+            if read == 0 && frames > 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            } else if read == 0 {
                 break;
             }
             log.write_all_at(&piece[..read], at)?;
