@@ -48,7 +48,14 @@ loss every later append of that spool then failed at a read with an engine error
 outside harness (the branch `tod/tod-1/outside/explore-store-sync-faults/bet-15` at `d76152b6`, the cases of its
 test binary `dropped_log_pages` whose names hold `spool`) measured that loss on the default branch by three
 roads: one holder, a second producer that keeps the log, and an append that a kill ended. The same roads with no
-drop lost nothing. Under this entry the step refuses that log and copies none of it.
+drop lost nothing. A fourth road needs no second process: the service alone can leave the spool's file
+malformed behind a kill inside the failed sync of its acknowledgement, where the spool's log pages leave
+between the next start's recovery and the second write's read; every append then answered `Unavailable` and
+every start returned 1, in 4 of 4 rows. The model case
+`the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_its_acknowledgement`
+of that harness's test binary, on the branch `tod/tod-1/outside/explore-store-sync-faults/bet-19` at `ceae726e`,
+is red over the spool crate of the default branch and green over this entry's. Under this entry the step
+refuses that log and copies none of it.
 
 A failed append's close: the append answered its error, and where the spool's last connection closes cleanly
 the log leaves with it, the failed commit's frames among them, so the next open finds no log. What keeps the log
