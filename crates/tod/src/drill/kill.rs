@@ -671,7 +671,7 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(log.sends, [seen.killed.unwrap().id]);
-        assert_eq!(reads.get(), 1);
+        assert_eq!(reads.get(), 2, "one snapshot scans the stores twice");
         removed(stage.case, stage.world);
     }
 
