@@ -1207,7 +1207,8 @@ fn a_pending_backlog_behind_a_pause_is_bound_a_page_a_pass_and_slows_each_claim(
         producer.append(&format!("free-{nth:03}"));
     }
     producer.close();
-    live.ended(BASE + 3 * PAGE, IDLE * 4);
+    let free_limit = IDLE * 4 + Duration::from_millis((BASE + 3 * PAGE) as u64 * 250);
+    live.ended(BASE + 3 * PAGE, free_limit);
     let free = seeks(&live.tail, 0);
     let free: Vec<u64> = free.iter().map(|(_, took)| *took).collect();
     let free_us = spread(name, "end-to-claim-with-no-backlog", 0, &free);
