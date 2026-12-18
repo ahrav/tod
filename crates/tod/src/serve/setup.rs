@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -28,6 +29,20 @@ use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Stores};
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+
+pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
+    None
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    Some(0o4000 | 0o100000)
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    Some(0o4000 | 0o400000)
+} else {
+    None
+};
 
 #[must_use]
 pub fn source() -> SourceId {
@@ -57,6 +72,7 @@ pub struct Opened {
     pub blobs: Arc<FsBlobStore>,
     pub spool: Arc<IntakeSpool>,
     pub sink: Arc<FileDestination>,
+    pub sink_identity: (u64, u64, u32),
 }
 
 pub fn set_up(
@@ -246,12 +262,23 @@ fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened
         return Err(Reason::Stores);
     }
     let spool = IntakeSpool::open(&spool).map_err(|_| Reason::Spool)?;
+    let pin = OpenOptions::new()
+        .read(true)
+        .custom_flags(SINK_FLAGS.ok_or(Reason::Sink)?)
+        .open(&sink)
+        .map_err(|_| Reason::Sink)?;
+    let found = pin.metadata().map_err(|_| Reason::Sink)?;
+    if !found.is_file() || found.nlink() != 1 || found.uid() != uid || found.mode() & 0o077 != 0 {
+        return Err(Reason::Sink);
+    }
+    let sink = std::path::PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
     let sink = FileDestination::open(&sink).map_err(|_| Reason::Sink)?;
     Ok(Opened {
         records: Arc::new(opened.records),
         blobs: Arc::new(opened.blobs),
         spool: Arc::new(spool),
         sink: Arc::new(sink),
+        sink_identity: (found.dev(), found.ino(), uid),
     })
 }
 

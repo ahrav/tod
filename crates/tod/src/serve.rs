@@ -32,7 +32,6 @@ use self::stop::Stop;
 use self::{
     endpoints::{Endpoints, Sink},
     health::{HealthFile, Reason, Status},
-    layout::SINK,
     run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
@@ -186,7 +185,7 @@ pub fn entry(
         shown: board.shown.clone(),
         ports,
         root: root.to_path_buf(),
-        sink: Sink::new(&wired.layout.data().join(SINK)),
+        sink: Sink::new(&wired.layout, &wired.opened),
         settled: settled_flag.clone(),
     });
     let address = wired.listener.address();
@@ -202,14 +201,8 @@ pub fn entry(
     settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
     let receipt = announcer.release();
-    let status = run::run(
-        stepper,
-        &faults,
-        host.wait,
-        &host.stops,
-        &mut health,
-        &board,
-    );
+    let wait = host.wait;
+    let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
     if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         return 1;
     }

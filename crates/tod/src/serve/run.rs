@@ -188,7 +188,14 @@ impl Board {
 
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
-        let figures = stepper.figures(&self.spool, (self.refused)());
+        let mut figures = stepper.figures(&self.spool, (self.refused)());
+        if self
+            .shown
+            .append_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            figures.state = SourceState::Unreadable.as_str();
+        }
         self.shown.show(health.document(&figures));
     }
 }

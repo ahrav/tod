@@ -100,6 +100,7 @@ fn sent(body: &[u8]) -> Arrival {
 struct Calls {
     count: Arc<AtomicUsize>,
     now: Arc<std::sync::atomic::AtomicBool>,
+    refuse_commit: Arc<Mutex<Option<CommitStop>>>,
     key: Arc<Mutex<Option<Key>>>,
 }
 
@@ -132,6 +133,8 @@ struct Counted<T: ?Sized> {
     inner: Arc<T>,
     calls: Calls,
 }
+
+type CommitStop = Box<dyn FnOnce() + Send>;
 
 impl RecordStore for Counted<dyn RecordStore> {
     fn max_version(&self) -> u64 {
@@ -220,6 +223,10 @@ impl RecordStore for Counted<dyn RecordStore> {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         self.calls.one();
+        if let Some(stop) = self.calls.refuse_commit.lock().unwrap().take() {
+            stop();
+            return Err(CommitError::Unavailable);
+        }
         self.inner.commit(transaction)
     }
 }
@@ -273,8 +280,18 @@ struct Served {
 }
 
 impl Served {
+    fn peer(&self) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = rustls::ClientConnection::new(self.client.clone(), name).unwrap();
+        rustls::StreamOwned::new(tls, std::net::TcpStream::connect(self.address).unwrap())
+    }
     fn new(case: &Case, clock: &StoreClock, wake: Wake) -> Self {
         let keys = support::keys();
+        let wired = support::wired_with(case.root(), clock, &keys);
+        Self::from_wired(case, &keys, wired, wake)
+    }
+
+    fn from_wired(case: &Case, keys: &support::Keys, wired: Wired, wake: Wake) -> Self {
         let Wired {
             layout,
             health,
@@ -285,7 +302,7 @@ impl Served {
             listener,
             producer,
             ..
-        } = support::wired_with(case.root(), clock, &keys);
+        } = wired;
         let calls = Calls::default();
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let stepper = Stepper::new(ports.clone(), fixed.runner.clone()).expect("a worker");
@@ -306,7 +323,7 @@ impl Served {
             shown: board.shown.clone(),
             ports,
             root: case.root().to_path_buf(),
-            sink: Sink::new(&layout.data().join(SINK)),
+            sink: Sink::new(&layout, &opened),
             settled: Arc::clone(&settled),
         });
         let hold: Hold = Arc::default();
@@ -329,7 +346,7 @@ impl Served {
         Self {
             serving: Some(serving),
             address,
-            client: support::client(&keys, true),
+            client: support::client(keys, true),
             layout,
             producer,
             opened: Some(opened),
@@ -1117,6 +1134,38 @@ mod ep_8_operator_answer_is_the_command {
         (exit as u64, lines(&out), lines(&err))
     }
 
+    #[test]
+    fn pause_answers_with_the_commit_outcome() {
+        let case = Case::new("ep-8-commit");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let request = operator("pause", None);
+        let (proceed, release) = mpsc::channel();
+        let (entered, waiting) = mpsc::channel();
+        *served.calls.refuse_commit.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            release.recv().unwrap();
+        }));
+        let mut peer = served.peer();
+        use std::io::{Read, Write};
+        peer.write_all(&request).unwrap();
+        peer.flush().unwrap();
+        waiting.recv().unwrap();
+        peer.sock.set_nonblocking(true).unwrap();
+        let observed = peer.read(&mut [0; 1]);
+        peer.sock.set_nonblocking(false).unwrap();
+        proceed.send(()).unwrap();
+        assert_eq!(observed.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        let mut response = Vec::new();
+        let _ = peer.read_to_end(&mut response);
+        let (exit, out, err) = ran(&response);
+        assert_ne!(exit, 0);
+        assert!(out.is_empty());
+        assert_eq!(err.len(), 1);
+        assert_eq!(ran(&served.exchange(&request)).0, 0);
+        served.close();
+        case.finish();
+    }
+
     fn planted(case: &Case, clock: &StoreClock) -> Task {
         let records = support::open_records(&case.layout(), clock);
         let scope = support::registered(&records);
@@ -1255,11 +1304,7 @@ mod ep_8_operator_answer_is_the_command {
         let served = Served::new(&case, &clock, quiet());
         let (release, held) = mpsc::channel();
         *served.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
-        let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
-        let tls =
-            rustls::ClientConnection::new(Arc::clone(&served.client), name).expect("a client");
-        let socket = std::net::TcpStream::connect(served.address).expect("a connection");
-        let mut stream = rustls::StreamOwned::new(tls, socket);
+        let mut stream = served.peer();
         stream
             .write_all(&operator("pause", None))
             .and_then(|()| stream.flush())
@@ -1298,6 +1343,21 @@ mod ep_13_reports_complete_lines {
         let document = support::document(&served.exchange(&get("/v1/reports")));
         assert_eq!(members(&document), ["reports", "v"]);
         document
+    }
+
+    #[test]
+    fn reports_recognizes_the_wired_sink_when_its_path_returns() {
+        let case = Case::new("ep-13-wired");
+        let keys = support::keys();
+        let wired = support::wired_with(case.root(), &StoreClock::at(START), &keys);
+        let path = wired.layout.data().join(SINK);
+        let held = case.root().join("held-sink");
+        std::fs::rename(&path, &held).unwrap();
+        let served = Served::from_wired(&case, &keys, wired, quiet());
+        std::fs::rename(held, path).unwrap();
+        assert_eq!(reports(&served)["reports"], serde_json::json!([]));
+        served.close();
+        case.finish();
     }
 
     pub(super) fn report() -> (tod_core::records::Operation, Vec<u8>) {
@@ -2139,8 +2199,8 @@ mod figures_of_a_pass {
         records.commit(put).expect("the scope's change");
     }
 
-    fn source_row(wired: &Wired, position: i64) {
-        let connection = support::spool_file(&wired.layout);
+    fn source_row(layout: &Layout, position: i64) {
+        let connection = support::spool_file(layout);
         connection
             .execute("DELETE FROM delivery", [])
             .expect("the source's deliveries go");
@@ -2277,7 +2337,7 @@ mod figures_of_a_pass {
         clock.advance(10);
         let wired = support::wired(&case, &clock);
         assert_eq!(figures(&wired).accepted, Some(1), "after a reopen");
-        source_row(&wired, i64::MAX);
+        source_row(&wired.layout, i64::MAX);
         assert_eq!(
             figures(&wired).accepted,
             Some((1 << 20) - 1),
@@ -2293,10 +2353,31 @@ mod figures_of_a_pass {
         let clock = StoreClock::at(START);
         let wired = support::wired(&case, &clock);
         let base = i64::try_from(START << 20).expect("a base");
-        source_row(&wired, base + (1 << 20));
+        source_row(&wired.layout, base + (1 << 20));
         assert_eq!(wired.opened.spool.left(&support::source()).ok(), Some(0));
         assert_eq!(figures(&wired).accepted, Some(1 << 20), "every position");
         drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn health_distinguishes_an_append_failure_on_a_live_spool_from_quiet() {
+        let case = Case::new("figures-append-failed");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let base = i64::try_from(START << 20).unwrap();
+        source_row(&served.layout, base + (1 << 20));
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        assert!(!served.producer.is_dead());
+        served.board.post(&served.stepper, &served.health);
+        let doc = support::document(&served.exchange(&get("/v1/health")));
+        assert_eq!(intake(&doc)["state"], "unreadable");
+        source_row(&served.layout, base + 1);
+        assert_eq!(served.exchange(&request), ACCEPTED);
+        served.board.post(&served.stepper, &served.health);
+        let doc = support::document(&served.exchange(&get("/v1/health")));
+        assert_eq!(intake(&doc)["state"], "quiet");
+        served.close();
         case.finish();
     }
 }

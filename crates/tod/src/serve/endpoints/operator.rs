@@ -18,18 +18,6 @@ pub enum Word {
     Cancel,
 }
 
-impl Word {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Pause => "pause",
-            Self::Resume => "resume",
-            Self::Cancel => "cancel",
-        }
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -62,10 +50,7 @@ pub(crate) fn answer(
         Ok(bytes) => bytes,
         Err(answer) => return answer,
     };
-    let Some(words) = words(&bytes, root) else {
-        return refused();
-    };
-    let Ok(command) = cli::parse(words) else {
+    let Some(command) = words(&bytes, root).and_then(|words| cli::parse(words).ok()) else {
         return refused();
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -89,17 +74,14 @@ pub(crate) fn answer(
 /// `words` returns `None` for a body outside the closed request: `v` 1, `command`, and `task` for `cancel` alone.
 fn words(bytes: &[u8], root: &Path) -> Option<Vec<OsString>> {
     let request: Request = super::object(bytes)?;
-    let task = match (request.v, request.command, request.task) {
-        (1, Word::Cancel, Some(task)) => Some(task),
-        (1, Word::Status | Word::Pause | Word::Resume, None) => None,
+    let word = match (request.v, request.command, &request.task) {
+        (1, Word::Cancel, Some(_)) => "cancel",
+        (1, Word::Pause, None) => "pause",
+        (1, Word::Resume, None) => "resume",
+        (1, Word::Status, None) => "status",
         _ => return None,
     };
-    let word = OsString::from(request.command.as_str());
-    let root = root.as_os_str().to_owned();
-    Some(
-        [word, root]
-            .into_iter()
-            .chain(task.map(OsString::from))
-            .collect(),
-    )
+    let mut words = vec![OsString::from(word), root.into()];
+    words.extend(request.task.map(OsString::from));
+    Some(words)
 }

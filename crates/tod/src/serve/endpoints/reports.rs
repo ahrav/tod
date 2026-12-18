@@ -1,50 +1,27 @@
 use std::fs::{self, Metadata, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use tod_listener_https::{Answer, Code};
 
 use super::unavailable;
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const OPEN: Option<i32> = Some(0o4000 | 0o100000);
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64")
-))]
-const OPEN: Option<i32> = Some(0o4000 | 0o400000);
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "riscv64"
-    )
-)))]
-const OPEN: Option<i32> = None;
-
-/// `Sink` binds reads at `path` to the file identity admitted by `Sink::new`.
+/// `admitted` identifies the sink by its device, inode, and owner UID at setup.
 pub struct Sink {
     path: PathBuf,
-    admitted: Option<(u64, u64, u32)>,
+    admitted: (u64, u64, u32),
 }
 
 impl Sink {
     #[must_use]
-    pub fn new(path: &Path) -> Self {
-        let uid = crate::stores::run_user().ok();
-        let found = fs::symlink_metadata(path).ok();
-        let admitted = uid
-            .zip(found)
-            .and_then(|(uid, found)| private(&found, uid).then(|| (found.dev(), found.ino(), uid)));
+    pub fn new(
+        layout: &crate::serve::layout::Layout,
+        opened: &crate::serve::setup::Opened,
+    ) -> Self {
         Self {
-            path: path.to_path_buf(),
-            admitted,
+            path: layout.data().join(crate::serve::layout::SINK),
+            admitted: opened.sink_identity,
         }
     }
 }
@@ -67,7 +44,7 @@ pub(crate) fn answer(sink: &Sink) -> Answer {
 
 /// `sink_bytes` reads only when the path at lookup and the descriptor after open identify the admitted file.
 fn sink_bytes(sink: &Sink) -> Option<Vec<u8>> {
-    let (flags, (dev, ino, uid)) = (OPEN?, sink.admitted?);
+    let (dev, ino, uid) = sink.admitted;
     let admitted =
         |found: &Metadata| private(found, uid) && (found.dev(), found.ino()) == (dev, ino);
     let named = fs::symlink_metadata(&sink.path).ok()?;
@@ -77,7 +54,7 @@ fn sink_bytes(sink: &Sink) -> Option<Vec<u8>> {
     let mut options = OpenOptions::new();
     let mut file = options
         .read(true)
-        .custom_flags(flags)
+        .custom_flags(crate::serve::setup::SINK_FLAGS?)
         .open(&sink.path)
         .ok()?;
     if !admitted(&file.metadata().ok()?) {

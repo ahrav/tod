@@ -28,6 +28,10 @@ pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dy
         return refused();
     };
     let appended = endpoints.producer.append(&source(), &arrival);
+    endpoints
+        .shown
+        .append_failed
+        .store(appended.is_err(), std::sync::atomic::Ordering::Relaxed);
     (endpoints.wake)();
     if let Err(error) = appended {
         return unappended(error.kind());

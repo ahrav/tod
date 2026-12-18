@@ -294,6 +294,7 @@ fn shadow_child() {
                 blobs,
                 spool,
                 sink,
+                sink_identity: _,
             },
         fixed:
             Fixed {

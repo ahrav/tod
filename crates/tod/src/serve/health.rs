@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tod_core::ports::clock::Clock;
 
@@ -223,12 +224,18 @@ impl HealthFile {
 }
 
 #[derive(Clone)]
-pub struct Shown(Arc<std::sync::Mutex<Arc<[u8]>>>);
+pub struct Shown {
+    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    pub(super) append_failed: Arc<AtomicBool>,
+}
 
 impl Shown {
     #[must_use]
     pub fn new(first: HealthDocument) -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Arc::from(first.0))))
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            append_failed: Arc::default(),
+        }
     }
 
     pub fn show(&self, document: HealthDocument) {
@@ -241,7 +248,7 @@ impl Shown {
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
-        self.0
+        self.slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
