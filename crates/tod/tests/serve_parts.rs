@@ -2376,6 +2376,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let first = file.write(Status::Starting);
             assert!(first.is_err(), "{at} at {opened:o}: a first write");
             assert_eq!(listing(&case.tod()), before, "{at}: nothing is written");
+            assert_eq!(listing(&case.tod()), Vec::new(), "{at}: nothing is written");
             set(0o700);
             file.write(Status::Starting)
                 .expect("the control writes under a private tree");
@@ -2755,6 +2756,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let mut file = HealthFile::new(&case.layout(), parsed.region().clone(), clock, no_stops());
         assert!(file.write(Status::Starting).is_err(), "var/tod at 0777");
         assert_eq!(listing(&tod), before, "nothing is written");
+        assert_eq!(names(&listing(&tod)), ["client"], "nothing is written");
         fs::set_permissions(&tod, Permissions::from_mode(0o700)).expect("a mode");
         file.write(Status::Starting)
             .expect("the control writes under a private var/tod");
