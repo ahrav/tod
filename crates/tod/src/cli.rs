@@ -208,6 +208,7 @@ mod tests {
         for (name, drill) in [
             ("stop-intake", Drill::StopIntake),
             ("cancel-wait", Drill::CancelWait),
+            ("kill-after-accept", Drill::KillAfterAccept),
         ] {
             let words = args(&["drill", name, "--destination", "test", "--json"]);
             assert_eq!(line(words), Ok(Line::Drill(drill)), "{drill:?}");
