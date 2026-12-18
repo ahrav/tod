@@ -17,7 +17,8 @@ models the page cache, fails one sync call of a first process and ends a second 
 acknowledged payload absent in 12 of 3,544 rows through a first put and in 12 of 837 through a reader's close, and on
 XFS over a failing device its author read acknowledged puts absent in 3 of 3 runs.
 
-Two rules close both losses.
+Two rules close both losses while the page cache still holds the log's pages when the second write reads them; limit 9
+and the paragraph behind the limits state what stands where the kernel has dropped a page.
 
 The first: under `Full`, where the first use finds that the log holds bytes, it writes the log again and syncs it
 before its pass copies a frame. The first-use block opens the log by its name for reading and writing, with links
@@ -188,7 +189,7 @@ Eight sentences read narrower now.
 | The doc of `adopt`, `crates/tod-blob-fs/src/file.rs` 70 to 71 at the entry's base: "An accepted `adopt` leaves these settings changed and gives the caller's checkpoint on close back." | It gives it back at once beside no log or an empty one, and behind the handle's first use beside a log that holds bytes, under `Full`. |
 | `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 5 to 6: "The handle opens the compartment's log by its name, as before, and reads one byte at the log's start through that descriptor, a buffered read." | It opens the log for reading and writing; where the log holds bytes it reads the frame count, writes the log's header and frames again under the write lock and syncs the log, and then runs the pass. The sync makes those frames durable on a file system where a write of the same bytes marks a clean cached page dirty, within limits 2, 6 and 9. |
 | The same entry, 26 to 28: "Then the handle syncs the log through the descriptor it opened ahead of the checkpoint, which makes the truncation durable, and sets the mark of the first use behind that sync alone." | It holds for the second of two syncs through that descriptor; the first makes the frames it wrote again durable ahead of the copy, under the premise and the limits of the row above. Behind that sync and ahead of the mark the handle puts the connection's close setting back. |
-| The same entry's first limit, 223 to 226: "beside a log that no passed sync covered, can leave the lost rows gone again or, where the lost commit grew the file, the whole compartment unreadable until a restore" | That state leaves for a log that a failed sync left unwritten: the first use's own sync writes it ahead of the copy, and a reader's close copies nothing of it. The rest of that limit, the span between the truncation and the sync of the emptied log, stands, and so does its sentence that a frame that the page cache dropped behind the failed sync is copied unchecked (limit 9 below). |
+| The same entry's first limit, 223 to 226: "beside a log that no passed sync covered, can leave the lost rows gone again or, where the lost commit grew the file, the whole compartment unreadable until a restore" | That state leaves for a log that a failed sync left unwritten and whose pages the page cache still holds when the second write reads them: the first use's own sync writes it ahead of the copy, and a reader's close copies nothing of it. The rest of that limit, the span between the truncation and the sync of the emptied log, stands, and so does its sentence that a frame that the page cache dropped behind the failed sync is copied unchecked (limit 9 below). |
 | The ticket of `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`, of the first-use step's case beside a peer's running full checkpoint: the build with no wait at a peer's checkpoint inside the function turns that case red at its second leg | The case's peer holds the write lock, where the first use now waits first, at `BEGIN IMMEDIATE`. The function keeps its wait at a peer's checkpoint lock, which the case `tests::first_use::passes::the_pass_waits_at_a_peers_checkpoint_lock_within_the_busy_timeout` holds. There the first use's `BEGIN IMMEDIATE` meets no held lock: a writing peer takes the write lock only behind the second write's `ROLLBACK`, at the first compilation of the truncating statement, and a checkpointing peer's full checkpoint then holds the checkpoint lock and waits for that writer. The pass answers busy behind a busy timeout of 0 or of 3 ms; under the engine's largest timeout its second compilation of the truncating statement releases the writer, and its statement runs behind the checkpointing peer's end and empties the log. |
 | `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 240 to 241: "The form that avoids the first of these, a rewrite of the log's frames in place, is not taken, for the reasons below." | That form, weighed at 293 to 301 of the same entry, checked the log's checksum chain against the count and ran no checkpoint. This entry takes a rewrite in place ahead of the step's checkpoint with no check of a checksum, so a page that the page cache dropped behind the failed sync is still copied unchecked (limit 9); the risk to a healthy log that entry 263 names is limit 1 here. |
 
@@ -320,6 +321,23 @@ Ten limits stay.
    the same window between that reading and the pass. No run made a rebuild inside that window. A form that closes it
    needs more code than the ticket's stop of 75 changed production lines allows; the review lane of this entry's
    pull request put it to the lead.
+
+What limit 9 leaves, as the store-sync seat showed it on 17 December. The second write makes durable what the page
+cache holds when it reads the log. Behind a failed sync of the log that left its pages clean, on a host that stays
+up, the engine of the next start admits the log's frames from the page cache. Where the kernel drops those clean
+pages between that admission and the second write's read of them, the write reads the device's bytes and writes
+them back, and the pass behind it copies frames that the index admitted and the device never held. The store then
+lacks acknowledged payloads at every later start, with no power loss and with one process on the root. The seat's
+test binary `dropped_log_pages` on its branch `tod/tod-1/outside/explore-store-sync-faults/bet-12` (test code
+alone) read for this store 16 of 30 acknowledged payloads absent where the pages leave inside the step, and 30 of
+30 where a handle reads ahead of its first put; its controls, which drop no page, lost none. This entry states
+that window and leaves it open. A ticket of its own closes it for this store ahead of the first deployment, in the
+form that the decision panel ruled on 17 December: under the write lock the step reads the engine's index header,
+which holds the count of admitted frames, the log's salts and the checksum of the last admitted frame; it goes on
+only where the log header it read holds those salts and the running checksum over the frames it reads, at that
+count, equals that checksum; and where they differ it refuses the first use with nothing copied. In this store the
+step runs at the first put, so the window lasts as long as a handle reads a compartment ahead of its first put;
+that ticket moves the step to a handle's first use of a compartment of any kind, a read among them.
 
 Outside this entry: the record store and the intake spool, whose tickets of the same rule stand beside this one; the
 batch put; a repair on ext4; the power cut on the deployment's class of volume; a check of the log's checksums; and
