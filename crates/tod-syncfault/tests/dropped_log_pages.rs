@@ -5,7 +5,7 @@
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,7 @@ fn logs(dir: &Path, found: &mut Vec<PathBuf>) {
 #[derive(Clone, Copy, PartialEq)]
 enum Window {
     Step,
+    Copy,
     Reads,
 }
 
@@ -147,12 +148,46 @@ fn wait_for(path: &Path, what: &str) {
     }
 }
 
+/// The function returns `true` with `child` paused before its `nth` one-byte read of a log whose name ends
+/// with `log`, and `false` when `child` ends first. The caller arms `any byte` before it starts `child`.
+fn stand_ahead_of_the_second_write(
+    shadow: &Path,
+    log: &str,
+    nth: usize,
+    child: &mut Child,
+) -> bool {
+    let (arm, reached) = (shadow.join("hold.arm"), shadow.join("hold.reached"));
+    let began = Instant::now();
+    let mut seen = 0;
+    loop {
+        let name = fs::read_to_string(&reached).unwrap_or_default();
+        if name.is_empty() {
+            if child.try_wait().expect("the process's state").is_some() {
+                return false;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "the process reaches a one-byte read of a log or ends"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        seen += usize::from(name.ends_with(log));
+        if seen == nth {
+            return true;
+        }
+        fs::remove_file(&reached).expect("clear the gate's mark");
+        fs::write(&arm, "any byte").expect("arm the gate");
+        fs::write(shadow.join("hold.release"), "").expect("release the process");
+    }
+}
+
 fn behind_a_later_start(store: &str, fail: &str, window: Window, evict: bool) -> String {
     let case = Case::new();
-    let suffix = if store == "records" {
-        "store.db-wal"
+    let (suffix, nth) = if store == "records" {
+        ("store.db-wal", 2)
     } else {
-        ".db-wal"
+        (".db-wal", 1)
     };
     let started = case.puts(store, "30").status().expect("start the set-up");
     assert!(started.success(), "the set-up start puts 30 times");
@@ -163,27 +198,42 @@ fn behind_a_later_start(store: &str, fail: &str, window: Window, evict: bool) ->
         .status()
         .expect("start the faulted process");
     assert!(!faulted.success(), "a put of the faulted process fails");
+    let mut found = Vec::new();
+    logs(&case.dir.join("world"), &mut found);
+    let framed = |log: &PathBuf| fs::metadata(log).is_ok_and(|log| log.len() > 32);
+    assert!(
+        found.iter().any(framed),
+        "a log holds a frame behind its header"
+    );
     let shadow = case.dir.join("shadow");
     let peek = case.dir.join("peek");
     let mut later = case.puts(store, "20");
     later.env("PASS_ON", "3");
-    let reached = match window {
-        Window::Step => {
-            fs::write(shadow.join("hold.arm"), "any copy").expect("arm the gate");
-            shadow.join("hold.reached")
-        }
-        Window::Reads => {
-            later.env("PASS_PEEK", &peek);
-            case.dir.join("peek.reached")
-        }
-    };
+    match window {
+        Window::Step => fs::write(shadow.join("hold.arm"), "any byte").expect("arm the gate"),
+        Window::Copy => fs::write(shadow.join("hold.arm"), "any copy").expect("arm the gate"),
+        Window::Reads => drop(later.env("PASS_PEEK", &peek)),
+    }
     let mut child = later.spawn().expect("start the later process");
-    wait_for(&reached, "the later start reaches its stop");
+    match window {
+        Window::Step => assert!(
+            stand_ahead_of_the_second_write(&shadow, suffix, nth, &mut child),
+            "the later start reaches its stop"
+        ),
+        Window::Copy => wait_for(
+            &shadow.join("hold.reached"),
+            "the later start reaches its stop",
+        ),
+        Window::Reads => wait_for(
+            &case.dir.join("peek.reached"),
+            "the later start reaches its stop",
+        ),
+    }
     if evict {
         case.restore_the_logs_from_the_synced_image();
     }
     let release = match window {
-        Window::Step => shadow.join("hold.release"),
+        Window::Step | Window::Copy => shadow.join("hold.release"),
         Window::Reads => peek,
     };
     fs::write(release, "").expect("release the later start");
@@ -204,32 +254,43 @@ fn record_store_reads_every_commit_behind_a_stop_inside_its_first_use_step() {
 }
 
 #[test]
-#[ignore = "fails on main at fd20ce3c: the first-use step copies frames that the device never held"]
+#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
 fn record_store_reads_every_commit_where_the_logs_pages_leave_inside_its_first_use_step() {
     reads_every_put(&behind_a_later_start("records", "16", Window::Step, true));
 }
 
 #[test]
-#[ignore = "on main at f2858b2b the later start does not reach the gate copy inside its first-use step within 60 s; the cause is not found"]
-fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_step() {
-    reads_every_put(&behind_a_later_start("blobs", "7", Window::Step, false));
+fn record_store_reads_every_commit_where_the_logs_pages_leave_behind_the_second_write_of_its_first_use_step()
+ {
+    reads_every_put(&behind_a_later_start("records", "16", Window::Copy, true));
 }
 
 #[test]
-#[ignore = "fails on main at fd20ce3c: the first-use step copies frames that the device never held"]
+fn blob_store_reads_every_payload_where_the_logs_pages_leave_behind_the_second_write_of_its_first_use_step()
+ {
+    reads_every_put(&behind_a_later_start("blobs", "12", Window::Copy, true));
+}
+
+#[test]
+fn blob_store_reads_every_payload_behind_a_stop_inside_its_first_use_step() {
+    reads_every_put(&behind_a_later_start("blobs", "12", Window::Step, false));
+}
+
+#[test]
+#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
 fn blob_store_reads_every_payload_where_the_logs_pages_leave_inside_its_first_use_step() {
-    reads_every_put(&behind_a_later_start("blobs", "7", Window::Step, true));
+    reads_every_put(&behind_a_later_start("blobs", "12", Window::Step, true));
 }
 
 #[test]
 fn blob_store_reads_every_payload_behind_a_handle_that_reads_ahead_of_its_first_put() {
-    reads_every_put(&behind_a_later_start("blobs", "7", Window::Reads, false));
+    reads_every_put(&behind_a_later_start("blobs", "12", Window::Reads, false));
 }
 
 #[test]
-#[ignore = "fails on main at fd20ce3c: the first-use step copies frames that the device never held"]
+#[ignore = "fails on main at 3e01c4cb: the first-use step reads a log whose pages left, writes the device's bytes back and copies frames that the device never held"]
 fn blob_store_reads_every_payload_where_the_logs_pages_leave_between_a_read_and_the_first_put() {
-    reads_every_put(&behind_a_later_start("blobs", "7", Window::Reads, true));
+    reads_every_put(&behind_a_later_start("blobs", "12", Window::Reads, true));
 }
 
 impl Case {
@@ -1016,15 +1077,9 @@ fn held(notes: &Path, word: &str) -> usize {
 enum Opener {
     /// The service pauses after its connection recovers the record store.
     Service,
-    /// If the checkpoint reaches its first write to `store.db`, `tod status` pauses before the write.
     Status,
-    /// If the checkpoint reaches its first write to `store.db`, the service pauses before the write. The
-    /// first sync of `spool.db-wal` fails.
     Refused,
-    /// The service runs alone and pauses before its first write or sync of `store.db-wal`.
     Alone,
-    /// The holder fails to sync the source compartment's log. The service opens alone and pauses before its
-    /// first write or sync of that log.
     Blob,
     /// The holder fails to sync `spool.db-wal`. The service opens alone.
     Spool,
@@ -1207,8 +1262,12 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         }
         start
     } else {
-        let kind = if alone { "any touch" } else { "any copy" };
-        fs::write(shadow.join("hold.arm"), kind).expect("arm the gate");
+        let (log, nth) = if opener == Opener::Blob {
+            (failed.as_str(), 1)
+        } else {
+            ("store.db-wal", 2)
+        };
+        fs::write(shadow.join("hold.arm"), "any byte").expect("arm the gate");
         let mut first = match opener {
             Opener::Status => tod("status"),
             Opener::Refused => {
@@ -1221,24 +1280,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             _ => serve("later"),
         };
         let mut first = first.spawn().expect("start the first opener");
-        let began = Instant::now();
-        let reached = shadow.join("hold.reached");
-        loop {
-            while !reached.exists() && first.try_wait().expect("the opener's state").is_none() {
-                assert!(
-                    began.elapsed() < Duration::from_secs(120),
-                    "the first opener reaches its gate or ends"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let name = fs::read_to_string(&reached).unwrap_or_default();
-            if opener != Opener::Blob || name.is_empty() || name == failed {
-                break;
-            }
-            fs::remove_file(&reached).expect("clear the gate's mark");
-            fs::write(shadow.join("hold.arm"), kind).expect("arm the gate");
-            fs::write(shadow.join("hold.release"), "").expect("release the opener");
-        }
+        assert!(
+            stand_ahead_of_the_second_write(&shadow, log, nth, &mut first),
+            "the first opener reaches its stop"
+        );
         first
     };
     if evict {
@@ -1355,7 +1400,7 @@ fn the_service_opens_behind_a_start_that_ended_ahead_of_its_first_commit_behind_
 }
 
 #[test]
-#[ignore = "fails on main at 2bec8744: the first-use step of a start that ends ahead of its first commit copies a frame the device never held into the page of the table meta"]
+#[ignore = "fails on main at 3e01c4cb: the first-use step of a start that ends ahead of its first commit writes the device's bytes back and copies frames the device never held, and no start opens"]
 fn the_service_opens_where_a_start_ended_ahead_of_its_first_commit_and_the_device_holds_the_first_frame_of_a_pause()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
@@ -1375,7 +1420,7 @@ fn the_service_alone_opens_behind_a_kill_inside_its_failed_commit() {
 }
 
 #[test]
-#[ignore = "fails on main at 46ecc01f: the first-use step copies two frames the device never held into the record table's leaf and the page of the table meta"]
+#[ignore = "fails on main at 3e01c4cb: the first-use step writes the device's bytes back and copies frames the device never held, and no start opens"]
 fn the_service_alone_opens_where_the_logs_pages_leave_behind_its_validation_behind_a_kill_inside_its_failed_commit()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
@@ -1395,7 +1440,7 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_a_blob_put() 
 }
 
 #[test]
-#[ignore = "fails on main at 46ecc01f: the blob store's first-use step copies frames the device never held into the compartment's file"]
+#[ignore = "fails on main at 3e01c4cb: the blob store's first-use step writes the device's bytes back and copies frames the device never held into the compartment's file"]
 fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_a_blob_put()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
@@ -1426,7 +1471,7 @@ fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside
 }
 
 #[test]
-#[ignore = "fails on main at 8176353d: the first-use step of tod status copies a frame the device never held into the page of the table meta"]
+#[ignore = "fails on main at 3e01c4cb: the first-use step of tod status writes the device's bytes back and copies frames the device never held, and no start opens"]
 fn the_service_opens_where_tod_status_opened_first_and_the_device_holds_the_first_frame_of_a_pause()
 {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
