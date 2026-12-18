@@ -216,6 +216,11 @@ reads as this entry says.
    still stands; limit 10 names a call that neither covers. Where that condition holds and no hold of a billed
    call stands, `settled` alone covers it. An operator sees none of this but the row itself: no command of the
    binary prints a spend row. By a recorded ruling of the project the conservative rule of decision 80 stays.
+   The pass reads the request entry by its task, its run, its label and its scope and reads no manifest, so a
+   request entry whose manifest is malformed is charged the hold's amount as well: the model path writes a
+   checked manifest at a turn's derived request id, and the public `record_trace` writes unchecked bytes under
+   the label `request` at a minted id, so such an entry stands at a turn's request id only where a minted id
+   equals that derived id or a store write from outside the kernel put it.
 2. A turn whose worker lost the lease after its request entry is charged its hold's amount and not its cost where
    the next holder's settling pass reads the turn's entries before the turn's outcome entry commits, and the
    pass's fenced settle commits before the turn's own settle: the turn's own settle then finds no hold. The
