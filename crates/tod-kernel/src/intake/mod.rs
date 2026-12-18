@@ -176,14 +176,26 @@ impl Kernel {
             }
         }
         let duplicates = batch.arrivals().len() - pending.len();
+        // One `put_batch` call stores the plan's pending payloads in arrival order ahead of every mint, and an
+        // answer with another count of hashes fails the chunk; see
+        // `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
         let mut new = Vec::with_capacity(pending.len());
-        for (nth, arrival) in pending {
-            let payload = self
+        if !pending.is_empty() {
+            let payloads: Vec<&[u8]> = pending
+                .iter()
+                .map(|(_, arrival)| arrival.payload())
+                .collect();
+            let hashes = self
                 .ports
                 .blob_store
-                .put(cursor.compartment, arrival.payload())
+                .put_batch(cursor.compartment, &payloads)
                 .map_err(unavailable)?;
-            new.push((nth, self.mint(EventId::mint)?, payload, arrival));
+            if hashes.len() != pending.len() {
+                return Err(KernelError::Unavailable);
+            }
+            for ((nth, arrival), payload) in pending.into_iter().zip(hashes) {
+                new.push((nth, self.mint(EventId::mint)?, payload, arrival));
+            }
         }
         let now = match &chunk.prefix {
             Some(prefix) => prefix.at,

@@ -9,7 +9,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tod::serve::health::Status;
+use tod::serve::health::{Reason, Status};
 use tod::serve::layout::Layout;
 use tod::serve::run::{Stepped, Woke};
 use tod::serve::stop::Stop;
@@ -33,7 +33,7 @@ const SETUP: [&str; 11] = [
     "registered",
     "dropped",
     "renamed",
-    "healthy written",
+    "gate written",
 ];
 
 fn point(stop: &Stop<'_>) -> Option<&'static str> {
@@ -48,8 +48,8 @@ fn point(stop: &Stop<'_>) -> Option<&'static str> {
         Stop::Renamed => Some("renamed"),
         Stop::Cleared => None,
         Stop::Written(Status::Starting) => Some("health written"),
-        Stop::Written(Status::Healthy) => Some("healthy written"),
-        Stop::Written(Status::Unhealthy(_)) => None,
+        Stop::Written(Status::Unhealthy(Reason::Gate)) => Some("gate written"),
+        Stop::Written(Status::Healthy | Status::Unhealthy(_)) => None,
         Stop::Starting => Some("starting"),
         Stop::Stepped(Stepped::Passed(pass)) => match pass.did {
             PassKind::Claimed => Some("claimed"),
@@ -93,7 +93,8 @@ fn child() {
         Woke::Again
     });
     let clock = StoreClock::at(START);
-    let status = tod::serve::entry(support::line(), &root, support::host(&clock, wait, stops));
+    let host = support::host(&clock, wait, stops);
+    let status = tod::serve::entry(support::line(), &root, host, support::read_tls());
     panic!("the child's entry returned {status} before its point");
 }
 
@@ -110,7 +111,7 @@ fn successor(case: &Case, clock: &StoreClock, append: bool) -> u8 {
         Woke::Again
     });
     let host = support::host(clock, wait, support::no_stops());
-    tod::serve::entry(support::line(), case.root(), host)
+    tod::serve::entry(support::line(), case.root(), host, support::tls())
 }
 
 fn started(case: &Case, role: &str) -> support::Child {
@@ -125,7 +126,9 @@ fn started(case: &Case, role: &str) -> support::Child {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    support::Child::start(command, role)
+    let mut child = support::Child::start(command, role);
+    child.feed(support::keys().text().as_bytes());
+    child
 }
 
 fn reports(out: &[u8]) -> Vec<String> {
@@ -145,7 +148,7 @@ fn killed_at(case: &Case, point: &str) {
 }
 
 fn recovered(case: &Case, clock: &StoreClock) {
-    assert_eq!(support::status(&case.layout()).0, "healthy");
+    assert_eq!(support::status(&case.layout()), support::gate());
     support::delivered(&case.layout(), clock, &["a"]);
     let records = support::open_records(&case.layout(), clock);
     for kind in [
@@ -226,7 +229,7 @@ fn cut_at(point: &str) -> Cut {
         "blob put" => (owned(&staged), owned(&four), 1, Some(0)),
         "registered" | "dropped" => (owned(&staged), owned(&four), 1, Some(1)),
         "renamed" => (owned(&["data", "health.json"]), owned(&four), 1, Some(1)),
-        "healthy written" => {
+        "gate written" => {
             let under = ["data", "health.json", "health.json.new"];
             (owned(&under), owned(&four), 1, Some(1))
         }
@@ -248,7 +251,10 @@ fn a_first_start_passes_each_planned_stop_point_of_the_set_up_in_order() {
     });
     let clock = StoreClock::at(START);
     let host = support::host(&clock, support::done_at_first_wait(), stops);
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     let passed = passed
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -258,7 +264,7 @@ fn a_first_start_passes_each_planned_stop_point_of_the_set_up_in_order() {
 }
 
 #[test]
-fn a_kill_at_each_stop_point_of_a_first_start_is_followed_by_a_start_that_reads_healthy() {
+fn a_kill_at_each_stop_point_of_a_first_start_is_followed_by_a_start_that_settles() {
     let mut tally = Tally {
         planned: SETUP.len(),
         ..Tally::default()
@@ -360,7 +366,10 @@ fn behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_
         Woke::Again
     });
     let host = support::host(&clock, wait, stops);
-    assert_eq!(tod::serve::entry(support::line(), case.root(), host), 0);
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let first = seen.first().expect("a pass inside the lease");
     assert_eq!(first, &(START + 1, PassKind::Idle, dead.clone()));
@@ -384,8 +393,8 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
     let line = child.line(support::OUT, TOKEN);
     assert_eq!(line, "@tod-kill at appended");
     assert_eq!(
-        support::status(&case.layout()).0,
-        "healthy",
+        support::status(&case.layout()),
+        support::gate(),
         "the child's own line ahead of the signal"
     );
     assert!(child.signal(support::SIGTERM), "the signal is sent");
@@ -395,7 +404,9 @@ fn the_stop_signal_ends_the_child_by_its_default_action_and_the_next_start_recov
     assert_eq!(status.signal(), Some(support::SIGTERM), "{status}");
     let out = String::from_utf8_lossy(&ran.stdout);
     let announced: Vec<&str> = out.lines().filter(|line| line.contains("serve")).collect();
-    let whole = format!("test child ... {}", tod::serve::STARTED);
+    let address = announced.iter().find_map(|line| support::started(line));
+    let address = address.expect("the start line's address");
+    let whole = format!("test child ... {} {address}", tod::serve::STARTED);
     assert_eq!(announced, [whole.as_str()], "the child's start line: {out}");
     let clock = StoreClock::at(START);
     assert_eq!(successor(&case, &clock, false), 0);
