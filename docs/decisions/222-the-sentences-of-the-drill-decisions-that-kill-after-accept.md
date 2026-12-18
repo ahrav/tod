@@ -26,9 +26,10 @@ From `221-the-command-drill-its-words-its-statuses-and-its-line.md`:
   the existing usage line in every other form; every line whose first word is none of `load`, `drill` and
   `drill-holder` goes to `cli::parse`. `cli::line` routes the line to one of four arms, and a line of the hidden
   word calls `drill::kill::hold`.
-- "The library function `drill::world::run(drill, seed, parent, recovery, out)` takes the seed as an argument".
-  In its place: the library function is `drill::world::run(drill, seed, parent, recovery, holder, out)`, where
-  `holder` is the path of the binary the drill starts as its holder; it still takes the seed as an argument.
+- "The library function `drill::world::run(drill, seed, parent, recovery, out)` takes any `u64` seed as an
+  argument". In its place: the library function is `drill::world::run(drill, seed, parent, recovery, holder, out)`,
+  where `holder` is the path of the binary the drill starts as its holder; it still takes any `u64` seed as an
+  argument, and `drill::world::play`, `played` and `judge` take the same path.
 
 From `221-a-drill-s-directory-and-its-world.md`:
 

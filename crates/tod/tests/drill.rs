@@ -14,8 +14,8 @@ use tod::drill::world::World;
 use tod::drill::{self, Drill, Recovery, cancel_wait, kill, stop_intake};
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{Record, Versioned};
-use tod_core::predicates::{Snapshot, SourceLog, end_intake};
-use tod_core::records::{DeliveryKey, OperationState, Position, Timestamp, WaitState};
+use tod_core::predicates::{Snapshot, SourceLog};
+use tod_core::records::{Alert, DeliveryKey, Key, OperationState, Position, Timestamp, WaitState};
 use tod_core::verbs::{HealthState, IntakeHealth, LEASE_TERM_MS};
 use tod_destination_file::Call;
 use tod_kernel::KernelError;
@@ -30,29 +30,94 @@ fn holder() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_tod"))
 }
 
-/// `binary` drains stdout and stderr concurrently so a full pipe cannot block the child's exit.
-fn binary(words: &[&str], tmpdir: &Path, cwd: &Path) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tod"))
+/// `CONTRACT` holds each drill's command word, its line's two lists and its two named predicates.
+const CONTRACT: [(&str, Drill, &str, &str, [&str; 2]); 3] = [
+    (
+        "stop-intake",
+        Drill::StopIntake,
+        r#"["I5"]"#,
+        r#"["delay"]"#,
+        ["i5_e", "end_intake"],
+    ),
+    (
+        "cancel-wait",
+        Drill::CancelWait,
+        r#"["I3"]"#,
+        r#"["reorder"]"#,
+        ["i3_c", "end_waits"],
+    ),
+    (
+        "kill-after-accept",
+        Drill::KillAfterAccept,
+        r#"["I2"]"#,
+        r#"["crash","duplicate"]"#,
+        ["i2_a", "end_operations"],
+    ),
+];
+
+/// `capture` reads up to `CAP + 1` bytes per pipe to detect output exceeding `CAP`.
+const CAP: u64 = 64 * 1024;
+
+/// `Stream` names the pipe whose first line `capture` reads before it waits for the exit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Out,
+    Err,
+}
+
+fn binary(words: &[&str], tmpdir: &Path, cwd: &Path, stream: Stream) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command
         .args(words)
         .env("TMPDIR", tmpdir)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the binary runs");
-    let mut err = child.stderr.take().expect("a pipe");
+        .stderr(Stdio::piped());
+    capture(&mut command, stream)
+}
+
+/// `capture` drains the pipe other than `stream` on a thread so a full pipe cannot block the child.
+fn capture(command: &mut Command, stream: Stream) -> Output {
+    type Pipe = Box<dyn Read + Send>;
+    let mut child = command.spawn().expect("the binary runs");
+    let out = child.stdout.take().map(|pipe| Box::new(pipe) as Pipe);
+    let err = child.stderr.take().map(|pipe| Box::new(pipe) as Pipe);
+    let (read, other) = match stream {
+        Stream::Out => (out, err),
+        Stream::Err => (err, out),
+    };
     let drained = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        err.read_to_end(&mut bytes).expect("standard error reads");
+        if let Some(pipe) = other {
+            let read = pipe.take(CAP + 1).read_to_end(&mut bytes);
+            read.expect("the other pipe reads");
+        }
         bytes
     });
-    let mut out = BufReader::new(child.stdout.take().expect("a pipe"));
-    let mut stdout = Vec::new();
-    out.read_until(b'\n', &mut stdout).expect("the line reads");
-    out.read_to_end(&mut stdout).expect("the rest reads");
+    let mut reader = BufReader::new(read.expect("a pipe").take(CAP + 1));
+    let mut first = Vec::new();
+    reader
+        .read_until(b'\n', &mut first)
+        .expect("the line reads");
+    let lined = first.ends_with(b"\n");
+    reader.read_to_end(&mut first).expect("the rest reads");
+    drop(reader);
+    let over = first.len() as u64 > CAP;
+    if over {
+        child.kill().expect("the child is killed");
+    }
     let status = child.wait().expect("the binary exits");
-    let stderr = drained.join().expect("standard error drains");
+    let other = drained.join().expect("the other pipe drains");
+    assert!(
+        !over && other.len() as u64 <= CAP,
+        "a pipe passed {CAP} bytes"
+    );
+    assert!(lined, "a whole line before the exit: {first:?}");
+    let (stdout, stderr) = match stream {
+        Stream::Out => (first, other),
+        Stream::Err => (other, first),
+    };
     Output {
         status,
         stdout,
@@ -93,7 +158,9 @@ fn tree(root: &Path) -> Vec<(PathBuf, u64, u64)> {
 }
 
 fn line_words(drill: Drill) -> [&'static str; 5] {
-    ["drill", drill.name(), "--destination", "test", "--json"]
+    let row = CONTRACT.iter().find(|row| row.1 == drill);
+    let name = row.expect("each drill stands in the contract").0;
+    ["drill", name, "--destination", "test", "--json"]
 }
 
 fn played(
@@ -102,8 +169,8 @@ fn played(
     dir: &Path,
     recovery: Recovery,
 ) -> (drill::world::Played, Judged) {
-    let played = drill::world::play(drill, seed, dir, recovery, holder());
-    let played = played.expect("the world builds");
+    let played =
+        drill::world::play(drill, seed, dir, recovery, holder()).expect("the world builds");
     let judged = played.judge.judged(drill, played.facts);
     (played, judged)
 }
@@ -151,7 +218,7 @@ mod dr_2_verdict_is_total {
                 assert_eq!(judge.tally().premise_count(name), 0, "{name}");
             }
             assert!(
-                judged.facts.unpremised && !judged.facts.violated,
+                judged.facts().unpremised && !judged.facts().violated,
                 "{judged:?}"
             );
             assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
@@ -162,7 +229,7 @@ mod dr_2_verdict_is_total {
                 assert_eq!(judge.tally().premise_count("i5_e"), 1);
                 let judged = judge.judged(drill, Facts::default());
                 assert!(
-                    judged.facts.unpremised && !judged.facts.violated,
+                    judged.facts().unpremised && !judged.facts().violated,
                     "{judged:?}"
                 );
                 assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
@@ -175,13 +242,36 @@ mod dr_2_verdict_is_total {
         let at = Timestamp::from_millis(1);
         let mut judge = Judge::default();
         judge.step(Snapshot::new(at, Vec::<Versioned>::new(), [log], []));
-        judge.end(end_intake);
+        judge.end(Drill::StopIntake);
         assert_eq!(judge.tally().premise_count("end_intake"), 1);
         let judged = judge.judged(Drill::StopIntake, Facts::default());
         assert!(
-            judged.facts.unpremised,
+            judged.facts().unpremised,
             "i5_e counted no premise: {judged:?}"
         );
+        let (played, _) = played(Drill::CancelWait, 0, case.root(), Recovery::Played);
+        let settled = played.judge.last().expect("a snapshot").clone();
+        let wait = settled.waits().next().expect("a settled wait");
+        assert_ne!(wait.state, WaitState::Open);
+        let mut ended = Judge::default();
+        ended.step(settled.clone());
+        ended.end(Drill::CancelWait);
+        let mut stepped = Judge::default();
+        stepped.step(settled.clone());
+        stepped.step(settled);
+        let rows = [(ended, "end_waits", "i3_c"), (stepped, "i3_c", "end_waits")];
+        for (judge, counted, absent) in rows {
+            assert!(judge.tally().premise_count(counted) > 0, "{counted}");
+            assert_eq!(judge.tally().premise_count(absent), 0, "{absent}");
+            let judged = judge.judged(Drill::CancelWait, Facts::default());
+            let facts = judged.facts();
+            assert!(facts.unpremised && !facts.violated, "{judged:?}");
+            assert_eq!(judged.verdict(), Verdict::Fail, "{counted} alone");
+        }
+        assert!(played.world.remove(), "the run's names are removed");
+        for (_, drill, _, _, named) in CONTRACT {
+            assert_eq!(drill.named_predicates(), named, "{drill:?}");
+        }
         case.finish();
     }
 
@@ -199,7 +289,7 @@ mod dr_2_verdict_is_total {
             assert_eq!(judged.verdict(), Verdict::Fail, "seed {seed}: {judged:?}");
             let schedule = stop_intake::Schedule::draw(&InMemoryEntropy::new(seed));
             let clauses = vec!["I1.e"; schedule.burst + 1];
-            assert_eq!(judged.violations, clauses, "seed {seed}");
+            assert_eq!(judged.violations(), clauses, "seed {seed}");
             let line = line(Drill::StopIntake, seed, &judged);
             assert!(line.contains(r#""result":"fail""#), "{line}");
         }
@@ -212,18 +302,42 @@ mod dr_2_verdict_is_total {
         for seed in CONTROL_SEEDS {
             let (played, judged) = played(Drill::CancelWait, seed, case.root(), Recovery::Left);
             assert_eq!(judged.verdict(), Verdict::Fail, "seed {seed}: {judged:?}");
-            assert_eq!(judged.violations, ["end_waits"], "seed {seed}");
+            assert_eq!(judged.violations(), ["end_waits"], "seed {seed}");
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<WaitState> = last.waits().map(|wait| wait.state).collect();
             assert_eq!(states, [WaitState::Open], "seed {seed}");
-            let judged = drill::world::judge(
-                Drill::CancelWait,
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn the_stop_intake_control_through_run_reads_the_burst_of_the_seed_it_prints() {
+        let case = Case::new("drill-stop-run");
+        let burst = |seed: u64| stop_intake::Schedule::draw(&InMemoryEntropy::new(seed)).burst;
+        let wide = (1..64_u64)
+            .map(|k| (k << 32) | 1)
+            .find(|seed| burst(*seed) != burst(1));
+        let wide = wide.expect("a seed above 2^32 whose low half is 1 draws another burst");
+        let seeds = [0, 1, 2, 3, wide];
+        let bursts: BTreeSet<usize> = seeds.iter().map(|seed| burst(*seed)).collect();
+        assert!(bursts.len() >= 2, "{bursts:?}");
+        for seed in seeds {
+            let mut out = Vec::new();
+            let ran = drill::world::run(
+                Drill::StopIntake,
                 seed,
                 case.root(),
                 Recovery::Left,
                 holder(),
+                &mut out,
             );
-            assert_eq!(judged.violations, ["end_waits"], "seed {seed}");
+            ran.expect("a line");
+            let (line, value) = one_line(&out);
+            let printed = value["seed"].as_u64().expect("a whole-number seed");
+            assert_eq!(printed, seed, "{line}");
+            let clauses = vec!["I1.e"; burst(printed) + 1];
+            assert_eq!(value["violations"], serde_json::json!(clauses), "{line}");
+            assert_eq!(value["result"], "fail", "{line}");
         }
         case.finish();
     }
@@ -235,7 +349,7 @@ mod dr_2_verdict_is_total {
             let left = Recovery::Left;
             let (played, judged) = played(Drill::KillAfterAccept, seed, case.root(), left);
             assert_eq!(judged.verdict(), Verdict::Fail, "seed {seed}: {judged:?}");
-            assert_eq!(judged.violations, ["I2.m", "I2.i"], "seed {seed}");
+            assert_eq!(judged.violations(), ["I2.m", "I2.i"], "seed {seed}");
             assert_eq!(
                 played.seen.signal,
                 Some(9),
@@ -246,9 +360,6 @@ mod dr_2_verdict_is_total {
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<OperationState> = last.operations().map(|held| held.state).collect();
             assert_eq!(states, [OperationState::Dispatched], "seed {seed}");
-            let judged =
-                drill::world::judge(Drill::KillAfterAccept, seed, case.root(), left, holder());
-            assert_eq!(judged.violations, ["I2.m", "I2.i"], "seed {seed}");
         }
         case.finish();
     }
@@ -270,9 +381,20 @@ mod dr_5_stop_intake_reads_i5 {
             let burst = schedule.burst as u64;
             assert_eq!(tally.premise_count("end_intake"), burst, "seed {seed}");
             let last = played.judge.last().expect("a snapshot");
-            let notes = last.records().values();
-            let notes = notes.filter(|row| matches!(row.record(), Record::Note(_)));
-            assert_eq!(notes.count(), 1, "seed {seed}");
+            let notes = last.records().keys();
+            let notes: Vec<&Key> = notes.filter(|key| matches!(key, Key::Note(_))).collect();
+            let checked = schedule.intervals.iter().sum::<u64>();
+            let onset = tod::drill::world::START.as_millis() + checked + 60_000;
+            let source = tod::serve::setup::source();
+            let onset = Timestamp::from_millis(onset);
+            let stale = Alert::StaleIntake { source, onset }
+                .id()
+                .expect("a note id");
+            assert_eq!(
+                notes,
+                [&Key::Note(stale)],
+                "seed {seed}: the one stale note"
+            );
             let events = last.records().values();
             let events = events.filter(|row| matches!(row.record(), Record::Event(_)));
             assert_eq!(events.count(), schedule.burst, "seed {seed}");
@@ -314,7 +436,9 @@ mod dr_6_cancel_wait_first_settlement_stands {
             let expected = schedule.early || schedule.completion_first;
             assert_eq!(before_timeout, expected, "seed {seed}: the drawn order");
             early.insert(schedule.early);
-            orders.insert(schedule.completion_first);
+            if !schedule.early {
+                orders.insert(schedule.completion_first);
+            }
             assert!(
                 played.world.remove(),
                 "seed {seed}: the run's names are removed"
@@ -328,7 +452,7 @@ mod dr_6_cancel_wait_first_settlement_stands {
         assert_eq!(
             orders,
             BTreeSet::from([false, true]),
-            "both orders behind the cancel"
+            "both orders behind the cancel in late runs, where the stored completion shows the order"
         );
         case.finish();
     }
@@ -339,33 +463,22 @@ mod dr_4_one_line_and_status {
 
     #[test]
     fn the_built_binary_prints_one_passing_line_whose_seed_replays_byte_for_byte() {
-        let rows: [(Drill, &str, &[&str], &[&str]); 3] = [
-            (Drill::StopIntake, "stop-intake", &["I5"], &["delay"]),
-            (Drill::CancelWait, "cancel-wait", &["I3"], &["reorder"]),
-            (
-                Drill::KillAfterAccept,
-                "kill-after-accept",
-                &["I2"],
-                &["crash", "duplicate"],
-            ),
-        ];
-        for (drill, name, invariants, faults) in rows {
+        for (name, drill, invariants, faults, _) in CONTRACT {
             let case = Case::new("drill-binary");
             let (tmp, cwd) = (dir(&case, "tmp", 0o1777), dir(&case, "cwd", 0o700));
             let before = (support::listing(&tmp), support::listing(&cwd));
             let words = ["drill", name, "--destination", "test", "--json"];
-            let output = binary(&words, &tmp, &cwd);
+            let output = binary(&words, &tmp, &cwd, Stream::Out);
             let err = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(0), "{err}");
             assert_eq!(err, "", "the drill writes nothing to standard error");
             let (line, value) = one_line(&output.stdout);
-            assert_eq!(value["v"], 1, "{line}");
-            assert_eq!(value["drill"], name, "{line}");
-            assert_eq!(value["result"], "pass", "{line}");
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
-            assert_eq!(value["invariants"], serde_json::json!(invariants));
-            assert_eq!(value["faults"], serde_json::json!(faults));
-            assert_eq!(value["violations"], serde_json::json!([]), "{line}");
+            assert!(seed < 1 << 53, "a seed that a double holds exactly: {line}");
+            let expected = format!(
+                r#"{{"v":1,"drill":"{name}","result":"pass","seed":{seed},"invariants":{invariants},"faults":{faults},"violations":[]}}"#
+            );
+            assert_eq!(line, expected);
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
             let mut replay = Vec::new();
@@ -447,7 +560,7 @@ mod dr_4_one_line_and_status {
         for drill in Drill::ALL {
             let case = Case::new("drill-unbuilt");
             let (open, cwd) = (dir(&case, "open", 0o777), dir(&case, "cwd", 0o700));
-            let output = binary(&line_words(drill), &open, &cwd);
+            let output = binary(&line_words(drill), &open, &cwd, Stream::Out);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let (line, value) = one_line(&output.stdout);
             assert_eq!(value["result"], "invalid", "{line}");
@@ -455,7 +568,8 @@ mod dr_4_one_line_and_status {
             let mut out = Vec::new();
             drill::world::run(drill, 3, &open, Recovery::Played, holder(), &mut out)
                 .expect("a line");
-            let (line, _) = one_line(&out);
+            let (line, value) = one_line(&out);
+            assert_eq!(value["seed"], 3, "{line}");
             let judged = Judged::unbuilt();
             assert_eq!(line, drill::verdict::line(drill, 3, &judged));
             assert!(line.contains(r#""result":"invalid""#), "{line}");
@@ -479,6 +593,7 @@ mod dr_4_one_line_and_status {
         ran.expect("a line");
         let (line, value) = one_line(&out);
         assert_eq!(value["result"], "fail", "{line}");
+        assert_eq!(value["seed"], 2, "{line}");
         assert_eq!(
             value["violations"],
             serde_json::json!(["end_waits"]),
@@ -539,14 +654,15 @@ mod dr_4_one_line_and_status {
         let (tmp, cwd) = (dir(&case, "tmp", 0o700), dir(&case, "cwd", 0o700));
         let (read, write) = std::io::pipe().expect("a pipe");
         drop(read);
-        let output = Command::new(env!("CARGO_BIN_EXE_tod"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        command
             .args(line_words(Drill::CancelWait))
             .env("TMPDIR", &tmp)
             .current_dir(&cwd)
             .stdin(Stdio::null())
             .stdout(write)
-            .output()
-            .expect("the binary runs");
+            .stderr(Stdio::piped());
+        let output = capture(&mut command, Stream::Err);
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let err = String::from_utf8_lossy(&output.stderr);
         assert_eq!(err, "tod drill: standard output failed\n");
@@ -568,12 +684,40 @@ mod dr_1_own_directory_live_root_unopened {
         drop(support::wired(&case, &StoreClock::at(START)));
         let before = tree(case.root());
         assert!(before.len() > 5, "the root is wired: {before:?}");
+        let mut watched = vec![case.root().to_path_buf()];
+        watched.extend(before.iter().map(|(path, _, _)| path.clone()));
+        let end = elsewhere.root().join("watch-end");
+        let open = support::watch::OPEN;
         for drill in Drill::ALL {
-            let output = binary(&line_words(drill), elsewhere.root(), case.root());
+            let run = || {
+                binary(
+                    &line_words(drill),
+                    elsewhere.root(),
+                    case.root(),
+                    Stream::Out,
+                )
+            };
+            let (output, opened) = support::watch::during(&end, &watched, open, run);
+            assert_eq!(
+                opened,
+                Vec::new(),
+                "{drill:?} opens nothing of the wired root"
+            );
             assert_eq!(output.status.code(), Some(0), "{output:?}");
             let (line, value) = one_line(&output.stdout);
             assert_eq!(value["result"], "pass", "{line}");
             assert_eq!(tree(case.root()), before, "{drill:?}");
+        }
+        let sink = before.iter().map(|(path, _, _)| path);
+        let sink = sink.clone().find(|path| path.ends_with("sink.jsonl"));
+        let sink = sink.expect("the wired root's sink");
+        let read = || drop(fs::File::open(sink).expect("the sink opens"));
+        let (_, opened) = support::watch::during(&end, &watched, open, read);
+        if cfg!(target_os = "linux") {
+            let seen = opened
+                .iter()
+                .any(|(path, mask, _)| path == sink && mask & open != 0);
+            assert!(seen, "the observer reports an open of the sink: {opened:?}");
         }
         assert_eq!(support::listing(elsewhere.root()), Vec::new());
         case.finish();
@@ -624,7 +768,7 @@ mod usage_lines {
             &["drill", "load", "--destination", "test", "--json"],
         ];
         for words in lines {
-            let output = binary(words, &tmp, &cwd);
+            let output = binary(words, &tmp, &cwd, Stream::Err);
             assert_eq!(output.status.code(), Some(2), "{words:?}");
             assert_eq!(output.stdout, b"", "{words:?}");
             let err = String::from_utf8_lossy(&output.stderr);
@@ -645,7 +789,7 @@ mod usage_lines {
         let (tmp, cwd) = (dir(&case, "tmp", 0o700), dir(&case, "cwd", 0o700));
         let mut words = vec!["serve"];
         words.extend(support::LINE);
-        let output = binary(&words, &tmp, &cwd);
+        let output = binary(&words, &tmp, &cwd, Stream::Err);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert_eq!(output.stdout, b"");
         assert_eq!(
@@ -663,14 +807,18 @@ mod usage_lines {
     #[test]
     fn no_source_file_of_the_binary_reads_tod_seed() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let found = fs::symlink_metadata(&src).expect("the sources read");
+        assert!(found.is_dir(), "src is a directory");
         let mut dirs = vec![src];
         let mut read = 0;
         while let Some(dir) = dirs.pop() {
             for entry in fs::read_dir(&dir).expect("a listing") {
-                let path = entry.expect("an entry").path();
-                if path.is_dir() {
+                let entry = entry.expect("an entry");
+                let (path, kind) = (entry.path(), entry.file_type().expect("a type"));
+                if kind.is_dir() {
                     dirs.push(path);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    assert!(kind.is_file(), "{} is a regular file", path.display());
                     let text = fs::read_to_string(&path).expect("a source file");
                     assert!(!text.contains("TOD_SEED"), "{}", path.display());
                     read += 1;
@@ -881,7 +1029,7 @@ mod dr_1_the_hidden_word {
         for refused in [case.root().to_path_buf(), data] {
             let refused = refused.to_str().expect("a UTF-8 path");
             let words = [HOLDER, refused, "0", "0"];
-            let output = binary(&words, &tmp, &cwd);
+            let output = binary(&words, &tmp, &cwd, Stream::Err);
             assert_eq!(output.status.code(), Some(2), "{words:?}");
             assert_eq!(output.stdout, b"", "{words:?}");
             let err = String::from_utf8_lossy(&output.stderr);
@@ -898,7 +1046,7 @@ mod dr_1_the_hidden_word {
             }
             let before = tree(case.root());
             let root = case.root().to_str().expect("a UTF-8 path");
-            let output = binary(&[HOLDER, root, "0", "0"], &tmp, &cwd);
+            let output = binary(&[HOLDER, root, "0", "0"], &tmp, &cwd, Stream::Err);
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stderr),
@@ -929,7 +1077,7 @@ mod dr_1_the_hidden_word {
 
     fn refused(root: &Path, tmp: &Path, cwd: &Path) {
         let words = [HOLDER, root.to_str().expect("a UTF-8 path"), "0", "0"];
-        let output = binary(&words, tmp, cwd);
+        let output = binary(&words, tmp, cwd, Stream::Err);
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert_eq!(output.stdout, b"", "{output:?}");
         let err = String::from_utf8_lossy(&output.stderr);

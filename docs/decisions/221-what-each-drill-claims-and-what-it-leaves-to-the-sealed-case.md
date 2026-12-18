@@ -10,15 +10,18 @@ of a kernel verb or a health reading.
 `stop-intake` (invariant 5, fault `delay`). Its schedule holds two to four quiet checks, each behind an interval
 of 1 to 60,000 ms of store time, and a burst of 1 to 8 arrivals. A quiet check moves the store's clock by its
 interval, reads `intake_health`, which must answer `Quiet`, and calls `intake` over the empty spool, which stores
-the cursor's good check. Then the intake stops: the burst is appended to the spool, the clock moves to the last
-good check plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet` and `raise_alerts` must answer
-no note, and to one millisecond past it, where the reading must answer `Stale`, `raise_alerts` must answer one note
-and `status` must list one standing stale alert of `intake`. One millisecond later, still stopped, `raise_alerts`
-must answer no note again. The recovery is one `intake` call, which must store the whole burst; a further
+the cursor's good check. Then the intake stops: the drill reads its own clock, the time of the last good check, and
+the cursor's stored good check must equal it; the burst is appended to the spool, the clock moves to that reading
+plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet` and `raise_alerts` must answer
+no note, and to one millisecond past it, where the reading must answer `Stale`, `raise_alerts` must answer the one
+note of the stale alert of `intake` whose onset is the bound and `status` must list that alert, recorded, as the
+one standing stale alert of `intake`. One millisecond later, still stopped, `raise_alerts`
+must answer no note again. The recovery is one `intake` call, which must store the whole burst, each arrival as
+exactly one event whose payload reads back from the blob store as the bytes appended; a further
 `raise_alerts` must answer no note, and a last reading must answer `Busy`, since the burst stands pending. Each
 reading goes to `i5_e`, which the state check does not call, so `i5_e`'s premise count equals the count of
 readings, the quiet checks and three more;
-`end_intake`'s equals the burst's size, and the store ends with one note. At each raise the oldest pending event
+`end_intake`'s equals the burst's size, and the store ends with one note, at the stale alert's id. At each raise the oldest pending event
 is younger than the old-work threshold of 60,000 ms, so the old-work alert is never raised. What it claims: over
 the record store, the blob store and the spool on disk, the kernel reads a stopped intake as stale one
 millisecond past its bound and quiet at the bound, in its reading and in its alerts, records the stale alert once
@@ -30,10 +33,15 @@ before the registration (an early run), the order of the completion and the time
 60,000 ms after the store's time at the registration. The task registers one wait; where the completion came
 early, the registration stores the wait `Completed`, and otherwise `Open`. Three settlement calls follow:
 `cancel_task` first, then the completion and the timeout in the drawn order; a late completion is taken in just
-before its call, and the store's clock moves to the deadline before the timeout. Each of the two later calls must
-answer `AlreadySettled`, and the stored wait's state must equal the first settlement's: `Completed` for an early
-run and `Cancelled` for a late one. What it claims: over the stores on disk, the first settlement stands and no
+before its call, and the store's clock moves to the deadline before the timeout. The cancel must leave the task
+`Cancelled` with a fencing token past the claimed lease's. Each of the two later calls must
+answer `AlreadySettled` with the first settlement's state, and the stored wait's state must equal it: `Completed`
+for an early run and `Cancelled` for a late one. Each take-in must store its one arrival as exactly one event,
+whose id the script binds or settles with. What it claims: over the stores on disk, the cancel takes effect, the
+first settlement stands and no
 later call rewrites the wait, which `i3_c` judges at each step behind it, and `end_waits` finds the wait settled.
+The drawn order shows in the stores of a late run alone, where the completion's event is taken in before or after
+the deadline; in an early run both later calls meet a wait that the registration settled.
 
 What each drill leaves to the sealed cases of `crates/tod-core/tests/invariants.rs`:
 

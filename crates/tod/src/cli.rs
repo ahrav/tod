@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use tod_core::records::{TaskId, Timestamp};
 
-use crate::drill::Drill;
+use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,7 +103,7 @@ pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static s
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
             [name, flag, test, json]
-                if [flag, test, json] == ["--destination", "test", "--json"] =>
+                if [flag, test, json] == ["--destination", DESTINATION, "--json"] =>
             {
                 let drill = name.to_str().and_then(Drill::named);
                 drill.map(Line::Drill).ok_or(DRILL_USAGE)
@@ -205,8 +205,11 @@ mod tests {
         use super::{DRILL_USAGE, LOAD_USAGE, Line, USAGE, line};
         use crate::drill::Drill;
 
-        for drill in Drill::ALL {
-            let words = args(&["drill", drill.name(), "--destination", "test", "--json"]);
+        for (name, drill) in [
+            ("stop-intake", Drill::StopIntake),
+            ("cancel-wait", Drill::CancelWait),
+        ] {
+            let words = args(&["drill", name, "--destination", "test", "--json"]);
             assert_eq!(line(words), Ok(Line::Drill(drill)), "{drill:?}");
         }
         for words in [
@@ -215,13 +218,6 @@ mod tests {
             args(&["drill", "cancel-wait", "--destination", "private", "--json"]),
             args(&["drill", "kill-after-accept", "--json"]),
             args(&["drill", "burst", "--destination", "test", "--json"]),
-            vec![
-                OsString::from("drill"),
-                std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]),
-                OsString::from("--destination"),
-                OsString::from("test"),
-                OsString::from("--json"),
-            ],
         ] {
             assert_eq!(line(words.clone()), Err(DRILL_USAGE), "{words:?}");
         }
@@ -233,6 +229,9 @@ mod tests {
             Ok(Line::Operator(Command::Status { root }))
         );
         assert_eq!(line(args(&["Drill", "stop-intake"])), Err(USAGE));
+        let named = format!("--destination {} --json", crate::drill::DESTINATION);
+        assert!(DRILL_USAGE.ends_with(&named), "{DRILL_USAGE}");
+        assert_eq!(crate::drill::DESTINATION, "test");
     }
 
     #[test]
@@ -303,6 +302,10 @@ mod tests {
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");
         }
+        let drill = ["drill", "", "--destination", "test", "--json"].map(OsString::from);
+        let mut drill = drill.to_vec();
+        drill[1] = OsString::from_vec(vec![0xff]);
+        assert_eq!(super::line(drill), Err(super::DRILL_USAGE));
     }
 
     #[test]

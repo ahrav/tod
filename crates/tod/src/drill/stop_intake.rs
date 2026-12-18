@@ -1,7 +1,8 @@
+use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
-use tod_core::ports::record_store::Record;
-use tod_core::records::{Alert, Timestamp};
+use tod_core::records::{Alert, Key, NoteId, Timestamp};
 use tod_core::verbs::HealthState;
+use tod_kernel::StandingAlert;
 
 use super::Recovery;
 use super::verdict::{Facts, Judge};
@@ -40,49 +41,61 @@ pub(super) fn script(
         world.kernel.intake(&source, TAKE)?;
         world.observe(judge)?;
     }
+    let checked = Clock::now(&*world.clock);
+    facts.missed |= world.cursor()?.checked_at != Some(checked);
+    let bound = checked.as_millis() + STALE_AFTER_MS;
     for n in 0..schedule.burst {
         world.append(&arrival(&format!("burst-{n}"))?)?;
         world.observe(judge)?;
     }
-    let cursor = world.cursor()?;
-    let bound = cursor.checked_at.unwrap_or(cursor.created_at).as_millis() + STALE_AFTER_MS;
     world.clock.set(Timestamp::from_millis(bound));
     facts.missed |= reading(world, judge)? != HealthState::Quiet;
-    facts.missed |= !world.kernel.raise_alerts(&source)?.is_empty();
-    world.observe(judge)?;
+    facts.missed |= !raise(world, judge)?.is_empty();
     world.clock.set(Timestamp::from_millis(bound + 1));
     let stale = reading(world, judge)? == HealthState::Stale;
-    let raised = world.kernel.raise_alerts(&source)?;
-    world.observe(judge)?;
+    let expected = Alert::StaleIntake {
+        source: source.clone(),
+        onset: Timestamp::from_millis(bound),
+    };
+    let id = expected.id().ok_or(Missed)?;
+    let raised = raise(world, judge)?;
     let alerts = world.kernel.status()?.alerts;
     let ours =
         |alert: &Alert| matches!(alert, Alert::StaleIntake { source: of, .. } if *of == source);
     let listed = alerts.iter().filter(|held| ours(&held.alert)).count();
-    world.observe(judge)?;
     facts.unseen = !(stale && raised.len() == 1 && listed == 1);
-    world.clock.set(Timestamp::from_millis(bound + 2));
-    facts.missed |= !world.kernel.raise_alerts(&source)?.is_empty();
+    facts.missed |= raised != [id] || !alerts.contains(&StandingAlert::new(expected, true));
     world.observe(judge)?;
+    world.clock.set(Timestamp::from_millis(bound + 2));
+    facts.missed |= !raise(world, judge)?.is_empty();
     if recovery == Recovery::Played {
         let took = world.kernel.intake(&source, TAKE)?;
         facts.missed |= took.stored.len() != schedule.burst;
         world.observe(judge)?;
+        for n in 0..schedule.burst {
+            facts.missed |= world
+                .stored(judge, &arrival(&format!("burst-{n}"))?)?
+                .is_none();
+        }
     }
-    let again = world.kernel.raise_alerts(&source)?;
-    facts.missed |= !again.is_empty();
-    world.observe(judge)?;
+    facts.missed |= !raise(world, judge)?.is_empty();
     let after = if recovery == Recovery::Played {
         HealthState::Busy
     } else {
         HealthState::Stale
     };
     facts.missed |= reading(world, judge)? != after;
-    let rows = judge.last().ok_or(Missed)?.records().values();
-    let notes = rows
-        .filter(|row| matches!(row.record(), Record::Note(_)))
-        .count();
-    facts.missed |= notes != 1;
+    let last = judge.last().ok_or(Missed)?;
+    let keys = last.records().keys();
+    let notes = keys.filter(|key| matches!(key, Key::Note(_)));
+    facts.missed |= !notes.eq([&Key::Note(id)]);
     Ok(())
+}
+
+fn raise(world: &World, judge: &mut Judge) -> Result<Vec<NoteId>, Missed> {
+    let raised = world.kernel.raise_alerts(&setup::source())?;
+    world.observe(judge)?;
+    Ok(raised)
 }
 
 fn reading(world: &World, judge: &mut Judge) -> Result<HealthState, Missed> {

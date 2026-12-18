@@ -27,6 +27,11 @@ pub mod world;
 
 use tod_core::predicates::{ExpectedWork, Snapshot, Tally, end_intake, end_operations, end_waits};
 
+pub const DESTINATION: &str = "test";
+
+/// The largest seed that `seed` draws, 2^53 - 1, which a JSON reader of 64-bit floats holds exactly.
+pub const SEED_BOUND: u64 = (1 << 53) - 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drill {
     StopIntake,
@@ -91,5 +96,5 @@ pub enum Recovery {
 
 pub fn seed() -> u64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |since| since.as_nanos() as u64)
+    since.map_or(0, |since| since.as_nanos() as u64 & SEED_BOUND)
 }

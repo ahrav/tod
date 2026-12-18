@@ -20,9 +20,10 @@ use tod_destination_file::{Accepted, Call, HookedDestination};
 use tod_kernel::{Kernel, KernelError};
 use tod_store_sqlite::HostClock;
 
+use super::DESTINATION;
 use super::Recovery;
 use super::verdict::{Facts, Judge};
-use super::world::{DESTINATION, Missed, World, draw, taken};
+use super::world::{Missed, World, draw, taken};
 use crate::cli::HOLDER;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup;
@@ -409,7 +410,7 @@ mod tests {
         assert!(world.hook.calls().is_empty(), "the successor made no call");
         let judged = judge.judged(Drill::KillAfterAccept, facts);
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
-        assert!(judged.violations.is_empty(), "{judged:?}");
+        assert!(judged.violations().is_empty(), "{judged:?}");
         removed(case, world);
     }
 
@@ -424,7 +425,7 @@ mod tests {
         assert!(world.hook.calls().is_empty(), "the successor made no call");
         let judged = judge.judged(Drill::KillAfterAccept, facts);
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
-        assert!(judged.violations.is_empty(), "no end check: {judged:?}");
+        assert!(judged.violations().is_empty(), "no end check: {judged:?}");
         removed(case, world);
     }
 }

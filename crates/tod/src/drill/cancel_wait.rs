@@ -2,7 +2,7 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::records::CancelRule::WithTask;
 use tod_core::records::Trigger::CompletionEvent;
-use tod_core::records::{CorrelationId, Timestamp, WaitState};
+use tod_core::records::{CorrelationId, TaskState, Timestamp, WaitState};
 use tod_core::verbs::{SettleOutcome, Settlement, WaitRequest};
 
 use super::Recovery;
@@ -63,6 +63,9 @@ pub(super) fn script(
     if played {
         world.kernel.cancel_task(task)?;
         world.observe(judge)?;
+        let held = judge.last().and_then(|last| last.task(task));
+        let fenced = held.is_some_and(|held| held.fencing_token > lease.token);
+        facts.missed |= !fenced || held.map(|held| held.state) != Some(TaskState::Cancelled);
         for completion_now in [schedule.completion_first, !schedule.completion_first] {
             let settlement = match (completion_now, completion) {
                 (true, Some(id)) => Settlement::Completion(id),
@@ -76,10 +79,11 @@ pub(super) fn script(
             };
             let outcome = world.kernel.settle_wait(correlation, settlement)?;
             settled += usize::from(matches!(outcome, SettleOutcome::AlreadySettled(_)));
+            facts.missed |= outcome != SettleOutcome::AlreadySettled(first);
+            facts.unseen = settled != 2;
             world.observe(judge)?;
         }
     }
-    facts.unseen = settled != 2;
     let stored = judge.last().and_then(|last| last.wait(correlation));
     facts.missed |= stored.map(|wait| wait.state) != Some(first);
     Ok(())

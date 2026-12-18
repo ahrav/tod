@@ -11,13 +11,21 @@ with a root that the service's wiring set up as its working directory and `TMPDI
 of that root with its size and inode unchanged.
 
 Inside its directory the drill makes one `stores::Scratch` whose name starts with the drill's name, as
-`load concurrent` makes one whose name starts `concurrent-`, and its world stands there. The run directory is the
+`load concurrent` makes one whose name starts `concurrent-`, and its world stands there. `World::build` takes a
+directory only where `load::private`, the check of `load concurrent`'s directory, accepts it: a directory, no link,
+that the run's user owns and that no group and no other can write, beneath a chain that passes the rule of
+`220-a-load-s-directory-under-tmpdir-or-var-tmp.md`; any other directory reads as a world that was not built and
+gains no entry. The check reads paths, so the caller keeps the chain in place while the world stands. The run
+directory is the
 set-up's root because the removal of a `Scratch` refuses a scratch root that a group or others can write, whatever
 its sticky bit, as `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` states, and on the deployment the drill's
 directory stands under such a parent. The world is the service's set-up and registration,
 `serve::setup::set_up`, run over that run directory with the publish set `{test}`
-(`drill::world::DESTINATION`), so the registered scope holds a grant to publish to `test`, the destination id of
-the sink that the set-up made, `var/tod/data/sink.jsonl`; that is what `--destination test` selects. The record
+(`drill::DESTINATION`), so the registered scope holds a grant to publish to `test`, the destination id of
+the sink that the set-up made, `var/tod/data/sink.jsonl`; that is what `--destination test` selects. The world
+stands only where the service's own check of a registration, `serve::wire::registered`, accepts the opened stores
+with that publish set: the one source `intake`, its scope, its compartment, the read grant, a publish set equal
+to `{test}` and the stored empty blob; the service passes the empty set. The record
 store reads its clock from an `InMemoryClock` that the drill moves, which starts at `drill::world::START`,
 1,767,225,600,000 ms, and the kernel reads the same clock. The set-up's ids, the worker's id and the kernel's mints
 draw from the core's `InMemoryEntropy` seeded by the bitwise complement of the drill's seed, a stream apart
@@ -25,18 +33,39 @@ from the schedule's, so one seed gives one set of ids.
 The kernel is `Kernel` over `serve::wire::service_ports` of the opened root and the fixed peer's in-memory parts,
 the ports the service builds.
 
+A drill's stores stand beneath its directory, and on the deployment that directory stands under `/var/tmp`. The
+six sentences that `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` quotes, which ask that every directory
+above a live store be writable by its owner alone, end for a store beneath a drill's directory as they end there
+for a load's: for the record store, the blob store and the spool inside the drill's `Scratch`. The caller's duty
+that file restates holds for the directory that `load::within` made and checked at mode 0700 alone: that directory
+and every directory beneath it stay in place and writable by their owner alone, each directory above it is owned
+by the run's user or by user 0 and writable by a group or others only where its sticky bit is set, and each path
+stays in place from its create or open until every handle drops and the last removal by name has run.
+
 A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name with
 `load::removed`, the removal of `load concurrent`, and then writes its line; `load::within` then removes the
-drill's directory with `fs::remove_dir`. A drill whose verdict is `fail` or `invalid` writes its line and leaves
-its directory with everything in it, at mode 0700. A passing drill whose line could not be written leaves its
-drill directory, which its removal by name has emptied. A removal by name that fails turns the verdict to
-`invalid` before the line is written. The empty directory's own removal follows the line, so where that removal
-fails the directory stands behind a `pass` line. A parent that `load::within` refuses makes nothing, and the drill
-prints `invalid`.
+drill's directory with `fs::remove_dir`. A drill whose script reads `fail` or `invalid` starts no removal, writes
+its line and leaves its directory with everything in it, at mode 0700. A passing drill whose line could not be
+written leaves its drill directory, which its removal by name has emptied. A removal by name that fails turns the
+verdict to `invalid` before the line is written: `load::removed` unlinks the spool's files, the sink and the
+stores' files before it removes a directory, stops at its first error and restores nothing, so the directory then
+holds what the removal had not reached. The case
+`a_passing_world_whose_removal_fails_reads_invalid_and_keeps_its_directory` plants an unlisted file in the run
+directory and reads `invalid` with that file in place. The empty directory's own removal follows the line, so
+where that removal fails the empty directory stands behind a `pass` line. A parent that `load::within` refuses
+makes nothing, and the drill prints `invalid`.
 
-One function builds the snapshot that the judge reads, `World::snapshot`. It holds every record of the store, by a
-scan of each record kind, at the store's time; the source's log, the keys the drill appended to the spool in
-append order, with the stored length counted through the cursor's position and the acknowledged length through
-the spool's `acked`; and the log of the destination `test`, whose held writes are the sink's complete lines, each
-with its operation id and its receipt, and whose sends are empty. The drill `kill-after-accept` of PR7b calls the
-same function and takes its sends from the hooked destination's record.
+One function builds the snapshot that the judge reads, `World::snapshot`. It reads the record store, the spool and
+the sink one after another, so it holds one state of the world where no write runs during the call, as the
+scripts ensure: each observes between its own steps, and no thread of the kernel, the stores or the serve wiring
+writes behind them. It holds every record of the store, by a scan of each record kind, at the store's time; the
+source's log, the keys the drill appended to the spool in append order, with the stored and acknowledged lengths
+the cursor's position and the spool's `acked` less the spool's base, which `World::build` reads before the first
+append, so a position past the last append keeps its own count and `Position::START` reads 0, while a position
+below the base fails the snapshot; and the log of the destination `test`, whose held writes are the sink's
+complete lines in file order, each with its operation id and its receipt, and whose sends are empty. A complete
+line is a held write only where it equals, byte for byte, the line the file destination writes for its key, the
+destination `test`, its payload, the payload's hash and the receipt `line-<n>` of its ordinal among the complete
+lines; a line that differs, or a second line of one key, fails the snapshot, and a torn last line is left out.
+The drill `kill-after-accept` of PR7b calls the same function and takes its sends from the hooked destination's
+record.
