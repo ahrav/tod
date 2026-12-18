@@ -246,6 +246,10 @@ fn child() {
 
 const CHILD: &str = "child";
 
+/// The parent test uses this mark to confirm that `guarded` passed the `fifo mode` permission checks.
+#[cfg(target_os = "linux")]
+const FIFO_MODE_CHECKED: &str = "fifo mode checked";
+
 /// `fitting` counts how many threads fit at once, up to eight workers and one announcer.
 fn fitting() -> usize {
     let hold = Arc::new(Mutex::new(()));
@@ -295,6 +299,7 @@ fn guarded() {
         assert!(!probe.wait().unwrap().success());
         let order = std::fs::metadata(stand_in.root().join("order")).unwrap();
         assert_eq!(order.permissions().mode() & 0o777, 0o600);
+        println!("@{FIFO_MODE_CHECKED}");
         return;
     }
     let bytes = match role.split_once(' ') {
@@ -5387,6 +5392,12 @@ mod the_stand_in_of_the_client {
             ran.status.success(),
             "{}",
             String::from_utf8_lossy(&ran.stderr)
+        );
+        let out = String::from_utf8(ran.stdout).expect("UTF-8");
+        assert_eq!(
+            super::marks(&out),
+            [super::FIFO_MODE_CHECKED],
+            "the `fifo mode` arm of `guarded` ran to its last check: {out}"
         );
         case.finish();
     }
