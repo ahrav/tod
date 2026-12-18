@@ -559,6 +559,8 @@ fn output_that_is_no_answer_gives_answer_with_the_child_gone() {
         json(json!([{"Type": SECURE, "Value": key.pem}])),
         json(json!([[SECURE, key.pem]])),
         [sealed.as_slice(), b"x"].concat(),
+        [sealed.as_slice(), sealed.as_slice()].concat(),
+        [sealed.as_slice(), b"\n", sealed.as_slice(), b"\n"].concat(),
         sealed[..sealed.len() / 2].to_vec(),
     ];
     for (at, output) in outputs.into_iter().enumerate() {
@@ -805,8 +807,20 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         mode(&home.join(dir), 0o700);
     }
     mode(&home.join(".aws"), 0o000);
-    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
-    assert!(!marker.exists(), "no child started where a lookup fails");
+    match fs::symlink_metadata(home.join(".aws/cli")) {
+        Err(denied) => {
+            assert_eq!(
+                denied.kind(),
+                io::ErrorKind::PermissionDenied,
+                "the case's own lookup below a directory at mode 000"
+            );
+            fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+            assert!(!marker.exists(), "no child started where a lookup fails");
+        }
+        Ok(_) => eprintln!(
+            "passed over: a lookup that fails below mode 000, since this process looks up names past the mode bits"
+        ),
+    }
     mode(&home.join(".aws"), 0o700);
     fs::write(home.join(".aws/cli/stray"), "a file").expect("a file");
     fs::rename(home.join(".aws/cli"), scratch.path("cli")).expect("the directory moved");
