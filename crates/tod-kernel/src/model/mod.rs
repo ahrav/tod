@@ -783,6 +783,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_settling_pass_refuses_a_spend_row_with_two_holds_under_one_id() {
+        use tod_core::ports::record_store::{Expect, Record, Transaction};
+
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let token = FencingToken::new(1).unwrap();
+        let task = Task {
+            lease_holder: Some(WorkerId::mint(at, 4).unwrap()),
+            lease_expires_at: Some(at),
+            fencing_token: token,
+            ..Task::new(id, Serves::Goal, scope, home, at)
+        };
+        let kernel = with_left_hold(id, &task);
+        let store = &kernel.ports.record_store;
+        let spend = || store.get(&Key::Spend(scope)).unwrap().expect("a spend row");
+        let single = spend();
+        let Record::Spend(mut row) = single.clone().into_record() else {
+            panic!("a spend row under a spend key");
+        };
+        row.holds.push(row.holds[0].clone());
+        let expect = Expect::Version(single.version());
+        let doubled = Transaction::new().put(Record::Spend(row), expect);
+        store.commit(doubled).unwrap();
+        let before = spend();
+        let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+        assert_eq!(answer, Err(crate::KernelError::Contended));
+        assert_eq!(spend(), before, "both holds stand");
+    }
+
     /// The fixture models a turn's manifest.
     fn encoded(traces: usize, len: u64) -> Result<usize, ManifestError> {
         let hash = ContentHash::of(b"the instruction text");

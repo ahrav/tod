@@ -4327,45 +4327,60 @@ mod acceptance {
             }
             two_left_holds_leg(seed);
             use TraceLabel::{Fault, LateOutput, Request};
-            let standing: [(&str, u64, &[Plant]); 7] = [
-                ("kill 4, a second outcome", 4, &[(Fault, Fault, false)]),
+            let standing: [(&str, u64, &[Plant], bool); 8] = [
+                (
+                    "kill 4, a second outcome",
+                    4,
+                    &[(Fault, Fault, false)],
+                    false,
+                ),
                 (
                     "kill 4, a mislabeled outcome",
                     4,
                     &[(LateOutput, Fault, false)],
+                    false,
                 ),
                 (
                     "kill 3, a lone mislabeled outcome",
                     3,
                     &[(LateOutput, Fault, false)],
+                    false,
                 ),
                 (
                     "kill 3, a fault and a late output",
                     3,
                     &[(Fault, Fault, false), (LateOutput, LateOutput, false)],
+                    false,
                 ),
                 (
                     "kill 3, a fault of another scope",
                     3,
                     &[(Fault, Fault, true)],
+                    false,
                 ),
                 (
                     "kill 4, a request of another scope",
                     4,
                     &[(Request, Request, true)],
+                    false,
                 ),
                 (
                     "kill 3, a request of another scope",
                     3,
                     &[(Request, Request, true)],
+                    false,
                 ),
+                ("kill 3, a doubled hold", 3, &[], true),
             ];
             for leg in standing {
                 standing_hold_leg(seed, leg);
             }
         }
 
-        fn standing_hold_leg(seed: u64, (name, applied, plants): (&str, u64, &[Plant])) {
+        fn standing_hold_leg(
+            seed: u64,
+            (name, applied, plants, doubled): (&str, u64, &[Plant], bool),
+        ) {
             let label = format!("a_killed_turns_hold_is_settled_at_its_tasks_next_wake/{name}");
             let mut draws = Stream::new(seed, &label);
             let policy = priced(&mut draws);
@@ -4391,8 +4406,17 @@ mod acceptance {
                 }
                 world.rig.put(Record::TraceEntry(entry));
             }
+            if doubled {
+                let mut spend = world.spend().expect("the dead turn's spend row");
+                spend.holds.push(spend.holds[0].clone());
+                world.rig.put(Record::Spend(spend));
+            }
             let before = world.rig.row(&key);
-            assert_eq!(hold_ids(&world).len(), 1, "{name}: the dead turn's hold");
+            assert_eq!(
+                hold_ids(&world).len(),
+                1 + usize::from(doubled),
+                "{name}: the holds"
+            );
             world.at(world.expiry(task) + 1);
             let mut fresh = calling_hand(&world, seed, &policy, &[]);
             fresh.start();

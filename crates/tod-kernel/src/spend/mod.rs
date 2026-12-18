@@ -13,6 +13,15 @@ use crate::{DenialKind, Kernel, KernelError, Plan, unavailable};
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Budget);
 
+fn repeats_an_id(holds: &[Hold]) -> bool {
+    let mut ids: Vec<_> = holds
+        .iter()
+        .map(|hold| hold.correlation.to_bytes())
+        .collect();
+    ids.sort_unstable();
+    ids.windows(2).any(|pair| pair[0] == pair[1])
+}
+
 impl Kernel {
     /// An admitted hold commits under the lease's fence and a check of the scope row at the version the plan
     /// read, so a lowered cap or a stale lease refuses the commit. The first over-cap denial for a scope
@@ -173,7 +182,9 @@ impl Kernel {
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
-    /// matching hold is missing. With `fence`, the commit also carries that lease's fence.
+    /// matching hold is missing. With `fence`, the commit also carries that lease's fence, and a row that repeats
+    /// a `correlation` value among its holds causes settlement to return `KernelError::Contended` before any
+    /// write.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
@@ -185,6 +196,9 @@ impl Kernel {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
                 return Ok(Plan::Done(false));
             };
+            if fence.is_some() && repeats_an_id(&row.holds) {
+                return Err(KernelError::Contended);
+            }
             match row.settle(correlation, charge) {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
