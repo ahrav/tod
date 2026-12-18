@@ -20,6 +20,7 @@ pub const THINK: &str = "TOD_WHOLE_THINK";
 /// reads the task's row keys.
 pub const STEP_EVERY: &str = "TOD_WHOLE_STEP_EVERY";
 pub const HANDLE_FIRST: &str = "TOD_WHOLE_HANDLE_FIRST";
+pub const TURN_MODEL: &str = "TOD_WHOLE_TURN_MODEL";
 const OPS: &str = "TOD_WHOLE_FEED_OPS";
 const OPS_SPAN_MS: &str = "TOD_WHOLE_FEED_OPS_SPAN_MS";
 const OPS_FROM_MS: &str = "TOD_WHOLE_FEED_OPS_FROM_MS";
@@ -82,6 +83,7 @@ pub fn work(
     let every = number(STEP_EVERY).unwrap_or(0) as u64;
     let think = span(THINK);
     let first = std::env::var(HANDLE_FIRST).is_ok_and(|set| !set.is_empty());
+    let models = std::env::var(TURN_MODEL).is_ok_and(|set| !set.is_empty());
     note(&format!("work needs={needs} done={done} upto={upto}"));
     for turn in done + 1..=upto {
         if let Some(think) = think {
@@ -100,6 +102,12 @@ pub fn work(
                 other => return Err(Box::new(other)),
             }
             note(&format!("stepped work {turn}"));
+        } else if models {
+            let question = format!("turn {turn} of the task").into_bytes();
+            match ask(&RunRequest::ModelCall(question)) {
+                RunReply::Model(_) => note(&format!("model work {turn}")),
+                other => return Err(Box::new(other)),
+            }
         } else {
             match ask(&RunRequest::RowKeys { after: None }) {
                 RunReply::RowKeys { .. } => note(&format!("read work {turn}")),
