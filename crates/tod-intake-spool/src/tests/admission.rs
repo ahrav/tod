@@ -188,6 +188,8 @@ fn sound_refuses_a_user_other_than_the_files_owner_at_the_owners_step_and_passes
     let mut case = case("owner-step");
     let dir = stored(&mut case, "spool", &["a"]);
     let path = dir.join(FILE_NAME);
+    let parent = case.path().to_owned();
+    let listings = || (found(&dir), found(&parent));
     let log = sidecar(&path, "-wal");
     assert!(crate::absent(&log), "the close removed the log");
     let owner = fs::symlink_metadata(&path).expect("stat").uid();
@@ -198,22 +200,22 @@ fn sound_refuses_a_user_other_than_the_files_owner_at_the_owners_step_and_passes
             fs::write(&log, [0x5a; 4_096]).expect("write a log of the owner with bytes");
             mode(&log, 0o600);
         }
-        let before = found(&dir);
+        let before = listings();
         for user in [owner.wrapping_add(1), owner.wrapping_sub(1), u32::MAX] {
             assert_eq!(
                 crate::sound(&path, user),
                 Err(failed(crate::OWNER)),
                 "the user {user} owns no file of the spool (a log beside it: {logged})"
             );
-            assert_eq!(found(&dir), before, "the refusal changes nothing");
+            assert_eq!(listings(), before, "the refusal changes nothing");
         }
         let bytes = if logged { 4_096 } else { 0 };
         assert_eq!(crate::sound(&path, owner), Ok((length, bytes)));
-        assert_eq!(found(&dir), before, "the passed read changes nothing");
+        assert_eq!(listings(), before, "the passed read changes nothing");
     }
     let second = case.file(case.path().join("second"));
     fs::hard_link(&path, &second).expect("give spool.db a second name");
-    let before = found(&dir);
+    let before = listings();
     assert_eq!(
         crate::sound(&path, owner.wrapping_add(1)),
         Err(OpenError::Failed {
@@ -229,20 +231,20 @@ fn sound_refuses_a_user_other_than_the_files_owner_at_the_owners_step_and_passes
             code: 0
         })
     );
-    assert_eq!(found(&dir), before, "the refusals change nothing");
+    assert_eq!(listings(), before, "the refusals change nothing");
     File::options()
         .write(true)
         .open(&path)
         .expect("open the spool file")
         .set_len(1)
         .expect("cut the spool file to one byte");
-    let before = found(&dir);
+    let before = listings();
     assert_eq!(
         crate::sound(&path, owner),
         Err(failed(crate::ONE_NAME)),
         "the count of names is judged ahead of the file's length"
     );
-    assert_eq!(found(&dir), before, "the refusal changes nothing");
+    assert_eq!(listings(), before, "the refusal changes nothing");
     fs::remove_file(&second).expect("remove the second name");
     assert_eq!(
         crate::sound(&path, owner),
@@ -809,15 +811,27 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
     other(&dir, Duration::from_secs(5))
         .execute_batch("CREATE TRIGGER extra AFTER INSERT ON delivery BEGIN SELECT 1; END")
         .expect("add a trigger beside the live handle");
+    let entries: i64 = other(&dir, Duration::from_secs(5))
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .expect("read behind the change, which sets the index's read mark at the log's end");
+    assert_eq!(
+        entries, 5,
+        "the read meets the layout's four entries and the trigger"
+    );
+    let index = File::open(sidecar(&dir.join(FILE_NAME), "-shm"))
+        .expect("hold a descriptor on the live handle's index");
     let snapshot = || {
         let mut all = listed(&dir, &[FILE_NAME, "spool.db-shm"]);
         for entry in &mut all {
-            if entry.0 == FILE_NAME {
-                let mut bytes = vec![0; usize::try_from(entry.1.3).expect("a length")];
-                std::os::unix::fs::FileExt::read_exact_at(&main, &mut bytes, 0)
-                    .expect("read the spool file through the held descriptor");
-                entry.2 = Some(Ok(bytes));
-            }
+            let held = match entry.0.to_str() {
+                Some(FILE_NAME) => &main,
+                Some("spool.db-shm") => &index,
+                _ => continue,
+            };
+            let mut bytes = vec![0; usize::try_from(entry.1.3).expect("a length")];
+            std::os::unix::fs::FileExt::read_exact_at(held, &mut bytes, 0)
+                .expect("read the file through the held descriptor");
+            entry.2 = Some(Ok(bytes));
         }
         all
     };
@@ -828,6 +842,11 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
             .any(|entry| entry.0 == "spool.db-wal" && entry.1.3 > 32),
         "the live handle's log holds frames"
     );
+    assert!(
+        before.iter().any(|entry| entry.0 == "spool.db-shm"
+            && matches!(&entry.2, Some(Ok(bytes)) if bytes.len() > 136)),
+        "the live handle's index stands with its header, and its bytes are read"
+    );
     let (answer, handles, connections) = entered(&dir);
     assert_eq!(
         (answer.map(drop), handles, connections),
@@ -837,14 +856,14 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
     assert_eq!(
         snapshot(),
         before,
-        "every name, mode and byte as found, the live index's bytes aside"
+        "every name, mode and byte as found, the live index's bytes among them"
     );
     first
         .append(&source("producer"), &arrival("c"))
         .expect("the first handle still appends");
     reads(&first, &["a", "b", "c"]);
     drop(first);
-    drop(main);
+    drop((main, index));
     case.remove();
 }
 
