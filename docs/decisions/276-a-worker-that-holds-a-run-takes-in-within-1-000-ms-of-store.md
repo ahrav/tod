@@ -187,7 +187,15 @@ at most one page a source and one relay, as a seeking pass makes one take-in and
    commit for each source and each chunk of arrivals, up to two commits for each event of its pages and one for each
    wait of its due page, each up to eight times on a conflict: these are counts, and no budget of time. P5-END's "none
    at or past its deadline" (#72) holds by the reading at the top of the pass, so a take-in longer than the time left
-   to the deadline starts the relay past it, and the next pass ends the run. A take-in longer than the lease's margin
+   to the deadline starts the relay past it, and the next pass ends the run. The code gives the take-in no bound in
+   store time, only counts: each source makes at most one chunk of arrivals for each `COMMIT_BOUND` arrivals of its
+   page and one that finds the spool empty, each chunk up to eight plans, then one pending summary and one page read;
+   each event of that page gets up to eight plans of a bind and eight of a settlement, or eight of a retirement; the
+   due walk reads one page of waits and gives each wait one correlation search and at most two settlements of up to
+   eight plans each. Each plan makes a bounded count of store calls and at most one commit, and a
+   bind of an event with no correlation id reads its scope chain, at most `TRANSACTION_BOUND` (64) rows. So the relay
+   starts past the deadline by at most the store time of the renewal's calls and the take-in's calls, a sum that
+   follows the store's slowest call. A take-in longer than the lease's margin
    lets the lease expire, open to another worker's claim. A successor's grant raises the token, so the run's fenced
    verbs answer `LeaseLost` from then; its reads, its wake context and its row keys, which the relay serves by the task
    alone, are served until a renewal or a fenced verb ends the run, and the grant retracts no effect admitted before
@@ -209,10 +217,12 @@ at most one page a source and one relay, as a seeking pass makes one take-in and
 7. Two workers on one store that both hold runs each take in at their own bound; the cursor's version guard and the
    intake's lookup by delivery keep each delivery stored once, as they do for two seeking workers.
 8. A take-in beside a run settles the running task's own waits by the landed due walk, so the limits of
-   `82-due-waits-resume-their-completion-search.md` now reach a held run's own waits. The walk's reads share no
-   snapshot: a completion stored behind a saved correlation position, or stored after the walk's last correlation read
-   and ahead of the timeout's commit, can lose to the wait's timeout, since that commit checks the wait's state and
-   deadline and no completion. A fix belongs to the take-in and the timeout's commit, which this change keeps as they
+   `82-due-waits-resume-their-completion-search.md` now reach a held run's own waits. Findings C12 and C13 of the first
+   review round on pull request 357 name them: C12 is that entry's landed limit, a completion stored behind a saved
+   correlation position, which this change applies to a held run's own waits, and C13 is a completion stored after the
+   walk's last correlation read and ahead of the timeout's commit. The walk's reads share no snapshot, and the
+   timeout's commit checks the wait's state and deadline and no completion, so in both cases the completion can lose
+   to the wait's timeout. A fix belongs to the take-in and the timeout's commit, which this change keeps as they
    stand: it makes the absence of an eligible completion a condition of the timeout's commit.
 
 **The cases.** Two cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the rule.
