@@ -1158,6 +1158,8 @@ const BACKLOG: (&str, u64) = ("TOD_HOUR_BACKLOG", 192);
 
 const WINDOW_S: (&str, u64) = ("TOD_HOUR_WINDOW_S", 30);
 
+const FEED: (&str, u64) = ("TOD_HOUR_FEED", 0);
+
 fn seeks(tail: &Tail, from: u64) -> Vec<(usize, u64)> {
     let mut found = Vec::new();
     let mut ended = 0;
@@ -1230,17 +1232,35 @@ fn a_pending_backlog_behind_a_pause_is_bound_a_page_a_pass_and_slows_each_claim(
     sleep_until(word + WORD_GAP_MS);
     let resumed = say(name, "resume", &data);
     assert_eq!(resumed.code, 0, "{name}: the resume");
-    let total = producer.ids.len();
     let window = knob(WINDOW_S) * 1_000;
+    let (feed, mut fed) = (knob(FEED), 0_u64);
     while now_ms() < resumed.at + window {
         live.tail.pull();
         assert!(live.child.running(), "{name}: the service ended");
-        if live.tail.ends.len() >= total && live.tail.resting().is_some() {
+        if live.tail.ends.len() >= producer.ids.len() && live.tail.resting().is_some() {
             break;
+        }
+        if feed > 0 && now_ms() >= resumed.at + fed / feed * 1_000 {
+            for _ in 0..feed {
+                producer.append(&format!("late-{fed:06}"));
+                fed += 1;
+            }
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let drained = live.tail.ends.len() >= total;
+    producer.close();
+    if feed > 0 {
+        std::thread::sleep(IDLE);
+        live.tail.pull();
+        let ended = live.tail.ends.iter().filter(|at| **at > resumed.at).count();
+        let read = status(name, "behind-the-window", &data, resumed.at);
+        println!(
+            "feed: case={name} a_second={feed} appended_behind_the_resume={fed} ended_behind_the_resume={ended} \
+             pending_at_the_resume={count} pending_behind_the_window={}",
+            read.pending
+        );
+    }
+    let drained = live.tail.ends.len() >= producer.ids.len();
     let found = seeks(&live.tail, resumed.at);
     let slow = found.iter().filter(|(_, took)| *took >= slow_ms).count();
     let eighth = (count / 8).max(1);
