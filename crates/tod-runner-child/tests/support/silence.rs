@@ -12,6 +12,8 @@ const PACE: Duration = Duration::from_millis(1);
 const HANG_GUARD: Duration = Duration::from_secs(20);
 /// `LIFE` status reads at `PACE` span ten hang guards.
 pub const LIFE: u32 = 200_000;
+/// `drain` keeps the first `CAPTURE` bytes of a pipe, reads a longer pipe to its end and sends an error for it.
+pub const CAPTURE: u64 = 1 << 20;
 
 pub fn check(this: &str) {
     if std::env::var_os(CONTROL).is_some() {
@@ -88,7 +90,18 @@ pub fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<
     let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let read = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let read = pipe
+            .by_ref()
+            .take(CAPTURE)
+            .read_to_end(&mut bytes)
+            .and_then(|_| io::copy(&mut pipe, &mut io::sink()))
+            .and_then(|past| match past {
+                0 => Ok(bytes),
+                _ => Err(io::Error::other(format!(
+                    "the run's pipe held {} bytes, past the capture bound of {CAPTURE}",
+                    CAPTURE + past
+                ))),
+            });
         let _ = done.send(read);
     });
     drained
