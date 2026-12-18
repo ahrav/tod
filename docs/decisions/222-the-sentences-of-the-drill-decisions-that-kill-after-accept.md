@@ -95,3 +95,14 @@ the name is available. An occupied name stays untouched. This replaces the time 
   id, the time and a count".
 
 Benchmarks keep the timestamped names from `stores::Scratch::new`.
+
+Three related descriptions change with these rules:
+
+- `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "the drill's end condition, which judges a
+  script that reached its end, is not called." After a witnessed kill, a recovery error runs the end check on
+  the final readable snapshot. The other drills retain their error behavior.
+- `221-a-drill-s-directory-and-its-world.md`: "One function builds the snapshot that the judge reads,
+  `World::snapshot`." `World::observe` and `World::snapshot` share `World::read`; observation forwards cursor
+  overrun evidence to the judge even when the read rejects the snapshot.
+- `221-the-drill-s-cases-remove-their-case-directory-whole.md`: "with `stores::Scratch::new`" becomes
+  "with `stores::Scratch::fresh`" for `support::Case::new`. The identity check and removal stay the same.

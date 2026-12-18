@@ -686,7 +686,17 @@ mod tests {
         put(&world, base);
         super::cancel_wait::taken(&mut world, &mut Judge::default(), "k", None).unwrap();
         assert_eq!(stored(&world), Ok(1), "the cursor at the last position");
+        let mut prior = Judge::default();
+        let log = super::SourceLog::new(source.clone(), world.appended.clone(), 1, 0);
+        prior.step(Snapshot::new(super::START, [], [log], []));
+        assert_eq!(prior.tally().violations.len(), 1);
         put(&world, base + 2);
+        assert!(world.observe(&mut prior).is_err());
+        assert_eq!(
+            prior.tally().violations.len(),
+            2,
+            "delivery and source overrun"
+        );
         assert_eq!(stored(&world), Err(Missed), "one past the last position");
         let drill = Drill::StopIntake;
         let mut observed = Judge::default();

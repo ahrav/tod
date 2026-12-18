@@ -100,9 +100,11 @@ fn join(tally: &mut Tally, more: Tally) {
 
 impl Judge {
     pub(super) fn source_overrun(&mut self, evidence: &Snapshot) {
-        if !self.tally.violations.iter().any(|v| v.clause == "I1.a") {
-            join(&mut self.tally, i1_a(evidence));
-        }
+        let mut checked = i1_a(evidence);
+        checked
+            .violations
+            .retain(|v| !self.tally.violations.contains(v));
+        join(&mut self.tally, checked);
     }
 
     pub fn step(&mut self, after: Snapshot) {

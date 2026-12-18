@@ -46,7 +46,7 @@ inside its closure and left the operation `Dispatched` with its line held. The o
 a sum of a reading and an offset passes `u64`, or an answer, a record or the last snapshot's lines and sends of
 the lost write depart from the list above. `drill::kill::missed` judges the answers behind the kill together,
 and the case `the_script_misses_where_one_answer_behind_the_kill_differs_from_the_expected_one` holds its table,
-one row for each answer that departs alone. Three unit cases play the successor behind a holder that unwound
+one row for each answer that departs alone. The following cases exercise the successor behind a holder that unwound
 inside its closure in the case's own process, which leaves the stores and the sink as a killed holder does:
 `the_successor_reads_lease_held_at_the_expiry_and_takes_the_lease_one_millisecond_past_it` at the schedule's two
 edges, `a_successor_whose_early_claim_is_granted_reads_fail_and_takes_no_later_step`, and

@@ -497,7 +497,7 @@ impl HookedDestination {
 
 fn within(length: u64) -> Result<(), PortError> {
     if length > HookedDestination::BOUND {
-        let detail = "the destination file is longer than the hooked form's bound";
+        let detail = "the requested length exceeds the hooked destination's bound";
         return Err(PortError::new(PortErrorKind::Unavailable, detail));
     }
     Ok(())

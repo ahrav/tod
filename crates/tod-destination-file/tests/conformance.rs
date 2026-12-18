@@ -1105,10 +1105,11 @@ mod hooked {
         padding.set_len(HookedDestination::BOUND - len - 1).unwrap();
         padding.write_all(b"\n").unwrap();
         let longer = [b'x'; 64];
-        assert_eq!(
-            kind(hooked.deliver(&crate::operation("fresh", &longer), &longer)),
-            Err(PortErrorKind::Unavailable)
-        );
+        let error = hooked
+            .deliver(&crate::operation("fresh", &longer), &longer)
+            .unwrap_err();
+        assert_eq!(error.kind(), PortErrorKind::Unavailable);
+        assert!(error.to_string().contains("requested length"), "{error}");
         let receipt = hooked.deliver(&fresh, PAYLOADS[0]).unwrap();
         assert_eq!(padding.metadata().unwrap().len(), HookedDestination::BOUND);
         assert_eq!(hooked.lookup(&fresh), Ok(Some(receipt)));

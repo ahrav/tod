@@ -41,8 +41,8 @@ beside a live appender relies on the lock, as the method's rustdoc states.
 The same bound holds the hooked form's `deliver` and `lookup`. Each checks the length of its descriptor under
 the lock it holds through the scan: exclusive for delivery, shared for lookup. A fresh delivery also checks
 that the existing bytes plus the complete encoded line fit before it writes. An exact fit is accepted. A
-refusal returns `Unavailable`, appends nothing and leaves the arm available. An accepted line therefore remains
-readable through the hooked form after a lost answer, including a line that ends at the bound. The limit applies
+refusal returns `Unavailable`, appends nothing and leaves the arm available. The hooked form can recover an
+accepted line after a lost answer while the file remains within the bound, including an exact fit. The limit applies
 to the holder child as well; the service uses the plain form without these size checks. The case
 `hooked::a_file_past_the_bound_answers_unavailable_to_both_calls_and_gains_no_byte` fills a file of one held line
 with complete empty lines up to the bound, where a lookup answers, adds one byte, reads `Unavailable` from
