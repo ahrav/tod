@@ -75,7 +75,11 @@ claim answered `Paused` ends the walk, or the pass, where a claim answered `Unav
   `Unavailable` ends the pass first." and "Inside a page, a grant ends the pass `Claimed` and drops the cursor, a
   claim answered `Unavailable` ends it `Idle` with the cursor dropped, and every other refusal moves on to the page's
   next task, so a later task of the page can still be granted." A claim answered `Paused` ends the pass as one
-  answered `Unavailable` does, in the walk of kept tasks and inside a page.
+  answered `Unavailable` does, in the walk of kept tasks and inside a page. For the cause `Paused`, this entry ends
+  that entry's sentence "A page read through with no grant ends the walk where it is short, with the cursor dropped,
+  or where any of its claims answered other than `RestartBound`, with the cursor behind its last listed pair: the
+  pass is `Idle`.": a page whose claim answers `Paused` is never read through, and the pass ends there with the
+  cursor dropped.
 - `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md`, its amendment of CL-16: "Inside a page every
   refusal but `Unavailable` moves on to the next task, so a later task of the page can still be granted". Now every
   refusal but `Unavailable` and `Paused`.
@@ -86,6 +90,7 @@ claim answered `Paused` ends the walk, or the pass, where a claim answered `Unav
   The full page under the pause now ends the pass at its first claim, with one page read and the eligible task
   `Pending`, and leaves no cursor: the next pass, behind the resume, reads two pages from the first, the 64 tasks at
   the bound and then the eligible task, and claims it. The `Contended` and `IllegalTransition` pages read as before.
+  The case's leg for `Paused` asserts the two page reads, and the lead's ruling on this ticket ordered that edit.
 
 **The limits that stay.**
 
