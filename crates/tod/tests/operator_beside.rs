@@ -1485,20 +1485,35 @@ fn a_word_that_stands_inside_its_run_refuses_a_second_word_and_each_start_until_
 
 const RACES: (&str, usize) = ("TOD_BESIDE_RACES", 10);
 
+const RACE_BURST: (&str, usize) = ("TOD_BESIDE_RACE_BURST", 0);
+
 #[test]
 fn a_word_said_at_once_behind_the_stop_signal_ends_at_status_3_or_runs_and_the_next_word_runs() {
-    let rounds = knob(RACES);
+    let (rounds, burst) = (knob(RACES), knob(RACE_BURST));
     let case = Case::new("beside-at-once");
     let layout = case.layout();
     let data: PathBuf = layout.data().to_path_buf();
-    println!("set: case=beside-at-once rounds={rounds}");
+    println!("set: case=beside-at-once rounds={rounds} burst={burst}");
     let (mut held, mut ran) = (0, 0);
     let mut answers = Answers::default();
+    let mut ids = Vec::new();
     for nth in 1..=rounds {
         let mut live = up(case.root());
         gate(&layout, &live);
         let (rested, _) = rest(&mut live, &data);
         assert!(rested, "round {nth}: the root comes to rest");
+        if burst > 0 {
+            let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
+            for part in 1..=burst {
+                fed(
+                    &spool,
+                    &mut ids,
+                    &format!("burst-{nth:04}-{part:03}"),
+                    knob(BODY),
+                );
+            }
+            std::thread::sleep(WAIT * 3);
+        }
         assert!(live.0.signal(support::SIGTERM), "the stop signal is sent");
         let at_once = say("status", &data, None);
         answers.add("status-at-once", &at_once, None);
@@ -1518,7 +1533,28 @@ fn a_word_said_at_once_behind_the_stop_signal_ends_at_status_3_or_runs_and_the_n
         println!("child: {}", ran_out.status);
     }
     answers.show();
-    println!("run: case=beside-at-once rounds={rounds} held_at_once={held} ran_at_once={ran}");
+    println!(
+        "run: case=beside-at-once rounds={rounds} burst={burst} held_at_once={held} ran_at_once={ran}"
+    );
     assert_eq!(held + ran, rounds);
+    if burst > 0 {
+        note("the service starts again until no task of the bursts stands open");
+        let began = Instant::now();
+        loop {
+            let mut live = up(case.root());
+            let (rested, _) = rest(&mut live, &data);
+            assert!(rested && ended(&live.stop()) == Some(0), "the last service");
+            let rows = rows(&data, &ids, &[]);
+            if rows.open == 0 || began.elapsed() > SETTLE {
+                println!(
+                    "settle: case=beside-at-once settle_ms={}",
+                    began.elapsed().as_millis()
+                );
+                assert!(rows.whole(ids.len()), "the rows");
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
     case.finish();
 }
