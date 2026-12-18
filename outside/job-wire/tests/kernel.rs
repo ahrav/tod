@@ -46,8 +46,8 @@ const PLANS: [Plan; 13] = [
     Plan::EndInstance,
     Plan::CutAtCall,
     Plan::NoFinish(0),
-    Plan::NoFinish(5_000),
-    Plan::NoFinish(-5_000),
+    Plan::NoFinish(30_000),
+    Plan::NoFinish(-30_000),
     Plan::Elsewhere,
     Plan::OddArrival,
     Plan::DeclineHeld,
@@ -371,7 +371,11 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
     let (mut runs, mut current) = (Vec::new(), Vec::new());
     let mut finished: Vec<CorrelationId> = Vec::new();
     let (mut ended, mut quiet) = (false, None);
-    while passes < PASSES && streak < 100 {
+    let (stop, coarse) = match plan {
+        Plan::NoFinish(_) => (500, 10_000),
+        _ => (100, 120_000),
+    };
+    while passes < PASSES && streak < stop {
         passes += 1;
         let did = worker.pass().did;
         let name = match &did {
@@ -422,7 +426,7 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
         if plan == Plan::CutAtCall && idles == 10 {
             controls.cut(false);
         }
-        now += if streak >= 40 { 120_000 } else { 1_000 };
+        now += if streak >= 40 { coarse } else { 1_000 };
         ports.record_store().set(at(now));
         controls.set_clock(backend_time(now));
     }

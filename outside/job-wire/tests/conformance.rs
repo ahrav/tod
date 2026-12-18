@@ -162,3 +162,17 @@ fn a_late_or_malformed_answer_is_an_unknown_outcome() {
         "a log read whose answer fails validation"
     );
 }
+
+#[test]
+#[should_panic(expected = "first submission 1 of 4")]
+fn the_submit_suite_on_a_second_value_over_one_backend_meets_the_accepted_ids() {
+    let backend = Arc::new(Backend::start());
+    let (first, second) = (rig::sound_over(backend.clone()), rig::sound_over(backend));
+    let until = Timestamp::from_millis(60_000);
+    let instance = first
+        .compute
+        .provision(owner(1), until)
+        .expect("provision answers");
+    tod_core::ports::sandbox::conformance(&*first.sandbox, instance, rig::COMMANDS, 1);
+    tod_core::ports::sandbox::conformance(&*second.sandbox, instance, rig::COMMANDS, 1);
+}

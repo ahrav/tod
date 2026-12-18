@@ -161,6 +161,12 @@ fn repeats(subject: &Subject) -> bool {
 fn refusals(subject: &Subject) -> bool {
     let (lost, kept) = (provision(subject, 1, 60_000), provision(subject, 1, 60_000));
     subject.controls.end(lost);
+    let rule = "an ended instance leaves held";
+    assert_eq!(
+        subject.compute.held(owner(1)),
+        Ok(vec![live(kept, 60_000)]),
+        "{rule}"
+    );
     let refused = Err(PortErrorKind::Refused);
     let calls = [
         (kept, &b""[..]),
