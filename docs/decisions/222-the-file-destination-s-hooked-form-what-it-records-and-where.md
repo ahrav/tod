@@ -27,6 +27,14 @@ form's handle and lock and calls the module's own `append_once` and `settle`, as
 held key, a partial last line, a failed write, a failed sync and a failed release answer as the plain form
 answers them.
 
+Its read and its bound: `HookedDestination::read` returns the metadata of the handle's descriptor and the file's
+bytes from its start. It takes the handle's mutex and the file's shared lock, as a `lookup` does, reads at most
+`HookedDestination::BOUND` bytes and one more through that descriptor, and answers `Unavailable` for a file longer
+than the bound, for a failed lock, read or release, and on a retired handle. `BOUND` is 1,048,576 bytes. A passing
+`kill-after-accept` leaves 468 bytes in its sink, two lines of 234 bytes each, read at the seeds 0 to 11, so the
+bound stands above two thousand times what a drill writes, and one read holds at most the bound and one byte in
+memory. The drill's snapshot takes the sink's lines from this read.
+
 Where its closure runs: after a `deliver` appended its key's line and the sync returned, the wrapper records
 `Synced`, copies the record and takes the armed flag in one hold of the record's mutex, under the handle's mutex.
 It then releases the file's exclusive lock and the handle's mutex and calls the closure once, with the operation,

@@ -382,6 +382,9 @@ impl fmt::Debug for HookedDestination {
 }
 
 impl HookedDestination {
+    /// `read` accepts files up to this length in bytes.
+    pub const BOUND: u64 = 1 << 20;
+
     /// The record starts empty whatever lines the file already holds, and `accepted` runs after each accepted
     /// write.
     ///
@@ -418,6 +421,30 @@ impl HookedDestination {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// `read` returns the metadata of the handle's descriptor and the file's bytes from its start, read through
+    /// that descriptor under the file's shared lock.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a retired handle, for a failed lock, read or release, and for a file longer than
+    /// [`Self::BOUND`].
+    pub fn read(&self) -> Result<(fs::Metadata, Vec<u8>), PortError> {
+        let mut handle = self.plain.handle();
+        let mut file = handle.as_ref().ok_or_else(retired)?;
+        file.lock_shared()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let mut bytes = Vec::new();
+        let read = file.metadata().and_then(|found| {
+            file.seek(SeekFrom::Start(0))?;
+            file.take(Self::BOUND + 1).read_to_end(&mut bytes)?;
+            Ok(found)
+        });
+        let read = read.map_err(|error| failed(PortErrorKind::Unavailable, "read", &error));
+        let read = read.and_then(|found| within(bytes.len() as u64).map(|()| found));
+        let released = file.unlock();
+        settle(&mut handle, released, read, |_| false).map(|found| (found, bytes))
+    }
+
     /// `delivered` records `Synced` after the data sync succeeds and before it releases the file's lock. For an
     /// appended line it also returns the record through that `Synced` and whether the write took the armed
     /// answer, both read under the record's lock.
@@ -447,6 +474,14 @@ impl HookedDestination {
         let delivery = settle(&mut handle, released, delivered, appended)?;
         Ok((delivery, taken))
     }
+}
+
+fn within(length: u64) -> Result<(), PortError> {
+    if length > HookedDestination::BOUND {
+        let detail = "the destination file is longer than the hooked form's bound";
+        return Err(PortError::new(PortErrorKind::Unavailable, detail));
+    }
+    Ok(())
 }
 
 /// What an appending `deliver` read under the record's lock: the record through its `Synced`, and whether it took

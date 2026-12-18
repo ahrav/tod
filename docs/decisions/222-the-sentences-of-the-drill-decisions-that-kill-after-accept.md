@@ -40,6 +40,15 @@ From `221-a-drill-s-directory-and-its-world.md`:
 - "and whose sends are empty". In its place: the log's sends are the holder's reported write, where the drill
   started a holder, followed by each operation id of a `deliver` in the hook's record, in call order; for
   `stop-intake` and `cancel-wait`, which send nothing, they stay empty.
+- "and the log of the destination `test`, whose held writes are the sink's complete lines in file order". In its
+  place: the held writes are the complete lines, in file order, of the bytes that the hooked form's `read`
+  returns: one read of at most `HookedDestination::BOUND` bytes from the file's start, through the descriptor
+  that set-up opened, under the file's shared lock. The snapshot fails where that read fails, as it does for a
+  sink longer than the bound, and where the sink's path, read with no link followed, names another device and
+  inode than that descriptor's file. The holder is a second process that reaches the sink by that path, so a
+  path that names another file means the holder's write and the parent's reading are of two files. The cases
+  `a_sink_whose_path_names_another_file_fails_the_snapshot` and
+  `a_sink_longer_than_the_hooks_bound_fails_the_snapshot` hold both.
 - "A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name
   with `load::removed`". In its place: a drill whose verdict is `pass` drops its handles, removes the marker file
   `drill` by name where it stands, and then removes the run directory's files and directories by name with

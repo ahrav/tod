@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -132,6 +132,16 @@ impl World {
         Ok((bytes.as_deref() == Some(sent.payload())).then_some(event.id))
     }
 
+    /// `sink` returns text from the hook's descriptor only when the sink path identifies the same file.
+    fn sink(&self) -> Result<String, Missed> {
+        let (held, bytes) = self.hook.read()?;
+        let named = fs::symlink_metadata(self.layout.data().join(SINK))?;
+        if (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return Err(Missed);
+        }
+        Ok(String::from_utf8(bytes)?)
+    }
+
     /// A stable record store, spool and sink let `snapshot` observe one consistent state across sequential reads.
     pub fn snapshot(&self) -> Result<Snapshot, Missed> {
         let records = &*self.opened.records;
@@ -149,7 +159,7 @@ impl World {
         let stored = ordinal(self.cursor()?.position)?;
         let acked = ordinal(self.opened.spool.acked(&source)?)?;
         let log = SourceLog::new(source, self.appended.clone(), stored, acked);
-        let writes = held_writes(&self.layout.data().join(SINK))?;
+        let writes = held_writes(&self.sink()?)?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
         let mut sends = self.holder_sends.clone();
         sends.extend(self.hook.calls().into_iter().filter_map(|call| match call {
@@ -173,8 +183,7 @@ impl World {
     }
 }
 
-fn held_writes(sink: &Path) -> Result<Vec<HeldWrite>, Missed> {
-    let text = fs::read_to_string(sink).map_err(|_| Missed)?;
+fn held_writes(text: &str) -> Result<Vec<HeldWrite>, Missed> {
     let lines = text
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'));
@@ -448,12 +457,10 @@ mod tests {
             assert_ne!(line, first);
             assert_eq!(held_write(1, line), None, "{line}");
         }
-        let repeated = case.path().join("repeated.jsonl");
         let again = first.replacen("line-1", "line-2", 1);
         assert!(held_write(2, &again).is_some(), "{again}");
-        fs::write(&repeated, format!("{first}{again}")).unwrap();
-        assert_eq!(held_writes(&repeated), Err(Missed), "a repeated key");
-        fs::remove_file(&repeated).unwrap();
+        let repeated = held_writes(&format!("{first}{again}"));
+        assert_eq!(repeated, Err(Missed), "a repeated key");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
@@ -486,6 +493,45 @@ mod tests {
         assert_eq!(fs::read(&sink).unwrap(), b"", "the file under the name");
         fs::remove_file(&sink).unwrap();
         fs::rename(&moved, &sink).unwrap();
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_sink_whose_path_names_another_file_fails_the_snapshot() {
+        let case = case("drill-swapped");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 7).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let moved = sink.with_extension("moved");
+        assert!(world.snapshot().is_ok(), "the sink under its own name");
+        fs::rename(&sink, &moved).unwrap();
+        fs::write(&sink, b"").unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "another file");
+        fs::remove_file(&sink).unwrap();
+        std::os::unix::fs::symlink(&moved, &sink).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "a link to the file");
+        fs::remove_file(&sink).unwrap();
+        fs::rename(&moved, &sink).unwrap();
+        assert!(world.snapshot().is_ok(), "the sink is back under its name");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_sink_longer_than_the_hooks_bound_fails_the_snapshot() {
+        let case = case("drill-long");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 8).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let file = OpenOptions::new().write(true).open(&sink).unwrap();
+        let bound = tod_destination_file::HookedDestination::BOUND;
+        file.set_len(bound).unwrap();
+        let snapshot = world.snapshot().expect("a sink at the bound reads");
+        let test = DestinationId::new("test").unwrap();
+        assert!(snapshot.destinations()[&test].writes.is_empty());
+        file.set_len(bound + 1).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "a byte past it");
+        file.set_len(0).unwrap();
+        assert!(world.snapshot().is_ok(), "the empty sink reads");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
