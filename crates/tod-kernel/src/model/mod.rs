@@ -792,6 +792,7 @@ mod tests {
     #[test]
     fn the_settling_pass_refuses_a_spend_row_with_two_holds_under_one_id() {
         use tod_core::ports::record_store::{Expect, Record, Transaction};
+        use tod_core::records::{CorrelationId, Cost, Hold};
 
         let at = Timestamp::from_millis(1);
         let scope = ScopeId::mint(at, 2).unwrap();
@@ -811,14 +812,74 @@ mod tests {
         let Record::Spend(mut row) = single.clone().into_record() else {
             panic!("a spend row under a spend key");
         };
-        row.holds.push(row.holds[0].clone());
+        let copy = row.holds[0].clone();
+        let between = CorrelationId::mint(at, 9).unwrap();
+        row.holds
+            .push(Hold::new(between, Cost::from_billionths(1), at));
+        row.holds.push(copy.clone());
         let expect = Expect::Version(single.version());
-        let doubled = Transaction::new().put(Record::Spend(row), expect);
+        let doubled = Transaction::new().put(Record::Spend(row.clone()), expect);
         store.commit(doubled).unwrap();
         let before = spend();
         let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
         assert_eq!(answer, Err(crate::KernelError::Contended));
         assert_eq!(spend(), before, "both holds stand");
+        let charge = Cost::from_billionths(3);
+        kernel
+            .settle_spend(scope, copy.correlation, charge)
+            .unwrap();
+        row.holds.remove(0);
+        row.settled = charge;
+        let rule = "the unfenced settle replaces the first copy by its charge";
+        assert_eq!(spend().into_record(), Record::Spend(row), "{rule}");
+    }
+
+    #[test]
+    fn the_settling_pass_searches_each_position_a_turn_can_hold() {
+        use tod_core::ports::record_store::{Expect, Record, Transaction};
+        use tod_core::records::{CorrelationId, Cost, Hold, RunId};
+        use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
+
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let token = FencingToken::new(1).unwrap();
+        let task = Task {
+            lease_holder: Some(WorkerId::mint(at, 4).unwrap()),
+            lease_expires_at: Some(at),
+            fencing_token: token,
+            ..Task::new(id, Serves::Goal, scope, home, at)
+        };
+        let kernel = with_left_hold(id, &task);
+        let store = &kernel.ports.record_store;
+        let run = RunId::mint(at, 6).unwrap();
+        let context = TraceContext::new(id, run, Cost::from_billionths(0), scope, home);
+        let last = MOST_PARTS as u64;
+        let [reached, past] = [last - 1, last].map(|input| {
+            let anchor = run_entry_id(run, TraceLabel::Input, input);
+            kernel
+                .write_entry_at(anchor, &context, TraceLabel::Input.kind(), b"", &[])
+                .unwrap();
+            let correlation = super::recast(anchor.to_bytes(), CorrelationId::mint);
+            Hold::new(correlation, Cost::from_billionths(input), at)
+        });
+        let spend = || store.get(&Key::Spend(scope)).unwrap().expect("a spend row");
+        let stored = spend();
+        let Record::Spend(mut row) = stored.clone().into_record() else {
+            panic!("a spend row under a spend key");
+        };
+        row.holds.extend([past.clone(), reached]);
+        let grown = Transaction::new().put(
+            Record::Spend(row.clone()),
+            Expect::Version(stored.version()),
+        );
+        store.commit(grown).unwrap();
+        let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+        assert_eq!(answer, Ok(()));
+        row.holds = vec![past];
+        let rule = "the hold of the last position's turn is released, and the one past it stands";
+        assert_eq!(spend().into_record(), Record::Spend(row), "{rule}");
     }
 
     /// The fixture models a turn's manifest.

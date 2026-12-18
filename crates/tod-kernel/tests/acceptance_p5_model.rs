@@ -1265,6 +1265,36 @@ mod acceptance {
                 let rule = "the next position holds the first turn's input";
                 assert_eq!(case.payload(&input), winner, "{rule}");
             }
+            {
+                let dying = case.handle();
+                let (kernel, store) = (dying.worker.kernel.clone(), dying.worker.store.clone());
+                let (raced_lease, raced_policy) = (lease.clone(), case.policy.clone());
+                let append = winner.clone();
+                let reserving = handle.worker.store.inner();
+                reserving.before_get(Key::Spend(case.scope), move || {
+                    let records = store.inner().records();
+                    records.kill_after(records.commits() + INPUT_COMMIT as u64);
+                    let outcome =
+                        kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
+                    let rule = "the first turn died behind its input commit";
+                    assert!(records.killed(), "{rule}: {outcome:?}");
+                });
+                let (_, version) = spend_of(rig, case.scope).unwrap();
+                let (logged, minted) = (case.stand_in().calls().len(), handle.draws.drawn());
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn's position was taken ahead of its second reservation";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let rule = "the second turn minted one id, behind the hold under its first";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                assert_eq!(case.stand_in().calls().len(), logged, "neither turn sent");
+                let (spend, now) = spend_of(rig, case.scope).unwrap();
+                let rule =
+                    "the dead turn's reservation alone moved the row: the second reserved nothing";
+                assert_eq!((spend.holds.len(), now), (1, version + 1), "{rule}");
+                let input = case.entry(TraceLabel::Input, position + 2).unwrap();
+                let rule = "the position holds the dead turn's input";
+                assert_eq!(case.payload(&input), winner, "{rule}");
+            }
 
             // An output limit below the stand-in's 32-byte answer cuts it.
             let mut short = case.policy.clone();

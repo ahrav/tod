@@ -4099,7 +4099,14 @@ mod acceptance {
         use tod_core::ports::record_store::InMemoryRecordStore;
         use tod_core::records::{Locator, TraceEntry, TraceId};
 
-        type Plant = (TraceLabel, TraceLabel, bool);
+        #[derive(Clone, Copy)]
+        enum Placed {
+            Home,
+            Scope,
+            Compartment,
+        }
+
+        type Plant = (TraceLabel, TraceLabel, Placed);
 
         const INPUT_COMMIT: u64 = 2;
         const REQUEST_COMMIT: u64 = 3;
@@ -4319,7 +4326,7 @@ mod acceptance {
             assert_eq!(row, (vec![], charge), "{name}: {rule}");
         }
 
-        fn two_left_holds_leg(seed: u64) {
+        fn two_left_holds_leg(seed: u64, ends: bool) {
             let label = "a_killed_turns_hold_is_settled_at_its_tasks_next_wake/two left holds";
             let mut draws = Stream::new(seed, label);
             let policy = priced(&mut draws);
@@ -4329,6 +4336,7 @@ mod acceptance {
             let task = world.task("twice");
             let (observer, scope) = (world.rig.observer(), world.rig.scope);
             wakes_and_dies(&world, seed, &policy, &calls);
+            let mut late = entries_of(&world, task, TraceLabel::Checkpoint).remove(0);
             world.at(world.expiry(task) + 1);
             let mut second = calling_hand(&world, seed, &policy, &calls);
             second
@@ -4339,11 +4347,22 @@ mod acceptance {
             killed_call(&mut second, 1);
             let (holds, settled) = spend_row(observer, scope);
             assert_eq!((holds.len(), settled), (2, 0), "two left holds of the task");
+            if ends {
+                late.id = run_entry_id(late.run, TraceLabel::LateOutput, 0);
+                late.kind = TraceLabel::LateOutput.kind();
+                world.rig.put(Record::TraceEntry(late));
+            }
+            let before = world.rig.row(&Key::Spend(scope));
             world.at(world.expiry(task) + 1);
             let mut third = calling_hand(&world, seed, &policy, &calls);
             third.start();
-            let rule = "one waking pass settles both left holds at nothing";
-            assert_eq!(spend_row(observer, scope), (vec![], 0), "{rule}");
+            if ends {
+                let rule = "a pass that ends at the first left hold leaves the hold behind it";
+                assert_eq!(world.rig.row(&Key::Spend(scope)), before, "{rule}");
+            } else {
+                let rule = "one waking pass settles both left holds at nothing";
+                assert_eq!(spend_row(observer, scope), (vec![], 0), "{rule}");
+            }
         }
 
         #[test]
@@ -4369,56 +4388,76 @@ mod acceptance {
             }
             costly_fault_leg(seed, "kill 3, a stored fault above the hold", false);
             costly_fault_leg(seed, "kill 3, a pointer fault above the hold", true);
-            two_left_holds_leg(seed);
-            use TraceLabel::{Fault, LateOutput, Request};
-            let standing: [(&str, u64, &[Plant], bool); 9] = [
+            two_left_holds_leg(seed, false);
+            two_left_holds_leg(seed, true);
+            use Placed::{Compartment, Home, Scope};
+            use TraceLabel::{Fault, LateOutput, Output, Request};
+            let standing: [(&str, u64, &[Plant], bool); 12] = [
                 (
                     "kill 4, a second outcome",
                     4,
-                    &[(Fault, Fault, false)],
+                    &[(Fault, Fault, Home)],
                     false,
                 ),
                 (
                     "kill 4, a mislabeled outcome",
                     4,
-                    &[(LateOutput, Fault, false)],
+                    &[(LateOutput, Fault, Home)],
                     false,
                 ),
                 (
                     "kill 3, a lone mislabeled outcome",
                     3,
-                    &[(LateOutput, Fault, false)],
+                    &[(LateOutput, Fault, Home)],
                     false,
                 ),
                 (
                     "kill 3, a fault and a late output",
                     3,
-                    &[(Fault, Fault, false), (LateOutput, LateOutput, false)],
+                    &[(Fault, Fault, Home), (LateOutput, LateOutput, Home)],
                     false,
                 ),
                 (
                     "kill 3, a fault of another scope",
                     3,
-                    &[(Fault, Fault, true)],
+                    &[(Fault, Fault, Scope)],
                     false,
                 ),
                 (
                     "kill 4, a request of another scope",
                     4,
-                    &[(Request, Request, true)],
+                    &[(Request, Request, Scope)],
                     false,
                 ),
                 (
                     "kill 3, a request of another scope",
                     3,
-                    &[(Request, Request, true)],
+                    &[(Request, Request, Scope)],
                     false,
                 ),
                 ("kill 3, a doubled hold", 3, &[], true),
                 (
                     "kill 2, a late output and no request",
                     2,
-                    &[(LateOutput, LateOutput, false)],
+                    &[(LateOutput, LateOutput, Home)],
+                    false,
+                ),
+                (
+                    "kill 2, an output and no request",
+                    2,
+                    &[(Output, Output, Home)],
+                    false,
+                ),
+                (
+                    "kill 2, a fault and no request",
+                    2,
+                    &[(Fault, Fault, Home)],
+                    false,
+                ),
+                (
+                    "kill 3, a fault of another compartment",
+                    3,
+                    &[(Fault, Fault, Compartment)],
                     false,
                 ),
             ];
@@ -4451,12 +4490,14 @@ mod acceptance {
             let newest = own(TraceLabel::Request).or_else(|| own(TraceLabel::Input));
             let newest = newest.expect("the dead turn's request entry, or its input entry");
             let elsewhere = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
-            for &(slot, kind, moved) in plants {
+            for &(slot, kind, placed) in plants {
                 let mut entry = newest.clone();
                 entry.id = run_entry_id(run, slot, 0);
                 entry.kind = kind.kind();
-                if moved {
-                    entry.scope = elsewhere;
+                match placed {
+                    Placed::Home => {}
+                    Placed::Scope => entry.scope = elsewhere,
+                    Placed::Compartment => entry.compartment = CompartmentId::of(elsewhere),
                 }
                 world.rig.put(Record::TraceEntry(entry));
             }
@@ -4649,6 +4690,71 @@ mod acceptance {
                 failed_settle_leg(seed, leg);
             }
             lost_reservation_leg(seed);
+            unfinished_steps_leg(seed);
+        }
+
+        fn unfinished_steps_leg(seed: u64) {
+            let label = "a_turn_whose_settle_failed_leaves_no_hold_behind_the_finish/unfinished";
+            let mut draws = Stream::new(seed, label);
+            let policy = priced(&mut draws);
+            let call = drawn_bytes(&mut draws, 1, 40);
+            let world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("unfinished");
+            let (observer, scope) = (world.rig.observer(), world.rig.scope);
+            let due = world.rig.at().as_millis() + LONG;
+            let wait = script::wait_at(seed, 0, Timestamp::from_millis(due));
+            let waited = Key::Wait(wait.correlation_id);
+            let step = |waits, then| {
+                let step = Committed::new(vec![], waits, vec![], then);
+                Step::Ask(RunRequest::CommitStep(step))
+            };
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                Step::Ask(RunRequest::ModelCall(call)),
+                step(vec![], StepEnd::Continue),
+                step(vec![wait.clone()], StepEnd::Finish),
+                step(vec![wait], StepEnd::Park),
+            ];
+            let mut hand = world.hand(64, Some(&policy), |store| store);
+            hand.play(seed, move |_| Role::once(steps.clone()));
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let store = hand.store.clone();
+            let fault = PortErrorKind::Unavailable;
+            let stand_in = world.rig.ports.model_access();
+            stand_in.on_call(Box::new(move || {
+                store.fail_get_of(Key::Spend(scope), fault)
+            }));
+            assert_eq!(turn(hand.did(), RequestKind::ModelCall).refused, None);
+            let left = spend_row(observer, scope);
+            assert_eq!((left.0.len(), left.1), (1, 0), "the failed settle's hold");
+            assert_eq!(turn(hand.did(), RequestKind::CommitStep).refused, None);
+            let rule = "a step that continues settles nothing";
+            assert_eq!(spend_row(observer, scope), left, "{rule}");
+            hand.store.fail_get_of(waited, fault);
+            assert_eq!(turn(hand.did(), RequestKind::CommitStep).refused, None);
+            let busy = RunReply::Refused(RunRefusal::Busy);
+            assert_eq!(hand.last(), Some(busy), "the relay refuses the finish");
+            let failed = hand.store.ran().read_faults;
+            assert_eq!(failed, 2, "the settle's read and the wait's read failed");
+            let rule = "a finishing step that the relay refuses settles nothing";
+            assert_eq!(spend_row(observer, scope), left, "{rule}");
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::Parked));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            let rule = "a step that parks settles nothing";
+            assert_eq!(spend_row(observer, scope), left, "{rule}");
+            let run = entries_of(&world, task, TraceLabel::Checkpoint)[0].run;
+            let cost = cost_at(&world, run, TraceLabel::Output, 0).expect("the output entry");
+            assert_ne!(
+                vec![cost],
+                left.0,
+                "the answer's cost differs from its hold"
+            );
+            world.at(due);
+            hand.start();
+            let rule = "the parked task's next wake settles the hold at the output's cost";
+            assert_eq!(spend_row(observer, scope), (vec![], cost), "{rule}");
         }
 
         fn lost_reservation_leg(seed: u64) {
