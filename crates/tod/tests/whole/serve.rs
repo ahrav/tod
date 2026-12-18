@@ -28,6 +28,9 @@ pub const HOST: &str = "TOD_WHOLE_HOST";
 /// After an idle step, the host waits `TOD_WHOLE_SERVE_WAIT_MS` milliseconds. Where the variable is unset, the
 /// host waits the period that `run::run` passes in.
 pub const WAIT_MS: &str = "TOD_WHOLE_SERVE_WAIT_MS";
+/// With `TOD_WHOLE_SERVE_WAKE` set, the host polls the spool during an idle wait and returns when the last
+/// position differs from the acknowledged position.
+pub const WAKE: &str = "TOD_WHOLE_SERVE_WAKE";
 pub const NO_STEPPER: i32 = 25;
 pub const NO_HEALTH: i32 = 26;
 const LINE: [&str; 8] = [
@@ -119,6 +122,7 @@ pub fn run(
     let timed_out = Arc::new(AtomicBool::new(false));
     let period = number(WAIT_MS).map(Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
+    let wakes = std::env::var_os(WAKE).is_some();
     let wait: Wait = {
         let (root, flag) = (root.to_path_buf(), Arc::clone(&timed_out));
         let mut settled_at = None;
@@ -138,7 +142,19 @@ pub fn run(
                 flag.store(true, Ordering::SeqCst);
                 return Woke::Done;
             }
-            std::thread::sleep(period.unwrap_or(given));
+            let rest = period.unwrap_or(given);
+            if wakes {
+                let source = crate::source();
+                let until = Instant::now() + rest;
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(left.min(Duration::from_millis(5)));
+                    if watch.last(&source).ok() != watch.acked(&source).ok() {
+                        break;
+                    }
+                }
+            } else {
+                std::thread::sleep(rest);
+            }
             *mark.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
             Woke::Again
         })
