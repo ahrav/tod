@@ -15,8 +15,9 @@ use tod::serve::setup::source;
 use tod::serve::stop::Stop;
 use tod::serve::{Host, STARTED, Stops};
 use tod::stores;
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{DeliveryId, EventStatus, Key, TaskState};
+use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
 use tod_store_sqlite::system_clock;
@@ -36,6 +37,8 @@ const WINDOW_MS: &str = "TOD_WHOLE_SOAK_WINDOW_MS";
 const PAUSED_MS: &str = "TOD_WHOLE_SOAK_PAUSED_MS";
 const STOPS: &str = "TOD_WHOLE_SOAK_STOPS";
 const GOALS: &str = "TOD_WHOLE_SOAK_GOALS";
+const PAYLOAD: &str = "TOD_WHOLE_SOAK_PAYLOAD";
+const REPEAT: &str = "TOD_WHOLE_SOAK_REPEAT";
 const ROOT_DIR: &str = "TOD_WHOLE_SOAK_ROOT";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
@@ -275,6 +278,9 @@ pub fn feed(root: &Path) {
     let mut log = append_to(&root.join("soak-feed.log"));
     let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
     let mut noted = Instant::now();
+    let bytes = number(PAYLOAD);
+    let repeat = number(REPEAT).map(|every| every as u64);
+    let (mut calls, mut repeats) = (0_u64, 0_u64);
     let most = number(GOALS).map_or(u64::MAX, |goals| goals as u64);
     loop {
         let at = began.elapsed();
@@ -296,8 +302,16 @@ pub fn feed(root: &Path) {
             std::thread::sleep(Duration::from_millis(1));
             continue;
         }
-        let goal = usize::try_from(appended + 1).expect("a goal's number");
-        match spool.append(&source(), &goal_arrival(goal)) {
+        calls += 1;
+        let again = appended > 0 && repeat.is_some_and(|every| calls % every == 0);
+        let number = if again {
+            1 + calls.wrapping_mul(7_919) % appended
+        } else {
+            appended + 1
+        };
+        let goal = usize::try_from(number).expect("a goal's number");
+        match spool.append(&source(), &arrival(goal, bytes)) {
+            Ok(_) if again => repeats += 1,
             Ok(_) => {
                 appended += 1;
                 keep(&count, appended);
@@ -312,9 +326,29 @@ pub fn feed(root: &Path) {
             }
         }
     }
-    writeln!(log, "f t_ms={} done appended={appended} refused={refused}", unix_ms())
-        .expect("the feeder's log takes a line");
+    writeln!(
+        log,
+        "f t_ms={} done appended={appended} refused={refused} repeats={repeats}",
+        unix_ms()
+    )
+    .expect("the feeder's log takes a line");
     fs::write(root.join(FED), appended.to_string()).expect("the feeder's mark");
+}
+
+fn arrival(goal: usize, bytes: Option<usize>) -> Arrival {
+    let Some(bytes) = bytes else {
+        return goal_arrival(goal);
+    };
+    let mut payload = format!("goal {goal} ").into_bytes();
+    let mut state = goal as u64 ^ 0x9e37_79b9_7f4a_7c15;
+    while payload.len() < bytes {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        payload.push(b'a' + (state >> 59) as u8 % 26);
+    }
+    let kind = EventKind::new("build").expect("a label");
+    Arrival::new(goal_key(goal), kind, vec![], payload)
 }
 
 fn start(root: &Path, shape: Shape, tag: &str) -> (Child, u128) {
