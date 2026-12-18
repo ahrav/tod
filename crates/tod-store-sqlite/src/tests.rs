@@ -6463,6 +6463,9 @@ mod directory_sync {
                     [(&journal, 0o600, JOURNAL), (&index, 0o400, OPEN_FILE)]
                 {
                     File::create_new(blocker).expect("make a blocking file");
+                    if blocker == &index {
+                        fs::write(blocker, [0]).expect("write the index's one byte");
+                    }
                     set_mode(blocker, planted);
                     let before = (entries(&dir), contents(&dir, &skipped));
                     let (answer, opens) = counted(&dir);
