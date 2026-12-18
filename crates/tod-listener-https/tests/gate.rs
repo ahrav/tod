@@ -646,8 +646,8 @@ mod ls_3_head_bounds_and_framing {
 mod wired {
     use std::io::{self, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
     use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
@@ -656,10 +656,14 @@ mod wired {
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
     use tod_listener_https::{Answer, Code, Gate, Handler, Listener, Outcome, Refusals};
 
+    /// `GUARD` bounds each wait of `exchange`: the connect, the accept, each read and write of the probe, and the
+    /// receipt of the listener's outcome.
+    const GUARD: Duration = Duration::from_secs(60);
+
     pub(super) struct Served {
-        listener: Listener,
+        listener: Arc<Listener>,
         socket: TcpListener,
-        handler: Handler,
+        handler: Arc<Handler>,
         config: Arc<ClientConfig>,
         pub(super) refusals: Refusals,
         pub(super) calls: Arc<AtomicUsize>,
@@ -688,6 +692,9 @@ mod wired {
         let listener =
             Listener::new(&leaf_key.serialize_pem(), &chain, gate).expect("the listener");
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a bind on loopback");
+        socket
+            .set_nonblocking(true)
+            .expect("an accept that returns at once");
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
         let handler: Handler = Box::new(move |admission, _| {
@@ -715,46 +722,73 @@ mod wired {
             .with_client_auth_cert(vec![front.der().clone()], key.into())
             .expect("the client's certificate");
         Served {
-            listener,
+            listener: Arc::new(listener),
             socket,
-            handler,
+            handler: Arc::new(handler),
             config: Arc::new(config),
             refusals,
             calls,
         }
     }
 
+    /// `accepted` relies on `served` setting the listener to nonblocking mode so it can check the accept deadline.
+    fn accepted(socket: &TcpListener) -> TcpStream {
+        let deadline = Instant::now() + GUARD;
+        loop {
+            match socket.accept() {
+                Ok((peer, _)) => {
+                    peer.set_nonblocking(false).expect("a blocking peer");
+                    return peer;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no probe connection reached the accept inside the guard"
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("the probe connection: {error}"),
+            }
+        }
+    }
+
+    /// `exchange` runs `Listener::connection` on a detached thread and waits up to `GUARD` for its outcome. A
+    /// receive timeout fails the case.
     pub(super) fn exchange(served: &Served, request: &[u8]) -> (Outcome, Vec<u8>) {
         let name = ServerName::try_from("localhost").expect("a name");
         let tls = ClientConnection::new(Arc::clone(&served.config), name).expect("a client");
-        let socket = TcpStream::connect(served.socket.local_addr().unwrap()).expect("a connection");
-        let (peer, _) = served.socket.accept().expect("the probe connection");
-        let guard = Some(Duration::from_secs(60));
+        let address = served.socket.local_addr().expect("the bound address");
+        let socket = TcpStream::connect_timeout(&address, GUARD).expect("a connection");
+        let peer = accepted(&served.socket);
+        let guard = Some(GUARD);
         socket
             .set_read_timeout(guard)
             .expect("the probe's hang guard");
         socket
             .set_write_timeout(guard)
             .expect("the probe's hang guard");
-        std::thread::scope(|scope| {
-            let server = scope.spawn(move || {
-                served
-                    .listener
-                    .connection(peer, Instant::now(), &Instant::now, &served.handler)
-            });
-            let mut stream = StreamOwned::new(tls, socket);
-            stream.write_all(request).expect("write request");
-            stream.flush().expect("flush request");
-            let mut answer = Vec::new();
-            let read = stream
-                .read_to_end(&mut answer)
-                .map_err(|error| error.kind());
-            let late = matches!(
-                read,
-                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-            );
-            assert!(!late, "the probe ran past its hang guard");
-            (server.join().expect("the listener returned"), answer)
-        })
+        let (listener, handler) = (Arc::clone(&served.listener), Arc::clone(&served.handler));
+        let (sender, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = listener.connection(peer, Instant::now(), &Instant::now, &handler);
+            let _ = sender.send(outcome);
+        });
+        let mut stream = StreamOwned::new(tls, socket);
+        stream.write_all(request).expect("write request");
+        stream.flush().expect("flush request");
+        let mut answer = Vec::new();
+        let read = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        let late = matches!(
+            read,
+            Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        );
+        assert!(!late, "the probe ran past its hang guard");
+        let outcome = outcome.recv_timeout(GUARD);
+        (
+            outcome.expect("the listener returned inside the guard"),
+            answer,
+        )
     }
 }
