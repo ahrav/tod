@@ -22,6 +22,7 @@ pub const STEP_EVERY: &str = "TOD_WHOLE_STEP_EVERY";
 pub const HANDLE_FIRST: &str = "TOD_WHOLE_HANDLE_FIRST";
 const OPS: &str = "TOD_WHOLE_FEED_OPS";
 const OPS_SPAN_MS: &str = "TOD_WHOLE_FEED_OPS_SPAN_MS";
+const OPS_FROM_MS: &str = "TOD_WHOLE_FEED_OPS_FROM_MS";
 const OPS_WORDS: &str = "TOD_WHOLE_FEED_OPS_WORDS";
 const PAUSE: &str = "TOD_WHOLE_FEED_PAUSE_MS";
 const WORK_DIR: &str = "work";
@@ -141,7 +142,10 @@ pub fn operate(root: &Path, shape: Shape, began: Instant, over: &AtomicBool) -> 
     let words: Vec<&str> = words.split(',').collect();
     let stay = span(PAUSE).unwrap_or((5_000, 20_000));
     let mut state = number("TOD_SEED").unwrap_or(0) as u64 ^ 0x0b5;
-    let mut times: Vec<u64> = (0..count).map(|_| draw(&mut state) % span_ms.max(1)).collect();
+    let from = number(OPS_FROM_MS).unwrap_or(0) as u64;
+    let mut times: Vec<u64> = (0..count)
+        .map(|_| from + draw(&mut state) % span_ms.max(1))
+        .collect();
     times.sort_unstable();
     let mut lines = Vec::new();
     let rest = |until: Duration| {
