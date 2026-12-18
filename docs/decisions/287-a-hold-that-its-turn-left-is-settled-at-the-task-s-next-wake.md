@@ -99,12 +99,13 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   next holder settles what the dead turn left before its own first reservation. The finishing step serves a
   settle that the store refused inside a run that then ends, which has no later wake.
 - **What it costs.** A waking pass makes one key read more, of the spend row, and one key read for each hold of
-  the row. A finishing step makes those and one read of the task row. A left hold of the task costs two further
-  key reads where no request entry stands and five where one does (the request entry, the three outcome entries
-  where it stands, and the spend row of the settle's plan) and one commit, for a settle whose plan meets no
-  conflict (each `Conflict` plans again, up to eight plans), and one digest for each position up to its turn's. A
-  hold whose bytes name an input entry of the task and fit no position costs 61,676 digests at each pass; a hold
-  under an entry of the task of another label costs none. The count of holds in a row is the
+  the row. A finishing step makes those and one read of the task row. A left hold of the task costs one digest for
+  each position up to its turn's and, for a settle whose plan meets no conflict (each `Conflict` plans again, up
+  to eight plans), one commit and two further key reads where no request entry of the row's scope stands, or five
+  where one does: the request entry, the three outcome entries and the spend row of the settle's plan. A position
+  with more than one outcome entry ends the pass after four further reads and no commit. A hold whose bytes name
+  an input entry of the task and fit no position costs 61,676 digests at each pass; a hold under an entry of the
+  task of another label costs none. The count of holds in a row is the
   count of turns in flight in the scope, one for each worker that runs a task of it, plus the holds that no pass
   settles (the limits below); the stored form bounds a row's body at 1 MiB, about 40,000 holds. The pass's reads
   grow with the row as each reserve and each settle already does, which rewrites the whole row.

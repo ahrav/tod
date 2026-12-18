@@ -4173,7 +4173,13 @@ mod acceptance {
         /// applies during that call before the kill.
         fn killed_turn_leg(
             seed: u64,
-            (name, applied, at, read_fails, planted): (&str, u64, u64, bool, Option<TraceLabel>),
+            (name, applied, at, read_fails, planted): (
+                &str,
+                u64,
+                u64,
+                bool,
+                Option<(TraceLabel, TraceLabel)>,
+            ),
         ) {
             let label = format!("a_killed_turns_hold_is_settled_at_its_tasks_next_wake/{name}");
             let mut draws = Stream::new(seed, &label);
@@ -4222,10 +4228,10 @@ mod acceptance {
             let rule = "the hold's id is the entry the turn stands behind";
             assert_eq!(ids, [anchor.to_bytes()], "{name}: {rule}");
             let conflict = planted.is_some() && applied >= OUTPUT_COMMIT;
-            if let Some(label) = planted {
+            if let Some((slot, label)) = planted {
                 let request = entry_at(&world, run_entry_id(run, TraceLabel::Request, at));
                 let mut entry = request.expect("the dead turn's request entry");
-                entry.id = run_entry_id(run, label, at);
+                entry.id = run_entry_id(run, slot, at);
                 entry.kind = label.kind();
                 entry.cost = Cost::from_billionths(drawn % hold);
                 world.rig.put(Record::TraceEntry(entry));
@@ -4306,7 +4312,9 @@ mod acceptance {
         #[test]
         fn a_killed_turns_hold_is_settled_at_its_tasks_next_wake() {
             let seed = tod_seed();
-            let (fault, late) = (Some(TraceLabel::Fault), Some(TraceLabel::LateOutput));
+            let fault = Some((TraceLabel::Fault, TraceLabel::Fault));
+            let late = Some((TraceLabel::LateOutput, TraceLabel::LateOutput));
+            let mislabeled = Some((TraceLabel::LateOutput, TraceLabel::Fault));
             let legs = [
                 ("kill 1", 1, 0, false, None),
                 ("kill 2", 2, 0, false, None),
@@ -4320,6 +4328,7 @@ mod acceptance {
                 ("kill 3, fault", 3, 0, false, fault),
                 ("kill 3, late output", 3, 0, false, late),
                 ("kill 4, a second outcome", 4, 0, false, fault),
+                ("kill 4, a mislabeled outcome", 4, 0, false, mislabeled),
             ];
             for leg in legs {
                 killed_turn_leg(seed, leg);
