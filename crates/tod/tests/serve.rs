@@ -3282,8 +3282,13 @@ mod sv_27_the_start_line_follows_the_settled_start {
         let out = String::from_utf8(ran.stdout).expect("UTF-8");
         let lines = out.lines().filter(|line| support::started(line).is_some());
         assert_eq!(lines.count(), 1, "the start line, once");
-        let end = format!("{}{started}\n", "\n".repeat(filled));
-        assert!(out.ends_with(&end), "the line stands behind the whole fill");
+        let body = out.strip_suffix(&format!("{started}\n"));
+        let body = body.expect("the start line ends standard output");
+        let run = body.len() - body.trim_end_matches('\n').len();
+        assert_eq!(
+            run, filled,
+            "the line ends ahead of the start line are the whole fill"
+        );
         case.finish();
     }
 }
