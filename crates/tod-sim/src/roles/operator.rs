@@ -671,6 +671,7 @@ mod tests {
         Fixture {
             ladders: ladders.to_vec(),
             links: 0,
+            filler: 0,
             ..fixture()
         }
     }

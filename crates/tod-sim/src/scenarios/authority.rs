@@ -1,3 +1,5 @@
+use tod_core::ports::record_store::PAGE_BOUND;
+
 use crate::engine::run;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::report::{Case, Oracle, Report};
@@ -56,9 +58,14 @@ pub const LINKS_PAST_ROOM: usize = 32;
 pub const I4_LINKS: &str =
     "sim::i4::a_finish_counts_one_blob_and_one_verified_result_for_each_link";
 
+pub const I4_PAGE: &str = "sim::i4::a_finish_walks_a_page_of_links_and_of_results_twice";
+
+/// `I4_PAGE` pairs `FILLER` with `LINKS` to exercise full-page reads of links and results.
+pub const FILLER: usize = PAGE_BOUND - LINKS;
+
 fn judged(
     case: &'static str,
-    links: usize,
+    links: (usize, usize),
     reviewer: Reviewer,
     seed: u64,
     oracle: Oracle,
@@ -66,7 +73,7 @@ fn judged(
     captured(case, seed, || {
         let plan = TaskPlan::new(&I6_CRASH_SHAPE, case, seed);
         let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
-        scenario.fixture.links = links;
+        (scenario.fixture.links, scenario.fixture.filler) = links;
         scenario.slots.insert(0, vec![Box::new(reviewer)]);
         run(scenario, case, seed, oracle)
     })
@@ -98,17 +105,32 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I4_RESULTS,
             invariant: 4,
-            run: |seed, oracle| judged(I4_RESULTS, LINKS, Reviewer::default(), seed, oracle),
+            run: |seed, oracle| judged(I4_RESULTS, (LINKS, 0), Reviewer::default(), seed, oracle),
         },
         Case {
             name: I4_ROOM,
             invariant: 4,
-            run: |seed, oracle| judged(I4_ROOM, LINKS_PAST_ROOM, Reviewer::default(), seed, oracle),
+            run: |seed, oracle| {
+                judged(
+                    I4_ROOM,
+                    (LINKS_PAST_ROOM, 0),
+                    Reviewer::default(),
+                    seed,
+                    oracle,
+                )
+            },
         },
         Case {
             name: I4_LINKS,
             invariant: 4,
-            run: |seed, oracle| judged(I4_LINKS, LINKS, Reviewer::on_links(), seed, oracle),
+            run: |seed, oracle| judged(I4_LINKS, (LINKS, 0), Reviewer::on_links(), seed, oracle),
+        },
+        Case {
+            name: I4_PAGE,
+            invariant: 4,
+            run: |seed, oracle| {
+                judged(I4_PAGE, (LINKS, FILLER), Reviewer::on_links(), seed, oracle)
+            },
         },
     ]
 }

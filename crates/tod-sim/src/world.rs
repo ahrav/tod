@@ -39,6 +39,10 @@ pub struct Fixture {
     /// the finding cites that blob first. Every link stands in one compartment, which the fixture's grant
     /// reads.
     pub links: usize,
+    /// Each finding also has `filler` owner links of kind `cites` and `filler` `Verified` claims, each
+    /// citing a blob of its own. In key order the `judges` links hold the first `links - 1` places and the
+    /// last place among the finding's links.
+    pub filler: usize,
 }
 
 /// `Judged` groups the compartment of the fixture's links, the two grants and one claim id for each finding.
@@ -219,18 +223,29 @@ impl World {
         }
         let judged = judges.map(|compartment| {
             let kind = LinkKind::new("judges").expect("a valid label");
+            let cites = LinkKind::new("cites").expect("a valid label");
             let statement = Statement::new("the verifier ran the copy this result cites");
             let statement = statement.expect("a valid statement");
             let mut last = Vec::new();
             for (at, &finding) in subjects.iter().enumerate() {
-                let mut links: Vec<LinkId> = (0..fixture.links)
+                let total = fixture.links + fixture.filler;
+                let mut links: Vec<LinkId> = (0..total)
                     .map(|_| checked(LinkId::mint(start, entropy.next_u128())))
                     .collect();
                 links.sort_unstable();
-                for (n, id) in links.into_iter().enumerate() {
-                    let copy = EvidenceRef::Blob(ContentHash::of(format!("{at}/{n}").as_bytes()));
+                let mut n = 0;
+                for (place, id) in links.into_iter().enumerate() {
                     let from = checked(SubjectId::mint(start, entropy.next_u128()));
                     let owner = Origin::Owner;
+                    if place + 1 >= fixture.links && place + 1 < total {
+                        let kind = cites.clone();
+                        let link =
+                            Link::new(id, from, finding, kind, owner, root, compartment, start);
+                        records.push(Record::Link(link));
+                        continue;
+                    }
+                    let copy = EvidenceRef::Blob(ContentHash::of(format!("{at}/{n}").as_bytes()));
+                    n += 1;
                     let mut link = Link::new(
                         id,
                         from,
@@ -250,9 +265,20 @@ impl World {
                     claim.state = ClaimState::Verified;
                     claim.evidence = vec![copy];
                     records.extend([Record::Link(link), Record::Claim(claim)]);
-                    if n + 1 == fixture.links {
+                    if n == fixture.links {
                         last.push(result);
                     }
+                }
+                for n in 0..fixture.filler {
+                    let id = checked(ClaimId::mint(start, entropy.next_u128()));
+                    let run = checked(RunId::mint(start, entropy.next_u128()));
+                    let said = statement.clone();
+                    let mut claim =
+                        Claim::new(id, finding, said, run, false, root, compartment, start);
+                    claim.state = ClaimState::Verified;
+                    let remark = ContentHash::of(format!("{at}/remark/{n}").as_bytes());
+                    claim.evidence = vec![EvidenceRef::Blob(remark)];
+                    records.push(Record::Claim(claim));
                 }
             }
             Judged {
@@ -616,6 +642,7 @@ pub(crate) mod testing {
             subjects: 2,
             ladders: Vec::new(),
             links: 0,
+            filler: 0,
         }
     }
 
@@ -1043,6 +1070,7 @@ mod tests {
             subjects: 0,
             ladders: Vec::new(),
             links: 0,
+            filler: 0,
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
@@ -1073,6 +1101,55 @@ mod tests {
         assert_eq!(snapshot.records().len(), TRANSACTION_BOUND + 5);
         let last = Key::Subject(world.subject(TRANSACTION_BOUND - 1));
         assert!(snapshot.records().contains_key(&last));
+    }
+
+    #[test]
+    fn a_filled_finding_holds_its_judges_links_first_and_last_and_a_claim_for_each_link() {
+        use tod_core::records::{ClaimState, Origin};
+        let mut filled = fixture();
+        (filled.links, filled.filler) = (2, TRANSACTION_BOUND - 2);
+        let world = World::new(5, START, filled);
+        let snapshot = world.snapshot();
+        let judged = world.judged().expect("a fixture with links");
+        for at in 0..world.fixture().subjects {
+            let finding = world.subject(at);
+            let links = snapshot.records().values().filter_map(|held| {
+                let Record::Link(link) = held.record() else {
+                    return None;
+                };
+                (link.to == finding).then_some(link)
+            });
+            let links: Vec<_> = links.collect();
+            assert_eq!(links.len(), TRANSACTION_BOUND);
+            assert!(links.iter().all(|link| link.origin == Origin::Owner));
+            let places = links.iter().enumerate();
+            let places = places.filter(|(_, link)| link.kind.as_str() == "judges");
+            let places: Vec<usize> = places.map(|(place, _)| place).collect();
+            assert_eq!(places, [0, TRANSACTION_BOUND - 1]);
+            let claims = snapshot.records().values().filter_map(|held| {
+                let Record::Claim(claim) = held.record() else {
+                    return None;
+                };
+                (claim.subject == finding).then_some(claim)
+            });
+            let claims: Vec<_> = claims.collect();
+            assert_eq!(claims.len(), TRANSACTION_BOUND);
+            assert!(
+                claims
+                    .iter()
+                    .all(|claim| claim.state == ClaimState::Verified)
+            );
+            let copies: Vec<_> = links
+                .iter()
+                .filter_map(|link| link.evidence.first())
+                .collect();
+            assert_eq!(copies.len(), 2);
+            let cited = claims.iter().filter_map(|claim| claim.evidence.first());
+            assert_eq!(cited.filter(|first| copies.contains(first)).count(), 2);
+            let last = links[TRANSACTION_BOUND - 1].evidence.first();
+            let result = claims.iter().find(|claim| claim.id == judged.last[at]);
+            assert_eq!(result.and_then(|claim| claim.evidence.first()), last);
+        }
     }
 
     #[test]

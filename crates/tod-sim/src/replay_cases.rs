@@ -165,6 +165,7 @@ fn base() -> Base {
         subjects: 1,
         ladders: Vec::new(),
         links: 0,
+        filler: 0,
     };
     let world = World::new(1, STORE_START, fixture);
     let id = |n| CorrelationId::mint(STORE_START, n).expect("an id");

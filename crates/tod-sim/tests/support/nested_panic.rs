@@ -73,6 +73,7 @@ pub(crate) fn nested_panic() -> Scenario {
             subjects: 1,
             ladders: Vec::new(),
             links: 0,
+            filler: 0,
         },
         arrivals: vec![],
         expected: ExpectedWork::new(vec![]),

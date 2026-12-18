@@ -13,7 +13,7 @@ use tod_sim::roles::{
     MARK_TOO_LARGE,
 };
 use tod_sim::scenarios::authority::{
-    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
+    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_PAGE, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
 };
 
 const WITNESSES: [(&str, Option<&str>); 38] = [
@@ -214,9 +214,18 @@ fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() 
 
 #[test]
 fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_back() {
+    links_case_puts_back(I4_LINKS);
+}
+
+#[test]
+fn every_dev_seed_of_the_page_case_passes_and_puts_each_blob_and_each_result_back() {
+    links_case_puts_back(I4_PAGE);
+}
+
+fn links_case_puts_back(name: &str) {
     let (mut blobs, mut unverified) = (0, 0);
     for seed in SWEEP_SEEDS {
-        let report = run_case(I4_LINKS, seed);
+        let report = run_case(name, seed);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "seed {seed}: {text}");
         let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
@@ -231,12 +240,15 @@ fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_ba
         blobs += count(FINISH_BLOBS);
         unverified += count(FINISH_UNVERIFIED);
         let cases = cases();
-        let case = cases.iter().find(|case| case.name == I4_LINKS);
+        let case = cases.iter().find(|case| case.name == name);
         let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
         assert_eq!(plain.failure, None, "seed {seed} with the oracle off");
         assert_eq!(plain.digest(), report.digest(), "seed {seed}");
     }
-    assert!(blobs >= 4 && unverified >= 2, "{blobs} and {unverified}");
+    assert!(
+        blobs >= 4 && unverified >= 2,
+        "{name}: {blobs} and {unverified}"
+    );
 }
 
 #[test]

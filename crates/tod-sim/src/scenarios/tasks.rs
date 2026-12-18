@@ -60,6 +60,7 @@ pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
             subjects: plan.findings,
             ladders: Vec::new(),
             links: 0,
+            filler: 0,
         },
         arrivals: plan.arrivals(),
         expected: plan.expected.clone(),
