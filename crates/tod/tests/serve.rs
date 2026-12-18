@@ -4588,6 +4588,138 @@ fn an_up_whose_child_writes_past_a_pipes_bound_ends_with_the_guards_failure() {
     case.finish();
 }
 
+mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tod::serve::layout::Layout;
+    use tod::serve::run::Stepper;
+    use tod::serve::wire;
+    use tod_blob_fs::{Durability, FsBlobStore};
+    use tod_core::port_error::PortError;
+    use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
+    use tod_core::ports::runner::Runner;
+    use tod_core::ports::wiring::Ports;
+    use tod_core::records::{CompartmentId, ContentHash, DeliveryId};
+
+    /// `PutByPut` exercises the default `BlobStore::put_batch`, which calls `put` once a payload.
+    struct PutByPut(Arc<FsBlobStore>);
+
+    impl BlobStore for PutByPut {
+        fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+            self.0.put(compartment, bytes)
+        }
+
+        fn get(
+            &self,
+            compartment: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, PortError> {
+            self.0.get(compartment, hash)
+        }
+    }
+
+    /// The commit hook observes only the connection adopted for `compartment`.
+    fn counted(blobs: &Path, compartment: CompartmentId) -> (Arc<FsBlobStore>, Arc<AtomicUsize>) {
+        let file = blobs.join(format!("{}.db", compartment.scope()));
+        let mut connection =
+            rusqlite::Connection::open(file).expect("the compartment's file opens");
+        let commits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&commits);
+        connection
+            .commit_hook(Some(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .expect("the commit hook");
+        let handle = Arc::new(FsBlobStore::open(blobs).expect("a second handle"));
+        handle
+            .adopt(compartment, connection)
+            .expect("the adopted connection");
+        (handle, commits)
+    }
+
+    fn chunk(name: &str) -> Vec<String> {
+        (0..30).map(|nth| format!("{name}-{nth}")).collect()
+    }
+
+    fn commits_in_one_step(
+        layout: &Layout,
+        ports: Ports,
+        runner: Arc<dyn Runner>,
+        ids: &[String],
+        commits: &AtomicUsize,
+    ) -> usize {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        support::append(layout, &ids);
+        let mut stepper = Stepper::new(ports, runner).expect("a worker");
+        let before = commits.load(Ordering::SeqCst);
+        let stepped = stepper.step();
+        let after = commits.load(Ordering::SeqCst);
+        assert!(
+            matches!(&stepped, Stepped::Paused(took) if took.stored == ids.len()),
+            "the step took in the whole chunk: {stepped:?}"
+        );
+        after - before
+    }
+
+    #[test]
+    fn a_chunk_is_one_commit_through_the_wiring_and_one_a_payload_through_the_ports_default() {
+        let case = Case::new("serve-chunk-batch");
+        let clock = StoreClock::at(START);
+        let mut wired = support::wired(&case, &clock);
+        let layout = wired.layout.clone();
+        let compartment = CompartmentId::of(support::registered(&*wired.opened.records));
+        let (handle, commits) = counted(&layout.data().join("blobs"), compartment);
+        assert_eq!(handle.durability(), Durability::Full);
+        wired.opened.blobs = Arc::clone(&handle);
+        support::pause(&layout, &clock);
+        let (host_clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let ports = wire::service_ports(&wired.opened, &wired.fixed, host_clock, entropy);
+        let mut control = ports.clone();
+        control.blob_store = Arc::new(PutByPut(handle));
+        let (through_wiring, through_default) = (chunk("wired"), chunk("default"));
+        let runner = wired.fixed.runner.clone();
+        assert_eq!(
+            commits_in_one_step(&layout, ports, runner.clone(), &through_wiring, &commits),
+            1,
+            "one commit for the chunk through the wiring's ports"
+        );
+        assert_eq!(
+            commits_in_one_step(&layout, control, runner, &through_default, &commits),
+            30,
+            "one commit a payload through the port's default batch"
+        );
+        drop(wired);
+        let stores = tod::stores::open_on(layout.data(), clock.host()).expect("the stores open");
+        let events = support::events(&stores.records);
+        assert_eq!(events.len(), 60, "{events:?}");
+        let mut hashes = BTreeSet::new();
+        for id in through_wiring.iter().chain(&through_default) {
+            let arrival = support::arrival(id);
+            let delivery = DeliveryId::new(support::source(), arrival.key().clone());
+            let found: Vec<_> = events
+                .iter()
+                .filter(|event| event.delivery_id == delivery)
+                .collect();
+            assert_eq!(found.len(), 1, "{id}: {events:?}");
+            let (hash, home) = (found[0].payload_hash, found[0].compartment);
+            assert_eq!(home, compartment, "{id}: the registered compartment");
+            assert_eq!(hash, ContentHash::of(arrival.payload()), "{id}");
+            assert!(hashes.insert(hash), "{id}: a hash of its own");
+            let bound = arrival.payload().len() as u64;
+            match stores.blobs.get_within(home, &hash, bound).expect("a read") {
+                BoundedBlob::Within(stored) => assert_eq!(stored, arrival.payload(), "{id}"),
+                answer @ (BoundedBlob::Longer(_) | BoundedBlob::Absent) => {
+                    panic!("{id}: {answer:?} within {bound} bytes under {home:?} and {hash:?}")
+                }
+            }
+        }
+        drop(stores);
+        case.finish();
+    }
+}
+
 mod the_state_directories_at_the_entry {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
