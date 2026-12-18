@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -398,8 +399,9 @@ fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {
 fn report_and_wait() {
     let mut out = io::stdout();
     let reported = out.write_all(REPORT.as_bytes()).and_then(|()| out.flush());
-    if reported.is_ok() {
-        let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    let input = io::stdin().as_fd().try_clone_to_owned().map(fs::File::from);
+    if let (Ok(()), Ok(mut input)) = (reported, input) {
+        let _ = input.read(&mut [0]);
     }
 }
 

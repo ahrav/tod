@@ -74,8 +74,12 @@ With the marker in place the holder opens the stores of the drill's world under 
 `var/tod/data`: the record store and the blob store through `stores::open_on`, with the record store on a clock
 fixed at the reading it was given, and the sink through the hooked form. Its closure prints `accepted` and one
 line end on standard output where the record it is handed is that write's `Deliver` and `Synced` alone, so the
-report stands for one send of the holder; it then reads standard input to its end, so the holder ends with its
-parent, and exits with status 3. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
+report stands for one send of the holder; it then waits on standard input with one read of one byte, so the
+holder ends with its parent, and exits with status 3. The wait ends on the end of the stream, on a byte or on a
+failed read and reads no clock: the drill sends nothing on that pipe and holds it open up to the kill, and the
+case `a_byte_on_the_holders_pipe_ends_its_wait_as_the_end_of_the_stream_does` starts the built holder on a
+world's marked run directory and reads status 3 and the report from a pipe at its end and from a pipe that holds
+two bytes, of which the holder leaves the second. The holder opens no spool and reads no source. Its ids draw from `InMemoryEntropy`
 seeded by the seed itself, where the world's draw from its complement, so the holder's worker id differs from the
 successor's; it mints its worker id before it opens the stores, and a reading past the worker id's range exits 1.
 It claims the one task of the store, requests one effect to `test` and dispatches it. A holder whose
@@ -94,5 +98,5 @@ binary whose name is removed before its start, with a planted program at the pat
 reads for that process, and reads `pass` and no start of the planted program. The drill
 starts the holder with standard input and standard output on pipes and standard error on the null device, reads
 at most the report's nine bytes, up to the first line end, kills the holder with `SIGKILL` and waits for its exit.
-The holder discards what it reads of standard input. A drill waits on the holder's line and on its exit alone:
+The holder discards the byte it reads of standard input. A drill waits on the holder's line and on its exit alone:
 it reads no wall clock and sleeps nowhere.

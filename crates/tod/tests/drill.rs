@@ -1205,6 +1205,48 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
+    /// Closing `writer` lets `rest.read_to_string` reach EOF after draining the remaining bytes.
+    #[test]
+    fn a_byte_on_the_holders_pipe_ends_its_wait_as_the_end_of_the_stream_does() {
+        use std::io::Write as _;
+        let case = Case::new("drill-holder-wait");
+        let (runs, tmp) = (dir(&case, "runs", 0o700), dir(&case, "tmp", 0o700));
+        let absent = case.root().join("absent");
+        let at = drill::world::START.as_millis().to_string();
+        for (sent, left) in [("", ""), ("xy", "y")] {
+            let left_alone = Recovery::Left;
+            let played = drill::world::play(Drill::KillAfterAccept, 0, &runs, left_alone, &absent);
+            let played = played.expect("the world builds");
+            let made = support::listing(&runs);
+            let [(run, _)] = &made[..] else {
+                panic!("{sent:?}: one run directory: {made:?}");
+            };
+            let (reader, mut writer) = std::io::pipe().expect("a pipe");
+            writer.write_all(sent.as_bytes()).expect("the pipe takes");
+            drop(writer);
+            let mut rest = reader.try_clone().expect("a second handle");
+            let mut command = Command::new(holder());
+            command
+                .arg(HOLDER)
+                .arg(runs.join(run))
+                .args([at.as_str(), "0"])
+                .env("TMPDIR", &tmp)
+                .stdin(reader);
+            let output = command.output().expect("the binary runs");
+            drop(command);
+            assert_eq!(output.status.code(), Some(3), "{sent:?}: {output:?}");
+            assert_eq!(output.stdout, kill::REPORT.as_bytes(), "{sent:?}");
+            assert_eq!(output.stderr, b"", "{sent:?}");
+            let mut unread = String::new();
+            rest.read_to_string(&mut unread).expect("the pipe reads");
+            assert_eq!(unread, left, "{sent:?}: the wait reads one byte");
+            assert!(played.world.remove(), "{sent:?}: the run's names");
+        }
+        assert_eq!(support::listing(&runs), Vec::new());
+        assert_eq!(support::listing(&tmp), Vec::new());
+        case.finish();
+    }
+
     #[test]
     fn a_holder_that_prints_a_line_without_a_write_reads_invalid() {
         let case = Case::new("drill-kill-silent");
