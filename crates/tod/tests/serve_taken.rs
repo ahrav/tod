@@ -22,12 +22,13 @@ use rusqlite::Connection;
 use tod::cli::Command;
 use tod::operator::{self, Exit};
 use tod::serve::health::{Reason, Status};
+use tod::serve::host::HostFns;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{self, Faults, Stepped, Stepper, Wait, Woke};
 use tod::serve::setup::Opened;
 use tod::serve::stop::Stop;
 use tod::serve::wire;
-use tod::serve::{Stops, Tls};
+use tod::serve::{Host, Stops, Tls};
 use tod_core::port_error::PortError;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, EventStatus, Task, TaskState};
@@ -884,6 +885,12 @@ fn full_child(spec: &str) {
 
 #[test]
 fn child() {
+    if let Ok(spec) = std::env::var(ENTRY_READ) {
+        return entry_read_child(&spec);
+    }
+    if let Ok(spec) = std::env::var(ENTRY_CLOCK) {
+        return entry_child(&spec);
+    }
     if let Ok(spec) = std::env::var(UNIT_CLOCK) {
         return unit_child(&spec);
     }
@@ -1761,14 +1768,7 @@ fn a_spool_file_that_a_file_size_limit_cuts_inside_a_page_opens_again_with_each_
 }
 
 fn unit_child(spec: &str) {
-    let root = PathBuf::from(std::env::var_os(UNIT_ROOT).expect("the unit names its root"));
-    let scratch = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root");
-    let resolved = std::fs::canonicalize(&root).expect("the unit's root resolves");
-    assert!(
-        resolved.starts_with(&scratch) && resolved != scratch,
-        "the unit's root {} is no case directory",
-        root.display()
-    );
+    let root = unit_root();
     let clock = StoreClock::at(millis(spec));
     let host = hosted(&root, &clock, support::tls(), made(&clock));
     let ended = host.end();
@@ -1801,4 +1801,446 @@ fn under_unit(case: &Case, bytes: usize, at: u64) -> (String, Vec<String>) {
         format!("the unit: {}", result.join(", ")),
         lines.map(str::to_owned).collect(),
     )
+}
+
+const ENTRY_CLOCK: &str = "TOD_TAKEN_ENTRY_CLOCK";
+const ENTRY_ROUNDS: &str = "TOD_TAKEN_ROUNDS";
+const ENTRY_FNS: &str = "TOD_TAKEN_ENTRY_FNS";
+const ENTRY_READ: &str = "TOD_TAKEN_ENTRY_READ";
+
+fn entry_read_child(spec: &str) {
+    let root = unit_root();
+    let clock = StoreClock::at(millis(spec));
+    let layout = Layout::new(&root).expect("the root resolves");
+    kill::report(&status_read(&layout, &root, &clock));
+}
+
+fn read_under(case: &Case, launch: &Launch, at: u64) -> String {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let envs = [
+        (ENTRY_READ, at.to_string()),
+        (UNIT_ROOT, case.root().display().to_string()),
+    ];
+    let words = [TEST, "--exact", "--nocapture", "--test-threads=1"];
+    let mut line = vec![exe.as_os_str()];
+    line.extend(words.iter().map(std::ffi::OsStr::new));
+    let [ended, out, _] = launched(launch, &envs, &line);
+    let told: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.strip_prefix(TOKEN))
+        .collect();
+    format!("{ended}; {}", told.join(" | "))
+}
+const PANICKED: u8 = 101;
+
+/// `Launch` stores either transient user-unit properties or `prlimit` arguments for a child process.
+#[derive(Clone, Debug)]
+enum Launch {
+    Unit(Vec<String>),
+    Process(Vec<String>),
+}
+
+impl Launch {
+    fn of(name: &str, value: usize, more: &[String]) -> Self {
+        if name.starts_with(char::is_uppercase) {
+            let mut properties = vec![format!("{name}={value}")];
+            properties.extend(more.iter().cloned());
+            Self::Unit(properties)
+        } else {
+            let mut words = vec![format!("--{name}={value}")];
+            words.extend(more.iter().cloned());
+            Self::Process(words)
+        }
+    }
+
+    fn command(&self, envs: &[(&str, String)]) -> Process {
+        match self {
+            Self::Unit(properties) => {
+                let mut command = Process::new("systemd-run");
+                command.args(["--user", "--wait", "--pipe", "--collect"]);
+                command.arg("--property=LimitCORE=0");
+                for property in properties {
+                    command.arg(format!("--property={property}"));
+                }
+                for (name, value) in envs {
+                    command.arg(format!("--setenv={name}={value}"));
+                }
+                command
+            }
+            Self::Process(words) => {
+                let sized = words.iter().any(|word| word.starts_with("--fsize"));
+                let trap = if sized { "trap '' XFSZ && " } else { "" };
+                let limit = format!(
+                    "{trap}exec prlimit {} --core=0 \"$0\" \"$@\"",
+                    words.join(" ")
+                );
+                let mut command = Process::new("sh");
+                command.args(["-c", &limit]);
+                for (name, value) in envs {
+                    command.env(name, value);
+                }
+                command
+            }
+        }
+    }
+}
+
+/// `launched` runs `words` under the limit and returns the process's end, standard output and standard error.
+/// For a unit, the end holds the result lines that `systemd-run --wait` prints.
+fn launched(launch: &Launch, envs: &[(&str, String)], words: &[&std::ffi::OsStr]) -> [String; 3] {
+    let mut command = launch.command(envs);
+    let ran = command
+        .args(words)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the limit's launcher runs");
+    let (out, err) = (
+        String::from_utf8_lossy(&ran.stdout).into_owned(),
+        String::from_utf8_lossy(&ran.stderr).into_owned(),
+    );
+    let ended = match (launch, ran.status.signal()) {
+        (Launch::Unit(_), _) => {
+            let said = |line: &&str| {
+                line.contains("Finished with result") || line.contains("terminated with")
+            };
+            let result: Vec<&str> = err.lines().filter(said).map(str::trim).collect();
+            format!("the unit: {}", result.join(", "))
+        }
+        (Launch::Process(_), Some(signal)) => format!("signal {signal}"),
+        (Launch::Process(_), None) => format!("exit {:?}", ran.status.code()),
+    };
+    [ended, out, err]
+}
+
+/// `held_now` returns the descriptor count adjusted for the one descriptor `read_dir` opens on `/proc/self/fd`,
+/// followed by the `Threads:` and `VmHWM:` values of `/proc/self/status`. `VmHWM:` is in kB.
+fn held_now() -> [Option<usize>; 3] {
+    let descriptors = std::fs::read_dir("/proc/self/fd").ok();
+    let descriptors = descriptors.map(|dir| dir.count().saturating_sub(1));
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|rest| rest.split_whitespace().next()?.parse().ok())
+    };
+    [descriptors, field("Threads:"), field("VmHWM:")]
+}
+
+fn shown(count: Option<usize>) -> String {
+    count.map_or_else(|| "unread".to_owned(), |count| count.to_string())
+}
+
+#[derive(Default)]
+struct Peak {
+    descriptors: AtomicUsize,
+    threads: AtomicUsize,
+}
+
+impl Peak {
+    fn sample(&self) {
+        let [descriptors, threads, _] = held_now();
+        self.descriptors
+            .fetch_max(descriptors.unwrap_or(0), Ordering::SeqCst);
+        self.threads
+            .fetch_max(threads.unwrap_or(0), Ordering::SeqCst);
+    }
+}
+
+fn unit_root() -> PathBuf {
+    let root = PathBuf::from(std::env::var_os(UNIT_ROOT).expect("the unit names its root"));
+    let scratch = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root");
+    let resolved = std::fs::canonicalize(&root).expect("the unit's root resolves");
+    assert!(
+        resolved.starts_with(&scratch) && resolved != scratch,
+        "the unit's root {} is no case directory",
+        root.display()
+    );
+    root
+}
+
+fn entry_child(spec: &str) {
+    let root = unit_root();
+    let clock = StoreClock::at(millis(spec));
+    let [descriptors, threads, _] = held_now();
+    kill::report(&format!(
+        "ahead: descriptors {}, threads {}",
+        shown(descriptors),
+        shown(threads)
+    ));
+    let (tally, peak) = (Arc::<Tally>::default(), Arc::<Peak>::default());
+    let (counted, sampled) = (tallied(&tally, &clock), Arc::clone(&peak));
+    let stops = support::stops(move |stop| {
+        sampled.sample();
+        counted(stop);
+    });
+    let fns = if std::env::var_os(ENTRY_FNS).is_some() {
+        support::fns()
+    } else {
+        HostFns::system()
+    };
+    let host = Host {
+        store_clock: clock.host(),
+        wait: made(&clock),
+        stops,
+        fns,
+    };
+    let status = caught(|| {
+        Ok(tod::serve::entry(
+            support::line(),
+            &root,
+            host,
+            support::tls(),
+        ))
+    });
+    let ended = match &status {
+        Ok(status) => format!("status {status}"),
+        Err(panic) => format!("status none: {panic}"),
+    };
+    let causes = tally.causes.lock().unwrap_or_else(PoisonError::into_inner);
+    let [_, _, resident] = held_now();
+    kill::report(&format!(
+        "entry: {ended}; steps {}, finished {}, ended otherwise {} {:?}; peak descriptors {}, threads {}; \
+         resident {} kB at most; clock {}",
+        tally.steps.load(Ordering::SeqCst),
+        tally.finished.load(Ordering::SeqCst),
+        tally.failed.load(Ordering::SeqCst),
+        causes.as_slice(),
+        peak.descriptors.load(Ordering::SeqCst),
+        peak.threads.load(Ordering::SeqCst),
+        shown(resident),
+        clock.now()
+    ));
+    std::process::exit(i32::from(status.unwrap_or(PANICKED)));
+}
+
+const LOUD: [&str; 5] = [
+    "panicked at",
+    "memory allocation",
+    "error while loading",
+    "fatal runtime error",
+    "failed to spawn",
+];
+
+fn entry_under(case: &Case, launch: &Launch, at: u64) -> (String, String) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut envs = vec![
+        (ENTRY_CLOCK, at.to_string()),
+        (UNIT_ROOT, case.root().display().to_string()),
+    ];
+    for name in [ENTRY_ROUNDS, ENTRY_FNS] {
+        if let Ok(value) = std::env::var(name) {
+            envs.push((name, value));
+        }
+    }
+    let words = [TEST, "--exact", "--nocapture", "--test-threads=1"];
+    let mut line = vec![exe.as_os_str()];
+    line.extend(words.iter().map(std::ffi::OsStr::new));
+    let [ended, out, err] = launched(launch, &envs, &line);
+    let told: Vec<&str> = out
+        .lines()
+        .filter_map(|line| line.strip_prefix(TOKEN))
+        .collect();
+    let loud = |line: &&str| LOUD.iter().any(|mark| line.contains(mark));
+    let loud: Vec<&str> = err.lines().filter(loud).take(2).collect();
+    (ended, format!("{} | stderr {loud:?}", told.join(" | ")))
+}
+
+fn status_under(case: &Case, launch: &Launch) -> String {
+    let layout = case.layout();
+    let line = [
+        std::ffi::OsStr::new(env!("CARGO_BIN_EXE_tod")),
+        std::ffi::OsStr::new("status"),
+        layout.data().as_os_str(),
+    ];
+    let [ended, out, err] = launched(launch, &[], &line);
+    let tasks = out.lines().filter(|line| line.starts_with("task ")).count();
+    let named = |line: &&str| line.starts_with("source=") || line.starts_with("alert ");
+    let named: Vec<&str> = out.lines().filter(named).collect();
+    let refused =
+        |line: &&str| line.starts_with("tod ") || LOUD.iter().any(|mark| line.contains(mark));
+    let refused: Vec<&str> = err.lines().filter(refused).take(2).collect();
+    format!("{ended}; {named:?}; task lines {tasks}; stderr {refused:?}")
+}
+
+fn held_run(launch: &Launch, sizes: [usize; 3], starts: usize, flow: usize) -> Vec<String> {
+    let case = Case::new("serve-taken-held");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let first = restarted(case.root(), &clock, &keys, 1);
+    let mut lines = vec![format!("the set-up: {first:?}; {}", lengths(&layout))];
+    let [count, threads, len] = sizes;
+    let mut sent = produce(&layout, "a", count, threads, len);
+    lines.push(format!("answers: {}", answers(&sent)));
+    for start in 0..starts {
+        if flow > 0 && start > 0 {
+            let prefix = format!("b{start:03}-");
+            sent.extend(produce(&layout, &prefix, flow, threads.min(flow), len));
+        }
+        clock.advance(TERM);
+        let (ended, told) = entry_under(&case, launch, clock.now());
+        let at = told.split_once("; clock ").and_then(|(_, rest)| {
+            let digits = rest.split(' ').next()?;
+            digits.parse::<u64>().ok()
+        });
+        let unread = rounds() as u64 * TERM;
+        clock.advance(at.map_or(unread, |at| at.saturating_sub(clock.now())));
+        lines.push(format!(
+            "start {start} under the limit: {ended}; {told}; health {}; {}",
+            health_line(&layout),
+            lengths(&layout)
+        ));
+    }
+    lines.push(format!(
+        "a status read under the limit: {}",
+        read_under(&case, launch, clock.now())
+    ));
+    lines.extend(lifted(&case, &clock, &keys, &sent, "lifted"));
+    lines.push(format!(
+        "tod status under the limit, at the end: {}",
+        status_under(&case, launch)
+    ));
+    case.finish();
+    lines
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_TAKEN_HELD holds the limit's name (a unit property where its first letter \
+            is upper-case, a word of prlimit otherwise), its first value, its last value and the step, the \
+            count of arrivals, the count of sender threads, the payload's length, the count of starts under \
+            the limit and the count of arrivals ahead of each later start; TOD_TAKEN_HELD_MORE holds further \
+            properties or words, TOD_TAKEN_ROUNDS the waits of a start, TOD_TAKEN_ENTRY_FNS selects the \
+            suite's host functions"]
+fn a_sweep_of_a_limit_held_across_restarts() {
+    let spec = std::env::var("TOD_TAKEN_HELD").expect("TOD_TAKEN_HELD is set");
+    let (name, rest) = spec.split_once(' ').expect("a name and eight numbers");
+    let [first, last, step, count, threads, len, starts, flow] = numbers(rest);
+    let more = std::env::var("TOD_TAKEN_HELD_MORE").unwrap_or_default();
+    let more: Vec<String> = more.split_whitespace().map(str::to_owned).collect();
+    for value in (first..=last).step_by(step) {
+        let launch = Launch::of(name, value, &more);
+        for line in held_run(&launch, [count, threads, len], starts, flow) {
+            eprintln!("taken: held: {name} {value}: {line}");
+        }
+    }
+}
+
+fn health_word(layout: &Layout) -> String {
+    let line = health_line(layout);
+    let word = line.split(' ').next().unwrap_or_default();
+    word.to_owned()
+}
+
+struct Walked {
+    limit: usize,
+    ended: String,
+    told: String,
+    health: String,
+}
+
+fn walked(case: &Case, clock: &StoreClock, first: usize, last: usize) -> Vec<Walked> {
+    let (layout, mut rows) = (case.layout(), Vec::new());
+    for limit in first..=last {
+        clock.advance(TERM);
+        let launch = Launch::of("nofile", limit, &[]);
+        let (ended, told) = entry_under(case, &launch, clock.now());
+        clock.advance(rounds() as u64 * TERM);
+        let served = ended == "exit Some(0)";
+        rows.push(Walked {
+            limit,
+            ended,
+            told,
+            health: health_word(&layout),
+        });
+        if served {
+            break;
+        }
+    }
+    rows
+}
+
+const WALK: (usize, usize) = (12, 64);
+const SIZED: &str = "--fsize=115001";
+
+#[test]
+fn a_descriptor_limit_under_the_listeners_waits_ends_a_start_with_no_unhealthy_line_and_heals_once_lifted()
+ {
+    let [count, threads, len] = LIMITED_SENDERS;
+    let case = Case::new("serve-taken-descriptors");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let first = restarted(case.root(), &clock, &keys, 1);
+    assert!(first[0].starts_with("status 0;"), "{first:?}");
+    let sent = produce(&layout, "a", count, threads, len);
+    let rows = walked(&case, &clock, WALK.0, WALK.1);
+    for row in &rows {
+        eprintln!(
+            "taken: descriptors: {} {}; {}; health {}",
+            row.limit, row.ended, row.told, row.health
+        );
+    }
+    let [.., below, floor] = rows.as_slice() else {
+        panic!("the walk holds a start below the first that serves");
+    };
+    assert_eq!(
+        floor.ended, "exit Some(0)",
+        "no start served up to {}",
+        WALK.1
+    );
+    assert!(
+        floor.told.contains(&format!("finished {count},")),
+        "{}",
+        floor.told
+    );
+    assert_eq!(below.ended, "exit Some(1)");
+    assert!(below.told.contains("entry: status 1; "), "{}", below.told);
+    assert!(!below.told.contains("; steps 0,"), "{}", below.told);
+    assert_eq!(
+        below.health, floor.health,
+        "the line of a start that serves"
+    );
+    let named = ["unhealthy/stores", "unhealthy/spool", "unhealthy/listener"];
+    let unnamed =
+        |row: &&Walked| row.ended == "exit Some(1)" && !named.contains(&row.health.as_str());
+    let unnamed: Vec<usize> = rows.iter().filter(unnamed).map(|row| row.limit).collect();
+    assert!(unnamed.len() >= 2, "{unnamed:?}");
+    assert!(rows.iter().any(|row| row.health == "starting/-"));
+    let end = lifted(&case, &clock, &keys, &sent, "lifted");
+    whole_end(&end, "lifted", count);
+    case.finish();
+
+    let senders = [64, 8, 0];
+    let at_floor = Launch::of("nofile", floor.limit, &[SIZED.to_owned()]);
+    let lines = held_run(&at_floor, senders, 1, 0);
+    eprintln!("taken: descriptors: a refused write at the floor: {lines:#?}");
+    let start = found(&lines, "start 0 under the limit: ");
+    assert!(start.contains("exit Some(1); "), "{start}");
+    assert!(start.contains("entry: status 1; steps 1,"), "{start}");
+    assert!(
+        start.contains(&format!("health {} ", floor.health)),
+        "{start}"
+    );
+    whole_end(&lines, "lifted", senders[0]);
+
+    let above = Launch::of("nofile", floor.limit + 1, &[SIZED.to_owned()]);
+    let lines = held_run(&above, senders, 1, 0);
+    eprintln!("taken: descriptors: a refused write above the floor: {lines:#?}");
+    let start = found(&lines, "start 0 under the limit: ");
+    assert!(start.contains("exit Some(1); "), "{start}");
+    assert!(start.contains("entry: status 1; steps 1,"), "{start}");
+    assert!(start.contains("health unhealthy/stores "), "{start}");
+    whole_end(&lines, "lifted", senders[0]);
+}
+
+#[test]
+#[ignore = "needs a user other than root, for whom the kernel holds the limit of processes: under \
+            `prlimit --nproc=1` no thread starts"]
+fn a_task_limit_ends_each_start_at_status_1_with_the_listeners_line_and_heals_once_lifted() {
+    let [count, ..] = LIMITED_SENDERS;
+    let lines = held_run(&Launch::of("nproc", 1, &[]), LIMITED_SENDERS, 3, 0);
+    eprintln!("taken: tasks: {lines:#?}");
+    let starts = starts_under(&lines);
+    assert_eq!(starts.len(), 3);
+    for start in starts {
+        assert!(start.contains("exit Some(1); "), "{start}");
+        assert!(start.contains("entry: status 1; steps 0,"), "{start}");
+        assert!(start.contains("health unhealthy/listener "), "{start}");
+    }
+    whole_end(&lines, "lifted", count);
 }
