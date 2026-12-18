@@ -27,6 +27,10 @@ pub(super) fn final_sync_file(log: fs::File) -> fs::File {
     }
 }
 
+fn refused_sync(_: &fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(22))
+}
+
 /// The unit tests' scratch base, found at compile time.
 const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
 
@@ -497,18 +501,13 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         let created = created(&dir, &root, durability);
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
-        let store = open(&root);
+        let mut store = open(&root);
+        store.sync_log = refused_sync;
         assert_eq!(
             store.get(at, &ContentHash::of(b"w")),
             Ok(Some(b"w".to_vec()))
         );
-        let log = crate::file::sidecar(&store.path(at), "-wal");
-        let aside = dir.made_file(dir.join("log-aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
         let put = store.put(at, b"w");
-        fs::remove_file(&log).expect("remove the link");
-        fs::rename(&aside, &log).expect("restore the log's name");
         if durability == Durability::Full {
             let error = put.expect_err("a device refuses the sync");
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
@@ -5167,24 +5166,17 @@ mod first_use {
     #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
-        let store = adopted(&peer, |connection| {
+        let mut store = adopted(&peer, |connection| {
             no_wait(connection);
             threshold(connection);
         });
-        let log = sidecar(&peer.path, "-wal");
+        store.sync_log = super::refused_sync;
         let held = log_len(&peer.path);
         let before = snapshot(&peer.path);
-        let aside = peer.dir.made_file(peer.dir.join("aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/zero", &log)
-            .expect("link the log's name to a device that reads a byte");
+        assert!(held > 0, "the log at its own name holds the peer's frames");
         let put = store.put(peer.at, B);
-        fs::remove_file(&log).expect("remove the link");
-        let left = fs::symlink_metadata(&aside)
-            .expect("read the log at its new name")
-            .len();
-        let behind = [bounded(&peer.path), bounded(&aside)];
-        fs::rename(&aside, &log).expect("restore the log's name");
+        let left = log_len(&peer.path);
+        let behind = snapshot(&peer.path);
         let error = put.expect_err("a device refuses the sync");
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         let fault = store
@@ -5241,19 +5233,13 @@ mod first_use {
         let at = compartment(88);
         let (dir, root) = super::stored("a_failed_sync_beside_an_empty_log", at, STORED);
         let path = root.join(crate::hex(at) + ".db");
-        let store = open(&root);
+        let mut store = open(&root);
+        store.sync_log = super::refused_sync;
         let mut connection = open_file(&path).expect("open the handle's connection");
         threshold(&mut connection);
         store.adopt(at, connection).expect("adopt the connection");
-        let log = sidecar(&path, "-wal");
         assert_eq!(log_len(&path), 0, "the log holds no byte");
-        let aside = dir.made_file(dir.join("aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/null", &log)
-            .expect("link the log's name to a device that reads no byte");
         let put = store.put(at, STORED);
-        fs::remove_file(&log).expect("remove the link");
-        fs::rename(&aside, &log).expect("restore the log's name");
         put.expect_err("a device refuses the sync");
         let fault = store
             .fault()
@@ -9019,18 +9005,13 @@ mod batch {
             let name = format!("a_batch_of_{stored_payloads}_behind_the_log_sync");
             let (dir, root) = stored(&name, at, b"w");
             assert_eq!(open(&root).put(at, b"x"), Ok(ContentHash::of(b"x")));
-            let store = open(&root);
+            let mut store = open(&root);
+            store.sync_log = crate::tests::refused_sync;
             assert_eq!(
                 store.get(at, &ContentHash::of(b"w")),
                 Ok(Some(b"w".to_vec()))
             );
-            let log = crate::file::sidecar(&store.path(at), "-wal");
-            let aside = dir.made_file(dir.join("log-aside"));
-            fs::rename(&log, &aside).expect("move the log's name aside");
-            std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
             let answer = store.put_batch(at, batch);
-            fs::remove_file(&log).expect("remove the link");
-            fs::rename(&aside, &log).expect("restore the log's name");
             let error = answer.expect_err("a device refuses the sync");
             assert_eq!(
                 error.kind(),

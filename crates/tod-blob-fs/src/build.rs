@@ -1,5 +1,7 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,15 +51,34 @@ impl FsBlobStore {
                 _ => Ok(()),
             }
         });
-        let removed = fs::remove_file(&private);
+        let removed = (self.remove)(&private);
         if built.is_err() {
             for suffix in ENGINE_FILES {
                 let _ = fs::remove_file(sidecar(&private, suffix));
             }
         }
         built?;
-        removed.map_err(|error| Fault::io("remove the private name", &error).usable())
+        match removed {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(Fault::io("remove the private name", &error).usable())
+            }
+            _ => Ok(()),
+        }
     }
+}
+
+/// `private` recognizes the `.new-<pid>-<counter>.db` filename pattern that `build` uses.
+pub(crate) fn private(name: &OsStr) -> bool {
+    let digits = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let numbers = name.as_bytes().strip_prefix(b".new-");
+    let numbers = numbers.and_then(|rest| rest.strip_suffix(b".db"));
+    numbers
+        .and_then(|rest| {
+            rest.iter()
+                .position(|&byte| byte == b'-')
+                .map(|at| rest.split_at(at))
+        })
+        .is_some_and(|(id, counter)| digits(id) && digits(&counter[1..]))
 }
 
 const CHECKPOINT: &str = "checkpoint the private file";

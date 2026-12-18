@@ -273,6 +273,10 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
+    /// With `Durability::Full` and `entry.synced` unset, `sync_log` syncs the log descriptor after the preceding step succeeds.
+    sync_log: fn(&File) -> std::io::Result<()>,
+    /// `remove` unlinks the private name.
+    remove: fn(&std::path::Path) -> std::io::Result<()>,
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
     root_handle: Result<File, Fault>,
@@ -314,6 +318,8 @@ impl FsBlobStore {
             root,
             durability,
             bound: file::BOUND,
+            sync_log: File::sync_all,
+            remove: |path| std::fs::remove_file(path),
             root_handle,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
