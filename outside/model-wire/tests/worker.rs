@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use model_wire::broken::{FLAWS, Sentence};
+use model_wire::broken::{FLAWS, Flaw, Sentence};
 use model_wire::compare::arm_stand_in;
 use model_wire::further::Event;
 use model_wire::rig::{self, Subject};
@@ -36,6 +36,7 @@ const EVENTS: [Event; 12] = [
     Event::Denied,
     Event::OddStop,
 ];
+const OVER: [Event; 2] = [Event::Overrun, Event::Plain];
 
 type Arm = Arc<dyn Fn(Event) + Send + Sync>;
 
@@ -126,6 +127,17 @@ struct Seen {
 }
 
 fn scenario(model: Arc<dyn ModelAccess>, arm: Arm) -> Seen {
+    let text = b"Answer in one line.\n".to_vec();
+    let policy = ModelPolicy::new(rig::model("small"), rig::rules(), text, 64);
+    scenario_of(model, arm, &EVENTS, policy)
+}
+
+fn scenario_of(
+    model: Arc<dyn ModelAccess>,
+    arm: Arm,
+    events: &'static [Event],
+    policy: ModelPolicy,
+) -> Seen {
     let (ports, source, scope) = world();
     let mut wired = ports.ports();
     wired.model_access = model;
@@ -142,15 +154,13 @@ fn scenario(model: Arc<dyn ModelAccess>, arm: Arm) -> Seen {
         });
         Box::new(Actor {
             arm: Arc::clone(&arm),
-            event: EVENTS[place % EVENTS.len()],
+            event: events[place % events.len()],
             step: 0,
             heard: Arc::clone(&notes),
         })
     }));
     let page = PageLimit::new(8).expect("a page of 8 rows");
     let limits = RunLimits::new(300, 5_000, page);
-    let text = b"Answer in one line.\n".to_vec();
-    let policy = ModelPolicy::new(rig::model("small"), rig::rules(), text, 64);
     let worker = Worker::new(wired, Arc::new(runner), vec![source], limits).expect("a worker");
     let mut worker = worker.with_model(policy, Cost::from_billionths(0));
     let (mut now, mut idle) = (START, 0);
@@ -247,6 +257,34 @@ fn the_worker_over_the_wire_adapter_and_the_stand_in() {
     let requests = subject.provider.requests().len();
     println!("the wire adapter\tthe provider billed {billed} for {requests} requests");
     assert!(billed <= ours.settled);
+}
+
+#[test]
+fn the_worker_under_a_bill_above_the_quote() {
+    let subjects = [
+        ("the wire adapter", rig::sound()),
+        (
+            "PassesABillAboveTheQuote",
+            rig::broken(Flaw::PassesABillAboveTheQuote),
+        ),
+    ];
+    for (name, subject) in subjects {
+        let provider = subject.provider.clone();
+        let arm: Arm = Arc::new(move |event| rig::arm(&provider, event));
+        let text = b"Answer in one line.\n".to_vec();
+        let policy = ModelPolicy::new(rig::model("large"), rig::rules(), text, 8);
+        let seen = scenario_of(subject.model.clone(), arm, &OVER, policy);
+        for (run, event) in seen.runs.iter().zip(OVER.iter().cycle()) {
+            println!("{name}\t{event:?}\t{run}");
+        }
+        println!("{name}\theard {:?}", seen.heard);
+        let billed: u64 = subject.provider.billed().iter().sum();
+        let requests = subject.provider.requests().len();
+        println!(
+            "{name}\ttasks {:?}, settled {}, billed {billed} for {requests} requests",
+            seen.tasks, seen.settled
+        );
+    }
 }
 
 #[test]

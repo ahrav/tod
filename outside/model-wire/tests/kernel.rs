@@ -26,6 +26,7 @@ struct Holds {
     inner: Arc<dyn ModelAccess>,
     last: Mutex<Cost>,
     counts: Mutex<(u64, u64)>,
+    over: Mutex<Option<bool>>,
 }
 
 impl ModelAccess for Holds {
@@ -49,6 +50,8 @@ impl ModelAccess for Holds {
             let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
             counts.0 += answer.usage.input;
             counts.1 += answer.usage.cached;
+            let quote = *self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            *self.over.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer.cost > quote);
         }
         answer
     }
@@ -91,6 +94,7 @@ fn handle(memory: InMemoryPorts, model: Arc<dyn ModelAccess>, scope: ScopeId, n:
         inner: model,
         last: Mutex::new(Cost::from_billionths(0)),
         counts: Mutex::default(),
+        over: Mutex::default(),
     });
     let mut ports = memory.ports();
     ports.model_access = holds.clone();
@@ -126,6 +130,10 @@ struct Figures {
     above: usize,
     settled: u64,
     holds_left: usize,
+    answered: usize,
+    over: usize,
+    over_as_output: usize,
+    over_as_fault: usize,
 }
 
 impl World {
@@ -175,6 +183,19 @@ impl World {
             .iter()
             .filter_map(|&label| self.entry(label))
             .collect();
+        let over = self
+            .holds
+            .over
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if over == Some(true) {
+            sum.over += 1;
+            let stands = |word: &str| entries.iter().any(|entry| entry.contains(word));
+            sum.over_as_output += usize::from(stands("output"));
+            sum.over_as_fault += usize::from(stands("fault"));
+        }
+        sum.answered += usize::from(text.starts_with("Answered"));
         let amount = charge.map_or(0, Cost::billionths);
         let entry = entries
             .join(", ")
@@ -318,12 +339,22 @@ fn capped(subject: &Subject, event: Event, policy: &ModelPolicy) -> (usize, Stri
     let mut world = world(subject.model.clone(), CAP);
     let mut sum = Figures::default();
     let mut end = "200 turns".to_owned();
+    let mut stop = String::new();
     for _ in 0..200 {
         rig::arm(&subject.provider, event);
         let row = world.turn(event, policy, NO_LIMIT, &mut sum);
         if row.charge == "no charge" {
             end = row.outcome;
             break;
+        }
+        if stop.is_empty() && row.outcome == "Faulted Stop" {
+            let mut so_far = Figures::default();
+            world.close(&mut so_far);
+            let billed: u64 = subject.provider.billed().iter().sum();
+            stop = format!(
+                "; told to stop at turn {} with {} settled and {billed} billed",
+                sum.turns, so_far.settled
+            );
         }
     }
     world.close(&mut sum);
@@ -333,7 +364,7 @@ fn capped(subject: &Subject, event: Event, policy: &ModelPolicy) -> (usize, Stri
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let end = format!(
-        "{end}; {} input tokens, {} of them cached",
+        "{end}{stop}; {} input tokens, {} of them cached",
         counts.0, counts.1
     );
     let billed = subject.provider.billed().iter().sum();
@@ -448,14 +479,18 @@ fn the_kernel_over_each_variant() {
     let line = |name: &str, run: &Run| {
         let sum = &run.sum;
         format!(
-            "{name}\tsettled {}\tbilled {}\theld {}\tabove the hold {}\tholds left {}\trequests {}\tof them with another instruction text {}",
+            "{name}\tsettled {}\tbilled {}\theld {}\tabove the hold {}\tholds left {}\trequests {}\tof them with another instruction text {}\tanswered {}\tanswers above their quote {}\tof them stored as an output {}\tas a fault {}",
             sum.settled,
             run.billed,
             sum.held,
             sum.above,
             sum.holds_left,
             run.requests,
-            run.other_roles
+            run.other_roles,
+            sum.answered,
+            sum.over,
+            sum.over_as_output,
+            sum.over_as_fault
         )
     };
     println!("{}", line("the wire adapter", &base));
@@ -466,7 +501,11 @@ fn the_kernel_over_each_variant() {
         let rows = [&plain, &overrun].map(|(event, policy)| {
             let (turns, end, sum, billed) = capped(&make(), *event, policy);
             let settled = sum.settled;
-            format!("{event:?}: {turns} turns, then {end}; settled {settled}, billed {billed}")
+            let past = settled.saturating_sub(CAP);
+            let (answered, over, kept) = (sum.answered, sum.over, sum.over_as_output);
+            format!(
+                "{event:?}: {turns} turns, then {end}; settled {settled}, {past} past the cap, billed {billed}; {answered} answered, {over} answers above their quote, {kept} of them stored as an output"
+            )
         });
         rows.join(" | ")
     };
