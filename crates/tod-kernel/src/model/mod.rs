@@ -1062,7 +1062,7 @@ mod tests {
         let store = &kernel.ports.record_store;
         let run = RunId::mint(at, 6).unwrap();
         let context = TraceContext::new(id, run, Cost::from_billionths(0), scope, home);
-        let last = MOST_PARTS as u64;
+        let last = 61_676;
         let [reached, past] = [last - 1, last].map(|input| {
             let anchor = run_entry_id(run, TraceLabel::Input, input);
             kernel
