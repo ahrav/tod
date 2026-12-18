@@ -263,6 +263,25 @@ impl Read for Body<'_> {
 
 type Hold = Arc<Mutex<Option<Receiver<()>>>>;
 
+struct Upload {
+    left: usize,
+    fails_at: Option<usize>,
+}
+
+impl Read for Upload {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.fails_at == Some(self.left) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let taken = buf.len().min(self.left).min(4096);
+        self.left -= taken;
+        Ok(taken)
+    }
+}
+
+type Script = Arc<Mutex<Option<Upload>>>;
+type Scripted = (Upload, tod_listener_https::Code, Vec<u8>);
+
 struct Served {
     serving: Option<Serving>,
     address: SocketAddr,
@@ -277,6 +296,8 @@ struct Served {
     hold: Hold,
     reads: Receiver<(u64, u64)>,
     settled: Arc<AtomicBool>,
+    script: Script,
+    uploads: Receiver<Scripted>,
 }
 
 impl Served {
@@ -329,11 +350,25 @@ impl Served {
         let hold: Hold = Arc::default();
         let (read, reads) = mpsc::channel();
         let (held, read) = (Arc::clone(&hold), Mutex::new(read));
+        let script: Script = Arc::default();
+        let (upload, uploads) = mpsc::channel();
+        let (given, upload) = (Arc::clone(&script), Mutex::new(upload));
         let handler: Handler = Box::new(move |admission, body| {
             let gate = held.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(gate) = gate {
                 gate.recv_timeout(support::DEADLINE)
                     .expect("the case releases the request");
+            }
+            let scripted = given.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mut scripted) = scripted {
+                let answer = inner(admission, &mut scripted);
+                let _ = std::io::copy(body, &mut std::io::sink());
+                let kept = (scripted, answer.code, answer.body.clone());
+                let _ = upload
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(kept);
+                return answer;
             }
             let mut counted = Body { body, read: 0 };
             let answer = inner(admission, &mut counted);
@@ -357,6 +392,8 @@ impl Served {
             hold,
             reads,
             settled,
+            script,
+            uploads,
         }
     }
 
@@ -368,6 +405,13 @@ impl Served {
     fn handled(&self) -> (u64, u64) {
         let handled = self.reads.recv_timeout(support::DEADLINE);
         handled.expect("the handler answers within the hang guard")
+    }
+
+    fn scripted(&self, upload: Upload, request: &[u8]) -> (Vec<u8>, Scripted) {
+        *self.script.lock().unwrap_or_else(PoisonError::into_inner) = Some(upload);
+        let answer = self.exchange(request);
+        let scripted = self.uploads.recv_timeout(support::DEADLINE);
+        (answer, scripted.expect("the handler read the upload"))
     }
 
     fn close(mut self) {
@@ -885,6 +929,34 @@ mod ep_3_intake_durable_before_202 {
     }
 
     #[test]
+    fn a_dead_producer_handle_answers_503_with_0_bytes_and_leaves_the_last_position() {
+        let case = Case::new("ep-3-dead-on-entry");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let layout = case.layout();
+        let served = Served::new(&case, &clock, quiet());
+        let producer = Arc::clone(&served.producer);
+        let connection = orphan(&layout);
+        let source = support::source();
+        assert!(producer.last(&source).is_err(), "the read meets the damage");
+        assert!(
+            producer.is_dead(),
+            "the damage leaves the producer handle dead"
+        );
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let before = last(&layout);
+        let answer = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
+        assert_eq!(answer, support::UNAVAILABLE, "the exact 503");
+        assert_eq!(last(&layout), before, "nothing appended");
+        drop(producer);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
     fn an_admitted_post_larger_than_the_sockets_buffer_reads_the_endpoints_status_line() {
         let case = Case::new("ep-3-large");
         let clock = StoreClock::at(START);
@@ -957,6 +1029,29 @@ mod ep_3_intake_durable_before_202 {
         assert_eq!(read.arrivals().len(), 1, "one append");
         assert_eq!(read.arrivals()[0].payload(), body.as_slice());
         drop(records);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_read_that_fails_ends_the_reading_and_the_handler_answers_the_empty_503() {
+        use tod_listener_https::Code;
+        let case = Case::new("ep-3-failing-read");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let upload = Upload {
+            left: 8192,
+            fails_at: Some(4096),
+        };
+        let request = post("/v1/intake", &[b'x'; 8192]);
+        let (sent, (failing, code, body)) = served.scripted(upload, &request);
+        assert_eq!(failing.left, 4096, "a read that fails ends the reading");
+        assert_eq!((code, body), (Code::Unavailable, Vec::new()));
+        assert_eq!(
+            sent,
+            support::UNAVAILABLE,
+            "the handler's answer on the wire"
+        );
         served.close();
         case.finish();
     }
@@ -1433,6 +1528,18 @@ mod ep_13_reports_complete_lines {
         assert_eq!(body, expected, "the line byte for byte");
         let entry: serde_json::Value = serde_json::from_slice(&line).expect("the line's object");
         assert_eq!(reports(&served)["reports"], serde_json::json!([entry]));
+        let mut tail = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&sink)
+            .expect("the sink");
+        tail.write_all(br#"{"key":"torn"#).expect("a torn tail");
+        assert_eq!(
+            support::parts(&served.exchange(&get("/v1/reports"))).2,
+            expected,
+            "the torn tail"
+        );
+        tail.set_len(line.len() as u64).expect("the tail goes");
+        drop(tail);
         let mut torn = std::fs::OpenOptions::new()
             .append(true)
             .open(&sink)
@@ -1618,6 +1725,26 @@ mod ep_11_health_is_the_last_pass {
         let posted = served.exchange(&get("/v1/health"));
         assert_eq!(support::parts(&posted).2, &*served.board.shown.bytes());
         assert_eq!(served.calls.count(), calls, "no store call of the handler");
+        let figures = tod::serve::health::Figures {
+            at_ms: Some(START + 11),
+            paused: Some(true),
+            leases_held: 1,
+            state: "busy",
+            accepted: Some(11),
+            pending: Some(7),
+            oldest_pending_age_ms: Some(5),
+            refused_direct: 3,
+            refused_verified: 2,
+        };
+        let document = served.health.document(&figures);
+        let shown = document.bytes().to_vec();
+        assert_ne!(shown, support::parts(&posted).2, "the case's own figures");
+        served.board.shown.show(document);
+        for _ in 0..2 {
+            let answer = served.exchange(&get("/v1/health"));
+            assert_eq!(support::parts(&answer).2, shown, "the slot's bytes");
+        }
+        assert_eq!(served.calls.count(), calls, "no store call");
         served.close();
         case.finish();
     }
@@ -1683,6 +1810,12 @@ mod ep_11_health_is_the_last_pass {
         support::resume(&layout, &clock);
         let direct = support::client(&keys, false);
         assert!(support::refused(&up.exchange(&direct, &get("/v1/health"))));
+        up.pass();
+        let counted = health(&up, &client);
+        assert_eq!(
+            counted["gate"],
+            serde_json::json!({"refused_direct": 1, "refused_verified": 0})
+        );
         let unnamed = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
         for _ in 0..2 {
             assert!(support::refused(&up.exchange(&client, unnamed)));
@@ -1767,6 +1900,61 @@ mod ep_11_health_is_the_last_pass {
             serde_json::json!({"refused_direct": 0, "refused_verified": 0})
         );
         assert_eq!(again.finish().status.code(), Some(0));
+        case.finish();
+    }
+
+    #[test]
+    fn a_process_exits_0_behind_eight_posts_a_pause_and_a_resume() {
+        let case = Case::new("ep-11-exit");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "up", &stand_in);
+        for id in ["a", "b", "a", "c", "b"] {
+            assert_eq!(
+                up.exchange(&client, &post("/v1/intake", &event("mail", id, "x"))),
+                ACCEPTED
+            );
+        }
+        up.idle();
+        let records = support::open_records(&layout, &clock);
+        support::pause(&layout, &clock);
+        support::resume(&layout, &clock);
+        let direct = support::client(&keys, false);
+        assert!(support::refused(&up.exchange(&direct, &get("/v1/health"))));
+        up.pass();
+        let answer = up.exchange(&client, &operator("pause", None));
+        assert_eq!(status_line(&answer), "HTTP/1.1 200 OK");
+        up.pass();
+        assert_eq!(
+            figures(&health(&up, &client)),
+            (5, 0, "paused".into(), true)
+        );
+        for id in ["d", "e", "d"] {
+            assert_eq!(
+                up.exchange(&client, &post("/v1/intake", &event("mail", id, "x"))),
+                ACCEPTED
+            );
+        }
+        up.idle();
+        up.send("advance 7");
+        up.pass();
+        assert_eq!(
+            figures(&health(&up, &client)),
+            (8, 2, "paused".into(), true),
+            "held behind a take-in"
+        );
+        let answer = up.exchange(&client, &operator("resume", None));
+        assert_eq!(status_line(&answer), "HTTP/1.1 200 OK");
+        up.pass();
+        support::ended(&records, 5);
+        assert_eq!(
+            figures(&health(&up, &client)),
+            (8, 0, "quiet".into(), false)
+        );
+        drop(records);
+        assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
 }
