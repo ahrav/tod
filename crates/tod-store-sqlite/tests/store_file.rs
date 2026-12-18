@@ -616,7 +616,6 @@ fn the_earlier_reason_wins_when_two_hold() {
 #[test]
 fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::FileTypeExt;
 
     let parent = fresh("paths");
     let base_dir = parent.join("base");
@@ -688,8 +687,11 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     let through = format!("/proc/self/fd/{}/{FILE_NAME}-shm", held.as_raw_fd());
     let listener = std::os::unix::net::UnixListener::bind(through)
         .expect("a socket at the shared-memory file");
-    let entry = fs::symlink_metadata(&index).expect("read the index's entry");
-    assert!(entry.file_type().is_socket(), "a socket at the index");
+    assert_eq!(
+        entry(&index),
+        Entry::Other(0o140_000),
+        "a socket at the index"
+    );
     let journal_link = parent.join("journal_link");
     owner_store(&journal_link, &base);
     std::os::unix::fs::symlink(

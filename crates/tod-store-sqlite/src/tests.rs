@@ -2160,14 +2160,13 @@ mod adapter {
     fn an_ignored_begin_or_commit_returns_with_the_handle_in_autocommit() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 
-        let begin: fn(&TransactionOperation) -> bool =
-            |operation| matches!(operation, TransactionOperation::Begin);
-        let commit: fn(&TransactionOperation) -> bool =
-            |operation| matches!(operation, TransactionOperation::Unknown);
-        for (target, phase) in [(begin, Phase::Begin), (commit, Phase::Commit)] {
+        for (ignored, phase) in [
+            (TransactionOperation::Begin, Phase::Begin),
+            (TransactionOperation::Unknown, Phase::Commit),
+        ] {
             let (dir, store) = store_with("ignored-boundary", subject(1));
             let hook = move |context: AuthContext<'_>| match context.action {
-                AuthAction::Transaction { operation } if target(&operation) => {
+                AuthAction::Transaction { operation } if operation == ignored => {
                     Authorization::Ignore
                 }
                 _ => Authorization::Allow,
