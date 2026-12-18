@@ -33,12 +33,12 @@ its job there.
 
 | What the rule finds | What it does |
 |---|---|
-| such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, the instance's limit lies after the store's clock, read behind the blob read, and the task does not read `Cancelled` at a read ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
+| such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, at most `MAX_FRAME_BODY_LEN` bytes long, the instance's limit lies after the store's clock, read behind the blob read, and the task does not read `Cancelled` at a read ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
 | such an instance stands at or past its limit by the store's clock, or the blob store holds no command | nothing: no submit, and the wait stays `Open` for the timeout at its deadline |
 | the task holds no instance whose limit is the wait's deadline, the search finds no pending completion of the wait and, in the walk, the same take-in deferred no completion of it | the wait is cancelled; nothing is submitted |
 | the task holds no such instance, and the search finds a pending completion of the wait or, in the walk, the same take-in deferred one | nothing: the take-in settles the wait with that completion |
 | a read of the instances, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
-| the command's read answers bytes whose `ContentHash::of` differs from the call note's hash | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
+| the command's read answers bytes whose `ContentHash::of` differs from the call note's hash, or answers that the stored blob is longer than `MAX_FRAME_BODY_LEN` bytes | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
 
 - The third row reads no command: a call whose task holds no instance of the wait's limit is cancelled whatever the
   blob store holds, and the second row's clause on a blob store that holds no command is for a call whose instance
@@ -49,6 +49,16 @@ its job there.
 - The repeat hashes the bytes it read before it submits them: the in-memory blob store hashes at a put alone, and
   `run_tool`'s first submit sends the request's own bytes with no read, so the repeat is the one submit that rests
   on a read.
+- The repeat reads the command through the blob store's bounded read, `BlobStore::get_within`, and its bound is
+  the bound of one runner frame's body, the core's `tod_core::run::MAX_FRAME_BODY_LEN`, since a command reaches
+  the kernel in one frame of the runner. The port answers a blob longer than the bound with its stored length
+  before it copies a byte. That answer joins the table's last row, beside the bytes of another hash: the rule
+  returns `Unavailable`, submits nothing, cancels nothing, makes no read of the whole blob and no second read
+  under a wider bound. The walk passes such a call as it passes each call whose serve fails, and a waking pass
+  that meets it ends `NotStarted` (limit 11). `run_tool` stores a command with no size check of its own and makes
+  its first submit from the request's bytes. The relay hands it a command that arrived in one frame, which lies
+  inside the bound. A command past the bound is one that another caller of `run_tool` stored, or a longer blob
+  that an outside writer left under the note's hash: the first is dispatched once and is never submitted again.
 - The repeat keeps the stored id and the stored command, and names the task's instance of the wait's limit. The
   sandbox accepts an id once across instances, so a repeat starts no second job, and a job that an earlier submit
   started answers `Duplicate`. That holds where every worker submits and probes through one sandbox authority with
@@ -181,7 +191,8 @@ pause no further call of the walk. A walk makes one page read of the due index f
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
 parked tool call whose note stands in its wait's compartment and cites it alone one probe of the sandbox. A call that reads `Gone`
 costs one point read of its wait and one read of the instances. Where an instance of its limit stands it then costs
-one blob read, where the blob store holds the command one clock read, where the limit lies after the clock one
+one blob read within the bound of one frame's body, where the blob store holds the command within that bound and
+its bytes hash to the note's command one clock read, where the limit lies after the clock one
 point read of the task, and where the task does not read `Cancelled` one submit. Where none stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
 two point reads and one commit; a plan of the cancel that judges again costs one read of the instances and one
 search more. Walks start at least one period apart and read one page a take-in, so each worker
@@ -300,7 +311,9 @@ with no job in the states of limits 1, 2, 4 and 5 below.
     run started and read the job `Gone`. Each such wake's claim counts toward the restart bound, since no step
     commits between the grants: after `RESTART_BOUND` grants `claim` answers `RestartBound`, as for a task whose
     wakes end `NotStarted` by any other cause, and the task then stands at the bound as
-    `215-claim-refuses-a-task-at-the-restart-bound.md` states.
+    `215-claim-refuses-a-task-at-the-restart-bound.md` states. The same holds, beside an instance of the wait's
+    limit, while the read of a gone call's command answers bytes of another hash or a blob longer than the bound
+    of one frame's body: each waking pass ends `NotStarted` until the wait leaves `Open`.
 12. The kernel still releases no instance, and a call made again behind a cancel provisions anew where `held` lists
     none.
 
@@ -391,3 +404,13 @@ other's wait; a failed read of the row serves nothing in its take-in; a pause th
 keeps its cursor, and the walk goes on at its second page behind the resume; and a take-in in which no walk is due
 reads no scope row. The landed case `acceptance::p8::a_pause_changes_no_other_verb` keeps its table: it reads the
 scope rows around each kernel verb and steps no take-in, so the walk's read stands outside it.
+`stored_command_past_the_frame_bound_is_refused_by_its_length_alone` holds the bounded read of the command, which
+the decision panel asked behind review round 1 and which rests on the bounded read of ticket 313. A stored command
+one byte past the bound ends two waking passes `NotStarted`, each with one read within the bound that answers the
+stored length. In a walk it is passed beside a parked call whose command is exactly the bound long, which is read
+within the bound and repeated. No pass calls the blob store's whole read, submits the command past the bound or
+puts its wait.
+
+**The mutation run's timeouts.** In the mutation run over the kernel's crate, two mutants of the loop end of
+`Kernel::walk` (`crates/tod-kernel/src/tasks/wake.rs`, `<` read as `==` and as `>`) end by the run's time bound
+and stand as timeouts, as the loop ends named in the mutation entries of tickets 70, 81, 190 and 215 do.

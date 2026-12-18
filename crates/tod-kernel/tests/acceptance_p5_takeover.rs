@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::compute::{Compute, InMemoryCompute, Instance, LiveInstance};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::{
@@ -107,6 +107,8 @@ impl World {
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
             other_get: Mutex::new(None),
+            gets: Mutex::new(Vec::new()),
+            withins: Mutex::new(Vec::new()),
         });
         ports.blob_store = puts.clone();
         let runner = Arc::new(InMemoryRunner::default());
@@ -186,6 +188,8 @@ impl World {
             miss_get: AtomicBool::new(false),
             before_get: Mutex::new(None),
             other_get: Mutex::new(None),
+            gets: Mutex::new(Vec::new()),
+            withins: Mutex::new(Vec::new()),
         });
         ports.blob_store = puts.clone();
         let id = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
@@ -330,13 +334,53 @@ struct PutLog {
     inner: Arc<dyn BlobStore>,
     puts: Mutex<Vec<Vec<u8>>>,
     fail_get: AtomicBool,
-    /// `fail_get` takes precedence and leaves `miss_get` armed. The next `get` that reaches `miss_get` consumes
-    /// the flag and returns `Ok(None)`.
+    /// `fail_get` takes precedence and leaves `miss_get` armed. The next `get` or `get_within` that reaches
+    /// `miss_get` consumes the flag and answers that the store holds no blob.
     miss_get: AtomicBool,
-    /// The armed hook runs once, at the start of the next `get`.
+    /// The next `get` or `get_within` runs the hook once before checking armed answers. `get` records its hash
+    /// first.
     before_get: Mutex<Option<Hook>>,
-    /// The armed bytes answer the next `get` that reaches them, whatever its hash.
+    /// The armed bytes answer the next `get` or `get_within` that reaches them, whatever its hash and bound.
     other_get: Mutex<Option<Vec<u8>>>,
+    /// `gets` includes calls that return `Err`.
+    gets: Mutex<Vec<ContentHash>>,
+    /// `withins` records the hash, bound, and `Bounded` summary for each `get_within` call that returns `Ok`.
+    withins: Mutex<Vec<(ContentHash, u64, Bounded)>>,
+}
+
+/// `Within` records the returned byte count; `Longer` records the stored length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bounded {
+    Absent,
+    Within(usize),
+    Longer(u64),
+}
+
+impl PutLog {
+    /// `armed` runs the armed hook and consumes the first armed answer: the failure, the miss as `Some(None)`
+    /// or the other bytes. `Ok(None)` tells the caller to read from `inner`.
+    fn armed(&self) -> Result<Option<Option<Vec<u8>>>, PortError> {
+        let hook = locked(&self.before_get).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        if self.fail_get.swap(false, Ordering::SeqCst) {
+            let kind = PortErrorKind::Unavailable;
+            return Err(PortError::new(kind, "an armed failure of get"));
+        }
+        if self.miss_get.swap(false, Ordering::SeqCst) {
+            return Ok(Some(None));
+        }
+        Ok(locked(&self.other_get).take().map(Some))
+    }
+
+    fn gets(&self) -> Vec<ContentHash> {
+        locked(&self.gets).clone()
+    }
+
+    fn withins(&self) -> Vec<(ContentHash, u64, Bounded)> {
+        locked(&self.withins).clone()
+    }
 }
 
 impl BlobStore for PutLog {
@@ -350,21 +394,31 @@ impl BlobStore for PutLog {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let hook = locked(&self.before_get).take();
-        if let Some(hook) = hook {
-            hook();
-        }
-        if self.fail_get.swap(false, Ordering::SeqCst) {
-            let kind = PortErrorKind::Unavailable;
-            return Err(PortError::new(kind, "an armed failure of get"));
-        }
-        if self.miss_get.swap(false, Ordering::SeqCst) {
-            return Ok(None);
-        }
-        if let Some(other) = locked(&self.other_get).take() {
-            return Ok(Some(other));
+        locked(&self.gets).push(*hash);
+        if let Some(armed) = self.armed()? {
+            return Ok(armed);
         }
         self.inner.get(compartment, hash)
+    }
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        let answer = match self.armed()? {
+            Some(None) => BoundedBlob::Absent,
+            Some(Some(other)) => BoundedBlob::Within(other),
+            None => self.inner.get_within(compartment, hash, bound)?,
+        };
+        let kept = match &answer {
+            BoundedBlob::Absent => Bounded::Absent,
+            BoundedBlob::Within(bytes) => Bounded::Within(bytes.len()),
+            BoundedBlob::Longer(len) => Bounded::Longer(*len),
+        };
+        locked(&self.withins).push((*hash, bound, kept));
+        Ok(answer)
     }
 }
 
@@ -7394,6 +7448,100 @@ mod acceptance {
             assert_eq!(
                 probed.sent(),
                 [(submits[0].instance, job, input.input.clone())]
+            );
+        }
+
+        #[test]
+        fn stored_command_past_the_frame_bound_is_refused_by_its_length_alone() {
+            let seed = tod_seed();
+            let name = "stored_command_past_the_frame_bound_is_refused_by_its_length_alone";
+            let mut draws = Stream::new(seed, name);
+            let mut sized = |len: usize| {
+                let mut command = tool_input(&mut draws).input;
+                command.resize(len, draws.draw() as u8);
+                ToolRequest::new(command)
+            };
+            let (full, long) = (sized(MAX_FRAME_BODY_LEN), sized(MAX_FRAME_BODY_LEN + 1));
+            let cap = MAX_FRAME_BODY_LEN as u64;
+            let (long_hash, full_hash) =
+                (ContentHash::of(&long.input), ContentHash::of(&full.input));
+            let past = (long_hash, cap, Bounded::Longer(cap + 1));
+            let at = (full_hash, cap, Bounded::Within(MAX_FRAME_BODY_LEN));
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &long, None);
+            let (task, job) = (stored.task, stored.job);
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let commits = applied(&fresh);
+            for wake in 1..=2 {
+                assert_eq!(fresh.did(), PassKind::Claimed);
+                assert_eq!(
+                    fresh.did(),
+                    PassKind::Ended(EndCause::NotStarted),
+                    "wake {wake}: a stored command one byte past the frame's body bound ends the wake"
+                );
+                assert_eq!(
+                    fresh.puts.withins(),
+                    vec![past; wake],
+                    "wake {wake}: one read within the frame's body bound, which answers the stored \
+                     length and no byte"
+                );
+                world.at(world.expiry(task) + 1);
+            }
+            assert_eq!(fresh.puts.gets(), [], "the waking pass reads no blob whole");
+            assert!(probed.sent().is_empty(), "no submit of the command");
+            assert_eq!(world.submitted().len(), 1, "no submit");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open, "no cancel");
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no commit puts the wait"
+            );
+            assert!(fresh.runner.runs().is_empty(), "no run");
+            assert!(checkpoint_jobs(&world, task).is_empty(), "no checkpoint");
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (parked, refused, _) = parked_call(&world, "past the bound", &long, true);
+            world.at(START + 1);
+            let (_, served, _) = parked_call(&world, "at the bound", &full, true);
+            assert!(world.rig.wait(refused).deadline < world.rig.wait(served).deadline);
+            let submits = world.submitted();
+            let [_, lost] = &submits[..] else {
+                panic!("each call made one submit: {submits:?}");
+            };
+            assert_eq!(lost.correlation, served);
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [refused, served].map(|job| (ResourceHandle::Job(job), Presence::Gone)),
+                "the walk probes both parked calls"
+            );
+            assert_eq!(
+                walker.puts.withins(),
+                [past, at],
+                "one read within the bound for each call: the stored length and no byte past the \
+                 bound, the whole command at it"
+            );
+            assert_eq!(walker.puts.gets(), [], "the walk reads no blob whole");
+            let hashed = |(instance, job, command): (Instance, CorrelationId, Vec<u8>)| {
+                (instance, job, ContentHash::of(&command))
+            };
+            assert_eq!(
+                probed.sent().into_iter().map(hashed).collect::<Vec<_>>(),
+                [(lost.instance, served, full_hash)],
+                "the walk passes the command past the bound and repeats the one at the bound"
+            );
+            assert_eq!(world.rig.wait(refused).state, WaitState::Open, "no cancel");
+            assert_eq!(world.rig.task(parked).0.state, TaskState::Waiting);
+            assert!(
+                putting(&commits, &Key::Wait(refused)).is_empty(),
+                "no commit puts the wait"
             );
         }
     }

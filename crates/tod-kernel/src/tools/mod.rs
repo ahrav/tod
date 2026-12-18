@@ -1,5 +1,6 @@
 use tod_core::machines;
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
@@ -7,6 +8,7 @@ use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId,
     TaskState, Timestamp, Trigger, Wait, WaitState,
 };
+use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
     CallKind, JobOutput, JobReport, Lease, QUESTION_TERM_MS, Question, SANDBOX_TERM_MS,
     ToolRequest, call_note_id,
@@ -260,13 +262,14 @@ impl Kernel {
             }
             return Ok(());
         };
-        let stored = self.ports.blob_store.get(wait.compartment, &report.command);
-        let Some(bytes) = stored.map_err(unavailable)? else {
-            return Ok(());
+        let cap = MAX_FRAME_BODY_LEN as u64;
+        let blobs = &self.ports.blob_store;
+        let stored = blobs.get_within(wait.compartment, &report.command, cap);
+        let bytes = match stored.map_err(unavailable)? {
+            BoundedBlob::Within(bytes) if ContentHash::of(&bytes) == report.command => bytes,
+            BoundedBlob::Absent => return Ok(()),
+            _ => return Err(KernelError::Unavailable),
         };
-        if ContentHash::of(&bytes) != report.command {
-            return Err(KernelError::Unavailable);
-        }
         if live.until <= self.now()? {
             return Ok(());
         }
