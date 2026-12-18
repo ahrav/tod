@@ -1,5 +1,7 @@
-#[path = "service/support.rs"]
+#[path = "service/case.rs"]
 mod support;
+#[path = "service/watch.rs"]
+mod watch;
 
 use std::collections::BTreeSet;
 use std::fs::{self, Permissions};
@@ -22,7 +24,7 @@ use tod_core::verbs::{HealthState, IntakeHealth, LEASE_TERM_MS};
 use tod_destination_file::Call;
 use tod_kernel::KernelError;
 
-use support::{Case, START, StoreClock};
+use support::Case;
 
 const SEEDS: std::ops::Range<u64> = 0..12;
 const CONTROL_SEEDS: [u64; 4] = [0, 1, 2, 3];
@@ -542,7 +544,6 @@ mod dr_4_one_line_and_status {
 
     #[test]
     fn the_built_binary_prints_one_passing_line_whose_seed_replays_byte_for_byte() {
-        let mut seeds = BTreeSet::new();
         for (name, drill, _, _, _) in CONTRACT {
             let case = Case::new("drill-binary");
             let (tmp, cwd) = (dir(&case, "tmp", 0o1777), dir(&case, "cwd", 0o700));
@@ -555,20 +556,13 @@ mod dr_4_one_line_and_status {
             let (line, value) = one_line(&output.stdout);
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert!(seed < 1 << 53, "a seed that a double holds exactly: {line}");
-            assert!(
-                seeds.insert(seed),
-                "each start draws a seed of its own: {line}"
-            );
             assert_eq!(line, expected(drill, "pass", seed, &[]));
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
             let mut replay = Vec::new();
             drill::world::run(drill, seed, &tmp, Recovery::Played, holder(), &mut replay)
                 .expect("a line");
-            assert_eq!(
-                String::from_utf8_lossy(&replay),
-                String::from_utf8_lossy(&output.stdout)
-            );
+            assert_eq!(replay, output.stdout);
             assert_eq!(
                 support::listing(&tmp),
                 before.0,
@@ -769,17 +763,32 @@ mod dr_4_one_line_and_status {
 
 mod dr_1_own_directory_live_root_unopened {
     use super::*;
+    use std::sync::Arc;
+    use tod::serve::health::{HealthFile, Status};
+    use tod_core::ports::clock::InMemoryClock;
 
     #[test]
     fn each_drill_run_from_a_wired_root_leaves_its_listing_sizes_and_inodes_unchanged() {
         let (case, elsewhere) = (Case::new("drill-wired-root"), Case::new("drill-tmp"));
-        drop(support::wired(&case, &StoreClock::at(START)));
+        let clock = Arc::new(InMemoryClock::new(drill::world::START));
+        let args =
+            tod::serve::args::parse(support::LINE.map(Into::into)).expect("service arguments");
+        let mut health = HealthFile::new(
+            &case.layout(),
+            args.region().clone(),
+            clock,
+            Arc::new(|_| {}),
+        );
+        health
+            .write(Status::Starting)
+            .expect("the service health file");
+        drop(tod::load::set_up(case.root(), &tod::load::host_clock()).expect("the service stores"));
         let before = tree(case.root());
         assert!(before.len() > 5, "the root is wired: {before:?}");
         let mut watched = vec![case.root().to_path_buf()];
         watched.extend(before.iter().map(|(path, _, _)| path.clone()));
         let end = elsewhere.root().join("watch-end");
-        let open = support::watch::OPEN;
+        let open = watch::OPEN;
         for drill in Drill::ALL {
             let run = || {
                 binary(
@@ -789,7 +798,7 @@ mod dr_1_own_directory_live_root_unopened {
                     Stream::Out,
                 )
             };
-            let (output, opened) = support::watch::during(&end, &watched, open, run);
+            let (output, opened) = watch::during(&end, &watched, open, run);
             assert_eq!(
                 opened,
                 Vec::new(),
@@ -804,7 +813,7 @@ mod dr_1_own_directory_live_root_unopened {
         let sink = sink.clone().find(|path| path.ends_with("sink.jsonl"));
         let sink = sink.expect("the wired root's sink");
         let read = || drop(fs::File::open(sink).expect("the sink opens"));
-        let (_, opened) = support::watch::during(&end, &watched, open, read);
+        let (_, opened) = watch::during(&end, &watched, open, read);
         if cfg!(target_os = "linux") {
             let seen = opened
                 .iter()

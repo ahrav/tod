@@ -1,6 +1,8 @@
 //! These tests exercise `tod::serve::entry` with real adapters. Each case controls the store clock, the wait and
 //! the stop points.
 
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
 #[path = "service/support.rs"]
 mod support;
 
@@ -506,15 +508,8 @@ mod sv_02_args_refused_line {
     const READS: [(&str, &str); 1] =
         [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
 
-    /// `two_arms` accepts line breaks within the load and drill call sites. Outside tests, the helper definition and
-    /// those two sites must account for all four `parent` matches.
     fn two_arms(text: &str) -> bool {
-        let kept: String = outside_tests(text).split_whitespace().collect();
-        let one = |site: &str| kept.matches(site).count() == 1;
-        let helper = "fnparent()->PathBuf{load::parent(std::env::var_os(\"TMPDIR\"))}";
-        let load = "load::run(name,&parent())";
-        let drill = "drill::world::run(name,drill::seed(),&parent(),";
-        kept.matches("parent").count() == 4 && one(helper) && one(load) && one(drill)
+        crate::parent_arms::two_arms(&outside_tests(text))
     }
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
@@ -572,6 +567,7 @@ mod sv_02_args_refused_line {
         let third = format!("{main}\nfn other() {{\n    let _ = status(&parent());\n}}\n");
         assert!(!two_arms(&third), "a third caller of parent() is refused");
         let swapped = main.replace("drill::world::run(", "operator::run(");
+        crate::parent_arms::check_relocations(main, two_arms);
         assert!(
             !two_arms(&swapped),
             "a caller outside the drill arm is refused"
@@ -3471,6 +3467,21 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(start(&case), 0);
         replanted(&case, &clock, |scope| scope.authority = Authority::empty());
         refused(&case);
+        case.finish();
+    }
+
+    #[test]
+    fn shadow_reopen_accepts_an_additional_read_grant() {
+        let case = Case::new("serve-scope-additional-read");
+        let clock = StoreClock::at(START);
+        drop(support::wired(&case, &clock));
+        let other = ScopeId::mint(Timestamp::from_millis(START), 99).expect("a scope id");
+        replanted(&case, &clock, |scope| {
+            assert_ne!(scope.id, other);
+            scope.authority = scope.authority.clone().with_read(CompartmentId::of(other));
+        });
+        assert_eq!(start(&case), 0);
+        assert_eq!(support::status(&case.layout()), support::gate());
         case.finish();
     }
 

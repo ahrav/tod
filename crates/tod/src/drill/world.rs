@@ -10,7 +10,7 @@ use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::{Clock, InMemoryClock};
 use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{RecordKind, RecordStore};
+use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     CompartmentId, ContentHash, DeliveryId, DeliveryKey, DestinationId, EventId, EventKind, Key,
@@ -145,7 +145,9 @@ impl World {
         };
         let blobs = &self.opened.blobs;
         let bytes = blobs.get(self.compartment, &event.payload_hash)?;
-        let placed = event.compartment == self.compartment;
+        let cursor = last.cursor(delivery.source().clone()).ok_or(Missed)?;
+        let placed = (event.scope, event.compartment) == (cursor.scope, cursor.compartment)
+            && event.compartment == self.compartment;
         Ok((placed && bytes.as_deref() == Some(sent.payload())).then_some(event.id))
     }
 
@@ -204,7 +206,15 @@ impl World {
             None if at == Position::START => Ok(0),
             _ => Err(Missed),
         };
-        let stored = self.cursor()?.position;
+        let mut cursors = rows.iter().filter_map(|row| match row.record() {
+            Record::SourceCursor(cursor) => Some(cursor),
+            _ => None,
+        });
+        let cursor = cursors.next().ok_or(Missed)?;
+        if cursor.source != source || cursors.next().is_some() {
+            return Err(Missed);
+        }
+        let stored = cursor.position;
         let acked = self.opened.spool.acked(&source)?;
         let log = SourceLog::new(
             source,
@@ -728,6 +738,12 @@ mod tests {
         let snapshot = world.snapshot().expect("a snapshot");
         let logs: Vec<&DestinationId> = snapshot.destinations().keys().collect();
         assert_eq!(logs, [&test]);
+        let mut other = cursor;
+        other.source = SourceId::new("other").unwrap();
+        other.position = Position::new(world.base.get() + 1).unwrap();
+        let put = Transaction::new().put(Record::SourceCursor(other), Expect::Absent);
+        world.opened.records.commit(put).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "unlogged cursor");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
@@ -970,6 +986,12 @@ mod tests {
         };
         let version = || world.opened.records.get(&key).unwrap().unwrap().version();
         let mut elsewhere = placed.clone();
+        elsewhere.scope = ScopeId::STORE;
+        assert_ne!(elsewhere.scope, placed.scope);
+        put(&elsewhere, Expect::Version(version()));
+        world.observe(&mut judge).expect("a snapshot");
+        assert_eq!(world.stored(&judge, &sent), Ok(None), "another scope");
+        elsewhere.scope = placed.scope;
         elsewhere.compartment = CompartmentId::of(ScopeId::STORE);
         assert_ne!(elsewhere.compartment, world.compartment);
         put(&elsewhere, Expect::Version(version()));
@@ -1220,7 +1242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_commit_between_the_scan_and_the_cursors_read_fails_the_snapshot() {
+    fn a_commit_between_the_scan_and_the_spools_read_fails_the_snapshot() {
         let case = case("drill-moved");
         let mut world = World::build(case.path(), Drill::StopIntake, 10).expect("a world");
         let source = setup::source();
@@ -1236,14 +1258,10 @@ mod tests {
         };
         let joined = world.read(&take_one, &mut |_| {}).expect("one read");
         let found = (joined.events().count(), joined.sources()[&source].stored);
-        assert_eq!(
-            found,
-            (0, 1),
-            "the rows of one state, the cursor of the next"
-        );
+        assert_eq!(found, (0, 0), "scanned events and cursor");
         let clauses = check_state(&joined).violations;
         let clauses: Vec<&str> = clauses.iter().map(|violation| violation.clause).collect();
-        assert_eq!(clauses, ["I1.a"], "one read alone judges a joined state");
+        assert_eq!(clauses, ["I1.b"], "the spool has acknowledged the event");
         calls.set(0);
         assert_eq!(world.settled(&take_one, &mut |_| {}).err(), Some(Missed));
         assert_eq!(calls.get(), 2, "two reads");
