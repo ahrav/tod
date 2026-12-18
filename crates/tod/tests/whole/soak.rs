@@ -623,6 +623,7 @@ pub fn report(root: &Path) -> Vec<String> {
     let (mut tasks, mut done, mut events, mut handled) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut grants: BTreeMap<u64, u64> = BTreeMap::new();
     let mut again = Vec::new();
+    let mut stood: BTreeMap<String, (u64, u64, String, u64)> = BTreeMap::new();
     for kind in RecordKind::ALL {
         let rows = store.scan(kind).expect("the store scans");
         lines.push(format!("rows {kind:?}={}", rows.len()));
@@ -633,9 +634,15 @@ pub fn report(root: &Path) -> Vec<String> {
                     done += u64::from(task.state == TaskState::Done);
                     let token = task.fencing_token.get();
                     *grants.entry(token).or_default() += 1;
-                    if token > 1 && again.len() < 400 {
+                    if token > 1 && stood.len() < 400 {
                         let made = task.created_at.as_millis();
-                        again.push(format!("again token={token} created_ms={made} state={:?}", task.state));
+                        let state = format!("{:?}", task.state);
+                        stood.insert(format!("{:?}", task.id), (token, made, state, 0));
+                    }
+                }
+                Record::TraceEntry(entry) if !stood.is_empty() => {
+                    if let Some(found) = stood.get_mut(&format!("{:?}", entry.task)) {
+                        found.3 = found.3.max(entry.created_at.as_millis());
                     }
                 }
                 Record::Note(note) if again.len() < 400 => {
@@ -674,6 +681,9 @@ pub fn report(root: &Path) -> Vec<String> {
     lines.push(format!("spool={ends:?} cursor={cursor:?}"));
     let by_token: Vec<String> = grants.iter().map(|(token, count)| format!("{token}={count}")).collect();
     lines.push(format!("grants {}", by_token.join(" ")));
+    for (token, made, state, traced) in stood.values() {
+        lines.push(format!("again token={token} created_ms={made} state={state} traced_ms={traced}"));
+    }
     lines.append(&mut again);
     let drained = match (&ends, cursor) {
         (Ok((Some(last), Some(acked))), Some((at, false))) => last == acked && at == *last,
