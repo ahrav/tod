@@ -1137,9 +1137,9 @@ fn the_words_beside_a_service_inside_its_wait_end_at_status_3_and_change_no_entr
         }
     }
     let held_by = [
-        holders(&data, "data"),
-        holders(layout.tod(), "var/tod"),
-        holders(&data.join(SPOOL), "data/spool"),
+        holders(&data, "data", live.id()),
+        holders(layout.tod(), "var/tod", live.id()),
+        holders(&data.join(SPOOL), "data/spool", live.id()),
     ];
     assert!(
         held_by[0] == [live.id()] && held_by[1] == [live.id()] && held_by[2].contains(&live.id()),
@@ -1319,7 +1319,9 @@ fn start_to_its_end(root: &Path, place: &str) -> (Option<i32>, String) {
     (code, err)
 }
 
-fn holders(dir: &Path, place: &str) -> Vec<u32> {
+/// One read of `/proc/locks` listed no line for a held lock in a run beside the workspace's other cases, so
+/// `holders` reads until the table lists `want` on `dir`, for at most two seconds.
+fn holders(dir: &Path, place: &str, want: u32) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt;
 
     let meta = std::fs::metadata(dir).expect("the directory's metadata");
@@ -1327,16 +1329,29 @@ fn holders(dir: &Path, place: &str) -> Vec<u32> {
     let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
     let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
     let named = format!("{major:02x}:{minor:02x}:{}", meta.ino());
-    let table = std::fs::read_to_string("/proc/locks").expect("the lock table reads");
-    let mut found = Vec::new();
-    for line in table.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if let [_, "FLOCK", _, _, pid, file, ..] = fields[..]
-            && file == named
-        {
-            println!("lock: place={place} {}", fields[1..].join(" "));
-            found.extend(pid.parse::<u32>().ok());
+    let (mut found, mut lines) = (Vec::new(), Vec::new());
+    for read in 1..=100 {
+        let table = std::fs::read_to_string("/proc/locks").expect("the lock table reads");
+        (found, lines) = (Vec::new(), Vec::new());
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if let [_, "FLOCK", _, _, pid, file, ..] = fields[..]
+                && file == named
+            {
+                lines.push(format!(
+                    "lock: place={place} read={read} {}",
+                    fields[1..].join(" ")
+                ));
+                found.extend(pid.parse::<u32>().ok());
+            }
         }
+        if found.contains(&want) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for line in lines {
+        println!("{line}");
     }
     found
 }
@@ -1445,7 +1460,7 @@ fn a_word_that_stands_inside_its_run_refuses_a_second_word_and_each_start_until_
         ends.push(start_to_its_end(case.root(), "beside-the-held-word"));
     }
     let refused = health_text(&layout);
-    let held_by = holders(&data, "beside-the-held-word");
+    let held_by = holders(&data, "beside-the-held-word", word.id());
     assert_eq!(held_by, [word.id()], "the lock table names the word");
     let (status, reason) = support::status(&layout);
     let began = Instant::now();
