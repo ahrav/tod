@@ -373,6 +373,9 @@ struct BeforeGet {
     gets: Mutex<Vec<Key>>,
     /// `foreign` adds its row, in key order, to each page of its entry that the hooked store answers.
     foreign: Mutex<Option<(IndexEntry, Versioned)>>,
+    /// For the armed correlation, `pending_events_by_correlation` increments the search count and returns an
+    /// empty page.
+    unlisted: Mutex<Option<(CorrelationId, usize)>>,
 }
 
 impl BeforeGet {
@@ -383,6 +386,7 @@ impl BeforeGet {
             pages: Mutex::new(Vec::new()),
             gets: Mutex::new(Vec::new()),
             foreign: Mutex::new(None),
+            unlisted: Mutex::new(None),
         })
     }
 
@@ -437,6 +441,13 @@ impl RecordStore for BeforeGet {
         after: Option<EventId>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
+        if let Some((_, searches)) = locked(&self.unlisted)
+            .as_mut()
+            .filter(|(armed, _)| *armed == correlation)
+        {
+            *searches += 1;
+            return Ok(Vec::new());
+        }
         self.inner
             .pending_events_by_correlation(correlation, after, limit)
     }
@@ -6172,6 +6183,70 @@ mod acceptance {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn walk_leaves_a_call_whose_completion_the_take_in_deferred() {
+            let seed = tod_seed();
+            let name = "walk_leaves_a_call_whose_completion_the_take_in_deferred";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let mut world = World::new();
+            let (bare_task, bare, _) = parked_call(&world, "bare", &input, false);
+            let mut own = input.clone();
+            own.input.push(1);
+            let (task, job, _) = parked_call(&world, "deferred", &own, false);
+            let finished = world.rig.ports.sandbox().finish(job, &result);
+            let event = world.rig.take_in(finished);
+            let (probed, _, _) = restart(&mut world);
+            let (mut walker, pages) = paged_hand(&world, 64);
+            *locked(&pages.unlisted) = Some((job, 0));
+            let commits = applied(&walker);
+            walker
+                .store
+                .fail_get_of(Key::Event(event), PortErrorKind::Unavailable);
+            let took = walker.worker.take_in();
+            assert_eq!(
+                (took.bound, took.offered, took.settled),
+                (0, 0, 0),
+                "the bind of the completion failed, so the take-in deferred it"
+            );
+            let probes = probed.probes();
+            let both = [bare, job].map(|id| (ResourceHandle::Job(id), Presence::Gone));
+            assert!(
+                probes.len() == 2 && both.iter().all(|probe| probes.contains(probe)),
+                "the walk probes both lost calls once: {probes:?}"
+            );
+            assert_eq!(
+                *locked(&pages.unlisted),
+                Some((job, 1)),
+                "the walk's search for a stored completion ran once and answered none"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "a completion that the take-in deferred holds the walk's cancel"
+            );
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            assert!(
+                putting(&commits, &Key::Wait(job)).is_empty(),
+                "no cancel commits"
+            );
+            assert_eq!(
+                world.rig.wait(bare).state,
+                WaitState::Cancelled,
+                "the same walk cancels the lost call that no deferred completion matches"
+            );
+            assert_eq!(world.rig.task(bare_task).0.state, TaskState::Pending);
+            let took = walker.worker.take_in();
+            assert_eq!(
+                (took.offered, took.settled),
+                (1, 1),
+                "the next take-in settles the wait with the result"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
         }
     }
 }

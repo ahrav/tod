@@ -35,8 +35,8 @@ its job there.
 |---|---|
 | such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, the instance's limit lies after the store's clock, read behind the blob read, and the task does not read `Cancelled` at a read ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
 | such an instance stands at or past its limit by the store's clock, or the blob store holds no command | nothing: no submit, and the wait stays `Open` for the timeout at its deadline |
-| the task holds no instance whose limit is the wait's deadline, and the search finds no pending completion of the wait | the wait is cancelled; nothing is submitted |
-| the task holds no such instance, and the search finds a pending completion of the wait | nothing: the take-in settles the wait with that completion |
+| the task holds no instance whose limit is the wait's deadline, the search finds no pending completion of the wait and, in the walk, the same take-in deferred no completion of it | the wait is cancelled; nothing is submitted |
+| the task holds no such instance, and the search finds a pending completion of the wait or, in the walk, the same take-in deferred one | nothing: the take-in settles the wait with that completion |
 | a read of the instances, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
 | the command's read answers bytes whose `ContentHash::of` differs from the call note's hash | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
 
@@ -64,6 +64,13 @@ its job there.
   resumes its search across passes; a correlation bucket of many pages costs its pages in that pass. A completion
   that the search finds holds the cancel. The search and the cancel's commit are separate operations, so a result
   stored from the search's first read to the cancel's commit does not hold it (limit 8). A failed read of the instances is never read as no instance, and it cancels nothing.
+- In the walk a completion that the same take-in saw on a source page and deferred, since its bind or its
+  settlement answered `Contended` or `Unavailable`, holds the cancel as well, even where the search answers none.
+  The take-in hands its deferred events to the walk, and the walk makes no cancel where one of them carries the
+  wait's correlation id and passes `completes` against the wait as the rule read it again, the match by which the
+  due walk holds its timeout. The repeat on a standing instance is made as before. This covers the completions that
+  take-in observed: a stored result that the search misses and that no source page of the take-in showed does not
+  hold the cancel.
 - A cancelled wait is `Cancelled`, the state a run already reads behind a refused first submit. A run may make the
   call again as a new call with a new id, which finds or provisions an instance as every call does.
 
@@ -125,7 +132,8 @@ starts once one period has passed since that page's clock reading.
   under the call's id and its result settles nothing, as behind `run_tool`'s own submit.
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
   with no fence that puts the wait `Cancelled` under the version read and the task `Pending` under the version
-  read, as a completion and a timeout put a parked task. It is made only where, in each of its plans, the wait still
+  read, as a completion and a timeout put a parked task. It is made only where the take-in deferred no completion
+  of the wait and where, in each of its plans, the wait still
   reads equal to the wait the rule judged (its owner, compartment, deadline and state alike) and that task's row
   still reads `Waiting` and well formed; a task that woke meanwhile and a wait that moved end it with no commit, and
   a task row that moved makes it plan again. The waking pass's cancel is `cancel_call`, whose bytes stand: it judges
@@ -244,7 +252,8 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    submit would order the two; it stands on the kernel's list for the ticket that admits a second worker on a store.
 7. The walk cancels with no fence. It writes a parked task's row as a settlement does, and a row that moved makes
    it plan again.
-8. The rule's cancel is held behind a stored completion alone. A result that the intake has not stored yet, as one
+8. The rule's cancel is held behind a stored completion that its search finds and, in the walk, behind one that
+   the same take-in deferred. A result that the intake has not stored yet, as one
    that stands in the source behind a backlog, does not hold it: its wait is cancelled, the result then ends
    `Handled` with no row changed, and the run makes the call a second time. This needs the call's instance to be
    lost while the result is still under way to the store. The same holds for a result that another worker stores
@@ -341,3 +350,6 @@ Further cases of the same file hold the changes that the decision panel asked be
 `note_that_cites_another_wait_drives_no_recovery` holds a call note of the wait's compartment that cites another
 wait, its wait beside another, or no source: no probe, no repeat and no cancel, in the waking pass and in the walk,
 beside a standing instance and a lost one, and the walk reads the wait's row no further.
+`walk_leaves_a_call_whose_completion_the_take_in_deferred` holds two lost calls of a restarted host in one walk: the
+call whose stored completion the take-in deferred behind a failed bind, and whose search answers none, keeps its
+wait `Open` and is settled by the next take-in, and the call that no deferred completion matches is cancelled.

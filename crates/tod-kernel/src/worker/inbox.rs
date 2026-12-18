@@ -57,11 +57,11 @@ impl Worker {
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
         let _ = self.settle_due_page(&deferred, stale, &mut done);
-        self.walk_open_calls();
+        self.walk_open_calls(&deferred);
         done
     }
 
-    fn walk_open_calls(&mut self) {
+    fn walk_open_calls(&mut self, deferred: &[Event]) {
         let Ok(now) = self.kernel.now() else {
             return;
         };
@@ -86,7 +86,8 @@ impl Worker {
             let Ok((wait, _)) = unpack::<Wait>(row) else {
                 return;
             };
-            let _ = self.kernel.serve_parked(&wait);
+            let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
+            let _ = self.kernel.serve_parked(&wait, seen);
             self.walk_after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
         }
         if last {

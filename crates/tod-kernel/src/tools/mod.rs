@@ -211,7 +211,11 @@ impl Kernel {
         Ok(true)
     }
 
-    pub(crate) fn serve_parked(&self, wait: &Wait) -> Result<(), KernelError> {
+    pub(crate) fn serve_parked(
+        &self,
+        wait: &Wait,
+        deferred: impl Fn(&Wait) -> bool,
+    ) -> Result<(), KernelError> {
         let parked = self.load::<Task>(&Key::Task(wait.task))?;
         let Some((owner, _)) = parked.filter(|(task, _)| is_parked(task)) else {
             return Ok(());
@@ -219,7 +223,12 @@ impl Kernel {
         let Some(report) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, |judged| self.cancel_parked(judged))
+        self.serve_call(&owner, &report, |judged| {
+            if deferred(judged) {
+                return Ok(());
+            }
+            self.cancel_parked(judged)
+        })
     }
 
     fn serve_call(
