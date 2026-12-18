@@ -11,7 +11,14 @@ the successor's `LeaseHeld` and the replay on a wall clock.
 
 The marker file is a regular file named `drill` (`drill::kill::MARKER`), made with mode 0600 by a call that fails
 where the name exists. The drill writes it into its run directory before it starts the holder, and a passing
-drill removes it by name before `load::removed` removes the rest. The hidden word requires it and the drill's
+drill removes it by name before `load::removed` removes the rest. `World::build` opens the run directory once,
+as soon as it is made, and keeps that handle. On Linux `World::mark` creates the marker through the handle's
+entry under `/proc/self/fd`, so the name resolves in the directory the world built and in no directory put under
+its name; where `/proc` is not mounted the marker is not made and the drill reads `invalid`. On a target other
+than Linux the standard library holds no call that creates a name in an open directory, so there the marker is
+created by its path. The case `the_marker_stands_in_the_directory_the_world_built_whatever_its_name_holds`
+renames the run directory away, places another directory under its name and reads the marker in the directory
+the world built, with no entry in the other. The hidden word requires the marker and the drill's
 private layout. Before it opens a store or the sink, `drill::kill::hold` reads by name, without following a link
 at the last component, that `<directory>/drill`, the record store's file and the sink are regular files of the
 run's user with one link and no group or other bits, that the data, records and blobs directories are private

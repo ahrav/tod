@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,6 +45,7 @@ impl<E: std::error::Error> From<E> for Missed {
 
 pub struct World {
     run: Scratch,
+    dir: File,
     layout: Layout,
     pub(super) clock: Arc<InMemoryClock>,
     opened: Opened,
@@ -58,6 +60,7 @@ pub struct World {
 impl World {
     pub fn build(dir: &Path, drill: Drill, id_seed: u64) -> Option<Self> {
         let run = Scratch::new(&load::private(dir).ok()?, drill.name()).ok()?;
+        let dir = File::open(run.path()).ok()?;
         let clock = Arc::new(InMemoryClock::new(START));
         let read = clock.clone();
         let store_clock: HostClock = Arc::new(move || read.now());
@@ -76,6 +79,7 @@ impl World {
         ports.destination = hook.clone();
         Some(Self {
             run,
+            dir,
             layout,
             clock,
             opened,
@@ -101,12 +105,18 @@ impl World {
         self.run.path().join(kill::MARKER)
     }
 
+    /// On Linux the marker's name resolves in the directory that the handle `dir` holds.
     pub(super) fn mark(&self) -> Result<(), Missed> {
+        let held = format!("/proc/self/fd/{}/{}", self.dir.as_raw_fd(), kill::MARKER);
+        let place = match cfg!(target_os = "linux") {
+            true => PathBuf::from(held),
+            false => self.marker(),
+        };
         let made = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.marker());
+            .open(place);
         made.map(drop).map_err(|_| Missed)
     }
 
@@ -178,7 +188,7 @@ impl World {
 
     pub fn remove(self) -> bool {
         let marker = self.marker();
-        drop((self.kernel, self.hook, self.opened));
+        drop((self.kernel, self.hook, self.opened, self.dir));
         let unmarked = self.run.remove(&[marker], &[]);
         unmarked.is_ok() && load::removed(&self.run, self.compartment).is_ok()
     }
@@ -381,6 +391,7 @@ mod tests {
     use super::{
         DESTINATION, Missed, World, arrival, held_write, held_writes, hex, judge, judged, played,
     };
+    use crate::drill::kill::MARKER;
     use crate::drill::verdict::{Judge, Judged, Verdict};
     use crate::drill::{Drill, Recovery};
     use crate::serve::layout::SINK;
@@ -566,6 +577,28 @@ mod tests {
         }
         fs::write(&sink, &line).unwrap();
         assert_eq!(held().as_deref(), Ok(&whole[..]), "the whole line again");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_marker_stands_in_the_directory_the_world_built_whatever_its_name_holds() {
+        let case = case("drill-marker");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 10).expect("a world");
+        let run = world.run.path().to_path_buf();
+        let moved = case.path().join("moved");
+        fs::rename(&run, &moved).unwrap();
+        fs::create_dir(&run).unwrap();
+        world.mark().expect("the marker");
+        let marker = fs::symlink_metadata(moved.join(MARKER)).expect("the marker's entry");
+        assert!(marker.is_file(), "in the directory the world built");
+        assert_eq!(marker.mode() & 0o777, 0o600);
+        let placed = fs::read_dir(&run).unwrap().count();
+        assert_eq!(placed, 0, "the directory under the name gains no entry");
+        assert_eq!(world.mark(), Err(Missed), "the marker's name stands");
+        fs::remove_dir(&run).unwrap();
+        fs::rename(&moved, &run).unwrap();
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }

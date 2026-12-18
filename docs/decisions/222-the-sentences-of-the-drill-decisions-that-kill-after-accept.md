@@ -72,7 +72,8 @@ From `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`:
   premise for each operation of the earlier snapshot of each step, and `end_operations` one for each operation of
   the last snapshot, so theirs show that the stores held the operations invariant 2 speaks of.
 - "The facts as `drill::verdict::Judge` and the two scripts read them". In its place: the three scripts; the facts
-  of `kill-after-accept` stand in `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`.
+  of `kill-after-accept` stand in `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`, and
+  *unbuilt* also holds where the world could not open its run directory, whose handle it keeps for the marker.
 
 From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
 
