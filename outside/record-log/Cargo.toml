@@ -24,6 +24,8 @@ tod-core = { path = "../../crates/tod-core" }
 [dev-dependencies]
 # The self-dependency exposes `LogStore::plant` and the wrong variants to the crate's tests.
 record-log = { path = ".", features = ["fixtures", "mutants"] }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "hooks"] }
 
 [profile.dev]
 opt-level = 1

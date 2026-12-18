@@ -70,6 +70,19 @@ pub struct Handles {
 
 impl Handles {
     #[must_use]
+    pub fn new(
+        first: Box<dyn RecordStore>,
+        other: Box<dyn RecordStore>,
+        stopped: Box<dyn RecordStore>,
+    ) -> Self {
+        Self {
+            first,
+            other,
+            stopped,
+        }
+    }
+
+    #[must_use]
     pub fn pick(&self, handle: Handle) -> &dyn RecordStore {
         match handle {
             Handle::First => self.first.as_ref(),
@@ -203,35 +216,30 @@ pub fn rng_of(seed: u64, number: u64) -> Rng {
     Rng::new(mixer.draw() ^ number.wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
-/// Drives `calls` calls of sequence `number` through a new log at `path` and a new in-memory store, and
-/// returns the first call whose answers differ. An odd sequence takes further opens of the file as its second
-/// and stopped handle.
-pub fn run(
+/// Drives `calls` calls of sequence `number` through the handles `open` gives and a new in-memory store, and
+/// returns the first call whose answers differ. `open` is called at the start and at each reopen, behind the
+/// drop of the handles it gave before. With `bound` false the answers of `max_version` are left uncompared,
+/// for an adapter whose layout holds another range than the in-memory adapter's.
+pub fn run_over(
     (seed, number, calls): (u64, u64, usize),
-    path: &Path,
-    mutant: Option<Mutant>,
-    durability: Durability,
+    bound: bool,
+    open: &mut dyn FnMut() -> Handles,
     tally: &mut Tally,
 ) -> Option<Difference> {
     let mut rng = rng_of(seed, number);
-    let _ = fs::remove_file(path);
-    drop(LogStore::create(path, fixed_clock(AT), durability).expect("a new log"));
-    let opens = number % 2 == 1;
     let memory = in_memory();
-    let mut log = self::log(path, mutant, opens, durability);
+    let mut subject = Some(open());
     tally.sequences += 1;
     for at in 0..calls {
         let (handle, call) = sequence::call(&mut rng, memory.pick(Handle::First));
         if matches!(call, Call::Reopen) {
-            drop(log);
-            log = self::log(path, mutant, opens, durability);
+            drop(subject.take());
+            subject = Some(open());
         }
-        let (left, right) = (
-            answer(log.pick(handle), &call),
-            answer(memory.pick(handle), &call),
-        );
+        let store = subject.as_ref().expect("the open handles").pick(handle);
+        let (left, right) = (answer(store, &call), answer(memory.pick(handle), &call));
         tally.count(&call, &right);
-        if left != right {
+        if left != right && (bound || !matches!(call, Call::MaxVersion)) {
             return Some(Difference {
                 sequence: number,
                 at,
@@ -243,4 +251,24 @@ pub fn run(
         }
     }
     None
+}
+
+/// `run_over` with a new log at `path` opened as `mutant`. An odd sequence takes further opens of the file as
+/// its second and stopped handle.
+pub fn run(
+    sequence: (u64, u64, usize),
+    path: &Path,
+    mutant: Option<Mutant>,
+    durability: Durability,
+    tally: &mut Tally,
+) -> Option<Difference> {
+    let _ = fs::remove_file(path);
+    drop(LogStore::create(path, fixed_clock(AT), durability).expect("a new log"));
+    let opens = sequence.1 % 2 == 1;
+    run_over(
+        sequence,
+        true,
+        &mut || log(path, mutant, opens, durability),
+        tally,
+    )
 }
