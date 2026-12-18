@@ -374,6 +374,16 @@ impl Fx {
         (kernel_on(&self.rig, store.clone()), store)
     }
 
+    fn rival_on_blobs(&self) -> (Kernel, Arc<Hooked>) {
+        let store = Hooked::over(self.rig.worker_store());
+        let mut ports: Ports = self.rig.ports.worker().ports();
+        ports.record_store = store.clone();
+        ports.destination = self.rig.destination.sharing("rival", vec![]);
+        ports.blob_store = self.blobs.clone();
+        let worker = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        (Kernel::new(ports, worker), store)
+    }
+
     /// Asserts that the claimant's `claim` of `task` answers `want` and writes nothing.
     #[track_caller]
     fn refused(&self, task: TaskId, want: KernelError) {
@@ -1636,11 +1646,15 @@ mod acceptance {
                 if count == RESTART_BOUND {
                     at(expires_at.as_millis());
                     let what = "at the expiry of the first grant behind a rest";
-                    let (rival, store) = fx.rival();
+                    let (rival, store) = fx.rival_on_blobs();
                     let caller = store.records();
                     let held = KernelError::LeaseHeld;
                     let call = || rival.claim(task);
+                    let (attempts, puts) =
+                        (store.commit_attempts().len(), locked(&fx.blobs.puts).len());
                     assert_refused(fx.rig.observer(), caller, &fx.rig.destination, held, call);
+                    let tried = (store.commit_attempts().len(), locked(&fx.blobs.puts).len());
+                    assert_eq!(tried, (attempts, puts), "{what}: the rival tries no write");
                     let own = || fx.refused(task, KernelError::RestartBound);
                     let (_, calls) = fx.measured(own);
                     let none = (vec![], vec![]);
@@ -1712,6 +1726,8 @@ mod acceptance {
             );
             assert_eq!(fx.restart_alerts(), unrecorded, "the stand, unrecorded");
             at(rest(&first, 10) + 1);
+            let what = "past the first rest, ahead of its grant";
+            assert_eq!(fx.restart_alerts(), unrecorded, "{what}");
             let (granted, calls) = fx.measured(|| fx.kernel.claim(task));
             let second = granted.expect("a grant behind the first rest");
             assert_eq!(
@@ -1747,6 +1763,8 @@ mod acceptance {
             assert_eq!(fx.restart_alerts(), recorded, "the stand, recorded");
 
             at(rest(&second, 10) + 1);
+            let what = "past the second rest, ahead of its grant";
+            assert_eq!(fx.restart_alerts(), recorded, "{what}");
             let third = fx
                 .kernel
                 .claim(task)
@@ -1872,6 +1890,73 @@ mod acceptance {
                 assert_eq!(stored, (u32::MAX, next, next), "{what}");
             }
             assert_eq!(fx.notes(), 1, "one note at the id of token 0");
+
+            let what = "a pending row at the bound with no lease";
+            let (bare, below) = (fx.task(), fx.task());
+            for (task, count) in [(bare, RESTART_BOUND), (below, RESTART_BOUND - 1)] {
+                let (mut row, _) = fx.row(task);
+                row.fencing_token = FencingToken::new(u64::from(count)).unwrap();
+                row.grants_since_step = count;
+                fx.rig.put(Record::Task(row));
+            }
+            fx.rig.observer().advance(fx.draw(1, 1_000));
+            let before = fx.row(bare);
+            assert_eq!(
+                fx.kernel.claim(bare),
+                Err(KernelError::RestartBound),
+                "{what}"
+            );
+            assert_eq!(fx.row(bare), before, "{what}: the row unchanged");
+            let id = fx.alert_at(bare, u64::from(RESTART_BOUND)).id().unwrap();
+            assert!(fx.note(id).is_some(), "{what}: the stand's note");
+            fx.rig.observer().advance(400 * LEASE_TERM_MS);
+            fx.refused(bare, KernelError::RestartBound);
+            let granted = fx.kernel.claim(below);
+            assert!(granted.is_ok(), "{what}, one below the bound: {granted:?}");
+        }
+
+        #[test]
+        fn a_count_at_its_greatest_value_moves_the_stand_s_token_with_a_high_token() {
+            let name = "a_count_at_its_greatest_value_moves_the_stand_s_token_with_a_high_token";
+            let fx = Fx::new(name);
+            let max = u64::from(u32::MAX);
+            let task = fx.forged(max, u32::MAX, false);
+            let eight = fx.alert_at(task, 8);
+            fx.rig.observer().advance(fx.draw(0, 1_000));
+            assert_eq!(fx.kernel.claim(task), Err(KernelError::RestartBound));
+            assert!(
+                fx.note(eight.id().unwrap()).is_some(),
+                "the note at token 8"
+            );
+            let (row, _) = fx.row(task);
+            let end = row.lease_expires_at.unwrap().as_millis() + 320 * LEASE_TERM_MS;
+            fx.rig.observer().set(Timestamp::from_millis(end + 1));
+            let (granted, calls) = fx.measured(|| fx.kernel.claim(task));
+            let lease = granted.expect("a grant behind the ceiling's rest");
+            assert_eq!(
+                (calls.puts, fx.notes()),
+                (vec![], 1),
+                "a grant writes no note"
+            );
+            let (row, _) = fx.row(task);
+            let stored = (row.grants_since_step, row.fencing_token.get());
+            assert_eq!(
+                stored,
+                (u32::MAX, max + 1),
+                "the same count and the next token"
+            );
+            let nine = fx.alert_at(task, 9);
+            let past = lease.expires_at.as_millis() + 1;
+            fx.rig.observer().set(Timestamp::from_millis(past));
+            let what = "the stand's token moves to 9";
+            let unrecorded = vec![StandingAlert::new(nine.clone(), false)];
+            assert_eq!(fx.restart_alerts(), unrecorded, "{what}");
+            assert_eq!(fx.kernel.claim(task), Err(KernelError::RestartBound));
+            let both = (fx.note(eight.id().unwrap()), fx.note(nine.id().unwrap()));
+            assert!(both.0.is_some() && both.1.is_some(), "{what}: two notes");
+            assert_eq!(fx.notes(), 2, "{what}: two notes");
+            let recorded = vec![StandingAlert::new(nine, true)];
+            assert_eq!(fx.restart_alerts(), recorded, "{what}: recorded");
         }
     }
 }

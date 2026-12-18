@@ -3229,10 +3229,19 @@ type Forged = Arc<
     >,
 >;
 
-fn rester(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Box<dyn Role> {
+type Watch = Arc<
+    Mutex<
+        Option<(
+            Arc<tod_core::ports::record_store::InMemoryRecordStore>,
+            tod_core::records::TaskId,
+        )>,
+    >,
+>;
+
+fn planted(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>, watch: &Watch) -> Box<dyn Role> {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::Key;
-    let (forged, done) = (Arc::clone(forged), Arc::clone(done));
+    let (forged, done, watch) = (Arc::clone(forged), Arc::clone(done), Arc::clone(watch));
     let mut finished = false;
     holder(move |ctx, event, lease| {
         let first = *hold(&forged, "forged");
@@ -3248,6 +3257,7 @@ fn rester(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Box<dyn Role>
                 let put =
                     Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
                 store.commit(put).expect("the count's put");
+                *hold(&watch, "watch") = Some((Arc::new(store.worker()), lease.task));
                 Some(Ok(None))
             }
             Some((token, _)) if token == lease.token => None,
@@ -3266,9 +3276,18 @@ fn rester(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Box<dyn Role>
 }
 
 fn resting_scenario(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Scenario {
+    planted_scenario(count, forged, done, &Watch::default())
+}
+
+fn planted_scenario(
+    count: u32,
+    forged: &Forged,
+    done: &Arc<Mutex<bool>>,
+    watch: &Watch,
+) -> Scenario {
     let slots = vec![
-        vec![pump(), rester(count, forged, done)],
-        vec![rester(count, forged, done)],
+        vec![pump(), planted(count, forged, done, watch)],
+        vec![planted(count, forged, done, watch)],
     ];
     Scenario {
         decisions: Vec::new(),
@@ -3305,39 +3324,60 @@ fn the_liveness_clock_moves_past_the_rest_of_a_task_at_the_restart_bound() {
 
 #[test]
 fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound() {
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::{Key, TaskState, Timestamp};
     use tod_core::verbs::LEASE_TERM_MS;
-    for (count, rest) in [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)] {
-        let mut seen = 0;
+    type Seen = (u32, Option<Timestamp>, TaskState, Vec<u64>);
+    let legs = [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)];
+    for (count, rest) in legs {
+        let leg = format!("count {count}");
+        let mut judged = 0;
         for lap in 0..16 {
             let seed = 2 + 64 * lap;
             assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
             let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
-            let log: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
-            let asked = Arc::clone(&log);
+            let watch = Watch::default();
+            let log: Arc<Mutex<Vec<Seen>>> = Arc::default();
+            let (asked, watched) = (Arc::clone(&log), Arc::clone(&watch));
             let hooks = Hooks {
                 instants: Some(Box::new(move |instants| {
+                    let planted = hold(&watched, "watch").clone();
+                    let Some((store, task)) = planted else { return };
+                    let row = store.get(&Key::Task(task)).unwrap().unwrap();
+                    let Record::Task(row) = row.into_record() else {
+                        panic!("a task under the task's key");
+                    };
                     let instants = instants.iter().map(|at| at.as_millis()).collect();
-                    hold(&asked, "log").push(instants);
+                    let seen = (
+                        row.grants_since_step,
+                        row.lease_expires_at,
+                        row.state,
+                        instants,
+                    );
+                    hold(&asked, "log").push(seen);
                 })),
                 ..Hooks::default()
             };
-            let scenario = resting_scenario(count, &forged, &done);
-            let _ = execute(scenario, CASE, seed, Oracle::Off, hooks);
-            let Some((_, Some(expiry))) = *hold(&forged, "forged") else {
-                continue;
-            };
-            let expiry = expiry.as_millis();
-            let end = expiry + rest;
-            let log = hold(&log, "log");
-            for instants in log.iter().filter(|instants| instants.contains(&end)) {
-                seen += 1;
-                let what = "the rest's end stands in place of the expiry";
+            let scenario = planted_scenario(count, &forged, &done, &watch);
+            let (report, _) = execute(scenario, CASE, seed, Oracle::Off, hooks);
+            let failure = report.failure_text().unwrap_or_default();
+            assert_eq!(report.failure, None, "{leg}, seed {seed}: {failure}");
+            let (_, expiry) = hold(&forged, "forged").expect("the forge");
+            let expiry = expiry.expect("the first grant's expiry");
+            let state = TaskState::Running;
+            let stands = |seen: &&Seen| (seen.0, seen.1, seen.2) == (count, Some(expiry), state);
+            let (expiry, end) = (expiry.as_millis(), expiry.as_millis() + rest);
+            for (_, _, _, instants) in hold(&log, "log").iter().filter(stands) {
+                judged += 1;
+                let what = "a list handed while the forged row stands";
+                assert!(instants.contains(&end), "{leg}, seed {seed}: {what}");
                 let bare = instants.contains(&expiry);
-                assert!(rest == 0 || !bare, "count {count}, seed {seed}: {what}");
+                let instead = "the rest's end stands in place of the expiry";
+                assert!(rest == 0 || !bare, "{leg}, seed {seed}: {instead}");
             }
         }
-        let what = "some call of the fault phase hands the plan the forged row's instant";
-        assert!(seen > 0, "count {count}: {what}");
+        let what = "some call of the fault phase hands the plan its instants over the forged row";
+        assert!(judged > 0, "{leg}: {what}");
     }
 }
 

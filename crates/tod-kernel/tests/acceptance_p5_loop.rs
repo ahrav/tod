@@ -2609,8 +2609,14 @@ mod acceptance {
                     assert_eq!(held, (TaskState::Running, 1), "{what}: the claimed task");
                     fx.runner
                         .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
+                    let submits = fx.submits().len();
                     let ended = PassKind::Ended(EndCause::NotStarted);
                     assert_eq!(fx.did(), ended, "{what}: the wake ends with no run");
+                    let named: Vec<TaskId> = fx.submits()[submits..].iter().map(|s| s.1).collect();
+                    assert_eq!(named, [pending], "{what}: one submit of the task");
+                    let answered = locked(&fx.logged.submitted)[submits..].to_vec();
+                    let refused = [Err(PortErrorKind::Refused)];
+                    assert_eq!(answered, refused, "{what}: the runner refuses it");
                 }
                 let after: Vec<_> = bound.iter().map(|&id| fx.rig.task(id)).collect();
                 assert_eq!(
@@ -2764,6 +2770,16 @@ mod acceptance {
             assert_eq!(fx.rig.task(task).0.grants_since_step, RESTART_BOUND + 1);
             assert_eq!(fx.did(), PassKind::Started, "the ninth wake starts its run");
             assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = fx.reply(1) else {
+                panic!("request 1 is answered with the wake context");
+            };
+            let shown = (context.task.id, context.pending_events);
+            let what = "the recovered run's context names the task and its one delivery";
+            assert_eq!(shown, (task, vec![event]), "{what}");
+            let pending = fx.rig.event(event);
+            let bound = (pending.status, pending.task);
+            let what = "the delivery stays pending ahead of the finish";
+            assert_eq!(bound, (EventStatus::Pending, Some(task)), "{what}");
             assert_eq!(
                 fx.did(),
                 PassKind::Ended(EndCause::Finished),

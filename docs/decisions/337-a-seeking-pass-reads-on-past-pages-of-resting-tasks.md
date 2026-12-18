@@ -9,16 +9,19 @@ name, as `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md` quot
 behind that page's own last pair inside the same pass, up to `SEEK_PAGES`, four, pages in one pass
 (`seek` of `crates/tod-kernel/src/worker/mod.rs`).
 
-- The walk of the index follows the take-in and the walk of kept tasks, either of which can end the pass first.
+- The walk of the index follows the take-in, which ends no seeking pass whatever it answers, and the walk of kept
+  tasks, whose grant, failed read or claim answered `Unavailable` ends the pass first.
   Inside a page, a grant ends the pass `Claimed` and drops the cursor, a claim answered `Unavailable` ends it `Idle`
   with the cursor dropped, and every other refusal moves on to the page's next task, so a later task of the page
   can still be granted. A page read that fails ends the pass `Idle` with the cursor dropped, at any page as at the
   first. A page read through with no grant ends the walk where it is short, with the cursor dropped, or where any of
   its claims answered other than `RestartBound`, with the cursor behind its last listed pair: the pass is `Idle`.
 - Behind four full pages of resting tasks the pass is `Idle` with its cursor behind the fourth page, and the next
-  pass reads on from there. An eligible task behind k full pages of resting tasks is claimed with no idle pass where
-  k is at most 3, and behind one idle pass for each four full pages from there: on the service, one idle wait of
-  5,000 ms a claim for each 256 resting tasks, for as long as they rest, since a grant drops the cursor.
+  pass reads on from there. From a dropped cursor, with every claim of each full page ahead answered `RestartBound`
+  and no kept task or fault ending the pass, an eligible task behind k full pages of resting tasks is claimed with no
+  idle pass where k is at most 3, and behind one idle pass for each four full pages from there: on the service, one
+  idle wait of 5,000 ms a claim for each 256 resting tasks, for as long as they rest, since a grant drops the
+  cursor. A kept cursor can add one pass for a task listed ahead of it and save one for a task listed behind it.
 - A task listed again between two page reads of one pass, by a renewal that commits between them, costs one page
   read of the same pass: at a page of one, the grant comes at that pass's third page read and at no earlier one.
 
@@ -52,9 +55,11 @@ where they do not (0 to 2 behind 130 tasks).
 k page reads and 64 k refused claims more than a pass that starts at that task, and ends `Claimed`; a pass that
 meets four reads four pages, makes 256 refused claims and ends `Idle`. On the measurement branch's row of the
 service's loop, an idle pass over 256 tasks at the bound makes 898 and 130 point reads of the record store in turn
-under the read-on (mean 514), where the default branch makes 322 four times in five; behind 64, 322 a pass against
-322 and 130 in turn. A pass over resting pages makes these claims at every seeking pass while they rest. Derived
-from the code and no measurement: behind 255 resting tasks whose notes stand, every idle pass reads four pages, the
-last one short, and makes 255 refused claims of three gets each, so the cursor never stands behind a fourth page and
-no pass reads an empty one; behind 256 the empty page of every second pass halves the mean. The mean of refused
-claims per idle pass stands highest just below a multiple of 256, at about 255.
+under the read-on (mean 514), where the default branch makes 322 four times in five (mean 284 over its cycle of five
+passes, derived from those figures); behind 64, 322 a pass against 322 and 130 in turn. A pass over resting pages
+makes these claims at every seeking pass while they rest. Derived from the code and those figures, with no
+measurement: behind 255 resting tasks whose notes stand, every idle pass reads four pages, the last one short, and
+makes 255 refused claims of three gets each, about 895 point reads a pass, where the default branch makes about 321
+a pass over its cycle of four pages; behind 256 the empty page of every second pass halves the head's mean. An
+empty claimable page removes the indexed claims alone: the take-in's reads and the pass's other point reads stay.
+The mean of refused claims per idle pass stands highest just below a multiple of 256, at about 255.

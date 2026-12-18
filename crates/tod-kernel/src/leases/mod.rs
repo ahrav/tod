@@ -46,10 +46,10 @@ fn resting(task: &Task, now: Timestamp) -> bool {
     if task.grants_since_step < RESTART_BOUND {
         return false;
     }
-    let rest = rest_ms(task.grants_since_step);
-    let end = task
-        .lease_expires_at
-        .map(|expiry| expiry.as_millis().saturating_add(rest));
+    let end = task.lease_expires_at.map(|expiry| {
+        let rest = rest_ms(task.grants_since_step);
+        expiry.as_millis().saturating_add(rest)
+    });
     end.is_none_or(|end| now.as_millis() <= end)
 }
 
@@ -62,7 +62,7 @@ impl Kernel {
     /// store's shape, `Unavailable`; a pause time on that row, `Paused`; an absent task, `NotFound`; a done or
     /// cancelled task, `IllegalTransition`; half a lease, `NotLeased`; a failed clock read, `Unavailable`; another
     /// worker's live lease, `LeaseHeld`; when `resting(task, now)` returns `true`, `RestartBound`; then
-    /// the two `OutOfRange` checks of the token and the expiry. A grant stores the count plus one. Past a lease's
+    /// the two `OutOfRange` checks of the token and the expiry. Past a lease's
     /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
     ///
     /// A note's commit that answers

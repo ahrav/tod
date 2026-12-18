@@ -10,8 +10,9 @@ quotes each sentence that this change makes false and ends or narrows it.
 `LeaseHeld` through the last lease's expiry and the seek lists the task from one millisecond past it, so on the
 service those grants come at the pace of the leases; the holder's own claim below the bound is granted under its
 live lease. A claim of a
-task whose `grants_since_step` stands at or above `RESTART_BOUND`, 8, answers `RestartBound` while the store's
-clock stands at or before the expiry of the task's last lease plus its rest. Once the clock stands past that time
+task whose `grants_since_step` stands at or above `RESTART_BOUND`, 8, takes the refusal's note path while the
+store's clock stands at or before the expiry of the task's last lease plus its rest: it answers `RestartBound` where
+the stand's note stands or its note commit applies, and otherwise as the order below states. Once the clock stands past that time
 the claim is judged as a claim of a task below the bound: where no other answer holds it is granted, through the
 one commit that every grant makes, a check of the store's row at the version read and the task's put at its
 version. The test is the private `resting` of `crates/tod-kernel/src/leases/mod.rs`; the rest's length is
@@ -77,10 +78,10 @@ moving it one lease term and one millisecond. No file of that branch lands.
   Each claim of these rows is a wake that ends before a step; where the run itself starts and ends with no step,
   each is a started run. At 320 the claims of day one follow the waits 0 to 7, 18, 29, 50, 91, 172, 333, 654, 975,
   1,296, 1,617, 1,938, 2,259 and 2,580. The ceiling halves the standing cost against 160. With no renewal, the
-  longest time from a fault's end to the first millisecond of the store's clock at which `claim` grants again is the
-  ceiling, one lease term and one millisecond, about 2 h 40 min 30 s, against 5 h 20 min 30 s at 640: `claim` refuses
-  through the stored expiry plus the rest. The grant itself comes at the worker's next claim past that time, which
-  the idle wait, a held run and pages of resting tasks ahead can delay.
+  longest time from a fault's end to the first millisecond of the store's clock at which the rest's check clears is
+  the ceiling, one lease term and one millisecond, about 2 h 40 min 30 s, against 5 h 20 min 30 s at 640: `claim`
+  refuses through the stored expiry plus the rest. A grant follows at a later claim that reaches the task and whose
+  other checks and commit pass, which the idle wait, a held run and pages of resting tasks ahead can delay.
 - A task that is making progress pays the base rest: a committed step sets the count back, and the next stand
   starts at ten lease terms.
 

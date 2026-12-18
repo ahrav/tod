@@ -21,23 +21,31 @@ times from `TOD_SEED`. The numbers go on from the fourteen of
 Beside its sentence, case 16 starts its first rest behind a renewal under the last grant's token, so the rest
 counts from the renewed expiry, and claims once at a drawn time inside each rest; its grants read one clock and
 make one commit with no blob put. At the expiry of its first grant behind a rest, another worker's claim answers
-`LeaseHeld` and the holder's own `RestartBound`, and neither writes. Behind the step it follows the next stand past
+`LeaseHeld` with no commit attempt and no blob put, and the holder's own `RestartBound`, and neither writes. Behind the step it follows the next stand past
 its first grant behind a rest: a refusal one millisecond past that lease's expiry looks up the note at the token of
 the grant that brought the count to the bound again and writes nothing, and `status` lists that alert recorded.
 Case 17 reads `status` under the live lease of a grant behind a rest, which lists no
 restart alert for the task, at that lease's expiry, which lists none, and from one millisecond past it, which lists
-the stand's alert again. Case 18 also reads a task inside its rest under the pause, which answers `Paused`, and a
+the stand's alert again; one millisecond past each of its first two rests, ahead of the grant, it lists the stand's
+alert unrecorded and then recorded. Case 18 also reads a task inside its rest under the pause, which answers `Paused`, and a
 pause that commits inside the grant's commit behind a rest, which fails it with `Paused` and a conflict on the
-store's row. Case 20 reads each row at the bound as stored and counts one note for each stand; case 14 reads the
+store's row. Case 19 also reads a pending row at the bound with no lease, which rests at every reading and takes
+the stand's note, beside the same row one below the bound, which is granted.
+`a_count_at_its_greatest_value_moves_the_stand_s_token_with_a_high_token`, beside case 19, starts at a count and a
+token both at `u32::MAX`: the first refusal writes the note at token 8, the grant behind the ceiling's rest writes
+none and moves the stand's token to 9, `status` lists the token-9 alert unrecorded, and the next refusal writes its
+note, two notes in all. Case 20 reads each row at the bound as stored and counts the notes, one for each stand, and
+one refused submit of the claimed task in each wake; case 14 reads the
 notes' keys. Behind 100 tasks at the
 bound and no eligible task, a claim answered `Unavailable` on the second page and a short second page each end the
 pass `Idle` with the cursor dropped, so each next pass reads two pages from the first. Behind 64 tasks at the bound
 and one eligible task, a failed read of the second page ends the pass `Idle` with the cursor dropped, and a full page
-whose first listed task answers `NotLeased` ends the walk behind that page, whose 63 other claims each write their
-note, with the cursor kept. Case 21's runner refuses eight
+whose first listed task answers `NotLeased` ends the walk behind that page with 63 notes in all and the cursor
+kept. Case 21's runner refuses eight
 submits, one in each wake, and then answers; each pass inside the rest reads one short page and looks up the stand's note
-once, and the rest leaves one note; the delivery that woke the task stays `Pending` through the rest and is
-`Handled` behind the finish. The kernel's cases state no equality of the rest's function.
+once, and the rest leaves one note; the delivery that woke the task stays `Pending` through the rest and behind the
+recovered run's context, which names the task and that one delivery, and is `Handled` behind the finish. The
+kernel's cases state no equality of the rest's function.
 
 The unit case `the_rest_of_a_count_doubles_from_ten_lease_terms_to_its_ceiling` in the test module of
 `crates/tod-core/src/verbs.rs` holds the rest's table against the three constants: each count from 0 to 9 gives ten
