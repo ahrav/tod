@@ -18,7 +18,6 @@ use tod::serve::Tls;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
-use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
@@ -36,10 +35,7 @@ use tod_core::records::{
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::{HostClock, SqliteStore};
-
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::pki_types::CertificateDer;
+use tod_store_sqlite::SqliteStore;
 
 #[path = "case.rs"]
 mod case;
@@ -55,28 +51,6 @@ pub fn words(line: &[&str]) -> Vec<OsString> {
 
 pub fn line() -> Vec<OsString> {
     words(&LINE)
-}
-
-#[derive(Clone)]
-pub struct StoreClock(Arc<AtomicU64>);
-
-impl StoreClock {
-    pub fn at(millis: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(millis)))
-    }
-
-    pub fn host(&self) -> HostClock {
-        let reading = Arc::clone(&self.0);
-        Arc::new(move || Timestamp::from_millis(reading.load(Ordering::SeqCst)))
-    }
-
-    pub fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    pub fn advance(&self, millis: u64) {
-        self.0.fetch_add(millis, Ordering::SeqCst);
-    }
 }
 
 pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
@@ -137,7 +111,15 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: fns(),
     }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -272,12 +254,24 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let arrivals: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let item = arrival(id);
+            assert_eq!(item.key().as_str(), id, "the fixture's delivery key");
+            item
+        })
+        .collect();
+    delivered_arrivals(layout, clock, &arrivals);
+}
+
+pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) -> Vec<Event> {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    ended(&opened.records, ids.len());
+    ended(&opened.records, arrivals.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
-    for id in ids {
-        let expected = arrival(id);
-        let key = DeliveryKey::new(id).expect("a delivery key");
+    for expected in arrivals {
+        let id = expected.key().as_str();
+        let key = expected.key().clone();
         let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
         let found: Vec<&Event> = events
             .iter()
@@ -301,6 +295,7 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
             "{id}: the payload's bytes"
         );
     }
+    events
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {
@@ -345,12 +340,6 @@ pub fn pause(layout: &Layout, clock: &StoreClock) {
 
 pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
-}
-
-pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), tls());
-    wired.expect("the root wires")
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -815,59 +804,6 @@ pub fn idle(stepped: &Stepped) -> bool {
             }
         },
     }
-}
-
-/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
-/// signs it, and `authority` is the root that signs the intermediate.
-pub struct Keys {
-    pub key_pem: String,
-    pub chain_pem: String,
-    pub authority: CertificateDer<'static>,
-}
-
-impl Keys {
-    pub fn tls(&self) -> Tls {
-        Tls {
-            key_pem: self.key_pem.clone(),
-            chain_pem: self.chain_pem.clone(),
-        }
-    }
-
-    /// `text` adds a newline after each PEM to form the empty-line delimiters for `read_tls`.
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n", self.key_pem, self.chain_pem)
-    }
-}
-
-pub fn keys() -> Keys {
-    let authority = |name: &str| {
-        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        (params, KeyPair::generate().expect("a key"))
-    };
-    let (root, root_key) = authority("case root");
-    let root_cert = root.self_signed(&root_key).expect("the root");
-    let (middle, middle_key) = authority("case intermediate");
-    let middle_cert = middle
-        .signed_by(&middle_key, &Issuer::new(root, root_key))
-        .expect("the intermediate");
-    let leaf_key = KeyPair::generate().expect("a key");
-    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
-    let leaf = leaf
-        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
-        .expect("the leaf");
-    Keys {
-        key_pem: leaf_key.serialize_pem(),
-        chain_pem: leaf.pem() + &middle_cert.pem(),
-        authority: root_cert.der().clone(),
-    }
-}
-
-pub fn tls() -> Tls {
-    keys().tls()
 }
 
 /// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.

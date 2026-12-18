@@ -47,6 +47,7 @@ fn main() -> ExitCode {
                 Recovery::Played,
                 &drill::kill::image(),
                 &mut out,
+                &mut err,
             ) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {

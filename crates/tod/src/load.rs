@@ -155,6 +155,7 @@ mod workloads {
 
     use super::{Figure, Load, Word, line};
     use crate::serve::Stops;
+    use crate::serve::host::HostFns;
     use crate::serve::layout::{Layout, SINK, SPOOL};
     use crate::serve::run::{Stepped, Stepper};
     use crate::serve::setup::{self, Opened};
@@ -314,7 +315,8 @@ mod workloads {
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let publish = BTreeSet::new();
         let layout = Layout::new(root).map_err(|_| Word::Workload)?;
-        setup::set_up(&layout, store_clock, &publish, ids, &stops).map_err(|_| Word::Workload)
+        let fns = HostFns::system();
+        setup::set_up(&layout, store_clock, &publish, ids, &stops, fns).map_err(|_| Word::Workload)
     }
 
     pub fn concurrent(root: &Path, store_clock: &HostClock) -> Result<Vec<Figure>, Word> {

@@ -1,3 +1,5 @@
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
 #[path = "service/case.rs"]
 mod support;
 #[path = "service/watch.rs"]
@@ -178,6 +180,19 @@ fn expected(drill: Drill, result: &str, seed: u64, violations: &[&str]) -> Strin
     )
 }
 
+fn run(
+    drill: Drill,
+    seed: u64,
+    parent: &Path,
+    recovery: Recovery,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let mut err = Vec::new();
+    let ran = drill::world::run(drill, seed, parent, recovery, out, &mut err);
+    assert_eq!(String::from_utf8_lossy(&err), "", "the error stream");
+    ran
+}
+
 fn played(
     drill: Drill,
     seed: u64,
@@ -266,6 +281,22 @@ mod dr_2_verdict_is_total {
             judged.facts().unpremised,
             "i5_e counted no premise: {judged:?}"
         );
+        let (passed, pass) = played(Drill::StopIntake, 0, case.root(), Recovery::Played);
+        assert_eq!(pass.verdict(), Verdict::Pass, "{pass:?}");
+        let mut ended = Judge::default();
+        ended.step(passed.judge.last().expect("a snapshot").clone());
+        ended.end(Drill::StopIntake);
+        assert!(ended.tally().is_clean(), "{:?}", ended.tally());
+        assert!(ended.tally().premise_count("end_intake") > 0, "end_intake");
+        assert_eq!(ended.tally().premise_count("i5_e"), 0, "i5_e");
+        let judged = ended.judged(Drill::StopIntake, Facts::default());
+        let facts = judged.facts();
+        assert!(
+            facts.unpremised && !facts.violated,
+            "a clean tally with no count of i5_e: {judged:?}"
+        );
+        assert_eq!(judged.verdict(), Verdict::Fail, "end_intake alone");
+        assert!(passed.world.remove(), "the run's names are removed");
         for (drill, step, end) in [
             (Drill::CancelWait, "i3_c", "end_waits"),
             (Drill::KillAfterAccept, "i2_a", "end_operations"),
@@ -380,7 +411,7 @@ mod dr_2_verdict_is_total {
         assert!(bursts.len() >= 2, "{bursts:?}");
         for seed in seeds {
             let mut out = Vec::new();
-            let ran = drill::world::run(
+            let ran = run(
                 Drill::StopIntake,
                 seed,
                 case.root(),
@@ -560,8 +591,7 @@ mod dr_4_one_line_and_status {
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
             let mut replay = Vec::new();
-            drill::world::run(drill, seed, &tmp, Recovery::Played, holder(), &mut replay)
-                .expect("a line");
+            run(drill, seed, &tmp, Recovery::Played, &mut replay).expect("a line");
             assert_eq!(replay, output.stdout);
             assert_eq!(
                 support::listing(&tmp),
@@ -569,6 +599,61 @@ mod dr_4_one_line_and_status {
                 "the replay's directory is gone"
             );
             case.finish();
+        }
+    }
+
+    fn without_comments(text: &str) -> String {
+        let lines = text.lines();
+        let kept: Vec<&str> = lines
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect();
+        kept.join("\n")
+    }
+
+    /// The `fnseed(` count catches a second `seed` in a nested module even when the expected clock call still
+    /// matches.
+    fn host_seeded(text: &str) -> bool {
+        let kept: String = without_comments(text).split_whitespace().collect();
+        let seed = "pubfnseed()->u64{seed_at(std::time::SystemTime::now())}";
+        kept.matches(seed).count() == 1 && kept.matches("fnseed(").count() == 1
+    }
+
+    fn drill_arm(text: &str) -> bool {
+        parent_arms::two_arms(&without_comments(text))
+    }
+
+    #[test]
+    fn seed_reads_the_hosts_clock_and_the_drills_arm_of_main_passes_it() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let module = fs::read_to_string(src.join("drill/mod.rs")).expect("the drill module");
+        assert!(
+            host_seeded(&module),
+            "seed() hands SystemTime::now() to seed_at"
+        );
+        let reading = "seed_at(std::time::SystemTime::now())";
+        let refused = [
+            module.replacen(reading, "seed_at(std::time::UNIX_EPOCH)", 1),
+            module.replacen(reading, "7", 1),
+            module.replacen(reading, "seed_at(started())", 1),
+            format!("{module}\nmod fixed {{\n    pub fn seed() -> u64 {{\n        7\n    }}\n}}\n"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, &module);
+            assert!(!host_seeded(planted), "{planted}");
+        }
+        let main = fs::read_to_string(src.join("main.rs")).expect("the binary's source");
+        assert!(drill_arm(&main), "the drill's arm passes drill::seed()");
+        parent_arms::check_relocations(&main, drill_arm);
+        let passed = "drill::seed(),";
+        assert_eq!(main.matches(passed).count(), 1, "one seed argument");
+        let refused = [
+            main.replacen(passed, "7,", 1),
+            main.replacen(passed, "drill::SEED_BOUND,", 1),
+            main.replacen(passed, "u64::from(std::process::id()),", 1),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, &main);
+            assert!(!drill_arm(planted), "{planted}");
         }
     }
 
@@ -580,15 +665,7 @@ mod dr_4_one_line_and_status {
                 let runs: Vec<Vec<u8>> = (0..2)
                     .map(|_| {
                         let mut out = Vec::new();
-                        drill::world::run(
-                            drill,
-                            seed,
-                            case.root(),
-                            Recovery::Played,
-                            holder(),
-                            &mut out,
-                        )
-                        .expect("a line");
+                        run(drill, seed, case.root(), Recovery::Played, &mut out).expect("a line");
                         out
                     })
                     .collect();
@@ -657,12 +734,13 @@ mod dr_4_one_line_and_status {
             let (open, cwd) = (dir(&case, "open", 0o777), dir(&case, "cwd", 0o700));
             let output = binary(&line_words(drill), &open, &cwd, Stream::Out);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(err, "", "a refused parent writes nothing to standard error");
             let (line, value) = one_line(&output.stdout);
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert_eq!(line, expected(drill, "invalid", seed, &[]));
             let mut out = Vec::new();
-            drill::world::run(drill, 3, &open, Recovery::Played, holder(), &mut out)
-                .expect("a line");
+            run(drill, 3, &open, Recovery::Played, &mut out).expect("a line");
             let (line, _) = one_line(&out);
             assert_eq!(line, expected(drill, "invalid", 3, &[]));
             assert_eq!(support::listing(&open), Vec::new(), "nothing is made");
@@ -674,14 +752,7 @@ mod dr_4_one_line_and_status {
     fn a_failed_drill_keeps_its_directory_and_prints_its_line() {
         let case = Case::new("drill-kept");
         let mut out = Vec::new();
-        let ran = drill::world::run(
-            Drill::CancelWait,
-            2,
-            case.root(),
-            Recovery::Left,
-            holder(),
-            &mut out,
-        );
+        let ran = run(Drill::CancelWait, 2, case.root(), Recovery::Left, &mut out);
         ran.expect("a line");
         let (line, _) = one_line(&out);
         assert_eq!(line, expected(Drill::CancelWait, "fail", 2, &["end_waits"]));
@@ -693,6 +764,86 @@ mod dr_4_one_line_and_status {
             .mode();
         assert_eq!(mode & 0o7777, 0o700);
         assert!(!tree(&kept).is_empty(), "the world's files stay");
+        case.finish();
+    }
+
+    #[test]
+    fn a_drill_that_builds_no_world_in_the_directory_it_made_reads_invalid_and_keeps_it() {
+        let case = Case::new("drill-made-invalid");
+        // The bundled SQLite defines `MAX_PATHNAME` as 512 bytes.
+        let mut deep = case.root().to_path_buf();
+        for _ in 0..2 {
+            deep.push("d".repeat(250));
+            fs::create_dir(&deep).expect("a new directory");
+            fs::set_permissions(&deep, Permissions::from_mode(0o700)).expect("the mode is set");
+        }
+        assert!(deep.as_os_str().len() > 512, "a path past the bound");
+        for (made, drill) in Drill::ALL.into_iter().enumerate() {
+            let mut out = Vec::new();
+            run(drill, 5, case.root(), Recovery::Played, &mut out).expect("a line");
+            let (line, _) = one_line(&out);
+            assert_eq!(line, expected(drill, "pass", 5, &[]), "a short parent");
+            let mut out = Vec::new();
+            run(drill, 5, &deep, Recovery::Played, &mut out).expect("a line");
+            let (line, _) = one_line(&out);
+            assert_eq!(line, expected(drill, "invalid", 5, &[]), "a store's path");
+            let kept = support::listing(&deep);
+            assert_eq!(
+                kept.len(),
+                made + 1,
+                "{drill:?}'s directory stays: {kept:?}"
+            );
+            for (name, _) in &kept {
+                let found = fs::symlink_metadata(deep.join(name)).expect("the directory reads");
+                assert!(found.is_dir(), "{name}");
+                assert_eq!(found.mode() & 0o7777, 0o700, "{name}");
+            }
+        }
+        case.finish();
+    }
+
+    /// `Planting::flush` leaves `planted` in the drill directory so removal fails after the pass line is flushed.
+    struct Planting<'a> {
+        parent: &'a Path,
+        written: Vec<u8>,
+    }
+
+    impl std::io::Write for Planting<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            for (name, _) in support::listing(self.parent) {
+                fs::write(self.parent.join(name).join("planted"), b"kept")?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_removal_that_fails_behind_a_flushed_pass_keeps_the_line_and_names_the_directory() {
+        let case = Case::new("drill-unremoved-directory");
+        for drill in Drill::ALL {
+            let parent = dir(&case, drill.name(), 0o700);
+            let (parent, written) = (parent.as_path(), Vec::new());
+            let (mut out, mut err) = (Planting { parent, written }, Vec::new());
+            let ran = drill::world::run(drill, 6, parent, Recovery::Played, &mut out, &mut err);
+            assert!(
+                ran.is_ok(),
+                "the answer that main ends at status 0: {ran:?}"
+            );
+            let (line, _) = one_line(&out.written);
+            assert_eq!(line, expected(drill, "pass", 6, &[]));
+            let kept = support::listing(parent);
+            assert_eq!(kept.len(), 1, "the drill's directory stays: {kept:?}");
+            let made = parent.join(&kept[0].0);
+            let named = format!("tod drill: {} was not removed\n", made.display());
+            assert_eq!(String::from_utf8_lossy(&err), named, "one line");
+            let left: Vec<PathBuf> = tree(&made).into_iter().map(|(path, _, _)| path).collect();
+            assert_eq!(left, [made.join("planted")], "the world's names are gone");
+        }
         case.finish();
     }
 
@@ -711,7 +862,7 @@ mod dr_4_one_line_and_status {
     #[test]
     fn a_passing_drill_whose_line_is_not_written_keeps_its_directory_and_answers_the_error() {
         let case = Case::new("drill-unwritten");
-        let ran = drill::world::run(
+        let ran = run(
             Drill::StopIntake,
             0,
             case.root(),
@@ -763,26 +914,22 @@ mod dr_4_one_line_and_status {
 
 mod dr_1_own_directory_live_root_unopened {
     use super::*;
-    use std::sync::Arc;
-    use tod::serve::health::{HealthFile, Status};
-    use tod_core::ports::clock::InMemoryClock;
+    use support::StoreClock;
 
     #[test]
     fn each_drill_run_from_a_wired_root_leaves_its_listing_sizes_and_inodes_unchanged() {
         let (case, elsewhere) = (Case::new("drill-wired-root"), Case::new("drill-tmp"));
-        let clock = Arc::new(InMemoryClock::new(drill::world::START));
-        let args =
-            tod::serve::args::parse(support::LINE.map(Into::into)).expect("service arguments");
-        let mut health = HealthFile::new(
-            &case.layout(),
-            args.region().clone(),
-            clock,
-            Arc::new(|_| {}),
+        let clock = StoreClock::at(drill::world::START.as_millis());
+        let opened = support::service_root(&case, &clock);
+        let registered = tod::load::cursor(&*opened.records).expect("the registered cursor");
+        assert_eq!(
+            registered.created_at,
+            drill::world::START,
+            "the registration reads the store's fixed clock"
         );
-        health
-            .write(Status::Starting)
-            .expect("the service health file");
-        drop(tod::load::set_up(case.root(), &tod::load::host_clock()).expect("the service stores"));
+        drop(opened);
+        let health = fs::read_to_string(case.layout().health()).expect("the service's health file");
+        assert!(health.contains(r#""status":"starting""#), "{health}");
         let before = tree(case.root());
         assert!(before.len() > 5, "the root is wired: {before:?}");
         let mut watched = vec![case.root().to_path_buf()];

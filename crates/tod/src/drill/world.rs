@@ -24,6 +24,7 @@ use super::verdict::{Facts, Judge, Judged, Verdict, line};
 use super::{DESTINATION, Drill, Recovery, cancel_wait, kill, stop_intake};
 use crate::load;
 use crate::serve::Stops;
+use crate::serve::host::HostFns;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup::{self, Opened};
 use crate::serve::stop::Stop;
@@ -77,7 +78,15 @@ impl World {
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let layout = Layout::new(run.path()).ok()?;
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &*entropy);
-        let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
+        let opened = setup::set_up(
+            &layout,
+            &store_clock,
+            &publish,
+            ids,
+            &stops,
+            HostFns::system(),
+        );
+        let opened = opened.ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
         let compartment = wire::registered(&opened, &publish).ok()?;
         let base = fresh_base(&opened)?;
@@ -145,9 +154,8 @@ impl World {
         };
         let blobs = &self.opened.blobs;
         let bytes = blobs.get(self.compartment, &event.payload_hash)?;
-        let cursor = last.cursor(delivery.source().clone()).ok_or(Missed)?;
-        let placed = (event.scope, event.compartment) == (cursor.scope, cursor.compartment)
-            && event.compartment == self.compartment;
+        let registered = (self.compartment.scope(), self.compartment);
+        let placed = (event.scope, event.compartment) == registered;
         Ok((placed && bytes.as_deref() == Some(sent.payload())).then_some(event.id))
     }
 
@@ -393,6 +401,7 @@ fn judged(drill: Drill, played: Played) -> Judged {
     if stands { judged } else { Judged::unbuilt() }
 }
 
+/// `run` names the drill's directory in one line on `err` when its removal fails after the flushed `pass` line.
 pub fn run(
     drill: Drill,
     seed: u64,
@@ -400,18 +409,23 @@ pub fn run(
     recovery: Recovery,
     holder: &Path,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> io::Result<()> {
     let print = |out: &mut dyn Write, judged: &Judged| {
         writeln!(out, "{}", line(drill, seed, judged)).and_then(|()| out.flush())
     };
-    let mut written = None;
-    let _ = load::within(parent, |dir| {
+    let (mut written, mut flushed) = (None, None);
+    let ended = load::within(parent, |dir| {
         let judged = judge(drill, seed, dir, recovery, holder);
         let done = written.insert(print(out, &judged));
         let kept = io::Error::from(io::ErrorKind::Other);
         let removable = judged.verdict() == Verdict::Pass && done.is_ok();
+        flushed = removable.then(|| dir.to_path_buf());
         removable.then_some(()).ok_or(kept)
     });
+    if let (Err(_), Some(dir)) = (ended, flushed) {
+        let _ = writeln!(err, "tod drill: {} was not removed", dir.display());
+    }
     written.unwrap_or_else(|| print(out, &Judged::unbuilt()))
 }
 
@@ -422,7 +436,7 @@ mod tests {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -439,8 +453,8 @@ mod tests {
     use tod_core::records::{
         Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
         EffectKind, Event, EventId, EventKind, EventStatus, Key, Note, Operation, OperationId,
-        Position, Receipt, ScopeId, Serves, SourceId, TaskId, TaskState, Timestamp, Wait,
-        WaitState, WorkerId,
+        Position, Receipt, ScopeId, Serves, SourceCursor, SourceId, TaskId, TaskState, Timestamp,
+        Wait, WaitState, WorkerId,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::Kernel;
@@ -454,6 +468,7 @@ mod tests {
     use crate::drill::{Drill, Recovery, cancel_wait, stop_intake};
     use crate::load;
     use crate::serve::Stops;
+    use crate::serve::host::HostFns;
     use crate::serve::layout::SINK;
     use crate::serve::setup;
     use crate::serve::stop::Stop;
@@ -1032,6 +1047,36 @@ mod tests {
         put(&elsewhere, Expect::Version(version()));
         world.observe(&mut judge).expect("a snapshot");
         assert_eq!(world.stored(&judge, &sent), Ok(None), "another scope");
+        let cursor_key = Key::SourceCursor(setup::source());
+        let cursor_row = || world.opened.records.get(&cursor_key).unwrap().unwrap();
+        let Record::SourceCursor(registered) = cursor_row().into_record() else {
+            panic!("a cursor");
+        };
+        assert_eq!(registered.scope, placed.scope, "the registered scope");
+        let mut moved = registered.clone();
+        moved.scope = elsewhere.scope;
+        let put_cursor = |cursor: &SourceCursor| {
+            let expect = Expect::Version(cursor_row().version());
+            let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), expect);
+            world.opened.records.commit(put).expect("a commit");
+        };
+        put_cursor(&moved);
+        world.observe(&mut judge).expect("a snapshot");
+        let last = judge.last().unwrap();
+        let cursor = last.cursor(setup::source()).expect("the cursor");
+        let event = last.events().next().expect("the event");
+        assert_eq!(cursor.scope, event.scope, "both rows under one scope");
+        assert_eq!(
+            (cursor.compartment, event.compartment),
+            (world.compartment, world.compartment),
+            "both rows in the registered compartment"
+        );
+        assert_eq!(
+            world.stored(&judge, &sent),
+            Ok(None),
+            "the cursor and the event under one scope other than the registered one"
+        );
+        put_cursor(&registered);
         elsewhere.scope = placed.scope;
         elsewhere.compartment = CompartmentId::of(ScopeId::STORE);
         assert_ne!(elsewhere.compartment, world.compartment);
@@ -1220,7 +1265,8 @@ mod tests {
         let publish = BTreeSet::from([DestinationId::new(DESTINATION).unwrap()]);
         let stops: Stops = Arc::new(|_: Stop<'_>| {});
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &entropy);
-        let reopened = setup::set_up(&layout, &store_clock, &publish, ids, &stops);
+        let fns = HostFns::system();
+        let reopened = setup::set_up(&layout, &store_clock, &publish, ids, &stops, fns);
         let reopened = reopened.expect("the root opens again");
         let found = [reopened.spool.last(&source), reopened.spool.acked(&source)];
         assert_eq!(found.map(Result::ok), [Some(tail); 2], "a drained source");
@@ -1334,20 +1380,47 @@ mod tests {
         EventKept,
         /// `EventUnbound` clears `event.task` when the transaction's sole put is a handled event.
         EventUnbound,
+        CursorRewritten {
+            at_first_listing: bool,
+        },
+        /// `TaskMarked` sets `woken` on the event's cancelled task when the transaction's sole put is a handled
+        /// event.
+        TaskMarked,
+        /// `BindingDropped` omits each event put from a transaction that puts a new task.
+        BindingDropped,
+        /// `SinkCut` replaces the sink with a directory at the first commit that puts a note or a cancelled task.
+        SinkCut,
+        /// `ScopeMoved` stores each event that a transaction puts with the cursor, and that cursor, under
+        /// `ScopeId::STORE`.
+        ScopeMoved,
+        /// `NoteTwice` follows each commit that puts a note with a second put of the same note.
+        NoteTwice,
     }
 
     struct Faulted {
         real: Arc<dyn RecordStore>,
         fault: Option<Fault>,
         shown: AtomicBool,
+        sink: PathBuf,
     }
 
     impl Faulted {
         fn stored(&self, record: &Record, puts: &[Put]) -> Record {
-            let beside_wait = puts
-                .iter()
-                .any(|put| put.record().kind() == RecordKind::Wait);
+            let beside = |kind: RecordKind| puts.iter().any(|put| put.record().kind() == kind);
+            let beside_wait = beside(RecordKind::Wait);
             match (self.fault, record.clone()) {
+                (Some(Fault::ScopeMoved), Record::Event(mut event))
+                    if beside(RecordKind::SourceCursor) =>
+                {
+                    event.scope = ScopeId::STORE;
+                    Record::Event(event)
+                }
+                (Some(Fault::ScopeMoved), Record::SourceCursor(mut cursor))
+                    if beside(RecordKind::Event) =>
+                {
+                    cursor.scope = ScopeId::STORE;
+                    Record::SourceCursor(cursor)
+                }
                 (Some(Fault::TaskKept), Record::Task(mut task))
                     if task.state == TaskState::Cancelled =>
                 {
@@ -1383,8 +1456,26 @@ mod tests {
                 return None;
             };
             let woken = event.status == EventStatus::Handled && task.state == TaskState::Cancelled;
-            task.state = TaskState::Pending;
+            match self.fault? {
+                Fault::TaskWoken => task.state = TaskState::Pending,
+                Fault::TaskMarked => task.woken = true,
+                _ => return None,
+            }
             woken.then(|| Transaction::new().put(Record::Task(task), Expect::Version(version)))
+        }
+
+        fn cut(&self, transaction: &Transaction) {
+            let cuts = |put: &Put| match put.record() {
+                Record::Note(_) => true,
+                Record::Task(task) => task.state == TaskState::Cancelled,
+                _ => false,
+            };
+            let cut = self.fault == Some(Fault::SinkCut) && transaction.puts().iter().any(cuts);
+            if cut && !self.shown.swap(true, Ordering::SeqCst) {
+                let aside = self.sink.with_extension("aside");
+                fs::rename(&self.sink, aside).expect("the sink moves aside");
+                fs::create_dir(&self.sink).expect("a directory under the sink's name");
+            }
         }
     }
 
@@ -1459,6 +1550,16 @@ mod tests {
             after: Option<&Key>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
+            let listed = matches!(entry, IndexEntry::Source);
+            if let (Some(Fault::CursorRewritten { at_first_listing }), true) = (self.fault, listed)
+                && self.shown.swap(true, Ordering::SeqCst) != at_first_listing
+            {
+                let row = self.real.get(&Key::SourceCursor(setup::source()))?;
+                let row = row.expect("the source's cursor");
+                let again = Expect::Version(row.version());
+                let again = Transaction::new().put(row.into_record(), again);
+                self.real.commit(again).expect("the cursor is put again");
+            }
             self.real.records_with(entry, after, limit)
         }
 
@@ -1473,6 +1574,12 @@ mod tests {
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.cut(&transaction);
+            let new_task = |put: &Put| {
+                put.record().kind() == RecordKind::Task && matches!(put.expect(), Expect::Absent)
+            };
+            let unbound = self.fault == Some(Fault::BindingDropped)
+                && transaction.puts().iter().any(new_task);
             let mut stored = Transaction::new();
             for guard in transaction.guards() {
                 stored = match guard.clone() {
@@ -1481,27 +1588,47 @@ mod tests {
                 };
             }
             for put in transaction.puts() {
+                if unbound && put.record().kind() == RecordKind::Event {
+                    continue;
+                }
                 let record = self.stored(put.record(), transaction.puts());
                 stored = stored.put(record, put.expect());
             }
-            let woken = (self.fault == Some(Fault::TaskWoken)).then(|| self.woken(&transaction));
+            let woken = self.woken(&transaction);
             self.real.commit(stored)?;
-            woken
-                .flatten()
-                .map_or(Ok(()), |woken| self.real.commit(woken))
+            for put in transaction.puts() {
+                if let (Some(Fault::NoteTwice), Record::Note(note)) = (self.fault, put.record()) {
+                    let row = self.real.get(&Key::Note(note.id)).expect("a read");
+                    let again = Expect::Version(row.expect("the note's row").version());
+                    let again = Transaction::new().put(put.record().clone(), again);
+                    self.real.commit(again).expect("the note is put again");
+                }
+            }
+            woken.map_or(Ok(()), |woken| self.real.commit(woken))
         }
     }
 
-    /// `played_over` plays `drill` at `seed` in a new world whose kernel is a second `Kernel` over the service's
-    /// ports, with the record store wrapped in `Faulted`, and answers the judged run.
-    fn played_over(case: &Scratch, drill: Drill, seed: u64, fault: Option<Fault>) -> Judged {
+    /// `faulted` replaces the world's kernel with a second `Kernel` over the service's ports, with the record
+    /// store wrapped in `Faulted`.
+    fn faulted(case: &Scratch, drill: Drill, seed: u64, fault: Option<Fault>) -> World {
         let mut world = World::build(case.path(), drill, !seed).expect("a world");
         let entropy = Arc::new(InMemoryEntropy::new(!seed ^ (1 << 63)));
         let fixed = Fixed::default();
         let mut ports = wire::service_ports(&world.opened, &fixed, world.clock.clone(), entropy);
         let (real, shown) = (ports.record_store.clone(), AtomicBool::new(false));
-        ports.record_store = Arc::new(Faulted { real, fault, shown });
+        let sink = world.layout.data().join(SINK);
+        ports.record_store = Arc::new(Faulted {
+            real,
+            fault,
+            shown,
+            sink,
+        });
         world.kernel = Kernel::new(ports, WorkerId::mint(START, 1).expect("an id"));
+        world
+    }
+
+    fn played_over(case: &Scratch, drill: Drill, seed: u64, fault: Option<Fault>) -> Judged {
+        let world = faulted(case, drill, seed, fault);
         let played = played(drill, seed, world, Recovery::Played, Path::new(""));
         let judged = played.judge.judged(drill, played.facts);
         assert!(played.world.remove(), "the run's names are removed");
@@ -1575,5 +1702,71 @@ mod tests {
             late,
             Fault::EventUnbound,
         );
+    }
+
+    #[test]
+    fn a_status_that_puts_the_cursor_again_reads_fail_by_a_missed_answer() {
+        for at_first_listing in [true, false] {
+            let fault = Fault::CursorRewritten { at_first_listing };
+            pinned("drill-pin-cursor", Drill::StopIntake, 0, fault);
+        }
+    }
+
+    #[test]
+    fn a_take_in_that_stores_its_rows_under_another_scope_reads_fail_by_a_missed_answer() {
+        pinned("drill-pin-scope", Drill::StopIntake, 0, Fault::ScopeMoved);
+    }
+
+    #[test]
+    fn a_raise_that_puts_the_stale_note_twice_reads_fail_by_a_missed_answer() {
+        pinned("drill-pin-note", Drill::StopIntake, 0, Fault::NoteTwice);
+    }
+
+    #[test]
+    fn a_losing_completion_that_sets_the_tasks_woken_bit_reads_fail_by_a_missed_answer() {
+        let late = cancel_wait_seed(false);
+        pinned(
+            "drill-pin-marked",
+            Drill::CancelWait,
+            late,
+            Fault::TaskMarked,
+        );
+    }
+
+    #[test]
+    fn a_bind_that_leaves_the_trigger_unbound_reads_fail_by_a_missed_answer() {
+        for early in [true, false] {
+            let seed = cancel_wait_seed(early);
+            pinned(
+                "drill-pin-bind",
+                Drill::CancelWait,
+                seed,
+                Fault::BindingDropped,
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_error_behind_a_snapshot_that_read_reads_invalid_with_no_end_clause() {
+        let case = case("drill-cut-behind");
+        let late = cancel_wait_seed(false);
+        for (drill, seed) in [(Drill::StopIntake, 0), (Drill::CancelWait, late)] {
+            let world = faulted(&case, drill, seed, Some(Fault::SinkCut));
+            let sink = world.layout.data().join(SINK);
+            let played = played(drill, seed, world, Recovery::Played);
+            assert!(played.facts.unseen && played.facts.missed, "{drill:?}");
+            let last = played.judge.last().expect("a snapshot ahead of the cut");
+            let at_end = drill.end()(last);
+            assert!(!at_end.is_clean(), "{drill:?}: an end call reads a clause");
+            let [_, end] = drill.named_predicates();
+            assert_eq!(played.judge.tally().premise_count(end), 0, "{drill:?}");
+            let judged = played.judge.judged(drill, played.facts);
+            assert!(judged.violations().is_empty(), "{judged:?}");
+            assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
+            fs::remove_dir(&sink).unwrap();
+            fs::rename(sink.with_extension("aside"), &sink).unwrap();
+            assert!(played.world.remove(), "the run's names are removed");
+        }
+        finish(&case);
     }
 }

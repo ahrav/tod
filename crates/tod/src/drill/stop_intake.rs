@@ -62,12 +62,17 @@ pub(super) fn script(
     let at = Timestamp::from_millis(bound + 1);
     let note = expected.note(cursor.scope, cursor.compartment, at);
     let unrecorded = StandingAlert::new(expected.clone(), false);
+    let key = Key::SourceCursor(source.clone());
+    let cursor_row = |judge: &Judge| judge.last()?.records().get(&key).cloned();
+    let before = cursor_row(judge);
     facts.missed |= !world.kernel.status()?.alerts.contains(&unrecorded);
     world.observe(judge)?;
+    facts.missed |= cursor_row(judge) != before;
     let raised = raise(world, judge)?;
     let rows = judge.last().ok_or(Missed)?.records();
     let row = rows.get(&Key::Note(id)).cloned();
-    facts.missed |= row.as_ref().map(Versioned::record) != note.map(Record::Note).as_ref();
+    facts.missed |= row != note.map(|note| Versioned::new(Record::Note(note), 1));
+    let before = cursor_row(judge);
     let alerts = world.kernel.status()?.alerts;
     let ours =
         |alert: &Alert| matches!(alert, Alert::StaleIntake { source: of, .. } if *of == source);
@@ -75,6 +80,7 @@ pub(super) fn script(
     facts.unseen = !(stale && raised.len() == 1 && listed == 1);
     facts.missed |= raised != [id] || !alerts.contains(&StandingAlert::new(expected, true));
     world.observe(judge)?;
+    facts.missed |= cursor_row(judge) != before;
     world.clock.set(Timestamp::from_millis(bound + 2));
     facts.missed |= !raise(world, judge)?.is_empty();
     if played {
