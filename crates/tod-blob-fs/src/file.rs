@@ -114,10 +114,9 @@ impl FsBlobStore {
     /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored
     /// read of `blob.hash` the engine refuses the upsert, whose conflict target names that column, so a `put`
     /// fails at the step "write the payload" inside its transaction and quarantines the handle. The
-    /// connection's hooks run
-    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that
-    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks,
-    /// and hooks on two handles that call each other can form a lock cycle.
+    /// handle holds its lock during the checks and throughout `put`, `put_batch`, `get`, and `get_within`.
+    /// A connection hook that calls or waits on this handle deadlocks, even for `fault` or another compartment.
+    /// Hooks on two handles that call each other can form a lock cycle.
     ///
     /// # Errors
     ///
@@ -327,6 +326,20 @@ impl FsBlobStore {
             return Err(OpenError::unsupported(CHECKS));
         }
         check(&guard, compartment)?;
+        if adopted {
+            const CHECK: &str = "check the payload byte count";
+            let mut stmt = guard
+                .prepare("SELECT narg FROM pragma_function_list WHERE name='octet_length' AND NOT builtin")
+                .map_err(OpenError::engine(CHECK))?;
+            let arities = stmt
+                .query_map([], |row| row.get::<_, i32>(0))
+                .map_err(OpenError::engine(CHECK))?;
+            for arity in arities {
+                if matches!(arity.map_err(OpenError::engine(CHECK))?, -1 | 1) {
+                    return Err(OpenError::unsupported(CHECK));
+                }
+            }
+        }
         drop(guard);
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));
