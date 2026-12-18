@@ -12,8 +12,8 @@ drained spool.
 
 **The take-in beside a run.** The worker keeps one more private value, `taken_at`: the store's clock reading of its
 last pass that ran the take-in. A seeking pass sets it and runs the take-in, as before. A running pass, behind its
-deadline judgment and its renewal and ahead of its relay, compares the pass's one reading of the store's clock with
-that value:
+deadline judgment and its renewal and ahead of its relay, compares the reading of the store's clock at the pass's
+top with that value:
 
 | The running pass | What it does ahead of its relay |
 |---|---|
@@ -30,19 +30,26 @@ that value:
 - The renewal comes first: a pass whose renewal the store refused as `Contended` or `Unavailable` takes nothing in,
   and the pass that renews does. The landed case `renewal_refused_for_now_is_due_again` holds a pass of a refused
   renewal to the renewal's commit attempts alone, and it passes unedited.
-- A waking pass takes nothing in; a wake holds at most three of them. The pass that ends a run at its deadline
-  returns ahead of the take-in, and the next pass seeks and takes in.
-- The pass still reads the store's clock once at its top and judges the deadline, the renewal and the take-in's turn
-  by that reading. The take-in reads the clock itself, as it does in a seeking pass.
+- A waking pass takes nothing in; a wake holds at most three of them. The pass whose top reading stands at or past
+  the run's deadline returns ahead of the take-in, and the next pass seeks and takes in.
+- The pass reads the store's clock at its top and judges the deadline, the renewal and the take-in's turn by that
+  reading; a running pass that took in reads the store's clock once more behind the take-in and judges the deadline
+  by that second reading ahead of its poll (Scope item 1 of #276, as the lead amended it on finding C1 of the first
+  review round). At or past the deadline that pass ends the run with `Deadline` by the path of the top judgment: one
+  stop of the peer, no poll and no relay, and what the take-in committed stays. Where the second reading fails, the
+  pass answers `Quiet`, polls nothing and keeps its phase, a lease that it renewed and `taken_at`. A pass that takes
+  nothing in makes no added port call. The take-in reads the clock itself, as it does in a seeking pass.
 - The cost in port calls, counted over one source with in-memory adapters: a relayed read below the bound makes 7
   record-store calls beside the runner's poll and answer, as before. A pass at the bound adds the take-in's calls:
   8 record-store calls and 2 spool calls (a read and an acknowledgement) for the first source where nothing is new,
   6 record-store calls (one of them the cursor's commit) and 2 spool calls for each further source where nothing is
   new, 2 record-store calls for each bound event pending in a page, and 10 record-store calls, 2 spool calls and one
-  blob put more for an arrival that it stores and binds. A relayed read whose own trigger is pending in the page thus
-  makes 17 record-store calls and 2 spool calls at the bound against 7 record-store calls below it. So the readings
-  at the tops of a held run's passes that take in stand at least 1,000 ms of store time apart, whatever the caller's
-  step, and each take-in's own calls come behind its pass's reading.
+  blob put more for an arrival that it stores and binds. The take-in's walk of open tool calls, from ticket 288,
+  adds one reading of the store's clock where it rests and its own reads where it runs, and the pass reads the
+  store's clock once more behind the take-in. A relayed read whose own trigger is pending in the page thus makes 19
+  record-store calls and 2 spool calls at the bound against 7 record-store calls below it. So the readings at the
+  tops of a held run's passes that take in stand at least 1,000 ms of store time apart, whatever the caller's step,
+  and each take-in's own calls come behind its pass's top reading.
 
 **What the bound gives.** A caller's step is the store time between two passes it makes. A delivery appended to a
 listed source during a held run is taken in by the first running pass whose reading stands 1,000 ms or more past
@@ -154,22 +161,26 @@ entry states what replaces each sentence.
 
 - The specification's decision 4 (#72): "A running pass judges the deadline, renews where a third of the lease term
   has passed on the store's clock since the grant or the last renewal, then relays at most one request." The pass now
-  also takes in at the bound, between the renewal and the relay.
+  also takes in at the bound, between the renewal and the relay, and a pass that took in judges the deadline again
+  behind its take-in, ahead of the relay.
 - #82's text on the take-in: "A waking or running pass never calls it." A running pass calls the take-in at the
   bound; a waking pass still never does.
 - `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`: "does one bounded piece of work in a pass and
   returns what it did". A running pass's `WorkerPass` names its renewal and its relay and holds no report of its
   take-in, so a pass that took in returns `Quiet`, `Relayed` or, where its poll or relay found the run's end,
-  `Ended`, as one that did not. An end judged ahead of the take-in (the deadline, or a cancel or a lost lease that the
-  renewal reports) comes from a pass that took nothing in. The service's `Stepped::idle` of
-  `crates/tod/src/serve/run.rs`, which chooses the idle wait, and the tally of
+  `Ended`, as one that did not; it also returns `Ended(Deadline)` where its reading behind the take-in stands at or
+  past the deadline, and `Quiet` where that reading fails. An end judged ahead of the take-in (the deadline, or a
+  cancel or a lost lease that the renewal reports) comes from a pass that took nothing in. The service's
+  `Stepped::idle` of `crates/tod/src/serve/run.rs`, which chooses the idle wait, and the tally of
   `crates/tod-runner-child/tests/support/world.rs` read the pass kind and infer no take-in from it.
 - The specification's named limits (#72): "A run sees its own tool result or answer only after it parks or after the
   caller runs the take-in." Or after a pass of the run takes in: a pass that reads the store's clock at most 1,000 ms
   and one step behind the result's arrival and settles the wait by the figures of "What the bound gives", but for the
   cases of limit 8.
 - `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`: "A pass reads the store's clock once, at its
-  top, and judges the deadline and the renewal by that reading". It judges the take-in's turn by that reading too.
+  top, and judges the deadline and the renewal by that reading". It judges the take-in's turn by that reading too,
+  and a running pass that took in reads the store's clock once more behind its take-in and judges the deadline again
+  by that reading.
 - `82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md`: "In addition to the phase, lease, run ID,
   deadline and unknown-submit count, intake needs each distinct source's page key and remaining page budget (or a
   count still to retry), and retry state for known completions. These survive passes; tallies and replies do not."
@@ -180,8 +191,9 @@ entry states what replaces each sentence.
   stood still while a host's one worker held a run, and the rule above ties a cursor's staleness bound to the take-in's
   bound.
 - `82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md`: "Ending the run commits nothing." The end itself
-  still commits nothing. A pass at the bound whose poll or relay finds the end has made its take-in's commits first, as
-  a renewal in the same pass already could before this change.
+  still commits nothing. A pass at the bound that ends the run by its reading behind the take-in, or whose poll or
+  relay finds the end, has made its take-in's commits first, as a renewal in the same pass already could before this
+  change.
 
 The first half of the sentence of `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md` quoted above,
 that the worker "does one bounded piece of work in a pass" (also #72's decision 4), stands: a pass at the bound makes
@@ -200,10 +212,14 @@ one take-in of at most one page a source and one relay, as a seeking pass makes 
    SQLite adapter's paged read visits that set for each page
    (`171-pending-events-reads-the-ids-of-a-source-s-pending-events.md`), both ahead of the relay. A take-in starts
    only where the renewal is not left due, so at the pass's reading more than 20,000 ms stand to the lease's expiry; a
-   slow renewal commit in the same pass and the take-in's own calls spend that margin, and the pass judges neither the
-   lease nor the deadline again ahead of its relay. P5-END's "none at or past its deadline" (#72) holds by the reading
-   at the top of the pass, so a take-in longer than the time left to the deadline starts the relay past it, and the
-   next pass ends the run. The code gives the take-in no bound in store time, only counts. Each source makes one chunk
+   slow renewal commit in the same pass and the take-in's own calls spend that margin, and the pass judges the lease no
+   more ahead of its relay. The deadline is sampled at the top of every pass and, in a running pass that took in, once
+   more behind the take-in and ahead of the poll: at or past the deadline that pass ends the run with no poll and no
+   relay, so a take-in longer than the time left to the deadline ends the run in its own pass, and P5-END's "none at
+   or past its deadline" (#72) holds at each sampled reading. The second reading is no fence on a later poll, verb or
+   commit: the poll, the relayed verb and its commits run behind it in store time, and in a pass that takes nothing in
+   the renewal's commit attempts between the top judgment and the poll keep their gap, as on the default branch before
+   this ticket. The code gives the take-in no bound in store time, only counts. Each source makes one chunk
    for each spool read that returns arrivals, until its page of arrivals is consumed or a read returns none: one chunk
    for each `COMMIT_BOUND` arrivals where every read fills its chunk, and up to one for each arrival of the page where
    reads come back short. Each chunk takes up to eight plans, and a chunk whose spool read fails takes up to eight more
@@ -214,10 +230,12 @@ one take-in of at most one page a source and one relay, as a seeking pass makes 
    every scope of the event's chain, a count that no constant bounds: `TRANSACTION_BOUND` (64) bounds the commit, and
    a chain past 60 scopes is read once more and refused as `TooLarge`
    (`205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md` counts 126 point reads at 61 scopes). Such an
-   event stays pending, so each later take-in whose page lists it walks the chain again. So the relay starts past the
-   deadline by the store time of the renewal's calls, the take-in's calls to the record store, the spool and the blob
-   store, the runner's poll that hands the request over and the worker's own work between them; these are counts and
-   no budget of time, and the sum follows the slowest of those calls. A take-in longer than the lease's margin
+   event stays pending, so each later take-in whose page lists it walks the chain again. So a relay behind a take-in
+   starts after its pass's second deadline judgment by the store time of the runner's poll that hands the request
+   over and the worker's own work between them, and a relay in a pass that takes nothing in starts after the top
+   judgment by the store time of the renewal's calls as well; the take-in's calls to the record store, the spool and
+   the blob store spend the lease's margin, these are counts and no budget of time, and the sum follows the slowest of
+   those calls. A take-in longer than the lease's margin
    lets the lease expire, open to another worker's claim. A successor's grant raises the token, so the run's fenced
    verbs answer `LeaseLost` from then; its reads, its wake context and its row keys, which the relay serves by the task
    alone, are served until a renewal or a fenced verb ends the run, and the grant retracts no effect admitted before
@@ -264,7 +282,7 @@ one take-in of at most one page a source and one relay, as a seeking pass makes 
    ahead of the relay. By the lead's ruling those legs now claim one millisecond short of the call's limit, and every
    assertion of the case stands.
 
-**The cases.** Two cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the rule.
+**The cases.** Four cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the rule.
 `held_run_stores_a_delivery_within_its_take_in_bound` holds a run more than four times a cursor's staleness bound of
 1,600 to 3,000 ms beside a quiet peer and a peer that reads the source's cursor at every pass, checks each running pass
 against the first two rows of the table above, with one due walk in a pass that takes in and none in another, and the
@@ -274,10 +292,18 @@ placed behind the relay turns it red.
 `held_run_takes_in_at_its_bound_and_in_no_pass_before` places seven passes at stated store times: the waking pass at
 the bound, the run's first pass at the bound, a pass one millisecond short of it whose clock moves to the bound
 behind its one reading, the pass at it, a pass whose renewal the store refuses, the pass that renews and the pass at
-the deadline. The claiming pass and the run's first pass move the clock behind their one reading too, so a worker
+the deadline. The claiming pass and the run's first pass move the clock behind their top reading too, so a worker
 that kept a later reading misses the next bound. A second leg holds three waking passes, one behind an unknown submit
 at the bound, one behind a second unknown submit a millisecond short of the renewal, and one that renews, to no read
 of the cursor and no due walk, and the run's first pass behind them to the cursor's one commit. A third leg holds a
 run's own wait due at a running pass behind the bound: that pass's take-in settles it `TimedOut` ahead of the relay,
 the relayed wake context holds it `TimedOut`, and the park behind it is refused. Case 1 also pushes a
 page and one more arrival during the run and holds the next take-in to that page and the one behind it to the tail.
+`held_run_ends_at_a_deadline_that_its_take_in_reaches` holds the reading behind the take-in: a hook on the take-in's
+cursor commit carries the store's clock to the run's deadline, and the pass commits the cursor alone, ends with
+`Deadline`, stops the peer once and polls nothing; in a leg 1 ms short of the deadline the pass relays the peer's
+queued read. Its pass below the bound reads the store's clock once, as before this change, and each pass that takes
+in reads it six times: at the top, four times in the take-in and once behind it.
+`held_run_keeps_its_phase_where_the_reading_behind_its_take_in_fails` fails that reading in a pass that renews and
+takes in: the pass answers `Quiet` and polls nothing, the next pass a millisecond short of the bound relays the run's
+read with no renewal and no take-in, and the pass at the bound takes in.
