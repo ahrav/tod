@@ -18,6 +18,8 @@ use tod_core::{
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
 #[cfg(feature = "listener-https")]
+use tod_intake_spool::IntakeSpool;
+#[cfg(feature = "listener-https")]
 use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
 use tod_reference_reader::{Kind, Reader};
@@ -64,6 +66,8 @@ pub struct Wired {
     pub entropy: Arc<OsEntropy>,
     pub reader: Reader,
     pub listener: Bound,
+    /// The spool handle that the listener's workers share for the intake's appends.
+    pub producer: Arc<IntakeSpool>,
 }
 
 #[must_use]
@@ -107,13 +111,14 @@ pub fn wire(
     let region = args.region().as_str().to_owned();
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
-        layout.make_client().map_err(|_| Reason::Listener)?;
-        let listener = bound(args, &reader, &reads.references)?;
-        Ok((opened, entropy, listener))
-    });
+    let started =
+        open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy, producer)| {
+            layout.make_client().map_err(|_| Reason::Listener)?;
+            let listener = bound(args, &reader, &reads.references)?;
+            Ok((opened, entropy, listener, producer))
+        });
     match started {
-        Ok((opened, entropy, listener)) => Some(Wired {
+        Ok((opened, entropy, listener, producer)) => Some(Wired {
             layout,
             health,
             opened,
@@ -122,6 +127,7 @@ pub fn wire(
             entropy,
             reader,
             listener,
+            producer: Arc::new(producer),
         }),
         Err(reason) => {
             let _ = health.write(Status::Unhealthy(reason));
@@ -164,18 +170,13 @@ fn open(
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
     stops: &Stops,
-) -> Result<(Opened, Arc<OsEntropy>), Reason> {
+) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Reason> {
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
-    let producer_directory =
-        std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
-    producer_directory
-        .try_lock_shared()
-        .map_err(|_| Reason::Spool)?;
-    drop(producer_directory);
+    let producer = IntakeSpool::open(&layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
     registered(&opened)?;
-    Ok((opened, entropy))
+    Ok((opened, entropy, producer))
 }
 
 #[cfg(feature = "listener-https")]

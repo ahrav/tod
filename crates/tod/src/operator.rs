@@ -1,8 +1,19 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
+use std::sync::Arc;
 
-use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
+use tod_core::ports::destination::InMemoryDestination;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::InMemoryIntake;
+use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::record_store::{
+    CommitError, Expect, Record, RecordStore, Transaction, Versioned,
+};
+use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Alert, Key, Scope, ScopeId, TaskId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
@@ -73,6 +84,22 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
             let _ = writeln!(err, "tod {}: {reason}", command.word());
             Exit::Failed
         }
+    }
+}
+
+#[must_use]
+pub fn ports(records: Arc<dyn RecordStore>, blobs: Arc<dyn BlobStore>) -> Ports {
+    let compute = Arc::new(InMemoryCompute::default());
+    Ports {
+        record_store: records,
+        blob_store: blobs,
+        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+        entropy: Arc::new(InMemoryEntropy::new(0)),
+        intake: Arc::new(InMemoryIntake::new()),
+        destination: Arc::new(InMemoryDestination::new()),
+        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+        compute,
+        model_access: Arc::new(InMemoryModelAccess::default()),
     }
 }
 

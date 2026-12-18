@@ -17,4 +17,6 @@ pub enum Stop<'a> {
     Written(Status),
     Starting,
     Stepped(&'a Stepped),
+    /// The intake's handler stands between the append's return and its answer.
+    Appended,
 }

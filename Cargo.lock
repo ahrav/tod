@@ -607,6 +607,7 @@ dependencies = [
  "rcgen",
  "rusqlite",
  "rustls",
+ "serde",
  "serde_json",
  "tod-blob-fs",
  "tod-core",

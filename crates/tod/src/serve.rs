@@ -1,4 +1,6 @@
 pub mod args;
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+pub mod endpoints;
 pub mod health;
 pub mod layout;
 pub mod peer;
@@ -20,18 +22,18 @@ use std::{
     time::Duration,
 };
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use tod_listener_https::{Answer, Code, Handler};
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
 #[cfg(feature = "host-os")]
-use self::run::Wait;
+use self::run::{Wait, Wake};
 use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
-    health::{HealthFile, Reason, Status},
-    run::{Faults, Stepper},
+    endpoints::Endpoints,
+    health::{HealthFile, Reason, Shown, Status},
+    layout::SINK,
+    run::{Board, Faults, Stepper},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -41,6 +43,7 @@ pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
+    pub wake: Wake,
     pub stops: Stops,
     #[cfg(feature = "listener-https")]
     pub read_deadline: std::time::Duration,
@@ -150,7 +153,7 @@ pub fn entry(
     let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads) else {
         return 1;
     };
-    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
@@ -160,8 +163,29 @@ pub fn entry(
     } else {
         Status::Unhealthy(Reason::Gate)
     };
+    let refusals = wired.listener.refusals();
+    let board = Board {
+        shown: Shown::default(),
+        spool: wired.opened.spool.clone(),
+        refused: Box::new(move || {
+            let read = refusals.read();
+            [read.direct, read.verified]
+        }),
+        status: settled,
+    };
+    board.post(&stepper, &health);
+    let handler = endpoints::handler(Endpoints {
+        producer: wired.producer,
+        wake: host.wake,
+        stops: host.stops.clone(),
+        shown: board.shown.clone(),
+        records: wired.opened.records.clone(),
+        blobs: wired.opened.blobs.clone(),
+        root: root.to_path_buf(),
+        sink: wired.layout.data().join(SINK),
+    });
     let address = wired.listener.address();
-    let Ok(_serving) = wired.listener.serve(unavailable()) else {
+    let Ok(_serving) = wired.listener.serve(handler) else {
         return listener_down(&mut health);
     };
     let Ok(announcer) = announce(address) else {
@@ -171,17 +195,16 @@ pub fn entry(
         return 1;
     }
     let receipt = announcer.release();
-    let status = run::run(stepper, &faults, host.wait, &host.stops, &mut health);
+    let status = run::run(
+        stepper,
+        &faults,
+        host.wait,
+        &host.stops,
+        &mut health,
+        &board,
+    );
     if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         return 1;
     }
     status
-}
-
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn unavailable() -> Handler {
-    Box::new(|_, _| Answer {
-        code: Code::Unavailable,
-        body: Vec::new(),
-    })
 }

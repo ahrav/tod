@@ -130,3 +130,102 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
         | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
     }
 }
+
+/// The figures of one pass of the loop that the health document holds beside the file's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    pub at_ms: Option<u64>,
+    pub paused: Option<bool>,
+    pub leases_held: u8,
+    pub state: &'static str,
+    pub accepted: Option<u64>,
+    pub pending: Option<u64>,
+    pub oldest_pending_age_ms: Option<u64>,
+    pub refused_direct: u64,
+    pub refused_verified: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Document<'a> {
+    v: u8,
+    status: &'a str,
+    reason: Option<&'a str>,
+    at_ms: Option<u64>,
+    started_at_ms: u64,
+    pid: u32,
+    mode: &'a str,
+    region: &'a str,
+    paused: Option<bool>,
+    leases_held: u8,
+    sources: [Source<'a>; 1],
+    gate: Gate,
+}
+
+#[derive(serde::Serialize)]
+struct Source<'a> {
+    source: &'a str,
+    state: &'a str,
+    accepted: Option<u64>,
+    pending: Option<u64>,
+    oldest_pending_age_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct Gate {
+    refused_direct: u64,
+    refused_verified: u64,
+}
+
+impl HealthFile {
+    #[must_use]
+    pub fn document(&self, status: Status, figures: &Figures) -> Vec<u8> {
+        let reason = match status {
+            Status::Unhealthy(reason) => Some(reason.word()),
+            Status::Starting | Status::Healthy => None,
+        };
+        let document = Document {
+            v: 1,
+            status: status.word(),
+            reason,
+            at_ms: figures.at_ms,
+            started_at_ms: self.started_at_ms,
+            pid: std::process::id(),
+            mode: "shadow",
+            region: self.region.as_str(),
+            paused: figures.paused,
+            leases_held: figures.leases_held,
+            sources: [Source {
+                source: super::setup::SOURCE,
+                state: figures.state,
+                accepted: figures.accepted,
+                pending: figures.pending,
+                oldest_pending_age_ms: figures.oldest_pending_age_ms,
+            }],
+            gate: Gate {
+                refused_direct: figures.refused_direct,
+                refused_verified: figures.refused_verified,
+            },
+        };
+        serde_json::to_vec(&document).expect("the document's members encode")
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Shown(Arc<std::sync::Mutex<Arc<[u8]>>>);
+
+impl Shown {
+    pub fn show(&self, bytes: Vec<u8>) {
+        *self.slot() = Arc::from(bytes);
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.slot())
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}

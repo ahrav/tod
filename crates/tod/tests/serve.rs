@@ -1189,6 +1189,7 @@ mod sv_16_the_peer_asks_twice {
         let tod::serve::Host {
             store_clock: _,
             wait: _,
+            wake: _,
             stops: _,
             read_deadline,
             read_wait: _,
@@ -1922,6 +1923,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             entropy,
             reader: _,
             listener: _,
+            producer,
         } = support::wired(case, &clock);
         health.write(Status::Healthy).expect("the settled line");
         let file = layout
@@ -1979,7 +1981,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         if let Plant::Intake(reads) = &plant {
             ports.intake = Arc::new(Down(Arc::clone(reads)));
         }
-        let faults = Faults::of(&opened);
+        let faults = Faults::of(&opened, &producer);
+        let board = support::board(&opened.spool, Status::Healthy);
         let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
         let (waits, steps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (counted, stepped) = (Arc::clone(&waits), Arc::clone(&steps));
@@ -2026,7 +2029,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
         (
             status,
             waits.load(Ordering::SeqCst),
@@ -2190,6 +2193,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             entropy,
             reader: _,
             listener: _,
+            producer: intake,
         } = support::wired(&case, &clock);
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
         health.write(settled).expect("the settled line");
@@ -2227,7 +2231,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         }
         let other = Arc::new(Mutex::new(Some(other)));
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
-        let faults = Faults::of(&opened);
+        let faults = Faults::of(&opened, &intake);
+        let board = support::board(&opened.spool, settled);
         let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (records, spool) = (opened.records.clone(), opened.spool.clone());
@@ -2253,7 +2258,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         });
         let wait = Box::new(|_| Woke::Done);
         let (wait, stops) = support::guarded(wait, stops);
-        let status = run::run(stepper, &faults, wait, &stops, &mut health);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
         let last = producer.last(&source).expect("last");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
         assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
@@ -2975,6 +2980,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             fixed,
             clock: host_clock,
             entropy,
+            producer,
             ..
         } = support::wired(&case, &clock);
         health.write(Status::Healthy).expect("the settled line");
@@ -2983,9 +2989,10 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             .fail_next(FailedCall::SubmitDropped, PortErrorKind::OutcomeUnknown);
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let (faults, stepper) = (
-            Faults::of(&opened),
+            Faults::of(&opened, &producer),
             Stepper::new(ports, fixed.runner.clone()).expect("a worker"),
         );
+        let board = support::board(&opened.spool, Status::Healthy);
         let log = Log::default();
         let (logged, layout, at) = (log.stops(), case.layout(), clock.clone());
         let stops = support::stops(move |stop| {
@@ -2998,7 +3005,10 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
         });
         let wait = log.wait(|waits| if waits < 3 { Woke::Again } else { Woke::Done });
         let (wait, stops) = support::guarded(wait, stops);
-        assert_eq!(run::run(stepper, &faults, wait, &stops, &mut health), 0);
+        assert_eq!(
+            run::run(stepper, &faults, wait, &stops, &mut health, &board),
+            0
+        );
         let seen = log.seen();
         let quiet = seen
             .iter()
@@ -4623,15 +4633,14 @@ mod sv_27_the_listeners_rows {
                 String::from_utf8_lossy(&probe)
             );
         }
-        for request in admitted_form() {
-            let answer = support::exchange(address, &certified, &request);
-            assert_eq!(
-                answer,
-                support::UNAVAILABLE,
-                "{:?}",
-                String::from_utf8_lossy(&request)
-            );
-        }
+        let [intake, health] = &admitted_form()[..] else {
+            panic!("the two admitted requests");
+        };
+        let answer = support::exchange(address, &certified, intake);
+        let accepted = b"HTTP/1.1 202 Accepted\r\nContent-Length: 7\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"v\":1}";
+        assert_eq!(answer, accepted, "the admitted event's answer");
+        let document = support::document(&support::exchange(address, &certified, health));
+        assert_eq!(document["status"], "healthy", "the admitted read's answer");
         assert!(up.running(), "the process stays up");
         assert_eq!(support::status(&case.layout()), support::healthy());
         assert_eq!(up.finish().status.code(), Some(0));
@@ -4689,9 +4698,10 @@ mod jn_4_the_deployments_reads {
         }
         let certified = support::client(&keys, true);
         let answer = support::exchange(address, &certified, &support::admitted());
+        let document = support::document(&answer);
         assert_eq!(
-            answer,
-            support::UNAVAILABLE,
+            (&document["status"], &document["reason"]),
+            (&"healthy".into(), &serde_json::Value::Null),
             "the admitted request's answer"
         );
         let mut other = support::keys();
@@ -4871,9 +4881,13 @@ mod ep_14_no_request_text_and_no_key {
         let principal = format!("GET /v1/health HTTP/1.1\r\nx-tod-principal: {MARKER}\r\n\r\n");
         let answer = support::exchange(address, &certified, principal.as_bytes());
         assert_eq!(
-            answer,
-            support::UNAVAILABLE,
+            support::document(&answer)["status"],
+            "healthy",
             "the marker's request is admitted"
+        );
+        assert!(
+            !found(&answer, &searched),
+            "the health answer holds no marker"
         );
         let direct = support::client(&keys, false);
         let answer = support::exchange(address, &direct, principal.as_bytes());

@@ -186,6 +186,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         entropy,
         reader,
         listener,
+        producer,
     } = wired();
     let mut live = live;
     live.push((outside(&before, &tod), observed(case.root(), &tod)));
@@ -217,7 +218,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         ["client", "data", "health.json"],
         "var/tod after a start"
     );
-    drop((health, records, blobs, spool, sink));
+    drop((health, records, blobs, spool, sink, producer));
     drop((
         runner,
         model_access,

@@ -96,9 +96,10 @@ tod-host-os = { path = "../tod-host-os", optional = true }
 tod-destination-file = { path = "../tod-destination-file", optional = true }
 tod-listener-https = { path = "../tod-listener-https", optional = true }
 tod-reference-reader = { path = "../tod-reference-reader", optional = true }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 # `tests/acceptance_p8.rs` plants a version through `InMemoryRecordStore::set_version`, which `fixtures` compiles.
 tod-core = { path = "../tod-core", features = ["fixtures"] }
 tod-destination-file = { path = "../tod-destination-file" }

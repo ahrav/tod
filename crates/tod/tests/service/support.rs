@@ -438,6 +438,19 @@ pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     wired.expect("the root wires")
 }
 
+/// `board` shows the loop's documents in a slot of its own, with the gate's counts at 0.
+pub fn board(
+    spool: &Arc<IntakeSpool>,
+    status: tod::serve::health::Status,
+) -> tod::serve::run::Board {
+    tod::serve::run::Board {
+        shown: tod::serve::health::Shown::default(),
+        spool: Arc::clone(spool),
+        refused: Box::new(|| [0, 0]),
+        status,
+    }
+}
+
 pub fn reads(stand_in: &StandIn) -> Reads {
     Reads {
         references: references(),
@@ -1139,6 +1152,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
     Host {
         store_clock: clock.host(),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: guarded_read(),
@@ -1312,6 +1326,38 @@ pub fn ended_by(
     }
     let read = std::io::Read::read_to_end(&mut stream, &mut answer);
     (answer, read.err())
+}
+
+/// `parts` splits an answer into its status line, its header lines in order and its body.
+pub fn parts(answer: &[u8]) -> (String, Vec<String>, Vec<u8>) {
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "an answer with a head: {:?}",
+                String::from_utf8_lossy(answer)
+            )
+        });
+    let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+    let mut lines = head.split("\r\n").map(str::to_owned);
+    let status = lines.next().unwrap_or_default();
+    (status, lines.collect(), answer[end + 4..].to_vec())
+}
+
+/// `document` returns the body of a 200 that holds `Content-Type: application/json` and a `Content-Length` equal
+/// to its bytes, parsed as one JSON document.
+pub fn document(answer: &[u8]) -> serde_json::Value {
+    let (status, headers, body) = parts(answer);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{headers:?}");
+    let length = format!("Content-Length: {}", body.len());
+    let set = [
+        length.as_str(),
+        "Content-Type: application/json",
+        "Connection: close",
+    ];
+    assert_eq!(headers, set, "the header set of a 200");
+    serde_json::from_slice(&body).expect("one JSON document")
 }
 
 pub fn refused(answer: &[u8]) -> bool {
