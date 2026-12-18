@@ -3462,6 +3462,11 @@ mod directory_sync {
         let after = names(&dir);
         let (id, count) = read_layout(&dir);
         assert_eq!(
+            names(&dir),
+            three,
+            "behind the read, with the handle alive, the directory holds the same three names"
+        );
+        assert_eq!(
             (after, id),
             (three, layout::APPLICATION_ID),
             "the layout stands behind the call, and the directory holds the same three names"
