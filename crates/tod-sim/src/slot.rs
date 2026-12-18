@@ -460,17 +460,29 @@ fn store_paused(snapshot: &Snapshot) -> bool {
 
 pub type Counted = Vec<(Key, u64)>;
 
-pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
-    let task = snapshot.task(task)?;
+/// Why a snapshot fails the protected check of a finish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unproven {
+    Task,
+    Chain,
+    Blobs,
+    Disputed,
+    Unverified,
+}
+
+/// If any counting link has zero or multiple blob references, `judge` returns `Unproven::Blobs` before
+/// checking any claim state.
+fn judge(snapshot: &Snapshot, task: TaskId) -> Result<Counted, Unproven> {
+    let task = snapshot.task(task).ok_or(Unproven::Task)?;
     let Serves::Finding(finding) = task.serves else {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     };
-    let chain = chain(snapshot, task.scope)?;
+    let chain = chain(snapshot, task.scope).ok_or(Unproven::Chain)?;
     let mut rows = Vec::new();
     for scope in &chain {
         let key = Key::Scope(scope.id);
-        let version = snapshot.records().get(&key)?.version();
-        rows.push((key, version));
+        let held = snapshot.records().get(&key).ok_or(Unproven::Chain)?;
+        rows.push((key, held.version()));
     }
     let counts = |link: &Link| {
         link.to == finding
@@ -480,6 +492,7 @@ pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
                 .iter()
                 .all(|scope| scope.authority.can_read(link.compartment))
     };
+    let mut links = Vec::new();
     for (key, held) in snapshot.records() {
         let Record::Link(link) = held.record() else {
             continue;
@@ -490,8 +503,11 @@ pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
         let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
         let mut blobs = link.evidence.iter().filter(blob);
         let (Some(copy), None) = (blobs.next(), blobs.next()) else {
-            return None;
+            return Err(Unproven::Blobs);
         };
+        links.push((key, held.version(), copy));
+    }
+    for (key, version, copy) in links {
         let results: Vec<(&Key, u64, ClaimState)> = snapshot
             .records()
             .iter()
@@ -505,13 +521,22 @@ pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
             })
             .collect();
         if results.iter().any(|row| row.2 == ClaimState::Disputed) {
-            return None;
+            return Err(Unproven::Disputed);
         }
-        let verified = results.iter().find(|row| row.2 == ClaimState::Verified)?;
-        rows.push((key.clone(), held.version()));
+        let verified = results.iter().find(|row| row.2 == ClaimState::Verified);
+        let verified = verified.ok_or(Unproven::Unverified)?;
+        rows.push((key.clone(), version));
         rows.push((verified.0.clone(), verified.1));
     }
-    Some(rows)
+    Ok(rows)
+}
+
+pub fn counted(snapshot: &Snapshot, task: TaskId) -> Option<Counted> {
+    judge(snapshot, task).ok()
+}
+
+pub fn unproven(snapshot: &Snapshot, task: TaskId) -> Option<Unproven> {
+    judge(snapshot, task).err()
 }
 
 pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
@@ -1422,8 +1447,8 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, admitted, commit_step, counted, denied,
-            finished, grounds, registration,
+            Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, Unproven, admitted, commit_step, counted,
+            denied, finished, grounds, registration, unproven,
         };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -1785,8 +1810,17 @@ mod tests {
             let (mut scope_moved, mut result_moved) = (stood.clone(), stood.clone());
             scope_moved[0].1 += 1;
             result_moved[3].1 += 1;
+            let reasons = [
+                Unproven::Disputed,
+                Unproven::Unverified,
+                Unproven::Unverified,
+                Unproven::Blobs,
+                Unproven::Blobs,
+                Unproven::Chain,
+            ];
             for (at, edit) in failing.into_iter().enumerate() {
                 let held = judging(Serves::Finding(finding()), edit);
+                assert_eq!(unproven(&held, task()), Some(reasons[at]), "edit {at}");
                 let judged = |passing: &[Counted], room| {
                     let tally = finished(&finish_mark(), &held, passing, room);
                     let accepted = [UNCOUNTED, PAST_ROOM].map(|state| tally.accepted_count(state));

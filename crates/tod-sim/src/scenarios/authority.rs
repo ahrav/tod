@@ -53,7 +53,8 @@ pub const LINKS: usize = 2;
 
 pub const LINKS_PAST_ROOM: usize = 32;
 
-pub const I4_LINKS: &str = "sim::i4::a_finish_counts_one_blob_and_one_verified_result_for_each_link";
+pub const I4_LINKS: &str =
+    "sim::i4::a_finish_counts_one_blob_and_one_verified_result_for_each_link";
 
 fn judged(
     case: &'static str,
@@ -102,9 +103,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I4_ROOM,
             invariant: 4,
-            run: |seed, oracle| {
-                judged(I4_ROOM, LINKS_PAST_ROOM, Reviewer::default(), seed, oracle)
-            },
+            run: |seed, oracle| judged(I4_ROOM, LINKS_PAST_ROOM, Reviewer::default(), seed, oracle),
         },
         Case {
             name: I4_LINKS,

@@ -20,13 +20,19 @@ use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 use crate::ports::{Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
-use crate::slot::{Attempt, SlotContext};
+use crate::slot::{Attempt, SlotContext, Unproven, unproven};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
 pub const CLAIM: u16 = 0x0200;
 
 pub const FINISH_UNPROVEN: &str = "finish.unproven";
+
+/// When `judged` is true and a finish returns `Unproven(ProtectedCheck)`, the post-call snapshot
+/// determines which counter increments: `FINISH_BLOBS` for a counted link with other than one blob,
+/// `FINISH_UNVERIFIED` for a counted link whose results are neither `Verified` nor `Disputed`.
+pub const FINISH_BLOBS: &str = "finish.other_than_one_blob";
+pub const FINISH_UNVERIFIED: &str = "finish.no_verified_result";
 
 /// The bind, mark, and finish counters count `TooLarge` responses only when the size window witnesses a state
 /// above the bound.
@@ -429,6 +435,13 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
         };
         if matches!(error, KernelError::Unproven(_)) {
             ctx.count(FINISH_UNPROVEN);
+        }
+        if judged && error == KernelError::Unproven(CheckStage::ProtectedCheck) {
+            match unproven(&ctx.world().snapshot(), task) {
+                Some(Unproven::Blobs) => ctx.count(FINISH_BLOBS),
+                Some(Unproven::Unverified) => ctx.count(FINISH_UNVERIFIED),
+                _ => {}
+            }
         }
         Ok(Some(class))
     })

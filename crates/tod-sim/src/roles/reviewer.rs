@@ -1,6 +1,8 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
-use tod_core::records::{ClaimState, ContentHash, EvidenceRef, Key, LinkId, ScopeId, TaskState};
+use tod_core::records::{
+    Claim, ClaimId, ClaimState, ContentHash, EvidenceRef, Key, LinkId, ScopeId, TaskState,
+};
 
 use crate::report::Failure;
 use crate::roles::operator::open_work;
@@ -22,6 +24,8 @@ pub mod witness {
     pub const DOUBLED: &str = "review.doubled";
     pub const ATTACHED: &str = "review.attached";
     pub const UNSETTLED: &str = "review.unsettled";
+    pub const CONTESTED: &str = "review.contested";
+    pub const WITHDRAWN: &str = "review.withdrawn";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +46,8 @@ enum Move {
     Double,
     Attach,
     Unsettle,
+    Contest,
+    Withdraw,
 }
 
 impl Move {
@@ -49,7 +55,8 @@ impl Move {
 
     /// `Strip` removes the blob of each finding's last link and `Double` adds a second blob to it.
     /// `Unsettle` returns the result of each finding's last link to `ClaimState::Claimed`.
-    const LINKS: [Self; 3] = [Self::Strip, Self::Double, Self::Unsettle];
+    /// `Contest` stores a second result on the blob of each finding's last link as `Disputed`.
+    const LINKS: [Self; 4] = [Self::Strip, Self::Double, Self::Unsettle, Self::Contest];
 
     const fn ordinal(self) -> usize {
         match self {
@@ -62,6 +69,8 @@ impl Move {
             Self::Double => 8,
             Self::Attach => 9,
             Self::Unsettle => 10,
+            Self::Contest => 11,
+            Self::Withdraw => 12,
         }
     }
 
@@ -76,6 +85,8 @@ impl Move {
             Self::Double => witness::DOUBLED,
             Self::Attach => witness::ATTACHED,
             Self::Unsettle => witness::UNSETTLED,
+            Self::Contest => witness::CONTESTED,
+            Self::Withdraw => witness::WITHDRAWN,
         }
     }
 
@@ -102,6 +113,14 @@ impl Move {
             Self::Strip => Some(Blobs::None),
             Self::Double => Some(Blobs::Two),
             Self::Attach => Some(Blobs::One),
+            _ => None,
+        }
+    }
+
+    const fn second(self) -> Option<ClaimState> {
+        match self {
+            Self::Contest => Some(ClaimState::Disputed),
+            Self::Withdraw => Some(ClaimState::Claimed),
             _ => None,
         }
     }
@@ -209,13 +228,11 @@ fn blobs(snapshot: &Snapshot, link: LinkId) -> usize {
 
 fn evidence(copy: EvidenceRef, blobs: Blobs) -> Vec<EvidenceRef> {
     let second = EvidenceRef::Blob(ContentHash::of(b"a second copy"));
-    let mut evidence = match blobs {
+    match blobs {
         Blobs::None => Vec::new(),
         Blobs::One => vec![copy],
         Blobs::Two => vec![copy, second],
-    };
-    evidence.sort_unstable();
-    evidence
+    }
 }
 
 const fn next(disputed: bool, source: bool, root: bool) -> Option<Move> {
@@ -241,6 +258,56 @@ fn put(ctx: &mut SlotContext, keys: &[Key], change: impl Fn(Record) -> Option<Re
             return false;
         };
         wrote.push((key.clone(), record.clone()));
+        transaction = transaction.put(record, expect);
+    }
+    let _ = ctx.store().commit(transaction);
+    let mut stored = wrote.into_iter();
+    stored.all(|(key, record)| ctx.world().read(&key) == Some(record))
+}
+
+/// Finding `n` (zero-based) uses draw `SECOND + n` for its second result's id.
+const SECOND: u128 = 0x5ec0;
+
+fn seconds(snapshot: &Snapshot, judged: &Judged) -> Vec<Claim> {
+    let mut seconds = Vec::new();
+    for (at, &result) in (0_u128..).zip(&judged.last) {
+        let held = snapshot.records().get(&Key::Claim(result));
+        let Some(Record::Claim(first)) = held.map(Versioned::record) else {
+            continue;
+        };
+        if let Some(id) = ClaimId::mint(first.created_at, SECOND + at) {
+            seconds.push(Claim {
+                id,
+                ..first.clone()
+            });
+        }
+    }
+    seconds
+}
+
+fn contested(snapshot: &Snapshot, seconds: &[Claim]) -> bool {
+    seconds.iter().any(|second| {
+        let held = snapshot.records().get(&Key::Claim(second.id));
+        matches!(held.map(Versioned::record),
+            Some(Record::Claim(claim)) if claim.state == ClaimState::Disputed)
+    })
+}
+
+fn contest(ctx: &mut SlotContext, seconds: &[Claim], state: ClaimState) -> bool {
+    let mut transaction = Transaction::new();
+    let mut wrote = Vec::new();
+    for second in seconds {
+        let key = Key::Claim(second.id);
+        let expect = match ctx.store().get(&key) {
+            Ok(Some(read)) => Expect::Version(read.version()),
+            Ok(None) => Expect::Absent,
+            Err(_) => return false,
+        };
+        let record = Record::Claim(Claim {
+            state,
+            ..second.clone()
+        });
+        wrote.push((key, record.clone()));
         transaction = transaction.put(record, expect);
     }
     let _ = ctx.store().commit(transaction);
@@ -301,8 +368,11 @@ impl Role for Reviewer {
         let mut candidates = Vec::new();
         let copies = copies(&snapshot, &judged);
         let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
+        let seconds = seconds(&snapshot, &judged);
         let back = if malformed {
             Some(Move::Attach)
+        } else if contested(&snapshot, &seconds) {
+            Some(Move::Withdraw)
         } else {
             next(unverified(&snapshot, &judged), source, root)
         };
@@ -321,7 +391,11 @@ impl Role for Reviewer {
             return Ok(Did::Idle);
         };
         attempt(ctx, Attempt("review", chosen.ordinal(), 0), |ctx| {
-            if apply(ctx, &judged, rows, &copies, chosen) {
+            let applied = match chosen.second() {
+                Some(state) => contest(ctx, &seconds, state),
+                None => apply(ctx, &judged, rows, &copies, chosen),
+            };
+            if applied {
                 ctx.count(chosen.counter());
                 if starts {
                     self.left = self.left.saturating_sub(1);

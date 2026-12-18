@@ -8,12 +8,15 @@ use tod_sim::roles::operator::witness::{
 };
 use tod_sim::roles::reviewer::witness as review;
 use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
-use tod_sim::roles::{BIND_TOO_LARGE, FINISH_TOO_LARGE, FINISH_UNPROVEN, MARK_TOO_LARGE};
+use tod_sim::roles::{
+    BIND_TOO_LARGE, FINISH_BLOBS, FINISH_TOO_LARGE, FINISH_UNPROVEN, FINISH_UNVERIFIED,
+    MARK_TOO_LARGE,
+};
 use tod_sim::scenarios::authority::{
-    I4, I4_DENIAL, I4_LADDER, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
+    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
 };
 
-const WITNESSES: [(&str, Option<&str>); 28] = [
+const WITNESSES: [(&str, Option<&str>); 36] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
@@ -42,6 +45,14 @@ const WITNESSES: [(&str, Option<&str>); 28] = [
     (FINISH_UNPROVEN, Some(I4_RESULTS)),
     (FINISH_FULL, Some(I4_ROOM)),
     (FINISH_UNPROVEN, Some(I4_ROOM)),
+    (review::STRIPPED, Some(I4_LINKS)),
+    (review::DOUBLED, Some(I4_LINKS)),
+    (review::ATTACHED, Some(I4_LINKS)),
+    (review::UNSETTLED, Some(I4_LINKS)),
+    (review::CONTESTED, Some(I4_LINKS)),
+    (review::WITHDRAWN, Some(I4_LINKS)),
+    (FINISH_BLOBS, Some(I4_LINKS)),
+    (FINISH_UNVERIFIED, Some(I4_LINKS)),
 ];
 
 const ORACLE_SEED: u64 = 7;
@@ -197,6 +208,31 @@ fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() 
             assert!(judged >= count(FINISH_COUNTED), "{name}, seed {seed}");
         }
     }
+}
+
+#[test]
+fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_back() {
+    let (mut blobs, mut unverified) = (0, 0);
+    for seed in SWEEP_SEEDS {
+        let report = run_case(I4_LINKS, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let malformed = count(review::STRIPPED) + count(review::DOUBLED);
+        assert_eq!(malformed, count(review::ATTACHED), "seed {seed}");
+        let unsettled = count(review::UNSETTLED) + count(review::DISPUTED) + count(review::TURNED);
+        assert_eq!(unsettled, count(review::VERIFIED), "seed {seed}");
+        let contested = count(review::CONTESTED);
+        assert_eq!(contested, count(review::WITHDRAWN), "seed {seed}");
+        blobs += count(FINISH_BLOBS);
+        unverified += count(FINISH_UNVERIFIED);
+        let cases = cases();
+        let case = cases.iter().find(|case| case.name == I4_LINKS);
+        let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
+        assert_eq!(plain.failure, None, "seed {seed} with the oracle off");
+        assert_eq!(plain.digest(), report.digest(), "seed {seed}");
+    }
+    assert!(blobs >= 4 && unverified >= 2, "{blobs} and {unverified}");
 }
 
 #[test]
