@@ -106,9 +106,8 @@ impl World {
         };
         let blobs = &self.opened.blobs;
         let bytes = blobs.get(self.compartment, &event.payload_hash)?;
-        let cursor = last.cursor(delivery.source().clone()).ok_or(Missed)?;
-        let placed = (event.scope, event.compartment) == (cursor.scope, cursor.compartment)
-            && event.compartment == self.compartment;
+        let registered = (self.compartment.scope(), self.compartment);
+        let placed = (event.scope, event.compartment) == registered;
         Ok((placed && bytes.as_deref() == Some(sent.payload())).then_some(event.id))
     }
 
@@ -338,8 +337,8 @@ mod tests {
     use tod_core::records::{
         Alert, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, DestinationId,
         EffectKind, Event, EventId, EventKind, EventStatus, Key, Note, Operation, OperationId,
-        Position, Receipt, ScopeId, Serves, SourceId, TaskId, TaskState, Timestamp, Wait,
-        WaitState, WorkerId,
+        Position, Receipt, ScopeId, Serves, SourceCursor, SourceId, TaskId, TaskState, Timestamp,
+        Wait, WaitState, WorkerId,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::Kernel;
@@ -740,6 +739,36 @@ mod tests {
         put(&elsewhere, Expect::Version(version()));
         world.observe(&mut judge).expect("a snapshot");
         assert_eq!(world.stored(&judge, &sent), Ok(None), "another scope");
+        let cursor_key = Key::SourceCursor(setup::source());
+        let cursor_row = || world.opened.records.get(&cursor_key).unwrap().unwrap();
+        let Record::SourceCursor(registered) = cursor_row().into_record() else {
+            panic!("a cursor");
+        };
+        assert_eq!(registered.scope, placed.scope, "the registered scope");
+        let mut moved = registered.clone();
+        moved.scope = elsewhere.scope;
+        let put_cursor = |cursor: &SourceCursor| {
+            let expect = Expect::Version(cursor_row().version());
+            let put = Transaction::new().put(Record::SourceCursor(cursor.clone()), expect);
+            world.opened.records.commit(put).expect("a commit");
+        };
+        put_cursor(&moved);
+        world.observe(&mut judge).expect("a snapshot");
+        let last = judge.last().unwrap();
+        let cursor = last.cursor(setup::source()).expect("the cursor");
+        let event = last.events().next().expect("the event");
+        assert_eq!(cursor.scope, event.scope, "both rows under one scope");
+        assert_eq!(
+            (cursor.compartment, event.compartment),
+            (world.compartment, world.compartment),
+            "both rows in the registered compartment"
+        );
+        assert_eq!(
+            world.stored(&judge, &sent),
+            Ok(None),
+            "the cursor and the event under one scope other than the registered one"
+        );
+        put_cursor(&registered);
         elsewhere.scope = placed.scope;
         elsewhere.compartment = CompartmentId::of(ScopeId::STORE);
         assert_ne!(elsewhere.compartment, world.compartment);
@@ -1028,6 +1057,9 @@ mod tests {
         BindingDropped,
         /// `SinkCut` replaces the sink with a directory at the first commit that puts a note or a cancelled task.
         SinkCut,
+        /// `ScopeMoved` stores each event that a transaction puts with the cursor, and that cursor, under
+        /// `ScopeId::STORE`.
+        ScopeMoved,
     }
 
     struct Faulted {
@@ -1039,10 +1071,21 @@ mod tests {
 
     impl Faulted {
         fn stored(&self, record: &Record, puts: &[Put]) -> Record {
-            let beside_wait = puts
-                .iter()
-                .any(|put| put.record().kind() == RecordKind::Wait);
+            let beside = |kind: RecordKind| puts.iter().any(|put| put.record().kind() == kind);
+            let beside_wait = beside(RecordKind::Wait);
             match (self.fault, record.clone()) {
+                (Some(Fault::ScopeMoved), Record::Event(mut event))
+                    if beside(RecordKind::SourceCursor) =>
+                {
+                    event.scope = ScopeId::STORE;
+                    Record::Event(event)
+                }
+                (Some(Fault::ScopeMoved), Record::SourceCursor(mut cursor))
+                    if beside(RecordKind::Event) =>
+                {
+                    cursor.scope = ScopeId::STORE;
+                    Record::SourceCursor(cursor)
+                }
                 (Some(Fault::TaskKept), Record::Task(mut task))
                     if task.state == TaskState::Cancelled =>
                 {
@@ -1324,6 +1367,11 @@ mod tests {
             let fault = Fault::CursorRewritten { at_first_listing };
             pinned("drill-pin-cursor", Drill::StopIntake, 0, fault);
         }
+    }
+
+    #[test]
+    fn a_take_in_that_stores_its_rows_under_another_scope_reads_fail_by_a_missed_answer() {
+        pinned("drill-pin-scope", Drill::StopIntake, 0, Fault::ScopeMoved);
     }
 
     #[test]
