@@ -24,7 +24,15 @@ private layout. Before it opens a store or the sink, `drill::kill::hold` reads b
 at the last component, that `<directory>/drill`, the record store's file and the sink are regular files of the
 run's user with one link and no group or other bits, that the data, records and blobs directories are private
 directories of the run's user, and that each directory from `<directory>` down to the data directory is a
-directory of the run's user that no group or other user can write (`stores::refused`). On any other answer it
+directory of the run's user that no group or other user can write (`stores::refused`). It then reads that the
+record store's file and its log together hold at most 8 MiB, `drill::world::STORE_BUDGET`, by
+`drill::world::budgeted`, the check that the world's snapshot runs ahead of its scan: the holder scans the task
+kind to find its one task through a handle of its own, which the budget on the world's handle does not guard. The
+case `a_store_past_the_byte_budget_makes_the_holder_refuse_ahead_of_any_scan` gives the holder a marked run
+directory whose log reaches the budget, where it opens the stores and finds the one task, and the same directory
+with one byte more, where it answers as for a layout it refuses; every failure from the first open on answers the
+other way, with status 1, so that answer comes from ahead of the opens and of any scan. On any other answer of
+these reads, a store past the budget among them, it
 returns at once and opens nothing, so the binary prints the existing usage line, `cli::USAGE`, on standard error
 and exits 2, as it does for an unknown word. These reads are by name: they hold for a layout whose names stay in
 place from the check through the opens, and a rename by the run's user between the two stands outside them.

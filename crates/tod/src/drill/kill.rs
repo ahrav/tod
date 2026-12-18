@@ -24,7 +24,7 @@ use super::DESTINATION;
 use super::Recovery;
 use super::cancel_wait::taken_in;
 use super::verdict::{Facts, Judge};
-use super::world::{Missed, World, draw};
+use super::world::{Missed, World, budgeted, draw};
 use crate::cli::HOLDER;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup;
@@ -341,7 +341,7 @@ fn holder(
     }
     let uid = stores::run_user().map_err(failed)?;
     let layout = Layout::new(dir).map_err(failed)?;
-    if !confined(dir, &layout, uid) {
+    if !confined(dir, &layout, uid) || budgeted(layout.data()).is_err() {
         return Err(Held::Usage);
     }
     let entropy = Arc::new(InMemoryEntropy::new(seed));
@@ -413,7 +413,7 @@ mod tests {
     use tod_core::verbs::LEASE_TERM_MS;
     use tod_destination_file::{Accepted, Call};
 
-    use super::{Cut, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
+    use super::{Cut, Held, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
     use crate::drill::cancel_wait::taken_in;
     use crate::drill::verdict::{Facts, Judge, Verdict};
     use crate::drill::world::{Missed, World};
@@ -934,5 +934,34 @@ mod tests {
         assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
         assert!(judged.violations().is_empty(), "no clause: {judged:?}");
         removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn a_store_past_the_byte_budget_makes_the_holder_refuse_ahead_of_any_scan() {
+        use crate::drill::world::STORE_BUDGET;
+        use crate::serve::layout::Layout;
+        use crate::stores::RECORDS;
+        use std::fs::{self, OpenOptions};
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::fresh(binary.parent().unwrap(), "drill-held-budget").expect("a case");
+        let drill = Drill::KillAfterAccept;
+        let mut world = World::build(case.path(), drill, !SEED).expect("a world");
+        let mut judge = Judge::default();
+        let event = taken_in(&mut world, &mut judge, "trigger", None, true).expect("an event");
+        let task = world.kernel.bind(event).expect("a bind").expect("a task");
+        world.mark().expect("the marker");
+        let at = Clock::now(&*world.clock);
+        let layout = Layout::new(world.root()).expect("the run's layout");
+        let store = layout.data().join(RECORDS);
+        let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let main = fs::metadata(store.join(tod_store_sqlite::FILE_NAME)).unwrap();
+        let file = OpenOptions::new().write(true).open(&log).unwrap();
+        for (past, answer) in [(0, Ok(task)), (1, Err(Held::Usage))] {
+            file.set_len(STORE_BUDGET - main.len() + past).unwrap();
+            let opened = holder(world.root(), at, SEED, Box::new(|_, _, _| {}));
+            let found = opened.map(|(_, task)| task);
+            assert_eq!(found, answer, "{past} past the budget");
+        }
+        removed(case, world);
     }
 }

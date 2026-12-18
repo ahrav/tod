@@ -194,12 +194,7 @@ impl World {
         scanned: &dyn Fn(),
         overrun: &mut dyn FnMut(&Snapshot),
     ) -> Result<Snapshot, Missed> {
-        let store = self.layout.data().join(RECORDS);
-        let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
-        let store = store.join(tod_store_sqlite::FILE_NAME);
-        if fs::metadata(store)?.len() + fs::metadata(log)?.len() > STORE_BUDGET {
-            return Err(Missed);
-        }
+        budgeted(self.layout.data())?;
         let records = &*self.opened.records;
         let at = records.now()?;
         let mut rows = Vec::new();
@@ -282,6 +277,16 @@ impl World {
         let unmarked = self.run.remove(&marker, &[]);
         unmarked.is_ok() && load::removed(&self.run, self.compartment).is_ok()
     }
+}
+
+pub(super) fn budgeted(data: &Path) -> Result<(), Missed> {
+    let store = data.join(RECORDS);
+    let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+    let store = store.join(tod_store_sqlite::FILE_NAME);
+    if fs::metadata(store)?.len() + fs::metadata(log)?.len() > STORE_BUDGET {
+        return Err(Missed);
+    }
+    Ok(())
 }
 
 fn held_writes(text: &str) -> Result<Vec<HeldWrite>, Missed> {
