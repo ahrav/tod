@@ -1261,11 +1261,42 @@ mod dr_7_kill_after_accept_one_write {
 
 mod dr_1_the_hidden_word {
     use super::*;
+    use std::sync::Arc;
+    use tod::serve::health::{HealthFile, Status};
+    use tod_core::ports::clock::InMemoryClock;
+
+    fn wired(case: &Case) {
+        let clock = Arc::new(InMemoryClock::new(drill::world::START));
+        let args =
+            tod::serve::args::parse(support::LINE.map(Into::into)).expect("service arguments");
+        let mut health = HealthFile::new(
+            &case.layout(),
+            args.region().clone(),
+            clock,
+            Arc::new(|_| {}),
+        );
+        health
+            .write(Status::Starting)
+            .expect("the service health file");
+        drop(tod::load::set_up(case.root(), &tod::load::host_clock()).expect("the service stores"));
+    }
+
+    fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).expect("a listing") {
+            let path = entry.expect("an entry").path();
+            let kind = fs::symlink_metadata(&path).expect("the name reads");
+            if kind.is_dir() {
+                files_under(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
 
     fn unopened<T>(root: &Path, end: &Path, run: impl FnOnce() -> T) -> T {
         let mut watched = vec![root.to_path_buf()];
         watched.extend(tree(root).into_iter().map(|(path, _, _)| path));
-        let (out, opened) = support::watch::during(end, &watched, support::watch::OPEN, run);
+        let (out, opened) = watch::during(end, &watched, watch::OPEN, run);
         let held = match cfg!(target_os = "linux") {
             true => "no open under the root, which the open observer reports",
             false => {
@@ -1284,7 +1315,7 @@ mod dr_1_the_hidden_word {
     #[test]
     fn the_hidden_word_given_a_directory_with_no_marker_reads_status_2_and_opens_nothing() {
         let (case, elsewhere) = (Case::new("drill-hidden"), Case::new("drill-hidden-tmp"));
-        drop(support::wired(&case, &StoreClock::at(START)));
+        wired(&case);
         let before = tree(case.root());
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
         let end = elsewhere.root().join("watch-end");
@@ -1310,8 +1341,8 @@ mod dr_1_the_hidden_word {
         }
         let sink = case.layout().data().join(tod::serve::layout::SINK);
         let read = || drop(fs::File::open(&sink).expect("the sink opens"));
-        let open = support::watch::OPEN;
-        let (_, opened) = support::watch::during(&end, std::slice::from_ref(&sink), open, read);
+        let open = watch::OPEN;
+        let (_, opened) = watch::during(&end, std::slice::from_ref(&sink), open, read);
         if cfg!(target_os = "linux") {
             let seen = opened
                 .iter()
@@ -1375,7 +1406,7 @@ mod dr_1_the_hidden_word {
             Case::new("drill-hidden-linked"),
         );
         let elsewhere = Case::new("drill-hidden-link-tmp");
-        drop(support::wired(&live, &StoreClock::at(START)));
+        wired(&live);
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
         let end = elsewhere.root().join("watch-end");
         marked(linked.root());
@@ -1409,10 +1440,10 @@ mod dr_1_the_hidden_word {
     fn no_file_of_the_service_names_the_hooked_form() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut service = vec![src.join("serve.rs")];
-        support::files_under(&src.join("serve"), &mut service);
+        files_under(&src.join("serve"), &mut service);
         assert!(service.len() > 5, "{service:?}");
         let mut files = Vec::new();
-        support::files_under(&src, &mut files);
+        files_under(&src, &mut files);
         assert!(files.len() > service.len() + 5, "{files:?}");
         let (mut named, mut read) = (Vec::new(), 0);
         for file in &files {
