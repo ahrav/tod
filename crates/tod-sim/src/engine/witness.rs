@@ -66,6 +66,8 @@ pub const REFUSED_SEND: &str = "refusal.sent";
 pub const REFUSAL_FAILED: &str = "refusal.failed";
 pub const REFUSAL_NOT_FINAL: &str = "refusal.not_final";
 pub const REFUSAL_STOOD: &str = "refusal.stood";
+pub const REFUSAL_OVERTAKEN: &str = "refusal.overtaken";
+pub const REFUSAL_SENT_AGAIN: &str = "refusal.sent_again";
 /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
 /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
 pub const SPLIT_READ: &str = "workload.split_read";

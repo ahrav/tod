@@ -16,7 +16,7 @@ pub const ARMED: &str = "refusal.armed";
 
 const OPERATIONS: usize = 8;
 
-/// The engine answers the next plain grant of an armed operation's `deliver` with `Grant::Refuse`.
+/// An armed refusal takes effect during the operation's `deliver`.
 pub struct Refuser {
     expected: ExpectedWork,
     every: bool,
@@ -55,14 +55,16 @@ impl Role for Refuser {
                     && !self.armed.contains(&held.id)
             });
             for (nth, held) in open.take(OPERATIONS).enumerate() {
-                candidates.push((at * OPERATIONS + nth, held.id));
+                let ordinal = 2 * (at * OPERATIONS + nth);
+                candidates.push((ordinal, (held.id, false)));
+                candidates.push((ordinal + 1, (held.id, true)));
             }
         }
-        let Some(operation) = ctx.pick(KIND_REFUSE, candidates) else {
+        let Some((operation, overtaken)) = ctx.pick(KIND_REFUSE, candidates) else {
             return Ok(Did::Idle);
         };
         self.armed.insert(operation);
-        if ctx.world().arm_refusal(operation) {
+        if ctx.world().arm_refusal(operation, overtaken) {
             ctx.count(ARMED);
         }
         Ok(Did::Acted)

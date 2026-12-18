@@ -30,7 +30,8 @@ use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
-    Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, Order, slot_id,
+    Answer, Between, CallContext, Episode, FaultPlan, Holder, MAX_CLOCK_OFFSET_MS, MAX_DEPTH,
+    Order, slot_id,
 };
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
@@ -38,7 +39,7 @@ use crate::ports::{
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
-use crate::roles::{Did, Role, classify};
+use crate::roles::{Did, Role, classify, fenced};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
@@ -213,6 +214,8 @@ struct Core {
     /// `refused` tracks the most recently refused operation per slot until an applied commit for that slot
     /// includes the operation or the slot's verb ends.
     refused: BTreeMap<SlotId, OperationId>,
+    /// `overtaking` maps each overtaken slot to the claimant, task, and operation from its refused `deliver`.
+    overtaking: BTreeMap<SlotId, (SlotId, TaskId, OperationId)>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
@@ -497,6 +500,7 @@ fn launch(
         granted: None,
         lost_answer: None,
         refused: BTreeMap::new(),
+        overtaking: BTreeMap::new(),
         stale: None,
         last: None,
         snapshots: 0,
@@ -1053,6 +1057,95 @@ impl Run {
         self.world.pushed_on(source).saturating_sub(acked)
     }
 
+    /// Before another slot attempts the claim, `overtake` ensures the store clock is at least one millisecond
+    /// past the stored expiry.
+    fn overtake(&self, slot: SlotId, lease: Option<&Lease>, operation: OperationId) {
+        let Some(lease) = lease else {
+            return;
+        };
+        let stored = self
+            .world
+            .task(lease.task)
+            .filter(|task| task.state == TaskState::Running && task.fencing_token == lease.token);
+        let expiry = stored
+            .and_then(|task| task.lease_expires_at)
+            .filter(|at| reachable_past(*at, i128::from(MAX_CLOCK_OFFSET_MS)));
+        let Some(expiry) = expiry else {
+            return;
+        };
+        let other = {
+            let core = self.core();
+            let free = |other: &SlotId| {
+                *other != slot
+                    && core.calls[slot_index(*other)] > 0
+                    && !core.stack.contains(other)
+                    && !core.plan.is_dead(*other)
+            };
+            let found = (0..core.calls.len()).map(slot_id).find(free);
+            found.filter(|_| core.stack.len() < MAX_DEPTH)
+        };
+        let Some(other) = other else {
+            return;
+        };
+        let past = Timestamp::from_millis(expiry.as_millis().saturating_add(1));
+        if self.world.store_time() < past {
+            self.move_store(past);
+        }
+        self.claim_for(slot, None, other, lease.task);
+        let mut core = self.core();
+        core.count(witness::REFUSAL_OVERTAKEN);
+        core.overtaking.insert(slot, (other, lease.task, operation));
+    }
+
+    fn send_ordered(&self, slot: SlotId, call: &Call) {
+        let ordered = {
+            let mut core = self.core();
+            let due = core.overtaking.get(&slot).is_some_and(|(_, _, id)| {
+                call.method == Method::Get && call.read.as_ref() == Some(&Key::Operation(*id))
+            });
+            due.then(|| core.overtaking.remove(&slot)).flatten()
+        };
+        let Some((other, task, operation)) = ordered else {
+            return;
+        };
+        let free = {
+            let core = self.core();
+            core.stack.len() < MAX_DEPTH
+                && !core.stack.contains(&other)
+                && !core.plan.is_dead(other)
+        };
+        if !free || self.failed() || self.in_liveness() {
+            return;
+        }
+        let mut seat = self.take(other);
+        let leased = seat.ctx.lease().is_some_and(|lease| lease.task == task);
+        if !leased || seat.ctx.is_dead() {
+            self.put(other, seat);
+            return;
+        }
+        self.core().stack.push(other);
+        let sent = fenced(&mut seat.ctx, Verb::Dispatch(operation), |kernel, lease| {
+            kernel.dispatch(lease, operation)
+        });
+        let words = seat.ctx.take_changed();
+        {
+            let mut core = self.core();
+            core.stack.pop();
+            for word in words {
+                core.plan.land(word);
+            }
+            core.changed();
+            core.count(witness::REFUSAL_SENT_AGAIN);
+        }
+        if let Some(Err(error)) = sent
+            && let Err(failure) = classify(&error, false)
+            && !self.fail_at_bound()
+        {
+            self.fail(failure);
+        }
+        self.put(other, seat);
+    }
+
     /// In episode 2, the engine runs the claim in `other`'s stack frame. The watch of row 13 starts where a
     /// commit of that claim was a grant of `task` to `other`, as `witness::grants` reads one.
     fn claim_for(&self, holder: SlotId, mark: Option<&Mark>, other: SlotId, task: TaskId) {
@@ -1449,6 +1542,7 @@ impl Engine for Run {
             return Grant::Crash;
         }
         self.push_ready();
+        self.send_ordered(slot, call);
         let flight = self.core().flights.get(&slot).map(|f| f.completion_pending);
         let completion_pending = flight.unwrap_or(false);
         let mark = self
@@ -1585,6 +1679,26 @@ impl Engine for Run {
         if (answer.order.is_some() && self.fail_at_bound()) || self.failed() {
             return Grant::Crash;
         }
+        let refusal = match (&call.keys, answer.grant) {
+            (Keys::Operation(id, _), Grant::Proceed) if call.method == Method::Deliver => self
+                .world
+                .take_refusal(*id)
+                .map(|overtaken| (*id, overtaken)),
+            _ => None,
+        };
+        if let Some((operation, true)) = refusal
+            && faulting
+        {
+            self.overtake(slot, lease, operation);
+            if self.fail_at_bound() || self.failed() {
+                return Grant::Crash;
+            }
+        }
+        let grant = if refusal.is_some() {
+            Grant::Refuse
+        } else {
+            answer.grant
+        };
         let ahead = witness::Ahead::read(&self.world, mark.as_ref(), call, now);
         let backlog = match (verb, &call.keys) {
             (Some(Verb::Intake(_)), Keys::Source(source)) if call.method == Method::Read => {
@@ -1593,14 +1707,6 @@ impl Engine for Run {
                 Some(pushed.saturating_sub(stored))
             }
             _ => None,
-        };
-        let grant = match (&call.keys, answer.grant) {
-            (Keys::Operation(id, _), Grant::Proceed)
-                if call.method == Method::Deliver && self.world.take_refusal(*id) =>
-            {
-                Grant::Refuse
-            }
-            (_, grant) => grant,
         };
         #[cfg(test)]
         if let Some(seen) = &self.hooks.grant {
@@ -2033,6 +2139,7 @@ impl Engine for Run {
             if core.refused.remove(&slot).is_some() {
                 core.count(witness::REFUSAL_STOOD);
             }
+            core.overtaking.remove(&slot);
             if core
                 .stale
                 .as_ref()

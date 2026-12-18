@@ -128,7 +128,7 @@ pub struct World {
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
-    refusals: Mutex<BTreeSet<OperationId>>,
+    refusals: Mutex<BTreeMap<OperationId, bool>>,
     pub(crate) no_cause: bool,
 }
 
@@ -287,7 +287,7 @@ impl World {
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
-            refusals: Mutex::new(BTreeSet::new()),
+            refusals: Mutex::new(BTreeMap::new()),
             no_cause: false,
         })
     }
@@ -354,11 +354,14 @@ impl World {
     }
 
     /// `arm_refusal` returns `true` exactly when the call newly arms a refusal for `operation`.
-    pub(crate) fn arm_refusal(&self, operation: OperationId) -> bool {
-        hold(&self.refusals, REFUSALS).insert(operation)
+    pub(crate) fn arm_refusal(&self, operation: OperationId, overtaken: bool) -> bool {
+        hold(&self.refusals, REFUSALS)
+            .insert(operation, overtaken)
+            .is_none()
     }
 
-    pub(crate) fn take_refusal(&self, operation: OperationId) -> bool {
+    /// `take_refusal` returns the `overtaken` flag of the armed refusal it removes.
+    pub(crate) fn take_refusal(&self, operation: OperationId) -> Option<bool> {
         hold(&self.refusals, REFUSALS).remove(&operation)
     }
 
