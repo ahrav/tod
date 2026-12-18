@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::{CertificateError, Error, RootCertStore};
 
 use crate::http::Head;
@@ -280,11 +280,11 @@ impl Gate {
     /// as a leaf, an invalid purpose, or a validity-period error.
     pub(crate) fn presentable<V>(
         &self,
-        verify: impl Fn(&CertificateDer<'static>, UnixTime) -> Result<V, Error>,
+        verify: impl Fn(&CertificateDer<'static>) -> Result<V, Error>,
     ) -> bool {
         use CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
         use CertificateError::{InvalidPurpose, InvalidPurposeContext, Other};
-        let leaf = |pinned| match verify(pinned, UnixTime::now()) {
+        let leaf = |pinned| match verify(pinned) {
             Err(Error::InvalidCertificate(Expired | ExpiredContext { .. })) => false,
             Err(Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })) => false,
             Err(Error::InvalidCertificate(InvalidPurpose | InvalidPurposeContext { .. })) => false,

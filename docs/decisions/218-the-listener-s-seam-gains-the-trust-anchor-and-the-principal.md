@@ -25,6 +25,12 @@ leaf outside the name constraint of its issuer in the bundle is admitted with th
 second root of the bundle. The handshake's verifier is unchanged and judges each chain that a client presents. A
 bundle whose every leaf is not yet valid, or a clock set wrong, keeps a start down until a valid leaf stands.
 
+A wired start reads its clock once and judges every certificate of the anchor at that reading; an unwired start
+reads no clock. `Listener::new` reads the system's clock, and `Listener::new_on(key, chain, gate, clock)` reads a
+clock that its caller passes, as `Bound::serve_on` does for the workers. A reading before 1970 answers
+`ListenerError::Anchor`: the library takes its time as a count of seconds from 1970, and the start converts the
+reading with that refusal in the place of the panic of the library's own clock call.
+
 The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
 base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the
 listener's crate, `nested`, reads the text ahead of that reader: the bundle in `Gate::anchored`, where it answers

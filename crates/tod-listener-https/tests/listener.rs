@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -4532,6 +4532,55 @@ mod gt_5_admission_through_the_anchor {
             talk(served.address, &chain, &probe),
             (answered(), Ok(())),
             "the leaf with its issuer's certificate under the second root is admitted"
+        );
+    }
+
+    #[test]
+    fn a_wired_start_judges_each_pinned_certificate_at_one_reading_of_its_clock() {
+        let keys = keys();
+        let reads = AtomicUsize::new(0);
+        let started = |bundle: Option<&str>, reading: SystemTime| {
+            let anchored = |bundle| Gate::anchored(bundle).expect("the bundle parses");
+            let gate = bundle.map_or_else(Gate::unwired, anchored);
+            let before = reads.load(Ordering::SeqCst);
+            let clock = || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                reading
+            };
+            let error = Listener::new_on(&keys.key, &keys.chain, gate, &clock).err();
+            (error, reads.load(Ordering::SeqCst) - before)
+        };
+        let month = |year, month| {
+            let seconds = rcgen::date_time_ymd(year, month, 1).unix_timestamp();
+            UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).expect("a day from 1970 on"))
+        };
+        let own_key = KeyPair::generate().expect("a key");
+        let valid = |name: &str, from: i32, to: i32| {
+            let mut params = named(name);
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            params.self_signed(&own_key).expect("a certificate").pem()
+        };
+        let whole = valid("case from 1970", 1970, 2031);
+        let two = valid("case first", 2030, 2031) + &valid("case second", 2040, 2041);
+        let before_1970 = UNIX_EPOCH - Duration::from_nanos(1);
+        let refused = Some(ListenerError::Anchor);
+        let rows = [
+            ("the first instant of 1970", &whole, UNIX_EPOCH, None),
+            ("one nanosecond before 1970", &whole, before_1970, refused),
+            ("before both periods", &two, month(2029, 6), refused),
+            ("inside the first period", &two, month(2030, 6), None),
+            ("between the two periods", &two, month(2035, 6), refused),
+            ("inside the second period", &two, month(2040, 6), None),
+            ("past both periods", &two, month(2041, 6), refused),
+        ];
+        for (row, bundle, reading, due) in rows {
+            assert_eq!(started(Some(bundle), reading), (due, 1), "{row}");
+        }
+        assert_eq!(
+            started(None, before_1970),
+            (None, 0),
+            "an unwired start reads no clock"
         );
     }
 

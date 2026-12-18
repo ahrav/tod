@@ -6,10 +6,10 @@ use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
@@ -134,6 +134,22 @@ impl Listener {
     /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
     /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
+        Self::new_on(key, chain, gate, &SystemTime::now)
+    }
+
+    /// `new_on` builds the listener as `new` does. A wired gate uses a single `clock` reading for each pinned
+    /// certificate it checks.
+    ///
+    /// # Errors
+    ///
+    /// `new_on` returns the errors of [`Listener::new`], and [`ListenerError::Anchor`] when a wired gate's
+    /// reading of `clock` precedes the Unix epoch.
+    pub fn new_on(
+        key: &str,
+        chain: &str,
+        gate: Gate,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<Self, ListenerError> {
         if chain.len() > CHAIN_BYTES || crate::gate::nested(chain) {
             return Err(ListenerError::Chain);
         }
@@ -158,7 +174,9 @@ impl Listener {
             let verifier = WebPkiClientVerifier::builder(gate.roots());
             let verifier = verifier.allow_unauthenticated().build();
             let verifier = verifier.map_err(|_| ListenerError::Anchor)?;
-            if !gate.presentable(|pinned, now| verifier.verify_client_cert(pinned, &[], now)) {
+            let now = clock().duration_since(UNIX_EPOCH);
+            let now = UnixTime::since_unix_epoch(now.map_err(|_| ListenerError::Anchor)?);
+            if !gate.presentable(|pinned| verifier.verify_client_cert(pinned, &[], now)) {
                 return Err(ListenerError::Anchor);
             }
             builder.with_client_cert_verifier(verifier)
