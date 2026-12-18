@@ -99,8 +99,19 @@ Benchmarks keep the timestamped names from `stores::Scratch::new`.
 Three related descriptions change with these rules:
 
 - `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "the drill's end condition, which judges a
-  script that reached its end, is not called." After a witnessed kill, a recovery error runs the end check on
-  the final readable snapshot. The other drills retain their error behavior.
+  script that reached its end, is not called." For `kill-after-accept` behind a seen kill, a script that an
+  error ended runs the end check where a snapshot read the state that the script's last act left. Each step of
+  the recovery is one act and then a snapshot, so that state is read in two cases: the step's own snapshot read
+  and the script then rejected the step's answer, or the one more snapshot behind the error read. The end check
+  judges the latest snapshot. A rejected step that has its snapshot needs no second one: where the one more
+  snapshot fails behind it, the line still holds its end clauses. Where the step's own snapshot failed and the
+  one more snapshot fails as well, the last act may have committed and its state is unread: the end check is
+  not run, no row of an older snapshot is blamed, and the line reads `fail` by the missed answer with no end
+  clause, which is how the line says that the last state was not read. The case
+  `behind_a_seen_kill_a_failed_read_keeps_the_end_clauses_of_a_read_state_and_blames_no_unread_one` holds
+  both: a snapshot of a killed write still `Dispatched` and then a failed read reads `fail` with `I2.m` and
+  `I2.i`, and a failed read behind the successor's first claim, with the next read failed as well, reads `fail`
+  with no clause. The other drills retain their error behavior.
 - `221-a-drill-s-directory-and-its-world.md`: "One function builds the snapshot that the judge reads,
   `World::snapshot`." `World::observe` and `World::snapshot` share `World::read`; observation forwards cursor
   overrun evidence to the judge even when the read rejects the snapshot.

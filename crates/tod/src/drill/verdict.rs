@@ -93,6 +93,8 @@ pub struct Judge {
     last: Option<Snapshot>,
     tally: Tally,
     asked: Option<(SourceId, IntakeHealth)>,
+    /// `true` while the latest snapshot that `World::observe` tried for this judge failed.
+    pub(super) unread: bool,
 }
 
 fn join(tally: &mut Tally, more: Tally) {

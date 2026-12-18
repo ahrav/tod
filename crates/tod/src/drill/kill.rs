@@ -702,6 +702,79 @@ mod tests {
     }
 
     #[test]
+    fn behind_a_seen_kill_a_failed_read_keeps_the_end_clauses_of_a_read_state_and_blames_no_unread_one()
+     {
+        use crate::serve::layout::{Layout, SINK};
+        use std::{cell::Cell, fs};
+        for (unread, clauses) in [(false, &["I2.m", "I2.i"][..]), (true, &[])] {
+            let (ends, mut seen) = killed();
+            let mut stage = held("drill-last-state", ends);
+            let layout = Layout::new(stage.world.root()).expect("the run's layout");
+            let sink = layout.data().join(SINK);
+            let aside = stage.case.path().join("sink-aside");
+            let hide = {
+                let (sink, aside) = (sink.clone(), aside.clone());
+                move || {
+                    fs::rename(&sink, &aside).unwrap();
+                    fs::create_dir(&sink).unwrap();
+                }
+            };
+            let reads = Cell::new(0);
+            if unread {
+                let hide = hide.clone();
+                stage.world.inspect = Box::new(move |_| {
+                    if reads.replace(reads.get() + 1) == 2 {
+                        hide();
+                    }
+                });
+            }
+            let granted = Schedule {
+                held_ms: LEASE_TERM_MS + 1,
+                past_ms: 1,
+            };
+            let run = Run {
+                recovery: Recovery::Played,
+                holder: Path::new(""),
+                seed: SEED,
+            };
+            let mut facts = Facts {
+                unseen: true,
+                ..Facts::default()
+            };
+            let (world, judge) = (&mut stage.world, &mut stage.judge);
+            let script = recover(
+                world, judge, &granted, &run, &stage.cut, &mut facts, &mut seen,
+            );
+            assert_eq!(script, Err(Missed), "unread {unread}: {seen:?}");
+            assert!(!facts.unseen, "unread {unread}: the kill is seen");
+            let read = seen.probed_at.is_some();
+            assert_eq!(read, !unread, "the snapshot behind the first claim");
+            let last = judge.last().expect("a snapshot");
+            let held: Vec<_> = last.operations().map(|held| held.state).collect();
+            assert_eq!(held, [OperationState::Dispatched], "unread {unread}");
+            if !unread {
+                hide();
+            }
+            world.finish(Drill::KillAfterAccept, judge, &mut facts, script);
+            let missed = Facts {
+                missed: true,
+                ..Facts::default()
+            };
+            assert_eq!(facts, missed, "unread {unread}");
+            let judged = judge.judged(Drill::KillAfterAccept, facts);
+            assert_eq!(
+                judged.verdict(),
+                Verdict::Fail,
+                "unread {unread}: {judged:?}"
+            );
+            assert_eq!(judged.violations(), clauses, "unread {unread}: {judged:?}");
+            fs::remove_dir(&sink).unwrap();
+            fs::rename(&aside, &sink).unwrap();
+            removed(stage.case, stage.world);
+        }
+    }
+
+    #[test]
     fn recovery_rejects_a_claim_that_keeps_the_dead_holder_or_mismatches_the_token() {
         use tod_core::ports::record_store::{Record, Versioned};
         for keep_holder in [true, false] {

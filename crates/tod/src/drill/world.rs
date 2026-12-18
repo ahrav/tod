@@ -241,11 +241,14 @@ impl World {
     }
 
     pub fn observe(&self, judge: &mut Judge) -> Result<(), Missed> {
-        let snapshot = self.settled(&|| {}, &mut |evidence| judge.source_overrun(evidence))?;
-        judge.step(snapshot);
+        let snapshot = self.settled(&|| {}, &mut |evidence| judge.source_overrun(evidence));
+        judge.unread = snapshot.is_err();
+        judge.step(snapshot?);
         Ok(())
     }
 
+    /// After a script error, `finish` attempts one more snapshot read. For `kill-after-accept` with its fault
+    /// seen, the end check then runs where that read or the script's latest read succeeded.
     pub(super) fn finish(
         &self,
         drill: Drill,
@@ -255,7 +258,8 @@ impl World {
     ) {
         if script.is_err() {
             facts.missed = true;
-            if self.observe(judge).is_err() || drill != Drill::KillAfterAccept {
+            let unread = judge.unread;
+            if (self.observe(judge).is_err() && unread) || drill != Drill::KillAfterAccept {
                 return;
             }
         }
