@@ -127,6 +127,9 @@ opened the root and settled the outstanding work, as a kill's successor does und
   is wired, #216's limit, unchanged. A reader of the
   health file needs the unit's state beside it, which is the deploying ticket's, #223.
 - A failed write of the sink, which the first deployment's runs never make.
+- A host that ends on a dead spool handle behind its step's `claim` spends that grant with no step, since the
+  loop calls `Faults::any` behind the whole step, whose `seek` runs `take_in` and then `claim`, and the grant
+  counts in the task's `grants_since_step` toward `RESTART_BOUND`.
 - A cause of a dead spool handle that a new handle meets again, such as a stored delivery with no source row:
   each start that follows ends at status 1 behind the first step whose read meets it, so the outstanding work
   stays unsettled across the unit's restarts, whose delay and limit are the deploying ticket's, #223. That step's
