@@ -168,8 +168,8 @@ lowers it on its rewritten file of 1,024-byte pages, where it counts 2.
 
 **The burst's span.** A system-call trace of the burst bench, from a binary built as the measure gate builds it, reads
 the span's sync calls, its syncs of blob logs that grow their file and its checkpoints of blob files as 340, 100 and
-0 at the base, `7f628b97`, as at `dc3b2627`, and at the head, `61707872`: behind the batch put both page sizes make
-the same syncs. A
+0 at the base, `f2858b2b`, as at `dc3b2627` and `7f628b97`, and at the head, `d4d484ad`: behind the batch put both
+page sizes make the same syncs. A
 build of the base with 512-byte pages and the count kept at 1,000 frames reads the same three counts, so in this
 span the count by size neither adds nor removes a checkpoint. In that span no sync is added, removed or moved, and no
 sync level changes anywhere. On a file of pages larger than 1,024 bytes, with steady small puts and passes that no
@@ -210,8 +210,8 @@ system:
 
 | | `hot_bytes` | `bytes_per_event` | Distance from the derived limit |
 |---|---|---|---|
-| The base, `7f628b97`, as at `dc3b2627` | 382,857,216 | 3,828.57216 | 1.175 |
-| The head, `61707872` | 378,195,968 | 3,781.95968 | 1.160 |
+| The base, `f2858b2b`, as at `dc3b2627` and `7f628b97` | 382,857,216 | 3,828.57216 | 1.175 |
+| The head, `d4d484ad` | 378,195,968 | 3,781.95968 | 1.160 |
 
 The head prints 4,661,248 bytes fewer, 46.61248 an event. The pair reads `owed`: close would be 358,489,199 bytes or
 less. The base holds two landings that lengthen every stored event, and it prints 1,613,824 bytes more than the
