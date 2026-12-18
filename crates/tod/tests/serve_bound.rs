@@ -1722,10 +1722,7 @@ fn lone_arrivals_behind_stood_tasks(
         row.held.done(),
     );
     assert_eq!(claims.len(), lands.len(), "one claim an arrival");
-    assert_eq!(
-        (row.held.at_bound(), row.held.done()),
-        (stood, lands.len())
-    );
+    assert_eq!((row.held.at_bound(), row.held.done()), (stood, lands.len()));
     case.finish();
     pairs
 }
@@ -1869,18 +1866,27 @@ fn parkers(parks: bool) -> Peers {
     })
 }
 
-fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+fn parked_tasks(name: &str, parked: usize) -> (Case, StoreClock) {
     let ids: Vec<String> = (0..parked).map(|n| format!("p{n}")).collect();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let (case, clock) = set_up("serve-park-behind", &ids);
+    let (case, clock) = set_up(name, &ids);
     let mut course = Course::quiet(1, Box::new(|_| {}));
     course.peers = Some(parkers(true));
     assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
     let held = Held::read(&case.layout(), &clock);
-    let waiting = |task: &&Task| task.state == TaskState::Waiting;
     let pending = |event: &&Event| event.status == EventStatus::Pending;
-    assert_eq!(held.tasks.iter().filter(waiting).count(), parked);
+    assert_eq!(waiting(&held), parked);
     assert_eq!(held.events.iter().filter(pending).count(), parked);
+    (case, clock)
+}
+
+fn waiting(held: &Held) -> usize {
+    let waiting = |task: &&Task| task.state == TaskState::Waiting;
+    held.tasks.iter().filter(waiting).count()
+}
+
+fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+    let (case, clock) = parked_tasks("serve-park-behind", parked);
     support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
     let mut course = Course::quiet(waits, Box::new(|_| {}));
     course.peers = Some(parkers(false));
@@ -1893,7 +1899,7 @@ fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize,
         count.started,
         count.finished,
         count.idle,
-        row.held.tasks.iter().filter(waiting).count(),
+        waiting(&row.held),
         row.held.at_bound(),
         row.held.done(),
     );
@@ -1902,7 +1908,7 @@ fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize,
 }
 
 #[test]
-fn a_page_of_parked_tasks_with_pending_events_holds_the_first_claim_of_a_batch_one_idle_wait_a_page() {
+fn a_page_of_parked_tasks_with_pending_events_holds_a_batch_one_idle_wait_a_page() {
     let page = tod::serve::run::PAGE.get();
     let (claims, row) = arrivals_behind_parked_tasks(page - 1, 4);
     assert_eq!(claims, BTreeMap::from([(0, 4)]), "below a page");
@@ -1915,6 +1921,52 @@ fn a_page_of_parked_tasks_with_pending_events_holds_the_first_claim_of_a_batch_o
     let (claims, row) = arrivals_behind_parked_tasks(4 * page, 8);
     assert_eq!(claims, BTreeMap::from([(4, 4)]), "four pages");
     assert_eq!((row.held.at_bound(), row.held.done()), (0, 4));
+}
+
+fn lone_arrivals_behind_parked_tasks(parked: usize, lands: &[usize], waits: usize) -> Vec<usize> {
+    let (case, clock) = parked_tasks("serve-park-lone", parked);
+    let (layout, at) = (case.layout(), lands.to_vec());
+    let mut course = Course::quiet(
+        waits,
+        Box::new(move |waited| {
+            if let Some(nth) = at.iter().position(|land| *land == waited) {
+                support::append(&layout, &[format!("n{nth}").as_str()]);
+            }
+        }),
+    );
+    course.peers = Some(parkers(false));
+    let row = measured(&case, &clock, course);
+    let claims = row.claims();
+    let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(claims.iter().copied()).collect();
+    let idle = idle_waits(&pairs);
+    eprintln!(
+        "stand: {parked} tasks parked with their event pending, one arrival inside each of the waits \
+         {lands:?}: claimed behind the waits {claims:?}, idle waits to each claim {idle:?}; waiting {}, \
+         done {}",
+        waiting(&row.held),
+        row.held.done(),
+    );
+    assert_eq!(claims.len(), lands.len(), "one claim an arrival");
+    assert_eq!((waiting(&row.held), row.held.done()), (parked, lands.len()));
+    case.finish();
+    idle
+}
+
+#[test]
+fn one_arrival_behind_parked_tasks_with_pending_events_waits_up_to_a_page_count_and_one() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        lone_arrivals_behind_parked_tasks(page, &LATER, 74),
+        [1, 1, 1, 1, 1, 1]
+    );
+    assert_eq!(
+        lone_arrivals_behind_parked_tasks(page + page / 2, &LATER, 74),
+        [0, 0, 1, 1, 0, 0]
+    );
+    assert_eq!(
+        lone_arrivals_behind_parked_tasks(2 * page, &LANDS, 78),
+        [3, 2, 3, 2, 3, 2]
+    );
 }
 
 #[test]
