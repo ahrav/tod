@@ -8,10 +8,10 @@
 //!   .new-<pid>-<counter>.db     0600  a compartment's file being built
 //! ```
 //!
-//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root. A compartment's
-//! file opens at the first `put`, `get` or `put_batch` of a payload that names it, through the same checks as
-//! [`FsBlobStore::adopt`], and the first `put` or `put_batch` of a payload into a compartment with no file builds
-//! the file; an empty batch opens and builds nothing. A row holds a payload and its hash,
+//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root.
+//! The first `put`, `get`, `get_within` or nonempty `put_batch` that names a compartment opens its file.
+//! Opening checks the file as [`FsBlobStore::adopt`] does. The first nonempty write builds a missing file;
+//! an empty `put_batch` leaves compartment files untouched. A row holds a payload and its hash,
 //! so SQLite commits both atomically: a process kill leaves the payload whole or absent.
 //!
 //! # Order for callers
