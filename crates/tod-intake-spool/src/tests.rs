@@ -11844,13 +11844,12 @@ fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index() {
         super::Owed::Bytes,
     )
     .expect("an admission that runs the step");
-    assert_eq!(
-        shared_index(&dir).1,
-        1,
-        "the step opened the shared descriptor"
-    );
     drop(stepped);
-    assert_eq!(shared(), byte, "behind the second handle's drop");
+    assert_eq!(
+        (shared(), shared_index(&dir)),
+        (byte, (1, 1)),
+        "behind the second handle's drop: the lock, and the descriptor that its step opened"
+    );
     let batch = first.read(&name, Position::START, 2).expect("read");
     assert_eq!(
         batch.arrivals(),
