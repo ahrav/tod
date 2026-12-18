@@ -48,7 +48,7 @@ fn created_at_mut(record: &mut Record) -> &mut Timestamp {
     each_kind!(record, row => &mut row.created_at)
 }
 
-fn schema_mut(record: &mut Record) -> &mut SchemaVersion {
+pub(crate) fn schema_mut(record: &mut Record) -> &mut SchemaVersion {
     each_kind!(record, row => &mut row.schema_version)
 }
 

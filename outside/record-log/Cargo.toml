@@ -27,3 +27,7 @@ record-log = { path = ".", features = ["fixtures", "mutants"] }
 
 [profile.dev]
 opt-level = 1
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]
