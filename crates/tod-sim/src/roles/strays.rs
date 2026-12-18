@@ -181,10 +181,25 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
         }
         Form::StepForeign => {
             let own = own?;
-            let other = view
+            let foreign =
+                |event: &&tod_core::records::Event| event.task.is_some_and(|bound| bound != own);
+            let plain = view
                 .events()
-                .find(|event| event.task.is_some_and(|bound| bound != own))?;
-            Call::Step(vec![other.id], StepEnd::Continue)
+                .filter(foreign)
+                .find(|event| event.correlation_id.is_none());
+            let other = plain.or_else(|| view.events().find(foreign))?;
+            match view.waits().find(|wait| wait.task == own) {
+                Some(wait) => Call::StepNaming(
+                    other.id,
+                    WaitRequest::new(
+                        wait.correlation_id,
+                        wait.trigger,
+                        wait.deadline,
+                        wait.cancel_rule,
+                    ),
+                ),
+                None => Call::Step(vec![other.id], StepEnd::Continue),
+            }
         }
         Form::RegisterForeign => {
             let own = own?;
@@ -439,7 +454,8 @@ fn moved(form: Form, after: &Snapshot, task: Option<TaskId>) -> bool {
 fn settled(form: Form, call: &Call, after: &Snapshot) -> bool {
     if let Call::StepNaming(_, wait) = call {
         let stored = after.wait(wait.correlation_id);
-        return stored.is_none_or(|wait| wait.state != WaitState::Open);
+        return form == Form::StepCompletion
+            && stored.is_none_or(|wait| wait.state != WaitState::Open);
     }
     let Call::Dispatch(id) = call else {
         return form == Form::BindCompletion;
