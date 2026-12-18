@@ -543,10 +543,11 @@ fn spool_log(world: &Path) -> PathBuf {
     world.join("spool/spool.db-wal")
 }
 
-/// A holder appends once and stands. A producer of a second process ends inside an append of a payload of
-/// 1,048,576 bytes, which leaves 143 uncommitted frames in the log. A third process syncs the log, which
-/// stands for the kernel's write-out. The holder's next append syncs the log's header, and its commit meets
-/// the failed sync. With `exit` set to `crash` the holder's process ends inside that sync. When `second` is
+/// The holder waits after its first append. A second process opens the same log, exits during an append
+/// and leaves uncommitted frames after the log's last commit.
+/// The log sync models kernel write-out. The holder's next append overwrites the first of those frames,
+/// and the sync of its commit fails.
+/// With `exit` set to `crash` the holder's process ends inside that sync. When `second` is
 /// true, a second producer appends once before the 1,048,576-byte append and keeps the spool open after the
 /// holder exits; the test then kills the second producer.
 fn a_holder_fails_behind_a_producer_that_a_kill_ended(
@@ -561,7 +562,7 @@ fn a_holder_fails_behind_a_producer_that_a_kill_ended(
     let mut holder = case.puts("spool", "4");
     let mut holder = holder
         .env("SYNCFAULT_QUIET", "ahead")
-        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL", "1")
         .env("SYNCFAULT_FAIL_FILE", ".db-wal")
         .env("SYNCFAULT_EXIT", exit)
         .env("PASS_WAIT", &gate)
@@ -591,10 +592,10 @@ fn a_holder_fails_behind_a_producer_that_a_kill_ended(
         .status()
         .expect("start the producer");
     assert!(ended.success(), "the producer ends at its cut");
-    let (left, left_chain, no_commit) = ends(&spool_log(&case.dir.join("world")));
+    let (left, left_chain, last_commit) = ends(&spool_log(&case.dir.join("world")));
     assert!(
-        left > 5 && left_chain == left && no_commit == 0,
-        "the log holds the producer's frames and no commit: {left}, {left_chain}, {no_commit}"
+        left > last_commit + 5 && left_chain == left && last_commit > 0,
+        "the log holds the producer's frames behind its last commit: {left}, {left_chain}, {last_commit}"
     );
     let mut written_out = case.under_the_library();
     let ended = written_out

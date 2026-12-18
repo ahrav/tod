@@ -45,7 +45,9 @@
 //! With `SYNCFAULT_EVENTS` set, the library numbers every write, truncation and sync of a tracked file from 1
 //! in each process, ahead of the call, and `events.log` of the shadow directory holds one line for each. The
 //! process ends ahead of the event numbered by `SYNCFAULT_CUT_EVENT`, so the shadow directory and the live
-//! files hold the two ends of what a power loss at that instant leaves.
+//! files hold the two ends of what a power loss at that instant leaves. The event numbered by
+//! `SYNCFAULT_FAIL_EVENT`, where it is a truncation or a `pwrite`, sets `errno` to `EIO` and returns -1 ahead of
+//! the underlying call, and its line of `events.log` ends with `FAIL`.
 //!
 //! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
@@ -112,6 +114,9 @@ struct Config {
     events: bool,
     /// The number of the event ahead of which the process ends; 0 ends at none.
     cut_event: usize,
+    /// `fail_event` selects the 1-based event at which `ftruncate` or `pwrite` fails with `EIO`; 0 disables
+    /// event-based failure injection.
+    fail_event: usize,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
     /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
@@ -170,6 +175,7 @@ fn load() -> Option<Config> {
         ahead: text("SYNCFAULT_SIDE") == "ahead",
         events: !text("SYNCFAULT_EVENTS").is_empty(),
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
+        fail_event: text("SYNCFAULT_FAIL_EVENT").parse().unwrap_or(0),
         full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
         full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
         full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
@@ -303,10 +309,9 @@ impl Config {
     fn flush(&self, fid: u64, fd: c_int) {
         let marks = self.shadow.join(format!("dirty/{fid}"));
         let ranges = fs::read_to_string(&marks).unwrap_or_default();
-        let live = fs::File::open(format!("/proc/self/fd/{fd}"))
-            .unwrap_or_else(fatal("open the live file"));
-        let length = live
-            .metadata()
+        // The bookkeeping reads through the caller's descriptor. Closing a second descriptor of the file would
+        // release every POSIX lock this process holds on it, the engine's shared lock on a main file among them.
+        let length = fs::metadata(format!("/proc/self/fd/{fd}"))
             .unwrap_or_else(fatal("read the live length"))
             .len();
         let copy = OpenOptions::new()
@@ -325,8 +330,7 @@ impl Config {
             while at < end {
                 let want =
                     usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
-                let got = live
-                    .read_at(&mut buffer[..want], at)
+                let got = read_through(fd, &mut buffer[..want], at)
                     .unwrap_or_else(fatal("read a dirty page"));
                 if got == 0 {
                     break;
@@ -406,15 +410,23 @@ fn descriptor_name(fd: c_int) -> String {
 
 /// Numbers one write, truncation or sync of a tracked file ahead of the call and logs it. The process ends
 /// here where the event is the one `SYNCFAULT_CUT_EVENT` numbers.
-fn event(fd: c_int, kind: &str, at: i64, count: u64) {
-    track(|config| {
+/// `event` numbers and logs tracked-file events. If a logged `ftruncate` or `pwrite` event matches
+/// `SYNCFAULT_FAIL_EVENT` and continues past the cut check, `event` sets `errno` to `EIO` and returns true; the
+/// caller then returns -1 before the underlying call.
+fn event(fd: c_int, kind: &str, at: i64, count: u64) -> bool {
+    let failed = track(|config| {
         if !config.events || !matches!(config.fid_of_fd(fd), Some((_, false))) {
-            return;
+            return false;
         }
         let number = EVENTS.fetch_add(1, Ordering::SeqCst) + 1;
         let cut = number == config.cut_event;
+        let failed = number == config.fail_event && matches!(kind, "ftruncate" | "pwrite");
         let (name, step) = (descriptor_name(fd), config.step());
-        let mark = if cut { "CUT" } else { "-" };
+        let mark = match (cut, failed) {
+            (true, _) => "CUT",
+            (false, true) => "FAIL",
+            (false, false) => "-",
+        };
         let own = std::process::id();
         config.append(
             "events.log",
@@ -423,11 +435,17 @@ fn event(fd: c_int, kind: &str, at: i64, count: u64) {
         if cut {
             unsafe { libc::_exit(0) };
         }
+        failed
     });
+    let failed = failed.unwrap_or(false);
+    if failed {
+        unsafe { *libc::__errno_location() = libc::EIO };
+    }
+    failed
 }
 
 fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
-    event(fd, kind, 0, 0);
+    let _ = event(fd, kind, 0, 0);
     let tracked = track(|config| {
         let (fid, dir) = config.fid_of_fd(fd)?;
         // A call inside a quiet step takes the number 0, which names no fault, skip or cut.
@@ -566,6 +584,25 @@ fn gate(fd: c_int, kind: &str) {
 }
 
 type ReadAt = unsafe extern "C" fn(c_int, *mut c_void, size_t, off_t) -> ssize_t;
+
+/// `read_through` reads `buffer.len()` bytes at `at` through `fd` with the C library's own `pread64`. For a
+/// descriptor opened for writing alone it opens the file a second time for the read.
+fn read_through(fd: c_int, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
+    let call = real!("pread64", ReadAt);
+    let offset =
+        off_t::try_from(at).map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+    let done = unsafe { call(fd, buffer.as_mut_ptr().cast(), buffer.len(), offset) };
+    match usize::try_from(done) {
+        Ok(done) => Ok(done),
+        Err(_) => {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+            fs::File::open(format!("/proc/self/fd/{fd}"))?.read_at(buffer, at)
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pread(
@@ -810,7 +847,7 @@ type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
-    event(fd, "write", -1, count as u64);
+    let _ = event(fd, "write", -1, count as u64);
     let count = match taken(fd, "write", None, count) {
         Ok(count) => count,
         Err(answer) => return answer,
@@ -842,7 +879,9 @@ pub unsafe extern "C" fn pwrite(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
-    event(fd, "pwrite", at, count as u64);
+    if event(fd, "pwrite", at, count as u64) {
+        return -1;
+    }
     let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
         Ok(count) => count,
         Err(answer) => return answer,
@@ -868,7 +907,9 @@ pub unsafe extern "C" fn pwrite64(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
-    event(fd, "pwrite", at, count as u64);
+    if event(fd, "pwrite", at, count as u64) {
+        return -1;
+    }
     let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
         Ok(count) => count,
         Err(answer) => return answer,
@@ -930,7 +971,9 @@ fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
-    event(fd, "ftruncate", length, 0);
+    if event(fd, "ftruncate", length, 0) {
+        return -1;
+    }
     truncated(
         bracketed(fd, || {
             let call = real!("ftruncate", Truncate);
@@ -943,7 +986,9 @@ pub unsafe extern "C" fn ftruncate(fd: c_int, length: off_t) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ftruncate64(fd: c_int, length: off_t) -> c_int {
-    event(fd, "ftruncate", length, 0);
+    if event(fd, "ftruncate", length, 0) {
+        return -1;
+    }
     truncated(
         bracketed(fd, || {
             let call = real!("ftruncate64", Truncate);
