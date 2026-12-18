@@ -12443,3 +12443,29 @@ fn a_public_join_keeps_the_descriptor_and_its_lock_behind_the_stepped_handles_dr
     );
     case.remove();
 }
+
+#[test]
+fn a_share_by_key_counts_in_the_entry_of_its_key_beside_a_share_by_path() {
+    let mut case = case("keyed-share");
+    let file = case.file(case.path().join("file"));
+    std::fs::write(&file, b"x").expect("write the file");
+    let key = super::identity(&std::fs::symlink_metadata(&file).expect("the file's metadata"));
+    let shares = || super::indexes().get(&key).map(|entry| entry.shares);
+    let first = super::Share::keyed(key);
+    let second = super::Share::keyed(key);
+    let taken = super::Share::take(&file);
+    assert_eq!(
+        (taken.as_ref().map(|share| share.0), shares()),
+        (Some(key), Some(3)),
+        "two shares by the key and one by the file's path, in one entry"
+    );
+    drop((first, taken));
+    assert_eq!(
+        shares(),
+        Some(1),
+        "behind the drops of one share by the key and the path's share"
+    );
+    drop(second);
+    assert_eq!(shares(), None, "the last share's drop removes the entry");
+    case.remove();
+}

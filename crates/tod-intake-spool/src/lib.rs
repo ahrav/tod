@@ -174,9 +174,12 @@ struct Share((u64, u64));
 
 impl Share {
     fn take(path: &Path) -> Option<Self> {
-        let key = identity(&fs::symlink_metadata(path).ok()?);
+        Some(Self::keyed(identity(&fs::symlink_metadata(path).ok()?)))
+    }
+
+    fn keyed(key: (u64, u64)) -> Self {
         indexes().entry(key).or_default().shares += 1;
-        Some(Self(key))
+        Self(key)
     }
 }
 
@@ -535,9 +538,9 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
-                // Where `Share::take` answers `Some`, `_attempt` keeps the share count for `path` above zero from
-                // before `kept` or `joined` opens the kept connection until `admit` holds that connection's share.
-                let _attempt = Share::take(&path);
+                // `_attempt` keeps the share count for `identity(&file)` above zero from before `kept` or `joined`
+                // opens the kept connection until `admit` holds that connection's share.
+                let _attempt = Share::keyed(identity(&file));
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         let log = sidecar(&path, "-wal");
