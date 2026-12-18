@@ -9,8 +9,8 @@ by the lazy open and by `adopt`, takes puts and keeps its page size. No layout n
 file's admission changes. The change is the first part of term F1 of the footprint pair, the unused bytes and
 overflow pointers of the blob table's pages.
 
-**The checkpoint threshold is a size.** A compartment's log is checkpointed at 1,024,000 bytes counted in the
-file's pages, rounded down, for every page size the engine takes: 2,000 frames at 512 bytes, 1,000 at 1,024, as
+**The checkpoint threshold is a size.** The handle's pass on a compartment's log is due at 1,024,000 bytes counted
+in the file's pages, rounded down, for every page size the engine takes: 2,000 frames at 512 bytes, 1,000 at 1,024, as
 before, 500 at 2,048, 250 at 4,096, 125 at 8,192, and 62, 31 and 15 at 16,384, 32,768 and 65,536. The engine's
 page sizes end there, so the count is never 0. With the 1,000 frames of the build before this entry, a log of
 512-byte pages would be checkpointed at half the bytes. The ruling that keeps each store's checkpoint behavior
@@ -26,11 +26,12 @@ pass. Admission reads the file's page size ahead of the page cap, as it did, and
 entry beside its connection. Behind a commit the handle's reading runs a full pass where the log holds at least
 the handle's `threshold` frames of 1,024-byte pages counted in the file's own pages, rounded down, and more frames
 than the mark. The byte gate ahead of that reading stays at `threshold` frames of the engine's smallest page,
-536,000 bytes at the handle's start; at that threshold a log that holds the count of any page size is longer than
-that gate, so the first put that reads the log's length after the crossing opens it. One payload's frames reach the
-count of 2,000 at 512-byte pages only with the gate open; a batch of many small rows, or a peer's frames, can carry
-the log to the count with the gate shut, and the next put that writes then runs the reading, as that entry states of
-a stale sample. The function of the pass, the bound of 256 MiB, the first-use
+536,000 bytes at the handle's start. The gate adds the put's new bytes to the log's length read ahead of the write,
+so it estimates the frames a commit leaves and bounds none: a batch of many small rows, a repair that frees a long
+overflow chain, or a peer's frames can carry the log to the count with the gate shut. At the starting threshold a
+log that holds the count of any page size is longer than the gate, so the first later put that writes and reads the
+log's length opens it; a length that cannot be read counts as 0, as that entry states, and that put runs the reading
+only where its own bytes reach the gate. The function of the pass, the bound of 256 MiB, the first-use
 step and every answer of that entry stay as they are. The handle's unit tests lower `threshold` on a live handle,
 as before, in frames of 1,024-byte pages.
 
@@ -46,8 +47,9 @@ What the rule is and is not:
   size rule of that file's page size, as it ran at 1,000 frames before. A log that an adopted connection with its
   automatic checkpoint on, or another program's connection, commits into is checkpointed by that connection at that
   connection's own count as well.
-- A file of larger pages now checkpoints at a smaller log than before: 250 frames at 4,096 bytes, the page size of
-  the file that the case `the_page_cap_follows_the_files_page_size` builds, where it checkpointed at 1,000 frames.
+- The handle's pass on a file of larger pages is now due at a smaller log than before: 250 frames at 4,096 bytes,
+  the page size of the file that the case `the_page_cap_follows_the_files_page_size` builds, where it was due at
+  1,000 frames.
 
 **The cap.** A new file's cap stays 2^31 - 1 pages, so a file of 512-byte pages holds just under 1 TiB,
 1,099,511,627,264 bytes, where a file of 1,024-byte pages holds about 2 TiB. The byte limb of the bound is
@@ -58,11 +60,17 @@ unchanged; at 512-byte pages the page limb binds, as the bound's entry already s
 under which the engine assumes that a power loss during a write changes no byte outside the bytes written. That
 sentence holds for the log's frames and for the main file's pages alike, and the main file's case is a
 checkpoint's write of one page. A block of 4,096 bytes of the file system holds eight pages where it held four, so
-the assumption is the one the store already makes, and its reach doubles. The pages a checkpoint writes stay in the
-log until the pass syncs the file, so a recovery copies them again; on storage whose writes are not powersafe a torn
-write of a block can damage its other pages, which can stand in no frame of the log: up to seven pages of 512 bytes
-where it was three of 1,024.
-Under a killed process nothing changes: the operating system's page cache keeps every write the process made.
+the assumption is the one the store already makes, and its reach doubles. The frames whose pages the handle's whole
+pass writes stay in the log until that pass has synced the file; after a power loss the engine rebuilds the log's
+index with its copied count at 0 and reads those pages from the log, and the next whole pass copies them again. A
+passive checkpoint of an adopted connection or of a peer stands under limits 1 and 2 of ticket 292's entry. On
+storage whose writes are not powersafe a torn write of a block can damage its other pages, which can stand in no
+frame of the log: up to seven pages of 512 bytes where it was three of 1,024.
+Under a killed process no write is torn, since the operating system's page cache keeps every write the process
+made, so the smaller page changes nothing there. Limit 9 of ticket 292's entry, a kill inside the engine's restart
+of the log beside a peer of another process that stays open, stands at every page size, and the first deployment's
+one owning process a root rules that peer out; a file of pages larger than 1,024 bytes reaches a restart at a
+smaller log than before, since its pass is due at a smaller count.
 
 **The landed sentences this entry replaces.** The replaced entries keep their bytes, and a file of 1,024-byte pages
 keeps what they say of it.
@@ -71,52 +79,94 @@ keeps what they say of it.
 |---|---|
 | `38-a-payload-is-a-row-of-its-compartment-s-file.md`: "The page size is 1,024 bytes" | A file the store builds has 512-byte pages; a file built with 1,024-byte pages keeps them. The rest of that sentence stands. |
 | `38-building-a-compartment-s-file-its-sync-points-and-the-hard-l.md`: "it sets the page size to 1,024" | It sets the page size to 512, ahead of the write-ahead log as before. |
-| `38-the-cleared-chunk-size-and-the-page-cap-hold-the-length-boun.md`: "At the layout's 1,024-byte pages the byte limb binds as before" | At the layout's 512-byte pages the page limb binds, at 2^31 - 1 pages; at the 1,024-byte pages of an earlier file the byte limb binds as before. |
+| `38-the-cleared-chunk-size-and-the-page-cap-hold-the-length-boun.md`: "At the layout's 1,024-byte pages the byte limb binds as before" | At the layout's 512-byte pages the page limb binds at admission, at 2^31 pages, one tebibyte, and the cap stays 2^31 - 1 pages; at the 1,024-byte pages of an earlier file the byte limb binds as before. |
 | `38-a-compartment-s-file-is-checked-as-the-record-store-s-file-i.md`: "A compartment's file of 1,024-byte pages reaches that length at about 2^31 pages" | A compartment's file of 512-byte pages stops at its cap of 2^31 - 1 pages, just under 1 TiB, short of that length; a file of 1,024-byte pages reaches it at about 2^31 pages. |
 | `38-a-handle-s-lock-and-its-open-compartments.md`, for a connection the store opens itself: "the engine's default automatic checkpoint threshold of 1,000 frames, about 1 MiB at 1,024-byte pages" | The threshold is the handle's own, 1,024,000 bytes counted in the file's pages: 2,000 frames at 512 bytes and 1,000 at 1,024, about 1 MiB of pages at every page size. |
 | The same entry: "a commit that leaves the log at 1,000 frames or more" | A commit that leaves the log at the handle's count for the file's page size or more, 2,000 frames at 512 bytes; with steady small puts a pass runs about once for each MiB of pages written, at 512-byte pages as at 1,024. |
 | `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`, its row for the entry above: "The threshold is the handle's own, 1,000 frames" | The threshold is the handle's own, 1,000 frames of 1,024-byte pages counted in the file's own pages. The rest of the row stands. |
 | The same entry, "Behind a put's commit": "at least `threshold` frames and more frames than the mark", and under "What changes for a caller": "at least 1,000 frames in total" | At least the handle's `threshold` frames of 1,024-byte pages counted in the file's pages, 2,000 at 512 bytes, and more frames than the mark. The byte gate, 536,000 bytes, stands. |
-| The same entry, "Behind a put's commit": "at 512-byte pages a payload's frames with their headers can carry the log to 1,000 frames while the length and the payload stay under 536,000 bytes" | At 512-byte pages the count is 2,000 frames, which one payload's frames reach only above the gate; a batch of many small rows can carry the log to the count with the gate shut, and a peer's frames stay uncounted, so each handle can still run one more put behind a stale sample. |
+| The same entry, "Behind a put's commit": "at 512-byte pages a payload's frames with their headers can carry the log to 1,000 frames while the length and the payload stay under 536,000 bytes" | At 512-byte pages the count is 2,000 frames. The gate estimates the frames a commit leaves from the log's length and the put's new bytes, so a batch of many small rows or a repair that frees a long overflow chain can carry the log to the count with the gate shut, and a peer's frames stay uncounted, so each handle can still run one more put behind a stale sample. |
+| The same entry, under "What changes for a caller": "which can be one put that writes after the commit that reaches 1,000 frames" | Which can be one put that writes after the commit that reaches the handle's count for the file's page size, 2,000 frames at 512 bytes. |
+| `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`: "join those that wait in the log under the handle's threshold of 1,000 frames" | Join those that wait in the log under the handle's count for the file's page size, 2,000 frames at 512 bytes and 1,000 at 1,024. |
+| The same entry: "with 24 bytes of frame header for each 1,024-byte page" | With 24 bytes of frame header for each page of the file, 512 bytes on a file the store builds and 1,024 on an earlier file. |
+| The same entry: "where that reading shows at least 1,000 frames and more frames than the mark it runs one full pass" | Where that reading shows at least the handle's count for the file's page size, 2,000 frames at 512 bytes, and more frames than the mark, it runs one full pass. The gate of 536,000 bytes stands. |
+| `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`: "a peer's checkpoint at the engine's default threshold of 1,000 frames writes about 1 MiB with the store's 1 KiB pages" | A peer's checkpoint at the engine's default threshold of 1,000 frames writes about 1 MiB on a file of 1,024-byte pages and about 512,000 bytes on a file of the 512-byte pages the store now builds. |
+| The same entry: "about 1 MiB at the engine's default threshold of 1,000 frames with the store's 1 KiB pages" | About 1 MiB at 1,000 frames of 1,024-byte pages, and about 512,000 bytes at 1,000 frames of the 512-byte pages the store now builds. The step copies what the index has not marked as copied; the rest of that sentence stands. |
 
 **The cases.** The case `a_built_file_holds_the_tickets_layout` reads a page size of 512 from the closed file of a
 compartment the store built. The case `a_file_keeps_its_page_size_and_counts_its_threshold_in_its_pages` of
-`tests::first_use::passes` runs one loop over a file the store builds, two files that the unit tests' helper
-`plain_file` builds at 1,024 and at 4,096 bytes, and a file the store builds under `NoSync`: each opens by the lazy
-open, takes one put, answers the payload, reads its page size back through the handle's connection and
-`wal_autocheckpoint` as 0, and reads the handle's count back as 2,000, 1,000, 250 and 2,000. Puts of 260 KiB, then of
-100 bytes near the count, then leave the log uncopied under that count with no full statement compiled, and the put
-that reaches it compiles one full statement and runs a whole pass, in the landed case's form of that assertion.
+`tests::first_use::passes` opens four files on one handle under `Full`: a file the store builds, two files that the
+unit tests' helper `plain_file` builds at 1,024 and at 4,096 bytes, each by the lazy open, and a second file of
+4,096-byte pages through `adopt`, with the caller's connection at the engine's defaults. It admits all four before
+it drives any log, so a count kept for the handle in place of each compartment fails it. Each file takes one put,
+answers the payload, and reads back its page size, the synchronous level, `wal_autocheckpoint` (0 on the lazy opens
+and the caller's 1,000 on the adopted connection) and the handle's count, 2,000, 1,000, 250 and 250. Puts then drive
+each log to its count: puts of 260 KiB while the log stands more than 600 frames under it, then puts of 100 bytes,
+so the put that reaches the count is one of 100 bytes in every leg, and the 4,096-byte legs put 100 bytes alone.
+Under the count the log stands uncopied with no full statement compiled, and the put that reaches it compiles one
+full statement and runs a whole pass, in the landed case's form of that assertion. A fifth file, built by the store
+under `NoSync` on a handle of its own, takes the same steps at 2,000 frames with the synchronous level of `NoSync`,
+and then runs one truncating pass at a bound set to its log's length, as the landed case under `NoSync` does. The
+case `the_count_is_1_024_000_bytes_of_the_files_pages_rounded_down` reads the count at the starting threshold for
+each of the engine's eight page sizes, from 2,000 at 512 bytes to 15 at 65,536, and that a log of that count is
+longer than the byte gate.
 
 By the lead's two rulings on the base that moved under this ticket, six landed cases that read figures of 1,024-byte
 pages rewrite their compartment's file at 1,024-byte pages through a plain connection before their first open, in a
-commit of their own, with every assertion kept. Four are red as landed: on the tree with the page size at 512 and
-nothing else changed, `a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte` and
+commit of their own, with every assertion kept; the helper `repaged` reads the page size and the log's mode back.
+Four are red as landed: on the tree with the page size at 512 and nothing else changed,
+`a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte` and
 `a_read_within_less_than_the_payload_loads_no_payload_in_the_engine` (a payload of 500 bytes lies on its row's page
 at 1,024-byte pages and on overflow pages at 512) and `a_pass_runs_at_a_reading_of_exactly_the_thresholds_frames`
 (its gate's precondition and its counts stand in frames of 1,024 bytes); at the ruled count,
-`under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run` (five puts of 260 KiB reach 1,000
-frames at 1,024-byte pages), whose obligation on a file the store builds the added case's leg under `NoSync` holds.
-Two pass unedited at the ruled count and take the edit all the same, since each holds the literal 1,000 as its
-file's count and passes only by where its readings fall: `a_failed_pass_is_the_answer_of_the_put_that_ran_it` and
-`a_pass_that_a_reader_holds_back_marks_no_frame`. By the same rulings the two cases of the read within a bound each
+`under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run` (its count of 1,000 frames stands in
+frames of 1,024-byte pages, which its fourth put of 260 KiB reaches), whose full pass, synchronous level and
+truncating pass at the bound the added case's leg under `NoSync` holds on a file the store builds. Two pass
+unedited at the ruled count and take the edit all the same, so that no landed case passes by where its readings
+fall: `a_pass_that_a_reader_holds_back_marks_no_frame`, whose assertion `full == usize::from(frames >= 1_000)` holds
+1,000 as its file's count, and `a_failed_pass_is_the_answer_of_the_put_that_ran_it`, whose put of 600 KiB runs no
+pass at 1,000 frames of 1,024-byte pages and leaves 1,212 frames, under 2,000, at 512. Each of the two reads its page
+size as 1,024 on the handle's connection, and the case of the held-back pass reads that the store's last close left
+no log ahead of the rewrite and again behind it. By the same rulings the two cases of the read within a bound each
 gain a row on a file the store builds at 512-byte pages: a payload of 400 bytes that lies on its row's page, and the
 payload of 2,000 bytes on overflow pages with one of 400 bytes beside it, each read within less than its length with
 the landed assertion on what the engine loads. The two kill cases, `a_kill_leaves_a_payload_whole_or_absent` and
 `a_kill_leaves_a_batchs_new_payloads_all_stored_or_none`, adopt a connection with the caller's own hooks and pass
 unedited, and so does `the_log_of_an_open_compartment_stays_near_the_engines_checkpoint_threshold` on a new file.
+The landed cases that lower `threshold` to 2 on a live handle keep their figures and run on files the store builds,
+where a threshold of 2 counts 4 frames, and each passes there.
 
 **The burst's span.** A system-call trace of the burst bench, from a binary built as the measure gate builds it, reads
 the span's sync calls, its syncs of blob logs that grow their file and its checkpoints of blob files as 340, 100 and
 0 at the base, `dc3b2627`, and at the head, `50bc03cb`: behind the batch put both page sizes make the same syncs. A
 build of the base with 512-byte pages and the count kept at 1,000 frames reads the same three counts, so in this
 span the count by size neither adds nor removes a checkpoint. In that span no sync is added, removed or moved, and no
-sync level changes anywhere. On a file of pages larger than 1,024 bytes a pass, with its sync of the log and of the
-file, now runs about once for each 1 MiB of log where it ran at 1,000 frames: four times as often at 4,096 bytes.
+sync level changes anywhere. On a file of pages larger than 1,024 bytes, with steady small puts, a pass with its sync
+of the log and of the file now runs about once for each 1 MiB of pages written where it ran at 1,000 frames: four
+times as often at 4,096 bytes. A transaction that already crosses 1,000 frames runs one pass at either count.
+
+**What the smaller page costs beside the span.** The burst's payloads are a few hundred bytes and its span holds no
+pass, so the burst pair's `same` reading covers small payloads alone. By the page layout, a payload past its row's
+page takes about twice the overflow pages at 512 bytes: its put writes about twice the frames, a pass copies 2,000
+pages where it copied 1,000, and a `get`, a read within a bound past the row's page or a repeat put's comparison
+reads about twice the pages of the main file where those pages have left the log, each a system call that the
+kernel's page cache serves while the file is resident and a block read only on a cold file. These are counts of the layout and of the one traced put, and
+no reading of this entry times them; a matched trace of `get` over checkpointed files of both page sizes would size
+the read side. The log's bound of 256 MiB stays in bytes of the log's file, as ticket 292's entry rules, so a log at
+the bound beside a reader that holds passes back holds about twice the frames, about 500,000 of 536 bytes where it
+held about 256,000 of 1,048, and the overflow payload of those frames is about 2.6 percent less, since a 512-byte
+overflow page carries 508 bytes of payload where a 1,024-byte page carries 1,020. On a file of pages larger than
+1,024 bytes, the held-back pass of that entry's costs, with its build of the index and, where the reader leaves
+frames above the mark, its sync of the log, runs behind each writing put whose gate opens below the bound from the
+smaller count on, 250 frames at 4,096 bytes, where it ran from 1,000.
 
 **The reading.** The footprint pair's derived limit is the one of "The footprint pair's derived limit is what the mix
 stores once" (`224-the-footprint-pair-s-derived-limit-is-what-the-mix-stores-on.md`), 325,899,272 bytes, whose
-byte counts are named at `140dd3a`. On the hardware class's file system:
+byte counts are named at `140dd3a`. This entry replaces the readings of `bytes_per_event` and `hot_bytes` that
+"Intake stamps the intake connection on every event" (`206-intake-stamps-the-intake-connection-on-every-event.md`)
+records, 3828.57216 bytes an event and 382,857,216 bytes, with its sentence that the budget of 4,096 bytes an event
+keeps 267.42784 bytes of room; at the head the budget keeps 314.04032 bytes of room. On the hardware class's file
+system:
 
 | | `hot_bytes` | `bytes_per_event` | Distance from the derived limit |
 |---|---|---|---|
