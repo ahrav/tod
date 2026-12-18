@@ -12,7 +12,11 @@ descriptor that the handle opens stands under `var/tod`.
 The start takes and releases a shared lock on the spool's directory after `data` opens, as
 `216-shadow-start-checks-producer-access-and-publish-grants.md` states, and a refused lock ends the start
 `unhealthy` with the reason `spool` at once. It then opens the producer handle ahead of the registration's
-check, and a handle that does not open ends the start `unhealthy` with `spool` too.
+check, and a handle that does not open ends the start `unhealthy` with `spool` too. The service is the caller that
+`67-positions-start-from-a-base.md` names for a stored cursor above its spool's `last`, and its start refuses
+this state: the registration's check reads the source's last position on the reader handle and ends the start
+`unhealthy` with the reason `spool`, ahead of the reads of the references and the listener's bind, where the
+stored cursor stands above that position or the read fails.
 
 The loop's fault check, `Faults::any`, reads `IntakeSpool::is_dead` of the producer handle beside the reader
 handle's, behind each step and behind each wait, and a dead producer handle ends the host with `unhealthy` and

@@ -3520,10 +3520,14 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
     use tod_core::records::{
-        Authority, CompartmentId, Key, Scope, ScopeId, SourceCursor, Timestamp,
+        Authority, CompartmentId, Key, Position, Scope, ScopeId, SourceCursor, Timestamp,
     };
 
     fn refused(case: &Case) {
+        refused_with(case, "stores");
+    }
+
+    fn refused_with(case: &Case, reason: &str) {
         let before = support::listing(case.layout().data());
         let (stops, written) = support::written();
         let clock = StoreClock::at(START);
@@ -3531,10 +3535,10 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let host = support::host(&clock, support::done_at_first_wait(), stops);
         assert_eq!(support::entry(support::line(), case.root(), host), 1);
         assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
-        let (status, reason) = support::status(&case.layout());
+        let (status, found) = support::status(&case.layout());
         assert_eq!(
-            (status.as_str(), reason.as_str()),
-            ("unhealthy", Some("stores"))
+            (status.as_str(), found.as_str()),
+            ("unhealthy", Some(reason))
         );
         assert_eq!(
             support::listing(case.layout().data()),
@@ -3685,6 +3689,35 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         records
             .commit(Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version)))
             .expect("the planted cursor");
+    }
+
+    #[test]
+    fn a_cursor_above_the_spools_last_position_ends_the_start_unhealthy_with_spool() {
+        let case = Case::new("serve-cursor-above");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a"]);
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        let spool = tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle");
+        let last = spool.last(&support::source()).expect("the last position");
+        drop(spool);
+        let above = Position::new(last.get() + 1).expect("a position");
+        recursored(&case, &clock, |cursor| cursor.position = above);
+        refused_with(&case, "spool");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            sv_27_the_listeners_rows::watched(
+                &case,
+                "bound",
+                &support::StandIn::serving(&support::keys())
+            ),
+            sv_27_the_listeners_rows::unbound(0, "spool"),
+            "the refused start reads no reference and holds no listening socket"
+        );
+        recursored(&case, &clock, |cursor| cursor.position = last);
+        assert_eq!(start(&case), 0, "at the last position the start goes on");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
     }
 
     #[test]
@@ -4648,7 +4681,11 @@ mod sv_27_the_listeners_rows {
     }
 
     #[cfg(target_os = "linux")]
-    fn watched(case: &Case, role: &str, stand_in: &StandIn) -> (Option<i32>, Vec<String>) {
+    pub(super) fn watched(
+        case: &Case,
+        role: &str,
+        stand_in: &StandIn,
+    ) -> (Option<i32>, Vec<String>) {
         let mut child = support::rerun(CHILD, role, case.root(), &LINE);
         support::give(&mut child, stand_in, &support::references());
         let output = support::ran_with(child, role, "");
@@ -4657,7 +4694,7 @@ mod sv_27_the_listeners_rows {
     }
 
     #[cfg(target_os = "linux")]
-    fn unbound(reads: usize, reason: &str) -> (Option<i32>, Vec<String>) {
+    pub(super) fn unbound(reads: usize, reason: &str) -> (Option<i32>, Vec<String>) {
         let mut marks = vec!["held 0".to_owned(), "written starting none 0".to_owned()];
         marks.extend(std::iter::repeat_n("read 0".to_owned(), reads));
         marks.push(format!("written unhealthy {reason} 0"));

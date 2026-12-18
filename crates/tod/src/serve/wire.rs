@@ -204,5 +204,8 @@ fn registered(opened: &Opened) -> Result<(), Reason> {
         && scope.authority.publish_set().next().is_none();
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
     let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
-    (placed && stored).then_some(()).ok_or(Reason::Stores)
+    (placed && stored).then_some(()).ok_or(Reason::Stores)?;
+    let last = opened.spool.last(&setup::source());
+    let last = last.map_err(|_| Reason::Spool)?;
+    (cursor.position <= last).then_some(()).ok_or(Reason::Spool)
 }
