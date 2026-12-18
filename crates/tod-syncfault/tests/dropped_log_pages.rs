@@ -1020,6 +1020,8 @@ enum Opener {
     /// If the checkpoint reaches its first write to `store.db`, the service pauses before the write. The
     /// first sync of `spool.db-wal` fails.
     Refused,
+    /// The service runs alone and pauses before its first write or sync of `store.db-wal`.
+    Alone,
 }
 
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
@@ -1091,9 +1093,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
 
     fs::write(case.dir.join("step-holder"), "ahead").expect("write the holder's step");
     let mut holder = serve("holder");
+    let failing = if opener == Opener::Alone { "1" } else { "2" };
     holder
         .env("SYNCFAULT_QUIET", "ahead")
-        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL", failing)
         .env("SYNCFAULT_FAIL_FILE", "store.db-wal");
     if killed {
         holder.env("SYNCFAULT_EXIT", "crash");
@@ -1125,17 +1128,19 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             .stdout(std::process::Stdio::null());
         command
     };
-    let ended = tod("pause")
-        .env("SYNCFAULT_CUT_LOG_WRITES", "2")
-        .env("SYNCFAULT_CUT_LOG", "store.db-wal")
-        .status()
-        .expect("start the command");
-    assert!(ended.success(), "the command ends at its cut");
-    let (left, left_chain, last_commit) = ends(&wal);
-    assert!(
-        left == 1 && left_chain == 1 && last_commit == 0,
-        "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
-    );
+    if opener != Opener::Alone {
+        let ended = tod("pause")
+            .env("SYNCFAULT_CUT_LOG_WRITES", "2")
+            .env("SYNCFAULT_CUT_LOG", "store.db-wal")
+            .status()
+            .expect("start the command");
+        assert!(ended.success(), "the command ends at its cut");
+        let (left, left_chain, last_commit) = ends(&wal);
+        assert!(
+            left == 1 && left_chain == 1 && last_commit == 0,
+            "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
+        );
+    }
 
     fs::write(case.dir.join("step-holder"), "behind").expect("write the holder's step");
     fs::remove_file(notes("holder").with_extension("hold")).expect("release the holder");
@@ -1143,8 +1148,13 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     if killed {
         assert!(wal.exists(), "the holder's process ended and its log stays");
         let (cached, _, commit) = ends(&wal);
+        let whole = if opener == Opener::Alone {
+            cached > 2 && commit == cached
+        } else {
+            cached == 2 && commit == 2
+        };
         assert!(
-            cached == 2 && commit == 2,
+            whole,
             "the page cache holds the holder's commit of two frames: {cached}, {commit}"
         );
     } else {
@@ -1159,15 +1169,22 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         stand_behind_recovery(&shadow, "store.db", 1);
         start
     } else {
-        fs::write(shadow.join("hold.arm"), "any copy").expect("arm the gate");
-        let mut first = if opener == Opener::Status {
-            tod("status")
+        let kind = if opener == Opener::Alone {
+            "any touch"
         } else {
-            let mut refused = serve("later");
-            refused
-                .env("SYNCFAULT_FAIL", "1")
-                .env("SYNCFAULT_FAIL_FILE", "spool.db-wal");
-            refused
+            "any copy"
+        };
+        fs::write(shadow.join("hold.arm"), kind).expect("arm the gate");
+        let mut first = match opener {
+            Opener::Status => tod("status"),
+            Opener::Refused => {
+                let mut refused = serve("later");
+                refused
+                    .env("SYNCFAULT_FAIL", "1")
+                    .env("SYNCFAULT_FAIL_FILE", "spool.db-wal");
+                refused
+            }
+            _ => serve("later"),
         };
         let mut first = first.spawn().expect("start the first opener");
         let began = Instant::now();
@@ -1176,7 +1193,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         {
             assert!(
                 began.elapsed() < Duration::from_secs(120),
-                "the first opener reaches its checkpoint's copy or ends"
+                "the first opener reaches its gate or ends"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1301,6 +1318,26 @@ fn the_service_opens_where_a_start_ended_ahead_of_its_first_commit_and_the_devic
         true,
         true,
         Opener::Refused,
+    ));
+}
+
+#[test]
+fn the_service_alone_opens_behind_a_kill_inside_its_failed_commit() {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Alone,
+    ));
+}
+
+#[test]
+#[ignore = "fails on main at 46ecc01f: the first-use step copies two frames the device never held into the record table's leaf and the page of the table meta"]
+fn the_service_alone_opens_where_the_logs_pages_leave_behind_its_validation_behind_a_kill_inside_its_failed_commit()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Alone,
     ));
 }
 
