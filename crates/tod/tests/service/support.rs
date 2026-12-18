@@ -826,6 +826,23 @@ pub fn signal(pid: u32, number: i32) -> bool {
     kill(pid, number) == 0
 }
 
+/// `exited` returns if reading `/proc/{pid}/stat` fails or the state it shows starts with `Z` (a zombie awaiting
+/// reaping). After a read that satisfies neither return condition, `exited` panics if the deadline has expired.
+pub fn exited(pid: u32) {
+    let end = Instant::now() + DEADLINE;
+    let zombie = |stat: String| {
+        let state = stat.rsplit_once(") ");
+        state.is_some_and(|(_, state)| state.starts_with('Z'))
+    };
+    while !fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, zombie) {
+        assert!(
+            Instant::now() < end,
+            "the process {pid} runs past the hang guard"
+        );
+        std::thread::park_timeout(Duration::from_millis(1));
+    }
+}
+
 pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("a listing") {
         let path = entry.expect("an entry").path();
@@ -1025,6 +1042,39 @@ pub struct StandIn {
     feeders: Vec<std::thread::JoinHandle<()>>,
 }
 
+/// `Hold` lets the caller control the write end of a stand-in's pipe and read the PID of the last stand-in
+/// started for that reference.
+#[derive(Clone)]
+pub struct Hold {
+    pipe: PathBuf,
+    made: (u64, u64),
+    pid: PathBuf,
+}
+
+impl Hold {
+    /// `reached` returns the pipe's write end once a stand-in has opened the pipe to read it. Keeping the
+    /// returned file open delays EOF. `reached` panics if the wait for the open result exceeds `DEADLINE`.
+    pub fn reached(&self) -> fs::File {
+        let (pipe, made) = (self.pipe.clone(), self.made);
+        let (sender, opened) = mpsc::channel();
+        std::thread::spawn(move || {
+            let end = pinned(&pipe, made).and_then(|pin| {
+                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
+                fs::OpenOptions::new().write(true).open(name)
+            });
+            let _ = sender.send(end);
+        });
+        let end = opened.recv_timeout(DEADLINE);
+        let end = end.expect("a stand-in opens the held pipe inside the hang guard");
+        end.expect("the pipe's name holds the pipe that the stand-in made")
+    }
+
+    pub fn pid(&self) -> u32 {
+        let text = fs::read_to_string(&self.pid).expect("the stand-in's process id");
+        text.trim().parse().expect("a process id")
+    }
+}
+
 impl StandIn {
     pub fn new() -> Self {
         let case = Case::new("stand-in");
@@ -1037,7 +1087,7 @@ impl StandIn {
         let program = dir.join("client");
         let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
         let script = format!(
-            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
+            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\nprintf '%s\\n' \"$$\" > \"{text}/pid-$name\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
         );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
@@ -1112,8 +1162,12 @@ impl StandIn {
         made
     }
 
-    pub fn hold(&mut self, reference: &str) {
-        self.made(reference);
+    pub fn hold(&mut self, reference: &str) -> Hold {
+        Hold {
+            made: self.made(reference),
+            pipe: self.pipe(reference),
+            pid: self.root().join(format!("pid-{reference}")),
+        }
     }
 
     /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
@@ -1171,11 +1225,12 @@ impl Drop for StandIn {
         }
         let order = fs::read_to_string(root.join("order")).unwrap_or_default();
         let started = order.lines().filter(|reference| !reference.contains('/'));
-        let reports = started.map(|reference| format!("report-{reference}"));
+        let marks = started
+            .flat_map(|reference| [format!("report-{reference}"), format!("pid-{reference}")]);
         let pipes = self.pipes.iter();
         let pipes = pipes.map(|(reference, _)| format!("pipe-{reference}"));
         let own = ["client".to_owned(), "order".to_owned()].into_iter();
-        for name in own.chain(reports).chain(pipes) {
+        for name in own.chain(marks).chain(pipes) {
             let _ = fs::remove_file(root.join(name));
         }
         let removed = fs::remove_dir(root);

@@ -3968,13 +3968,22 @@ mod sv_27_the_listeners_rows {
         seen.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    fn passed_at(late: usize) -> (ReadWait, Arc<AtomicUsize>) {
+    type Kept = Arc<Mutex<Option<std::fs::File>>>;
+
+    /// On call `late`, the wait returns `false` after the stand-in opens `hold`'s pipe. `Kept` holds that
+    /// pipe's write end from then on.
+    fn hung_at(late: usize, hold: support::Hold) -> (ReadWait, Arc<AtomicUsize>, Kept) {
         let calls = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&calls);
+        let kept = Kept::default();
+        let (count, slot) = (Arc::clone(&calls), Arc::clone(&kept));
         let wait: ReadWait = Box::new(move |ended: &Ended, _| {
-            count.fetch_add(1, Ordering::SeqCst) + 1 != late && ended.within(support::DEADLINE)
+            if count.fetch_add(1, Ordering::SeqCst) + 1 != late {
+                return ended.within(support::DEADLINE);
+            }
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold.reached());
+            false
         });
-        (wait, calls)
+        (wait, calls, kept)
     }
 
     fn settled(case: &Case, outcome: (u8, Vec<&'static str>), reason: &str) {
@@ -4082,9 +4091,14 @@ mod sv_27_the_listeners_rows {
             case.finish();
 
             let case = Case::new("serve-row-late");
-            let stand_in = StandIn::serving(&keys);
+            let mut stand_in = StandIn::new();
+            if unresolved == support::CHAIN {
+                let sealed = support::answer("SecureString", &keys.key_pem);
+                stand_in.answer(support::KEY, &sealed);
+            }
+            let hold = stand_in.hold(unresolved);
             let references = support::references();
-            let (wait, calls) = passed_at(late);
+            let (wait, calls, kept) = hung_at(late, hold.clone());
             let outcome = through(&case, &LINE, &stand_in, references, wait);
             settled(&case, outcome, "listener");
             assert_eq!(
@@ -4092,6 +4106,12 @@ mod sv_27_the_listeners_rows {
                 late,
                 "the late read is the last"
             );
+            assert_eq!(stand_in.order(), attempted, "the late read's stand-in ran");
+            assert!(
+                !support::signal(hold.pid(), 0),
+                "the late read's stand-in is killed and reaped while its pipe's write end stays open"
+            );
+            drop(kept);
             case.finish();
         }
     }
@@ -4210,8 +4230,14 @@ mod sv_27_the_listeners_rows {
             case.finish();
         }
         let case = Case::new("serve-row-anchor-late");
-        let stand_in = StandIn::serving(&keys);
-        let (wait, calls) = passed_at(3);
+        let mut stand_in = StandIn::new();
+        stand_in.answer(
+            support::KEY,
+            &support::answer("SecureString", &keys.key_pem),
+        );
+        stand_in.answer(support::CHAIN, &support::answer("String", &keys.chain_pem));
+        let hold = stand_in.hold(support::ANCHOR);
+        let (wait, calls, kept) = hung_at(3, hold.clone());
         let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
         settled(&case, outcome, "gate");
         assert_eq!(
@@ -4219,6 +4245,13 @@ mod sv_27_the_listeners_rows {
             3,
             "the anchor's read is the third"
         );
+        let order = [support::KEY, support::CHAIN, support::ANCHOR];
+        assert_eq!(stand_in.order(), order, "the anchor's stand-in ran");
+        assert!(
+            !support::signal(hold.pid(), 0),
+            "the anchor's stand-in is killed and reaped while its pipe's write end stays open"
+        );
+        drop(kept);
         case.finish();
     }
 
@@ -5024,17 +5057,26 @@ mod ep_14_no_request_text_and_no_key {
 fn a_dropped_up_reaps_a_child_that_never_reaches_its_start_line() {
     let case = Case::new("serve-up-dropped");
     let mut stand_in = support::StandIn::new();
-    stand_in.hold(support::KEY);
+    let hold = stand_in.hold(support::KEY);
     let mut command = support::rerun(CHILD, "held", case.root(), &LINE);
     support::give(&mut command, &stand_in, &support::references());
-    let up = support::Up::guard(command, "held", "");
+    let mut up = support::Up::guard(command, "held", "");
     let pid = up.id();
+    let kept = hold.reached();
+    assert_eq!(
+        stand_in.order(),
+        [support::KEY],
+        "the key's read started its stand-in"
+    );
+    let reading = hold.pid();
     assert!(
-        support::signal(pid, 0),
-        "the child runs, blocked on the read of its key"
+        support::signal(pid, 0) && up.running() && support::signal(reading, 0),
+        "the child runs, blocked on the read of its key, and the key's stand-in holds its pipe open"
     );
     drop(up);
     assert!(!support::signal(pid, 0), "the child is reaped");
+    drop(kept);
+    support::exited(reading);
     case.finish();
 }
 
