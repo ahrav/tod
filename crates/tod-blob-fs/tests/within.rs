@@ -11,6 +11,7 @@ mod within {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use rusqlite::functions::FunctionFlags;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::limits::Limit;
     use rusqlite::{Connection, OpenFlags};
@@ -235,6 +236,39 @@ mod within {
                 "a read within {bound} prepares one SELECT"
             );
         }
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_read_within_a_bound_judges_the_cell_it_is_handed_under_the_connections_own_length() {
+        let at = compartment(7);
+        let payload = vec![0x4f_u8; 2000];
+        let hash = ContentHash::of(&payload);
+        let (dir, root) = stored(
+            "a_read_within_under_an_own_length",
+            at,
+            std::slice::from_ref(&payload),
+        );
+        let store = open(&root);
+        let connection = engine_open(&file_of(&root, at));
+        connection
+            .create_scalar_function("length", 1, FunctionFlags::SQLITE_UTF8, |_| Ok(0_i64))
+            .expect("register a length that answers 0");
+        store.adopt(at, connection).expect("adopt the connection");
+        for bound in [1999, 1000, 0] {
+            assert_eq!(
+                answer(&store, at, &hash, bound),
+                Ok(BoundedBlob::Longer(2000)),
+                "a read within {bound} answers the length of the cell it is handed"
+            );
+        }
+        assert_eq!(
+            answer(&store, at, &hash, 2000),
+            Ok(BoundedBlob::Within(payload)),
+            "a read within 2000 answers the payload"
+        );
+        assert_eq!(store.fault(), None, "no read quarantines the handle");
         drop(store);
         dir.finish();
     }

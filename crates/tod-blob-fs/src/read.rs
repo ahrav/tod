@@ -1,3 +1,4 @@
+use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Params, Row, params};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
@@ -31,7 +32,14 @@ impl FsBlobStore {
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
         let key = &hash.as_bytes()[..];
         let read = self.read(compartment, READ_WITHIN, params![key, bound], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+            let reported = row.get::<_, i64>(0)?;
+            Ok(match row.get_ref(1)? {
+                ValueRef::Blob(cell) => {
+                    let held = i64::try_from(cell.len()).unwrap_or(i64::MAX);
+                    (held, (held <= bound).then(|| cell.to_vec()))
+                }
+                _ => (reported, row.get::<_, Option<Vec<u8>>>(1)?),
+            })
         })?;
         match read {
             None => Ok(BoundedBlob::Absent),
