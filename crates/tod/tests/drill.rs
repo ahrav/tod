@@ -162,6 +162,19 @@ fn expected(drill: Drill, result: &str, seed: u64, violations: &[&str]) -> Strin
     )
 }
 
+fn run(
+    drill: Drill,
+    seed: u64,
+    parent: &Path,
+    recovery: Recovery,
+    out: &mut dyn std::io::Write,
+) -> std::io::Result<()> {
+    let mut err = Vec::new();
+    let ran = drill::world::run(drill, seed, parent, recovery, out, &mut err);
+    assert_eq!(String::from_utf8_lossy(&err), "", "the error stream");
+    ran
+}
+
 fn played(
     drill: Drill,
     seed: u64,
@@ -351,7 +364,7 @@ mod dr_2_verdict_is_total {
         assert!(bursts.len() >= 2, "{bursts:?}");
         for seed in seeds {
             let mut out = Vec::new();
-            let ran = drill::world::run(
+            let ran = run(
                 Drill::StopIntake,
                 seed,
                 case.root(),
@@ -493,7 +506,7 @@ mod dr_4_one_line_and_status {
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
             let mut replay = Vec::new();
-            drill::world::run(drill, seed, &tmp, Recovery::Played, &mut replay).expect("a line");
+            run(drill, seed, &tmp, Recovery::Played, &mut replay).expect("a line");
             assert_eq!(replay, output.stdout);
             assert_eq!(
                 support::listing(&tmp),
@@ -512,8 +525,7 @@ mod dr_4_one_line_and_status {
                 let runs: Vec<Vec<u8>> = (0..2)
                     .map(|_| {
                         let mut out = Vec::new();
-                        drill::world::run(drill, seed, case.root(), Recovery::Played, &mut out)
-                            .expect("a line");
+                        run(drill, seed, case.root(), Recovery::Played, &mut out).expect("a line");
                         out
                     })
                     .collect();
@@ -584,7 +596,7 @@ mod dr_4_one_line_and_status {
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert_eq!(line, expected(drill, "invalid", seed, &[]));
             let mut out = Vec::new();
-            drill::world::run(drill, 3, &open, Recovery::Played, &mut out).expect("a line");
+            run(drill, 3, &open, Recovery::Played, &mut out).expect("a line");
             let (line, _) = one_line(&out);
             assert_eq!(line, expected(drill, "invalid", 3, &[]));
             assert_eq!(support::listing(&open), Vec::new(), "nothing is made");
@@ -596,7 +608,7 @@ mod dr_4_one_line_and_status {
     fn a_failed_drill_keeps_its_directory_and_prints_its_line() {
         let case = Case::new("drill-kept");
         let mut out = Vec::new();
-        let ran = drill::world::run(Drill::CancelWait, 2, case.root(), Recovery::Left, &mut out);
+        let ran = run(Drill::CancelWait, 2, case.root(), Recovery::Left, &mut out);
         ran.expect("a line");
         let (line, _) = one_line(&out);
         assert_eq!(line, expected(Drill::CancelWait, "fail", 2, &["end_waits"]));
@@ -624,11 +636,11 @@ mod dr_4_one_line_and_status {
         assert!(deep.as_os_str().len() > 512, "a path past the bound");
         for (made, drill) in Drill::ALL.into_iter().enumerate() {
             let mut out = Vec::new();
-            drill::world::run(drill, 5, case.root(), Recovery::Played, &mut out).expect("a line");
+            run(drill, 5, case.root(), Recovery::Played, &mut out).expect("a line");
             let (line, _) = one_line(&out);
             assert_eq!(line, expected(drill, "pass", 5, &[]), "a short parent");
             let mut out = Vec::new();
-            drill::world::run(drill, 5, &deep, Recovery::Played, &mut out).expect("a line");
+            run(drill, 5, &deep, Recovery::Played, &mut out).expect("a line");
             let (line, _) = one_line(&out);
             assert_eq!(line, expected(drill, "invalid", 5, &[]), "a store's path");
             let kept = support::listing(&deep);
@@ -642,6 +654,51 @@ mod dr_4_one_line_and_status {
                 assert!(found.is_dir(), "{name}");
                 assert_eq!(found.mode() & 0o7777, 0o700, "{name}");
             }
+        }
+        case.finish();
+    }
+
+    /// `Planting::flush` leaves `planted` in the drill directory so removal fails after the pass line is flushed.
+    struct Planting<'a> {
+        parent: &'a Path,
+        written: Vec<u8>,
+    }
+
+    impl std::io::Write for Planting<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            for (name, _) in support::listing(self.parent) {
+                fs::write(self.parent.join(name).join("planted"), b"kept")?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_removal_that_fails_behind_a_flushed_pass_keeps_the_line_and_names_the_directory() {
+        let case = Case::new("drill-unremoved-directory");
+        for drill in Drill::ALL {
+            let parent = dir(&case, drill.name(), 0o700);
+            let (parent, written) = (parent.as_path(), Vec::new());
+            let (mut out, mut err) = (Planting { parent, written }, Vec::new());
+            let ran = drill::world::run(drill, 6, parent, Recovery::Played, &mut out, &mut err);
+            assert!(
+                ran.is_ok(),
+                "the answer that main ends at status 0: {ran:?}"
+            );
+            let (line, _) = one_line(&out.written);
+            assert_eq!(line, expected(drill, "pass", 6, &[]));
+            let kept = support::listing(parent);
+            assert_eq!(kept.len(), 1, "the drill's directory stays: {kept:?}");
+            let made = parent.join(&kept[0].0);
+            let named = format!("tod drill: {} was not removed\n", made.display());
+            assert_eq!(String::from_utf8_lossy(&err), named, "one line");
+            let left: Vec<PathBuf> = tree(&made).into_iter().map(|(path, _, _)| path).collect();
+            assert_eq!(left, [made.join("planted")], "the world's names are gone");
         }
         case.finish();
     }
@@ -661,7 +718,7 @@ mod dr_4_one_line_and_status {
     #[test]
     fn a_passing_drill_whose_line_is_not_written_keeps_its_directory_and_answers_the_error() {
         let case = Case::new("drill-unwritten");
-        let ran = drill::world::run(
+        let ran = run(
             Drill::StopIntake,
             0,
             case.root(),

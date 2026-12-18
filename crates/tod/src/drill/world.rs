@@ -287,24 +287,30 @@ fn judged(drill: Drill, played: Played) -> Judged {
     if stands { judged } else { Judged::unbuilt() }
 }
 
+/// `run` names the drill's directory in one line on `err` when its removal fails after the flushed `pass` line.
 pub fn run(
     drill: Drill,
     seed: u64,
     parent: &Path,
     recovery: Recovery,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> io::Result<()> {
     let print = |out: &mut dyn Write, judged: &Judged| {
         writeln!(out, "{}", line(drill, seed, judged)).and_then(|()| out.flush())
     };
-    let mut written = None;
-    let _ = load::within(parent, |dir| {
+    let (mut written, mut flushed) = (None, None);
+    let ended = load::within(parent, |dir| {
         let judged = judge(drill, seed, dir, recovery);
         let done = written.insert(print(out, &judged));
         let kept = io::Error::from(io::ErrorKind::Other);
         let removable = judged.verdict() == Verdict::Pass && done.is_ok();
+        flushed = removable.then(|| dir.to_path_buf());
         removable.then_some(()).ok_or(kept)
     });
+    if let (Err(_), Some(dir)) = (ended, flushed) {
+        let _ = writeln!(err, "tod drill: {} was not removed", dir.display());
+    }
     written.unwrap_or_else(|| print(out, &Judged::unbuilt()))
 }
 

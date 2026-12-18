@@ -13,7 +13,7 @@ the words with the drill of issue #209's PR7b, and that pull request replaces th
 usage.
 
 A drill writes one line to standard output and nothing to standard error, except where the write of that line
-fails:
+fails or the removal of its directory fails behind a flushed `pass` line:
 
 ```text
 {"v":1,"drill":NAME,"result":"pass"|"fail"|"invalid","seed":N,"invariants":[...],"faults":[...],"violations":[...]}
@@ -34,14 +34,20 @@ epoch masked to its low 53 bits (`drill::SEED_BOUND`, 2^53 - 1), so a reader tha
 floats reads the printed seed exactly; it reads no `TOD_SEED`, and the case
 `no_source_file_of_the_binary_reads_tod_seed` reads every source file of the package; where the host's clock reads
 before the epoch, `drill::seed` answers 0. The library function
-`drill::world::run(drill, seed, parent, recovery, out)` takes any `u64` seed as an argument, so a repository test
-replays a printed seed and reads the same bytes. A seed fixes the schedule, the ids and the store's clock; the
+`drill::world::run(drill, seed, parent, recovery, out, err)` takes any `u64` seed as an argument, so a repository
+test replays a printed seed and reads the same bytes. A seed fixes the schedule, the ids and the store's clock; the
 host's timing stands outside it. The spool's opening and its handoff of the shared lock each time their lock
 windows against the host's clock, so a stall of the host past the spool's busy timeout of 5,000 ms inside one of
 those windows reads as a world that was not built, and the line reads `invalid` at any seed.
 
 The status is 0 whenever the line was written, whatever its result, and 1 where the write to standard output
-failed; the command then tries one line, `tod drill: standard output failed`, on standard error. A step's error
+failed; the command then tries one line, `tod drill: standard output failed`, on standard error. Where the removal
+of the drill's directory fails behind a flushed `pass` line, `drill::world::run` writes one line,
+`tod drill: DIRECTORY was not removed`, to `err`, which `main` gives standard error, and the line on standard
+output and the status 0 stand: `pass` states the drill's verdict and does not state that the directory is gone. The
+case `a_removal_that_fails_behind_a_flushed_pass_keeps_the_line_and_names_the_directory` calls the library function
+with a writer that puts a file into the drill's directory at the flush, and reads the line, the answer `Ok` that
+`main` ends at status 0, and that one line. A step's error
 becomes a verdict and never a panic: an error of a kernel verb, a store or the spool on a step of the script ends
 the script and reads as a missed expected answer, and so does a `cancel-wait` take-in that does not store its one
 arrival as exactly one event, or a bind that answers no task; a directory, a set-up or a registration that fails
