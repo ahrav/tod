@@ -2470,6 +2470,7 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
     assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
     let path = made.path(home);
     drop(made);
+    repaged(&path, 1024);
     let mut acknowledged = vec![first];
     let store = bounded(&root);
     store
