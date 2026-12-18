@@ -3777,7 +3777,7 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             scope.authority = scope.authority.clone().with_read(CompartmentId::of(other));
         });
         assert_eq!(start(&case), 0);
-        assert_eq!(support::status(&case.layout()), support::gate());
+        assert_eq!(support::status(&case.layout()), support::healthy());
         case.finish();
     }
 
@@ -6044,7 +6044,7 @@ mod cq_17_a_root_has_one_owning_process {
             health,
             "the holder's health file keeps its bytes"
         );
-        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(support::status(&layout), support::healthy());
         assert_eq!(support::listing(layout.tod()), listed, "names with inodes");
         assert_eq!(
             events,
@@ -6110,7 +6110,7 @@ mod cq_17_a_root_has_one_owning_process {
         assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
         succeeded(&command("status", &data), "behind the kill");
         assert_eq!(start(&case), 0, "the next start takes both locks");
-        assert_eq!(support::status(&case.layout()), support::gate());
+        assert_eq!(support::status(&case.layout()), support::healthy());
         let mut stopped = holder(&case, "hold");
         stopped.line(OUT, "@waiting");
         let id = stopped.id();
@@ -6138,7 +6138,7 @@ mod cq_17_a_root_has_one_owning_process {
         first.line(OUT, "@held renamed");
         refused(&command("status", &data), "status");
         released(first);
-        assert_eq!(support::status(&case.layout()), support::gate());
+        assert_eq!(support::status(&case.layout()), support::healthy());
         succeeded(&command("status", &data), "behind the start's end");
         case.finish();
         let case = Case::new("serve-own-staging");
@@ -6184,7 +6184,7 @@ mod cq_17_a_root_has_one_owning_process {
             "no second staging directory and no data"
         );
         released(first);
-        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(support::status(&layout), support::healthy());
         case.finish();
     }
 
@@ -6217,7 +6217,7 @@ mod cq_17_a_root_has_one_owning_process {
             "the temporary file keeps its name and its inode"
         );
         released(first);
-        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(support::status(&layout), support::healthy());
         case.finish();
     }
 
@@ -6278,7 +6278,7 @@ mod cq_17_a_root_has_one_owning_process {
         );
         drop(lease);
         assert_eq!(start(&case), 0);
-        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(support::status(&layout), support::healthy());
         case.finish();
     }
 
