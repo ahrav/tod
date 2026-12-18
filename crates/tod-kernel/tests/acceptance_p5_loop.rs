@@ -6341,7 +6341,57 @@ mod acceptance {
             let refused = claimed + sought + LEASE_TERM_MS / 3 + stream.between(0, 2_000);
             let renews = refused + stream.between(0, TAKE_IN_MS - 1);
             let ends = renews + TAKE_IN_MS + stream.between(0, 5_000);
+            let lapse = stream.between(1, 5_000);
             let woke = claimed + TAKE_IN_MS;
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            fx.task("own-wait");
+            let due = claimed + TAKE_IN_MS + lapse;
+            let deadline = Timestamp::from_millis(START + due);
+            let steps = vec![
+                Step::Ask(RunRequest::WakeContext),
+                Step::Wait {
+                    deadline,
+                    in_step: false,
+                },
+                Step::Ask(RunRequest::WakeContext),
+                Step::Handle(StepEnd::Park),
+            ];
+            fx.play(seed, move |_| Role::once(steps.clone()));
+            fx.at(claimed);
+            assert_eq!(fx.start(), START + claimed);
+            assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+            assert_eq!(turn(fx.did(), RequestKind::RegisterWait).refused, None);
+            let id = script::wait_at(seed, 1, deadline).correlation_id;
+            assert_eq!(fx.rig.wait(id).state, WaitState::Open, "the run's own wait");
+            let (pass, _, took) = placed(&mut fx, due);
+            let read = Turn {
+                request: RequestKind::WakeContext,
+                refused: None,
+                dispatched: false,
+            };
+            let want = (PassKind::Relayed(read), Some(START + due));
+            assert_eq!((pass.did, took), want, "the pass at the wait's deadline");
+            let state = fx.rig.wait(id).state;
+            assert_eq!(state, WaitState::TimedOut, "settled in the run");
+            let RunReply::WakeContext(context) = fx.reply(3) else {
+                panic!("the relayed wake context, answered {:?}", fx.reply(3));
+            };
+            let waits = context.waits.iter();
+            let held: Vec<_> = waits.map(|w| (w.correlation_id, w.state)).collect();
+            let none = "the context holds no open wait";
+            assert_eq!(held, [(id, WaitState::TimedOut)], "{none}");
+            let park = Turn {
+                request: RequestKind::CommitStep,
+                refused: Some(KernelError::IllegalTransition),
+                dispatched: false,
+            };
+            assert_eq!(
+                fx.did(),
+                PassKind::Relayed(park),
+                "the park behind the timeout"
+            );
+            assert_eq!(fx.reply(4), RunReply::Refused(RunRefusal::Invalid));
+
             let mut fx = Fixture::new(limits(200, ends - woke, page), 0, &[]);
             let task = fx.task("edges");
             fx.play(seed, |_| Role::once(vec![Step::Hang]));
