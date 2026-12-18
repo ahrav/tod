@@ -16,8 +16,9 @@ process ahead of each of its writes lost acknowledged commits in 5 of 515 rows, 
 the store answered `Damaged` in 3 of 3 runs; the section on the evidence names both.
 
 The ground is the first limit of the `277` entry, "The file ahead of the log", which that ticket stated and left.
-The decision panel resolved the course: the step writes the log again, and the span is no stated limit. Two of its
-three seats passed it; the section on the dissent records the third's ground.
+The decision panel resolved the course: the step writes the log again in place of a stated limit on the span, and
+limits 2, 8 and 13 below state what stays of the span. Two of its three seats passed it; the section on the
+dissent records the third's ground.
 
 ## The rule
 
@@ -143,9 +144,9 @@ start that takes every delivery in on a healthy device, and a power loss while i
 deleted the deliveries of those commits, and the kernel's next intake moves its cursor up to the spool's acknowledged
 position with an empty batch and no error, so every delivery taken in behind the failed sync is in neither store:
 233 of 240 in the seat's model, and 240 and 237 of 240 on two device images (its finding 28). That loss is a
-consequence of the window that the second write closes, and since the first-use steps landed the seat's model no
-longer shows it on the default branch where the next open runs to its end (its finding 31). The rule for a cursor
-that stands under the spool's acknowledged position from another cause is no part of this entry.
+consequence of the window that the second write closes within those limits, and since the first-use steps landed
+the seat's model no longer shows it on the default branch where the next open runs to its end (its finding 31). The
+rule for a cursor that stands under the spool's acknowledged position from another cause is no part of this entry.
 
 ## What changes for a caller
 
@@ -322,6 +323,22 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 12. **A rollback hook at a close with the transaction open.** The section on the rule states the order of the
    binding's close where a caller's progress handler interrupts both of the step's `ROLLBACK` statements or a
    caller's authorizer ignores the `ROLLBACK`.
+13. **Limit 8, observed and left to a ticket of its own.** The second write makes durable what the page cache holds
+   when `rewrite` reads the log. Behind a failed sync of the log that left its pages clean, with the machine left
+   up, a next start's engine admits the log's frames from the page cache. Where the kernel drops those clean pages
+   between that admission and `rewrite`'s read of them, `rewrite` reads the device's bytes and writes them back,
+   and the pass behind it copies frames that the index admitted and the device never held. The store then lacks
+   acknowledged writes at every later start, with no power loss and one process on the store's directory. The
+   store-sync seat showed this window on 17 December (its finding 33; test code alone, the test binary
+   `dropped_log_pages` of the branch `tod/tod-1/outside/explore-store-sync-faults/bet-12`). For this store it read
+   39 of 39 acknowledged commits absent at every later start where the pages leave ahead of the step and, on a
+   prototype of this entry's form, 33 of 322 absent where the drop falls behind the second write's first piece,
+   twice; its control with no drop lost none of 342. This entry states the window and leaves it open. A ticket of
+   its own closes it for this store ahead of the first deployment, in the form that the decision panel ruled on 17
+   December: under the write lock the step reads the engine's index header (the count of admitted frames, the
+   log's salts and the checksum of the last admitted frame), goes on only where the log header it read holds those
+   salts and the running checksum over the frames it reads, at that count, equals that checksum, and refuses the
+   first use with nothing copied where they differ.
 
 The blob store and the intake spool, whose tickets of the same rule stand beside this one, a repair on ext4, the
 power cut on the deployment's class of volume and a check of the log's checksums are no part of this entry.
