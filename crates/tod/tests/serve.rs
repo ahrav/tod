@@ -4724,8 +4724,27 @@ mod cq_17_a_root_has_one_owning_process {
         )
     }
 
-    fn second_start(case: &Case) -> Ran {
-        support::spawn("child", CHILD, case.root(), &LINE)
+    fn second_start(case: &Case, file: &Path) -> Ran {
+        let mode = |file: &Path| {
+            let found = std::fs::symlink_metadata(file).expect("the health file's metadata");
+            std::os::unix::fs::MetadataExt::mode(&found)
+        };
+        let (var, end) = ([case.root().join("var")], case.root().join("watch-end"));
+        let before = mode(file);
+        let (second, named) = watch::during(&end, &var, watch::NAMES, || {
+            support::spawn("child", CHILD, case.root(), &LINE)
+        });
+        assert_eq!(
+            named,
+            Vec::new(),
+            "the second start makes and removes no entry of var"
+        );
+        assert_eq!(
+            mode(file),
+            before,
+            "the second start leaves the health file's mode"
+        );
+        second
     }
 
     fn second_refused(ran: &Ran) {
@@ -4824,7 +4843,9 @@ mod cq_17_a_root_has_one_owning_process {
         holder.line(OUT, "@waiting");
         let health = std::fs::read(layout.health()).expect("the holder's health file");
         let listed = support::listing(layout.tod());
-        let (second, events) = watched(&case, &[layout.tod()], || second_start(&case));
+        let (second, events) = watched(&case, &[layout.tod()], || {
+            second_start(&case, layout.health())
+        });
         second_refused(&second);
         assert_eq!(
             std::fs::read(layout.health()).expect("the holder's health file"),
@@ -4943,7 +4964,7 @@ mod cq_17_a_root_has_one_owning_process {
         let tod = [layout.tod().to_path_buf()];
         let end = case.root().join("watch-end");
         let (second, events) = watch::during(&end, &tod, watch::USES | watch::NAMES, || {
-            second_start(&case)
+            second_start(&case, layout.health())
         });
         second_refused(&second);
         assert_eq!(
@@ -4976,7 +4997,7 @@ mod cq_17_a_root_has_one_owning_process {
         let tod = [layout.tod().to_path_buf()];
         let end = case.root().join("watch-end");
         let (second, events) = watch::during(&end, &tod, watch::USES | watch::NAMES, || {
-            second_start(&case)
+            second_start(&case, layout.health_new())
         });
         second_refused(&second);
         assert_eq!(
