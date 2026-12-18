@@ -2,7 +2,9 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::records::CancelRule::WithTask;
 use tod_core::records::Trigger::CompletionEvent;
-use tod_core::records::{CorrelationId, EventId, EventStatus, TaskState, Timestamp, WaitState};
+use tod_core::records::{
+    CorrelationId, EventId, EventStatus, Key, TaskState, Timestamp, WaitState,
+};
 use tod_core::verbs::{SettleOutcome, Settlement, WaitRequest};
 
 use super::Recovery;
@@ -49,6 +51,7 @@ pub(super) fn script(
     let event = taken(world, judge, "trigger", None)?;
     let task = world.kernel.bind(event)?.ok_or(Missed)?;
     world.observe(judge)?;
+    facts.missed |= judge.last().and_then(|last| last.event(event)?.task) != Some(task);
     let lease = world.kernel.claim(task)?;
     world.observe(judge)?;
     let completion = early.then(|| taken(world, judge, "completion", Some(correlation)));
@@ -64,6 +67,7 @@ pub(super) fn script(
             .map(|w| (w.state, w.task, w.deadline))
     };
     let held = |judge: &Judge| judge.last()?.task(task).map(|t| (t.state, t.fencing_token));
+    let row = |judge: &Judge| judge.last()?.records().get(&Key::Task(task)).cloned();
     facts.missed |= wait(judge) != Some((registered_as, task, deadline));
     let offered = |judge: &Judge, id: EventId| {
         let event = judge.last()?.event(id)?;
@@ -76,7 +80,7 @@ pub(super) fn script(
         facts.missed |= held(judge) != Some((TaskState::Running, lease.token));
         world.kernel.cancel_task(task)?;
         world.observe(judge)?;
-        let cancelled = held(judge);
+        let (cancelled, kept) = (held(judge), row(judge));
         let fenced = cancelled.is_some_and(|(_, token)| token > lease.token);
         facts.missed |= !fenced || cancelled.map(|(state, _)| state) != Some(TaskState::Cancelled);
         facts.missed |= wait(judge) != Some((first, task, deadline));
@@ -96,7 +100,7 @@ pub(super) fn script(
             facts.missed |= outcome != SettleOutcome::AlreadySettled(first);
             facts.unseen = settled != 2;
             world.observe(judge)?;
-            facts.missed |= held(judge) != cancelled;
+            facts.missed |= row(judge) != kept;
             if let Settlement::Completion(id) = settlement {
                 facts.missed |= offered(judge, id) != handled;
             }
