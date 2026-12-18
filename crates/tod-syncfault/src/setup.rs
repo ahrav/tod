@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tod::serve::Stops;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::Layout;
 use tod::serve::setup::set_up;
 use tod_core::ports::clock::InMemoryClock;
@@ -30,7 +31,19 @@ pub fn run(args: &[&str]) -> ExitCode {
     let entropy = InMemoryEntropy::new(u64::from(std::process::id()));
     let stops: Stops = Arc::new(|_| {});
     let publish = BTreeSet::new();
-    match set_up(&layout, &store_clock, &publish, (&clock, &entropy), &stops) {
+    let fns = HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: std::fs::File::sync_all,
+    };
+    match set_up(
+        &layout,
+        &store_clock,
+        &publish,
+        (&clock, &entropy),
+        &stops,
+        fns,
+    ) {
         Ok(opened) => {
             drop(opened);
             println!("SETUP\tOK");
