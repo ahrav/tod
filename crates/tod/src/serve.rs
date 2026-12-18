@@ -180,8 +180,11 @@ pub fn entry(
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn unavailable() -> Handler {
-    Box::new(|_, _| Answer {
-        code: Code::Unavailable,
-        body: Vec::new(),
+    Box::new(|_, body| {
+        let _ = std::io::copy(body, &mut std::io::sink());
+        Answer {
+            code: Code::Unavailable,
+            body: Vec::new(),
+        }
     })
 }

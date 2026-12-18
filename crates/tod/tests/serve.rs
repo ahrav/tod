@@ -4447,6 +4447,67 @@ mod sv_27_the_listeners_rows {
         assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
+
+    #[test]
+    fn an_upload_of_the_admitted_size_is_read_whole_ahead_of_the_placeholders_answer() {
+        use std::io::{ErrorKind, Read, Write};
+        let case = Case::new("serve-row-upload");
+        let keys = support::keys();
+        let stand_in = StandIn::serving(&keys);
+        let mut up = support::Up::start(CHILD, case.root(), &LINE, &stand_in);
+        let address = up.address().expect("the child's start line");
+        let size = usize::try_from(tod_listener_https::Action::Intake.bound()).expect("a size");
+        assert_eq!(size, 1_048_576, "the greatest upload that the gate admits");
+        let principal = "x-tod-principal: arn:case:iam::role/front";
+        let head = format!(
+            "POST /v1/intake HTTP/1.1\r\nHost: localhost\r\n{principal}\r\nContent-Length: {size}\r\n\r\n"
+        );
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+        let config = support::client(&keys, true);
+        let tls = rustls::ClientConnection::new(config, name).expect("a client");
+        let socket = std::net::TcpStream::connect(address).expect("a connection");
+        socket
+            .set_write_timeout(Some(support::DEADLINE))
+            .expect("the case's hang guard");
+        let mut stream = rustls::StreamOwned::new(tls, socket);
+        stream.write_all(head.as_bytes()).expect("the head");
+        let written = stream.write_all(&vec![b'a'; size - 1]);
+        written
+            .and_then(|()| stream.flush())
+            .expect("the upload less its last byte");
+
+        let short = Some(Duration::from_millis(500));
+        stream.sock.set_read_timeout(short).expect("a short wait");
+        let mut answer = Vec::new();
+        let early = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        assert_eq!(
+            (answer.as_slice(), early),
+            (&b""[..], Err(ErrorKind::WouldBlock)),
+            "no answer and no close ahead of the upload's last byte"
+        );
+
+        stream
+            .sock
+            .set_read_timeout(Some(support::DEADLINE))
+            .expect("the case's hang guard");
+        let written = stream.write_all(b"a");
+        written
+            .and_then(|()| stream.flush())
+            .expect("the last byte");
+        let ended = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        assert_eq!(
+            (answer.as_slice(), ended.map(|_| ())),
+            (support::UNAVAILABLE, Ok(())),
+            "the placeholder's answer and the listener's close alert"
+        );
+        assert!(up.running(), "the process stays up");
+        assert_eq!(up.finish().status.code(), Some(0));
+        case.finish();
+    }
 }
 
 mod jn_4_the_deployments_reads {

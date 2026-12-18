@@ -53,6 +53,12 @@ starts the workers with one handler that answers 503 with 0 bytes, and prints
 line, then settles the health file, then releases the writer, as
 `218-a-start-reads-its-three-references-between-the-open-of-data.md` states.
 
+The entry's one handler reads the admitted request's declared body to a sink, through the reader it is given and
+so inside the declared length and the body's deadline, and then answers 503 with 0 bytes. An upload left unread at
+the close can end the connection in a reset that hides the answer from the client; with the body read, a client
+that sends an upload of the admitted size reads the 503. A body that passes its deadline closes the connection
+with no answer, as for every handler.
+
 It ends two sentences of `217-ring-is-the-tls-provider-and-nothing-else.md`, and the rest of that file stands.
 "The listener's call holds the one recorded expectation of that warning, an `#[expect(deprecated, reason = ...)]`
 on the statement that calls `ServerConfig::builder`": from this change the wired listener's call of
