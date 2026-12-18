@@ -60,7 +60,7 @@ pub fn work(
     pending: &mut Vec<EventId>,
     ask: &dyn Fn(&RunRequest) -> RunReply,
     note: &dyn Fn(&str),
-) -> Result<(), RunReply> {
+) -> Result<(), Box<RunReply>> {
     let Some(needs) = span(WORK) else {
         return Ok(());
     };
@@ -92,13 +92,13 @@ pub fn work(
             let step = Step::new(handled, vec![], vec![], StepEnd::Continue);
             match ask(&RunRequest::CommitStep(step)) {
                 RunReply::Stepped => keep(turn),
-                other => return Err(other),
+                other => return Err(Box::new(other)),
             }
             note(&format!("stepped work {turn}"));
         } else {
             match ask(&RunRequest::RowKeys { after: None }) {
                 RunReply::RowKeys { .. } => note(&format!("read work {turn}")),
-                other => return Err(other),
+                other => return Err(Box::new(other)),
             }
         }
     }
