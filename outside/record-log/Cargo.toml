@@ -1,0 +1,29 @@
+[package]
+name = "record-log"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A record store adapter over one append-only file of commits with an index in memory, written from the port's documents and its conformance suite; with wrong variants of it and a seeded comparison with the in-memory adapter."
+
+# A workspace of its own: the crate stands outside `crates/` and takes `tod-core` by its path.
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `fixtures` compiles `LogStore::plant`, which sets a row's version outside a commit, for the suite's
+# `conformance_max_version`.
+fixtures = []
+# `mutants` compiles the route that opens a wrong variant of the adapter, each with one rule of the port broken.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# The self-dependency exposes `LogStore::plant` and the wrong variants to the crate's tests.
+record-log = { path = ".", features = ["fixtures", "mutants"] }
+
+[profile.dev]
+opt-level = 1
