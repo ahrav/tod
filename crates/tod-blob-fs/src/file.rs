@@ -14,9 +14,9 @@ use rusqlite::{
 };
 use tod_core::records::CompartmentId;
 
-use crate::build::private;
+use crate::build::is_private_name;
 use crate::root::OWNER_FILE;
-use crate::write::SMALLEST_FRAME;
+use crate::write::{LOG_HEADER, SMALLEST_FRAME};
 use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
@@ -52,8 +52,7 @@ const ROOT: &str = "read the root";
 const LOG_LENGTH: &str = "check the log's length";
 pub(crate) const LINKED_ENGINE: &str = "refuse a linked engine file";
 /// `MAX_FRAMES` in `crates/tod-store-sqlite/src/lib.rs` uses the same bound.
-pub(crate) const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
-pub(crate) const LOG_HEADER: u64 = 32;
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -397,7 +396,7 @@ impl FsBlobStore {
         )
     }
 
-    /// `sweep_or_refuse` admits `file` where each name beside `path` is a `private` name in the root, and unlinks those names.
+    /// `sweep_or_refuse` admits `file` when names in the root that `is_private_name` accepts account for every hard link other than `path`, and unlinks those names.
     pub(crate) fn sweep_or_refuse(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
         if !second_name(file) {
             return Ok(());
@@ -405,7 +404,7 @@ impl FsBlobStore {
         let mut leftovers = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(OpenError::io(ROOT))? {
             let entry = entry.map_err(OpenError::io(ROOT))?;
-            if !private(&entry.file_name()) {
+            if !is_private_name(&entry.file_name()) {
                 continue;
             }
             match entry.metadata() {
@@ -419,13 +418,14 @@ impl FsBlobStore {
             }
         }
         let names = u64::try_from(leftovers.len()).map_or(u64::MAX, |count| count + 1);
-        if names != file.nlink()
-            && names
-                != fs::symlink_metadata(path)
-                    .map_err(OpenError::io(METADATA))?
-                    .nlink()
-        {
-            return Err(OpenError::unsupported(LINKED));
+        if names != file.nlink() {
+            let again = fs::symlink_metadata(path).map_err(OpenError::io(METADATA))?;
+            if !again.is_file() {
+                return Err(OpenError::NotRegularFile);
+            }
+            if (again.dev(), again.ino()) != (file.dev(), file.ino()) || names != again.nlink() {
+                return Err(OpenError::unsupported(LINKED));
+            }
         }
         for leftover in leftovers {
             self.remove_private_name(&leftover)

@@ -211,17 +211,13 @@ mod acceptance {
             fn child_dir() -> PathBuf {
                 let named =
                     std::env::var_os(CASE_DIR).expect("the parent names the case's directory");
-                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
-                    .expect("resolve the scratch root");
-                let dir = fs::canonicalize(&named).unwrap_or_else(|error| {
-                    panic!("resolve the case's directory {named:?}: {error}")
-                });
-                if dir == base || !dir.starts_with(&base) {
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let Some(dir) = crate::scratch::resolved_below(base, Path::new(&named)) else {
                     eprintln!(
                         "the case's directory {named:?} resolves to no strict descendant of the scratch root {base:?}"
                     );
                     std::process::exit(OUTSIDE);
-                }
+                };
                 dir
             }
 
@@ -3987,7 +3983,10 @@ mod acceptance {
             use std::os::unix::fs::MetadataExt;
             use std::path::{Path, PathBuf};
             use std::process::{Command, Stdio};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
 
+            use rusqlite::hooks::{AuthContext, Authorization};
             use rusqlite::{Connection, OpenFlags};
             use tod_blob_fs::{Durability, FsBlobStore, OpenError};
             use tod_core::port_error::{PortError, PortErrorKind};
@@ -4075,13 +4074,11 @@ mod acceptance {
             }
 
             fn child(case: &Path) {
-                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
-                    .expect("resolve the scratch root");
-                let resolved = fs::canonicalize(case).expect("resolve the case's directory");
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
                 assert!(
-                    resolved.starts_with(&base) && resolved != base,
+                    crate::scratch::resolved_below(base, case).is_some(),
                     "refused handoff: the case's directory {} lies outside the scratch root {}",
-                    resolved.display(),
+                    case.display(),
                     base.display()
                 );
                 let (parent, own) = (std::env::var_os(PARENT), mount_namespace());
@@ -4110,18 +4107,34 @@ mod acceptance {
                     store.put(at(), b"another payload"),
                     "put of another owner's file",
                 );
-                let caller = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                    .expect("open the caller's connection");
+                let mut caller =
+                    Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                        .expect("open the caller's connection");
+                let statements = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&statements);
+                caller
+                    .authorizer(Some(move |_: AuthContext<'_>| {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
                 assert_eq!(
                     store.adopt(at(), caller),
                     Err(OpenError::Unsupported { check: OWNER }),
                     "adopt of a connection on another owner's file"
+                );
+                assert_eq!(
+                    statements.load(Ordering::SeqCst),
+                    0,
+                    "the owner's refusal comes ahead of the admission's first statement"
                 );
                 assert!(listing(&file_root) == before, "the root as found");
                 assert_eq!(store.fault(), None);
                 unmount(&file);
                 reads(&store, "behind the unmount the same handle reads");
                 bind(&log);
+                let leftover = log_root.join(".new-7-7.db");
+                fs::hard_link(file_of(&log_root), &leftover).expect("link a builder's leftover");
                 let store = FsBlobStore::open(&log_root).expect("open the store");
                 let before = listing(&log_root);
                 refused(
@@ -4132,9 +4145,16 @@ mod acceptance {
                     store.put(at(), b"another payload"),
                     "put beside another owner's log",
                 );
-                assert!(listing(&log_root) == before, "the root as found");
+                assert!(
+                    listing(&log_root) == before,
+                    "the root as found, the leftover with it"
+                );
                 unmount(&log);
                 reads(&store, "behind the unmount the same handle reads");
+                assert!(
+                    fs::symlink_metadata(&leftover).is_err(),
+                    "the read behind the unmount sweeps the leftover"
+                );
             }
 
             fn stored(dir: &Scratch, name: &str) -> PathBuf {

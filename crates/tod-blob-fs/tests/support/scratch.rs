@@ -58,6 +58,13 @@ pub fn listing(dir: &Path) -> Vec<Listed> {
     all
 }
 
+pub fn resolved_below(base: &Path, named: &Path) -> Option<PathBuf> {
+    let base = fs::canonicalize(base).expect("resolve the scratch base");
+    let resolved =
+        fs::canonicalize(named).unwrap_or_else(|error| panic!("resolve {named:?}: {error}"));
+    (resolved != base && resolved.starts_with(&base)).then_some(resolved)
+}
+
 pub struct Scratch {
     dir: PathBuf,
     identity: (u64, u64),

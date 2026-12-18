@@ -7,7 +7,7 @@ mod scratch;
 mod adopt {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Weak};
 
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
@@ -715,23 +715,24 @@ mod adopt {
         dir.finish();
     }
 
+    const PAYLOAD: &[u8] = b"the adopted payload";
+
+    fn counted(file: &Path, statements: &Arc<AtomicUsize>) -> Connection {
+        let mut caller = engine_open(file);
+        let seen = Arc::clone(statements);
+        caller
+            .authorizer(Some(move |_: AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        caller
+    }
+
     #[test]
     fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
         use std::os::unix::fs::MetadataExt;
-        use std::sync::atomic::AtomicUsize;
         const LINKED: &str = "refuse a linked compartment's file";
-        const PAYLOAD: &[u8] = b"the adopted payload";
-        let counted = |file: &Path, statements: &Arc<AtomicUsize>| {
-            let mut caller = engine_open(file);
-            let seen = Arc::clone(statements);
-            caller
-                .authorizer(Some(move |_: AuthContext<'_>| {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    Authorization::Allow
-                }))
-                .expect("install the authorizer");
-            caller
-        };
         let rows = [
             ("alias.db", false),
             ("alias.db", true),
@@ -792,9 +793,27 @@ mod adopt {
         let leftover = dir.made_file(root.join(".new-12-34.db"));
         fs::hard_link(&file, &leftover).expect("link a builder's leftover");
         let store = open(&root);
-        store
-            .adopt(at, engine_open(&file))
-            .expect("adopt beside a leftover");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let name = leftover.clone();
+        let mut caller = engine_open(&file);
+        caller
+            .authorizer(Some(move |_: AuthContext<'_>| {
+                let gone = matches!(
+                    fs::symlink_metadata(&name),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                record.lock().expect("lock the record").push(gone);
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        store.adopt(at, caller).expect("adopt beside a leftover");
+        let calls = seen.lock().expect("lock the record").clone();
+        assert_eq!(
+            calls.first(),
+            Some(&true),
+            "the leftover is gone at the admission's first statement: {calls:?}"
+        );
         assert!(
             fs::symlink_metadata(&leftover).is_err(),
             "the leftover is gone"
@@ -809,23 +828,39 @@ mod adopt {
         );
         drop(store);
         dir.finish();
+    }
+
+    #[test]
+    fn adopt_refuses_a_link_at_the_compartments_name() {
         let at = compartment(311);
         let (dir, root) = stored("adopt_refuses_a_link_at_the_compartments_name", at, PAYLOAD);
         let file = file_of(&root, at);
-        let caller = engine_open(&file);
+        let statements = Arc::new(AtomicUsize::new(0));
+        let caller = counted(&file, &statements);
         let moved = dir.made_file(dir.join("moved.db"));
         fs::rename(&file, &moved).expect("move the file aside");
         std::os::unix::fs::symlink(&moved, &file).expect("link the compartment's name to it");
         let store = open(&root);
-        let before = crate::scratch::listing(&root);
+        let listings = || {
+            (
+                crate::scratch::listing(&root),
+                crate::scratch::listing(&dir),
+            )
+        };
+        let before = listings();
         assert_eq!(
             store.adopt(at, caller),
             Err(OpenError::NotRegularFile),
             "a link at the compartment's name"
         );
+        assert_eq!(
+            statements.load(Ordering::SeqCst),
+            0,
+            "the refusal comes ahead of the admission's first statement"
+        );
         assert!(
-            crate::scratch::listing(&root) == before,
-            "the root as found"
+            listings() == before,
+            "the root and the moved file's directory as found"
         );
         fs::remove_file(&file).expect("remove the link");
         fs::rename(&moved, &file).expect("put the file back");

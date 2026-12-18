@@ -17,7 +17,7 @@ use scratch::Scratch;
 
 thread_local! {
     static FAIL_FINAL_LOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static SYNCED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOG_SYNC_ATTEMPTS: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn final_sync_file(log: fs::File) -> fs::File {
@@ -30,12 +30,12 @@ pub(super) fn final_sync_file(log: fs::File) -> fs::File {
 
 fn refused_sync(log: &fs::File) -> std::io::Result<()> {
     let found = log.metadata()?;
-    SYNCED.with_borrow_mut(|synced| synced.push((found.dev(), found.ino())));
+    LOG_SYNC_ATTEMPTS.with_borrow_mut(|attempts| attempts.push((found.dev(), found.ino())));
     Err(std::io::Error::from_raw_os_error(22))
 }
 
-fn synced() -> Vec<(u64, u64)> {
-    SYNCED.take()
+fn take_log_sync_attempts() -> Vec<(u64, u64)> {
+    LOG_SYNC_ATTEMPTS.take()
 }
 
 fn identity(path: &Path) -> (u64, u64) {
@@ -520,13 +520,13 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
             Ok(Some(b"w".to_vec()))
         );
         let log = crate::file::sidecar(&store.path(at), "-wal");
-        synced();
+        drop(take_log_sync_attempts());
         let put = store.put(at, b"w");
         if durability == Durability::Full {
             let error = put.expect_err("the sync seam refuses the sync");
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
             assert_eq!(
-                synced(),
+                take_log_sync_attempts(),
                 [identity(&log)],
                 "the seam syncs the log's descriptor"
             );
@@ -538,7 +538,10 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         } else {
             assert_eq!(put, Ok(ContentHash::of(b"w")), "NoSync runs no log sync");
             assert_eq!(store.fault(), None);
-            assert!(synced().is_empty(), "NoSync never calls the seam");
+            assert!(
+                take_log_sync_attempts().is_empty(),
+                "NoSync never calls the seam"
+            );
         }
         assert_eq!(
             store.get(at, &ContentHash::of(b"w")),
@@ -2139,15 +2142,13 @@ fn peer_path() -> Option<PathBuf> {
     let path = Path::new(std::ffi::OsStr::from_bytes(
         &argument.as_bytes()[PEER.len()..],
     ));
-    let base = fs::canonicalize(SCRATCH_BASE).expect("resolve the scratch base");
-    let resolved = fs::canonicalize(path).expect("resolve the peer's file");
+    let resolved = scratch::resolved_below(Path::new(SCRATCH_BASE), path);
     assert!(
-        resolved.starts_with(&base) && resolved != base,
-        "the peer's file {} lies outside the scratch base {}",
-        resolved.display(),
-        base.display()
+        resolved.is_some(),
+        "the peer's file {} lies outside the scratch base {SCRATCH_BASE}",
+        path.display()
     );
-    Some(resolved)
+    resolved
 }
 
 /// The repair of an engine file's mode runs while a second handle of the same process holds the writer's
@@ -5194,14 +5195,14 @@ mod first_use {
         let held = log_len(&peer.path);
         let before = snapshot(&peer.path);
         assert!(held > 0, "the log at its own name holds the peer's frames");
-        super::synced();
+        drop(super::take_log_sync_attempts());
         let put = store.put(peer.at, B);
         let left = log_len(&peer.path);
         let behind = snapshot(&peer.path);
         let error = put.expect_err("the sync seam refuses the sync");
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         assert_eq!(
-            super::synced(),
+            super::take_log_sync_attempts(),
             [super::identity(&sidecar(&peer.path, "-wal"))],
             "the rewrite's sync reaches the log's descriptor through the seam"
         );
@@ -5265,11 +5266,11 @@ mod first_use {
         threshold(&mut connection);
         store.adopt(at, connection).expect("adopt the connection");
         assert_eq!(log_len(&path), 0, "the log holds no byte");
-        super::synced();
+        drop(super::take_log_sync_attempts());
         let put = store.put(at, STORED);
         put.expect_err("the sync seam refuses the sync");
         assert_eq!(
-            super::synced(),
+            super::take_log_sync_attempts(),
             [super::identity(&sidecar(&path, "-wal"))],
             "the final sync reaches the log's descriptor through the seam"
         );
@@ -9945,6 +9946,10 @@ mod names {
     use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rusqlite::hooks::{AuthContext, Authorization};
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
@@ -9952,7 +9957,7 @@ mod names {
 
     use super::scratch::{Scratch, listing};
     use super::{compartment, created, fresh, made_store, open, stored};
-    use crate::build::{private, private_name};
+    use crate::build::{is_private_name, private_name};
     use crate::file::{open_file, sidecar};
     use crate::write::open_log_entry;
     use crate::{Durability, FsBlobStore, OpenError};
@@ -10001,13 +10006,17 @@ mod names {
         fs::remove_file(path)
     }
 
-    fn removing(removal: Removal) -> Vec<PathBuf> {
+    fn set_removal(removal: Removal) {
         REMOVAL.set(removal);
+    }
+
+    fn take_removed() -> Vec<PathBuf> {
         REMOVED.take()
     }
 
     fn handle(root: &Path, removal: Removal) -> FsBlobStore {
-        removing(removal);
+        set_removal(removal);
+        drop(take_removed());
         let mut store = open(root);
         store.remove = remove;
         store
@@ -10033,7 +10042,7 @@ mod names {
         let mut names: Vec<PathBuf> = fs::read_dir(root)
             .expect("list the root")
             .map(|entry| entry.expect("read an entry").path())
-            .filter(|name| name.file_name().is_some_and(private))
+            .filter(|name| name.file_name().is_some_and(is_private_name))
             .collect();
         names.sort();
         names
@@ -10095,7 +10104,7 @@ mod names {
                 (listing(&root), listing(&outside)) == before,
                 "{row}: every name and byte as found"
             );
-            assert!(removing(Removal::Plain).is_empty(), "{row}: no removal");
+            assert!(take_removed().is_empty(), "{row}: no removal");
             for name in &planted {
                 fs::remove_file(name).expect("remove a planted name");
             }
@@ -10109,7 +10118,7 @@ mod names {
         }
     }
 
-    fn leftovers(dir: &Scratch, root: &Path, file: &Path, count: usize) -> Vec<PathBuf> {
+    fn link_leftovers(dir: &Scratch, root: &Path, file: &Path, count: usize) -> Vec<PathBuf> {
         (0..count)
             .map(|at| {
                 let name = dir.made_file(root.join(format!(".new-4{at}-{at}.db")));
@@ -10141,7 +10150,7 @@ mod names {
             let at = compartment(draw);
             let (dir, root) = stored(&format!("leftovers_are_swept_{draw}"), at, STORED);
             let file = path(&root, at);
-            let names = leftovers(&dir, &root, &file, count);
+            let names = link_leftovers(&dir, &root, &file, count);
             let other = dir.made_file(root.join(".new-9-9.db"));
             fs::write(&other, b"a private file of no published name").expect("write a file");
             let other_log = dir.made_file(sidecar(&other, "-wal"));
@@ -10166,11 +10175,7 @@ mod names {
                 "{row}: every leftover is gone"
             );
             assert_eq!(links(&file), 1, "{row}: the file counts one link");
-            assert_eq!(
-                removing(Removal::Plain).len(),
-                count,
-                "{row}: one removal a name"
-            );
+            assert_eq!(take_removed().len(), count, "{row}: one removal a name");
             assert_eq!(
                 store.get(at, &ContentHash::of(STORED)),
                 Ok(Some(STORED.to_vec())),
@@ -10192,7 +10197,7 @@ mod names {
             let at = compartment(220 + site as u128);
             let (dir, root) = stored(&format!("a_sweep_stopped_at_{site}"), at, STORED);
             let file = path(&root, at);
-            let names = leftovers(&dir, &root, &file, 2);
+            let names = link_leftovers(&dir, &root, &file, 2);
             let store = handle(&root, Removal::FailAt(site));
             let error = store
                 .get(at, &ContentHash::of(STORED))
@@ -10202,11 +10207,7 @@ mod names {
                 error.to_string().contains(SWEEP) && error.to_string().contains("code 5"),
                 "{site}: {error}"
             );
-            assert_eq!(
-                removing(Removal::Plain).len(),
-                site + 1,
-                "{site}: no further removal"
-            );
+            assert_eq!(take_removed().len(), site + 1, "{site}: no further removal");
             assert_eq!(
                 store.fault(),
                 None,
@@ -10229,14 +10230,27 @@ mod names {
         }
     }
 
+    fn counted(file: &Path) -> (rusqlite::Connection, Arc<AtomicUsize>) {
+        let statements = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&statements);
+        let mut caller = open_file(file).expect("open the caller's connection");
+        caller
+            .authorizer(Some(move |_: AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        (caller, statements)
+    }
+
     #[test]
     fn adopt_stopped_at_a_removal_is_finished_by_a_fresh_connection() {
         let at = compartment(224);
         let (dir, root) = stored("adopt_stopped_at_a_removal", at, STORED);
         let file = path(&root, at);
-        let names = leftovers(&dir, &root, &file, 1);
+        let names = link_leftovers(&dir, &root, &file, 2);
         let store = handle(&root, Removal::FailAt(0));
-        let caller = open_file(&file).expect("open the caller's connection");
+        let (caller, statements) = counted(&file);
         let answer = store.adopt(at, caller);
         assert!(
             matches!(
@@ -10249,16 +10263,26 @@ mod names {
             ),
             "{answer:?}"
         );
-        assert_eq!(removing(Removal::Plain).len(), 1, "no further removal");
-        assert!(
-            !gone(&names[0]),
-            "the leftover stays behind the failed removal"
+        assert_eq!(
+            statements.load(Ordering::SeqCst),
+            0,
+            "the failed sweep comes ahead of the admission's first statement"
         );
+        set_removal(Removal::Plain);
+        assert_eq!(take_removed().len(), 1, "no further removal");
+        assert!(
+            names.iter().all(|name| !gone(name)),
+            "both leftovers stay behind the failed removal"
+        );
+        assert_eq!(links(&file), 3);
         let caller = open_file(&file).expect("open a fresh caller's connection");
         store
             .adopt(at, caller)
             .expect("a fresh connection is adopted");
-        assert!(gone(&names[0]), "the leftover is gone");
+        assert!(
+            names.iter().all(|name| gone(name)),
+            "both leftovers are gone"
+        );
         assert_eq!(links(&file), 1);
         assert_eq!(
             store.get(at, &ContentHash::of(STORED)),
@@ -10286,34 +10310,47 @@ mod names {
             "{text}"
         );
         assert_eq!(store.fault(), None, "a failed removal sets no fault");
-        let removed = removing(Removal::Plain);
+        set_removal(Removal::Plain);
+        let private = dir.made_file(one_removed());
+        let file = path(&root, at);
+        shares_the_published_inode(&file, &private);
+        sweeps_and_stores(&store, at, &file, &private);
+        drop(store);
+        dir.finish();
+    }
+
+    fn one_removed() -> PathBuf {
+        let removed = take_removed();
         assert_eq!(
             removed.len(),
             1,
             "the builder removes one name: {removed:?}"
         );
-        let private = dir.made_file(&removed[0]);
-        let file = path(&root, at);
-        let [published, named] = [&file, &private].map(|name| {
+        removed[0].clone()
+    }
+
+    fn shares_the_published_inode(file: &Path, private: &Path) {
+        let [published, named] = [file, private].map(|name| {
             let found = fs::symlink_metadata(name).expect("read a name");
             (found.dev(), found.ino(), found.nlink())
         });
         assert_eq!(published.2, 2, "the published file counts 2 links");
         assert_eq!(published, named, "the private name shares the file's inode");
+    }
+
+    fn sweeps_and_stores(store: &FsBlobStore, at: CompartmentId, file: &Path, private: &Path) {
         assert_eq!(
             store.get(at, &ContentHash::of(STORED)),
             Ok(None),
-            "the failed put stored no payload"
+            "the get behind the builder answers none"
         );
-        assert!(gone(&private), "the next admission sweeps the private name");
-        assert_eq!(links(&file), 1);
+        assert!(gone(private), "the next admission sweeps the private name");
+        assert_eq!(links(file), 1);
         assert_eq!(
             store.put(at, STORED),
             Ok(ContentHash::of(STORED)),
             "a put then stores"
         );
-        drop(store);
-        dir.finish();
     }
 
     #[test]
@@ -10329,14 +10366,9 @@ mod names {
             Ok(ContentHash::of(STORED)),
             "the first put into a new compartment passes"
         );
-        let removed = removing(Removal::Plain);
-        assert_eq!(
-            removed.len(),
-            1,
-            "the builder removes one name: {removed:?}"
-        );
+        let removed = one_removed();
         assert!(
-            removed[0].file_name().is_some_and(private),
+            removed.file_name().is_some_and(is_private_name),
             "the removed name has the private form: {removed:?}"
         );
         assert_eq!(
@@ -10358,13 +10390,12 @@ mod names {
         const TEST: &str = "tests::names::a_builder_killed_behind_its_link_leaves_a_name_that_the_next_open_sweeps";
         let at = compartment(231);
         if let Some(root) = std::env::var_os(CHILD) {
-            let base = fs::canonicalize(super::SCRATCH_BASE).expect("resolve the scratch base");
-            let resolved = fs::canonicalize(&root).expect("resolve the child's root");
+            let named = Path::new(&root);
             assert!(
-                resolved.starts_with(&base) && resolved != base,
+                super::scratch::resolved_below(Path::new(super::SCRATCH_BASE), named).is_some(),
                 "the child's root {} lies outside the scratch base {}",
-                resolved.display(),
-                base.display()
+                named.display(),
+                super::SCRATCH_BASE
             );
             let store = handle(Path::new(&root), Removal::Wait);
             let answer = store.put(at, STORED);
@@ -10400,25 +10431,9 @@ mod names {
             "the child removes its own name"
         );
         let file = path(&root, at);
-        let [published, named] = [&file, &private].map(|name| {
-            let found = fs::symlink_metadata(name).expect("read a name");
-            (found.dev(), found.ino(), found.nlink())
-        });
-        assert_eq!(published.2, 2, "the published file counts 2 links");
-        assert_eq!(published, named, "the private name shares the file's inode");
+        shares_the_published_inode(&file, &private);
         let next = handle(&root, Removal::Plain);
-        assert_eq!(
-            next.get(at, &ContentHash::of(STORED)),
-            Ok(None),
-            "the next get answers none"
-        );
-        assert!(gone(&private), "the private name is gone");
-        assert_eq!(links(&file), 1);
-        assert_eq!(
-            next.put(at, STORED),
-            Ok(ContentHash::of(STORED)),
-            "a put then stores"
-        );
+        sweeps_and_stores(&next, at, &file, &private);
         drop(next);
         dir.finish();
     }
@@ -10429,7 +10444,7 @@ mod names {
         let (dir, root) = stored("a_private_name_removed_behind_the_read", at, STORED);
         let file = path(&root, at);
         let store = handle(&root, Removal::Plain);
-        let left = leftovers(&dir, &root, &file, 1);
+        let left = link_leftovers(&dir, &root, &file, 1);
         let read = fs::symlink_metadata(&file).expect("read the file with its leftover");
         assert_eq!(read.nlink(), 2);
         fs::remove_file(&left[0]).expect("remove the leftover as its builder");
@@ -10438,7 +10453,7 @@ mod names {
             Ok(()),
             "the second read finds one name"
         );
-        let left = leftovers(&dir, &root, &file, 1);
+        let left = link_leftovers(&dir, &root, &file, 1);
         let read = fs::symlink_metadata(&file).expect("read the file with its leftover");
         fs::remove_file(&left[0]).expect("remove the leftover as its builder");
         let alias = dir.made_file(root.join("alias.db"));
@@ -10449,7 +10464,7 @@ mod names {
             "a name linked behind the read is refused"
         );
         assert_eq!(links(&file), 2, "alias.db stays");
-        assert!(removing(Removal::Plain).is_empty(), "no removal");
+        assert!(take_removed().is_empty(), "no removal");
         fs::remove_file(&alias).expect("remove alias.db");
         drop(store);
         dir.finish();
@@ -10475,20 +10490,20 @@ mod names {
         ];
         for name in of_the_form {
             assert!(
-                private(OsStr::from_bytes(name)),
+                is_private_name(OsStr::from_bytes(name)),
                 "{:?}",
                 name.escape_ascii()
             );
         }
         for name in beside {
             assert!(
-                !private(OsStr::from_bytes(name)),
+                !is_private_name(OsStr::from_bytes(name)),
                 "{:?}",
                 name.escape_ascii()
             );
         }
         let built = private_name(std::process::id(), u64::MAX);
-        assert!(private(OsStr::new(&built)), "{built}");
+        assert!(is_private_name(OsStr::new(&built)), "{built}");
     }
 
     fn peer_with_frames(root: &Path, at: CompartmentId) -> rusqlite::Connection {
@@ -10532,17 +10547,22 @@ mod names {
         dir.finish();
     }
 
+    fn log_past_the_bound(dir: &Scratch, file: &Path) -> File {
+        let made = File::create_new(dir.made_file(sidecar(file, "-wal"))).expect("make a log");
+        made.set_permissions(fs::Permissions::from_mode(0o600))
+            .expect("set the log's mode");
+        made.set_len(PAST_THE_BOUND)
+            .expect("set the log one smallest frame past the bound");
+        made
+    }
+
     #[test]
     fn a_log_past_the_frame_bound_is_refused_before_the_engine_opens_the_file() {
         let at = compartment(234);
         let (dir, root) = stored("a_log_past_the_frame_bound", at, STORED);
         let file = path(&root, at);
         let log = sidecar(&file, "-wal");
-        let made = File::create_new(&log).expect("make a log");
-        made.set_permissions(fs::Permissions::from_mode(0o600))
-            .expect("set the log's mode");
-        made.set_len(PAST_THE_BOUND)
-            .expect("set the log one smallest frame past the bound");
+        let made = log_past_the_bound(&dir, &file);
         let found = || {
             let read = fs::symlink_metadata(&log).expect("read the log");
             let bytes = fs::read(&file).expect("read the compartment's file");
@@ -10623,12 +10643,8 @@ mod names {
             &handle(&root, Removal::Plain),
             "the engine's open fails at 0200",
         );
-        let oversized = dir.made_file(sidecar(&file, "-wal"));
-        let past = File::create_new(&oversized).expect("make a log");
-        past.set_permissions(fs::Permissions::from_mode(0o600))
-            .expect("set the log's mode");
-        past.set_len(PAST_THE_BOUND)
-            .expect("set the log one smallest frame past the bound");
+        let oversized = sidecar(&file, "-wal");
+        let past = log_past_the_bound(&dir, &file);
         refused(
             handle(&root, Removal::Plain).get(at, &ContentHash::of(STORED)),
             "check the log's length",
@@ -10656,7 +10672,7 @@ mod names {
         );
         fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).expect("set the log's mode");
         drop(peer);
-        let names = leftovers(&dir, &root, &file, 1);
+        let names = link_leftovers(&dir, &root, &file, 1);
         opened(
             &handle(&root, Removal::Plain),
             "a leftover beside the engine's failed open",
@@ -10702,7 +10718,7 @@ mod names {
             let at = compartment(draw);
             let (dir, root) = stored(&format!("a_refusal_ahead_of_the_sweep_{draw}"), at, STORED);
             let file = path(&root, at);
-            let names = leftovers(&dir, &root, &file, 1);
+            let names = link_leftovers(&dir, &root, &file, 1);
             let engine = |suffix: &str| dir.made_file(sidecar(&file, suffix));
             let (mut peer, mut second) = (None, None);
             match ahead {
@@ -10732,13 +10748,13 @@ mod names {
             }
             let row = format!("{ahead:?}");
             let store = handle(&root, Removal::Plain);
-            let before = listing(&root);
+            let before = (listing(&root), listing(&dir));
             refused(store.get(at, &ContentHash::of(STORED)), check, &row);
             assert!(
-                listing(&root) == before,
+                (listing(&root), listing(&dir)) == before,
                 "{row}: every name, mode and byte as found"
             );
-            assert!(removing(Removal::Plain).is_empty(), "{row}: no removal");
+            assert!(take_removed().is_empty(), "{row}: no removal");
             assert!(!gone(&names[0]), "{row}: the leftover stays");
             match ahead {
                 Ahead::GroupBit => mode(&file, 0o600),
@@ -10759,10 +10775,14 @@ mod names {
             drop((store, peer));
             dir.finish();
         }
+    }
+
+    #[test]
+    fn adopt_refuses_its_length_ahead_of_the_sweep() {
         let at = compartment(255);
         let (dir, root) = stored("adopt_refuses_its_length_ahead_of_the_sweep", at, STORED);
         let file = path(&root, at);
-        let names = leftovers(&dir, &root, &file, 1);
+        let names = link_leftovers(&dir, &root, &file, 1);
         let mut store = handle(&root, Removal::Plain);
         let len = fs::symlink_metadata(&file).expect("read the file").len();
         store.bound = crate::file::Bound {
@@ -10770,21 +10790,200 @@ mod names {
             ..crate::file::BOUND
         };
         let before = listing(&root);
-        let caller = open_file(&file).expect("open the caller's connection");
+        let (caller, statements) = counted(&file);
         assert_eq!(
             store.adopt(at, caller),
             Err(OpenError::Length { found: len }),
             "adopt answers the length bound ahead of the sweep"
         );
+        assert_eq!(
+            statements.load(Ordering::SeqCst),
+            0,
+            "adopt: the refusal comes ahead of the admission's first statement"
+        );
         assert!(
             listing(&root) == before,
             "adopt: every name and byte as found"
         );
-        assert!(removing(Removal::Plain).is_empty(), "adopt: no removal");
+        assert!(take_removed().is_empty(), "adopt: no removal");
         store.bound = crate::file::BOUND;
-        let caller = open_file(&file).expect("open a fresh caller's connection");
+        let (caller, statements) = counted(&file);
         store.adopt(at, caller).expect("adopt at the landed bound");
+        assert!(
+            statements.load(Ordering::SeqCst) > 0,
+            "the authorizer sees the admission's statements"
+        );
         assert!(gone(&names[0]), "adopt: the control sweeps the leftover");
+        assert_eq!(links(&file), 1);
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_lazy_length_or_frame_bound_refusal_keeps_a_leftover() {
+        for (draw, frame) in [(256, false), (257, true)] {
+            let at = compartment(draw);
+            let (dir, root) = stored(
+                &format!("a_lazy_bound_ahead_of_the_sweep_{draw}"),
+                at,
+                STORED,
+            );
+            let file = path(&root, at);
+            let names = link_leftovers(&dir, &root, &file, 1);
+            let mut store = handle(&root, Removal::Plain);
+            let len = fs::symlink_metadata(&file).expect("read the file").len();
+            let log = frame.then(|| log_past_the_bound(&dir, &file));
+            let (row, check) = if frame {
+                ("the frame bound", "check the log's length")
+            } else {
+                store.bound = crate::file::Bound {
+                    longest: len - 1,
+                    ..crate::file::BOUND
+                };
+                ("the lazy length", "Length")
+            };
+            let found = || {
+                [&file, &names[0], &sidecar(&file, "-wal")].map(|name| {
+                    fs::symlink_metadata(name)
+                        .ok()
+                        .map(|found| (found.ino(), found.mode(), found.nlink(), found.len()))
+                })
+            };
+            let before = found();
+            refused(store.get(at, &ContentHash::of(STORED)), check, row);
+            assert!(
+                found() == before,
+                "{row}: names, modes, links and lengths as found"
+            );
+            assert!(take_removed().is_empty(), "{row}: no removal");
+            assert!(!gone(&names[0]), "{row}: the leftover stays");
+            assert_eq!(links(&file), 2, "{row}");
+            match &log {
+                Some(made) => made.set_len(0).expect("empty the log"),
+                None => store.bound = crate::file::BOUND,
+            }
+            assert_eq!(
+                store.get(at, &ContentHash::of(STORED)),
+                Ok(Some(STORED.to_vec())),
+                "{row}: the control reads"
+            );
+            assert!(gone(&names[0]), "{row}: the control sweeps the leftover");
+            assert_eq!(links(&file), 1, "{row}");
+            drop((store, log));
+            dir.finish();
+        }
+    }
+
+    #[test]
+    fn a_failed_listing_or_second_read_fails_the_sweep_with_nothing_removed() {
+        const TEST: &str =
+            "tests::names::a_failed_listing_or_second_read_fails_the_sweep_with_nothing_removed";
+        let at = compartment(258);
+        let (dir, root) = stored("a_failed_listing_fails_the_sweep", at, STORED);
+        let file = path(&root, at);
+        let names = link_leftovers(&dir, &root, &file, 1);
+        let store = handle(&root, Removal::Plain);
+        let kept = fs::symlink_metadata(&root).expect("read the root").mode() & 0o7777;
+        let mode = |bits: u32| {
+            fs::set_permissions(&root, fs::Permissions::from_mode(bits))
+                .expect("set the root's mode");
+        };
+        mode(0o300);
+        let denied =
+            fs::read_dir(&root).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied);
+        let answer = denied.then(|| store.get(at, &ContentHash::of(STORED)));
+        mode(kept);
+        if let Some(answer) = answer {
+            let error = answer.expect_err("a root that cannot be listed fails the sweep");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+            let text = error.to_string();
+            assert!(
+                text.contains("read the root") && text.contains("code 13"),
+                "{text}"
+            );
+            assert_eq!(store.fault(), None, "a failed listing sets no fault");
+            assert!(take_removed().is_empty(), "a failed listing: no removal");
+            assert!(!gone(&names[0]), "a failed listing: the leftover stays");
+            assert_eq!(links(&file), 2);
+        } else {
+            let waived = std::env::var("TOD_P1_WAIVED_ARMS")
+                .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "denied-open"));
+            assert!(
+                waived,
+                "TOD_P1_WAIVED_ARMS does not list the key denied-open: {TEST}: the process lists a directory without its read bit"
+            );
+            eprintln!("passed over: {TEST}: the process lists a directory without its read bit");
+        }
+        assert_eq!(
+            store.get(at, &ContentHash::of(STORED)),
+            Ok(Some(STORED.to_vec())),
+            "the control reads"
+        );
+        assert!(gone(&names[0]), "the control sweeps the leftover");
+        assert_eq!(take_removed().len(), 1, "the control removes one name");
+        let left = link_leftovers(&dir, &root, &file, 1);
+        let read = fs::symlink_metadata(&file).expect("read the file with its leftover");
+        fs::remove_file(&left[0]).expect("remove the leftover as its builder");
+        let answer = store.sweep_or_refuse(&root.join("absent.db"), &read);
+        assert!(
+            matches!(
+                answer,
+                Err(OpenError::Failed {
+                    step: "read a compartment file's metadata",
+                    code: 2,
+                    ..
+                })
+            ),
+            "a failed second read: {answer:?}"
+        );
+        assert!(
+            take_removed().is_empty(),
+            "a failed second read: no removal"
+        );
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_second_read_of_another_entry_is_refused_with_nothing_removed() {
+        let at = compartment(259);
+        let (dir, root) = stored("a_second_read_of_another_entry", at, STORED);
+        let file = path(&root, at);
+        let store = handle(&root, Removal::Plain);
+        let outside = dir.owner_dir(dir.join("outside"));
+        let names = link_leftovers(&dir, &root, &file, 1);
+        let far = dir.made_file(outside.join("alias.db"));
+        fs::hard_link(&file, &far).expect("link a second name outside the root");
+        let read = fs::symlink_metadata(&file).expect("read the file with two other names");
+        assert_eq!(read.nlink(), 3);
+        let moved = dir.made_file(outside.join("moved.db"));
+        fs::rename(&file, &moved).expect("move the file aside");
+        let other = dir.made_file(outside.join("other.db"));
+        fs::write(&other, b"another file").expect("write another file");
+        fs::hard_link(&other, &file).expect("link another file of two names at the name");
+        assert_eq!(
+            store.sweep_or_refuse(&file, &read),
+            Err(OpenError::Unsupported { check: LINKED }),
+            "another file of the counted links at the name"
+        );
+        fs::remove_file(&file).expect("remove the other file's name");
+        fs::create_dir(&file).expect("make a directory at the name");
+        assert_eq!(
+            store.sweep_or_refuse(&file, &read),
+            Err(OpenError::NotRegularFile),
+            "a directory at the name"
+        );
+        fs::remove_dir(&file).expect("remove the directory");
+        assert!(take_removed().is_empty(), "no removal");
+        assert!(!gone(&names[0]), "the leftover stays");
+        fs::rename(&moved, &file).expect("put the file back");
+        fs::remove_file(&far).expect("remove the name outside the root");
+        assert_eq!(
+            store.get(at, &ContentHash::of(STORED)),
+            Ok(Some(STORED.to_vec())),
+            "the control reads"
+        );
+        assert!(gone(&names[0]), "the control sweeps the leftover");
         assert_eq!(links(&file), 1);
         drop(store);
         dir.finish();
@@ -10934,12 +11133,7 @@ mod names {
             calls.set(0);
             let failure = judged(&log, &|_| {}).expect_err("the entry is refused");
             assert_eq!(calls.get(), 0, "{entry:?}: the refusal comes with no open");
-            assert_eq!(failure.fault, None, "{entry:?}: no fault");
-            assert_eq!(failure.error.kind(), PortErrorKind::Refused, "{entry:?}");
-            assert!(
-                failure.error.to_string().contains(answer(entry)),
-                "{entry:?}"
-            );
+            changed(failure, &format!("{entry:?}"), answer(entry));
             drop(held);
             unplant(&log, entry);
         }

@@ -74,8 +74,8 @@ pub(crate) fn private_name(id: u32, counter: u64) -> String {
     format!("{PREFIX}{id}-{counter}{SUFFIX}")
 }
 
-/// `private` recognizes the `.new-<pid>-<counter>.db` filename pattern that `build` uses.
-pub(crate) fn private(name: &OsStr) -> bool {
+/// `is_private_name` recognizes the `.new-<pid>-<counter>.db` filename pattern that `build` uses.
+pub(crate) fn is_private_name(name: &OsStr) -> bool {
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
     name.to_str()
         .and_then(|name| {
