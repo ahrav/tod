@@ -646,6 +646,12 @@ mod tests {
                 ),
             "the capture fails with the helper's expectation and the bound's words: {message}"
         );
+        let past = silence::drain(std::io::repeat(b'.').take(silence::CAPTURE + 2));
+        let error = past.recv_timeout(roles::HANG_GUARD).unwrap().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the run's pipe held 1048578 bytes, past the capture bound of 1048576"
+        );
         let full = silence::drain(std::io::repeat(b'.').take(silence::CAPTURE));
         assert_eq!(
             u64::try_from(silence::drained(full).len()),

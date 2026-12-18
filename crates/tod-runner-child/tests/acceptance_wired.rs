@@ -979,6 +979,7 @@ mod acceptance {
             fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
                 self.calls += 1;
                 if self.calls > 3 {
+                    peer::Receipt::hook()(3, REPLY_MARK.as_bytes());
                     return PeerMove::Exit;
                 }
                 self.script.next(reply)
@@ -1107,7 +1108,12 @@ mod acceptance {
                 turns: cap,
                 ..world::limits()
             };
-            let mut wired = Wired::over(world, launch(CANARY, role, seed), ports, limits);
+            let receipt = (role == CANARY_EXIT_ROLE).then(peer::Receipt::new);
+            let mut launch = launch(CANARY, role, seed);
+            if let Some(receipt) = &receipt {
+                launch = receipt.named(launch);
+            }
+            let mut wired = Wired::over(world, launch, ports, limits);
             let mut turns = Vec::new();
             let end = wired.drive(|_, did| {
                 if let PassKind::Relayed(turn) = did {
@@ -1116,6 +1122,9 @@ mod acceptance {
                 matches!(did, PassKind::Ended(_))
             });
             assert_eq!(end, PassKind::Ended(cause), "{role}: {held}");
+            if let Some(receipt) = receipt {
+                assert_eq!(receipt.read(1).expect("the peer decoded reply three"), b"r");
+            }
             assert_eq!(turns.len(), 3, "three requests were relayed: {turns:?}");
             assert_eq!(
                 turns[0].refused,

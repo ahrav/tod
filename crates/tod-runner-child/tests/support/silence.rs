@@ -53,6 +53,8 @@ pub fn check(this: &str) {
 /// `bounded` runs `command` with stdin at EOF and a thread draining each output pipe. It returns `Ok` when
 /// one of `paces` status reads at `PACE` finds the run ended. Otherwise it kills the run, collects it and returns
 /// `Err` with the child's exit status and the drained output.
+/// Either result requires both pipes to reach EOF before the hang guard expires, with successful reads and at
+/// most `CAPTURE` bytes per pipe. A failed capture panics.
 pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
     let mut run = command
         .stdin(Stdio::null())
