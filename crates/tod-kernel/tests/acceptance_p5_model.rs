@@ -1229,6 +1229,42 @@ mod acceptance {
                 *output
             );
             assert_eq!(case.entry(TraceLabel::Input, position + 1), None);
+            {
+                let (kernel, raced_lease) = (racer.worker.kernel.clone(), lease.clone());
+                let (raced_policy, append) = (case.policy.clone(), winner.clone());
+                let charges = Arc::new(Mutex::new(Vec::new()));
+                let ran = charges.clone();
+                let reserving = handle.worker.store.inner();
+                reserving.before_get(Key::Spend(case.scope), move || {
+                    let outcome =
+                        kernel.model_call(&raced_lease, run, &raced_policy, &append, NO_LIMIT);
+                    let Ok(ModelOutcome::Answered { charge, .. }) = outcome else {
+                        panic!("the first turn is answered: {outcome:?}")
+                    };
+                    ran.lock().unwrap().push(charge);
+                });
+                let (row, version) = spend_of(rig, case.scope).unwrap();
+                let logged = case.stand_in().calls().len();
+                let answer = handle.call(&case, &lease, &lost);
+                let rule = "the second turn's position was taken ahead of its reservation";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let charges = charges.lock().unwrap().clone();
+                let [charge] = charges[..] else {
+                    panic!("the first turn ran once, inside the second's reservation: {charges:?}")
+                };
+                let sent = case.stand_in().calls().len();
+                assert_eq!(sent, logged + 1, "the second turn sent nothing");
+                let (spend, now) = spend_of(rig, case.scope).unwrap();
+                let rule = "the first turn alone moved the row, twice: the second reserved nothing";
+                assert_eq!(now, version + 2, "{rule}");
+                let settled = row.settled.billionths() + charge.billionths();
+                let held = (spend.holds.len(), spend.settled.billionths());
+                let rule = "the row holds no hold and the first turn's charge alone";
+                assert_eq!(held, (0, settled), "{rule}");
+                let input = case.entry(TraceLabel::Input, position + 1).unwrap();
+                let rule = "the next position holds the first turn's input";
+                assert_eq!(case.payload(&input), winner, "{rule}");
+            }
 
             // An output limit below the stand-in's 32-byte answer cuts it.
             let mut short = case.policy.clone();

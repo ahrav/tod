@@ -382,12 +382,14 @@ impl Kernel {
         }
         let hash = hasher.finish();
         let placed = Some((task.scope, task.compartment));
+        let own_input = Some(run_entry_id(run, TraceLabel::Input, history.position));
         let behind_turn = behind(run, history.position);
         let first = recast(behind_turn.to_bytes(), CorrelationId::mint);
-        let (correlation, scope) = match self.reserve_placed(lease, first, hold, placed) {
+        let reserve = |id| self.reserve_placed(lease, id, hold, placed, own_input);
+        let (correlation, scope) = match reserve(first) {
             Err(KernelError::IllegalTransition) => {
                 let minted = self.mint(CorrelationId::mint)?;
-                (minted, self.reserve_placed(lease, minted, hold, placed)?)
+                (minted, reserve(minted)?)
             }
             reserved => (first, reserved?),
         };

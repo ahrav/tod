@@ -5,7 +5,8 @@ Issue 287, an addition under the specification of issue 72, "package 5, the host
 turn that reserved a hold settled it. A host killed between the reservation's commit and the settle's commit left
 the hold, and so did a settle that the store refused; the hold then counted against the scope's cap at every later
 reservation, and no code removed it. This entry changes the model path (`crates/tod-kernel/src/model/`), the
-crate-private settle under `settle_spend` (`crates/tod-kernel/src/spend/`), the waking pass of the worker and the
+crate-private reservation under `reserve_spend` and the crate-private settle under `settle_spend`
+(`crates/tod-kernel/src/spend/`), the waking pass of the worker and the
 relay's commit of a step (`crates/tod-kernel/src/worker/`). No record's stored form, no port, no verb's signature
 and no public item changes; `reserve_spend` and `settle_spend` keep their signatures and their doc comments.
 
@@ -33,7 +34,14 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   which the second reservation then refuses the same way at the cost of one draw and one more plan. Issue 287
   rules that a second reservation at one position goes under a minted id: a form that replaced the standing hold
   under the same id would let the turn that loses the position, which releases its hold at nothing, remove the
-  hold that the winning turn sends under.
+  hold that the winning turn sends under. Each of a turn's two reservations carries one condition more than
+  `reserve_spend`'s plan: a plan that admits the hold reads the input entry of the turn's position, behind its
+  read of the spend row, and where that entry stands the plan commits nothing and the turn answers `Contended`.
+  Another turn of the run then took the position behind this turn's walk of its history, and it may have sent
+  and settled under the id this turn derived. The put stays under the spend row's version, so a turn that
+  reserves or settles behind the plan's read of the row moves the row, and the plan runs again and meets the
+  entry. The public `reserve_spend` makes no such read, and a turn's plan that admits its hold makes one key
+  read more than before.
 - **The settling pass.** `Kernel::settle_left_holds(lease, task)`, crate-private, takes a lease and the task row
   of the lease's task. Ahead of any read it refuses a task row of another task with `WrongTask`, and then a task
   row that holds no holder or half a lease with `NotLeased`, by the shape test that the lease read `fenced` makes
@@ -129,7 +137,9 @@ reads as this entry says.
 - From `80-model-call-is-the-one-path-to-a-model-reserved-before-and-se.md`: "commit 1, the reservation under a
   correlation id minted for the turn, with `reserve_spend`'s refusals returned as given". The id is the hold id
   above. A refusal of that reservation with `IllegalTransition` is answered by one reservation under a minted id;
-  every other refusal, and each refusal of the second reservation, is returned as given.
+  every other refusal, and each refusal of the second reservation, is returned as given. Each of the two
+  reservations also answers `Contended`, with nothing committed, where the input entry of the turn's position
+  stands.
 - From the same entry: "A settle refused before it applied leaves the hold" and "A kill leaves its hold, which
   counts until a settle". Both stand; the settle that ends the hold is now the settling pass's, at the task's next
   wake or ahead of its finishing step.
@@ -227,11 +237,12 @@ reads as this entry says.
    whose commit applied and whose reply was lost leaves its hold under the turn's id, the run's next model call
    is a turn at the same position under a minted id, and the finishing step's settling pass then posts that
    turn's cost once more for the first hold. A caller of the public `model_call` that overlaps two turns of one
-   run can also reserve a turn's id again after the first turn's settle at its cost; the second turn's input
-   commit then meets the first turn's entry, so it sends nothing and releases its hold at nothing, and a kill
-   between those two commits leaves a hold that the settling pass charges at the first turn's cost once more. It
-   needs no kill where the second turn's reservation commit applied and its reply was lost: the turn returns with
-   its hold standing, and the pass charges that hold at the first turn's cost once more.
+   run reaches the same post where the turn that loses the position reserved first: the winning turn then
+   reserves under a minted id, the losing turn's input commit meets the winning turn's entry, so it sends
+   nothing and releases its hold at nothing, and a kill between those two commits leaves a hold that the
+   settling pass charges at the winning turn's cost once more. In the other order, where the first turn has
+   committed the position's input entry when the second turn plans its reservation, that plan reads the entry
+   and reserves nothing, so the second turn leaves no hold for the pass to charge.
    Where that cost is above the first hold's amount, as a second call with a longer append can quote, the post
    raises the row's sum above what its reservations held, and it can carry the sum above the cap, where each
    later reservation of the scope is refused.

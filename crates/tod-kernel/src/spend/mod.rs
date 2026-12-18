@@ -4,7 +4,7 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction};
 use tod_core::records::{
     Admit, Alert, CompartmentId, CorrelationId, Cost, Hold, Key, Note, Scope, ScopeId, Settle,
-    Spend, Task, TaskState,
+    Spend, Task, TaskState, TraceEntry, TraceId,
 };
 use tod_core::verbs::Lease;
 
@@ -34,19 +34,21 @@ impl Kernel {
         correlation: CorrelationId,
         amount: Cost,
     ) -> Result<(), KernelError> {
-        self.reserve_placed(lease, correlation, amount, None)
+        self.reserve_placed(lease, correlation, amount, None, None)
             .map(|_| ())
     }
 
     /// `reserve_spend`, with each plan's first read of the task also checked against `quoted`, the scope and
-    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. It
-    /// returns the scope whose spend row took the hold.
+    /// the compartment the caller quoted from: a task found elsewhere is `Contended` before any write. After
+    /// `Admit::Admitted`, `reserve_placed` checks any supplied `input` for an existing `TraceEntry`, and an
+    /// existing entry is `Contended` before any write. It returns the scope whose spend row took the hold.
     pub(crate) fn reserve_placed(
         &self,
         lease: &Lease,
         correlation: CorrelationId,
         amount: Cost,
         quoted: Option<(ScopeId, CompartmentId)>,
+        input: Option<TraceId>,
     ) -> Result<ScopeId, KernelError> {
         self.attempt(|| {
             let task_key = Key::Task(lease.task);
@@ -94,6 +96,11 @@ impl Kernel {
             let refusal = match row.admit(scope.budget.cap(), Hold::new(correlation, amount, now)) {
                 Admit::Held => KernelError::IllegalTransition,
                 Admit::Admitted(grown) => {
+                    if let Some(input) = input
+                        && self.load::<TraceEntry>(&Key::TraceEntry(input))?.is_some()
+                    {
+                        return Err(KernelError::Contended);
+                    }
                     // The put takes one store version of the row, and each hold's settle takes one more.
                     let holds = u64::try_from(grown.holds.len()).ok();
                     let last = expect
