@@ -5223,13 +5223,15 @@ mod cq_17_a_root_has_one_owning_process {
         assert_eq!(line, expected);
         assert_eq!(line, "tod status: the stores did not open\n");
         let close = watch::looked(&root).pop().expect("the lease's close");
-        let released = events.iter().position(|event| *event == close);
+        let closes: Vec<usize> = (0..events.len())
+            .filter(|at| events[*at] == close)
+            .collect();
         let written = events
             .iter()
             .position(|(path, mask, _)| *path == err && mask & watch::MODIFY != 0);
         assert!(
-            matches!((released, written), (Some(released), Some(written)) if released < written),
-            "the lease's close comes ahead of the line's write: {events:?}"
+            matches!((&closes[..], written), ([released], Some(written)) if *released < written),
+            "the root's one close comes ahead of the line's write: {events:?}"
         );
         case.finish();
     }
