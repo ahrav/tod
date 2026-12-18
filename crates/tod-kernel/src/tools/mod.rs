@@ -206,7 +206,7 @@ impl Kernel {
         }
         self.lease_held(lease)?;
         for report in jobs {
-            self.serve_call(owner, report, || self.cancel_call(lease, report.job))?;
+            self.serve_call(owner, report, |_| self.cancel_call(lease, report.job))?;
         }
         Ok(true)
     }
@@ -219,14 +219,14 @@ impl Kernel {
         let Some(report) = self.job_report(wait)? else {
             return Ok(());
         };
-        self.serve_call(&owner, &report, || self.cancel_parked(report.job, owner.id))
+        self.serve_call(&owner, &report, |judged| self.cancel_parked(judged))
     }
 
     fn serve_call(
         &self,
         owner: &Task,
         report: &JobReport,
-        cancel: impl FnOnce() -> Result<(), KernelError>,
+        cancel: impl FnOnce(&Wait) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         if report.presence != Presence::Gone {
             return Ok(());
@@ -243,7 +243,7 @@ impl Kernel {
         let limit = held.into_iter().filter(|live| live.until == wait.deadline);
         let Some(live) = limit.max_by_key(|live| live.instance) else {
             if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
-                cancel()?;
+                cancel(&wait)?;
             }
             return Ok(());
         };
@@ -265,15 +265,13 @@ impl Kernel {
     }
 
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
-    fn cancel_parked(&self, correlation: CorrelationId, owner: TaskId) -> Result<(), KernelError> {
+    fn cancel_parked(&self, judged: &Wait) -> Result<(), KernelError> {
         self.attempt(|| {
-            let open = self.load::<Wait>(&Key::Wait(correlation))?;
-            let owned =
-                |(wait, _): &(Wait, u64)| (wait.state, wait.task) == (WaitState::Open, owner);
-            let Some((mut wait, version)) = open.filter(owned) else {
+            let open = self.load::<Wait>(&Key::Wait(judged.correlation_id))?;
+            let Some((mut wait, version)) = open.filter(|(wait, _)| wait == judged) else {
                 return Ok(Plan::Done(()));
             };
-            let parked = self.load::<Task>(&Key::Task(owner))?;
+            let parked = self.load::<Task>(&Key::Task(judged.task))?;
             let Some((mut task, task_version)) = parked.filter(|(task, _)| is_parked(task)) else {
                 return Ok(Plan::Done(()));
             };
@@ -335,7 +333,7 @@ impl Kernel {
         let mut reports = self.select_indexed(&entry, |row| {
             let (wait, _) = unpack::<Wait>(row)?;
             if (wait.task, wait.state) != (task, WaitState::Open) {
-                return Ok(None);
+                return Err(KernelError::Unavailable);
             }
             self.job_report(&wait)
         })?;

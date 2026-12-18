@@ -1598,7 +1598,6 @@ fn holds(reply: &RunReply, key: &Key) -> bool {
 /// failed one included.
 struct HeldFails {
     inner: Arc<dyn Compute>,
-    failing: AtomicBool,
     helds: AtomicUsize,
 }
 
@@ -1606,7 +1605,6 @@ impl HeldFails {
     fn over(inner: Arc<dyn Compute>) -> Arc<Self> {
         Arc::new(Self {
             inner,
-            failing: AtomicBool::new(true),
             helds: AtomicUsize::new(0),
         })
     }
@@ -1622,8 +1620,7 @@ impl Compute for HeldFails {
     }
 
     fn held(&self, owner: TaskId) -> Result<Vec<LiveInstance>, PortError> {
-        self.helds.fetch_add(1, Ordering::SeqCst);
-        if self.failing.swap(false, Ordering::SeqCst) {
+        if self.helds.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "an armed failure of held",
@@ -4448,7 +4445,14 @@ mod acceptance {
             let calls: Vec<_> = [None, Some(()), Some(())]
                 .into_iter()
                 .zip(&inputs)
-                .map(|(lost, each)| {
+                .enumerate()
+                .map(|(n, (lost, each))| {
+                    if n == 2 {
+                        let live = world.live();
+                        let first = live.iter().map(|(_, held)| held.until.as_millis()).max();
+                        let later = Timestamp::from_millis(first.expect("an instance") + 1);
+                        let _ = world.rig.ports.compute().provision(task, later).unwrap();
+                    }
                     if lost.is_some() {
                         sandbox.fail_next_submit(PortErrorKind::OutcomeUnknown);
                     }
@@ -4467,6 +4471,11 @@ mod acceptance {
                 .map(|(job, each)| (first_of(job), *job, each.input.clone()))
                 .collect();
             own.sort_unstable();
+            assert_ne!(
+                first_of(&gone[0]),
+                first_of(&gone[1]),
+                "the two gone calls stand on instances of their own"
+            );
             world.at(lease.expires_at.as_millis() + 1);
             let mut fresh = world.plain(64);
             fresh.play_with(reader(vec![]));
@@ -4520,6 +4529,12 @@ mod acceptance {
                 shape(&world.submitted()),
                 [(high, job, Err(PortErrorKind::OutcomeUnknown))],
                 "the call's first submit names the greatest handle of the latest limit"
+            );
+            let later = Timestamp::from_millis(START + LONG + 2);
+            let above = compute.provision(task, later).unwrap();
+            assert!(
+                high < above,
+                "an instance of a later limit stands at a greater handle"
             );
             world.at(lease.expires_at.as_millis() + 1);
             let mut fresh = world.plain(64);
@@ -4884,6 +4899,17 @@ mod acceptance {
                 putting(&commits, &Key::Wait(job)).is_empty(),
                 "no commit puts the wait"
             );
+            let entry = IndexEntry::OpenWaitTask(task);
+            let jobs_reads = fresh
+                .store
+                .page_reads()
+                .iter()
+                .filter(|(read, _)| *read == entry)
+                .count();
+            assert_eq!(
+                jobs_reads, 2,
+                "the waking pass reads the jobs again behind a gone report"
+            );
             assert_eq!(
                 job_lines(&world, task),
                 [format!("job {job} Gone")],
@@ -5148,18 +5174,32 @@ mod acceptance {
             let (mut fresh, pages) = paged_hand(&world, 64);
             *locked(&pages.foreign) = Some((IndexEntry::OpenWaitTask(task), row));
             fresh.play_with(reader(vec![]));
-            fresh.start();
+            assert_eq!(fresh.did(), PassKind::Claimed);
             assert_eq!(
-                probed.probes(),
-                [
-                    (ResourceHandle::Job(job), Presence::Gone),
-                    (ResourceHandle::Job(job), Presence::Live)
-                ],
-                "another task's open wait in the task's page is neither probed nor served"
+                fresh.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "a page of the task's jobs that holds another task's row fails the jobs read"
             );
-            let sent: Vec<_> = probed.sent().iter().map(|(_, id, _)| *id).collect();
-            assert_eq!(sent, [job], "the task's own call alone is submitted again");
+            assert!(
+                probed
+                    .probes()
+                    .iter()
+                    .all(|(handle, _)| *handle == ResourceHandle::Job(job)),
+                "another task's open wait in the task's page is not probed: {:?}",
+                probed.probes()
+            );
+            assert!(probed.sent().is_empty(), "and no call is served");
             assert_eq!(world.rig.wait(foreign).state, WaitState::Open);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            *locked(&pages.foreign) = None;
+            world.at(world.expiry(task) + 1);
+            fresh.start();
+            let sent: Vec<_> = probed.sent().iter().map(|(_, id, _)| *id).collect();
+            assert_eq!(
+                sent,
+                [job],
+                "with a page in the port's contract the task's own call is served"
+            );
         }
 
         #[test]
@@ -5310,7 +5350,13 @@ mod acceptance {
             world.sandbox = Some(probed.clone());
             let mut walker = world.plain(64);
             walker.worker.take_in();
+            world.at(START + 1);
             let (task, job, _) = parked_call(&world, "lost", &input, true);
+            assert_eq!(
+                world.rig.wait(job).created_at.as_millis(),
+                START + 1,
+                "the call's deadline lies one millisecond past the bound of the walk that ended at START"
+            );
             let first = shape(&world.submitted());
             let [(instance, id, answer)] = first[..] else {
                 panic!("the call made one submit: {first:?}");
@@ -5606,6 +5652,50 @@ mod acceptance {
             assert_eq!(rows(&world), before, "neither task's row changes");
             assert!(putting(&commits, &Key::Wait(job)).is_empty());
 
+            for timing in ["at the cancel's read", "at the cancel's commit"] {
+                let mut world = World::new();
+                let (task, job, _) = parked_call(&world, timing, &input, false);
+                let mut moved = world.rig.wait(job);
+                moved.deadline = Timestamp::from_millis(moved.deadline.as_millis() + 1);
+                let mv = peer_put(&world.rig, Record::Wait(moved.clone()));
+                let (probed, _, _) = restart(&mut world);
+                let (mut walker, gets) = paged_hand(&world, 64);
+                let commits = applied(&walker);
+                let row = world.rig.row(&Key::Task(task));
+                if timing == "at the cancel's read" {
+                    let again = gets.clone();
+                    let at_cancel = move || again.arm(Key::Wait(job), mv);
+                    probed.arm(job, move || gets.arm(Key::Wait(job), at_cancel));
+                } else {
+                    let store = walker.store.clone();
+                    probed.arm(job, move || store.before_commit(mv));
+                }
+                walker.worker.take_in();
+                assert_eq!(
+                    probed.probes(),
+                    [(ResourceHandle::Job(job), Presence::Gone)],
+                    "{timing}"
+                );
+                assert_eq!(
+                    world.rig.wait(job),
+                    moved,
+                    "{timing}: a wait whose deadline moved behind the rule's judgment is not cancelled"
+                );
+                assert_eq!(
+                    world.rig.row(&Key::Task(task)),
+                    row,
+                    "{timing}: the task's row stands"
+                );
+                assert!(putting(&commits, &Key::Wait(job)).is_empty(), "{timing}");
+                if timing == "at the cancel's commit" {
+                    let attempts = walker.store.commit_attempts();
+                    assert!(
+                        matches!(attempts.last(), Some(Err(CommitError::Conflict(_)))),
+                        "{timing}: the first commit met the move and the plan ended with none: {attempts:?}"
+                    );
+                }
+            }
+
             let elsewhere = CompartmentId::of(ScopeId::STORE);
             for change in ["a note elsewhere", "a wait elsewhere"] {
                 let mut world = World::new();
@@ -5708,15 +5798,24 @@ mod acceptance {
             let (peer, _, _) = world.second();
             let granted = Arc::new(Mutex::new(None));
             let grant = granted.clone();
+            let observer = world.rig.worker_store();
             let reparked = move || {
                 let lease = peer.claim(task).unwrap();
                 park(&peer, &lease);
-                *locked(&grant) = Some(lease);
+                let row = observer
+                    .get(&Key::Task(task))
+                    .unwrap()
+                    .expect("the parked row");
+                let Record::Task(row) = row.into_record() else {
+                    panic!("a task under the task's key");
+                };
+                *locked(&grant) = Some((lease, row));
             };
+            let open = world.rig.wait(job);
             let store = walker.store.clone();
             probed.arm(job, move || store.before_commit(reparked));
             walker.worker.take_in();
-            let lease = locked(&granted)
+            let (lease, second) = locked(&granted)
                 .take()
                 .expect("a claim and a park ran at the walk's commit");
             let attempts = walker.store.commit_attempts();
@@ -5731,6 +5830,19 @@ mod acceptance {
                 (row.state, row.fencing_token, row.lease_expires_at),
                 (TaskState::Pending, lease.token, Some(lease.expires_at)),
                 "the cancel keeps the lease of the second park"
+            );
+            let mut pending = second;
+            pending.state = TaskState::Pending;
+            assert_eq!(
+                row, pending,
+                "the cancel changes the second park's row by its state alone"
+            );
+            let mut cancelled = open;
+            cancelled.state = WaitState::Cancelled;
+            assert_eq!(
+                world.rig.wait(job),
+                cancelled,
+                "and the wait by its state alone"
             );
         }
 
@@ -5830,6 +5942,13 @@ mod acceptance {
                 5,
                 "waits whose deadline lies past the bound of the walk's first page stay out of the walk, \
                  so its second page is short and ends it"
+            );
+            world.at(START + LEASE_TERM_MS + 5);
+            walker.worker.take_in();
+            assert_eq!(
+                reads(&walker),
+                6,
+                "a period counts from the short page that ended the walk, not from its first page"
             );
             world.at(START + 17 + LEASE_TERM_MS);
             walker.worker.take_in();

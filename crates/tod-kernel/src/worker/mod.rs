@@ -410,11 +410,11 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
+        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
-        if self.kernel.serve_gone(lease, &wake.task, &jobs)? {
+        if self.kernel.serve_gone(lease, &owner, &jobs)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
