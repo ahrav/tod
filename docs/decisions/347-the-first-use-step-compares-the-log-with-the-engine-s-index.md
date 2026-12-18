@@ -66,7 +66,7 @@ What the step answers:
   copies, a failed read of the log's metadata, a refusal by the copied count or the length, a failed read of the log's
   header, a refusal by the salts, a failed write of the log's header, a failed read or write of a piece, a refusal by
   the sum, a failed sync;
-  the `ROLLBACK`'s answer comes last.
+  the `ROLLBACK`'s answer comes next, and a transaction still open behind the step comes last.
 
 Each returns no handle and closes the connection with the close checkpoint held, by the landed rule of the `277`
 entry: "A refused call closes its connection as every refusal does, with the close checkpoint held, so the log keeps
@@ -74,7 +74,9 @@ what it holds." The engine's close checkpoint copies by the same unchecked read 
 it does not run where the setting holds it (`63202`).
 
 A frame that a peer commits behind the step's `ROLLBACK` and ahead of the pass is copied by the pass with no second
-write by this call, and rests on that peer's own sync, as on the landed step; the lock keeps every other commit
+write by this call, and rests on that peer's own sync, as on the landed step, where the index's copied count stands
+under that frame's number; behind a stale copied count the pass copies none of it (the section on the index header,
+below). The lock keeps every other commit
 behind the comparison or ahead of it.
 
 ## How the step reads the index header
@@ -148,8 +150,10 @@ entry holds a descriptor of a file that no longer stands at the index's name, th
 and the entry keeps that one; the old descriptor closes then, which releases no lock of the crate's connections,
 since each of them holds the file at the name (limit 6).
 The last share's drop removes the entry and closes its descriptor under the list's lock, since a close outside that
-lock can fall behind a new call's open of a second descriptor. The list's lock is one for the process: the step's
-metadata reads, open and positioned read of the index and the last share's close run under it, so a file system that
+lock can fall behind a new call's open of a second descriptor. The list's lock is one for the process: the metadata
+read of the held descriptor, the open of the index, the close of a replaced descriptor, the positioned read and the
+last share's close run under it, while `Share::take` and `index_header` read the store file's and the index name's
+metadata ahead of it; a file system that
 stalls at one store holds every take, step and drop of the process's other stores behind it. A call that can take no
 share goes on, and its step refuses, beside an entry of another handle of the process too: `index_header` finds the
 entry only where the call's own share keys the file at the store file's name. The index's
@@ -245,12 +249,15 @@ gone behind the next start's validation leave the same end, 5 of 5 rows on the d
 305 excludes none of it (finding 53). Under this ticket's comparison the seat's prototype refused once and the next
 start opened (3 of 3), and lost nothing at 3,629 cuts. The seat's cases whose names hold `the_service_alone`, on the
 branch `tod/tod-1/outside/explore-store-sync-faults/bet-19` at `ceae726e`, ran once over the base's record store and
-once over this ticket's in a scratch copy, and both runs read the same: the record store's two cases pass on each, so
-that run tells the base from the head on no row, and the probe step reads the rows again.
+once over this ticket's in a scratch copy, and both runs read the same: the record store's two cases pass on each.
+That harness stops at a positioned write or sync, where the base's `rewrite_prefix` has already read the piece it
+writes back, so those runs are no evidence on the comparison either way; the probe step reads the rows on a build
+that tells the base from the head.
 
 ## What changes for a caller
 
-- An `open` or a `from_connection` beside a log whose bytes are not the admitted ones answers `Failed` at `compare
+- An `open` or a `from_connection` beside a log whose bytes that the comparison reads (limit 2 names the bytes it
+  leaves out) are not the admitted ones answers `Failed` at `compare
   the log with the engine's index` and returns no handle, where it answered `Ok` and copied those bytes into the
   store file.
 - The refusal stands while another connection holds the index, a peer handle's or another program's (limit 1); a
@@ -296,7 +303,8 @@ that run tells the base from the head on no row, and the probe step reads the ro
    match what the engine admitted and their bytes 16 to 23 do not. The log header's own stored checksum, its bytes 24
    to 31, stands outside the comparison too, since the running checksum starts over its first 24 bytes alone; a log
    whose header holds the admitted salts and other bytes there passes, and a later recovery rejects that whole log
-   (`68362` to `68370`). For a frame of either source a later
+   (`68362` to `68370`); where a kill or a power loss ends the pass over such a log, that recovery leaves the store
+   file with the pages that the pass had written and no frame to lay over them. For a frame of either source a later
    recovery ends its prefix ahead of that frame; where the log outlives the pass (a pass held back beside a reader at
    the log's end, a kill inside it, an engine error), that recovery resets the copied count and the next pass lays
    the shorter prefix's older pages over newer ones of the store file. No run showed such a log, and the ticket's
@@ -351,11 +359,12 @@ byte image that the case builds. Case 5's peer is a
 connection of the same process, which shares the engine's index node with the call (`45625` to `45628`); no case
 runs a holder in another program. The outside harness ran an earlier build of this
 form over the record store and the blob store: 0 acknowledged records absent in 56 recordings, each start answering
-the step's failure. Its `dropped_log_pages` cases model the drop too: under the seat's preload library
+the step's failure, as the ticket's text states those recordings. Its `dropped_log_pages` cases model the drop too: under the seat's preload library
 (`SYNCFAULT_SHADOW`) a synced shadow image of the log stands beside it, and the case writes that image's bytes over
 the live log; a row that the seat names as on a device stands apart from them, and a later start's `absent=0` reads
 the recovery and names no answer of the first open. The roads of a second process above are the seat's rows on the branches they name, and no row of
-the outside harness ran at this ticket's head; no case of this repository runs a second process.
+the outside harness but the service-alone run above ran over this ticket's record store; no case of this repository
+runs a second process.
 
 ## The landed sentences this entry narrows
 
@@ -386,21 +395,24 @@ writing.
 
 Twenty unit cases in the module `the_step_compares_the_log` of `src/tests.rs`, beside the second write's cases, hold
 the rule: the fourteen of the ticket's table and three that the pre-PR reviews added, with three that the review lane
-added beside them. Each case that writes a state at the stop (cases 1 to 3, 5 to 7, 9 to 13, the middle drop and the
-equal copied count) hands a connection to `adopt` and stops at the authorizer's call for the step's `BEGIN
+added beside them. Each case that stops at the step's `BEGIN` (cases 1 to 3, 5 to 7, 9 to 13, the middle drop, the
+equal copied count and the refusal leg of case 15) hands a connection to `adopt` and stops at the authorizer's call
+for the step's `BEGIN
 IMMEDIATE`, the first `BEGIN` behind the checks' `journal_mode` pragma: there the connection has read the file and
-admitted the log's frames, and the step has read the log's first byte alone, in `gate` and in `empty_log`. Case 14
+admitted the log's frames, and the step has read the log's first byte alone, in `gate` and in `empty_log`. Cases 2
+and 6 write nothing at the stop. Case 14
 and the plain opens of cases 15 and 16 reach the step with no stop. Cases 1 to 3, 5, 6, 9 and the middle drop start
 from a cleanly closed store beside a log that one writer, with its close checkpoint held, filled in two acts; cases
-1, 5 and the middle drop keep the log's bytes as they stood between the acts and at the stop write that device's
-copy, with zeros up to the live log's length, over the log through a descriptor of their own. Case 3 writes at the
+1 and 5 keep the log's bytes as they stood between the acts and at the stop write that device's
+copy, with zeros up to the live log's length, over the log through a descriptor of their own. The middle drop zeros
+the middle frame of the live log and keeps its last frame. Case 3 writes at the
 same stop a copy that differs from the log behind an offset past the first piece. Cases 7 and 11 fill their logs
 through a writer of their own, and cases 10, 12 to 14 and the equal copied count start from a store whose log holds
 one commit. A refused call holds five exact equalities: the answer is `Failed` at `compare the log with the engine's
 index` with the class `Other` and the code 0, the sync function was not called, no `wal_checkpoint` statement was
 compiled behind the stop, the store file's bytes are those of before the call, and the log's bytes are what the case
 left at the stop. Then a later `open`, with no connection left on the file, reads every record whose commit the
-device's copy holds.
+device's copy holds with every frame ahead of it.
 
 - Cases 1, 3 and 5 drop the last commit ahead of the step's read, behind its first piece in a log of 950 frames, and
   beside a peer that keeps the index, where a further plain `open` answers the same refusal while the peer stands.

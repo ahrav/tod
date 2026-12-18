@@ -8004,8 +8004,11 @@ mod directory_sync {
                 let dir = fresh("compare-planted");
                 fs::create_dir(&dir).expect("make the store directory");
                 let (main, shm) = (dir.join(FILE_NAME), dir.join(format!("{FILE_NAME}-shm")));
-                fs::write(&main, [0; 512]).expect("plant the store file");
                 let (bytes, sum, _) = planted_log(0x377f_0682);
+                let mut planted = header(1, sum, 0).to_vec();
+                planted.resize(512, 0);
+                fs::write(&main, &planted)
+                    .expect("plant the store file, which holds an admitting header");
                 fs::write(log(&dir), &bytes).expect("plant the log");
                 let file = File::options().read(true).write(true).open(log(&dir));
                 let file = file.expect("open the planted log");
@@ -8035,6 +8038,21 @@ mod directory_sync {
                     (Err(compared()), 0),
                     "copies that differ at a count of 1"
                 );
+                #[cfg(target_os = "linux")]
+                {
+                    let held = links(&index_of(&dir));
+                    assert_eq!(
+                        held, 1,
+                        "one descriptor on the index, behind its replacement"
+                    );
+                }
+                let mut unset = header(1, sum, 0);
+                (unset[12], unset[48 + 12]) = (0, 0);
+                assert_eq!(
+                    call(&unset),
+                    (Err(compared()), 0),
+                    "an isInit byte of 0 in both copies at a count of 1"
+                );
                 let mut differ = header(0, [0, 0], 0);
                 differ[48 + 8] ^= 1;
                 assert_eq!(
@@ -8048,21 +8066,29 @@ mod directory_sync {
                     "a count of 0 beside a copied count of 1 requires nothing of the log"
                 );
                 assert_eq!(call(&[0; 100]), (Err(compared()), 0), "a header of zeros");
-                assert_eq!(call(&[1; 99]), (Err(compared()), 0), "an index of 99 bytes");
+                assert_eq!(
+                    call(&header(1, sum, 0)[..99]),
+                    (Err(compared()), 0),
+                    "an index of 99 bytes"
+                );
                 fs::remove_file(&shm).expect("remove the index's name");
-                std::os::unix::fs::symlink(log(&dir), &shm).expect("link the index's name");
+                let target = dir.join(FILE_NAME).with_extension("planted");
+                fs::write(&target, header(1, sum, 0)).expect("plant an admitting header");
+                std::os::unix::fs::symlink(&target, &shm).expect("link the index's name");
+                let before = *synced.borrow();
                 let answer = crate::compare(&main, &share, &file, 536, &sync);
                 assert_eq!(
-                    answer,
-                    Err(compared()),
+                    (answer, *synced.borrow() - before),
+                    (Err(compared()), 0),
                     "a symbolic link at the index's name"
                 );
                 fs::remove_file(&shm).expect("remove the link");
+                fs::remove_file(&target).expect("remove the link's target");
                 fs::hard_link(&main, &shm).expect("name the store file as the index");
                 let answer = crate::compare(&main, &share, &file, 536, &sync);
                 assert_eq!(
-                    answer,
-                    Err(compared()),
+                    (answer, *synced.borrow() - before),
+                    (Err(compared()), 0),
                     "the store file at the index's name"
                 );
                 fs::remove_file(&shm).expect("remove the second name");
@@ -8606,23 +8632,30 @@ mod directory_sync {
 
             #[cfg(target_os = "linux")]
             fn shared_byte(index: &Path) -> bool {
-                let Ok(found) = fs::metadata(index) else {
-                    return false;
-                };
-                let table =
-                    fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
-                let dev = found.dev();
-                let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-                let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-                let pid = std::process::id().to_string();
-                let file = format!("{major:02x}:{minor:02x}:{}", found.ino());
-                table.lines().any(|line| {
-                    let fields: Vec<&str> = line.split_whitespace().collect();
-                    fields.len() == 8
-                        && fields[1..4] == ["POSIX", "ADVISORY", "READ"]
-                        && fields[4] == pid
-                        && fields[5] == file
-                        && fields[6..] == ["128", "128"]
+                let listed = fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
+                listed.into_iter().any(|entry| {
+                    let entry = entry.expect("read an entry of /proc/self/fd");
+                    let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+                    let (target, info) =
+                        match (fs::read_link(entry.path()), fs::read_to_string(info)) {
+                            (Ok(target), Ok(info)) => (target, info),
+                            (Err(error), _) | (_, Err(error))
+                                if error.kind() == std::io::ErrorKind::NotFound =>
+                            {
+                                return false;
+                            }
+                            (Err(error), _) | (_, Err(error)) => {
+                                panic!("read a descriptor of /proc/self: {error}")
+                            }
+                        };
+                    target == index
+                        && info.lines().any(|line| {
+                            let fields: Vec<&str> = line.split_whitespace().collect();
+                            fields.len() == 9
+                                && fields[0] == "lock:"
+                                && fields[2..5] == ["POSIX", "ADVISORY", "READ"]
+                                && fields[7..] == ["128", "128"]
+                        })
                 })
             }
 
@@ -8718,6 +8751,7 @@ mod directory_sync {
                         .expect("the first handle commits again");
                     let third = SqliteStore::open(&dir, clock()).expect("a third open");
                     let reused = entry(key);
+                    let read = (links(&index), len(&dir));
                     drop((third, second));
                     assert_eq!(
                         (ahead, shared_byte(&index)),
@@ -8728,6 +8762,11 @@ mod directory_sync {
                         (ran, reused),
                         (Some((2, true)), Some((3, true))),
                         "the second open ran the step, and the third's step read through the same entry"
+                    );
+                    assert_eq!(
+                        read,
+                        (2, Some(0)),
+                        "behind the third open: the engine's descriptor and the crate's one, and the log its pass emptied"
                     );
                     first
                         .commit(put(9))
