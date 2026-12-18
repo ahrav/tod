@@ -262,6 +262,17 @@ impl Kernel {
             }
             return Ok(());
         };
+        let Some((task, version)) = self.load::<Task>(&Key::Task(owner.id))? else {
+            return Ok(());
+        };
+        if task.state == TaskState::Cancelled || task.compartment != wait.compartment {
+            return Ok(());
+        }
+        let mut grants = vec![(Key::Task(task.id), Some(version))];
+        let chain = self.scope_chain(task.scope, &mut grants)?;
+        if !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment)) {
+            return Err(KernelError::Denied(DenialKind::Read));
+        }
         let cap = MAX_FRAME_BODY_LEN as u64;
         let blobs = &self.ports.blob_store;
         let stored = blobs.get_within(wait.compartment, &report.command, cap);
@@ -273,8 +284,7 @@ impl Kernel {
         if live.until <= self.now()? {
             return Ok(());
         }
-        let current = self.load::<Task>(&Key::Task(owner.id))?;
-        if current.is_some_and(|(task, _)| task.state != TaskState::Cancelled) {
+        if self.unchanged(&grants)? {
             let _ = self.ports.sandbox.submit(live.instance, report.job, &bytes);
         }
         Ok(())

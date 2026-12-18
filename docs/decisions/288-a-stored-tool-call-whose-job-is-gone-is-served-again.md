@@ -33,7 +33,7 @@ its job there.
 
 | What the rule finds | What it does |
 |---|---|
-| such an instance stands, the blob store of the wait's compartment holds the call's command under the hash its call note holds, at most `MAX_FRAME_BODY_LEN` bytes long, the instance's limit lies after the store's clock, read behind the blob read, and the task does not read `Cancelled` at a read ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
+| such an instance stands, the task can read the command, its bytes match the stored hash and fit `MAX_FRAME_BODY_LEN`, the clock reads before the instance's limit, and the task and its grants still have the versions checked before the read | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
 | such an instance stands at or past its limit by the store's clock, or the blob store holds no command | nothing: no submit, and the wait stays `Open` for the timeout at its deadline |
 | the task holds no instance whose limit is the wait's deadline, the search finds no pending completion of the wait and, in the walk, the same take-in deferred no completion of it | the wait is cancelled; nothing is submitted |
 | the task holds no such instance, and the search finds a pending completion of the wait or, in the walk, the same take-in deferred one | nothing: the take-in settles the wait with that completion |
@@ -43,6 +43,7 @@ its job there.
 - The third row reads no command: a call whose task holds no instance of the wait's limit is cancelled whatever the
   blob store holds, and the second row's clause on a blob store that holds no command is for a call whose instance
   still stands.
+- Before reading the command, the kernel reads the task and its scope chain. A cancelled task or a changed compartment gets no repeat. If the chain does not grant access to the wait's compartment, the kernel returns a read denial without fetching the blob. A task or grant version that changes during the read prevents submission. The version check and the sandbox call are separate port operations.
 - Behind `New` the job runs and its result settles the wait. Behind `Duplicate` a submit of an earlier holder was
   accepted first. Behind `Refused`, `Unavailable`, an unknown outcome or a kind the kernel does not know, a later
   pass serves the call again where its job still reads `Gone`.
@@ -191,10 +192,7 @@ call. A take-in in which a walk is due or under way makes one point read of the 
 pause no further call of the walk. A walk makes one page read of the due index for each page of open waits inside the bound; for each of those
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
 parked tool call whose note stands in its wait's compartment and cites it alone one probe of the sandbox. A call that reads `Gone`
-costs one point read of its wait and one read of the instances. Where an instance of its limit stands it then costs
-one blob read within the bound of one frame's body, where the blob store holds the command within that bound and
-its bytes hash to the note's command one clock read, where the limit lies after the clock one
-point read of the task, and where the task does not read `Cancelled` one submit. Where none stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
+costs one point read of its wait and one read of the instances. Where an instance of its limit stands, a repeat reads the task and its scope chain, then reads the command within one frame's body bound. If its bytes match the stored hash, recovery reads the clock. Before submitting to a live instance, it rechecks the versions of the task and each scope. Where no such instance stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
 two point reads and one commit; a plan of the cancel that judges again costs one read of the instances and one
 search more. Walks start at least one period apart and read one page a take-in, so each worker
 probes each parked tool call once a walk, and the gap between two probes of one call is one period and the

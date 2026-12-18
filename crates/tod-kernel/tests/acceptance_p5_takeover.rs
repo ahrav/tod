@@ -993,6 +993,26 @@ fn tool_wait_leg(seed: u64) {
     assert_eq!(fresh.did(), PassKind::Ended(EndCause::Finished));
     assert_eq!(world.rig.task(task).0.state, TaskState::Done);
     assert_eq!(world.submitted().len(), 3, "three submits in all");
+
+    let mut world = world;
+    let ordinary = world.task("parked without a tool call");
+    let (holder, _, _) = world.second();
+    let lease = holder.claim(ordinary).unwrap();
+    let wait = world.rig.correlation();
+    holder
+        .register_wait(&lease, wait_on(wait, now.as_millis() + SANDBOX_TERM_MS))
+        .unwrap();
+    park(&holder, &lease);
+    let note = call_note_id(CallKind::Tool, wait, world.rig.wait(wait).created_at).unwrap();
+    let sandbox = ProbeHook::over(world.rig.ports.ports().sandbox);
+    world.sandbox = Some(sandbox.clone());
+    let mut restarted = world.plain(64);
+    restarted.worker.take_in();
+    assert_eq!(restarted.store.reads(&Key::Note(note)), 1);
+    assert!(
+        sandbox.probes().is_empty(),
+        "a registered wait has no sandbox job to probe"
+    );
 }
 
 /// Leg (b): a dead worker's hold. The first worker dies after the reservation of its model call committed. A
@@ -5231,6 +5251,30 @@ mod acceptance {
             assert_eq!(world.submitted().len(), 1, "no submit");
             assert!(putting(&commits, &Key::Wait(job)).is_empty(), "no cancel");
             assert_eq!(job_lines(&world, task), Vec::<String>::new());
+
+            for during_read in [false, true] {
+                let mut world = World::new();
+                let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(probed.clone());
+                let stored = dead_call(&world, &input, None);
+                let mut fresh = world.plain(64);
+                fresh.play_with(reader(vec![]));
+                assert_eq!(fresh.did(), PassKind::Claimed);
+                let rig = &world.rig;
+                let revoke = peer_put(rig, Record::Scope(rig.scope_record(rig.scope, None, &[])));
+                let puts = fresh.puts.clone();
+                probed.arm(stored.job, move || {
+                    if during_read {
+                        *locked(&puts.before_get) = Some(Box::new(revoke));
+                    } else {
+                        revoke();
+                    }
+                });
+                assert_eq!(fresh.did(), PassKind::Ended(EndCause::NotStarted));
+                assert_eq!(fresh.puts.withins().len(), usize::from(during_read));
+                assert_eq!(world.submitted().len(), 1, "no repeat after revocation");
+                assert_eq!(world.rig.wait(stored.job).state, WaitState::Open);
+            }
 
             let elsewhere = CompartmentId::of(ScopeId::STORE);
             for change in ["another task", "a note elsewhere", "a wait elsewhere"] {

@@ -57,26 +57,20 @@ impl Worker {
         });
         let stale = stale.map(|(wait, _)| wait.correlation_id);
         let _ = self.settle_due_page(&deferred, stale, &mut done);
-        self.walk_open_calls(&deferred);
+        let _ = self.walk_open_calls(&deferred);
         done
     }
 
-    fn walk_open_calls(&mut self, deferred: &[Event]) {
-        let Ok(now) = self.kernel.now() else {
-            return;
-        };
+    fn walk_open_calls(&mut self, deferred: &[Event]) -> Result<(), KernelError> {
+        let now = self.kernel.now()?;
         let rest =
             |end: Timestamp| now.as_millis().saturating_sub(end.as_millis()) < WALK_PERIOD_MS;
-        let resting = self.walk_ended.is_some_and(rest);
-        if self.walk_after.is_none() && resting {
-            return;
+        if self.walk_after.is_none() && self.walk_ended.is_some_and(rest) {
+            return Ok(());
         }
-        let unpaused = self
-            .kernel
-            .load_store_scope()
-            .is_ok_and(|store| store.is_none_or(|(scope, _)| scope.paused_at.is_none()));
-        if !unpaused {
-            return;
+        let store = self.kernel.load_store_scope()?;
+        if store.is_some_and(|(scope, _)| scope.paused_at.is_some()) {
+            return Ok(());
         }
         if self.walk_after.is_none() {
             let through = now.as_millis().saturating_add(SANDBOX_TERM_MS);
@@ -85,14 +79,10 @@ impl Worker {
         let page = self.limits.page;
         let index = DueIndex::OpenWaitDeadline;
         let after = self.walk_after.as_ref();
-        let Ok(rows) = rows_due(&self.kernel, index, self.walk_through, after, page) else {
-            return;
-        };
+        let rows = rows_due(&self.kernel, index, self.walk_through, after, page)?;
         let last = rows.len() < page.get();
         for row in rows {
-            let Ok((wait, _)) = unpack::<Wait>(row) else {
-                return;
-            };
+            let (wait, _) = unpack::<Wait>(row)?;
             let seen = |judged: &Wait| deferrals_for(deferred, judged).next().is_some();
             let _ = self.kernel.serve_parked(&wait, seen);
             self.walk_after = Some((wait.deadline, Key::Wait(wait.correlation_id)));
@@ -101,6 +91,7 @@ impl Worker {
             self.walk_after = None;
             self.walk_ended = Some(now);
         }
+        Ok(())
     }
 
     fn settle_due_page(
