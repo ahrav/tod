@@ -5039,6 +5039,65 @@ mod acceptance {
             let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
             world.sandbox = Some(probed.clone());
             let stored = dead_call(&world, &input, None);
+            let (task, first) = (stored.task, stored.job);
+            let mut stale = world.plain(64);
+            stale.play_with(reader(vec![]));
+            assert_eq!(stale.did(), PassKind::Claimed);
+            let past = Timestamp::from_millis(world.expiry(task) + 1);
+            let (successor, store, _) = world.second();
+            let clock = world.rig.worker_store();
+            let call = input.clone();
+            let taken = move || {
+                clock.set(past);
+                let lease = successor.claim(task).unwrap();
+                let records = store.records();
+                records.kill_after(records.commits() + 1);
+                let called = successor.run_tool(&lease, call);
+                assert_eq!(
+                    called,
+                    Err(KernelError::Unavailable),
+                    "the successor's submit failed"
+                );
+            };
+            stale.store.before_get(Key::Task(task), taken);
+            world
+                .rig
+                .ports
+                .sandbox()
+                .fail_next_submit(PortErrorKind::Unavailable);
+            assert_eq!(
+                stale.did(),
+                PassKind::Ended(EndCause::NotStarted),
+                "a holder whose token is no longer the lease's ends its wake behind the jobs' read"
+            );
+            let waits = world.waits_of(task);
+            let theirs: Vec<_> = waits
+                .iter()
+                .filter(|wait| wait.correlation_id != first)
+                .collect();
+            let [theirs] = theirs[..] else {
+                panic!("the successor stored one call: {waits:?}");
+            };
+            assert_eq!(
+                theirs.state,
+                WaitState::Open,
+                "the successor's cancel did not land"
+            );
+            assert!(
+                probed.sent().is_empty(),
+                "a stale holder's waking pass over a successor's open wait submits nothing"
+            );
+            let started = world
+                .submitted()
+                .iter()
+                .filter(|s| s.answer == Ok(Submitted::New))
+                .count();
+            assert_eq!(started, 0, "no job starts for either call");
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
             let (task, job) = (stored.task, stored.job);
             let (peer, store, _) = world.second();
             let cancel = move || {

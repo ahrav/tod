@@ -69,11 +69,16 @@ probes behind the repeat. With no `Gone` report the pass makes no added call.
   asks, then applies the rule. Its cancel is `run_tool`'s own `cancel_call`, which judges the lease as `renew` does
   and commits under the lease's fence; that function keeps its bytes.
 - Any error of `serve_gone` ends the wake as an error of the jobs read does: `NotStarted`, with no run submitted
-  and no checkpoint stored. `serve_gone` checks no lease ahead of a repeat. A holder whose lease was taken over
-  cancels nothing, since the cancel refuses its lease, and starts no run, since `begin_run` refuses it; a repeat it
-  makes keeps the call's id and starts no second job under it. Where that call is the successor's own, made behind
-  the takeover, and its first submit was refused, the stale repeat can start the job between that submit and the
-  successor's cancel, and the cancel then leaves the job with no open wait.
+  and no checkpoint stored. Behind the read of the jobs and ahead of the first repeat, `serve_gone` reads the task's
+  lease as `renew` judges it (`lease_held`): a holder whose token is no longer the lease's, or whose task reads
+  `Cancelled`, makes no repeat, and the wake ends `NotStarted`. This replaces, for this change, the sentence of
+  #288's Scope item 2 "The method checks no lease ahead of a repeat". The reason that sentence gave, that a repeat
+  keeps the call's id and starts no second job, holds for the holder's own calls and fails for one state: a stale
+  holder that repeats a successor's call between the successor's refused submit and its cancel leaves a running job
+  with no open wait. A token that still reads the holder's behind the jobs' read shows that no wait of that batch is
+  a successor's, so one read closes that state; `cancel_call` keeps its bytes and no row gains a field. A takeover
+  that commits behind that read still meets the cancel's own lease judgment and `begin_run`'s. With no `Gone`
+  report the pass makes no added call. The walk holds no lease and makes no such read.
 - A report that reads `Live` or `Unknown` is left as it is.
 
 **The walk over the open calls of parked tasks.** The take-in gains one step behind its due walk. While a walk is
@@ -281,10 +286,9 @@ the due index is the one index over all open waits; a form that claimed each par
 serve the call would start a run for every repeat and could act only once the kept lease had expired. The walk's
 cancel is a function of its own, since a form in which `run_tool`'s cancel took an optional lease rewrote the
 fenced branch that landed cases hold. A walk that stood at a row whose serve failed would probe it in every
-take-in and reach no wait behind it. A lease check ahead of a repeat closes no state: the cancel
-judges the lease itself, `begin_run` refuses a lease that was taken over, and a repeat keeps the call's id on
-either side of a takeover; the one state it narrows, a stale holder's repeat of a successor's refused call, stays
-open behind any check made ahead of the submit.
+take-in and reach no wait behind it. A lease check ahead of every repeat was weighed first and
+judged to close no state; the stale holder's repeat of a successor's refused call is the state it closes when the
+check reads the lease behind the jobs' read, which is the form this change takes.
 
 **The cases.** Thirteen cases under `acceptance::p5::` in `crates/tod-kernel/tests/acceptance_p5_takeover.rs` hold
 the change, over that file's fixture with the store's clock set by each case. Six start from a call whose commit

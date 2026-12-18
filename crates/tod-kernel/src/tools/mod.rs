@@ -201,11 +201,14 @@ impl Kernel {
         owner: &Task,
         jobs: &[JobReport],
     ) -> Result<bool, KernelError> {
-        let mut gone = false;
-        for report in jobs {
-            gone |= self.serve_call(owner, report, || self.cancel_call(lease, report.job))?;
+        if !jobs.iter().any(|job| job.presence == Presence::Gone) {
+            return Ok(false);
         }
-        Ok(gone)
+        self.lease_held(lease)?;
+        for report in jobs {
+            self.serve_call(owner, report, || self.cancel_call(lease, report.job))?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn serve_parked(&self, wait: &Wait) -> Result<(), KernelError> {
@@ -217,7 +220,6 @@ impl Kernel {
             return Ok(());
         };
         self.serve_call(&owner, &report, || self.cancel_parked(report.job, owner.id))
-            .map(drop)
     }
 
     fn serve_call(
@@ -225,9 +227,9 @@ impl Kernel {
         owner: &Task,
         report: &JobReport,
         cancel: impl FnOnce() -> Result<(), KernelError>,
-    ) -> Result<bool, KernelError> {
+    ) -> Result<(), KernelError> {
         if report.presence != Presence::Gone {
-            return Ok(false);
+            return Ok(());
         }
         let open = self.load::<Wait>(&Key::Wait(report.job))?;
         let stands = (WaitState::Open, owner.id, owner.compartment);
@@ -235,7 +237,7 @@ impl Kernel {
             (wait.state, wait.task, wait.compartment) == stands && wait.deadline > wait.created_at
         };
         let Some((wait, _)) = open.filter(placed) else {
-            return Ok(true);
+            return Ok(());
         };
         let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
         let limit = held.into_iter().filter(|live| live.until == wait.deadline);
@@ -243,23 +245,23 @@ impl Kernel {
             if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
                 cancel()?;
             }
-            return Ok(true);
+            return Ok(());
         };
         let stored = self.ports.blob_store.get(wait.compartment, &report.command);
         let Some(bytes) = stored.map_err(unavailable)? else {
-            return Ok(true);
+            return Ok(());
         };
         if ContentHash::of(&bytes) != report.command {
             return Err(KernelError::Unavailable);
         }
         if live.until <= self.now()? {
-            return Ok(true);
+            return Ok(());
         }
         let current = self.load::<Task>(&Key::Task(owner.id))?;
         if current.is_some_and(|(task, _)| task.state != TaskState::Cancelled) {
             let _ = self.ports.sandbox.submit(live.instance, report.job, &bytes);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
