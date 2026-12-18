@@ -1,26 +1,37 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "listener-https")]
+use std::{net::IpAddr, path::Path};
 
-use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Authority, CompartmentId, ContentHash, DestinationId, Key, ScopeId};
+use tod_core::{
+    ports::blob_store::BlobStore,
+    ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
+    records::{Authority, CompartmentId, ContentHash, DestinationId, Key, ScopeId},
+};
+#[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
+#[cfg(feature = "listener-https")]
+use tod_listener_https::{Bound, Gate, Listener};
+#[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-use super::Stops;
-use super::args::Args;
-use super::health::{HealthFile, Reason, Status};
-use super::layout::{Layout, SPOOL};
+use super::health::Reason;
 use super::peer;
 use super::setup::{self, Opened};
+#[cfg(feature = "listener-https")]
+use super::{
+    Stops, Tls,
+    args::Args,
+    health::{HealthFile, Status},
+    layout::{Layout, SPOOL},
+};
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -41,6 +52,7 @@ impl Default for Fixed {
     }
 }
 
+#[cfg(feature = "listener-https")]
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
@@ -48,6 +60,7 @@ pub struct Wired {
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
+    pub listener: Bound,
 }
 
 #[must_use]
@@ -70,7 +83,14 @@ pub fn service_ports(
     }
 }
 
-pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) -> Option<Wired> {
+#[cfg(feature = "listener-https")]
+pub fn wire(
+    args: &Args,
+    root: &Path,
+    store_clock: &HostClock,
+    stops: &Stops,
+    tls: Tls,
+) -> Option<Wired> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -81,14 +101,21 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     layout.make().ok()?;
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    match open(&layout, store_clock, &clock, stops) {
-        Ok((opened, entropy)) => Some(Wired {
+    let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
+        let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
+            .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
+            .map_err(|_| Reason::Listener)?;
+        Ok((opened, entropy, listener))
+    });
+    match started {
+        Ok((opened, entropy, listener)) => Some(Wired {
             layout,
             health,
             opened,
             fixed: Fixed::default(),
             clock,
             entropy,
+            listener,
         }),
         Err(reason) => {
             let _ = health.write(Status::Unhealthy(reason));
@@ -97,6 +124,7 @@ pub fn wire(args: &Args, root: &Path, store_clock: &HostClock, stops: &Stops) ->
     }
 }
 
+#[cfg(feature = "listener-https")]
 fn open(
     layout: &Layout,
     store_clock: &HostClock,
