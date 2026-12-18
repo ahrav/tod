@@ -540,6 +540,13 @@ fn copy_store(from: &Path, to: &Path) {
     }
 }
 
+fn read_bytes() -> u64 {
+    let io = fs::read_to_string("/proc/thread-self/io").expect("read the thread's counters");
+    let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    line.and_then(|count| count.trim().parse().ok())
+        .expect("a count of bytes read")
+}
+
 fn raw(dir: &Path) -> Connection {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -660,11 +667,27 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     let commit_ms = committing.elapsed().as_millis();
     let (file_end, log_end) = lengths(&dir);
     drop(store);
+    let again = if later.is_empty() {
+        SqliteStore::open(&dir, clock())
+    } else {
+        SqliteStore::with_steps(raw(&dir), clock(), &after_steps(later))
+    };
+    let again = again.expect("open the store on a second handle");
+    let minted = Timestamp::from_millis(AT + 2);
+    let first_task = TaskId::mint(minted, 2).expect("an id time inside the id range");
+    let (sample, start) = (read_bytes(), read_bytes());
+    let found = again
+        .get(&Key::Task(first_task))
+        .expect("read one small row");
+    let get_bytes = (read_bytes() - start).saturating_sub(start - sample);
+    let get_found = found.is_some();
+    drop(again);
     println!(
         "row step={step} events={events} subjects={subjects} smalls={smalls} records={} bytes={} \
          file_before={file_before} log_before={log_before} open_ms={open_ms} empty_ms={empty_ms} log_peak={} \
          log_grew_until_ms={} file_after={file_after} log_after={log_after} picture_ms={picture_ms} \
-         commit_ms={commit_ms} file_end={file_end} log_end={log_end} \
+         commit_ms={commit_ms} file_end={file_end} log_end={log_end} get_bytes={get_bytes} \
+         get_found={get_found} \
          hash={:016x} second_writer={probe:?}",
         after.records,
         after.bytes,
