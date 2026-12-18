@@ -4,10 +4,12 @@
 #[path = "service/support.rs"]
 mod support;
 
-use std::io::{BufRead, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
-use std::process::{ChildStdin, Stdio};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -15,14 +17,23 @@ use tod::serve::endpoints::{self, Endpoints};
 use tod::serve::health::Shown;
 use tod::serve::layout::{Layout, SINK, SPOOL};
 use tod::serve::run::{Stepped, Wait, Wake, Woke};
+use tod::serve::setup::Opened;
 use tod::serve::stop::Stop;
 use tod::serve::wire::Wired;
-use tod_core::ports::intake::Intake;
-use tod_core::ports::record_store::{Record, RecordStore};
-use tod_core::records::{ContentHash, EventStatus};
+use tod_core::port_error::PortError;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::record_store::{
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
+};
+use tod_core::records::{
+    CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey, EventId, EventKind,
+    EventStatus, Key, SourceId, TaskId, Timestamp,
+};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
-use tod_listener_https::{Gate, Listener, Serving};
+use tod_listener_https::{Handler, Serving};
 
 use support::{Case, LINE, START, StoreClock};
 
@@ -75,43 +86,210 @@ fn last(layout: &Layout) -> tod_core::records::Position {
     spool(layout).last(&support::source()).expect("last")
 }
 
+fn sent(body: &[u8]) -> Arrival {
+    let key = DeliveryKey::new("one").expect("a key");
+    let kind = EventKind::new("feed.mail").expect("a kind");
+    Arrival::new(key, kind, Vec::new(), body.to_vec())
+}
+
+#[derive(Clone, Default)]
+struct Calls(Arc<AtomicUsize>);
+
+impl Calls {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn one(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct Counted<T: ?Sized> {
+    inner: Arc<T>,
+    calls: Calls,
+}
+
+impl RecordStore for Counted<dyn RecordStore> {
+    fn max_version(&self) -> u64 {
+        self.calls.one();
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.calls.one();
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.scan(kind)
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.calls.one();
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.calls.one();
+        self.inner
+            .pending_events_by_correlation(correlation, after, limit)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.open_waits_of_task(task, after, limit)
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.records_with(entry, after, limit)
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.calls.one();
+        self.inner.records_due(index, through, after, limit)
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.calls.one();
+        self.inner.commit(transaction)
+    }
+}
+
+impl BlobStore for Counted<dyn BlobStore> {
+    fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
+        self.calls.one();
+        self.inner.put(compartment, bytes)
+    }
+
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.calls.one();
+        self.inner.get(compartment, hash)
+    }
+}
+
+struct Body<'a> {
+    body: &'a mut dyn Read,
+    read: u64,
+}
+
+impl Read for Body<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.body.read(buf)?;
+        self.read += count as u64;
+        Ok(count)
+    }
+}
+
+type Hold = Arc<Mutex<Option<Receiver<()>>>>;
+
 struct Served {
     serving: Option<Serving>,
     address: SocketAddr,
     client: Arc<rustls::ClientConfig>,
     layout: Layout,
-    wired: Option<Wired>,
+    producer: Arc<IntakeSpool>,
+    opened: Option<Opened>,
+    shown: Shown,
+    calls: Calls,
+    hold: Hold,
+    reads: Receiver<(u64, u64)>,
 }
 
 impl Served {
     fn new(case: &Case, clock: &StoreClock, wake: Wake) -> Self {
-        let wired = support::wired(case, clock);
         let keys = support::keys();
-        let gate = Gate::anchored(&keys.front_pem).expect("the anchor");
-        let listener = Listener::new(&keys.key_pem, &keys.chain_pem, gate).expect("a listener");
-        let bound = listener
-            .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
-            .expect("a bind on loopback");
-        let address = bound.address();
-        let handler = endpoints::handler(Endpoints {
-            producer: Arc::clone(&wired.producer),
+        let Wired {
+            layout,
+            opened,
+            listener,
+            producer,
+            ..
+        } = support::wired_with(case.root(), clock, &keys);
+        let (calls, shown) = (Calls::default(), Shown::default());
+        let records: Arc<dyn RecordStore> = opened.records.clone();
+        let blobs: Arc<dyn BlobStore> = opened.blobs.clone();
+        let inner = endpoints::handler(Endpoints {
+            producer: Arc::clone(&producer),
             wake,
             stops: support::no_stops(),
-            shown: Shown::default(),
-            records: wired.opened.records.clone(),
-            blobs: wired.opened.blobs.clone(),
+            shown: shown.clone(),
+            records: Arc::new(Counted {
+                inner: records,
+                calls: calls.clone(),
+            }),
+            blobs: Arc::new(Counted {
+                inner: blobs,
+                calls: calls.clone(),
+            }),
             root: case.root().to_path_buf(),
-            sink: wired.layout.data().join(SINK),
+            sink: layout.data().join(SINK),
         });
-        let serving = bound.serve(handler).expect("the workers start");
-        let client = support::client(&keys, true);
-        let layout = wired.layout.clone();
+        let hold: Hold = Arc::default();
+        let (read, reads) = mpsc::channel();
+        let (held, read) = (Arc::clone(&hold), Mutex::new(read));
+        let handler: Handler = Box::new(move |admission, body| {
+            let gate = held.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(gate) = gate {
+                gate.recv_timeout(support::DEADLINE)
+                    .expect("the case releases the request");
+            }
+            let mut counted = Body { body, read: 0 };
+            let answer = inner(admission, &mut counted);
+            let reading = read.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = reading.send((admission.length(), counted.read));
+            answer
+        });
+        let address = listener.address();
+        let serving = listener.serve(handler).expect("the workers start");
         Self {
             serving: Some(serving),
             address,
-            client,
+            client: support::client(&keys, true),
             layout,
-            wired: Some(wired),
+            producer,
+            opened: Some(opened),
+            shown,
+            calls,
+            hold,
+            reads,
         }
     }
 
@@ -119,9 +297,15 @@ impl Served {
         support::exchange(self.address, &self.client, request)
     }
 
+    /// `handled` returns the declared length and the bytes read of the next request the handler answered.
+    fn handled(&self) -> (u64, u64) {
+        let handled = self.reads.recv_timeout(support::DEADLINE);
+        handled.expect("the handler answers within the hang guard")
+    }
+
     fn close(mut self) {
         drop(self.serving.take());
-        drop(self.wired.take());
+        drop(self.opened.take());
     }
 }
 
@@ -143,7 +327,7 @@ fn waking(clock: &StoreClock) -> (Wait, Wake) {
     let shared: Shared = Arc::default();
     let (read, at) = (Arc::clone(&shared), clock.clone());
     std::thread::spawn(move || {
-        for line in std::io::stdin().lock().lines() {
+        for line in std::io::BufRead::lines(std::io::stdin().lock()) {
             let line = line.unwrap_or_default();
             let mut held = control(&read);
             match line.split_once(' ') {
@@ -206,6 +390,7 @@ fn park(mark: &str) -> ! {
 
 #[test]
 fn child() {
+    use tod::serve::health::Status;
     let Some((role, words)) = support::role() else {
         return;
     };
@@ -213,97 +398,61 @@ fn child() {
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake) = waking(&clock);
+    let woken = !matches!(role.as_str(), "appended" | "spooled");
     let stops = support::stops(move |stop| match (role.as_str(), stop) {
         ("appended", Stop::Appended) => park("appended"),
         ("claimed", Stop::Stepped(stepped)) if claimed(stepped) => park("claimed"),
         ("finished", Stop::Stepped(stepped)) if finished(stepped) => park("finished"),
+        ("written", Stop::Written(Status::Healthy)) => park("written"),
         _ => {}
     });
     let (references, client) = support::given();
     let mut host = support::host(&clock, wait, stops);
-    host.wake = wake;
+    if woken {
+        host.wake = wake;
+    }
     let status = tod::serve::entry(words, &dir, host, references, &client);
     std::process::exit(i32::from(status));
 }
 
 struct Up {
-    process: std::process::Child,
-    input: Option<ChildStdin>,
-    lines: Receiver<String>,
+    child: support::Child,
     address: SocketAddr,
-    output: Arc<Mutex<Vec<u8>>>,
-    readers: Vec<std::thread::JoinHandle<()>>,
+}
+
+fn spawned(root: &Path, role: &str, stand_in: &support::StandIn) -> support::Child {
+    let mut command = support::rerun(CHILD, role, root, &LINE);
+    support::give(&mut command, stand_in, &support::references());
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    support::Child::start(command, role)
+}
+
+fn line_of(child: &mut support::Child, token: &str) -> String {
+    loop {
+        let line = child.line(support::OUT, "");
+        if line.contains(token) {
+            return line;
+        }
+    }
 }
 
 impl Up {
     fn start(root: &Path, role: &str, stand_in: &support::StandIn) -> Self {
-        let mut command = support::rerun(CHILD, role, root, &LINE);
-        support::give(&mut command, stand_in, &support::references());
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut process = command.spawn().expect("the child runs");
-        let (input, out) = (process.stdin.take(), process.stdout.take());
-        let err = process.stderr.take().expect("the child's piped errors");
-        let output = Arc::new(Mutex::new(Vec::new()));
-        let (send, lines) = mpsc::channel();
-        let out = std::io::BufReader::new(out.expect("the child's piped output"));
-        let kept = Arc::clone(&output);
-        let lines_read = std::thread::spawn(move || {
-            for line in out.split(b'\n') {
-                let Ok(line) = line else { return };
-                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.extend_from_slice(&line);
-                kept.push(b'\n');
-                drop(kept);
-                if send
-                    .send(String::from_utf8_lossy(&line).into_owned())
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
-        let kept = Arc::clone(&output);
-        let errors_read = std::thread::spawn(move || {
-            let (mut err, mut chunk) = (err, [0_u8; 4096]);
-            while let Ok(count @ 1..) = std::io::Read::read(&mut err, &mut chunk) {
-                let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-                kept.extend_from_slice(&chunk[..count]);
-            }
-        });
-        let mut up = Self {
-            process,
-            input,
-            lines,
-            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            output,
-            readers: vec![lines_read, errors_read],
-        };
-        let line = up.line(tod::serve::STARTED);
-        up.address = support::started(&line).expect("the start line names the address");
-        up
+        let mut child = spawned(root, role, stand_in);
+        let line = line_of(&mut child, tod::serve::STARTED);
+        let address = support::started(&line).expect("the start line names the address");
+        Self { child, address }
     }
 
     fn line(&mut self, token: &str) -> String {
-        loop {
-            let line = self.lines.recv_timeout(support::DEADLINE);
-            let Ok(line) = line else {
-                let output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
-                let output = String::from_utf8_lossy(&output);
-                panic!("the child ends before a line of {token}: {output}");
-            };
-            if line.contains(token) {
-                return line;
-            }
-        }
+        line_of(&mut self.child, token)
     }
 
     fn send(&mut self, line: &str) {
-        let input = self.input.as_mut().expect("the child's input");
-        writeln!(input, "{line}").expect("the child reads its input");
-        input.flush().expect("the child reads its input");
+        self.child.feed(format!("{line}\n").as_bytes());
     }
 
     fn idle(&mut self) {
@@ -320,26 +469,45 @@ impl Up {
         support::exchange(self.address, client, request)
     }
 
-    fn finish(mut self) -> std::process::ExitStatus {
-        drop(self.input.take());
-        let status = self.process.wait().expect("the child's status");
-        for reader in self.readers.drain(..) {
-            reader.join().expect("a reader of the child's output ends");
-        }
-        status
+    fn finish(mut self) -> support::Ran {
+        self.child.close_input();
+        self.child.ended()
     }
 
-    fn kill(mut self) {
-        self.process.kill().expect("the signal is sent");
-        self.process.wait().expect("the child's status");
+    fn kill(self) {
+        let ran = self.child.kill();
+        assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
     }
 }
 
-impl Drop for Up {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-    }
+/// `listening` reads the address of the one socket that the process `pid` holds in the listening state on
+/// 127.0.0.1, from its descriptors and its network namespace's table under `/proc`.
+fn listening(pid: u32) -> SocketAddr {
+    let descriptors =
+        std::fs::read_dir(format!("/proc/{pid}/fd")).expect("the child's descriptors");
+    let sockets: Vec<String> = descriptors
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter_map(|link| {
+            let link = link.to_str()?;
+            let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(inode.to_owned())
+        })
+        .collect();
+    let table = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")).expect("the table");
+    let found: Vec<SocketAddr> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (local, state, inode) = (fields.get(1)?, fields.get(3)?, fields.get(9)?);
+            let port = local.strip_prefix("0100007F:")?;
+            let held = *state == "0A" && sockets.iter().any(|socket| socket == inode);
+            let port = u16::from_str_radix(port, 16).ok()?;
+            held.then(|| SocketAddr::from(([127, 0, 0, 1], port)))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one listening socket: {found:?}");
+    found[0]
 }
 
 fn health(up: &Up, client: &Arc<rustls::ClientConfig>) -> serde_json::Value {
@@ -370,7 +538,7 @@ mod ep_1_intake_reads_three_members {
     }
 
     fn accepted_rows() -> Vec<(String, Vec<u8>)> {
-        let feed = "a".repeat(tod::serve::endpoints::intake::FEED_BYTES);
+        let feed = "a".repeat(59);
         let id = "i".repeat(256);
         vec![
             ("sender's form".into(), event("mail", "a", "hello")),
@@ -383,11 +551,12 @@ mod ep_1_intake_reads_three_members {
             ("names a task".into(), br#"{"v":1,"feed":"mail","id":"g","task":"00000000000000000000000000000001","correlation_id":"c","subjects":["s"]}"#.to_vec()),
             ("body at the bound".into(), padded("h", 1_048_576)),
             (" leading space".into(), b" {\"v\":1,\"feed\":\"mail\",\"id\":\"j\"} ".to_vec()),
+            ("body nested".into(), br#"{"v":1,"feed":"mail","id":"k","at":1,"body":{"to":["a",{"b":null}],"n":null,"list":[]}}"#.to_vec()),
         ]
     }
 
     fn refused_rows() -> Vec<(&'static str, Vec<u8>)> {
-        let feed = "a".repeat(tod::serve::endpoints::intake::FEED_BYTES + 1);
+        let feed = "a".repeat(60);
         let id = "i".repeat(257);
         vec![
             ("empty body", Vec::new()),
@@ -435,6 +604,10 @@ mod ep_1_intake_reads_three_members {
                 ]
                 .concat(),
             ),
+            (
+                "malformed nested body",
+                br#"{"v":1,"feed":"mail","id":"a","body":{"to":[1,}}"#.to_vec(),
+            ),
         ]
     }
 
@@ -475,8 +648,6 @@ mod ep_1_intake_reads_three_members {
                 (None, None),
                 "{row}"
             );
-            let kind = arrival.kind().as_str();
-            assert!(kind.starts_with("feed."), "{row}: {kind}");
         }
         let stored: Vec<(&str, &str)> = read
             .arrivals()
@@ -495,6 +666,7 @@ mod ep_1_intake_reads_three_members {
             ("g", "feed.mail"),
             ("h", "feed.mail"),
             ("j", "feed.mail"),
+            ("k", "feed.mail"),
         ];
         assert_eq!(stored, expected, "each key decoded and each kind");
         drop(reader);
@@ -507,7 +679,7 @@ mod ep_1_intake_reads_three_members {
             rows.len(),
             "each 202 row has its event: {events:?}"
         );
-        let cursor = records.get(&tod_core::records::Key::SourceCursor(source));
+        let cursor = records.get(&Key::SourceCursor(source));
         let Some(Record::SourceCursor(cursor)) =
             cursor.expect("a read").map(|row| row.into_record())
         else {
@@ -516,6 +688,38 @@ mod ep_1_intake_reads_three_members {
         assert_eq!(cursor.last_failure, None, "the take-in refused no arrival");
         case.finish();
     }
+}
+
+fn short(served: &Served, request: &[u8]) -> Vec<u8> {
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+    let tls = rustls::ClientConnection::new(Arc::clone(&served.client), name).expect("a client");
+    let socket = std::net::TcpStream::connect(served.address).expect("a connection");
+    socket
+        .set_read_timeout(Some(support::DEADLINE))
+        .expect("the probe's hang guard");
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    stream.write_all(request).expect("the request goes");
+    stream.conn.send_close_notify();
+    stream.flush().expect("the close alert goes");
+    stream
+        .sock
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the write half ends");
+    let mut answer = Vec::new();
+    let read = stream.read_to_end(&mut answer);
+    let late = |error: &std::io::Error| {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        matches!(error.kind(), WouldBlock | TimedOut)
+    };
+    assert!(!read.as_ref().is_err_and(late), "the hang guard ran out");
+    answer
+}
+
+fn declared(path: &str, body: &[u8], length: usize) -> Vec<u8> {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {length}\r\n\r\n"
+    );
+    [head.as_bytes(), body].concat()
 }
 
 mod ep_3_intake_durable_before_202 {
@@ -539,11 +743,11 @@ mod ep_3_intake_durable_before_202 {
         });
         let served = Served::new(&case, &clock, wake);
         let start = reader.last(&support::source()).expect("last");
+        let mut answers = Vec::new();
         for id in ["a", "b"] {
-            assert_eq!(
-                served.exchange(&post("/v1/intake", &event("mail", id, "x"))),
-                ACCEPTED
-            );
+            let answer = served.exchange(&post("/v1/intake", &event("mail", id, "x")));
+            assert_eq!(answer, ACCEPTED);
+            answers.push(answer);
         }
         let woken = woken.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let after =
@@ -555,48 +759,51 @@ mod ep_3_intake_durable_before_202 {
         );
         let answer = served.exchange(&post("/v1/intake", b"{}"));
         assert_eq!(answer, REFUSED);
-        let golden: serde_json::Value =
-            serde_json::from_slice(&support::parts(ACCEPTED).2).expect("JSON");
-        assert_eq!(members(&golden), ["v"]);
+        let body = support::parts(&answers[0]).2;
+        let golden: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        assert_eq!(members(&golden), ["v"], "the answer's members");
         served.close();
         case.finish();
     }
 
     #[test]
-    fn a_dead_producer_handle_answers_503_with_0_bytes_and_leaves_the_last_position() {
+    fn an_append_that_kills_the_producer_answers_503_with_0_bytes_and_one_wake_behind_it() {
         let case = Case::new("ep-3-dead");
         let clock = StoreClock::at(START);
         settle(&case);
         let layout = case.layout();
-        let served = Served::new(&case, &clock, quiet());
-        let producer = Arc::clone(&served.wired.as_ref().expect("the wiring").producer);
-        let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection =
-            rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case");
-        let source = support::source();
-        connection
-            .execute(
-                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
-                 VALUES (?1, 1, x'6b', x'6b', x'', x'')",
-                [source.as_str().as_bytes()],
-            )
-            .expect("a delivery with no source row");
-        assert!(producer.last(&source).is_err(), "the read meets the damage");
-        assert!(
-            producer.is_dead(),
-            "the damage leaves the producer handle dead"
+        let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let slot: Arc<Mutex<Option<Arc<IntakeSpool>>>> = Arc::default();
+        let (sampled, handle) = (Arc::clone(&seen), Arc::clone(&slot));
+        let wake: Wake = Arc::new(move || {
+            let handle = handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let dead = handle.is_some_and(|handle| handle.is_dead());
+            sampled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(dead);
+        });
+        let served = Served::new(&case, &clock, wake);
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&served.producer));
+        let before = last(&layout);
+        let connection = orphan(&layout);
+        assert!(!served.producer.is_dead(), "a live producer handle");
+        let answer = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
+        assert_eq!(answer, support::UNAVAILABLE, "the exact 503");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(
+            seen,
+            [true],
+            "one wake, behind the append that closed the handle"
         );
         connection
             .execute("DELETE FROM delivery WHERE position = 1", [])
             .expect("the damage goes");
         drop(connection);
-        let before = last(&layout);
-        let answer = served.exchange(&post("/v1/intake", &event("mail", "a", "x")));
-        assert_eq!(answer, support::UNAVAILABLE, "the exact 503");
         assert_eq!(last(&layout), before, "nothing appended");
-        drop(producer);
         served.close();
         case.finish();
     }
@@ -613,12 +820,56 @@ mod ep_3_intake_durable_before_202 {
         body.extend_from_slice(b"\"}");
         let answer = served.exchange(&post("/v1/intake", &body));
         assert_eq!(answer, ACCEPTED, "the event's answer reaches the client");
+        assert_eq!(
+            served.handled(),
+            (length as u64, length as u64),
+            "read whole"
+        );
         let refused = vec![b'x'; length];
         let answer = served.exchange(&post("/v1/intake", &refused));
         assert_eq!(answer, REFUSED, "the refusal reaches the client");
-        let operator = vec![b' '; tod_listener_https::Action::Operator.bound() as usize];
+        assert_eq!(
+            served.handled(),
+            (length as u64, length as u64),
+            "read whole"
+        );
+        let bound = tod_listener_https::Action::Operator.bound();
+        let operator = vec![b' '; bound as usize];
         let answer = served.exchange(&post("/v1/operator", &operator));
         assert_eq!(answer, REFUSED, "the operator's refusal reaches the client");
+        assert_eq!(served.handled(), (bound, bound), "read whole");
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_body_that_ends_before_its_declared_length_reads_503_and_a_resend_reads_202() {
+        let case = Case::new("ep-3-short");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let source = support::source();
+        let before = last(&served.layout);
+        let body = event("mail", "short", "x");
+        let answer = short(&served, &declared("/v1/intake", &body, body.len() + 1));
+        assert_eq!(answer, support::UNAVAILABLE, "the sender keeps the event");
+        assert_eq!(last(&served.layout), before, "nothing appended");
+        let records = support::open_records(&served.layout, &clock);
+        let versions = support::versioned(&records);
+        let pause = br#"{"v":1,"command":"pause"}"#;
+        let answer = short(&served, &declared("/v1/operator", pause, pause.len() + 1));
+        assert_eq!(answer, support::UNAVAILABLE, "no command ran");
+        assert_eq!(
+            support::versioned(&records),
+            versions,
+            "every version unchanged"
+        );
+        assert_eq!(served.exchange(&post("/v1/intake", &body)), ACCEPTED);
+        let read = spool(&served.layout)
+            .read(&source, before, 2)
+            .expect("a read");
+        assert_eq!(read.arrivals().len(), 1, "one append");
+        assert_eq!(read.arrivals()[0].payload(), body.as_slice());
+        drop(records);
         served.close();
         case.finish();
     }
@@ -643,28 +894,30 @@ mod ep_5_intake_repeat_is_one_event {
         served.close();
         settle(&case);
         let held = |clock: &StoreClock| {
+            let events = support::delivered_arrivals(&case.layout(), clock, &[sent(&first)]);
             let records = support::open_records(&case.layout(), clock);
-            support::ended(&records, 1);
-            let event = support::events(&records).remove(0);
-            assert_eq!(
-                event.payload_hash,
-                ContentHash::of(&first),
-                "the first body stands"
-            );
-            assert_eq!(event.kind.as_str(), "feed.mail", "the first kind stands");
-            (event, support::tasks(&records).remove(0))
+            (events[0].clone(), support::tasks(&records).remove(0))
         };
         let (event, task) = held(&clock);
         let served = Served::new(&case, &clock, quiet());
+        let before = last(&served.layout);
         assert_eq!(
             served.exchange(&post("/v1/intake", &second)),
             ACCEPTED,
             "a post after handled"
         );
+        assert_eq!(
+            last(&served.layout).get(),
+            before.get() + 1,
+            "one more position"
+        );
         served.close();
         settle(&case);
         let (again, done) = held(&clock);
-        assert_eq!((again.id, again.task), (event.id, event.task));
+        let identity = |event: &tod_core::records::Event| {
+            (event.id, event.task, event.payload_hash, event.kind.clone())
+        };
+        assert_eq!(identity(&again), identity(&event), "the first event stands");
         assert_eq!(done, task, "no second run");
         case.finish();
     }
@@ -681,10 +934,8 @@ fn operator(word: &str, task: Option<&str>) -> Vec<u8> {
 }
 
 fn task_id() -> String {
-    let at = tod_core::records::Timestamp::from_millis(0xabc_def);
-    tod_core::records::TaskId::mint(at, 0xfed)
-        .expect("an id")
-        .to_string()
+    let at = Timestamp::from_millis(0xabc_def);
+    TaskId::mint(at, 0xfed).expect("an id").to_string()
 }
 
 mod ep_7_operator_closed_route {
@@ -693,26 +944,25 @@ mod ep_7_operator_closed_route {
     const OTHER_WORDS: [&str; 1] = ["load"];
 
     #[test]
-    fn the_four_forms_read_200_and_every_other_form_reads_400_with_every_version_unchanged() {
+    fn the_four_forms_read_200_and_every_other_form_reads_400_with_no_store_call() {
         let case = Case::new("ep-7-closed");
         let clock = StoreClock::at(START);
         let served = Served::new(&case, &clock, quiet());
         let id = task_id();
-        for (word, task) in [
-            ("status", None),
-            ("pause", None),
-            ("resume", None),
-            ("cancel", Some(id.as_str())),
-        ] {
-            let answer = served.exchange(&operator(word, task));
-            assert_eq!(status_line(&answer), "HTTP/1.1 200 OK", "{word}");
-        }
         let mut bodies: Vec<Vec<u8>> = OTHER_WORDS
             .iter()
             .chain(&["serve", "drill", "stat", "Status", ""])
             .map(|word| format!(r#"{{"v":1,"command":"{word}"}}"#).into_bytes())
             .collect();
+        for word in ["status", "pause", "resume"] {
+            bodies.push(format!(r#"{{"v":1,"command":{{"{word}":null}}}}"#).into_bytes());
+            bodies.push(format!(r#"{{"v":1,"command":"{word}","task":null}}"#).into_bytes());
+        }
         bodies.extend([
+            format!(r#"{{"v":1,"command":{{"cancel":null}},"task":"{id}"}}"#).into_bytes(),
+            br#"{"v":1,"command":["pause"]}"#.to_vec(),
+            br#"{"v":1,"command":null}"#.to_vec(),
+            br#"{"v":1,"command":1}"#.to_vec(),
             br#"{"v":1,"command":"cancel"}"#.to_vec(),
             format!(r#"{{"v":1,"command":"status","task":"{id}"}}"#).into_bytes(),
             br#"{"v":1,"command":"status","x":1}"#.to_vec(),
@@ -732,10 +982,28 @@ mod ep_7_operator_closed_route {
         ]);
         let records = support::open_records(&served.layout, &clock);
         for body in bodies {
-            let before = support::versioned(&records);
+            let (before, calls) = (support::versioned(&records), served.calls.count());
             let answer = served.exchange(&post("/v1/operator", &body));
-            assert_eq!(answer, REFUSED, "{}", String::from_utf8_lossy(&body));
-            assert_eq!(support::versioned(&records), before, "no store call");
+            let shown = String::from_utf8_lossy(&body);
+            assert_eq!(answer, REFUSED, "{shown}");
+            assert_eq!(served.calls.count(), calls, "{shown}: no store call");
+            assert_eq!(support::versioned(&records), before, "{shown}");
+        }
+        let calls = served.calls.count();
+        let escaped = post("/v1/operator", br#"{"v":1,"command":"st\u0061tus"}"#);
+        assert_eq!(status_line(&served.exchange(&escaped)), "HTTP/1.1 200 OK");
+        assert!(
+            served.calls.count() > calls,
+            "a command that ran calls the store"
+        );
+        for (word, task) in [
+            ("status", None),
+            ("pause", None),
+            ("resume", None),
+            ("cancel", Some(id.as_str())),
+        ] {
+            let answer = served.exchange(&operator(word, task));
+            assert_eq!(status_line(&answer), "HTTP/1.1 200 OK", "{word}");
         }
         drop(records);
         served.close();
@@ -745,6 +1013,7 @@ mod ep_7_operator_closed_route {
 
 mod ep_8_operator_answer_is_the_command {
     use super::*;
+    use tod_core::records::{ScopeId, Serves, Task, TaskState};
 
     fn ran(answer: &[u8]) -> (u64, Vec<String>, Vec<String>) {
         let ran = support::document(answer);
@@ -775,6 +1044,27 @@ mod ep_8_operator_answer_is_the_command {
                 .collect()
         };
         (exit as u64, lines(&out), lines(&err))
+    }
+
+    fn planted(case: &Case, clock: &StoreClock) -> Task {
+        let records = support::open_records(&case.layout(), clock);
+        let scope = support::registered(&records);
+        let at = Timestamp::from_millis(START);
+        let id = TaskId::mint(at, 0x5ca).expect("a task id");
+        let task = Task::new(id, Serves::Goal, scope, CompartmentId::of(scope), at);
+        records
+            .commit(Transaction::new().put(Record::Task(task.clone()), Expect::Absent))
+            .expect("one pending task");
+        task
+    }
+
+    fn stored(case: &Case, clock: &StoreClock, id: TaskId) -> Task {
+        let records = support::open_records(&case.layout(), clock);
+        let tasks = support::tasks(&records);
+        tasks
+            .into_iter()
+            .find(|task| task.id == id)
+            .expect("the task")
     }
 
     #[test]
@@ -827,6 +1117,82 @@ mod ep_8_operator_answer_is_the_command {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn a_cancel_of_a_pending_task_answers_the_binarys_line_and_a_repeat_the_same_rows() {
+        let (case, twin) = (Case::new("ep-8-cancel"), Case::new("ep-8-twin"));
+        let clock = StoreClock::at(START);
+        settle(&case);
+        settle(&twin);
+        let (task, other) = (planted(&case, &clock), planted(&twin, &clock));
+        assert_eq!(task.id, other.id, "one task id on both roots");
+        let served = Served::new(&case, &clock, quiet());
+        let id = task.id.to_string();
+        let answer = ran(&served.exchange(&operator("cancel", Some(&id))));
+        let cancelled = stored(&case, &clock, task.id);
+        assert_eq!(
+            cancelled.state,
+            TaskState::Cancelled,
+            "the endpoint's cancel"
+        );
+        assert_eq!(
+            cancelled.fencing_token.get(),
+            task.fencing_token.get() + 1,
+            "the fencing token rises"
+        );
+        let root = twin.root().display().to_string();
+        let words = ["cancel", root.as_str(), id.as_str()];
+        assert_eq!(answer, binary(&twin, &clock, &words), "the binary's cancel");
+        assert_eq!(answer.1, [format!("task id={id} state=cancelled")]);
+        let records = support::open_records(&case.layout(), &clock);
+        let rows = support::versioned(&records);
+        let again = ran(&served.exchange(&operator("cancel", Some(&id))));
+        assert_eq!(again.0, answer.0, "the same exit");
+        assert_eq!(support::versioned(&records), rows, "the same rows");
+        drop(records);
+        served.close();
+        twin.finish();
+        case.finish();
+    }
+
+    #[test]
+    fn a_pause_whose_caller_closes_before_the_answer_stands_and_the_host_answers_on() {
+        let case = Case::new("ep-8-closed");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let (release, held) = mpsc::channel();
+        *served.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(held);
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+        let tls =
+            rustls::ClientConnection::new(Arc::clone(&served.client), name).expect("a client");
+        let socket = std::net::TcpStream::connect(served.address).expect("a connection");
+        let mut stream = rustls::StreamOwned::new(tls, socket);
+        stream
+            .write_all(&operator("pause", None))
+            .and_then(|()| stream.flush())
+            .expect("the request goes");
+        drop(stream);
+        release.send(()).expect("the handler waits for the release");
+        assert_eq!(served.handled().0, 25, "the pause's body");
+        let records = support::open_records(&case.layout(), &clock);
+        let scope = records.get(&Key::Scope(ScopeId::STORE)).expect("a read");
+        let paused = scope.map(|row| match row.into_record() {
+            Record::Scope(scope) => scope.paused_at.is_some(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(paused, Some(true), "the pause stands");
+        let rows = support::versioned(&records);
+        let answer = ran(&served.exchange(&operator("pause", None)));
+        assert_eq!(answer.0, 0, "the host answers on a new connection");
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "a repeat leaves the rows"
+        );
+        drop(records);
+        served.close();
+        case.finish();
+    }
 }
 
 mod ep_13_reports_complete_lines {
@@ -839,10 +1205,9 @@ mod ep_13_reports_complete_lines {
         document
     }
 
-    fn report() -> (tod_core::records::Operation, Vec<u8>) {
+    pub(super) fn report() -> (tod_core::records::Operation, Vec<u8>) {
         use tod_core::records::{
-            CompartmentId, DestinationId, EffectKind, Operation, OperationId, OperationState,
-            ScopeId, Serves, TaskId, Timestamp,
+            DestinationId, EffectKind, Operation, OperationId, OperationState, ScopeId, Serves,
         };
         let at = Timestamp::from_millis(START);
         let scope = ScopeId::mint(at, 1).expect("an id");
@@ -930,6 +1295,39 @@ mod ep_13_reports_complete_lines {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn a_named_pipe_or_a_link_in_the_sinks_place_reads_503_and_the_listener_answers_on() {
+        let case = Case::new("ep-13-pipe");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let sink = served.layout.data().join(SINK);
+        let saved = case.root().join("saved.jsonl");
+        std::fs::rename(&sink, &saved).expect("the sink moves aside");
+        let made = std::process::Command::new("mkfifo").arg(&sink).status();
+        assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        assert_eq!(
+            served.exchange(&get("/v1/reports")),
+            support::UNAVAILABLE,
+            "a pipe"
+        );
+        std::fs::remove_file(&sink).expect("the pipe goes");
+        let marker = case.root().join("marker.jsonl");
+        std::fs::write(&marker, b"{\"marker\":\"9e1d\"}\n").expect("a marker file");
+        std::os::unix::fs::symlink(&marker, &sink).expect("a link in the sink's place");
+        let answer = served.exchange(&get("/v1/reports"));
+        assert_eq!(answer, support::UNAVAILABLE, "a link");
+        std::fs::remove_file(&sink).expect("the link goes");
+        std::fs::remove_file(&marker).expect("the marker goes");
+        std::fs::rename(&saved, &sink).expect("the sink returns");
+        assert_eq!(
+            reports(&served)["reports"],
+            serde_json::json!([]),
+            "the listener answers on"
+        );
+        served.close();
+        case.finish();
+    }
 }
 
 mod ep_11_health_is_the_last_pass {
@@ -967,22 +1365,13 @@ mod ep_11_health_is_the_last_pass {
         )
     }
 
-    #[test]
-    fn the_document_holds_every_member_from_the_first_connection_and_moves_with_each_pass_alone() {
-        let case = Case::new("ep-11-health");
-        let (layout, clock) = (case.layout(), StoreClock::at(START));
-        let keys = support::keys();
-        let mut stand_in = support::StandIn::serving(&keys);
-        let client = support::client(&keys, true);
-        let mut up = Up::start(case.root(), "up", &stand_in);
-        let first = health(&up, &client);
-        assert_eq!(members(&first), DOCUMENT);
-        assert_eq!(members(intake(&first)), SOURCE);
+    fn every_member(document: &serde_json::Value, file: &serde_json::Value) {
+        assert_eq!(members(document), DOCUMENT);
+        assert_eq!(members(intake(document)), SOURCE);
         assert_eq!(
-            members(&first["gate"]),
+            members(&document["gate"]),
             ["refused_direct", "refused_verified"]
         );
-        let file = support::health(&layout);
         for name in [
             "v",
             "status",
@@ -992,8 +1381,62 @@ mod ep_11_health_is_the_last_pass {
             "mode",
             "region",
         ] {
-            assert_eq!(first[name], file[name], "{name}: the file's member");
+            assert_eq!(document[name], file[name], "{name}: the file's member");
         }
+    }
+
+    #[test]
+    fn ahead_of_the_settled_write_the_document_holds_every_member_and_the_files_starting() {
+        let case = Case::new("ep-11-written");
+        let layout = case.layout();
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut child = spawned(case.root(), "written", &stand_in);
+        line_of(&mut child, "@at written");
+        let address = listening(child.id());
+        let answer = support::exchange(address, &client, &get("/v1/health"));
+        let document = support::document(&answer);
+        let file = support::health(&layout);
+        assert_eq!(file["status"], "starting", "the file before its rename");
+        every_member(&document, &file);
+        assert_eq!(document["at_ms"], START);
+        assert_eq!(figures(&document), (0, 0, "quiet".into(), false));
+        let ran = child.kill();
+        assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
+        case.finish();
+    }
+
+    #[test]
+    fn the_handler_answers_the_slots_bytes_with_no_store_call_and_an_empty_slot_503() {
+        let case = Case::new("ep-11-slot");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let calls = served.calls.count();
+        let answer = served.exchange(&get("/v1/health"));
+        assert_eq!(answer, support::UNAVAILABLE, "a slot with no document");
+        let shown = br#"{"v":1,"status":"healthy"}"#;
+        served.shown.show(shown.to_vec());
+        for _ in 0..2 {
+            let answer = served.exchange(&get("/v1/health"));
+            assert_eq!(support::parts(&answer).2, shown, "the slot's bytes");
+        }
+        assert_eq!(served.calls.count(), calls, "no store call");
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_document_holds_every_member_from_the_first_connection_and_moves_with_each_pass_alone() {
+        let case = Case::new("ep-11-health");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let keys = support::keys();
+        let mut stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "up", &stand_in);
+        let first = health(&up, &client);
+        every_member(&first, &support::health(&layout));
+        assert_eq!(first["status"], "healthy");
         assert_eq!(
             first["at_ms"], START,
             "the store's clock at the settled start"
@@ -1044,11 +1487,15 @@ mod ep_11_health_is_the_last_pass {
         support::resume(&layout, &clock);
         let direct = support::client(&keys, false);
         assert!(support::refused(&up.exchange(&direct, &get("/v1/health"))));
+        let unnamed = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        for _ in 0..2 {
+            assert!(support::refused(&up.exchange(&client, unnamed)));
+        }
         up.pass();
         let counted = health(&up, &client);
         assert_eq!(
             counted["gate"],
-            serde_json::json!({"refused_direct": 1, "refused_verified": 0})
+            serde_json::json!({"refused_direct": 1, "refused_verified": 2})
         );
         let answer = up.exchange(&client, &operator("pause", None));
         assert_eq!(status_line(&answer), "HTTP/1.1 200 OK");
@@ -1057,7 +1504,14 @@ mod ep_11_health_is_the_last_pass {
             figures(&health(&up, &client)),
             (5, 0, "paused".into(), true)
         );
-        for id in ["d", "e", "d"] {
+        assert_eq!(
+            up.exchange(&client, &post("/v1/intake", &event("mail", "d", "x"))),
+            ACCEPTED
+        );
+        up.idle();
+        up.send("advance 3");
+        up.idle();
+        for id in ["e", "d"] {
             assert_eq!(
                 up.exchange(&client, &post("/v1/intake", &event("mail", id, "x"))),
                 ACCEPTED
@@ -1074,7 +1528,13 @@ mod ep_11_health_is_the_last_pass {
             unbound.iter().all(|event| event.task.is_none()),
             "unbound: {unbound:?}"
         );
-        up.send("advance 7");
+        let created: Vec<u64> = unbound
+            .iter()
+            .map(|event| event.created_at.as_millis())
+            .collect();
+        assert_eq!(created.len(), 2);
+        assert_ne!(created[0], created[1], "two take-ins at two store times");
+        up.send("advance 4");
         up.pass();
         let behind = health(&up, &client);
         assert_eq!(
@@ -1085,7 +1545,7 @@ mod ep_11_health_is_the_last_pass {
         assert_eq!(
             intake(&behind)["oldest_pending_age_ms"],
             7,
-            "the age by the store's clock"
+            "the age of the oldest by the store's clock"
         );
         assert_eq!(behind["at_ms"], START + 7);
         let answer = up.exchange(&client, &operator("resume", None));
@@ -1110,7 +1570,7 @@ mod ep_11_health_is_the_last_pass {
             restarted["gate"],
             serde_json::json!({"refused_direct": 0, "refused_verified": 0})
         );
-        assert_eq!(again.finish().code(), Some(0));
+        assert_eq!(again.finish().status.code(), Some(0));
         case.finish();
     }
 }
@@ -1120,7 +1580,7 @@ mod sv_30_kills_behind_a_202 {
 
     fn killed_at(point: &str) {
         let case = Case::new(&format!("sv-30-{point}"));
-        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let layout = case.layout();
         let keys = support::keys();
         let mut stand_in = support::StandIn::serving(&keys);
         let client = support::client(&keys, true);
@@ -1129,66 +1589,87 @@ mod sv_30_kills_behind_a_202 {
             event("mail", "one", "first"),
             event("chat", "one", "second"),
         );
-        if point == "appended" {
-            let start = last(&layout);
-            let (address, posting) = (up.address, Arc::clone(&client));
-            let request = post("/v1/intake", &first);
-            let poster =
-                std::thread::spawn(move || support::ended_by(address, &posting, &request).0);
-            up.line("@at appended");
-            let read = spool(&layout)
-                .read(&support::source(), start, 2)
-                .expect("a read");
-            let keys: Vec<&str> = read
-                .arrivals()
-                .iter()
-                .map(|arrival| arrival.key().as_str())
-                .collect();
-            assert_eq!(
-                keys,
-                ["one"],
-                "a second handle reads the delivery ahead of the answer"
-            );
-            assert_eq!(read.arrivals()[0].payload(), first.as_slice());
-            up.kill();
-            let answer = poster.join().expect("the poster ends");
-            assert!(
-                !answer.starts_with(b"HTTP/1.1 202"),
-                "no 202 left the killed child"
-            );
-        } else {
-            assert_eq!(up.exchange(&client, &post("/v1/intake", &first)), ACCEPTED);
-            up.line(&format!("@at {point}"));
-            up.kill();
+        let late = StoreClock::at(START + tod_core::verbs::LEASE_TERM_MS + 1);
+        match point {
+            "appended" => {
+                up.idle();
+                let start = last(&layout);
+                let (address, posting) = (up.address, Arc::clone(&client));
+                let request = post("/v1/intake", &first);
+                let poster =
+                    std::thread::spawn(move || support::ended_by(address, &posting, &request));
+                up.line("@at appended");
+                let read = spool(&layout)
+                    .read(&support::source(), start, 2)
+                    .expect("a read");
+                let keys: Vec<&str> = read
+                    .arrivals()
+                    .iter()
+                    .map(|arrival| arrival.key().as_str())
+                    .collect();
+                assert_eq!(
+                    keys,
+                    ["one"],
+                    "a second handle reads the delivery ahead of the answer"
+                );
+                assert_eq!(read.arrivals()[0].payload(), first.as_slice());
+                up.kill();
+                let (answer, ended) = poster.join().expect("the poster ends");
+                assert!(
+                    answer.is_empty(),
+                    "the client read no answer byte: {answer:?}"
+                );
+                let kind = ended.map(|error| error.kind());
+                let timed = matches!(
+                    kind,
+                    Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                );
+                assert!(!timed, "the exchange ended by the kill: {kind:?}");
+            }
+            "spooled" => {
+                up.idle();
+                assert_eq!(up.exchange(&client, &post("/v1/intake", &first)), ACCEPTED);
+                up.kill();
+                let records = support::open_records(&layout, &late);
+                let stored = support::events(&records);
+                assert!(stored.is_empty(), "the spool alone holds it: {stored:?}");
+            }
+            _ => {
+                assert_eq!(up.exchange(&client, &post("/v1/intake", &first)), ACCEPTED);
+                up.line(&format!("@at {point}"));
+                let held = u64::from(point == "claimed");
+                assert_eq!(health(&up, &client)["leases_held"], held, "{point}");
+                up.kill();
+            }
         }
         stand_in.serve(&keys);
         let mut after = Up::start(case.root(), "late", &stand_in);
         after.idle();
-        let late = StoreClock::at(START + tod_core::verbs::LEASE_TERM_MS + 1);
-        support::ended(&support::open_records(&layout, &late), 1);
+        let events = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
         assert_eq!(
             after.exchange(&client, &post("/v1/intake", &second)),
             ACCEPTED,
             "the repeat"
         );
         after.idle();
-        let records = support::open_records(&layout, &late);
-        support::ended(&records, 1);
-        let event = support::events(&records).remove(0);
+        let again = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
         assert_eq!(
-            event.payload_hash,
-            ContentHash::of(&first),
-            "the first body stands"
+            (again[0].id, again[0].task),
+            (events[0].id, events[0].task),
+            "the first event stands"
         );
-        drop(records);
-        assert_eq!(after.finish().code(), Some(0));
-        let _ = clock;
+        assert_eq!(after.finish().status.code(), Some(0));
         case.finish();
     }
 
     #[test]
     fn a_kill_between_the_append_and_the_answer_leaves_the_delivery_and_one_event_after_a_repeat() {
         killed_at("appended");
+    }
+
+    #[test]
+    fn a_kill_behind_a_202_with_the_delivery_in_the_spool_alone_ends_with_one_event_handled() {
+        killed_at("spooled");
     }
 
     #[test]
@@ -1205,131 +1686,299 @@ mod sv_30_kills_behind_a_202 {
 mod ep_14_no_clear_payload {
     use super::*;
 
-    const MARKER: &str = "marker-5c07e2a1-endpoint-text";
+    const PAYLOAD: &str = "marker-5c07e2a1-endpoint-payload";
+    const TEXT: &str = "marker-77b0c3d4-endpoint-text";
 
-    fn spellings() -> Vec<Vec<u8>> {
-        const DIGITS: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let hex: String = MARKER.bytes().map(|byte| format!("{byte:02x}")).collect();
-        let mut spellings = vec![MARKER.as_bytes().to_vec(), hex.clone().into_bytes()];
-        spellings.push(hex.to_ascii_uppercase().into_bytes());
-        for lead in 0..3 {
-            let led = [&[0_u8; 2][..lead], MARKER.as_bytes()].concat();
-            let (groups, _) = led.as_chunks::<3>();
-            let text: Vec<u8> = groups
-                .iter()
-                .flat_map(|[a, b, c]| {
-                    let word = u32::from_be_bytes([0, *a, *b, *c]);
-                    (0..4).map(move |at| DIGITS[(word >> (18 - 6 * at) & 63) as usize])
-                })
-                .collect();
-            spellings.push(text[4 * lead.min(1)..].to_vec());
+    fn marked(principal: &str, path: &str, body: &[u8]) -> Vec<u8> {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {TEXT}\r\nx-tod-principal: {principal}\r\nX-Note: {TEXT}\r\nContent-Type: {TEXT}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        [head.as_bytes(), body].concat()
+    }
+
+    fn engine_files(layout: &Layout, clock: &StoreClock) -> Vec<PathBuf> {
+        let records = support::open_records(layout, clock);
+        let scope = support::registered(&records);
+        let data = layout.data();
+        let bases = [
+            data.join("records").join(tod_store_sqlite::FILE_NAME),
+            data.join(SPOOL).join(tod_intake_spool::FILE_NAME),
+            data.join("blobs")
+                .join(support::hex(&scope.to_bytes()) + ".db"),
+        ];
+        let ends = ["", "-wal", "-shm", "-journal"];
+        let named = |base: &PathBuf, end: &str| {
+            let mut name = base.clone().into_os_string();
+            name.push(end);
+            PathBuf::from(name)
+        };
+        bases
+            .iter()
+            .flat_map(|base| ends.map(|end| named(base, end)))
+            .collect()
+    }
+
+    fn held(root: &Path, needles: &[Vec<u8>], engine: &[PathBuf]) -> Vec<PathBuf> {
+        let scan =
+            support::scanned_beside(root, needles, |file| engine.iter().any(|kept| kept == file));
+        scan.unwrap_or_else(|refused| panic!("{refused}"))
+    }
+
+    fn everywhere(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
+        support::scanned(root, needles).unwrap_or_else(|refused| panic!("{refused}"))
+    }
+
+    fn streams(ran: &support::Ran, needles: &[Vec<u8>]) {
+        for (name, bytes) in [("stdout", &ran.stdout), ("stderr", &ran.stderr)] {
+            assert!(
+                !support::found(bytes, needles),
+                "{name}: {}",
+                String::from_utf8_lossy(bytes)
+            );
         }
-        spellings
-    }
-
-    fn found(bytes: &[u8], needles: &[Vec<u8>]) -> bool {
-        needles.iter().any(|needle| {
-            bytes
-                .windows(needle.len())
-                .any(|window| window == needle.as_slice())
-        })
-    }
-
-    fn texts(root: &Path, data: &Path) -> Vec<std::path::PathBuf> {
-        let mut files = Vec::new();
-        support::files_under(root, &mut files);
-        let stores = ["records", "blobs", SPOOL].map(|name| data.join(name));
-        files.retain(|file| !stores.iter().any(|store| file.starts_with(store)));
-        files
     }
 
     #[test]
     fn a_marker_in_a_payload_a_refused_body_and_each_header_stands_in_no_answer_output_or_text_file()
      {
         let case = Case::new("ep-14-marker");
-        let layout = case.layout();
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
         let keys = support::keys();
         let stand_in = support::StandIn::serving(&keys);
         let client = support::client(&keys, true);
         let mut up = Up::start(case.root(), "up", &stand_in);
-        let needles = spellings();
-        let marked = |principal: &str, note: &str, path: &str, body: &[u8]| {
-            let head = format!(
-                "POST {path} HTTP/1.1\r\nHost: {MARKER}\r\nx-tod-principal: {principal}\r\nX-Note: {note}\r\nContent-Type: {note}\r\nContent-Length: {}\r\n\r\n",
-                body.len()
-            );
-            [head.as_bytes(), body].concat()
-        };
-        let accepted = event("mail", MARKER, MARKER);
-        let mut answers =
-            vec![up.exchange(&client, &marked(MARKER, MARKER, "/v1/intake", &accepted))];
+        let (payload, text) = (
+            support::spellings(PAYLOAD.as_bytes()),
+            support::spellings(TEXT.as_bytes()),
+        );
+        let all = [payload.clone(), text.clone()].concat();
+        let accepted = event("mail", PAYLOAD, PAYLOAD);
+        let mut answers = vec![up.exchange(&client, &marked(TEXT, "/v1/intake", &accepted))];
         assert_eq!(answers[0], ACCEPTED, "the marked event is admitted");
-        let refused = format!(r#"{{"v":2,"feed":"mail","id":"{MARKER}","body":"{MARKER}"}}"#);
+        let refused = format!(r#"{{"v":2,"feed":"mail","id":"{TEXT}","body":"{TEXT}"}}"#);
         answers.push(up.exchange(
             &client,
-            &marked(PRINCIPAL, MARKER, "/v1/intake", refused.as_bytes()),
+            &marked(PRINCIPAL, "/v1/intake", refused.as_bytes()),
         ));
         assert_eq!(answers[1], REFUSED);
-        let unread = format!(r#"{{"v":"{MARKER}","feed":"mail","id":"{MARKER}"}}"#);
-        let request = marked(PRINCIPAL, MARKER, "/v1/intake", unread.as_bytes());
-        answers.push(up.exchange(&client, &request));
+        let unread = format!(r#"{{"v":"{TEXT}","feed":"mail","id":"{TEXT}"}}"#);
+        answers.push(up.exchange(&client, &marked(PRINCIPAL, "/v1/intake", unread.as_bytes())));
         assert_eq!(answers[2], REFUSED, "the reader refuses the marked v");
-        let command = format!(r#"{{"v":1,"command":"{MARKER}"}}"#);
+        let command = format!(r#"{{"v":1,"command":"{TEXT}"}}"#);
         answers.push(up.exchange(
             &client,
-            &marked(PRINCIPAL, MARKER, "/v1/operator", command.as_bytes()),
+            &marked(PRINCIPAL, "/v1/operator", command.as_bytes()),
         ));
         assert_eq!(answers[3], REFUSED);
         up.idle();
         answers.push(up.exchange(&client, &get("/v1/health")));
-        answers.push(up.exchange(&client, &get("/v1/reports")));
+        let reports = up.exchange(&client, &get("/v1/reports"));
+        assert_eq!(support::parts(&reports).2, br#"{"v":1,"reports":[]}"#);
+        answers.push(reports);
+        let sink = layout.data().join(SINK);
+        let file = tod_destination_file::FileDestination::open(&sink).expect("the sink");
+        let (operation, report) = super::ep_13_reports_complete_lines::report();
+        tod_core::ports::destination::Destination::deliver(&file, &operation, &report)
+            .expect("one line");
+        drop(file);
+        let line = std::fs::read(&sink).expect("the sink");
+        let reports = up.exchange(&client, &get("/v1/reports"));
+        let expected = [
+            &br#"{"v":1,"reports":["#[..],
+            &line[..line.len() - 1],
+            b"]}",
+        ]
+        .concat();
+        assert_eq!(
+            support::parts(&reports).2,
+            expected,
+            "the entry's sink line"
+        );
+        answers.push(reports);
         answers.push(up.exchange(&client, &operator("status", None)));
         for answer in &answers {
-            assert!(
-                !found(answer, &needles),
-                "{:?}",
-                String::from_utf8_lossy(answer)
-            );
+            let shown = String::from_utf8_lossy(answer);
+            assert!(!support::found(answer, &all), "{shown}");
         }
-        let records = support::open_records(&layout, &StoreClock::at(START));
-        support::ended(&records, 1);
-        drop(records);
-        let output = Arc::clone(&up.output);
-        assert_eq!(up.finish().code(), Some(0));
-        let output = output
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        assert!(output.len() > 20, "the child's output: {output:?}");
+        support::ended(&support::open_records(&layout, &clock), 1);
+        let ran = up.finish();
+        assert_eq!(ran.status.code(), Some(0));
         assert!(
-            !found(&output, &needles),
-            "{}",
-            String::from_utf8_lossy(&output)
+            ran.stdout.len() > 20,
+            "the child's output: {:?}",
+            ran.stdout
         );
-        let held: Vec<_> = texts(case.root(), layout.data())
-            .into_iter()
-            .filter(|file| {
-                found(
-                    &std::fs::read(file).expect("a file under the root"),
-                    &needles,
-                )
-            })
-            .collect();
-        assert_eq!(held, Vec::<std::path::PathBuf>::new());
-        let control = layout.tod().join("control.txt");
-        std::fs::write(&control, MARKER).expect("the control");
-        let held: Vec<_> = texts(case.root(), layout.data())
-            .into_iter()
-            .filter(|file| {
-                found(
-                    &std::fs::read(file).expect("a file under the root"),
-                    &needles,
-                )
-            })
-            .collect();
-        assert_eq!(held, std::slice::from_ref(&control), "the control is found");
+        streams(&ran, &all);
+        let engine = engine_files(&layout, &clock);
+        assert_eq!(
+            everywhere(case.root(), &text),
+            Vec::<PathBuf>::new(),
+            "headers and refusals"
+        );
+        assert_eq!(
+            held(case.root(), &payload, &engine),
+            Vec::<PathBuf>::new(),
+            "payloads"
+        );
+        let control = layout.data().join("records").join("control.txt");
+        std::fs::write(&control, PAYLOAD).expect("the control");
+        let found = held(case.root(), &payload, &engine);
+        assert_eq!(
+            found,
+            std::slice::from_ref(&control),
+            "the control is found"
+        );
         std::fs::remove_file(&control).expect("the control goes");
+        case.finish();
+    }
+
+    #[test]
+    fn a_marked_post_that_kills_the_producer_holds_the_marker_in_no_output_and_ends_the_host() {
+        let case = Case::new("ep-14-unavailable");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "spooled", &stand_in);
+        up.idle();
+        let all = [
+            support::spellings(PAYLOAD.as_bytes()),
+            support::spellings(TEXT.as_bytes()),
+        ]
+        .concat();
+        let connection = orphan(&layout);
+        let accepted = event("mail", PAYLOAD, PAYLOAD);
+        let answer = up.exchange(&client, &marked(TEXT, "/v1/intake", &accepted));
+        assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        up.send("pass");
+        let ran = up.finish();
+        assert_eq!(
+            ran.status.code(),
+            Some(1),
+            "the dead producer ends the host"
+        );
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        streams(&ran, &all);
+        assert_eq!(everywhere(case.root(), &all), Vec::<PathBuf>::new());
+        let records = support::open_records(&layout, &clock);
+        assert!(support::events(&records).is_empty(), "nothing taken in");
+        drop(records);
+        case.finish();
+    }
+}
+
+fn orphan(layout: &Layout) -> rusqlite::Connection {
+    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection =
+        rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case");
+    connection
+        .execute(
+            "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+             VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+            [support::source().as_str().as_bytes()],
+        )
+        .expect("a delivery with no source row");
+    connection
+}
+
+mod figures_of_a_pass {
+    use super::*;
+    use tod::serve::health::Figures;
+    use tod::serve::run::Stepper;
+    use tod::serve::wire;
+    use tod_core::records::{Budget, Cost, Scope};
+
+    fn figures(wired: &Wired) -> Figures {
+        let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let ports = wire::service_ports(&wired.opened, &wired.fixed, clock, entropy);
+        let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default())
+    }
+
+    #[test]
+    fn a_failed_read_of_the_stores_pause_reads_null_paused_and_an_unreadable_state() {
+        let case = Case::new("figures-pause");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        let planted = Transaction::new().put(Record::Scope(row), Expect::Absent);
+        wired
+            .opened
+            .records
+            .commit(planted)
+            .expect("the planted row");
+        let read = figures(&wired);
+        assert_eq!(read.paused, None, "the pause did not read");
+        assert_eq!(read.state, "unreadable");
+        assert_eq!((read.at_ms, read.accepted), (Some(START), Some(0)));
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_spool_reads_null_accepted_and_an_unreadable_state() {
+        let case = Case::new("figures-spool");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let connection = orphan(&wired.layout);
+        let read = figures(&wired);
+        assert_eq!(read.accepted, None, "the spool did not read");
+        assert_eq!(read.state, "unreadable");
+        assert_eq!((read.paused, read.pending), (Some(false), Some(0)));
+        drop(connection);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_pause_on_the_intake_scope_reads_paused_beside_an_unpaused_store() {
+        let case = Case::new("figures-scope");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let records = &wired.opened.records;
+        let id = support::registered(&**records);
+        let row = records
+            .get(&Key::Scope(id))
+            .expect("a read")
+            .expect("the scope");
+        let version = row.version();
+        let Record::Scope(mut scope) = row.into_record() else {
+            panic!("the registered scope");
+        };
+        scope.paused_at = Some(Timestamp::from_millis(START));
+        let paused = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        records.commit(paused).expect("the scope's pause");
+        let read = figures(&wired);
+        assert_eq!(read.paused, Some(false), "the store's own pause");
+        assert_eq!(read.state, "paused", "the source's chain holds a pause");
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn accepted_counts_the_appends_of_a_spool_made_in_the_last_millisecond_under_2_43() {
+        let case = Case::new("figures-ceiling");
+        let clock = StoreClock::at((1 << 43) - 1);
+        let wired = support::wired(&case, &clock);
+        assert_eq!(figures(&wired).accepted, Some(0), "a fresh spool");
+        let appended = wired
+            .producer
+            .append(&support::source(), &support::arrival("a"));
+        appended.expect("one append");
+        assert_eq!(figures(&wired).accepted, Some(1), "one append");
+        drop(wired);
+        clock.advance(10);
+        let wired = support::wired(&case, &clock);
+        assert_eq!(figures(&wired).accepted, Some(1), "after a reopen");
+        drop(wired);
         case.finish();
     }
 }

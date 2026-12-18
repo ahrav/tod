@@ -7,8 +7,9 @@ the platform's. A caller reads a body on 200 and 202 alone, and such an answer c
 `Content-Type: application/json`; every answer carries `Content-Length` and `Connection: close`. Under `v` 1 the
 service may add a member to any answer and a value to `status`, `reason` and a source's `state`, and a reader
 ignores a member it does not know. Each handler reads an admitted body to the length its head declares before it
-answers, so a client that is still sending reads the endpoint's answer; the gate bounds that length by the
-action's bound.
+answers, so a client that is still sending ahead of the body's deadline reads the endpoint's answer; the gate
+bounds that length by the action's bound. A body still unread at the listener's body deadline closes the
+connection with no answer, which the sender's rule reads as a closed connection.
 
 - `POST /v1/intake` takes one event in the sender's form `{"v":1,"feed","port","source","id","at","body"}`. The
   handler judges the whole body as one JSON object in UTF-8 before it judges a member, and reads three members:
@@ -21,25 +22,31 @@ action's bound.
   append that fails signals the wake too, so the loop's fault check reads a dead producer handle behind it.
 - 202 says that the delivery is durable in the spool and will be handed to the kernel; it does not say that
   the event is new, bound or run. 400 with 0 bytes says that this body will never be taken and nothing was
-  appended; an empty body and a body that does not read to its declared length read 400. 503 with 0 bytes is
-  one class, total over the spool's error kinds, a kind that the core adds later among them: nothing was
-  stored, or the append's outcome is unknown and the delivery may stand. The handler never appends a second
+  appended; an empty body reads 400. 503 with 0 bytes is one class, total over the spool's error kinds, a kind
+  that the core adds later among them: nothing was stored, or the append's outcome is unknown and the delivery
+  may stand. A body that ends before its declared length, ahead of the body's deadline, reads 503 with 0 bytes
+  and nothing appended, so the sender keeps the event and sends it again. The handler never appends a second
   time itself.
 - `POST /v1/operator` takes a closed request: `{"v":1,"command":"status"|"pause"|"resume"}` or
-  `{"v":1,"command":"cancel","task":"<32 hex>"}`. Any other member, a repeated member, another `v`, `task`
-  beside another command or `task` absent beside `cancel` reads 400 with 0 bytes and makes no store call. The
+  `{"v":1,"command":"cancel","task":"<32 hex>"}`, where `command` is a JSON string. Any other member, a repeated
+  member, another `v`, a `command` of another JSON type, `task` beside another command or `task` absent beside
+  `cancel` reads 400 with 0 bytes and makes no store call, and a body that ends before its declared length reads
+  503 with 0 bytes and runs no command. The
   handler holds the command in a type with exactly the four operator commands and hands the binary's parser
   the words of that value with the root, so a form that the parser answers usage for reads 400, and a word that
   a later pull request adds to the parser is no route. The runner runs on the service's record store and blob
-  store, whose clock is the store's clock. The answer is 200 with `{"v":1,"exit":N,"out":[...],"err":[...]}`,
+  store, whose clock is the store's clock, beside the in-memory stand-ins of `operator::ports`, which the
+  handler builds once. The answer is 200 with `{"v":1,"exit":N,"out":[...],"err":[...]}`,
   written after the runner returned: 200 says that the command ran, `exit` (0 or 1) whether it succeeded, and
   the lines are the binary's lines for the same command on the same stores.
 - `GET /v1/health` answers 200 with the document that the loop built last, as
   `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md` states.
 - `GET /v1/reports` answers 200 with `{"v":1,"reports":[...]}`: every complete line of the sink in file order,
   each the line's own JSON object put into the list byte for byte, a partial last line left out; a later answer
-  has every earlier one as its prefix. The handler opens the sink by its path at each request, and a sink that
-  does not read answers 503 with 0 bytes. In the service's first form a line is the file destination's line,
+  has every earlier one as its prefix. The handler opens the sink by its path at each request, with the flag
+  that makes an open of a named pipe return at once, and reads it where the path and the opened descriptor name
+  one regular file; a sink that does not read so answers 503 with 0 bytes. In the service's first form a line
+  is the file destination's line,
   with the keys `key`, `destination`, `payload`, `payload_hash` and `receipt`, and a reader ignores a key it
   does not know. No run of this increment requests an effect, so a deployed service's list is empty.
 
@@ -61,13 +68,17 @@ answers #53's open question on who may name a task for this increment: no caller
 
 - A sender keeps its own record of 202s: each accepted request, a repeat included, takes one of the source's
   1,048,576 positions in a spool, after which the intake reads 503 until the spool is replaced.
-- A `resume` that commits behind a newer `pause` lifts it, since the host keeps no replay state; a caller that
-  needs a pause to hold confirms it by a read.
+- A 202's durability holds across a kill of the service's process while the host's operating system and file
+  system keep running, and a restart on the same root takes the delivery in. The increment claims nothing for
+  a power cut, as `216-the-limits-of-the-service-and-its-loop.md` states.
+- A `resume` that commits behind a newer `pause` lifts it, and a `pause` sent again after a lost answer that
+  commits behind a newer `resume` pauses the store again and records a further pause alert, since the host keeps
+  no replay state; a caller that needs a pause or a resume to hold confirms it by a read.
 - A sender sends no body over the bound: the host refuses one unread, and that refusal can reach the front as a
   reset.
 - The operator's runner shares the loop's record store and blob store handles, so a command waits behind a call
-  of the loop on the same handle, and a fault that a command meets on a handle ends the host as the loop's own
-  fault does.
+  of the loop on the same handle and the loop waits behind a command's call, one store call at a time, and a
+  fault that a command meets on a handle ends the host as the loop's own fault does.
 
 ## The texts this ends
 

@@ -4768,36 +4768,9 @@ mod ep_14_no_request_text_and_no_key {
     use rustls::pki_types::pem::PemObject;
 
     use super::*;
+    use support::{base64, found, hex, scanned, spellings};
 
     const MARKER: &str = "marker-3a9d61f0-request-text";
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
-    fn base64(bytes: &[u8]) -> String {
-        const DIGITS: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let digit = |word: u32, at: u32| char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize]);
-        let (groups, _) = bytes.as_chunks::<3>();
-        let words = groups
-            .iter()
-            .map(|[a, b, c]| u32::from_be_bytes([0, *a, *b, *c]));
-        words
-            .flat_map(|word| (0..4).map(move |at| digit(word, at)))
-            .collect()
-    }
-
-    fn spellings(marker: &[u8]) -> Vec<Vec<u8>> {
-        let mut spellings = vec![marker.to_vec(), hex(marker).into_bytes()];
-        spellings.push(hex(marker).to_ascii_uppercase().into_bytes());
-        for lead in 0..3 {
-            let led = [&[0_u8; 2][..lead], marker].concat();
-            let text = base64(&led[..led.len() / 3 * 3]);
-            spellings.push(text.as_bytes()[4 * lead.min(1)..].to_vec());
-        }
-        spellings
-    }
 
     fn needles(key_pem: &str) -> Vec<Vec<u8>> {
         let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("the key");
@@ -4815,17 +4788,6 @@ mod ep_14_no_request_text_and_no_key {
         needles
     }
 
-    fn found(bytes: &[u8], needles: &[Vec<u8>]) -> bool {
-        needles.iter().any(|needle| {
-            bytes
-                .windows(needle.len())
-                .any(|window| window == needle.as_slice())
-        })
-    }
-
-    /// The scan accepts files up to `SCANNED` bytes and reads one extra byte to detect an oversized file.
-    const SCANNED: u64 = 16 * 1024 * 1024;
-
     fn leaking_stream(output: &support::Ran, searched: &[Vec<u8>]) -> Option<&'static str> {
         [("stdout", &output.stdout), ("stderr", &output.stderr)]
             .into_iter()
@@ -4841,61 +4803,6 @@ mod ep_14_no_request_text_and_no_key {
         assert!(ran.status.success());
         let searched = [b"\xff\0\r\n".to_vec()];
         assert_eq!(leaking_stream(&ran, &searched), Some("stdout"));
-    }
-
-    fn kind(kind: std::fs::FileType) -> &'static str {
-        use std::os::unix::fs::FileTypeExt;
-        if kind.is_symlink() {
-            "a link"
-        } else if kind.is_fifo() {
-            "a FIFO"
-        } else if kind.is_socket() {
-            "a socket"
-        } else if kind.is_block_device() || kind.is_char_device() {
-            "a device"
-        } else {
-            "an entry of another kind"
-        }
-    }
-
-    /// `scanned` returns the files that `support::files_under` lists under `root` and that hold a needle.
-    ///
-    /// # Errors
-    ///
-    /// `scanned` returns the path and the kind of a listed entry that `symlink_metadata` reports as other than a
-    /// regular file, the path of a file whose open handle differs in device or inode from the listed entry, and
-    /// the path of a file longer than `SCANNED`.
-    fn scanned(root: &Path, needles: &[Vec<u8>]) -> Result<Vec<std::path::PathBuf>, String> {
-        use std::os::unix::fs::MetadataExt;
-        let mut files = Vec::new();
-        support::files_under(root, &mut files);
-        let mut held = Vec::new();
-        for file in files {
-            let (at, listed) = (
-                file.display(),
-                std::fs::symlink_metadata(&file).expect("an entry under the root"),
-            );
-            if !listed.is_file() {
-                let kind = kind(listed.file_type());
-                return Err(format!(
-                    "{at}: {kind}, where the scan reads regular files alone"
-                ));
-            }
-            let opened = std::fs::File::open(&file).expect("a file under the root");
-            let read = opened.metadata().expect("the open file");
-            if (read.dev(), read.ino()) != (listed.dev(), listed.ino()) {
-                return Err(format!("{at}: another file than the listed one opened"));
-            }
-            let mut bytes = Vec::new();
-            let taken = opened.take(SCANNED + 1).read_to_end(&mut bytes);
-            if taken.expect("a file under the root") as u64 > SCANNED {
-                return Err(format!("{at}: longer than the scan's {SCANNED} bytes"));
-            }
-            if found(&bytes, needles) {
-                held.push(file);
-            }
-        }
-        Ok(held)
     }
 
     fn files_holding(root: &Path, needles: &[Vec<u8>]) -> Vec<std::path::PathBuf> {

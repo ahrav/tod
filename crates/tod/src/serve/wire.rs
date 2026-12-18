@@ -174,6 +174,9 @@ fn open(
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
+    let directory = std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
+    directory.try_lock_shared().map_err(|_| Reason::Spool)?;
+    drop(directory);
     let producer = IntakeSpool::open(&layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
     registered(&opened)?;
     Ok((opened, entropy, producer))

@@ -33,7 +33,7 @@ use self::{
     endpoints::Endpoints,
     health::{HealthFile, Reason, Shown, Status},
     layout::SINK,
-    run::{Board, Faults, Stepper},
+    run::{Board, Faults, GateCounts, Stepper},
 };
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
@@ -164,14 +164,17 @@ pub fn entry(
         Status::Unhealthy(Reason::Gate)
     };
     let refusals = wired.listener.refusals();
-    let board = Board {
+    let mut board = Board {
         shown: Shown::default(),
         spool: wired.opened.spool.clone(),
         refused: Box::new(move || {
             let read = refusals.read();
-            [read.direct, read.verified]
+            GateCounts {
+                direct: read.direct,
+                verified: read.verified,
+            }
         }),
-        status: settled,
+        status: Status::Starting,
     };
     board.post(&stepper, &health);
     let handler = endpoints::handler(Endpoints {
@@ -194,6 +197,8 @@ pub fn entry(
     if health.write(settled).is_err() {
         return 1;
     }
+    board.status = settled;
+    board.post(&stepper, &health);
     let receipt = announcer.release();
     let status = run::run(
         stepper,

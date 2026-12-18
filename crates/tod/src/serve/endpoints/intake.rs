@@ -10,9 +10,6 @@ use super::{Endpoints, read, refused, unavailable};
 use crate::serve::setup::source;
 use crate::serve::stop::Stop;
 
-/// The `feed.` prefix uses five bytes of the `EventKind::MAX_LEN` budget.
-pub const FEED_BYTES: usize = EventKind::MAX_LEN - KIND_PREFIX.len();
-
 const KIND_PREFIX: &str = "feed.";
 
 #[derive(Deserialize)]
@@ -22,18 +19,19 @@ struct Event {
     id: String,
 }
 
-pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read) -> Answer {
-    let Some(bytes) = read(admission, body) else {
-        return refused();
+pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read) -> Answer {
+    let bytes = match read(admission, body) {
+        Ok(bytes) => bytes,
+        Err(answer) => return answer,
     };
     let Some(arrival) = arrival(bytes) else {
         return refused();
     };
-    if let Err(error) = endpoints.producer.append(&source(), &arrival) {
-        (endpoints.wake)();
+    let appended = endpoints.producer.append(&source(), &arrival);
+    (endpoints.wake)();
+    if let Err(error) = appended {
         return unappended(error.kind());
     }
-    (endpoints.wake)();
     (endpoints.stops)(Stop::Appended);
     Answer {
         code: Code::Accepted,

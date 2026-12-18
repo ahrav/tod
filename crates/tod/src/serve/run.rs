@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::record_store::{PageLimit, RecordStore};
+use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::Timestamp;
+use tod_core::records::{Key, Timestamp};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
     Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
@@ -96,20 +96,23 @@ impl Stepper {
         u8::from(!self.seeking)
     }
 
-    /// `figures` reads the store clock, store pause, `intake` health, and remaining `intake` spool positions in
-    /// that order. Optional fields are `None` if a read they require fails.
+    /// `at_ms` timestamps the start of collection; the pause, health, and spool reads follow. A field reads `None`
+    /// where a read it needs fails, and `state` reads `unreadable` where any of these reads fails. `state`
+    /// combines `health.state` with the pause status of the store and the intake cursor's scope.
     #[must_use]
-    pub fn figures(&self, spool: &IntakeSpool, refused: [u64; 2]) -> Figures {
+    pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
         let at = self.store.now().ok().map(Timestamp::as_millis);
         let paused = self.reader.store_scope_row().ok();
         let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
+        let chain = paused.zip(self.source_paused());
+        let chain = chain.map(|(store, source)| store || source);
         let health = self.reader.intake_health(&source()).ok();
-        let state = health
-            .as_ref()
-            .zip(paused)
-            .and_then(|(health, paused)| SourceState::of(health.state, paused))
-            .unwrap_or(SourceState::Unreadable);
-        let left = spool.left(&source()).ok();
+        let accepted = accepted(spool);
+        let state = match (&health, chain, at, accepted) {
+            (Some(health), Some(paused), Some(_), Some(_)) => SourceState::of(health.state, paused),
+            _ => None,
+        };
+        let state = state.unwrap_or(SourceState::Unreadable);
         let oldest = health.as_ref().and_then(|health| health.oldest_pending_at);
         let age = at
             .zip(oldest)
@@ -120,20 +123,48 @@ impl Stepper {
             paused,
             leases_held: self.leases_held(),
             state: state.as_str(),
-            accepted: left.map(|left| POSITIONS.saturating_sub(left)),
+            accepted,
             pending,
             oldest_pending_age_ms: age,
-            refused_direct: refused[0],
-            refused_verified: refused[1],
+            refused_direct: refused.direct,
+            refused_verified: refused.verified,
         }
     }
+
+    fn source_paused(&self) -> Option<bool> {
+        let cursor = self.store.get(&Key::SourceCursor(source())).ok()??;
+        let Record::SourceCursor(cursor) = cursor.into_record() else {
+            return None;
+        };
+        let scope = self.store.get(&Key::Scope(cursor.scope)).ok()??;
+        match scope.into_record() {
+            Record::Scope(scope) if scope.id == cursor.scope => Some(scope.paused_at.is_some()),
+            _ => None,
+        }
+    }
+}
+
+/// At a multiple of `POSITIONS`, `spool.left` distinguishes a full count (`POSITIONS` when `left == 0`) from an
+/// empty count (`0` otherwise).
+fn accepted(spool: &IntakeSpool) -> Option<u64> {
+    let count = spool.last(&source()).ok()?.get() % POSITIONS;
+    if count != 0 {
+        return Some(count);
+    }
+    let left = spool.left(&source()).ok()?;
+    Some(if left == 0 { POSITIONS } else { 0 })
 }
 
 /// The count of positions of one source in one spool.
 const POSITIONS: u64 = 1 << 20;
 
-/// The gate's two counts of refusals, on a direct and on a verified connection, in that order.
-pub type Refused = Box<dyn Fn() -> [u64; 2] + Send>;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateCounts {
+    pub direct: u64,
+    pub verified: u64,
+}
+
+pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {

@@ -87,6 +87,7 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
     }
 }
 
+/// `ports` supplies `run` with the operator command's open record and blob stores.
 #[must_use]
 pub fn ports(records: Arc<dyn RecordStore>, blobs: Arc<dyn BlobStore>) -> Ports {
     let compute = Arc::new(InMemoryCompute::default());

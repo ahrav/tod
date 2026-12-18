@@ -1,15 +1,16 @@
 use std::ffi::OsString;
 use std::io::Read;
+use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
+use tod_core::ports::wiring::Ports;
 use tod_listener_https::{Admission, Answer, Code};
 
-use super::{Endpoints, read, refused};
+use super::{read, refused};
 use crate::{cli, operator};
 
-/// `Word` restricts the command name the endpoint passes to `cli::parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", variant_identifier)]
 pub enum Word {
     Status,
     Pause,
@@ -51,16 +52,24 @@ struct Ran {
 }
 
 /// `answer` returns HTTP 200 for every runner exit status; `exit` carries the command result.
-pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read) -> Answer {
-    let Some(words) = read(admission, body).and_then(|bytes| words(&bytes, endpoints)) else {
+pub(crate) fn answer(
+    root: &Path,
+    ports: &Ports,
+    admission: &Admission,
+    body: &mut dyn Read,
+) -> Answer {
+    let bytes = match read(admission, body) {
+        Ok(bytes) => bytes,
+        Err(answer) => return answer,
+    };
+    let Some(words) = words(&bytes, root) else {
         return refused();
     };
     let Ok(command) = cli::parse(words) else {
         return refused();
     };
-    let ports = operator::ports(endpoints.records.clone(), endpoints.blobs.clone());
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let exit = operator::run(&command, &ports, &mut out, &mut err);
+    let exit = operator::run(&command, ports, &mut out, &mut err);
     let lines = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         text.lines().map(str::to_owned).collect()
@@ -78,7 +87,7 @@ pub fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read)
 }
 
 /// `words` returns `None` for a body outside the closed request: `v` 1, `command`, and `task` for `cancel` alone.
-fn words(bytes: &[u8], endpoints: &Endpoints) -> Option<Vec<OsString>> {
+fn words(bytes: &[u8], root: &Path) -> Option<Vec<OsString>> {
     let request: Request = super::object(bytes)?;
     let task = match (request.v, request.command, request.task) {
         (1, Word::Cancel, Some(task)) => Some(task),
@@ -86,7 +95,7 @@ fn words(bytes: &[u8], endpoints: &Endpoints) -> Option<Vec<OsString>> {
         _ => return None,
     };
     let word = OsString::from(request.command.as_str());
-    let root = endpoints.root.clone().into_os_string();
+    let root = root.as_os_str().to_owned();
     Some(
         [word, root]
             .into_iter()

@@ -28,20 +28,23 @@ pub struct Endpoints {
     pub sink: PathBuf,
 }
 
+/// Operator requests handled by the same `Handler` share one set of ports.
 pub fn handler(endpoints: Endpoints) -> Handler {
+    let ports = crate::operator::ports(endpoints.records.clone(), endpoints.blobs.clone());
     Box::new(move |admission, body| match admission.action() {
         Action::Intake => intake::answer(&endpoints, admission, body),
-        Action::Operator => operator::answer(&endpoints, admission, body),
+        Action::Operator => operator::answer(&endpoints.root, &ports, admission, body),
         Action::Health => health::answer(&endpoints.shown),
         Action::Reports => reports::answer(&endpoints.sink),
     })
 }
 
-fn read(admission: &Admission, body: &mut dyn Read) -> Option<Vec<u8>> {
-    let length = usize::try_from(admission.length()).ok()?;
+/// `read` returns `Err(unavailable())` if the body ends before its declared length.
+fn read(admission: &Admission, body: &mut dyn Read) -> Result<Vec<u8>, Answer> {
+    let length = usize::try_from(admission.length()).map_err(|_| unavailable())?;
     let mut bytes = vec![0; length];
-    body.read_exact(&mut bytes).ok()?;
-    Some(bytes)
+    body.read_exact(&mut bytes).map_err(|_| unavailable())?;
+    Ok(bytes)
 }
 
 fn object<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {

@@ -10323,30 +10323,39 @@ fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the reading thread's entry");
     let stat = Path::new("/proc").join(task).join("stat");
-    loop {
+    let guard = std::time::Instant::now() + Duration::from_secs(10);
+    let observed = loop {
         if read.is_finished() {
-            break;
+            break Ok(());
         }
-        let text = std::fs::read_to_string(&stat).unwrap_or_default();
-        let state = text.rsplit_once(") ").map(|(_, rest)| rest.as_bytes()[0]);
-        if state == Some(b'S') {
-            break;
+        let state = std::fs::read_to_string(&stat).map(|text| {
+            let rest = text.rsplit_once(") ").map(|(_, rest)| rest.to_owned());
+            rest.and_then(|rest| rest.bytes().next())
+        });
+        match state {
+            Ok(Some(b'S')) => break Ok(()),
+            Ok(Some(_)) => {}
+            Ok(None) => break Err(format!("a stat line with no state: {}", stat.display())),
+            Err(error) if !read.is_finished() => break Err(format!("the stat read: {error}")),
+            Err(_) => {}
+        }
+        if std::time::Instant::now() >= guard {
+            break Err("the reading thread never slept within the hang guard".to_owned());
         }
         std::thread::yield_now();
-    }
+    };
     let ahead = read.is_finished();
     release.send(()).expect("the call goes on");
     let answer = call.join().expect("the call returns");
+    let dead = read.join().expect("the read returns");
+    observed.expect("the case observes the reading thread");
     assert_eq!(
         answer.map_err(|error| error.kind()),
         Err(PortErrorKind::OutcomeUnknown),
         "the refused commit closes the handle"
     );
     assert!(!ahead, "is_dead answered while the call held the handle");
-    assert!(
-        read.join().expect("the read returns"),
-        "is_dead reads the call's end"
-    );
+    assert!(dead, "is_dead reads the call's end");
     drop(handle);
     case.remove();
 }
