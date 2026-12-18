@@ -176,9 +176,21 @@ struct Gate {
     refused_verified: u64,
 }
 
-impl HealthFile {
+/// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
+pub struct HealthDocument(Vec<u8>);
+
+impl HealthDocument {
     #[must_use]
-    pub fn document(&self, status: Status, figures: &Figures) -> Vec<u8> {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl HealthFile {
+    /// The document reports `starting` when `self.last` is `None`. Only `Status::Unhealthy` supplies a reason.
+    #[must_use]
+    pub fn document(&self, figures: &Figures) -> HealthDocument {
+        let status = self.last.unwrap_or(Status::Starting);
         let reason = match status {
             Status::Unhealthy(reason) => Some(reason.word()),
             Status::Starting | Status::Healthy => None,
@@ -206,16 +218,21 @@ impl HealthFile {
                 refused_verified: figures.refused_verified,
             },
         };
-        serde_json::to_vec(&document).expect("the document's members encode")
+        HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Shown(Arc<std::sync::Mutex<Arc<[u8]>>>);
 
 impl Shown {
-    pub fn show(&self, bytes: Vec<u8>) {
-        *self.slot() = Arc::from(bytes);
+    #[must_use]
+    pub fn new(first: HealthDocument) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Arc::from(first.0))))
+    }
+
+    pub fn show(&self, document: HealthDocument) {
+        *self.slot() = Arc::from(document.0);
     }
 
     #[must_use]

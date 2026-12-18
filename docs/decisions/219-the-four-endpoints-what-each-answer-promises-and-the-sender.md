@@ -7,9 +7,11 @@ the platform's. A caller reads a body on 200 and 202 alone, and such an answer c
 `Content-Type: application/json`; every answer carries `Content-Length` and `Connection: close`. Under `v` 1 the
 service may add a member to any answer and a value to `status`, `reason` and a source's `state`, and a reader
 ignores a member it does not know. Each handler reads an admitted body to the length its head declares before it
-answers, so a client that is still sending ahead of the body's deadline reads the endpoint's answer; the gate
-bounds that length by the action's bound. A body still unread at the listener's body deadline closes the
-connection with no answer, which the sender's rule reads as a closed connection.
+selects its answer, so a client that is still sending ahead of the body's deadline is not cut off by an unread
+body; the gate bounds that length by the action's bound. The statuses below are the answers the handlers select.
+The listener writes the selected answer within its answer deadline: a body still unread at the body's deadline,
+an answer that misses its deadline or a connection that ends closes with no answer, which the sender's rule reads
+as a closed connection. A missing answer says nothing on whether the append or the command ran.
 
 - `POST /v1/intake` takes one event in the sender's form `{"v":1,"feed","port","source","id","at","body"}`. The
   handler judges the whole body as one JSON object in UTF-8 before it judges a member, and reads three members:
@@ -35,17 +37,21 @@ connection with no answer, which the sender's rule reads as a closed connection.
   handler holds the command in a type with exactly the four operator commands and hands the binary's parser
   the words of that value with the root, so a form that the parser answers usage for reads 400, and a word that
   a later pull request adds to the parser is no route. The runner runs on the service's record store and blob
-  store, whose clock is the store's clock, beside the in-memory stand-ins of `operator::ports`, which the
-  handler builds once. The answer is 200 with `{"v":1,"exit":N,"out":[...],"err":[...]}`,
+  store, whose clock is the store's clock, through the service's own ports, the loop's handles that the shadow
+  case's closed set holds. The answer is 200 with `{"v":1,"exit":N,"out":[...],"err":[...]}`,
   written after the runner returned: 200 says that the command ran, `exit` (0 or 1) whether it succeeded, and
   the lines are the binary's lines for the same command on the same stores.
 - `GET /v1/health` answers 200 with the document that the loop built last, as
   `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md` states.
 - `GET /v1/reports` answers 200 with `{"v":1,"reports":[...]}`: every complete line of the sink in file order,
   each the line's own JSON object put into the list byte for byte, a partial last line left out; a later answer
-  has every earlier one as its prefix. The handler opens the sink by its path at each request, with the flag
-  that makes an open of a named pipe return at once, and reads it where the path and the opened descriptor name
-  one regular file; a sink that does not read so answers 503 with 0 bytes. In the service's first form a line
+  has every earlier one as its prefix. The entry records the device and inode of the private regular file at
+  the sink's path once the start has admitted it. The handler looks the path up at each request and opens it
+  with the flags that make an open of a named pipe return at once and refuse a link as the last component,
+  on Linux on aarch64, arm, x86, x86_64 and riscv64, whose flag values the package knows; it reads the file
+  where the path and the opened descriptor both name that recorded file, private to the run's user with one
+  link. A sink that does not read so, a target whose flag values the package does not know, or a sink whose
+  bytes or answer cannot be reserved answers 503 with 0 bytes. In the service's first form a line
   is the file destination's line,
   with the keys `key`, `destination`, `payload`, `payload_hash` and `receipt`, and a reader ignores a key it
   does not know. No run of this increment requests an effect, so a deployed service's list is empty.
@@ -67,13 +73,17 @@ answers #53's open question on who may name a task for this increment: no caller
 ## The limits
 
 - A sender keeps its own record of 202s: each accepted request, a repeat included, takes one of the source's
-  1,048,576 positions in a spool, after which the intake reads 503 until the spool is replaced.
+  positions in a spool, 1,048,576 in a spool, 1,048,575 in a spool created in the last millisecond under 2^43,
+  after which the intake reads 503 until the spool is replaced under the conditions of
+  `162-replace-a-spool-through-one-checked-call-on-its-handle.md`.
 - A 202's durability holds across a kill of the service's process while the host's operating system and file
   system keep running, and a restart on the same root takes the delivery in. The increment claims nothing for
   a power cut, as `216-the-limits-of-the-service-and-its-loop.md` states.
 - A `resume` that commits behind a newer `pause` lifts it, and a `pause` sent again after a lost answer that
   commits behind a newer `resume` pauses the store again and records a further pause alert, since the host keeps
-  no replay state; a caller that needs a pause or a resume to hold confirms it by a read.
+  no replay state; a caller that needs a pause or a resume to hold confirms it by the operator's `status`
+  command, through `/v1/operator` or the binary, whose header line's `paused` names the store's pause at the
+  moment of its read, and which can record alerts. `/v1/health` answers the loop's last pass and can lag a committed pause or resume.
 - A sender sends no body over the bound: the host refuses one unread, and that refusal can reach the front as a
   reset.
 - The operator's runner shares the loop's record store and blob store handles, so a command waits behind a call

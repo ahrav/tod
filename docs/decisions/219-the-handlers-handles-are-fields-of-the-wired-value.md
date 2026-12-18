@@ -5,9 +5,8 @@ Each adapter handle that a handler uses is a field of the wired value or one of 
 opens a handle of its own, so R12's closed set stays what the shadow case holds. The wired value gains one
 field, `producer`: a second handle of the spool under `var/tod/data/spool`, which the intake's handler appends
 through and which the listener's eight workers share, since calls on one handle run one at a time. The
-operator's runner runs on the loop's own record store and blob store handles, beside the core's in-memory
-stand-ins of `operator::ports`, which hold no descriptor and which `endpoints::handler` builds once, so the
-wired value gains no store handle. The shadow case's pattern, with no rest pattern, names `producer`, and every
+operator's runner runs on the service's own ports, the clone that the loop's stepper takes, so the wired value
+gains no store handle and the operator holds no adapter outside the shadow case's closed set. The shadow case's pattern, with no rest pattern, names `producer`, and every
 descriptor that the handle opens stands under `var/tod`.
 
 The start takes and releases a shared lock on the spool's directory after `data` opens, as
@@ -39,6 +38,11 @@ Each quoted text keeps its bytes where it stands.
 - `67-append-read-and-ack.md`, for the service's intake: "so each producer thread takes a handle of its own."
   From this change the listener's eight workers share the one producer handle, and each worker's append waits
   behind the handle's lock for the calls ahead of it, beyond the busy timeout.
+- `306-a-dead-spool-handle-ends-the-host-as-a-store-s-fault-does.md`, for its timing: "A handle that fails on
+  another thread is found behind the loop's wait, at most one idle period of 5,000 ms later where the host's
+  wait keeps the period it is asked for." From this change the idle period bounds the wait ahead of the loop's
+  check alone: the check then takes the locks of the producer handle and of the record and blob store handles,
+  which listener workers' calls hold or take first, with no deadline and no order among the waiters.
 - `216-the-limits-of-the-service-and-its-loop.md` repeats issue #209's limit "a failed producer handle leaves
   the intake at 503 and the file `healthy` until a restart". It ends for the producer handle as for the reader
   handle.

@@ -1,15 +1,16 @@
-pub mod health;
-pub mod intake;
-pub mod operator;
-pub mod reports;
+mod health;
+mod intake;
+mod operator;
+mod reports;
+
+pub use reports::Sink;
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
-use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::record_store::RecordStore;
+use tod_core::ports::wiring::Ports;
 use tod_intake_spool::IntakeSpool;
 use tod_listener_https::{Action, Admission, Answer, Code, Handler};
 
@@ -22,18 +23,15 @@ pub struct Endpoints {
     pub wake: Wake,
     pub stops: Stops,
     pub shown: Shown,
-    pub records: Arc<dyn RecordStore>,
-    pub blobs: Arc<dyn BlobStore>,
+    pub ports: Ports,
     pub root: PathBuf,
-    pub sink: PathBuf,
+    pub sink: Sink,
 }
 
-/// Operator requests handled by the same `Handler` share one set of ports.
 pub fn handler(endpoints: Endpoints) -> Handler {
-    let ports = crate::operator::ports(endpoints.records.clone(), endpoints.blobs.clone());
     Box::new(move |admission, body| match admission.action() {
         Action::Intake => intake::answer(&endpoints, admission, body),
-        Action::Operator => operator::answer(&endpoints.root, &ports, admission, body),
+        Action::Operator => operator::answer(&endpoints.root, &endpoints.ports, admission, body),
         Action::Health => health::answer(&endpoints.shown),
         Action::Reports => reports::answer(&endpoints.sink),
     })

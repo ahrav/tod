@@ -13,12 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use tod::serve::endpoints::{self, Endpoints};
-use tod::serve::health::Shown;
+use tod::serve::endpoints::{self, Endpoints, Sink};
+use tod::serve::health::HealthFile;
 use tod::serve::layout::{Layout, SINK, SPOOL};
-use tod::serve::run::{Stepped, Wait, Wake, Woke};
+use tod::serve::run::{Board, Stepped, Stepper, Wait, Wake, Woke};
 use tod::serve::setup::Opened;
 use tod::serve::stop::Stop;
+use tod::serve::wire;
 use tod::serve::wire::Wired;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::BlobStore;
@@ -41,9 +42,12 @@ const CHILD: &str = "child";
 const PRINCIPAL: &str = "case-front-caller";
 
 fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    declared(path, body, body.len())
+}
+
+fn declared(path: &str, body: &[u8], length: usize) -> Vec<u8> {
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {}\r\n\r\n",
-        body.len()
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {length}\r\n\r\n"
     );
     [head.as_bytes(), body].concat()
 }
@@ -93,15 +97,34 @@ fn sent(body: &[u8]) -> Arrival {
 }
 
 #[derive(Clone, Default)]
-struct Calls(Arc<AtomicUsize>);
+struct Calls {
+    count: Arc<AtomicUsize>,
+    now: Arc<std::sync::atomic::AtomicBool>,
+    key: Arc<Mutex<Option<Key>>>,
+}
 
 impl Calls {
     fn count(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
     }
 
     fn one(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn fail_now(&self) {
+        self.now.store(true, Ordering::SeqCst);
+    }
+
+    fn fail_get(&self, key: Key) {
+        *self.key.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
+    }
+
+    fn planted() -> PortError {
+        PortError::new(
+            tod_core::port_error::PortErrorKind::Unavailable,
+            "a planted fault",
+        )
     }
 }
 
@@ -118,11 +141,23 @@ impl RecordStore for Counted<dyn RecordStore> {
 
     fn now(&self) -> Result<Timestamp, PortError> {
         self.calls.one();
+        if self.calls.now.swap(false, Ordering::SeqCst) {
+            return Err(Calls::planted());
+        }
         self.inner.now()
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         self.calls.one();
+        let failed = self
+            .calls
+            .key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if failed.as_ref() == Some(key) {
+            return Err(Calls::planted());
+        }
+        drop(failed);
         self.inner.get(key)
     }
 
@@ -212,7 +247,8 @@ struct Body<'a> {
 
 impl Read for Body<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.body.read(buf)?;
+        let held = buf.len().min(1024);
+        let count = self.body.read(&mut buf[..held])?;
         self.read += count as u64;
         Ok(count)
     }
@@ -227,7 +263,9 @@ struct Served {
     layout: Layout,
     producer: Arc<IntakeSpool>,
     opened: Option<Opened>,
-    shown: Shown,
+    stepper: Stepper,
+    health: HealthFile,
+    board: Board,
     calls: Calls,
     hold: Hold,
     reads: Receiver<(u64, u64)>,
@@ -238,29 +276,35 @@ impl Served {
         let keys = support::keys();
         let Wired {
             layout,
+            health,
             opened,
+            fixed,
+            clock: host_clock,
+            entropy,
             listener,
             producer,
             ..
         } = support::wired_with(case.root(), clock, &keys);
-        let (calls, shown) = (Calls::default(), Shown::default());
-        let records: Arc<dyn RecordStore> = opened.records.clone();
-        let blobs: Arc<dyn BlobStore> = opened.blobs.clone();
+        let calls = Calls::default();
+        let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let stepper = Stepper::new(ports.clone(), fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        ports.record_store = Arc::new(Counted {
+            inner: ports.record_store,
+            calls: calls.clone(),
+        });
+        ports.blob_store = Arc::new(Counted {
+            inner: ports.blob_store,
+            calls: calls.clone(),
+        });
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
             wake,
             stops: support::no_stops(),
-            shown: shown.clone(),
-            records: Arc::new(Counted {
-                inner: records,
-                calls: calls.clone(),
-            }),
-            blobs: Arc::new(Counted {
-                inner: blobs,
-                calls: calls.clone(),
-            }),
+            shown: board.shown.clone(),
+            ports,
             root: case.root().to_path_buf(),
-            sink: layout.data().join(SINK),
+            sink: Sink::new(&layout.data().join(SINK)),
         });
         let hold: Hold = Arc::default();
         let (read, reads) = mpsc::channel();
@@ -286,7 +330,9 @@ impl Served {
             layout,
             producer,
             opened: Some(opened),
-            shown,
+            stepper,
+            health,
+            board,
             calls,
             hold,
             reads,
@@ -494,13 +540,14 @@ fn listening(pid: u32) -> SocketAddr {
         })
         .collect();
     let table = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")).expect("the table");
+    let prefix = format!("{:08X}:", u32::from_ne_bytes([127, 0, 0, 1]));
     let found: Vec<SocketAddr> = table
         .lines()
         .skip(1)
         .filter_map(|line| {
             let fields: Vec<&str> = line.split_whitespace().collect();
             let (local, state, inode) = (fields.get(1)?, fields.get(3)?, fields.get(9)?);
-            let port = local.strip_prefix("0100007F:")?;
+            let port = local.strip_prefix(prefix.as_str())?;
             let held = *state == "0A" && sockets.iter().any(|socket| socket == inode);
             let port = u16::from_str_radix(port, 16).ok()?;
             held.then(|| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -515,7 +562,10 @@ fn health(up: &Up, client: &Arc<rustls::ClientConfig>) -> serde_json::Value {
 }
 
 fn intake(document: &serde_json::Value) -> &serde_json::Value {
-    &document["sources"][0]
+    let sources = document["sources"].as_array().expect("a list of sources");
+    assert_eq!(sources.len(), 1, "one source");
+    assert_eq!(sources[0]["source"], "intake");
+    &sources[0]
 }
 
 fn quiet() -> Wake {
@@ -715,13 +765,6 @@ fn short(served: &Served, request: &[u8]) -> Vec<u8> {
     answer
 }
 
-fn declared(path: &str, body: &[u8], length: usize) -> Vec<u8> {
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\nContent-Length: {length}\r\n\r\n"
-    );
-    [head.as_bytes(), body].concat()
-}
-
 mod ep_3_intake_durable_before_202 {
     use super::*;
 
@@ -838,6 +881,15 @@ mod ep_3_intake_durable_before_202 {
         let answer = served.exchange(&post("/v1/operator", &operator));
         assert_eq!(answer, REFUSED, "the operator's refusal reaches the client");
         assert_eq!(served.handled(), (bound, bound), "read whole");
+        let mut padded = br#"{"v":1,"command":"status"}"#.to_vec();
+        padded.resize(bound as usize, b' ');
+        let answer = served.exchange(&post("/v1/operator", &padded));
+        assert_eq!(
+            status_line(&answer),
+            "HTTP/1.1 200 OK",
+            "a padded command runs"
+        );
+        assert_eq!(served.handled(), (bound, bound), "read whole");
         served.close();
         case.finish();
     }
@@ -856,8 +908,10 @@ mod ep_3_intake_durable_before_202 {
         let records = support::open_records(&served.layout, &clock);
         let versions = support::versioned(&records);
         let pause = br#"{"v":1,"command":"pause"}"#;
+        let calls = served.calls.count();
         let answer = short(&served, &declared("/v1/operator", pause, pause.len() + 1));
         assert_eq!(answer, support::UNAVAILABLE, "no command ran");
+        assert_eq!(served.calls.count(), calls, "no store call");
         assert_eq!(
             support::versioned(&records),
             versions,
@@ -1018,6 +1072,7 @@ mod ep_8_operator_answer_is_the_command {
     fn ran(answer: &[u8]) -> (u64, Vec<String>, Vec<String>) {
         let ran = support::document(answer);
         assert_eq!(members(&ran), ["err", "exit", "out", "v"]);
+        assert_eq!(ran["v"], serde_json::json!(1), "the integer 1");
         let lines = |name: &str| {
             let lines = ran[name].as_array().expect("a list");
             lines
@@ -1156,6 +1211,28 @@ mod ep_8_operator_answer_is_the_command {
     }
 
     #[test]
+    fn a_status_that_records_a_stale_alert_answers_the_binarys_lines_on_a_twin_root() {
+        let (case, twin) = (Case::new("ep-8-stale"), Case::new("ep-8-stale-twin"));
+        let clock = StoreClock::at(START);
+        settle(&case);
+        settle(&twin);
+        let served = Served::new(&case, &clock, quiet());
+        clock.advance(tod::serve::setup::STALE_AFTER_MS + 1);
+        let records = support::open_records(&case.layout(), &clock);
+        let before = support::rows(&records, RecordKind::Note).len();
+        let answer = ran(&served.exchange(&operator("status", None)));
+        let notes = support::rows(&records, RecordKind::Note).len();
+        assert_eq!(notes, before + 1, "the endpoint's status records the alert");
+        let root = twin.root().display().to_string();
+        let words = ["status", root.as_str()];
+        assert_eq!(answer, binary(&twin, &clock, &words), "the binary's status");
+        drop(records);
+        served.close();
+        twin.finish();
+        case.finish();
+    }
+
+    #[test]
     fn a_pause_whose_caller_closes_before_the_answer_stands_and_the_host_answers_on() {
         let case = Case::new("ep-8-closed");
         let clock = StoreClock::at(START);
@@ -1181,6 +1258,8 @@ mod ep_8_operator_answer_is_the_command {
             other => panic!("{other:?}"),
         });
         assert_eq!(paused, Some(true), "the pause stands");
+        let notes = support::rows(&records, RecordKind::Note);
+        assert_eq!(notes.len(), 1, "the pause's alert note: {notes:?}");
         let rows = support::versioned(&records);
         let answer = ran(&served.exchange(&operator("pause", None)));
         assert_eq!(answer.0, 0, "the host answers on a new connection");
@@ -1296,35 +1375,57 @@ mod ep_13_reports_complete_lines {
         case.finish();
     }
 
+    struct Unblock(PathBuf);
+
+    impl Drop for Unblock {
+        fn drop(&mut self) {
+            use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+            let fifo =
+                std::fs::symlink_metadata(&self.0).is_ok_and(|found| found.file_type().is_fifo());
+            if fifo {
+                let mut writer = std::fs::OpenOptions::new();
+                drop(writer.write(true).custom_flags(0o4000).open(&self.0));
+            }
+        }
+    }
+
     #[test]
-    fn a_named_pipe_or_a_link_in_the_sinks_place_reads_503_and_the_listener_answers_on() {
+    fn a_pipe_a_link_a_second_link_or_another_file_in_the_sinks_place_reads_503() {
         let case = Case::new("ep-13-pipe");
         let clock = StoreClock::at(START);
         let served = Served::new(&case, &clock, quiet());
         let sink = served.layout.data().join(SINK);
+        let unblock = Unblock(sink.clone());
         let saved = case.root().join("saved.jsonl");
         std::fs::rename(&sink, &saved).expect("the sink moves aside");
         let made = std::process::Command::new("mkfifo").arg(&sink).status();
         assert!(made.expect("mkfifo runs").success(), "a named pipe");
-        assert_eq!(
-            served.exchange(&get("/v1/reports")),
-            support::UNAVAILABLE,
-            "a pipe"
-        );
+        let answer = served.exchange(&get("/v1/reports"));
+        assert_eq!(answer, support::UNAVAILABLE, "a pipe");
         std::fs::remove_file(&sink).expect("the pipe goes");
         let marker = case.root().join("marker.jsonl");
         std::fs::write(&marker, b"{\"marker\":\"9e1d\"}\n").expect("a marker file");
+        std::fs::set_permissions(&marker, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("the marker's mode");
         std::os::unix::fs::symlink(&marker, &sink).expect("a link in the sink's place");
         let answer = served.exchange(&get("/v1/reports"));
         assert_eq!(answer, support::UNAVAILABLE, "a link");
         std::fs::remove_file(&sink).expect("the link goes");
-        std::fs::remove_file(&marker).expect("the marker goes");
+        std::fs::hard_link(&marker, &sink).expect("a second name of the marker");
+        let answer = served.exchange(&get("/v1/reports"));
+        assert_eq!(answer, support::UNAVAILABLE, "a file of two links");
+        std::fs::remove_file(&marker).expect("the marker's first name goes");
+        let answer = served.exchange(&get("/v1/reports"));
+        assert_eq!(answer, support::UNAVAILABLE, "another private file");
+        assert!(!support::found(&answer, &[b"9e1d".to_vec()]));
+        std::fs::remove_file(&sink).expect("the marker goes");
         std::fs::rename(&saved, &sink).expect("the sink returns");
         assert_eq!(
             reports(&served)["reports"],
             serde_json::json!([]),
             "the listener answers on"
         );
+        drop(unblock);
         served.close();
         case.finish();
     }
@@ -1408,20 +1509,26 @@ mod ep_11_health_is_the_last_pass {
     }
 
     #[test]
-    fn the_handler_answers_the_slots_bytes_with_no_store_call_and_an_empty_slot_503() {
+    fn the_handler_answers_the_slots_document_with_no_store_call() {
         let case = Case::new("ep-11-slot");
         let clock = StoreClock::at(START);
         let served = Served::new(&case, &clock, quiet());
         let calls = served.calls.count();
-        let answer = served.exchange(&get("/v1/health"));
-        assert_eq!(answer, support::UNAVAILABLE, "a slot with no document");
-        let shown = br#"{"v":1,"status":"healthy"}"#;
-        served.shown.show(shown.to_vec());
-        for _ in 0..2 {
-            let answer = served.exchange(&get("/v1/health"));
-            assert_eq!(support::parts(&answer).2, shown, "the slot's bytes");
-        }
+        let first = served.exchange(&get("/v1/health"));
+        let document = support::document(&first);
+        assert_eq!(members(&document), DOCUMENT, "the slot's first document");
+        assert_eq!(document["status"], "starting", "the file's status");
+        assert_eq!(support::parts(&first).2, &*served.board.shown.bytes());
+        assert_eq!(
+            served.exchange(&get("/v1/health")),
+            first,
+            "no pass between"
+        );
         assert_eq!(served.calls.count(), calls, "no store call");
+        served.board.post(&served.stepper, &served.health);
+        let posted = served.exchange(&get("/v1/health"));
+        assert_eq!(support::parts(&posted).2, &*served.board.shown.bytes());
+        assert_eq!(served.calls.count(), calls, "no store call of the handler");
         served.close();
         case.finish();
     }
@@ -1646,10 +1753,16 @@ mod sv_30_kills_behind_a_202 {
         let mut after = Up::start(case.root(), "late", &stand_in);
         after.idle();
         let events = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
+        let before = last(&layout);
         assert_eq!(
             after.exchange(&client, &post("/v1/intake", &second)),
             ACCEPTED,
             "the repeat"
+        );
+        assert_eq!(
+            last(&layout).get(),
+            before.get() + 1,
+            "the repeat's position"
         );
         after.idle();
         let again = support::delivered_arrivals(&layout, &late, &[sent(&first)]);
@@ -1707,7 +1820,7 @@ mod ep_14_no_clear_payload {
             data.join("blobs")
                 .join(support::hex(&scope.to_bytes()) + ".db"),
         ];
-        let ends = ["", "-wal", "-shm", "-journal"];
+        let ends = ["", "-wal", "-shm"];
         let named = |base: &PathBuf, end: &str| {
             let mut name = base.clone().into_os_string();
             name.push(end);
@@ -1830,6 +1943,15 @@ mod ep_14_no_clear_payload {
             "the control is found"
         );
         std::fs::remove_file(&control).expect("the control goes");
+        let journal = layout.data().join("records").join("store.db-journal");
+        std::fs::write(&journal, PAYLOAD).expect("a control at a journal's name");
+        let found = held(case.root(), &payload, &engine);
+        assert_eq!(
+            found,
+            std::slice::from_ref(&journal),
+            "the journal's name is scanned"
+        );
+        std::fs::remove_file(&journal).expect("the control goes");
         case.finish();
     }
 
@@ -1848,6 +1970,16 @@ mod ep_14_no_clear_payload {
         ]
         .concat();
         let connection = orphan(&layout);
+        let fault = spool(&layout)
+            .last(&support::source())
+            .expect_err("the damage");
+        let texts = [format!("{fault}"), format!("{fault:?}")];
+        assert!(
+            texts
+                .iter()
+                .all(|text| !support::found(text.as_bytes(), &all))
+        );
+        let all = [all, texts.map(String::into_bytes).to_vec()].concat();
         let accepted = event("mail", PAYLOAD, PAYLOAD);
         let answer = up.exchange(&client, &marked(TEXT, "/v1/intake", &accepted));
         assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
@@ -1872,34 +2004,64 @@ mod ep_14_no_clear_payload {
     }
 }
 
-fn orphan(layout: &Layout) -> rusqlite::Connection {
-    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
-    let flags =
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection =
-        rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case");
-    connection
-        .execute(
-            "INSERT INTO delivery (source, position, key, kind, subjects, payload)
-             VALUES (?1, 1, x'6b', x'6b', x'', x'')",
-            [support::source().as_str().as_bytes()],
-        )
-        .expect("a delivery with no source row");
-    connection
-}
+use support::orphan;
 
 mod figures_of_a_pass {
     use super::*;
     use tod::serve::health::Figures;
-    use tod::serve::run::Stepper;
-    use tod::serve::wire;
-    use tod_core::records::{Budget, Cost, Scope};
+    use tod_core::records::{Budget, Cost, Scope, ScopeId};
+
+    fn stepper(wired: &Wired, calls: &Calls) -> Stepper {
+        let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
+        let mut ports = wire::service_ports(&wired.opened, &wired.fixed, clock, entropy);
+        ports.record_store = Arc::new(Counted {
+            inner: ports.record_store,
+            calls: calls.clone(),
+        });
+        Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker")
+    }
 
     fn figures(wired: &Wired) -> Figures {
-        let (clock, entropy) = (wired.clock.clone(), wired.entropy.clone());
-        let ports = wire::service_ports(&wired.opened, &wired.fixed, clock, entropy);
-        let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+        let stepper = stepper(wired, &Calls::default());
         stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default())
+    }
+
+    fn published(wired: &Wired, read: &Figures) -> serde_json::Value {
+        serde_json::from_slice(wired.health.document(read).bytes()).expect("the document")
+    }
+
+    fn null(document: &serde_json::Value, name: &str) -> bool {
+        document.get(name) == Some(&serde_json::Value::Null)
+    }
+
+    fn rescoped(wired: &Wired, change: impl FnOnce(&mut Scope)) {
+        let records = &wired.opened.records;
+        let id = support::registered(&**records);
+        let row = records
+            .get(&Key::Scope(id))
+            .expect("a read")
+            .expect("the scope");
+        let version = row.version();
+        let Record::Scope(mut scope) = row.into_record() else {
+            panic!("the registered scope");
+        };
+        change(&mut scope);
+        let put = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        records.commit(put).expect("the scope's change");
+    }
+
+    fn source_row(wired: &Wired, position: i64) {
+        let connection = support::spool_file(&wired.layout);
+        connection
+            .execute("DELETE FROM delivery", [])
+            .expect("the source's deliveries go");
+        connection
+            .execute(
+                "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)
+                 ON CONFLICT (name) DO UPDATE SET last = ?2, acked = ?2",
+                rusqlite::params![support::source().as_str().as_bytes(), position],
+            )
+            .expect("a source row at its ceiling");
     }
 
     #[test]
@@ -1915,10 +2077,11 @@ mod figures_of_a_pass {
             .records
             .commit(planted)
             .expect("the planted row");
-        let read = figures(&wired);
-        assert_eq!(read.paused, None, "the pause did not read");
-        assert_eq!(read.state, "unreadable");
-        assert_eq!((read.at_ms, read.accepted), (Some(START), Some(0)));
+        let document = published(&wired, &figures(&wired));
+        assert!(null(&document, "paused"), "the pause did not read");
+        assert_eq!(intake(&document)["state"], "unreadable");
+        assert_eq!(document["at_ms"], START);
+        assert_eq!(intake(&document)["accepted"], 0);
         drop(wired);
         case.finish();
     }
@@ -1929,11 +2092,64 @@ mod figures_of_a_pass {
         let clock = StoreClock::at(START);
         let wired = support::wired(&case, &clock);
         let connection = orphan(&wired.layout);
-        let read = figures(&wired);
-        assert_eq!(read.accepted, None, "the spool did not read");
-        assert_eq!(read.state, "unreadable");
-        assert_eq!((read.paused, read.pending), (Some(false), Some(0)));
+        let document = published(&wired, &figures(&wired));
+        let source = intake(&document);
+        assert!(null(source, "accepted"), "the spool did not read");
+        assert_eq!(source["state"], "unreadable");
+        assert_eq!(
+            (&document["paused"], &source["pending"]),
+            (&false.into(), &0.into())
+        );
         drop(connection);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_first_clock_read_nulls_the_time_and_the_age_and_reads_unreadable() {
+        let case = Case::new("figures-clock");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        support::pause(&wired.layout, &clock);
+        let arrival = support::arrival("a");
+        wired
+            .producer
+            .append(&support::source(), &arrival)
+            .expect("one append");
+        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 1));
+        calls.fail_now();
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let document = published(&wired, &read);
+        let source = intake(&document);
+        assert!(null(&document, "at_ms") && null(source, "oldest_pending_age_ms"));
+        assert_eq!(source["state"], "unreadable");
+        assert_eq!(
+            (&source["pending"], &source["accepted"]),
+            (&1.into(), &1.into())
+        );
+        assert_eq!(document["paused"], true);
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_intake_scope_reads_an_unreadable_state_beside_the_stores_pause() {
+        let case = Case::new("figures-scope-read");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let id = support::registered(&*wired.opened.records);
+        calls.fail_get(Key::Scope(id));
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let document = published(&wired, &read);
+        assert_eq!(document["paused"], false, "the store's own pause reads");
+        assert_eq!(intake(&document)["state"], "unreadable");
+        assert_eq!(intake(&document)["accepted"], 0);
+        drop(stepper);
         drop(wired);
         case.finish();
     }
@@ -1943,22 +2159,16 @@ mod figures_of_a_pass {
         let case = Case::new("figures-scope");
         let clock = StoreClock::at(START);
         let wired = support::wired(&case, &clock);
-        let records = &wired.opened.records;
-        let id = support::registered(&**records);
-        let row = records
-            .get(&Key::Scope(id))
-            .expect("a read")
-            .expect("the scope");
-        let version = row.version();
-        let Record::Scope(mut scope) = row.into_record() else {
-            panic!("the registered scope");
-        };
-        scope.paused_at = Some(Timestamp::from_millis(START));
-        let paused = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
-        records.commit(paused).expect("the scope's pause");
+        rescoped(&wired, |scope| {
+            scope.paused_at = Some(Timestamp::from_millis(START))
+        });
         let read = figures(&wired);
         assert_eq!(read.paused, Some(false), "the store's own pause");
         assert_eq!(read.state, "paused", "the source's chain holds a pause");
+        rescoped(&wired, |scope| scope.parent = Some(ScopeId::STORE));
+        let read = figures(&wired);
+        assert_eq!(read.state, "unreadable", "a scope that is no root");
+        assert_eq!(read.paused, Some(false));
         drop(wired);
         case.finish();
     }
@@ -1978,6 +2188,25 @@ mod figures_of_a_pass {
         clock.advance(10);
         let wired = support::wired(&case, &clock);
         assert_eq!(figures(&wired).accepted, Some(1), "after a reopen");
+        source_row(&wired, i64::MAX);
+        assert_eq!(
+            figures(&wired).accepted,
+            Some((1 << 20) - 1),
+            "a full source"
+        );
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn accepted_reads_the_whole_range_of_a_full_source() {
+        let case = Case::new("figures-full");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let base = i64::try_from(START << 20).expect("a base");
+        source_row(&wired, base + (1 << 20));
+        assert_eq!(wired.opened.spool.left(&support::source()).ok(), Some(0));
+        assert_eq!(figures(&wired).accepted, Some(1 << 20), "every position");
         drop(wired);
         case.finish();
     }

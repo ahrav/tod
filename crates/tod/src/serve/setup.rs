@@ -11,7 +11,8 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DestinationId, Scope, ScopeId, SourceCursor, SourceId,
+    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
+    SourceId,
 };
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
@@ -30,6 +31,24 @@ pub const BUDGET: Cost = Cost::from_billionths(0);
 #[must_use]
 pub fn source() -> SourceId {
     SourceId::new(SOURCE).expect("the source's name is valid")
+}
+
+/// `intake_root` returns the pair only when `scope.id` matches `cursor.scope`, differs from `ScopeId::STORE`, and
+/// `scope` is a well-formed root. Failed lookups also yield `None`.
+pub fn intake_root(store: &dyn RecordStore) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(source())).ok()??;
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        return None;
+    };
+    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
+    let Record::Scope(scope) = scope.into_record() else {
+        return None;
+    };
+    let root = scope.id == cursor.scope
+        && scope.id != ScopeId::STORE
+        && scope.is_well_formed()
+        && scope.parent.is_none();
+    root.then_some((cursor, scope))
 }
 
 pub struct Opened {

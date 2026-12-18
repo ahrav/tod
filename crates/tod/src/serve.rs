@@ -30,8 +30,8 @@ use self::run::{Wait, Wake};
 use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
-    endpoints::Endpoints,
-    health::{HealthFile, Reason, Shown, Status},
+    endpoints::{Endpoints, Sink},
+    health::{HealthFile, Reason, Status},
     layout::SINK,
     run::{Board, Faults, GateCounts, Stepper},
 };
@@ -155,7 +155,7 @@ pub fn entry(
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
+    let Ok(stepper) = Stepper::new(ports.clone(), wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
     };
     let settled = if wired.listener.wired() {
@@ -164,28 +164,22 @@ pub fn entry(
         Status::Unhealthy(Reason::Gate)
     };
     let refusals = wired.listener.refusals();
-    let mut board = Board {
-        shown: Shown::default(),
-        spool: wired.opened.spool.clone(),
-        refused: Box::new(move || {
-            let read = refusals.read();
-            GateCounts {
-                direct: read.direct,
-                verified: read.verified,
-            }
-        }),
-        status: Status::Starting,
-    };
-    board.post(&stepper, &health);
+    let refused: run::Refused = Box::new(move || {
+        let read = refusals.read();
+        GateCounts {
+            direct: read.direct,
+            verified: read.verified,
+        }
+    });
+    let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
         wake: host.wake,
         stops: host.stops.clone(),
         shown: board.shown.clone(),
-        records: wired.opened.records.clone(),
-        blobs: wired.opened.blobs.clone(),
+        ports,
         root: root.to_path_buf(),
-        sink: wired.layout.data().join(SINK),
+        sink: Sink::new(&wired.layout.data().join(SINK)),
     });
     let address = wired.listener.address();
     let Ok(_serving) = wired.listener.serve(handler) else {
@@ -197,7 +191,6 @@ pub fn entry(
     if health.write(settled).is_err() {
         return 1;
     }
-    board.status = settled;
     board.post(&stepper, &health);
     let receipt = announcer.release();
     let status = run::run(

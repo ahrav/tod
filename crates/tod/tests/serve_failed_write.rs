@@ -96,9 +96,9 @@ fn first_host(
         spool: Arc::clone(&opened.spool),
     };
     let faults = Faults::of(&opened, &producer);
-    let board = support::board(&opened.spool, settled);
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
     let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let failed = Arc::new(AtomicBool::new(false));
     let (seen, behind) = (reads.clone(), Arc::clone(&failed));
     let stops = support::stops(move |stop| {

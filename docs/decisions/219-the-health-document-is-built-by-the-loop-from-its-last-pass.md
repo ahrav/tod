@@ -4,18 +4,20 @@ Area: Service
 `GET /v1/health` answers 200 whatever `status` reads, with bytes that the loop built whole before the handler
 read them. The handler reads no store and calls neither the operator's `status` command, which writes, nor
 `Kernel::status`, which walks the claimable index; it answers the bytes of the slot that the loop fills, so
-two reads with no pass between are byte-equal. A slot that holds no document answers 503 with 0 bytes; the
-entry fills the slot before the listener's workers start, so a deployed service answers 200 from its first
-connection on.
+two reads with no pass between are byte-equal. The loop's board builds the first document when it is made, and
+the slot holds a document from then on, so a deployed service answers 200 with the document from its first
+connection on. Only the health module builds a document's bytes, from the health file's last successful write
+and the pass's figures.
 
 The loop builds the document first ahead of `Bound::serve`, the second of the listener's two calls, with the
 status `starting` that the health file then holds, and the entry starts the listener's workers behind that
 first document. Once the settled start's write of the health file returns, the loop builds the document again
-with the `status` and `reason` of the settled start, ahead of the start line, so the document's `status` and
-`reason` are those that the file holds. The loop builds it again after each step, ahead of the step's stop
-point. The health file stays as D14 of #209 states it: it changes with the state alone, and the figures stand
-on the endpoint. A fault that the loop's check reads ends the host, and the health file, which the loop writes
-`unhealthy` with `stores` on its way out, names it.
+with the `status` and `reason` of the settled start, ahead of the start line. The loop builds it again after
+each step, ahead of the step's stop point, and after the write of `unhealthy` with `stores` when a fault that
+the loop's check reads ends the host. The document's `status` and `reason` are those of the file's last
+successful write at the post that built it: between a rename of the health file and the post that follows it, a
+read answers the document of the earlier status. The health file stays as D14 of #209 states it: it changes with
+the state alone, and the figures stand on the endpoint.
 
 ## Its members
 
@@ -31,7 +33,8 @@ them:
   (`quiet`, `busy`, `stale`, `unreadable`, `paused`) from `Kernel::intake_health` and the pause of the source's
   chain, the store's pause or the pause of the scope that the intake cursor names, by `SourceState::of`, as the
   status line judges it; `accepted`, the appends that the spool took for the source, repeats included, read as
-  the source's last position less the spool's base on the loop's handle, which holds across a restart;
+  the source's last position less the spool's base on the loop's handle, which holds across a kill of the process
+  and a start on the same root, as the endpoint cases read it;
   `pending`, the source's events that the store holds `Pending`; and `oldest_pending_age_ms`, `at_ms` less the
   store's time of the oldest pending event, or null where none is pending.
 - `gate`: `refused_direct` and `refused_verified`, the gate's two counts of refusals, which start at 0 with each
@@ -39,9 +42,9 @@ them:
 
 `state` is the verdict of `Kernel::intake_health` at its own readings of the store's clock, each taken after the
 reading that gives `at_ms`, so a source can read `stale` in a document whose `at_ms` lies on the fresh side of
-the stale bound. `accepted` counts the spool's appends and `pending` and `state` the store's events: a delivery
-that the spool holds and the loop has yet to take in counts in `accepted` alone, so `accepted` less the stored
-events of the source is the spool's backlog.
+the stale bound. `accepted` counts the spool's appends, repeats that the kernel took in and dropped among them,
+and `pending` and `state` count the store's events: a delivery that the spool holds and the loop has yet to take
+in counts in `accepted` alone, and no member of the document gives the spool's backlog or shows a drain.
 
 A figure whose read fails at a pass reads null in that document, and `state` then reads `unreadable`; this holds
 for the reads of the store's clock, the pauses, `intake_health` and the spool's last position. An empty source's

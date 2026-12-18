@@ -1879,22 +1879,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     /// When `spool.last` meets a delivery with no source row, it returns an error and leaves the spool handle dead.
     fn killed(layout: &tod::serve::layout::Layout, spool: &tod_intake_spool::IntakeSpool) {
-        let file = layout
-            .data()
-            .join(tod::serve::layout::SPOOL)
-            .join(tod_intake_spool::FILE_NAME);
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection =
-            Connection::open_with_flags(file, flags).expect("a connection of the case");
-        connection
-            .execute(
-                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
-                 VALUES (?1, 1, x'6b', x'6b', x'', x'')",
-                [support::source().as_str().as_bytes()],
-            )
-            .expect("a delivery with no source row");
-        drop(connection);
+        drop(support::orphan(layout));
         assert!(
             spool.last(&support::source()).is_err(),
             "the read meets the damage"
@@ -1903,17 +1888,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     fn repaired(layout: &tod::serve::layout::Layout) {
-        let file = layout
-            .data()
-            .join(tod::serve::layout::SPOOL)
-            .join(tod_intake_spool::FILE_NAME);
-        let flags =
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let connection =
-            Connection::open_with_flags(file, flags).expect("a connection of the case");
-        connection
-            .execute("DELETE FROM delivery WHERE position = 1", [])
-            .expect("the damage goes");
+        support::repaired(layout);
     }
 
     fn quarantine(store: &SqliteStore, armed: &AtomicBool) {
@@ -2006,8 +1981,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ports.intake = Arc::new(Down(Arc::clone(reads)));
         }
         let faults = Faults::of(&opened, &producer);
-        let board = support::board(&opened.spool, Status::Healthy);
         let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
         let (waits, steps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let (counted, stepped) = (Arc::clone(&waits), Arc::clone(&steps));
         let (at_wait, at_done) = (
@@ -2268,8 +2243,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let other = Arc::new(Mutex::new(Some(other)));
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let faults = Faults::of(&opened, &intake);
-        let board = support::board(&opened.spool, settled);
         let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (records, spool) = (opened.records.clone(), opened.spool.clone());
         let (noted, feed) = (Arc::clone(&seen), Arc::clone(&producer));
@@ -3028,7 +3003,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             Faults::of(&opened, &producer),
             Stepper::new(ports, fixed.runner.clone()).expect("a worker"),
         );
-        let board = support::board(&opened.spool, Status::Healthy);
+        let board = support::board(&stepper, &health, &opened.spool);
         let log = Log::default();
         let (logged, layout, at) = (log.stops(), case.layout(), clock.clone());
         let stops = support::stops(move |stop| {

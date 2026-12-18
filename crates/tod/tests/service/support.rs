@@ -427,15 +427,12 @@ pub fn wired_with(root: &Path, clock: &StoreClock, keys: &Keys) -> Wired {
 
 /// `board` shows the loop's documents in a slot of its own, with the gate's counts at 0.
 pub fn board(
+    stepper: &tod::serve::run::Stepper,
+    health: &tod::serve::health::HealthFile,
     spool: &Arc<IntakeSpool>,
-    status: tod::serve::health::Status,
 ) -> tod::serve::run::Board {
-    tod::serve::run::Board {
-        shown: tod::serve::health::Shown::default(),
-        spool: Arc::clone(spool),
-        refused: Box::new(tod::serve::run::GateCounts::default),
-        status,
-    }
+    let counts = Box::new(tod::serve::run::GateCounts::default);
+    tod::serve::run::Board::new(stepper, health, Arc::clone(spool), counts)
 }
 
 pub fn reads(stand_in: &StandIn) -> Reads {
@@ -1421,6 +1418,34 @@ impl Up {
         self.0.close_input();
         self.0.ended()
     }
+}
+
+pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
+    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")
+}
+
+/// When `spool.last(&source())` encounters the orphaned delivery, it returns an error and leaves the spool handle
+/// dead.
+pub fn orphan(layout: &Layout) -> rusqlite::Connection {
+    let connection = spool_file(layout);
+    connection
+        .execute(
+            "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+             VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+            [source().as_str().as_bytes()],
+        )
+        .expect("a delivery with no source row");
+    connection
+}
+
+pub fn repaired(layout: &Layout) {
+    let connection = spool_file(layout);
+    connection
+        .execute("DELETE FROM delivery WHERE position = 1", [])
+        .expect("the damage goes");
 }
 
 pub fn hex(bytes: &[u8]) -> String {

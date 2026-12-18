@@ -2,10 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
-use tod_core::ports::record_store::{PageLimit, Record, RecordStore};
+use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{Key, Timestamp};
+use tod_core::records::Timestamp;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
     Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
@@ -132,27 +132,23 @@ impl Stepper {
     }
 
     fn source_paused(&self) -> Option<bool> {
-        let cursor = self.store.get(&Key::SourceCursor(source())).ok()??;
-        let Record::SourceCursor(cursor) = cursor.into_record() else {
-            return None;
-        };
-        let scope = self.store.get(&Key::Scope(cursor.scope)).ok()??;
-        match scope.into_record() {
-            Record::Scope(scope) if scope.id == cursor.scope => Some(scope.paused_at.is_some()),
-            _ => None,
-        }
+        let (_, scope) = super::setup::intake_root(&*self.store)?;
+        Some(scope.paused_at.is_some())
     }
 }
 
-/// At a multiple of `POSITIONS`, `spool.left` distinguishes a full count (`POSITIONS` when `left == 0`) from an
-/// empty count (`0` otherwise).
+/// When `spool.left` returns `0`, `accepted` uses the second `spool.last` remainder, interpreting `0` as
+/// `POSITIONS`.
 fn accepted(spool: &IntakeSpool) -> Option<u64> {
     let count = spool.last(&source()).ok()?.get() % POSITIONS;
     if count != 0 {
         return Some(count);
     }
-    let left = spool.left(&source()).ok()?;
-    Some(if left == 0 { POSITIONS } else { 0 })
+    if spool.left(&source()).ok()? != 0 {
+        return Some(0);
+    }
+    let full = spool.last(&source()).ok()?.get() % POSITIONS;
+    Some(if full == 0 { POSITIONS } else { full })
 }
 
 /// The count of positions of one source in one spool.
@@ -169,16 +165,31 @@ pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
 /// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
 pub struct Board {
     pub shown: Shown,
-    pub spool: Arc<IntakeSpool>,
-    pub refused: Refused,
-    pub status: Status,
+    spool: Arc<IntakeSpool>,
+    refused: Refused,
 }
 
 impl Board {
+    /// Readers can access the initial health document before the loop calls `post`.
+    #[must_use]
+    pub fn new(
+        stepper: &Stepper,
+        health: &HealthFile,
+        spool: Arc<IntakeSpool>,
+        refused: Refused,
+    ) -> Self {
+        let figures = stepper.figures(&spool, refused());
+        Self {
+            shown: Shown::new(health.document(&figures)),
+            spool,
+            refused,
+        }
+    }
+
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let figures = stepper.figures(&self.spool, (self.refused)());
-        self.shown.show(health.document(self.status, &figures));
+        self.shown.show(health.document(&figures));
     }
 }
 
@@ -244,18 +255,24 @@ pub fn run(
         board.post(&stepper, health);
         stops(Stop::Stepped(&stepped));
         if faults.any() {
-            return unhealthy(health);
+            return ended(&stepper, health, board);
         }
         if stepped.idle() {
             let woke = wait(IDLE);
             if faults.any() {
-                return unhealthy(health);
+                return ended(&stepper, health, board);
             }
             if woke == Woke::Done {
                 return 0;
             }
         }
     }
+}
+
+fn ended(stepper: &Stepper, health: &mut HealthFile, board: &Board) -> u8 {
+    let status = unhealthy(health);
+    board.post(stepper, health);
+    status
 }
 
 fn due(called: Option<Timestamp>, now: Timestamp) -> bool {

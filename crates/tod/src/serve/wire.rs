@@ -12,8 +12,8 @@ use tod_core::ports::wiring::Ports;
 #[cfg(feature = "listener-https")]
 use tod_core::{
     ports::blob_store::BlobStore,
-    ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
-    records::{CompartmentId, ContentHash, Key, ScopeId},
+    ports::record_store::{IndexEntry, PageLimit, RecordStore},
+    records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
@@ -193,21 +193,9 @@ fn registered(opened: &Opened) -> Result<(), Reason> {
     if !sources.is_ok_and(|sources| sources.len() == 1) {
         return Err(Reason::Stores);
     }
-    let found = |key: &Key| match opened.records.get(key) {
-        Ok(Some(row)) => Ok(row.into_record()),
-        _ => Err(Reason::Stores),
-    };
-    let Record::SourceCursor(cursor) = found(&Key::SourceCursor(setup::source()))? else {
-        return Err(Reason::Stores);
-    };
-    let Record::Scope(scope) = found(&Key::Scope(cursor.scope))? else {
-        return Err(Reason::Stores);
-    };
+    let (cursor, scope) = setup::intake_root(&*opened.records).ok_or(Reason::Stores)?;
     let compartment = CompartmentId::of(scope.id);
-    let placed = scope.id != ScopeId::STORE
-        && scope.is_well_formed()
-        && scope.parent.is_none()
-        && cursor.compartment == compartment
+    let placed = cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
         && scope.authority.publish_set().next().is_none();
