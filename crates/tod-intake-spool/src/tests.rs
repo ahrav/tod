@@ -12469,3 +12469,75 @@ fn a_share_by_key_counts_in_the_entry_of_its_key_beside_a_share_by_path() {
     assert_eq!(shares(), None, "the last share's drop removes the entry");
     case.remove();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_join_whose_admission_takes_no_share_keeps_the_attempts_share_behind_the_stepped_handle() {
+    let mut case = case("join-attempt-share");
+    let (dir, _) = two_commits(&mut case, false);
+    let main = dir.join(FILE_NAME);
+    let aside = case.file(dir.join("spool.db.aside"));
+    let index = super::sidecar(&main, "-shm");
+    let stepped = IntakeSpool::open(&dir).expect("an open that runs the step");
+    let key = super::identity(&std::fs::symlink_metadata(&main).expect("the spool file"));
+    let counts = || {
+        let list = super::indexes();
+        list.get(&key)
+            .map(|entry| (entry.shares, entry.descriptors.len()))
+    };
+    let name = source("producer");
+    stepped
+        .append(&name, &arrival("c"))
+        .expect("append behind the step");
+    let appended = log_length(&dir);
+    // The first metadata lookup for `at` arms `away`; the second moves the spool file aside.
+    let arming = |at: &Path| {
+        let connection = connect(at)?;
+        let (named, moved) = (at.to_owned(), aside.clone());
+        let away = move || std::fs::rename(&named, &moved).expect("move the spool file aside");
+        let named = at.to_owned();
+        let next = move || AFTER_METADATA.set(Some((named, Box::new(away))));
+        AFTER_METADATA.set(Some((at.to_owned(), Box::new(next))));
+        Ok(connection)
+    };
+    let stood_aside = std::cell::Cell::new(false);
+    let back = |handle: &File| {
+        if !super::absent(&aside) {
+            stood_aside.set(super::absent(&main));
+            std::fs::rename(&aside, &main)?;
+        }
+        handle.sync_all()
+    };
+    let join = IntakeSpool::enter(&dir, arming, |at: &Path| File::open(at), &back)
+        .expect("an open that joins the stepped handle");
+    assert!(
+        stood_aside.get()
+            && AFTER_METADATA.with_borrow(Option::is_none)
+            && super::absent(&aside)
+            && log_length(&dir) == appended,
+        "the spool file stood aside at the directory's sync and stands at its name again, and the join ran no \
+         step"
+    );
+    assert_eq!(
+        counts(),
+        Some((2, 1)),
+        "beside the stepped handle: its share and the join's, and the descriptor of the step"
+    );
+    drop(stepped);
+    let byte = dms_row();
+    assert_eq!(
+        (dms_lock(&index), counts()),
+        (byte, Some((1, 1))),
+        "behind the stepped handle's drop, the join alone: its lock on byte 128, its share and the kept descriptor"
+    );
+    let mut named = deliveries(false);
+    named.push(arrival("c"));
+    assert_eq!(account(&join).2, named, "the join reads every delivery");
+    drop(join);
+    assert_eq!(
+        (counts(), index_links(&dir)),
+        (None, 0),
+        "behind the join's drop"
+    );
+    case.remove();
+}

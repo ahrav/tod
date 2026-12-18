@@ -538,9 +538,9 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
-                // `_attempt` keeps the share count for `identity(&file)` above zero from before `kept` or `joined`
-                // opens the kept connection until `admit` holds that connection's share.
-                let _attempt = Share::keyed(identity(&file));
+                // `attempt` keeps the share count for `identity(&file)` above zero across opening and admission.
+                // On success, the kept connection retains its admission share or inherits `attempt`.
+                let attempt = Share::keyed(identity(&file));
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         let log = sidecar(&path, "-wal");
@@ -565,14 +565,15 @@ impl IntakeSpool {
                                 }
                                 return Err(error);
                             }
-                            Ok(handle) => return Ok(handle),
+                            Ok(handle) => return Ok(handle.or_share(attempt)),
                         }
                     }
                     Ok((base, log)) => {
                         if let Some(kept) = joined(&connect, &path, user)? {
                             let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
                             let live = &mut Some(live);
-                            return Self::admit(kept, &path, live, Some(base), sync, true, owed);
+                            return Self::admit(kept, &path, live, Some(base), sync, true, owed)
+                                .map(|handle| handle.or_share(attempt));
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
@@ -581,7 +582,8 @@ impl IntakeSpool {
                         if !exclusive && code & 0xff == 5 =>
                     {
                         if let Some(kept) = joined(&connect, &path, user)? {
-                            return Self::adopt(kept, &path, Some(live), None, sync);
+                            return Self::adopt(kept, &path, Some(live), None, sync)
+                                .map(|handle| handle.or_share(attempt));
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
@@ -598,6 +600,15 @@ impl IntakeSpool {
                 return Err(answer);
             }
         }
+    }
+
+    /// `or_share` gives the kept connection `attempt` where its admission took no share of its own.
+    fn or_share(mut self, attempt: Share) -> Self {
+        let connection = self.connection.get_mut();
+        if let Some(connection) = connection.unwrap_or_else(PoisonError::into_inner) {
+            connection.index_share.get_or_insert(attempt);
+        }
+        self
     }
 
     /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.

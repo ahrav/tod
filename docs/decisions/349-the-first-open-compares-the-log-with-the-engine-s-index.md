@@ -266,8 +266,10 @@ Beside the drop the comparison refuses two states that the step met before it:
    stores.
 7. **A connection of the same process on the spool's file that no handle of this crate owns.** Where the crate's
    last kept connection closes beside it, or an open beside no handle is refused, the close of the shared
-   descriptor releases that connection's locks on the index. So does a later handle's close beside a handle whose
-   admission could take no entry. No case reads such a connection's locks.
+   descriptor releases that connection's locks on the index. So does a later handle's close beside a handle of
+   `create` whose admission could take no entry. A handle of `open` whose admission takes none keeps its attempt's
+   share, keyed by the device and inode that the open read of the spool file ahead of its attempts. No case reads
+   such a connection's locks.
 8. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives
    the step no index file, and a step beside a log that holds bytes refuses. No store opens under such a layer.
 9. **An index header under a writer's update that does not end.** The step's `BEGIN IMMEDIATE` answers the
