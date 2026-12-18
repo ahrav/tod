@@ -134,6 +134,7 @@ impl Method {
             Grant::Proceed | Grant::Crash => true,
             Grant::FailBefore => fail_before,
             Grant::ApplyAndFail => apply_and_fail,
+            Grant::Refuse => matches!(self, Self::Deliver),
         }
     }
 }
@@ -318,6 +319,9 @@ pub enum Grant {
     /// The slot dies: this call returns the port's unavailable error, and the slot's later fallible calls are
     /// dead calls.
     Crash,
+    /// For `deliver` alone: the request reaches the destination, which writes nothing, and the caller receives
+    /// `Refused`.
+    Refuse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -652,6 +656,12 @@ impl Destination for Wrapper<InMemoryPorts> {
             match grant {
                 Grant::FailBefore => destination.drop_next_request(),
                 Grant::ApplyAndFail => destination.lose_next_response(),
+                Grant::Refuse => {
+                    destination.drop_next_request();
+                    let _ = destination.deliver(operation, payload);
+                    let detail = "the rig's destination refused the request";
+                    return Err(PortError::new(PortErrorKind::Refused, detail));
+                }
                 Grant::Proceed | Grant::Crash => {}
             }
             destination.deliver(operation, payload)

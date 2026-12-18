@@ -12,9 +12,9 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
-    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
-    Task, TaskId, Timestamp, WorkerId,
+    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, OperationId,
+    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
+    SubjectKind, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -128,8 +128,11 @@ pub struct World {
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
+    refusals: Mutex<BTreeSet<OperationId>>,
     pub(crate) no_cause: bool,
 }
+
+const REFUSALS: &str = "the armed refusals";
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
     let shifted = at.as_millis().checked_add_signed(offset);
@@ -284,6 +287,7 @@ impl World {
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
+            refusals: Mutex::new(BTreeSet::new()),
             no_cause: false,
         })
     }
@@ -347,6 +351,15 @@ impl World {
                 return operations;
             }
         }
+    }
+
+    /// `arm_refusal` returns `true` exactly when the call newly arms a refusal for `operation`.
+    pub(crate) fn arm_refusal(&self, operation: OperationId) -> bool {
+        hold(&self.refusals, REFUSALS).insert(operation)
+    }
+
+    pub(crate) fn take_refusal(&self, operation: OperationId) -> bool {
+        hold(&self.refusals, REFUSALS).remove(&operation)
     }
 
     pub(crate) fn holds_write(&self, operation: &tod_core::records::Operation) -> bool {

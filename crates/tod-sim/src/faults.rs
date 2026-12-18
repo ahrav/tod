@@ -468,7 +468,7 @@ impl FaultPlan {
             }
             Grant::ApplyAndFail => self.land(Word::Duplicate),
             Grant::Crash => self.land(Word::Crash),
-            Grant::Proceed => {}
+            Grant::Proceed | Grant::Refuse => {}
         }
     }
 

@@ -210,6 +210,9 @@ struct Core {
     granted: Option<(SlotId, TaskId)>,
     /// Episode 4 uses this slot to match the targeted `deliver` to its outcome.
     lost_answer: Option<SlotId>,
+    /// `refused` tracks the most recently refused operation per slot until an applied commit for that slot
+    /// includes the operation or the slot's verb ends.
+    refused: BTreeMap<SlotId, OperationId>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
     snapshots: u64,
@@ -493,6 +496,7 @@ fn launch(
         windows: BTreeMap::new(),
         granted: None,
         lost_answer: None,
+        refused: BTreeMap::new(),
         stale: None,
         last: None,
         snapshots: 0,
@@ -1163,6 +1167,12 @@ impl Run {
                 }
             }
             (Grant::FailBefore, Method::Read) => core.count(witness::FAILED_SOURCE_READ),
+            (Grant::Refuse, _) => {
+                core.count(witness::REFUSED_SEND);
+                if let Keys::Operation(id, _) = &call.keys {
+                    core.refused.insert(slot, *id);
+                }
+            }
             (Grant::FailBefore, Method::Ack) => {
                 core.count(witness::FAILED_ACK);
                 let _ = core.acks.cut(slot, acked);
@@ -1584,17 +1594,25 @@ impl Engine for Run {
             }
             _ => None,
         };
+        let grant = match (&call.keys, answer.grant) {
+            (Keys::Operation(id, _), Grant::Proceed)
+                if call.method == Method::Deliver && self.world.take_refusal(*id) =>
+            {
+                Grant::Refuse
+            }
+            (_, grant) => grant,
+        };
         #[cfg(test)]
         if let Some(seen) = &self.hooks.grant {
-            seen(slot, call, answer.grant);
+            seen(slot, call, grant);
         }
         let mut core = self.core();
-        Self::granted(&mut core, slot, call, answer.grant, ahead.positions());
+        Self::granted(&mut core, slot, call, grant, ahead.positions());
         if let (Some(backlog), Some(flight)) = (backlog, core.flights.get_mut(&slot)) {
             flight.backlog = backlog;
         }
         core.ahead[slot_index(slot)] = ahead;
-        answer.grant
+        grant
     }
 
     fn after(&self, slot: SlotId, call: &Call, outcome: &Outcome) {
@@ -1700,6 +1718,16 @@ impl Engine for Run {
             }
             if applied && core.grants[at] == Grant::ApplyAndFail {
                 core.count(witness::APPLIED_UNAVAILABLE);
+            }
+            if applied
+                && let Some(id) = core.refused.get(&slot).copied()
+                && let Some(put) = call.operations.iter().find(|put| put.id == id)
+            {
+                core.refused.remove(&slot);
+                core.count(match put.state {
+                    OperationState::Failed => witness::REFUSAL_FAILED,
+                    _ => witness::REFUSAL_NOT_FINAL,
+                });
             }
             core.committed[at] = applied;
             for _ in shown.advanced {
@@ -2002,6 +2030,9 @@ impl Engine for Run {
             }
             let flight = core.flights.remove(&slot);
             core.acks.ended(slot);
+            if core.refused.remove(&slot).is_some() {
+                core.count(witness::REFUSAL_STOOD);
+            }
             if core
                 .stale
                 .as_ref()

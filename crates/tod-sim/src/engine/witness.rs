@@ -62,6 +62,10 @@ pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
 pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
 pub const FAILED_ACK: &str = "fault.failed_ack";
 pub const ACK_AGAIN: &str = "fault.ack_again";
+pub const REFUSED_SEND: &str = "refusal.sent";
+pub const REFUSAL_FAILED: &str = "refusal.failed";
+pub const REFUSAL_NOT_FINAL: &str = "refusal.not_final";
+pub const REFUSAL_STOOD: &str = "refusal.stood";
 /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
 /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
 pub const SPLIT_READ: &str = "workload.split_read";

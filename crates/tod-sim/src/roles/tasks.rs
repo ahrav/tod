@@ -117,7 +117,7 @@ pub(crate) fn event_at<'a>(snapshot: &'a Snapshot, of: &DeliveryId) -> Option<&'
 
 /// The stored task that the first row's event of `planned` is bound to, where that event carries no correlation
 /// id.
-fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a Task> {
+pub(crate) fn task_of<'a>(snapshot: &'a Snapshot, planned: &PlannedTask) -> Option<&'a Task> {
     let first = event_at(snapshot, &planned.rows.first()?.delivery)?;
     snapshot.task(first.correlation_id.is_none().then_some(first)?.task?)
 }
