@@ -371,7 +371,7 @@ mod tests {
     use tod_core::ports::destination::Destination;
     use tod_core::ports::intake::Intake;
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
-    use tod_core::predicates::HeldWrite;
+    use tod_core::predicates::{HeldWrite, Snapshot};
     use tod_core::records::{
         ContentHash, DestinationId, EffectKind, Key, Operation, OperationId, Position, Receipt,
         ScopeId, Serves, TaskId, Timestamp,
@@ -532,6 +532,39 @@ mod tests {
         assert_eq!(world.snapshot().err(), Some(Missed), "a byte past it");
         file.set_len(0).unwrap();
         assert!(world.snapshot().is_ok(), "the empty sink reads");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_line_short_of_the_destinations_whole_form_fails_the_snapshot() {
+        let case = case("drill-line");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 9).expect("a world");
+        let sent = operation(&world, "post", b"one");
+        world.hook.deliver(&sent, b"one").expect("a write");
+        let sink = world.layout.data().join(SINK);
+        let line = fs::read_to_string(&sink).unwrap();
+        let test = DestinationId::new("test").unwrap();
+        let writes = |read: Snapshot| read.destinations()[&test].writes.clone();
+        let held = || world.snapshot().map(writes);
+        let whole = [HeldWrite::new(sent.id, Receipt::new("line-1").unwrap())];
+        assert_eq!(held().as_deref(), Ok(&whole[..]));
+        let no_payload = line.replacen(&format!(r#""payload":"{}","#, hex(b"one")), "", 1);
+        let hash = hex(ContentHash::of(b"one").as_bytes());
+        let letter = hash.find(|digit: char| digit.is_ascii_lowercase()).unwrap();
+        let at = line.find(&hash).unwrap() + letter;
+        let mut uppercase = line.clone();
+        uppercase[at..=at].make_ascii_uppercase();
+        let key = format!(r#"{{"key":"{}","#, hex(sent.id.as_bytes()));
+        for altered in [no_payload, uppercase] {
+            assert_ne!(altered, line);
+            assert!(altered.starts_with(&key), "the right key: {altered}");
+            assert!(altered.ends_with("\"receipt\":\"line-1\"}\n"), "{altered}");
+            fs::write(&sink, &altered).unwrap();
+            assert_eq!(held(), Err(Missed), "{altered}");
+        }
+        fs::write(&sink, &line).unwrap();
+        assert_eq!(held().as_deref(), Ok(&whole[..]), "the whole line again");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }

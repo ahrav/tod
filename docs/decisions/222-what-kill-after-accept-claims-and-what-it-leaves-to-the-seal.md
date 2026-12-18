@@ -47,6 +47,18 @@ kill and leaves the successor and the lost answer out: the operation stays `Disp
 no confirmation, so the control reads `fail` with `I2.m` and `I2.i`. The case
 `kill_after_accept_without_its_successor_reads_fail_with_i2_m_and_i2_i_at_four_seeds` holds it at the seeds 0 to 3.
 
+What counts as a line of the sink: the snapshot holds a complete line as a held write only in the form the file
+destination writes, with every field present, in the destination's order, with its delimiters and its lowercase
+hexadecimal values, so that the line equals, byte for byte, the line the destination writes for the key, the
+payload and the receipt it holds, as `221-a-drill-s-directory-and-its-world.md` states. Every other complete line
+fails the snapshot and with it the drill's step. The one line under the killed operation's id and the two lines
+of the last snapshot are therefore whole writes of the destination; a line that holds the right key and receipt
+and lacks a field, or holds one uppercase digit, fails the snapshot. The case
+`a_line_short_of_the_destinations_whole_form_fails_the_snapshot` rewrites the held line each way and reads a
+failed snapshot for each. The reading stands in `drill::world::held_write`, which builds the destination's line
+from the parsed fields and compares; the destination's crate offers no reading of one line, since that
+comparison is the shorter form.
+
 What it claims: over the record store, the blob store and the file on disk, a write that a destination accepted
 and synced before a kill of its sender is confirmed by one lookup of the successor, which takes the task only past
 the dead lease by the store's clock and sends nothing; and a write whose answer was lost reads `Unknown`, takes no
