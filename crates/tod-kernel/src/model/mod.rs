@@ -1021,11 +1021,11 @@ mod tests {
         };
         let left = row.holds[0].correlation;
         let other = CorrelationId::mint(at, 9).unwrap();
-        let once = Hold::new(other, Cost::from_billionths(1), at);
-        row.holds.push(once.clone());
+        let [first, second] = [1, 2].map(|n| Hold::new(other, Cost::from_billionths(n), at));
+        row.holds.push(first);
         store.commit(put(&row, single.version())).unwrap();
         let opened = spend().version();
-        row.holds.push(once);
+        row.holds.push(second);
         let anchor = Key::TraceEntry(super::recast(left.to_bytes(), TraceId::mint));
         let between = Arc::new(WriteAheadOfGet {
             inner: store.clone(),
@@ -1046,7 +1046,8 @@ mod tests {
         kernel.settle_spend(scope, other, charge).unwrap();
         row.holds.remove(1);
         row.settled = charge;
-        let rule = "the unfenced settle replaces the first copy of the doubled id by its charge";
+        let rule =
+            "the unfenced settle replaces the first copy, of amount 1, and leaves the second";
         assert_eq!(spend().into_record(), Record::Spend(row.clone()), "{rule}");
         assert_eq!(kernel.settle_left_holds(&lease, &task), Ok(()));
         row.holds.remove(0);
