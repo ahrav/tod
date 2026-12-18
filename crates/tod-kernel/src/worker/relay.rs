@@ -239,6 +239,11 @@ fn commit(
 ) -> Result<RunReply, Refused> {
     let waits = step.waits.iter().map(|wait| wait.correlation_id);
     owned(kernel, lease.task, waits, RunRefusal::Busy, rule, true).map_err(Refused::ByRelay)?;
+    if step.then == StepEnd::Finish
+        && let Ok((task, _)) = kernel.leased(lease)
+    {
+        let _ = kernel.settle_left_holds(lease, &task);
+    }
     verb(kernel.commit_own_step(lease, step)).map(|()| RunReply::Stepped)
 }
 

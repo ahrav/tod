@@ -6,7 +6,7 @@ use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{CommitError, Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
-    Task, TaskState, TraceEntry, TraceId,
+    Spend, Task, TaskState, Timestamp, TraceEntry, TraceId,
 };
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, run_entry_id,
@@ -26,6 +26,12 @@ const INPUT_ROOM: usize = 6;
 /// part.
 const MOST_PARTS: usize = (MAX_MANIFEST_LEN - 84) / 17;
 
+const OUTCOMES: [TraceLabel; 3] = [
+    TraceLabel::Output,
+    TraceLabel::Fault,
+    TraceLabel::LateOutput,
+];
+
 struct History {
     position: u64,
     parts: Vec<EvidenceRef>,
@@ -38,6 +44,20 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
         .ok()
         .and_then(|more| len.checked_add(more))
         .ok_or(KernelError::OutOfRange)
+}
+
+/// `recast` keeps all 16 id bytes by using the first six as the minting timestamp.
+fn recast<T>(bytes: [u8; 16], mint: fn(Timestamp, u128) -> Option<T>) -> T {
+    let bits = u128::from_be_bytes(bytes);
+    let at = Timestamp::from_millis((bits >> 80) as u64);
+    mint(at, bits).expect("six bytes of time lie inside the id range")
+}
+
+fn behind(run: RunId, position: u64) -> TraceId {
+    match position {
+        0 => run_entry_id(run, TraceLabel::Checkpoint, 0),
+        after => run_entry_id(run, TraceLabel::Input, after - 1),
+    }
 }
 
 impl Kernel {
@@ -185,12 +205,7 @@ impl Kernel {
             };
             history.parts.push(EvidenceRef::Trace(input));
             keep(&mut history, &entry)?;
-            let ends = [
-                TraceLabel::Output,
-                TraceLabel::Fault,
-                TraceLabel::LateOutput,
-            ];
-            previous = Some(ends.map(|label| run_entry_id(run, label, position)));
+            previous = Some(OUTCOMES.map(|label| run_entry_id(run, label, position)));
             history.position = position.checked_add(1).ok_or(KernelError::OutOfRange)?;
         }
     }
@@ -255,6 +270,80 @@ impl Kernel {
         (outcome, told.0)
     }
 
+    pub(crate) fn settle_left_holds(&self, lease: &Lease, task: &Task) -> Result<(), KernelError> {
+        if lease.task != task.id {
+            return Err(KernelError::WrongTask);
+        }
+        if task.lease_holder.is_none() || !task.is_well_formed() {
+            return Err(KernelError::NotLeased);
+        }
+        let Some((row, _)) = self.load::<Spend>(&Key::Spend(task.scope))? else {
+            return Ok(());
+        };
+        for hold in row.holds {
+            let id = recast(hold.correlation.to_bytes(), TraceId::mint);
+            let (run, positions) = match self.load::<TraceEntry>(&Key::TraceEntry(id))? {
+                Some((entry, _)) if entry.task != task.id => continue,
+                Some((entry, _)) if entry.kind.as_str() == TraceLabel::Checkpoint.as_str() => {
+                    (entry.run, 0..=0)
+                }
+                Some((entry, _)) if entry.kind.as_str() == TraceLabel::Input.as_str() => {
+                    (entry.run, 1..=MOST_PARTS as u64)
+                }
+                _ => continue,
+            };
+            if id.to_bytes()[..6] != run.to_bytes()[..6] {
+                continue;
+            }
+            let Some(position) = positions.into_iter().find(|&at| behind(run, at) == id) else {
+                continue;
+            };
+            let charge = self.left_charge(task, run, position, hold.amount)?;
+            self.settle_applied(task.scope, hold.correlation, charge, Some(lease))?;
+        }
+        Ok(())
+    }
+
+    fn left_charge(
+        &self,
+        task: &Task,
+        run: RunId,
+        position: u64,
+        hold: Cost,
+    ) -> Result<Cost, KernelError> {
+        let turn_entry =
+            |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
+        let Some(request) = turn_entry(TraceLabel::Request)? else {
+            for label in OUTCOMES {
+                if turn_entry(label)?.is_some() {
+                    return Err(KernelError::Contended);
+                }
+            }
+            return Ok(NOTHING);
+        };
+        let placed = |entry: &TraceEntry| {
+            (entry.scope, entry.compartment) == (request.scope, request.compartment)
+        };
+        let (mut outcome, mut conflict) = (None, false);
+        for label in OUTCOMES {
+            if let Some(entry) = turn_entry(label)? {
+                conflict |= outcome.is_some() || !placed(&entry);
+                let stored = matches!(entry.payload_ref, PayloadRef::Stored(_));
+                outcome = Some(if stored { entry.cost } else { hold });
+            }
+        }
+        if conflict {
+            return Err(KernelError::Contended);
+        }
+        if request.scope != task.scope {
+            return match turn_entry(TraceLabel::Input)? {
+                Some(input) if placed(&input) => Ok(NOTHING),
+                _ => Err(KernelError::Contended),
+            };
+        }
+        Ok(outcome.unwrap_or(hold))
+    }
+
     fn turn(
         &self,
         lease: &Lease,
@@ -298,9 +387,18 @@ impl Kernel {
             return Ok(ModelOutcome::OverLimit);
         }
         let hash = hasher.finish();
-        let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
-        let scope = self.reserve_placed(lease, correlation, hold, placed)?;
+        let own_input = Some(run_entry_id(run, TraceLabel::Input, history.position));
+        let behind_turn = behind(run, history.position);
+        let first = recast(behind_turn.to_bytes(), CorrelationId::mint);
+        let reserve = |id| self.reserve_placed(lease, id, hold, placed, own_input);
+        let (correlation, scope) = match reserve(first) {
+            Err(KernelError::IllegalTransition) => {
+                let minted = self.mint(CorrelationId::mint)?;
+                (minted, reserve(minted)?)
+            }
+            reserved => (first, reserved?),
+        };
         let turn = Turn {
             kernel: self,
             lease,
@@ -497,12 +595,7 @@ impl Turn<'_> {
         charged: &mut Cost,
     ) -> Result<ModelOutcome, KernelError> {
         let kernel = self.kernel;
-        let ends = [
-            TraceLabel::Output,
-            TraceLabel::Fault,
-            TraceLabel::LateOutput,
-        ];
-        let [output, fault, late] = ends.map(|label| self.id(label));
+        let [output, fault, late] = OUTCOMES.map(|label| self.id(label));
         let next = self.position.checked_add(1);
         let next = next.map(|next| run_entry_id(self.run, TraceLabel::Input, next));
         let (label, context, payload) = match &sent {
@@ -537,7 +630,7 @@ impl Turn<'_> {
             write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_applied(self.scope, self.correlation, asked);
+        let settled = kernel.settle_applied(self.scope, self.correlation, asked, None);
         let charge = if matches!(settled, Ok(true)) {
             asked
         } else {
@@ -570,8 +663,12 @@ impl Turn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{ContentHash, EvidenceRef, Timestamp, TraceId};
+    use tod_core::records::{
+        CompartmentId, ContentHash, EvidenceRef, FencingToken, Key, ScopeId, Serves, Task, TaskId,
+        Timestamp, TraceId, WorkerId,
+    };
     use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
+    use tod_core::verbs::Lease;
 
     use super::MOST_PARTS;
 
@@ -608,6 +705,120 @@ mod tests {
                 ManifestError::TooLong
             )))
         );
+    }
+
+    /// The store holds `stored` and one spend row for `stored.scope`. The row's one hold uses the checkpoint ID
+    /// from a run of `turn_of` as its correlation ID.
+    fn with_left_hold(turn_of: TaskId, stored: &Task) -> crate::Kernel {
+        use tod_core::ports::record_store::{Expect, Record, Transaction};
+        use tod_core::ports::wiring::InMemoryPorts;
+        use tod_core::records::{Admit, CorrelationId, Cost, Hold, RunId, Spend, WorkerId};
+        use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
+
+        let at = Timestamp::from_millis(1);
+        let memory = InMemoryPorts::new(3);
+        let kernel = crate::Kernel::new(memory.ports(), WorkerId::mint(at, 1).unwrap());
+        let (scope, home) = (stored.scope, stored.compartment);
+        let run = RunId::mint(at, 5).unwrap();
+        let anchor = run_entry_id(run, TraceLabel::Checkpoint, 0);
+        let context = TraceContext::new(turn_of, run, Cost::from_billionths(0), scope, home);
+        kernel
+            .write_entry_at(anchor, &context, TraceLabel::Checkpoint.kind(), b"", &[])
+            .unwrap();
+        let correlation = super::recast(anchor.to_bytes(), CorrelationId::mint);
+        let hold = Hold::new(correlation, Cost::from_billionths(7), at);
+        let Admit::Admitted(row) =
+            Spend::new(scope, home, at).admit(Cost::from_billionths(u64::MAX), hold)
+        else {
+            panic!("a hold under the cap");
+        };
+        let rows = Transaction::new()
+            .put(Record::Spend(row), Expect::Absent)
+            .put(Record::Task(stored.clone()), Expect::Absent);
+        kernel.ports.record_store.commit(rows).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_a_lease_of_another_task() {
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let (held, other) = (TaskId::mint(at, 3).unwrap(), TaskId::mint(at, 4).unwrap());
+        let kernel = with_left_hold(other, &Task::new(held, Serves::Goal, scope, home, at));
+        let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
+        let before = spend();
+        let lease = Lease::new(held, FencingToken::new(0).unwrap(), at);
+        let task = Task::new(other, Serves::Goal, scope, home, at);
+        assert_eq!(
+            kernel.settle_left_holds(&lease, &task),
+            Err(crate::KernelError::WrongTask)
+        );
+        assert_eq!(spend(), before, "the other task's hold stands");
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_a_task_row_with_no_whole_lease() {
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let holder = Some(WorkerId::mint(at, 4).unwrap());
+        let token = FencingToken::new(1).unwrap();
+        let not_leased = Err(crate::KernelError::NotLeased);
+        let rows = [
+            ("a holder and an expiry", holder, Some(at), Ok(())),
+            ("no holder and no expiry", None, None, not_leased.clone()),
+            ("a holder and no expiry", holder, None, not_leased.clone()),
+            ("an expiry and no holder", None, Some(at), not_leased),
+        ];
+        for (name, lease_holder, lease_expires_at, want) in rows {
+            let task = Task {
+                lease_holder,
+                lease_expires_at,
+                fencing_token: token,
+                ..Task::new(id, Serves::Goal, scope, home, at)
+            };
+            let kernel = with_left_hold(id, &task);
+            let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
+            let before = spend();
+            let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+            assert_eq!(answer, want, "{name}: the pass's answer");
+            let rule = "the hold stands where the pass refuses the row, and only there";
+            assert_eq!(spend() == before, want.is_err(), "{name}: {rule}");
+        }
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_a_spend_row_with_two_holds_under_one_id() {
+        use tod_core::ports::record_store::{Expect, Record, Transaction};
+
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let token = FencingToken::new(1).unwrap();
+        let task = Task {
+            lease_holder: Some(WorkerId::mint(at, 4).unwrap()),
+            lease_expires_at: Some(at),
+            fencing_token: token,
+            ..Task::new(id, Serves::Goal, scope, home, at)
+        };
+        let kernel = with_left_hold(id, &task);
+        let store = &kernel.ports.record_store;
+        let spend = || store.get(&Key::Spend(scope)).unwrap().expect("a spend row");
+        let single = spend();
+        let Record::Spend(mut row) = single.clone().into_record() else {
+            panic!("a spend row under a spend key");
+        };
+        row.holds.push(row.holds[0].clone());
+        let expect = Expect::Version(single.version());
+        let doubled = Transaction::new().put(Record::Spend(row), expect);
+        store.commit(doubled).unwrap();
+        let before = spend();
+        let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+        assert_eq!(answer, Err(crate::KernelError::Contended));
+        assert_eq!(spend(), before, "both holds stand");
     }
 
     /// The fixture models a turn's manifest.
