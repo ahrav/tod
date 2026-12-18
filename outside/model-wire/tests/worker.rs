@@ -13,11 +13,11 @@ use tod_core::ports::record_store::{
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryKey, EventKind, Key, Scope, ScopeId,
-    SourceCursor, SourceId, TaskId, Timestamp,
+    Authority, Budget, CancelRule, CompartmentId, CorrelationId, Cost, DeliveryKey, EventKind, Key,
+    Scope, ScopeId, SourceCursor, SourceId, TaskId, Timestamp, Trigger,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
-use tod_core::verbs::{ModelPolicy, Step, StepEnd};
+use tod_core::verbs::{ModelPolicy, Step, StepEnd, WaitRequest};
 use tod_kernel::{PassKind, RunLimits, Worker};
 
 const START: u64 = 1_800_000_000_000;
@@ -93,7 +93,39 @@ fn at() -> Timestamp {
     Timestamp::from_millis(START)
 }
 
-fn world() -> (InMemoryPorts, SourceId, ScopeId) {
+struct Waiter {
+    arm: Arm,
+    wait: WaitRequest,
+    step: u8,
+    heard: Notes,
+}
+
+impl ScriptedPeer for Waiter {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        if let Some(reply) = reply {
+            let text = match reply {
+                RunReply::Model(_) => "Model".to_owned(),
+                RunReply::Refused(refusal) => format!("Refused({refusal:?})"),
+                RunReply::Wait(state) => format!("Wait({state:?})"),
+                _ => "another reply".to_owned(),
+            };
+            let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+            heard.push(text);
+        }
+        self.step += 1;
+        match self.step {
+            1 => PeerMove::Ask(RunRequest::RegisterWait(self.wait.clone())),
+            2..=7 => {
+                (self.arm)(Event::Overrun);
+                let question = format!("question {}", self.step);
+                PeerMove::Ask(RunRequest::ModelCall(question.into_bytes()))
+            }
+            _ => PeerMove::Exit,
+        }
+    }
+}
+
+fn world(arrivals: usize) -> (InMemoryPorts, SourceId, ScopeId) {
     let ports = InMemoryPorts::new(7);
     ports.record_store().set(at());
     let scope = ScopeId::mint(at(), 1).expect("a time inside the id range");
@@ -109,7 +141,7 @@ fn world() -> (InMemoryPorts, SourceId, ScopeId) {
         let put = Transaction::new().put(record, Expect::Absent);
         assert_eq!(ports.record_store().commit(put), Ok(()));
     }
-    for n in 0..EVENTS.len() {
+    for n in 0..arrivals {
         let key = DeliveryKey::new(&format!("k-{n}")).expect("a valid key");
         let kind = EventKind::new("feed.a").expect("a valid label");
         let arrival = Arrival::new(key, kind, Vec::new(), format!("event {n}").into_bytes());
@@ -132,13 +164,34 @@ fn scenario(model: Arc<dyn ModelAccess>, arm: Arm) -> Seen {
     scenario_of(model, arm, &EVENTS, policy)
 }
 
+type Notes = Arc<Mutex<Vec<String>>>;
+type MakePeer = dyn Fn(usize, Notes) -> Box<dyn ScriptedPeer> + Send + Sync;
+
 fn scenario_of(
     model: Arc<dyn ModelAccess>,
     arm: Arm,
     events: &'static [Event],
     policy: ModelPolicy,
 ) -> Seen {
-    let (ports, source, scope) = world();
+    let make = move |place: usize, heard: Notes| -> Box<dyn ScriptedPeer> {
+        Box::new(Actor {
+            arm: Arc::clone(&arm),
+            event: events[place % events.len()],
+            step: 0,
+            heard,
+        })
+    };
+    drive(model, policy, 0, EVENTS.len(), Box::new(make))
+}
+
+fn drive(
+    model: Arc<dyn ModelAccess>,
+    policy: ModelPolicy,
+    wait_budget: u64,
+    arrivals: usize,
+    make: Box<MakePeer>,
+) -> Seen {
+    let (ports, source, scope) = world(arrivals);
     let mut wired = ports.ports();
     wired.model_access = model;
     let runner = InMemoryRunner::default();
@@ -152,17 +205,12 @@ fn scenario_of(
             known.push(task);
             known.len() - 1
         });
-        Box::new(Actor {
-            arm: Arc::clone(&arm),
-            event: events[place % events.len()],
-            step: 0,
-            heard: Arc::clone(&notes),
-        })
+        make(place, Arc::clone(&notes))
     }));
     let page = PageLimit::new(8).expect("a page of 8 rows");
     let limits = RunLimits::new(300, 5_000, page);
     let worker = Worker::new(wired, Arc::new(runner), vec![source], limits).expect("a worker");
-    let mut worker = worker.with_model(policy, Cost::from_billionths(0));
+    let mut worker = worker.with_model(policy, Cost::from_billionths(wait_budget));
     let (mut now, mut idle) = (START, 0);
     let (mut runs, mut current) = (Vec::new(), Vec::new());
     for _ in 0..PASSES {
@@ -283,6 +331,45 @@ fn the_worker_under_a_bill_above_the_quote() {
         println!(
             "{name}\ttasks {:?}, settled {}, billed {billed} for {requests} requests",
             seen.tasks, seen.settled
+        );
+    }
+}
+
+#[test]
+fn a_wait_budget_under_bills_above_the_quote() {
+    const BUDGET: u64 = 600_000;
+    let subjects = [
+        ("the wire adapter", rig::sound()),
+        (
+            "PassesABillAboveTheQuote",
+            rig::broken(Flaw::PassesABillAboveTheQuote),
+        ),
+    ];
+    for (name, subject) in subjects {
+        let provider = subject.provider.clone();
+        let arm: Arm = Arc::new(move |event| rig::arm(&provider, event));
+        let text = b"Answer in one line.\n".to_vec();
+        let policy = ModelPolicy::new(rig::model("large"), rig::rules(), text, 8);
+        let make = move |place: usize, heard: Notes| -> Box<dyn ScriptedPeer> {
+            let id = CorrelationId::mint(at(), 100 + place as u128);
+            let id = id.expect("a time inside the id range");
+            let deadline = Timestamp::from_millis(START + 3_600_000);
+            let (trigger, rule) = (Trigger::CompletionEvent, CancelRule::WithTask);
+            Box::new(Waiter {
+                arm: Arc::clone(&arm),
+                wait: WaitRequest::new(id, trigger, deadline, rule),
+                step: 0,
+                heard,
+            })
+        };
+        let seen = drive(subject.model.clone(), policy, BUDGET, 1, Box::new(make));
+        println!("{name}\t{}", seen.runs.join(" | "));
+        println!("{name}\theard {:?}", seen.heard);
+        let billed: u64 = subject.provider.billed().iter().sum();
+        let requests = subject.provider.requests().len();
+        println!(
+            "{name}\ta wait budget of {BUDGET}: settled {}, billed {billed} for {requests} requests",
+            seen.settled
         );
     }
 }
