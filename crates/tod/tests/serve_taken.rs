@@ -1321,7 +1321,11 @@ fn lengths(layout: &Layout) -> String {
 }
 
 fn limiting(bytes: usize) -> String {
-    format!("trap '' XFSZ && exec prlimit --fsize={bytes} \"$0\" \"$@\"")
+    let limit = format!("exec prlimit --fsize={bytes} \"$0\" \"$@\"");
+    if std::env::var_os("TOD_TAKEN_SIGNAL").is_some() {
+        return limit;
+    }
+    format!("trap '' XFSZ && {limit}")
 }
 
 fn limit_stands(bytes: usize) -> bool {
@@ -1336,7 +1340,7 @@ fn limit_stands(bytes: usize) -> bool {
     })
 }
 
-fn under_limit(case: &Case, bytes: usize, role: &str) -> (Option<i32>, Vec<String>) {
+fn under_limit(case: &Case, bytes: usize, role: &str) -> (String, Vec<String>) {
     let exe = std::env::current_exe().expect("the test binary's path");
     let ran = Process::new("sh")
         .args(["-c", &limiting(bytes)])
@@ -1350,7 +1354,11 @@ fn under_limit(case: &Case, bytes: usize, role: &str) -> (Option<i32>, Vec<Strin
         .expect("the child runs under a file size limit");
     let out = String::from_utf8_lossy(&ran.stdout);
     let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
-    (ran.status.code(), lines.map(str::to_owned).collect())
+    let ended = match ran.status.signal() {
+        Some(signal) => format!("signal {signal}"),
+        None => format!("exit {:?}", ran.status.code()),
+    };
+    (ended, lines.map(str::to_owned).collect())
 }
 
 fn whole_pages(main: &Path) -> std::io::Result<u64> {
@@ -1516,7 +1524,7 @@ fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) ->
             .and_then(|(_, at)| at.parse().ok());
         clock.advance(moved.map_or(0, |at: u64| at.saturating_sub(clock.now())));
         lines.push(format!(
-            "start {start} under the limit: exit {code:?}; {told}; health {}; {}",
+            "start {start} under the limit: {code}; {told}; health {}; {}",
             health_line(&layout),
             lengths(&layout)
         ));
@@ -1557,7 +1565,8 @@ fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) ->
             count of starts under the limit and the count of arrivals ahead of each later start; \
             TOD_TAKEN_INSIDE sends under the limit, TOD_TAKEN_KILL_FIRST kills a host with no limit that \
             many microseconds behind its start, TOD_TAKEN_KEEP leaves the root behind the starts, \
-            TOD_TAKEN_MEND names another mend of a cut record file (cut, read or nolog)"]
+            TOD_TAKEN_MEND names another mend of a cut record file (cut, read or nolog), \
+            TOD_TAKEN_SIGNAL leaves the signal of a refused write at its default"]
 fn a_sweep_of_file_size_limits_under_restarts() {
     let spec = std::env::var("TOD_TAKEN_LIMIT").expect("TOD_TAKEN_LIMIT is set");
     let [first, last, step, count, threads, len, starts, flow] = numbers(&spec);
