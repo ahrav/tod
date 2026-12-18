@@ -4539,6 +4539,49 @@ mod directory_sync {
         }
 
         #[test]
+        fn the_gate_syncs_an_empty_log_whose_mode_the_open_set() {
+            let masked = |name| {
+                let dir = closed_store(name);
+                File::create_new(log(&dir)).expect("make an empty log");
+                fs::set_permissions(log(&dir), fs::Permissions::from_mode(0o000))
+                    .expect("mask the log");
+                dir
+            };
+            let dir = masked("gate-masked");
+            let syncs = Syncs::new(&dir, None);
+            let (store, count) = counted(&dir, None, &syncs);
+            let store = store.expect("the open");
+            assert_eq!(
+                syncs.calls(),
+                [("log", Some(0)), ("directory", Some(0))],
+                "the entry once at 0 bytes, then the directory"
+            );
+            assert_eq!(
+                checkpoints(&dir, &store, count),
+                0,
+                "the step ran no checkpoint"
+            );
+            assert!(holds(&store, 1), "record 1 reads");
+            drop(store);
+            remove(&dir);
+            let dir = masked("gate-masked-fails");
+            let syncs = Syncs::new(&dir, Some("log"));
+            let answer = body(&dir, None, &syncs).map(drop);
+            let failed = OpenError::Failed {
+                step: SYNC,
+                class: ErrorClass::Io,
+                code: 5,
+            };
+            assert_eq!(
+                answer,
+                Err(failed),
+                "no handle where the entry's sync fails"
+            );
+            assert_eq!(syncs.calls(), [("log", Some(0))], "no directory sync");
+            remove(&dir);
+        }
+
+        #[test]
         fn a_denied_checkpoint_refuses_the_call_and_copies_no_frame() {
             let dir = logged_store("denied-step");
             let mut connection = connect(&dir);
