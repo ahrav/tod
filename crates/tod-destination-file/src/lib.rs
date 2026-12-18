@@ -23,6 +23,7 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -441,7 +442,8 @@ impl HookedDestination {
 
     /// `read` returns the metadata of the handle's descriptor and the file's bytes from its start, read through
     /// that descriptor under the file's shared lock. The shared lock excludes an append through another handle
-    /// for the length of the read.
+    /// for the length of the read. The read is positional, so the descriptor's offset stays where the call
+    /// found it.
     ///
     /// # Errors
     ///
@@ -449,13 +451,13 @@ impl HookedDestination {
     /// [`Self::BOUND`].
     pub fn read(&self) -> Result<(fs::Metadata, Vec<u8>), PortError> {
         let mut handle = self.plain.handle();
-        let mut file = handle.as_ref().ok_or_else(retired)?;
+        let file = handle.as_ref().ok_or_else(retired)?;
         file.lock_shared()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
         let mut bytes = Vec::new();
         let read = file.metadata().and_then(|found| {
-            file.seek(SeekFrom::Start(0))?;
-            file.take(Self::BOUND + 1).read_to_end(&mut bytes)?;
+            bytes.resize(found.len().min(Self::BOUND + 1) as usize, 0);
+            file.read_exact_at(&mut bytes, 0)?;
             Ok(found)
         });
         let read = read.map_err(|error| failed(PortErrorKind::Unavailable, "read", &error));
@@ -546,8 +548,9 @@ mod common;
 mod tests {
     use std::collections::VecDeque;
     use std::fs::{self, File, TryLockError};
-    use std::io::{self, ErrorKind, Write};
+    use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::destination::Destination;
@@ -722,6 +725,23 @@ mod tests {
             Err(PortErrorKind::Unavailable)
         );
         assert!(lock_is_free(&scratch.file));
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_hooked_read_leaves_the_shared_offset_of_its_descriptor_at_7() {
+        let scratch = Scratch::new("read-offset");
+        let plain = Arc::new(scratch.open());
+        let hooked = super::HookedDestination::over(plain.clone(), Box::new(|_, _, _| {}));
+        hooked
+            .deliver(&operation("post", b"one"), b"one")
+            .expect("a write");
+        let held = plain.handle().as_ref().map(File::try_clone);
+        let mut shared = held.expect("a live handle").expect("a clone");
+        shared.seek(SeekFrom::Start(7)).unwrap();
+        let (_, bytes) = hooked.read().expect("a read");
+        assert_eq!(shared.stream_position().unwrap(), 7, "shared sink offset");
+        assert_eq!(bytes, fs::read(&scratch.file).unwrap(), "from the start");
         scratch.finish();
     }
 

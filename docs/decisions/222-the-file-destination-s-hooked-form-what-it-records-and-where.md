@@ -30,7 +30,9 @@ answers them.
 Its read and its bound: `HookedDestination::read` returns the metadata of the handle's descriptor and the file's
 bytes from its start. It takes the handle's mutex and the file's shared lock, as a `lookup` does, reads at most
 `HookedDestination::BOUND` bytes and one more through that descriptor, and answers `Unavailable` for a file longer
-than the bound, for a failed lock, read or release, and on a retired handle. `BOUND` is 1,048,576 bytes. A passing
+than the bound, for a failed lock, read or release, and on a retired handle. `BOUND` is 1,048,576 bytes. The read
+is by position from the file's start, so a call leaves the descriptor's offset where it found it; the unit case
+`a_hooked_read_leaves_the_shared_offset_of_its_descriptor_at_7` holds an offset of 7 across a read. A passing
 `kill-after-accept` leaves 468 bytes in its sink, two lines of 234 bytes each, read at the seeds 0 to 11, so the
 bound stands above two thousand times what a drill writes, and one read holds at most the bound and one byte in
 memory. The drill's snapshot takes the sink's lines from this read. No case holds that the read takes the shared
