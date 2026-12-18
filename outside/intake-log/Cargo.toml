@@ -23,6 +23,8 @@ tod-core = { path = "../../crates/tod-core" }
 intake-log = { path = ".", features = ["mutants"] }
 # The shipped spool adapter, which `tests/shipped.rs` runs under the further cases and the seeded comparison.
 tod-intake-spool = { path = "../../crates/tod-intake-spool" }
+# The kernel, whose `intake` verb `tests/kernel.rs` runs over the adapter and its variants.
+tod-kernel = { path = "../../crates/tod-kernel" }
 
 [profile.dev]
 opt-level = 1
