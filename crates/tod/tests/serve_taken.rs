@@ -220,7 +220,8 @@ fn faults_line(opened: &Opened) -> impl Fn() -> String + use<> {
     let spool = opened.spool.clone();
     move || {
         let records = records.fault();
-        let records = records.map(|fault| format!("{:?}/{}", fault.class(), fault.code()));
+        let records = records
+            .map(|fault| format!("{:?}/{} at {}", fault.class(), fault.code(), fault.phase()));
         let blobs = blobs.fault();
         let blobs = blobs.map(|fault| format!("{:?}/{}", fault.class, fault.code));
         let spool = spool.is_dead().then(|| "dead".to_owned());
@@ -1396,6 +1397,25 @@ fn opens(lines: &[String]) -> bool {
     lines.iter().any(|line| line.contains("\"status 0;"))
 }
 
+fn sent_under(case: &Case, bytes: usize, sizes: [usize; 3]) -> (Vec<Sent>, String) {
+    let [count, threads, len] = sizes;
+    let role = format!("{SENDER}{count} {threads} {len}");
+    let (_, lines) = under_limit(case, bytes, &role);
+    let told = lines.iter().filter_map(|line| line.strip_prefix(TAKEN));
+    let told: BTreeSet<&str> = told.collect();
+    let sent = (0..count).map(|at| {
+        let key = format!("a{at:03}");
+        Sent {
+            position: told.contains(key.as_str()).then_some(0),
+            key,
+            refusal: String::new(),
+            dead: false,
+        }
+    });
+    let answered = lines.iter().find_map(|line| line.strip_prefix(ANSWERED));
+    (sent.collect(), answered.unwrap_or("no line").to_owned())
+}
+
 fn record_file(layout: &Layout) -> PathBuf {
     layout
         .data()
@@ -1418,7 +1438,21 @@ fn limited_run(
     assert!(limit_stands(bytes), "sh and prlimit set a file size limit");
     lines.push(format!("the limit: {bytes} bytes"));
     let [count, threads, len] = sizes;
-    let mut sent = produce(&layout, "a", count, threads, len);
+    let mut sent = if std::env::var_os("TOD_TAKEN_INSIDE").is_some() {
+        let (sent, answered) = sent_under(&case, bytes, sizes);
+        lines.push(format!("senders under the limit: {answered}"));
+        sent
+    } else {
+        produce(&layout, "a", count, threads, len)
+    };
+    if let Ok(micros) = std::env::var("TOD_TAKEN_KILL_FIRST") {
+        let micros = micros.parse().expect("a count of microseconds");
+        let _ = killed(started(&case, HOST), Instant::now(), micros);
+        lines.push(format!(
+            "a host with no limit, killed: {}",
+            lengths(&layout)
+        ));
+    }
     lines.push(format!("answers: {}; {}", answers(&sent), lengths(&layout)));
     for start in 0..starts {
         if flow > 0 && start > 0 {
@@ -1446,6 +1480,12 @@ fn limited_run(
     }
     let (_, told) = under_limit(&case, bytes, &format!("{READ}{}", clock.now()));
     lines.push(format!("under the limit: {}", told.join(" | ")));
+    if std::env::var_os("TOD_TAKEN_KEEP").is_some() {
+        lines.push(format!("kept: {}", case.root().display()));
+        return lines;
+    }
+    let again = resent(&layout, &sent, len);
+    lines.push(format!("sent again with no limit: {}", answers(&again)));
     let mut after = lifted(&case, &clock, &keys, &sent, "lifted");
     if !opens(&after) {
         after.push(mended(&layout));
@@ -1568,4 +1608,16 @@ fn a_file_size_limit_at_a_page_end_that_stays_keeps_whole_pages_and_heals_once_l
     assert!(read.contains("empty the store's log"), "{read}");
     whole_end(&lines, "lifted", count);
     assert!(lines.iter().all(|line| !line.starts_with("mended")));
+}
+
+#[test]
+#[ignore = "a read of a root that an earlier run kept: TOD_TAKEN_ROOT holds its path"]
+fn a_read_of_a_kept_root() {
+    let root = PathBuf::from(std::env::var_os("TOD_TAKEN_ROOT").expect("TOD_TAKEN_ROOT is set"));
+    let (layout, clock) = (
+        Layout::new(&root).expect("the root resolves"),
+        StoreClock::at(START),
+    );
+    let records = caught(|| stored(&layout, &clock).map(|stored| stored.tasks));
+    eprintln!("taken: kept: records {records:?}; {}", lengths(&layout));
 }
