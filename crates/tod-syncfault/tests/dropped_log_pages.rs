@@ -150,12 +150,7 @@ fn wait_for(path: &Path, what: &str) {
 
 /// The function returns `true` with `child` paused before its `nth` one-byte read of a log whose name ends
 /// with `log`, and `false` when `child` ends first. The caller arms `any byte` before it starts `child`.
-fn stand_ahead_of_the_second_write(
-    shadow: &Path,
-    log: &str,
-    nth: usize,
-    child: &mut Child,
-) -> bool {
+fn stand_ahead_of_a_one_byte_read(shadow: &Path, log: &str, nth: usize, child: &mut Child) -> bool {
     let (arm, reached) = (shadow.join("hold.arm"), shadow.join("hold.reached"));
     let began = Instant::now();
     let mut seen = 0;
@@ -217,7 +212,7 @@ fn behind_a_later_start(store: &str, fail: &str, window: Window, evict: bool) ->
     let mut child = later.spawn().expect("start the later process");
     match window {
         Window::Step => assert!(
-            stand_ahead_of_the_second_write(&shadow, suffix, nth, &mut child),
+            stand_ahead_of_a_one_byte_read(&shadow, suffix, nth, &mut child),
             "the later start reaches its stop"
         ),
         Window::Copy => wait_for(
@@ -1059,6 +1054,8 @@ fn no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill
 
 /// What the root holds behind the starts of `behind_a_service_whose_commit_failed`.
 struct Root {
+    /// The later start ended with the stores unopened.
+    refused: bool,
     /// The later start opened the stores, or the start behind it did.
     opened: bool,
     /// `tod status` ended with status 0.
@@ -1080,6 +1077,9 @@ enum Opener {
     Status,
     Refused,
     Alone,
+    /// The service opens alone and pauses before its open's one-byte read of the record store's log,
+    /// behind its connection's recovery and ahead of its validation.
+    Checked,
     Blob,
     /// The holder fails to sync `spool.db-wal`. The service opens alone.
     Spool,
@@ -1153,7 +1153,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     first.wait().expect("wait for the first start");
 
     fs::write(case.dir.join("step-holder"), "ahead").expect("write the holder's step");
-    let alone = matches!(opener, Opener::Alone | Opener::Blob | Opener::Spool);
+    let alone = matches!(
+        opener,
+        Opener::Alone | Opener::Checked | Opener::Blob | Opener::Spool
+    );
     let failed = if opener == Opener::Blob {
         let listed = fs::read_dir(data.join("blobs")).expect("list the blob store");
         let mut names = listed.filter_map(Result::ok).map(|entry| entry.file_name());
@@ -1236,7 +1239,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         assert!(wal.exists(), "the holder's process ended and its log stays");
         let (cached, _, commit) = ends(&wal);
         let whole = match opener {
-            Opener::Alone => cached > 2 && commit == cached,
+            Opener::Alone | Opener::Checked => cached > 2 && commit == cached,
             Opener::Blob => data.join("blobs").join(&failed).exists(),
             Opener::Spool => data.join("spool").join(&failed).exists(),
             _ if leased => cached > 2 && commit == cached,
@@ -1262,10 +1265,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         }
         start
     } else {
-        let (log, nth) = if opener == Opener::Blob {
-            (failed.as_str(), 1)
-        } else {
-            ("store.db-wal", 2)
+        let (log, nth) = match opener {
+            Opener::Blob => (failed.as_str(), 1),
+            Opener::Checked => ("store.db-wal", 1),
+            _ => ("store.db-wal", 2),
         };
         fs::write(shadow.join("hold.arm"), "any byte").expect("arm the gate");
         let mut first = match opener {
@@ -1281,7 +1284,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         };
         let mut first = first.spawn().expect("start the first opener");
         assert!(
-            stand_ahead_of_the_second_write(&shadow, log, nth, &mut first),
+            stand_ahead_of_a_one_byte_read(&shadow, log, nth, &mut first),
             "the first opener reaches its stop"
         );
         first
@@ -1297,11 +1300,13 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         labels.remove(0);
     }
     let mut opened = false;
+    let mut refused = false;
     for label in labels {
         until("the start opens or ends", &|| {
             held(&notes(label), started) == 1 || held(&notes(label), "end\t") == 1
         });
         opened = held(&notes(label), started) == 1;
+        refused |= label == "later" && !opened;
         assert!(
             !(opened && opener == Opener::Refused && label == "later"),
             "the start whose spool's sync fails ends"
@@ -1334,6 +1339,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     };
     Root {
         opened,
+        refused,
         answered: status.status.success(),
         said: said.lines().next().unwrap_or_default().to_owned(),
         damage: dump.lines().filter(damaged).map(str::to_owned).collect(),
@@ -1417,6 +1423,29 @@ fn the_service_alone_opens_behind_a_kill_inside_its_failed_commit() {
         false,
         Opener::Alone,
     ));
+}
+
+#[test]
+fn the_service_alone_opens_behind_a_stop_ahead_of_its_validation_behind_a_kill_inside_its_failed_commit()
+ {
+    let root = behind_a_service_whose_commit_failed(true, false, Opener::Checked);
+    assert!(!root.refused, "the later start opens the stores");
+    opens_whole_with_no_pause(&root);
+}
+
+/// The failed commit holds the page of the table `meta`, which the open's validation reads through the
+/// log. With the log's pages gone at this stop the later start's open of the record store fails in
+/// that validation, ahead of its first-use step, and copies nothing. The start behind it recovers the
+/// log that the device holds and opens with every acknowledged delivery's event.
+#[test]
+fn the_service_alone_refuses_once_and_opens_where_the_logs_pages_leave_ahead_of_its_validation_behind_a_kill_inside_its_failed_commit()
+ {
+    let root = behind_a_service_whose_commit_failed(true, true, Opener::Checked);
+    assert!(
+        root.refused,
+        "the later start's open refuses the record store"
+    );
+    opens_whole_with_no_pause(&root);
 }
 
 #[test]
