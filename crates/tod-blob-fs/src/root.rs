@@ -224,7 +224,8 @@ impl FsBlobStore {
     /// the lookup's error and another entry a fault of class other, each at "sync the root".
     pub(crate) fn sync_root(&self) -> Result<(), Fault> {
         let root = self.root_handle.as_ref().map_err(|&fault| fault)?;
-        root.sync_all().map_err(|error| Fault::io(ROOT_SYNC, &error))?;
+        root.sync_all()
+            .map_err(|error| Fault::io(ROOT_SYNC, &error))?;
         self.rooted()
     }
 
