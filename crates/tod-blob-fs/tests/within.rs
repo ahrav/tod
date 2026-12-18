@@ -76,6 +76,17 @@ mod within {
                 "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
             ))
             .expect("rewrite the file's pages");
+        let found: i64 = plain
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("read the page size back");
+        let mode: String = plain
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read the journal mode back");
+        assert_eq!(
+            (found, mode.as_str()),
+            (i64::try_from(page).expect("a page size fits i64"), "wal"),
+            "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
+        );
         plain.close().expect("close the plain connection");
     }
 

@@ -2804,6 +2804,17 @@ fn repaged(path: &Path, page: i64) {
             "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
         ))
         .expect("rewrite the file's pages");
+    let found: i64 = plain
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("read the page size back");
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode back");
+    assert_eq!(
+        (found, mode.as_str()),
+        (page, "wal"),
+        "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
+    );
     plain.close().expect("close the plain connection");
 }
 
@@ -5527,10 +5538,14 @@ mod first_use {
             let at = compartment(95);
             let (dir, root) = stored("a_pass_that_a_reader_holds_back", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
-            repaged(&path, 1024);
             assert!(
                 !sidecar(&path, "-wal").exists(),
                 "the last close left no log"
+            );
+            repaged(&path, 1024);
+            assert!(
+                !sidecar(&path, "-wal").exists(),
+                "the rewrite's close left no log"
             );
             let file = saved(&path);
             let store = open(&root);
@@ -5545,6 +5560,11 @@ mod first_use {
                 acknowledged.push(bytes);
             };
             (0..3).for_each(&mut put);
+            assert_eq!(
+                pragma(&store, at, "page_size"),
+                1024,
+                "the case's file has 1,024-byte pages"
+            );
             assert_eq!(
                 pragma(&store, at, "wal_autocheckpoint"),
                 0,
@@ -5646,6 +5666,11 @@ mod first_use {
             let store = open(&root);
             let large = numbered(0, 600 << 10);
             assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)));
+            assert_eq!(
+                pragma(&store, at, "page_size"),
+                1024,
+                "the case's file has 1,024-byte pages"
+            );
             let third = open_file(&path).expect("open a third connection");
             let (_, frames, mark) = reading(&third);
             assert!(
