@@ -284,11 +284,12 @@ mod tests {
     use tod_core::ports::destination::Destination;
     use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
     use tod_core::ports::intake::{Arrival, Intake};
-    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::predicates::{HeldWrite, check_state};
     use tod_core::records::{
-        Alert, ContentHash, DeliveryKey, DestinationId, EffectKind, EventKind, Key, Operation,
-        OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
+        Alert, CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, Event, EventId,
+        EventKind, Key, Operation, OperationId, Position, Receipt, ScopeId, Serves, TaskId,
+        Timestamp, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_store_sqlite::HostClock;
@@ -342,7 +343,17 @@ mod tests {
         let sink = world.layout.data().join(SINK);
         let mut file = OpenOptions::new().append(true).open(&sink).unwrap();
         file.write_all(br#"{"key":"ab"#).expect("a torn line");
+        for (operation, _) in &sent {
+            let put = Record::Operation(operation.clone());
+            let put = Transaction::new().put(put, Expect::Absent);
+            world.opened.records.commit(put).expect("a commit");
+        }
         let snapshot = world.snapshot().expect("a snapshot");
+        let stored: Vec<OperationId> = snapshot.operations().map(|held| held.id).collect();
+        assert_eq!(stored, [sent[1].0.id, sent[0].0.id], "each operation");
+        let scanned = |kind| world.opened.records.scan(kind).expect("a scan").len();
+        let rows: usize = RecordKind::ALL.into_iter().map(scanned).sum();
+        assert_eq!(snapshot.records().len(), rows, "every record of every kind");
         let test = DestinationId::new("test").unwrap();
         let log = &snapshot.destinations()[&test];
         let writes = ["line-1", "line-2"].map(|line| Receipt::new(line).unwrap());
@@ -595,6 +606,29 @@ mod tests {
         assert_eq!(world.stored(&judge, &other), Ok(None), "another payload");
         let absent = arrival("absent").unwrap();
         assert_eq!(world.stored(&judge, &absent), Ok(None), "no event");
+        let stored = judge.last().unwrap().events().next().expect("the event");
+        let (key, placed) = (Key::Event(stored.id), stored.clone());
+        let put = |event: &Event, expect: Expect| {
+            let put = Transaction::new().put(Record::Event(event.clone()), expect);
+            world.opened.records.commit(put).expect("a commit");
+        };
+        let version = || world.opened.records.get(&key).unwrap().unwrap().version();
+        let mut elsewhere = placed.clone();
+        elsewhere.compartment = CompartmentId::of(ScopeId::STORE);
+        assert_ne!(elsewhere.compartment, world.compartment);
+        put(&elsewhere, Expect::Version(version()));
+        world.observe(&mut judge).expect("a snapshot");
+        let found = world.stored(&judge, &sent);
+        assert_eq!(found, Ok(None), "an event of another compartment");
+        put(&placed, Expect::Version(version()));
+        world.observe(&mut judge).expect("a snapshot");
+        assert_eq!(world.stored(&judge, &sent), Ok(Some(placed.id)));
+        let mut twin = placed.clone();
+        twin.id = EventId::mint(START, 1).unwrap();
+        put(&twin, Expect::Absent);
+        world.observe(&mut judge).expect("a snapshot");
+        let found = world.stored(&judge, &sent);
+        assert_eq!(found, Ok(None), "two events of one delivery");
         assert!(world.remove(), "the run's names are removed");
         let mut world = World::build(case.path(), Drill::CancelWait, 6).expect("a world");
         world.append(&arrival("early").unwrap()).unwrap();

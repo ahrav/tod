@@ -459,6 +459,7 @@ mod dr_4_one_line_and_status {
 
     #[test]
     fn the_built_binary_prints_one_passing_line_whose_seed_replays_byte_for_byte() {
+        let mut seeds = BTreeSet::new();
         for (name, drill, _, _, _) in CONTRACT {
             let case = Case::new("drill-binary");
             let (tmp, cwd) = (dir(&case, "tmp", 0o1777), dir(&case, "cwd", 0o700));
@@ -471,6 +472,10 @@ mod dr_4_one_line_and_status {
             let (line, value) = one_line(&output.stdout);
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert!(seed < 1 << 53, "a seed that a double holds exactly: {line}");
+            assert!(
+                seeds.insert(seed),
+                "each start draws a seed of its own: {line}"
+            );
             assert_eq!(line, expected(drill, "pass", seed, &[]));
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
@@ -512,6 +517,27 @@ mod dr_4_one_line_and_status {
             Vec::new(),
             "each directory is gone"
         );
+        case.finish();
+    }
+
+    #[test]
+    fn two_plays_at_one_seed_end_in_equal_stores() {
+        let case = Case::new("drill-replay");
+        for drill in Drill::ALL {
+            let last = |seed: u64| {
+                let (played, judged) = played(drill, seed, case.root(), Recovery::Played);
+                assert_eq!(judged.verdict(), Verdict::Pass, "{drill:?}: {judged:?}");
+                let last = played.judge.last().expect("a snapshot").clone();
+                assert!(played.world.remove(), "the run's names are removed");
+                last
+            };
+            let (first, again, other) = (last(7), last(7), last(8));
+            assert_eq!(
+                first, again,
+                "{drill:?}: every record, log and time at seed 7"
+            );
+            assert_ne!(first, other, "{drill:?}: seed 8 plays another world");
+        }
         case.finish();
     }
 
