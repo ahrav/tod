@@ -229,8 +229,9 @@ shared; the step ran because this open's check found no engine connection on the
 shared and runs no step: beside a log of 0 bytes its check takes no engine lock and passes; it reads an entry of
 0 bytes, cannot tell it from an idle log, and admits
 reads with no sync behind the truncation, so a power loss can put an older prefix of frames back, by entry 278's
-mechanism. A producer in
-another process is such a holder, so the first deployment can reach the state. This rule keeps it as a stated
+mechanism. An idle producer of another process holds the engine's shared lock on the spool's file, so the next
+open's check answers busy beside a log that holds bytes and the open joins with no step; an open runs its step
+under the shared lock only beside a holder of the directory's lock that holds no connection. This rule keeps it as a stated
 limit, limit 3 of entry 278, and builds no barrier. A barrier would stand on a producer's open, which is on the append path: either the
 open whose sync failed leaves the next open a way to tell the state from an idle log, or a shared join syncs an
 empty entry it finds. No barrier was built on this rule's head and none was measured on the bench host.
@@ -246,7 +247,9 @@ producer's record lock on the spool's file (the seat's correction of 18 December
 producer of another process holds the directory's lock, one lock on the log's index and the engine's shared lock
 on the spool's file, the next open's check answers the engine's busy code 5, and the open joins and runs no step:
 the kernel's lock table and the open read so in 3 of 3 runs on this rule's head on 18 December, beside a child of
-the crate's test binary that opens the spool, appends once and stands. In three cases
+the crate's test binary that opens the spool, appends once and stands, and the case
+`an_open_beside_a_producer_of_another_process_joins_and_runs_no_step` of `tests/attached.rs` holds the open's
+side. In three cases
 the holder is a descriptor that keeps the directory's lock shared and holds no connection, behind a log whose
 every sync passed and behind a failed sync of the log that left its pages dirty or clean. In the fifth no holder
 stands, and the next open syncs the empty entry. Beside a holder the next open synced the directory alone, which
