@@ -298,6 +298,32 @@ fn an_answer_above_its_quote_raises_one_alert_with_its_quote_and_its_cost() {
 }
 
 #[test]
+#[ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"]
+fn a_second_alert_stands_once_the_scope_row_has_moved() {
+    let world = whole(Flaw::CostIsTwiceTheQuote);
+    assert_eq!(world.notes().len(), 1);
+    let store = world.memory.record_store();
+    let row = store.get(&Key::Scope(world.scope)).expect("a read");
+    let row = row.expect("the scope's row");
+    let version = row.version();
+    let put = Transaction::new().put(row.into_record(), Expect::Version(version));
+    assert_eq!(store.commit(put), Ok(()));
+    let outcome = world.turn(1);
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+        "{outcome:?}"
+    );
+    let cost = world.last().reported.expect("an answer").billionths();
+    let notes = world.notes();
+    assert_eq!(notes.len(), 2);
+    let texts: Vec<String> = notes.iter().map(|note| world.text(note)).collect();
+    println!("{texts:?}");
+    assert!(texts.iter().any(|text| text.contains(&cost.to_string())));
+    let _ = world.turn(2);
+    assert_eq!(world.notes().len(), 2);
+}
+
+#[test]
 fn the_next_reservation_is_refused_where_the_true_sum_passes_the_cap() {
     let probe = world(Flaw::Sound, ROOMY);
     let _ = probe.turn(0);
