@@ -598,9 +598,10 @@ fn an_admission_refused_behind_the_kept_connection_leaves_an_empty_logs_mode_as_
         (ALONE, denied.clone(), Some((0o400, 0))),
         (SHARED, denied, Some((0o600, 0))),
     ];
-    let state = |log: &Path| {
-        let seen = fs::symlink_metadata(log).ok()?;
-        Some((seen.mode() & 0o777, seen.len()))
+    let state = |log: &Path| match fs::symlink_metadata(log) {
+        Ok(seen) => Some((seen.mode() & 0o777, seen.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("the read of the log's entry fails: {error}"),
     };
     let mut case = case("late-refusal-log-mode");
     for (index, (row, answer, left)) in rows.into_iter().enumerate() {
