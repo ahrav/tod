@@ -12,13 +12,15 @@ use std::{error, fmt};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId, Timestamp, encode,
+    CorrelationId, DeliveryId, EventId, FormError, Key, MAX_BODY_LEN, SourceId, TaskId, TaskState,
+    Timestamp, encode,
 };
 
+use crate::broken::{self, Own};
 use crate::clock::Clock;
 use crate::frame::{self, MAGIC, Next, Row};
 use crate::mutant::Mutant;
@@ -56,15 +58,26 @@ impl From<io::Error> for OpenError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// The handle `create` or `open` returned.
+    First,
+    /// A handle `handle` made.
+    Further,
+    /// A handle `stopped` made: it refuses every commit.
+    Stopped,
+}
+
 pub struct LogStore {
     shared: Arc<Shared>,
-    stopped: bool,
+    role: Role,
+    own: Own,
 }
 
 impl fmt::Debug for LogStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LogStore")
-            .field("stopped", &self.stopped)
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }
@@ -86,6 +99,9 @@ struct Inner {
     file_mark: u64,
     /// Set once a write left the file in a state this value cannot name; every later commit is `Unavailable`.
     quarantined: bool,
+    /// The count of this value's clock readings and whether its open has replayed the file; mutants read both.
+    readings: u64,
+    opened: bool,
     state: State,
 }
 
@@ -162,6 +178,48 @@ impl Inner {
         self.end += bytes.len() as u64;
         Ok(())
     }
+
+    /// Writes the frame of a judged transaction and applies its puts. A commit with no put writes a frame only
+    /// where this value's clock mark lies above the file's, so that another value's `now` reads at least the
+    /// readings taken here before the commit.
+    fn write(
+        &mut self,
+        transaction: &Transaction,
+        stored: &[(u64, Vec<u8>)],
+        shared: &Shared,
+    ) -> Result<(), CommitError> {
+        let mutant = shared.mutant;
+        let marked =
+            self.mark <= self.file_mark || mutant == Some(Mutant::GuardOnlyCommitWritesNoMark);
+        if stored.is_empty() && marked {
+            return Ok(());
+        }
+        let mut rows: Vec<Row<'_>> = transaction
+            .puts()
+            .iter()
+            .zip(stored)
+            .map(|(put, (version, body))| Row {
+                kind: put.key().kind(),
+                version: *version,
+                body,
+            })
+            .collect();
+        let mut mark = self.mark;
+        match mutant {
+            Some(Mutant::MarkNotInFrame) => mark = 0,
+            Some(Mutant::FrameHoldsFirstPutOnly) => rows.truncate(1),
+            Some(Mutant::FrameVersionsAllOne) => rows.iter_mut().for_each(|row| row.version = 1),
+            _ => {}
+        }
+        if mutant != Some(Mutant::CommitWritesNoFrame) {
+            self.append(&frame::frame(mark, &rows), shared.durability)?;
+        }
+        self.file_mark = self.file_mark.max(mark);
+        for (put, (version, _)) in transaction.puts().iter().zip(stored) {
+            self.state.put(put.record().clone(), *version, mutant);
+        }
+        Ok(())
+    }
 }
 
 impl Shared {
@@ -175,16 +233,21 @@ impl Shared {
             inner.file.lock_shared()?;
         }
         let mut locked = Locked { inner };
-        locked.inner.catch_up(self, exclusive)?;
+        let stale = self.mutant == Some(Mutant::SecondOpenReplaysOnce) && locked.inner.opened;
+        if exclusive || !stale {
+            locked.inner.catch_up(self, exclusive)?;
+        }
+        locked.inner.opened = true;
         Ok(locked)
     }
-}
 
-fn failed_read(error: io::Error) -> PortError {
-    PortError::new(
-        PortErrorKind::Unavailable,
-        &format!("the record log could not be read: {error}"),
-    )
+    fn failed_read(&self, error: &io::Error) -> PortError {
+        let kind = match self.mutant {
+            Some(Mutant::FailedReadIsOutcomeUnknown) => PortErrorKind::OutcomeUnknown,
+            _ => PortErrorKind::Unavailable,
+        };
+        PortError::new(kind, &format!("the record log could not be read: {error}"))
+    }
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -193,6 +256,162 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         _ => Path::new("."),
     };
     File::open(parent)?.sync_all()
+}
+
+const LOW_32: u64 = 0xffff_ffff;
+
+/// Whether the transaction's shape is valid, and the body of each put.
+fn shape(transaction: &Transaction, mutant: Option<Mutant>) -> Result<Vec<Vec<u8>>, CommitError> {
+    let valid = match mutant {
+        Some(Mutant::BoundIs65) => {
+            let mut puts = Transaction::new();
+            for put in transaction.puts() {
+                puts = puts.put(put.record().clone(), put.expect());
+            }
+            let checks = transaction.guards().iter().all(|guard| {
+                !matches!(guard, Guard::Check(key, _) if puts.puts().iter().any(|put| put.key() == *key))
+            });
+            transaction.len() <= 65 && (puts.len() > 64 || puts.is_valid()) && checks
+        }
+        Some(Mutant::BoundCountsPutsOnly) => {
+            let mut few = Transaction::new();
+            for put in transaction.puts() {
+                few = few.put(put.record().clone(), put.expect());
+            }
+            let put_keys: Vec<Key> = few.puts().iter().map(|put| put.key()).collect();
+            let checks = transaction
+                .guards()
+                .iter()
+                .all(|guard| !matches!(guard, Guard::Check(key, _) if put_keys.contains(key)));
+            few.is_valid() && checks
+        }
+        _ => transaction.is_valid(),
+    };
+    if !valid {
+        return Err(CommitError::Invalid);
+    }
+    let mut bodies = Vec::with_capacity(transaction.puts().len());
+    for put in transaction.puts() {
+        let body = match (encode(put.record()), mutant) {
+            (Err(FormError::TooLarge), Some(Mutant::OversizedIsConflict)) => {
+                return Err(CommitError::Conflict(put.key()));
+            }
+            (Ok(body), Some(Mutant::BodyBoundOneLess)) if body.len() >= MAX_BODY_LEN => {
+                return Err(CommitError::Invalid);
+            }
+            (body, _) => body.map_err(|_| CommitError::Invalid)?,
+        };
+        bodies.push(body);
+    }
+    Ok(bodies)
+}
+
+/// Whether a fence on `task` with `token` passes against `state`.
+fn fence_passes(
+    state: &State,
+    transaction: &Transaction,
+    (task, token): (TaskId, tod_core::records::FencingToken),
+    mutant: Option<Mutant>,
+    now: u64,
+) -> bool {
+    let stored = state.token(task);
+    let row = match state.get(&Key::Task(task)).map(Versioned::record) {
+        Some(Record::Task(row)) => Some(row),
+        _ => None,
+    };
+    match mutant {
+        Some(Mutant::FencePassesAbsentTask) => stored.is_none() || token.passes(stored),
+        Some(Mutant::FencePassesHigherToken) => {
+            stored.is_some_and(|held| token.get() >= held.get())
+        }
+        Some(Mutant::FenceComparesLow32) => {
+            stored.is_some_and(|held| token.get() & LOW_32 == held.get() & LOW_32)
+        }
+        Some(Mutant::FenceRefusesLapsedLease) => {
+            let lapsed = row
+                .and_then(|row| row.lease_expires_at)
+                .is_some_and(|expiry| expiry.as_millis() <= now);
+            token.passes(stored) && !lapsed
+        }
+        Some(Mutant::FenceRefusesSettledTask) => {
+            let settled =
+                row.is_some_and(|row| matches!(row.state, TaskState::Done | TaskState::Cancelled));
+            token.passes(stored) && !settled
+        }
+        Some(Mutant::FenceSeesPutToken) => {
+            let put = transaction
+                .puts()
+                .iter()
+                .find_map(|put| match put.record() {
+                    Record::Task(row) if row.id == task => Some(row.fencing_token),
+                    _ => None,
+                });
+            token.passes(put.or(stored))
+        }
+        _ => token.passes(stored),
+    }
+}
+
+/// The version and the body each put stores, in list order, or the transaction's first failure: its shape and
+/// each put's body, then the guards in list order, then each put's expectation in list order.
+fn judge(
+    state: &State,
+    transaction: &Transaction,
+    mutant: Option<Mutant>,
+    now: u64,
+) -> Result<Vec<(u64, Vec<u8>)>, CommitError> {
+    let bodies = shape(transaction, mutant);
+    let mut guards = Vec::new();
+    for guard in transaction.guards() {
+        match guard {
+            Guard::Check(key, expect) => {
+                if !expect.holds(state.version(key)) {
+                    guards.push(CommitError::Conflict(key.clone()));
+                }
+            }
+            Guard::Fence(task, token) => {
+                if !fence_passes(state, transaction, (*task, *token), mutant, now) {
+                    guards.push(CommitError::Fenced(*task));
+                }
+            }
+        }
+    }
+    let (mut versions, mut puts) = (Vec::new(), Vec::new());
+    for put in transaction.puts() {
+        let key = put.key();
+        let held = state.get(&key);
+        let next = match (put.expect().next(), mutant) {
+            (None, Some(Mutant::LastVersionWraps)) => Some(0),
+            (Some(_), Some(Mutant::AbsentStoresZero)) if held.is_none() => Some(0),
+            (Some(_), Some(Mutant::EqualPutKeepsVersion))
+                if held.is_some_and(|row| row.record() == put.record()) =>
+            {
+                held.map(Versioned::version)
+            }
+            (next, _) => next,
+        };
+        match next {
+            Some(next) if put.expect().holds(state.version(&key)) => versions.push(next),
+            _ => puts.push(CommitError::Conflict(key)),
+        }
+    }
+    let shape = bodies.as_ref().err().cloned();
+    let failures: Vec<CommitError> = match mutant {
+        Some(Mutant::InvalidAfterGuards) => guards.into_iter().chain(shape).chain(puts).collect(),
+        Some(Mutant::PutsJudgedBeforeGuards) => {
+            shape.into_iter().chain(puts).chain(guards).collect()
+        }
+        _ => shape.into_iter().chain(guards).chain(puts).collect(),
+    };
+    let failure = match mutant {
+        Some(Mutant::LastFailureReturned) => failures.into_iter().next_back(),
+        _ => failures.into_iter().next(),
+    };
+    match (failure, bodies) {
+        (None, Ok(bodies)) => Ok(versions.into_iter().zip(bodies).collect()),
+        (Some(failure), _) => Err(failure),
+        (None, Err(failure)) => Err(failure),
+    }
 }
 
 impl LogStore {
@@ -256,6 +475,8 @@ impl LogStore {
             mark: 0,
             file_mark: 0,
             quarantined: false,
+            readings: 0,
+            opened: false,
             state: State::default(),
         };
         let shared = Shared {
@@ -265,33 +486,67 @@ impl LogStore {
             inner: Mutex::new(inner),
         };
         drop(shared.enter(false)?);
-        Ok(Self {
-            shared: Arc::new(shared),
-            stopped: false,
-        })
+        Ok(Self::of(Arc::new(shared), Role::First))
+    }
+
+    fn of(shared: Arc<Shared>, role: Role) -> Self {
+        let store = Self {
+            shared,
+            role,
+            own: Own::default(),
+        };
+        let frozen = match (store.shared.mutant, role) {
+            (Some(Mutant::IndexedReadsRefreshAtScan), _)
+            | (Some(Mutant::HandleReadsAtItsMaking), Role::Further)
+            | (Some(Mutant::StoppedReadsAtItsMaking), Role::Stopped) => store.snapshot(),
+            _ => None,
+        };
+        *store.own.frozen.lock().expect("the handle's frozen state") = frozen;
+        store
     }
 
     /// A further handle over this value's index and file.
     #[must_use]
     pub fn handle(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-            stopped: false,
-        }
+        Self::of(Arc::clone(&self.shared), Role::Further)
     }
 
     /// A handle over this value's index and file that answers every read and refuses every commit with
     /// `Unavailable`.
     #[must_use]
     pub fn stopped(&self) -> Self {
-        Self {
-            shared: Arc::clone(&self.shared),
-            stopped: true,
+        Self::of(Arc::clone(&self.shared), Role::Stopped)
+    }
+
+    fn snapshot(&self) -> Option<Arc<State>> {
+        let locked = self.shared.enter(false).ok()?;
+        Some(Arc::new(locked.inner.state.clone()))
+    }
+
+    /// Under a mutant that gave this handle a frozen state, replaces it with the value's present state.
+    fn refresh(&self) {
+        let mut frozen = self.own.frozen.lock().expect("the handle's frozen state");
+        if frozen.is_some() {
+            *frozen = self.snapshot();
         }
     }
 
-    fn read<T>(&self, answer: impl FnOnce(&State) -> T) -> Result<T, PortError> {
-        let locked = self.shared.enter(false).map_err(failed_read)?;
+    /// `indexed` is true for the six indexed reads and false for `get` and `scan`.
+    fn read<T>(&self, indexed: bool, answer: impl FnOnce(&State) -> T) -> Result<T, PortError> {
+        let frozen = self
+            .own
+            .frozen
+            .lock()
+            .expect("the handle's frozen state")
+            .clone();
+        let scans_live = self.shared.mutant == Some(Mutant::IndexedReadsRefreshAtScan) && !indexed;
+        if let Some(frozen) = frozen.filter(|_| !scans_live) {
+            return Ok(answer(&frozen));
+        }
+        let locked = self
+            .shared
+            .enter(false)
+            .map_err(|error| self.shared.failed_read(&error))?;
         Ok(answer(&locked.inner.state))
     }
 
@@ -320,76 +575,196 @@ impl LogStore {
             return false;
         }
         inner.state.put(record, version, self.shared.mutant);
+        drop(locked);
+        self.refresh();
         true
     }
-}
 
-/// The version and the body each put stores, in list order, or the transaction's first failure: validity, then
-/// each put's body, then the guards in list order, then each put's expectation in list order.
-fn judge(state: &State, transaction: &Transaction) -> Result<Vec<(u64, Vec<u8>)>, CommitError> {
-    if !transaction.is_valid() {
-        return Err(CommitError::Invalid);
+    /// Judges and applies `transaction` through a live handle's route, whatever this handle's role.
+    pub(crate) fn commit_live(&self, transaction: &Transaction) -> Result<(), CommitError> {
+        let mutant = self.shared.mutant;
+        let early = if mutant == Some(Mutant::CommitJudgesOutsideTheLock) {
+            let locked = self
+                .shared
+                .enter(false)
+                .map_err(|_| CommitError::Unavailable)?;
+            let inner = &*locked.inner;
+            Some(judge(&inner.state, transaction, mutant, inner.mark))
+        } else {
+            None
+        };
+        let Ok(mut locked) = self.shared.enter(true) else {
+            return Err(CommitError::Unavailable);
+        };
+        let inner = &mut *locked.inner;
+        if inner.quarantined {
+            return Err(CommitError::Unavailable);
+        }
+        let rewritten;
+        let transaction = match mutant {
+            Some(mutant) => {
+                rewritten = broken::rewrite(mutant, &inner.state, transaction)?;
+                &rewritten
+            }
+            None => transaction,
+        };
+        let stored = match early {
+            Some(judged) => judged?,
+            None => judge(&inner.state, transaction, mutant, inner.mark)?,
+        };
+        inner.write(transaction, &stored, &self.shared)
     }
-    let mut bodies = Vec::with_capacity(transaction.puts().len());
-    for put in transaction.puts() {
-        bodies.push(encode(put.record()).map_err(|_| CommitError::Invalid)?);
-    }
-    for guard in transaction.guards() {
-        match guard {
-            Guard::Check(key, expect) => {
-                if !expect.holds(state.version(key)) {
-                    return Err(CommitError::Conflict(key.clone()));
+
+    /// What a stopped handle answers under a mutant of the stopped handle's rule.
+    fn commit_stopped(&self, transaction: &Transaction) -> Result<(), CommitError> {
+        match self.shared.mutant {
+            Some(Mutant::StoppedJudgesFirst) => {
+                let judged = self.shared.enter(false).ok().map(|locked| {
+                    let inner = &*locked.inner;
+                    judge(&inner.state, transaction, None, inner.mark).map(|_| ())
+                });
+                match judged {
+                    Some(Err(failure)) => Err(failure),
+                    _ => Err(CommitError::Unavailable),
                 }
             }
-            Guard::Fence(task, token) => {
-                if !token.passes(state.token(*task)) {
-                    return Err(CommitError::Fenced(*task));
+            Some(Mutant::StoppedAppliesThenRefuses) => {
+                let _ = self.commit_live(transaction);
+                Err(CommitError::Unavailable)
+            }
+            Some(Mutant::StoppedGuardOnlyLands) if transaction.puts().is_empty() => self
+                .commit_live(transaction)
+                .map_err(|_| CommitError::Unavailable),
+            _ => Err(CommitError::Unavailable),
+        }
+    }
+
+    /// The steps a mutant runs behind a live handle's commit.
+    fn after_commit(
+        &self,
+        mutant: Mutant,
+        transaction: &Transaction,
+        result: &Result<(), CommitError>,
+    ) {
+        let alone = |puts: &[Put]| {
+            puts.iter().fold(Transaction::new(), |transaction, put| {
+                transaction.put(put.record().clone(), put.expect())
+            })
+        };
+        let puts = transaction.puts();
+        match (mutant, result) {
+            (Mutant::FailedPutKeepsEarlierPuts, Err(CommitError::Conflict(key))) => {
+                if let Some(at) = puts.iter().position(|put| put.key() == *key) {
+                    let _ = self.commit_live(&alone(&puts[..at]));
                 }
             }
+            (Mutant::FencedAppliesPuts, Err(CommitError::Fenced(_))) => {
+                let _ = self.commit_live(&alone(puts));
+            }
+            (Mutant::InvalidAppliesFirstPut, Err(CommitError::Invalid)) => {
+                let _ = self.commit_live(&alone(&puts[..puts.len().min(1)]));
+            }
+            (
+                Mutant::RefusedCommitIndexesItsPuts,
+                Err(CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid),
+            ) => {
+                if let Ok(mut locked) = self.shared.enter(true) {
+                    for put in puts {
+                        locked.inner.state.index_only(put.record(), Some(mutant));
+                    }
+                }
+            }
+            _ => {}
         }
+        self.refresh();
     }
-    let mut stored = Vec::with_capacity(bodies.len());
-    for (put, body) in transaction.puts().iter().zip(bodies) {
-        let key = put.key();
-        match put.expect().next() {
-            Some(next) if put.expect().holds(state.version(&key)) => stored.push((next, body)),
-            _ => return Err(CommitError::Conflict(key)),
-        }
-    }
-    Ok(stored)
 }
 
 impl RecordStore for LogStore {
     /// The frame holds a row's version as eight bytes, so every `u64` version is stored.
     fn max_version(&self) -> u64 {
-        u64::MAX
+        match self.shared.mutant {
+            Some(Mutant::MaxVersionUnderstated) => u64::MAX - 1,
+            Some(Mutant::MaxVersionZero) => 0,
+            _ => u64::MAX,
+        }
     }
 
     /// The highest of the host clock's reading, this value's earlier readings and the mark of every frame in
     /// the file. The host clock is read before the locks are taken.
     fn now(&self) -> Result<Timestamp, PortError> {
         let reading = (self.shared.clock)().as_millis();
-        let mut locked = self.shared.enter(false).map_err(failed_read)?;
+        let mutant = self.shared.mutant;
+        if mutant == Some(Mutant::NowIsHostClock) {
+            return Ok(Timestamp::from_millis(reading));
+        }
+        let mut locked = self
+            .shared
+            .enter(false)
+            .map_err(|error| self.shared.failed_read(&error))?;
         let inner = &mut *locked.inner;
+        let lags = matches!(
+            (mutant, self.role),
+            (Some(Mutant::OtherHandleNowLags), Role::Further)
+                | (Some(Mutant::StoppedNowLags), Role::Stopped)
+        );
+        if lags {
+            let below = inner.mark.max(reading).saturating_sub(1);
+            return Ok(Timestamp::from_millis(below));
+        }
         inner.mark = inner.mark.max(reading);
-        Ok(Timestamp::from_millis(inner.mark))
+        inner.readings += 1;
+        let back = mutant == Some(Mutant::NowStepsBackEveryFifth) && inner.readings % 5 == 0;
+        Ok(Timestamp::from_millis(
+            inner.mark - u64::from(back && inner.mark > 0),
+        ))
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.read(|state| state.get(key).cloned())
+        let mutant = self.shared.mutant;
+        self.read(false, |state| match mutant {
+            Some(mutant) => broken::get(mutant, &self.own, state, key),
+            None => state.get(key).cloned(),
+        })
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
-        self.read(|state| state.scan(kind).cloned().collect())
+        let mutant = self.shared.mutant;
+        let whole = |state: &State| -> Vec<Versioned> { state.scan(kind).cloned().collect() };
+        let mut rows = self.read(false, |state| match mutant {
+            Some(mutant) => broken::scan(mutant, state, kind),
+            None => whole(state),
+        })?;
+        if mutant == Some(Mutant::ScanReadsTwoStates) {
+            rows.truncate(rows.len() / 2);
+            let last = rows.last().map(|row| row.record().key());
+            let later = self.read(false, whole)?;
+            let behind =
+                |row: &Versioned| last.as_ref().is_none_or(|last| row.record().key() > *last);
+            rows.extend(later.into_iter().filter(behind));
+        }
+        if mutant == Some(Mutant::IndexedReadsRefreshAtScan) {
+            self.refresh();
+        }
+        Ok(rows)
     }
 
     fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
-        self.read(|state| state.event_by_delivery(delivery))
+        let mutant = self.shared.mutant;
+        self.read(true, |state| match mutant {
+            Some(mutant) => broken::event_by_delivery(mutant, state, delivery),
+            None => state.event_by_delivery(delivery),
+        })
     }
 
     fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
-        self.read(|state| state.pending_event_summary(source))?
-            .ok_or_else(|| failed_read(damage("a pending event's row is no event")))
+        let mutant = self.shared.mutant;
+        let summary = self.read(true, |state| match mutant {
+            Some(mutant) => broken::summary(mutant, state, source),
+            None => state.pending_event_summary(source),
+        })?;
+        let refused = damage("a source's pending events give no summary");
+        summary.ok_or_else(|| self.shared.failed_read(&refused))
     }
 
     fn pending_events_by_correlation(
@@ -418,7 +793,11 @@ impl RecordStore for LogStore {
         after: Option<&Key>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read(|state| state.records_with(entry, after, limit))
+        let mutant = self.shared.mutant;
+        self.read(true, |state| match mutant {
+            Some(mutant) => broken::records_with(mutant, state, entry, after, limit),
+            None => state.records_with(entry, after, limit),
+        })
     }
 
     fn records_due(
@@ -428,45 +807,31 @@ impl RecordStore for LogStore {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        self.read(|state| state.records_due(index, through, after, limit))
+        let Some(mutant) = self.shared.mutant else {
+            return self.read(true, |state| {
+                state.records_due(index, through, after, limit)
+            });
+        };
+        let mark = self
+            .shared
+            .enter(false)
+            .map_err(|error| self.shared.failed_read(&error))?
+            .inner
+            .mark;
+        self.read(true, |state| {
+            broken::records_due(mutant, state, (index, through, mark), after, limit)
+        })
     }
 
-    /// A stopped handle and a quarantined value answer `Unavailable` before the transaction is judged. A commit
-    /// with no put writes a frame only where this value's clock mark lies above the file's, so that another
-    /// value's `now` reads at least the readings taken here before the commit.
+    /// A stopped handle and a quarantined value answer `Unavailable` before the transaction is judged.
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
-        if self.stopped {
-            return Err(CommitError::Unavailable);
+        if self.role == Role::Stopped {
+            return self.commit_stopped(&transaction);
         }
-        let Ok(mut locked) = self.shared.enter(true) else {
-            return Err(CommitError::Unavailable);
-        };
-        let inner = &mut *locked.inner;
-        if inner.quarantined {
-            return Err(CommitError::Unavailable);
+        let result = self.commit_live(&transaction);
+        if let Some(mutant) = self.shared.mutant {
+            self.after_commit(mutant, &transaction, &result);
         }
-        let stored = judge(&inner.state, &transaction)?;
-        if stored.is_empty() && inner.mark <= inner.file_mark {
-            return Ok(());
-        }
-        let rows: Vec<Row<'_>> = transaction
-            .puts()
-            .iter()
-            .zip(&stored)
-            .map(|(put, (version, body))| Row {
-                kind: put.key().kind(),
-                version: *version,
-                body,
-            })
-            .collect();
-        let bytes = frame::frame(inner.mark, &rows);
-        inner.append(&bytes, self.shared.durability)?;
-        inner.file_mark = inner.mark;
-        for (put, (version, _)) in transaction.puts().iter().zip(&stored) {
-            inner
-                .state
-                .put(put.record().clone(), *version, self.shared.mutant);
-        }
-        Ok(())
+        result
     }
 }

@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 
 use tod_core::ports::record_store::{
-    DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, Versioned, index_entries,
+    DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, Versioned,
 };
 use tod_core::records::{DeliveryId, FencingToken, Key, SourceId, TaskId, Timestamp};
 
+use crate::broken;
 use crate::mutant::Mutant;
 
 /// The committed state one store value has replayed.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct State {
     /// The rows of each kind, at the place of the kind in `RecordKind::ALL`.
     rows: [BTreeMap<Key, Versioned>; RecordKind::ALL.len()],
@@ -64,13 +65,23 @@ impl State {
         self.rows[slot(kind)].values()
     }
 
+    pub(crate) fn keys_of(&self, entry: &IndexEntry) -> Option<&BTreeSet<Key>> {
+        self.entries.get(entry)
+    }
+
+    pub(crate) fn due(&self, index: DueIndex) -> &BTreeSet<(Timestamp, Key)> {
+        &self.due[due_slot(index)]
+    }
+
     /// Stores `record` at `version` under its key and moves the key from the entries of the row it replaces to
     /// the entries of `record`.
     pub fn put(&mut self, record: Record, version: u64, mutant: Option<Mutant>) {
         let key = record.key();
         let rows = &mut self.rows[slot(key.kind())];
-        let old = rows.get(&key).map(|row| index_entries(row.record()));
-        let new = index_entries(&record);
+        let old = rows
+            .get(&key)
+            .map(|row| broken::entries(mutant, row.record()));
+        let new = broken::entries(mutant, &record);
         rows.insert(key.clone(), Versioned::new(record, version));
         if mutant == Some(Mutant::IndexKeepsOldEntries) {
             self.add(&key, new);
@@ -91,6 +102,11 @@ impl State {
             }
         }
         self.add(&key, new);
+    }
+
+    /// Files `record`'s key under `record`'s entries and stores no row.
+    pub(crate) fn index_only(&mut self, record: &Record, mutant: Option<Mutant>) {
+        self.add(&record.key(), broken::entries(mutant, record));
     }
 
     fn add(&mut self, key: &Key, entries: Vec<IndexEntry>) {
