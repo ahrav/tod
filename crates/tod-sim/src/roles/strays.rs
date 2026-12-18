@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    CorrelationId, EventId, EventStatus, Key, OperationId, OperationState, Receipt, Serves,
-    SourceId, TaskId, TaskState, Timestamp, WaitState,
+    CancelRule, CorrelationId, EventId, EventStatus, FencingToken, Key, OperationId,
+    OperationState, Receipt, Serves, SourceId, TaskId, TaskState, Timestamp, Trigger, WaitState,
 };
 use tod_core::verbs::{Lease, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::{CheckStage, KernelError};
@@ -47,10 +47,14 @@ pub enum Form {
     FinishWaiting,
     BindCompletion,
     StepCompletion,
+    LeaseMade,
+    LeaseAbsent,
+    DispatchLeaseAbsent,
+    RegisterParked,
 }
 
 impl Form {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 25] = [
         Self::ClaimAbsent,
         Self::BindAbsent,
         Self::ReconcileAbsent,
@@ -72,6 +76,10 @@ impl Form {
         Self::FinishWaiting,
         Self::BindCompletion,
         Self::StepCompletion,
+        Self::LeaseMade,
+        Self::LeaseAbsent,
+        Self::DispatchLeaseAbsent,
+        Self::RegisterParked,
     ];
 
     #[must_use]
@@ -98,6 +106,10 @@ impl Form {
             Self::FinishWaiting => "stray.finish_waiting",
             Self::BindCompletion => "stray.bind_completion",
             Self::StepCompletion => "stray.step_completion",
+            Self::LeaseMade => "stray.lease_made",
+            Self::LeaseAbsent => "stray.lease_absent",
+            Self::DispatchLeaseAbsent => "stray.dispatch_lease_absent",
+            Self::RegisterParked => "stray.register_parked",
         }
     }
 }
@@ -115,11 +127,18 @@ enum Call {
     Dispatch(OperationId),
     Intake(SourceId),
     Health(SourceId),
+    StepAs(Lease),
+    DispatchAs(Lease, OperationId),
+    RegisterAs(Lease, WaitRequest),
 }
 
 fn stranger() -> Option<(TaskId, EventId)> {
     let start = Timestamp::from_millis(0);
     Some((TaskId::mint(start, 0)?, EventId::mint(start, 0)?))
+}
+
+fn far() -> Timestamp {
+    Timestamp::from_millis(u64::MAX / 2)
 }
 
 fn absent_operation(view: &Snapshot, task: TaskId) -> Option<OperationId> {
@@ -214,7 +233,39 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
             )
         }
         Form::ReceiptFailed => {
-            Call::Receipt(view.operations().find(|held| held.state == Failed)?.id)
+            let cancelled = |task: TaskId| {
+                view.task(task)
+                    .is_some_and(|held| held.state == TaskState::Cancelled)
+            };
+            let mut operations = view.operations();
+            let unsent = operations.find(|held| {
+                held.state == Failed || (held.state == Intended && cancelled(held.task))
+            })?;
+            Call::Receipt(unsent.id)
+        }
+        Form::LeaseMade => {
+            let mut tasks = view.tasks();
+            let fresh = tasks.find(|held| held.fencing_token == FencingToken::INITIAL)?;
+            Call::StepAs(Lease::new(fresh.id, FencingToken::INITIAL, far()))
+        }
+        Form::LeaseAbsent => Call::StepAs(Lease::new(task, FencingToken::INITIAL, far())),
+        Form::DispatchLeaseAbsent => {
+            let made = Lease::new(task, FencingToken::INITIAL, far());
+            Call::DispatchAs(made, absent_operation(view, task)?)
+        }
+        Form::RegisterParked => {
+            let new = CorrelationId::mint(Timestamp::from_millis(0), 0)?;
+            if view.wait(new).is_some() {
+                return None;
+            }
+            let parked = view.tasks().find(|held| {
+                matches!(held.state, TaskState::Waiting | TaskState::Pending)
+                    && held.fencing_token != FencingToken::INITIAL
+                    && held.lease_holder.is_some()
+            })?;
+            let copy = Lease::new(parked.id, parked.fencing_token, parked.lease_expires_at?);
+            let wait = WaitRequest::new(new, Trigger::CompletionEvent, far(), CancelRule::WithTask);
+            Call::RegisterAs(copy, wait)
         }
         Form::IntakeAbsent | Form::HealthAbsent => {
             let source = SourceId::new("stray").ok()?;
@@ -272,6 +323,11 @@ fn owed(form: Form, call: &Call) -> KernelError {
         (Form::DispatchAbsent, Call::Dispatch(id)) => E::NotFound(Key::Operation(*id)),
         (Form::DispatchUnknown, _) => E::OutcomeUnknown,
         (_, Call::Dispatch(_)) => E::WrongTask,
+        (Form::LeaseMade, _) => E::NotLeased,
+        (Form::RegisterParked, _) => E::IllegalTransition,
+        (_, Call::StepAs(made) | Call::DispatchAs(made, _) | Call::RegisterAs(made, _)) => {
+            E::NotFound(Key::Task(made.task))
+        }
     }
 }
 
@@ -326,6 +382,23 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
             Some(answer.map(|_| ()))
         }
         Call::Health(source) => Some(ctx.probe(&source).map(|_| ())),
+        Call::StepAs(made) => {
+            let step = Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Continue);
+            let verb = step_verb(&step);
+            Some(ctx.call(verb, Some(&made), |kernel| kernel.commit_step(&made, step)))
+        }
+        Call::DispatchAs(made, id) => {
+            let verb = Verb::Dispatch(id);
+            let answer = ctx.call(verb, Some(&made), |kernel| kernel.dispatch(&made, id));
+            Some(answer.map(|_| ()))
+        }
+        Call::RegisterAs(made, wait) => {
+            let verb = Verb::RegisterWait(wait.correlation_id);
+            let answer = ctx.call(verb, Some(&made), |kernel| {
+                kernel.register_wait(&made, wait)
+            });
+            Some(answer.map(|_| ()))
+        }
     }
 }
 
