@@ -30,7 +30,7 @@ mod conformance {
     mod blob_store {
         use super::refuses;
         use tod_core::port_error::PortError;
-        use tod_core::ports::blob_store::{BlobStore, InMemoryBlobStore, conformance};
+        use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore, conformance};
         use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
         struct OneCompartment {
@@ -61,6 +61,51 @@ mod conformance {
                 compartment: CompartmentId::of(scope),
             };
             let rule = "a hash put in one compartment is absent from another";
+            refuses(rule, || conformance(&store, 1));
+        }
+
+        struct LongerAtTheBound {
+            inner: InMemoryBlobStore,
+        }
+
+        impl BlobStore for LongerAtTheBound {
+            fn put(
+                &self,
+                compartment: CompartmentId,
+                bytes: &[u8],
+            ) -> Result<ContentHash, PortError> {
+                self.inner.put(compartment, bytes)
+            }
+
+            fn get(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+            ) -> Result<Option<Vec<u8>>, PortError> {
+                self.inner.get(compartment, hash)
+            }
+
+            fn get_within(
+                &self,
+                compartment: CompartmentId,
+                hash: &ContentHash,
+                bound: u64,
+            ) -> Result<BoundedBlob, PortError> {
+                Ok(match self.inner.get_within(compartment, hash, bound)? {
+                    BoundedBlob::Within(bytes) if bytes.len() as u64 == bound => {
+                        BoundedBlob::Longer(bound)
+                    }
+                    answer => answer,
+                })
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_blob_of_exactly_the_bound_read_as_longer() {
+            let store = LongerAtTheBound {
+                inner: InMemoryBlobStore::new(),
+            };
+            let rule = "a read within the blob's length or more answers its bytes";
             refuses(rule, || conformance(&store, 1));
         }
     }
