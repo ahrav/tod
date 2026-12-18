@@ -97,8 +97,10 @@ from the read, and the paragraph on the handle each sync runs on stand as they a
 
 1. **A layout's commit that fails behind its frames.** A later `open` can admit the store through the engine's
    recovery, and what it then acknowledges rests on the step of ticket 277, as the third point above states.
-2. **The evidence.** The cases pass recording or failing functions to `make` and read the directory and the store
-   file at a sync. They show the order of the calls, the answers and what the files hold at each sync. No case
+2. **The evidence.** The cases pass recording or failing functions to `make` and read the directory, the store
+   file and the log's length at a sync and behind a failed call. At a sync a connection of the case's own also
+   takes the write lock and gives it back. They show the order of the calls, the answers, what the files hold at
+   each sync and behind a failed call, and that `create` holds no write lock at a sync. No case
    observes a sync, a name that the kernel wrote or a power loss. The directory that a failed `make` leaves, which
    the edited case opens, models one image that a power loss would leave at a directory sync: the one where every
    entry the call made survived and no frame of the layout's commit was written. A power loss there can also leave

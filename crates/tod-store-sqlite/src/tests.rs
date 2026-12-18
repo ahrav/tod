@@ -3327,11 +3327,17 @@ mod directory_sync {
                 log(&dir).exists(),
                 "the failed create closed with its log kept"
             );
+            let left = (names(&dir), log_length(&dir));
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
             assert_eq!(
                 reopened,
                 Err(OpenError::ApplicationId { found: 0 }),
                 "the failed sync stopped create ahead of the layout"
+            );
+            assert_eq!(
+                left,
+                (engine_names(), Some(0)),
+                "the failed create left the store file, the index and an empty log"
             );
             remove(&dir);
         }
@@ -3384,11 +3390,17 @@ mod directory_sync {
                 log(&dir).exists(),
                 "the failed create closed with its log kept"
             );
+            let left = (names(&dir), log_length(&dir));
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
             assert_eq!(
                 reopened,
                 Err(OpenError::ApplicationId { found: 0 }),
                 "the failed open of a handle stopped create ahead of the layout"
+            );
+            assert_eq!(
+                left,
+                (engine_names(), Some(0)),
+                "the failed create left the store file, the index and an empty log"
             );
             remove(&dir);
         }
@@ -3413,25 +3425,39 @@ mod directory_sync {
         (id, count)
     }
 
+    fn engine_names() -> Vec<String> {
+        let name = |suffix| format!("{FILE_NAME}{suffix}");
+        vec![name(""), name("-shm"), name("-wal")]
+    }
+
+    fn log_length(dir: &Path) -> Option<u64> {
+        fs::metadata(log(dir)).map(|log| log.len()).ok()
+    }
+
+    fn write_lock_is_free(dir: &Path) -> bool {
+        let taken = connect(dir).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        taken.is_ok()
+    }
+
     #[test]
     fn create_syncs_its_names_before_the_layout_commits() {
         let dir = fresh("create-names-first");
-        let three = vec![
-            FILE_NAME.to_owned(),
-            format!("{FILE_NAME}-shm"),
-            format!("{FILE_NAME}-wal"),
-        ];
+        let three = engine_names();
         let seen = RefCell::new(Vec::new());
         let sync = |handle: &File| {
-            seen.borrow_mut().push((names(&dir), read_layout(&dir)));
+            let (found, log) = (names(&dir), log_length(&dir));
+            let at = (found, read_layout(&dir), log, write_lock_is_free(&dir));
+            seen.borrow_mut().push(at);
             handle.sync_all()
         };
         let open = |path: &Path| File::open(path);
         let store = SqliteStore::make(&dir, clock(), &open, &sync).expect("create");
+        let at = (three.clone(), (0, 0), Some(0), true);
         assert_eq!(
             seen.into_inner(),
-            [(three.clone(), (0, 0)), (three.clone(), (0, 0))],
-            "each directory sync sees the three names and a store file with no layout"
+            [at.clone(), at],
+            "each directory sync sees the three names, a store file with no layout, an empty log and a free \
+             write lock"
         );
         let after = names(&dir);
         let (id, count) = read_layout(&dir);
