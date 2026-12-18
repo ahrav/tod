@@ -4596,7 +4596,7 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use tod::serve::wire;
     use tod_blob_fs::{Durability, FsBlobStore};
     use tod_core::port_error::PortError;
-    use tod_core::ports::blob_store::BlobStore;
+    use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
     use tod_core::ports::runner::Runner;
     use tod_core::ports::wiring::Ports;
     use tod_core::records::{CompartmentId, ContentHash, DeliveryId};
@@ -4706,8 +4706,13 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
             assert_eq!(home, compartment, "{id}: the registered compartment");
             assert_eq!(hash, ContentHash::of(arrival.payload()), "{id}");
             assert!(hashes.insert(hash), "{id}: a hash of its own");
-            let stored = stores.blobs.get(home, &hash).expect("a read");
-            assert_eq!(stored.as_deref(), Some(arrival.payload()), "{id}");
+            let bound = arrival.payload().len() as u64;
+            match stores.blobs.get_within(home, &hash, bound).expect("a read") {
+                BoundedBlob::Within(stored) => assert_eq!(stored, arrival.payload(), "{id}"),
+                answer @ (BoundedBlob::Longer(_) | BoundedBlob::Absent) => {
+                    panic!("{id}: {answer:?} within {bound} bytes under {home:?} and {hash:?}")
+                }
+            }
         }
         drop(stores);
         case.finish();
