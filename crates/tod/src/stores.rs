@@ -265,6 +265,10 @@ pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
 
+/// `Scratch::fresh` tries up to `ATTEMPTS` names for its prefix, taking the first free name and leaving
+/// occupied names untouched.
+const ATTEMPTS: u32 = 16;
+
 /// One run's scratch directory under a scratch root, and the run's user, which owns the directory.
 #[derive(Debug)]
 pub struct Scratch {
@@ -304,7 +308,7 @@ impl Scratch {
     }
 
     fn available(root: &Path, prefix: &str) -> io::Result<Self> {
-        for attempt in 0..=u64::MAX {
+        for attempt in 0..ATTEMPTS {
             match Self::at(root, &format!("{prefix}-{attempt}")) {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
                 made => return made,
@@ -791,8 +795,23 @@ mod tests {
         fresh
             .remove(&[], &[fresh.path().to_owned()])
             .expect("the fresh directory is removed");
+        let rest: Vec<_> = (2..super::ATTEMPTS)
+            .map(|attempt| case.path().join(format!("held-{attempt}")))
+            .collect();
+        for name in &rest {
+            File::create_new(name).expect("a file at the name");
+        }
+        let full = Scratch::available(case.path(), "held").map_err(|error| error.kind());
+        let exists = Some(ErrorKind::AlreadyExists);
+        assert_eq!(full.err(), exists, "every name of the budget stands");
+        let past = case.path().join(format!("held-{}", super::ATTEMPTS));
+        assert_eq!(
+            super::stands(&past).ok(),
+            Some(false),
+            "no name past the budget"
+        );
         fs::remove_file(link).expect("the link is removed");
-        case.remove(&[], &[held, case.path().to_path_buf()])
+        case.remove(&rest, &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
         parent
             .remove(&[], &[parent.path().to_path_buf()])

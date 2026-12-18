@@ -93,7 +93,11 @@ From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
 The drill's world and the unit fixtures of `crates/tod/src/drill/kill.rs` and `crates/tod/src/drill/world.rs`
 use `stores::Scratch::fresh`. A directory name includes the case name, process id, per-process serial number and
 attempt number. Exclusive directory creation decides whether the name is available. An occupied name stays
-untouched. This replaces the time field for these callers in:
+untouched. `fresh` tries 16 names of one prefix, the constant `stores::ATTEMPTS`, and answers `AlreadyExists`
+where each of them stands; the case
+`fresh_takes_the_first_free_name_of_its_prefix_and_leaves_each_occupied_one` holds it. The helper of the file
+destination's cases, `scratch_dir`, tries 16 names for one case and process and then panics. This replaces the
+time field for these callers in:
 
 - `40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md`: "process id, the time in nanoseconds
   since the epoch and a count that rises with each call in the process."
