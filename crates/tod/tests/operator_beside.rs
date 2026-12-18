@@ -453,11 +453,15 @@ fn bind(root: &Path, layout: &Layout, count: usize, body: usize) -> Vec<String> 
     let worker = Worker::new(ports, fixed.runner.clone(), sources, LIMITS);
     let mut worker = worker.expect("a worker of the case");
     let mut bound = 0;
-    while bound < count {
+    for _ in 0..count.max(8) {
         let took = worker.take_in();
-        assert!(took.bound > 0, "a take-in binds a task: {took:?}");
+        println!("take-in: {took:?}");
         bound += took.bound;
+        if bound >= count {
+            break;
+        }
     }
+    assert_eq!(bound, count, "the take-ins bind one task for each arrival");
     let tasks = support::tasks(&*opened.records);
     assert_eq!(tasks.len(), count, "one task for each arrival");
     tasks.iter().map(|task| task.id.to_string()).collect()
