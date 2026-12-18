@@ -1983,6 +1983,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn looped(case: &Case, plant: Plant) -> (u8, usize, usize) {
         let clock = StoreClock::at(START);
         let Wired {
+            lock: _lock,
             layout,
             mut health,
             mut opened,
@@ -1990,7 +1991,6 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             clock: host_clock,
             entropy,
             listener: _,
-            lock: _lock,
         } = support::wired(case, &clock);
         let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
         health.write(settled).expect("the settled line");
@@ -3087,7 +3087,7 @@ mod sv_21_a_quiet_pass_and_a_late_pause {
             .position(finished)
             .expect("the held run finishes");
         assert!(matches!(steps[end + 1], Stepped::Paused(_)), "{steps:?}");
-        drop((health, opened));
+        drop((health, faults, stops, opened));
         support::delivered(&case.layout(), &clock, &["a"]);
         case.finish();
     }
