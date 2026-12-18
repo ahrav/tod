@@ -11704,6 +11704,11 @@ fn differing_header(admitted: u32) -> Vec<u8> {
 #[test]
 fn the_comparison_reads_both_copies_of_a_made_index_header() {
     let made = made_index("made-index");
+    let key = made.share.as_ref().expect("a share of the made file").0;
+    let held = || {
+        let list = super::indexes();
+        list.get(&key).map_or(0, |entry| entry.descriptors.len())
+    };
     let syncs = std::cell::Cell::new(0);
     let sync = |handle: &File| {
         syncs.set(syncs.get() + 1);
@@ -11798,10 +11803,11 @@ fn the_comparison_reads_both_copies_of_a_made_index_header() {
                 ),
                 positioned(),
                 syncs.replace(0),
-                std::fs::read(&made.log).expect("read the log")
+                std::fs::read(&made.log).expect("read the log"),
+                held()
             ),
-            (answer, calls, 0, made.bytes.clone()),
-            "{leg}: the answer and the log's calls, with the log unsynced and unchanged"
+            (answer, calls, 0, made.bytes.clone(), 1),
+            "{leg}: the answer and the log's calls, with the log unsynced and unchanged and one descriptor kept"
         );
         assert!(
             made.connection.is_autocommit(),
