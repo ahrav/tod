@@ -1136,6 +1136,15 @@ fn the_words_beside_a_service_inside_its_wait_end_at_status_3_and_change_no_entr
             answers.add(word, &say(word, &data, id), id);
         }
     }
+    let held_by = [
+        holders(&data, "data"),
+        holders(layout.tod(), "var/tod"),
+        holders(&data.join(SPOOL), "data/spool"),
+    ];
+    assert!(
+        held_by[0] == [live.id()] && held_by[1] == [live.id()] && held_by[2].contains(&live.id()),
+        "the lock table names the service on its three directories: {held_by:?}"
+    );
     note("tod status on four other directories of the root");
     let places = [
         ("root", case.root().to_path_buf()),
@@ -1310,6 +1319,28 @@ fn start_to_its_end(root: &Path, place: &str) -> (Option<i32>, String) {
     (code, err)
 }
 
+fn holders(dir: &Path, place: &str) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::metadata(dir).expect("the directory's metadata");
+    let dev = meta.dev();
+    let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
+    let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
+    let named = format!("{major:02x}:{minor:02x}:{}", meta.ino());
+    let table = std::fs::read_to_string("/proc/locks").expect("the lock table reads");
+    let mut found = Vec::new();
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let [_, "FLOCK", _, _, pid, file, ..] = fields[..]
+            && file == named
+        {
+            println!("lock: place={place} {}", fields[1..].join(" "));
+            found.extend(pid.parse::<u32>().ok());
+        }
+    }
+    found
+}
+
 fn health_text(layout: &Layout) -> String {
     let text = std::fs::read_to_string(layout.health()).expect("the health file reads");
     println!("health.json: {}", text.trim_end());
@@ -1414,6 +1445,8 @@ fn a_word_that_stands_inside_its_run_refuses_a_second_word_and_each_start_until_
         ends.push(start_to_its_end(case.root(), "beside-the-held-word"));
     }
     let refused = health_text(&layout);
+    let held_by = holders(&data, "beside-the-held-word");
+    assert_eq!(held_by, [word.id()], "the lock table names the word");
     let (status, reason) = support::status(&layout);
     let began = Instant::now();
     fed(&spool, &mut ids, "held-word-2", knob(BODY));
