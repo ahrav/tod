@@ -3192,8 +3192,10 @@ mod acceptance {
             let handle = taken.handle();
             let lease = handle.worker.lease(rig, taken.scope);
             handle.kernel().begin_run(&lease, taken.run, &[]).unwrap();
-            let first = taken.first_prefix().len() + first_append.len();
-            let cap = taken.quote(first).billionths() - short;
+            let lens = [&first_append, &second_append]
+                .map(|append| taken.first_prefix().len() + append.len());
+            let quotes = lens.map(|len| taken.quote(len).billionths());
+            let cap = quotes.iter().min().unwrap() - short;
             let version = set_cap(rig, &taken.observer, taken.scope, cap);
             let note = budget_note(rig, taken.scope, version);
             let landing = |position: u64| {
