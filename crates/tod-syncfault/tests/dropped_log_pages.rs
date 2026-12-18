@@ -1011,6 +1011,14 @@ fn held(notes: &Path, word: &str) -> usize {
     text.lines().filter(|line| line.contains(word)).count()
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Opener {
+    /// The service pauses after its connection recovers the record store.
+    Service,
+    /// If the checkpoint reaches its first write to `store.db`, `tod status` pauses before the write.
+    Status,
+}
+
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
 /// in 12 deliveries and a kill ends it, so the holder's own open empties a log. The holder takes in 2 and
 /// stands in a wait of its loop. The library ends `tod pause` behind the first frame of its commit. The
@@ -1018,7 +1026,7 @@ fn held(notes: &Path, word: &str) -> usize {
 /// With `killed` the holder's process ends inside the failed call; otherwise its loop returns and its
 /// handles close. A later start stops behind its connection's recovery, and with `evict` the logs' pages
 /// leave there.
-fn behind_a_service_whose_commit_failed(killed: bool, evict: bool) -> Root {
+fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opener) -> Root {
     let case = Case::new();
     let world = case.dir.join("world");
     let data = world.join("var/tod/data");
@@ -1069,9 +1077,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool) -> Root {
     until("the first start opens", &|| {
         held(&notes("first"), started) == 1
     });
-    feed(&ids("a", 12));
-    until("the first start runs 12 tasks", &|| {
-        held(&notes("first"), "Ended(Finished)") == 12
+    let fill = if opener == Opener::Service { 12 } else { 3 };
+    feed(&ids("a", fill));
+    until("the first start runs its tasks", &|| {
+        held(&notes("first"), "Ended(Finished)") == fill
     });
     stand("first");
     first.kill().expect("end the first start");
@@ -1094,21 +1103,26 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool) -> Root {
     });
     stand("holder");
 
-    let mut pause = Command::new(TOD);
-    pause.arg("pause").arg(&data);
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("SYNCFAULT_") {
-            pause.env_remove(name);
+    let tod = |word: &str| {
+        let mut command = Command::new(TOD);
+        command.arg(word).arg(&data);
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("SYNCFAULT_") {
+                command.env_remove(name);
+            }
         }
-    }
-    let ended = pause
-        .env("LD_PRELOAD", library())
-        .env("SYNCFAULT_SHADOW", case.dir.join("shadow"))
-        .env("SYNCFAULT_STEP", case.dir.join("step-of-the-command"))
-        .env("SYNCFAULT_KERNEL", "skip")
-        .env("SYNCFAULT_NAMES", "journal")
-        .env("SYNCFAULT_DATA", "drop")
-        .env("SYNCFAULT_FAIL", "0")
+        command
+            .env("LD_PRELOAD", library())
+            .env("SYNCFAULT_SHADOW", case.dir.join("shadow"))
+            .env("SYNCFAULT_STEP", case.dir.join("step-of-the-command"))
+            .env("SYNCFAULT_KERNEL", "skip")
+            .env("SYNCFAULT_NAMES", "journal")
+            .env("SYNCFAULT_DATA", "drop")
+            .env("SYNCFAULT_FAIL", "0")
+            .stdout(std::process::Stdio::null());
+        command
+    };
+    let ended = tod("pause")
         .env("SYNCFAULT_CUT_LOG_WRITES", "2")
         .env("SYNCFAULT_CUT_LOG", "store.db-wal")
         .status()
@@ -1136,15 +1150,38 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool) -> Root {
     }
 
     let shadow = case.dir.join("shadow");
-    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
-    let mut start = serve("later").spawn().expect("start the later service");
-    stand_behind_recovery(&shadow, "store.db", 1);
+    let mut start = if opener == Opener::Service {
+        fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+        let start = serve("later").spawn().expect("start the later service");
+        stand_behind_recovery(&shadow, "store.db", 1);
+        start
+    } else {
+        fs::write(shadow.join("hold.arm"), "any copy").expect("arm the gate");
+        let mut status = tod("status").spawn().expect("start tod status");
+        let began = Instant::now();
+        while !shadow.join("hold.reached").exists()
+            && status.try_wait().expect("the command's state").is_none()
+        {
+            assert!(
+                began.elapsed() < Duration::from_secs(120),
+                "tod status reaches its checkpoint's copy or ends"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        status
+    };
     if evict {
         case.restore_the_logs_from_the_synced_image();
     }
     fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    let mut labels = vec!["later", "further"];
+    if opener == Opener::Status {
+        start.wait().expect("wait for tod status");
+        start = serve("further").spawn().expect("start the service");
+        labels.remove(0);
+    }
     let mut opened = false;
-    for label in ["later", "further"] {
+    for label in labels {
         until("the start opens or ends", &|| {
             held(&notes(label), started) == 1 || held(&notes(label), "end\t") == 1
         });
@@ -1193,17 +1230,50 @@ fn opens_whole_with_no_pause(root: &Root) {
 
 #[test]
 fn the_service_opens_behind_its_return_on_a_failed_commit_beside_a_pause_that_a_kill_ended() {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(false, true));
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        false,
+        true,
+        Opener::Service,
+    ));
 }
 
 #[test]
 fn the_service_opens_behind_a_kill_inside_its_failed_commit_beside_a_pause_that_a_kill_ended() {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(true, false));
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Service,
+    ));
 }
 
 #[test]
 #[ignore = "fails on main at 364b0c92: the first-use step copies the first frame of a command that a kill ended and a frame the device never held"]
 fn the_service_opens_where_the_device_holds_the_first_frame_of_a_pause_behind_a_kill_inside_its_failed_commit()
  {
-    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(true, true));
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Service,
+    ));
+}
+
+#[test]
+fn the_service_opens_behind_a_tod_status_that_opened_first_behind_a_kill_inside_its_failed_commit()
+{
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Status,
+    ));
+}
+
+#[test]
+#[ignore = "fails on main at 8176353d: the first-use step of tod status copies a frame the device never held into the page of the table meta"]
+fn the_service_opens_where_tod_status_opened_first_and_the_device_holds_the_first_frame_of_a_pause()
+{
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Status,
+    ));
 }
