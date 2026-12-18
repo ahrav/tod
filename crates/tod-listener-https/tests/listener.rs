@@ -174,8 +174,8 @@ fn exchange(at: SocketAddr, config: &Arc<ClientConfig>, request: &[u8]) -> Vec<u
 /// `Script` models the listener's TLS peer in memory. Each successful `Duplex::read` returns at most
 /// `per_read` bytes of client TLS output and advances the clock by `step`. `Duplex::read` counts a read as
 /// late when the handshake is complete and the client has no buffered or pending TLS output. The first late
-/// read queues `on_late`. `late_out` holds the client's whole TLS output written in late reads, before
-/// `per_read` splits its delivery.
+/// read queues `on_late` and, where `closes` is set, the client's close alert behind it. `late_out` holds the
+/// client's whole TLS output written in late reads, before `per_read` splits its delivery.
 struct Script {
     client: ClientConnection,
     out: Vec<u8>,
@@ -186,6 +186,7 @@ struct Script {
     given: usize,
     late: usize,
     on_late: Vec<u8>,
+    closes: bool,
     received: Vec<u8>,
     limits: Vec<(Duration, Duration)>,
     silent: Option<usize>,
@@ -228,6 +229,7 @@ impl Duplex {
             given: 0,
             late: 0,
             on_late: Vec::new(),
+            closes: false,
             received: Vec::new(),
             limits: Vec::new(),
             silent: None,
@@ -279,6 +281,9 @@ impl Read for Duplex {
                 script.late += 1;
                 let late = std::mem::take(&mut script.on_late);
                 script.client.writer().write_all(&late)?;
+                if std::mem::take(&mut script.closes) {
+                    script.client.send_close_notify();
+                }
                 while script.client.wants_write() {
                     script.client.write_tls(&mut script.out)?;
                 }
@@ -3210,6 +3215,43 @@ mod gt_8_principal_on_verified_only {
         assert_eq!(seen(&served.log).len(), admitted.len());
         assert_eq!(served.refusals.read().verified, 6);
     }
+
+    #[test]
+    fn a_header_whose_name_is_one_character_from_the_principals_is_no_principal() {
+        let keys = keys();
+        let front = front("case front");
+        let served = serve_wired(&keys, &front.pem);
+        let config = presenting(&keys, &TLS13, &front);
+        let (name, value) = (PRINCIPAL_HEADER, b"arn:case:role/front");
+        let control = talk(served.address, &config, &with_value(name, value));
+        assert_eq!(
+            control,
+            (answered(), Ok(())),
+            "the control: the principal's own name admits"
+        );
+        let near = [
+            format!("{name}s"),
+            format!("x{name}"),
+            name[..name.len() - 1].to_owned(),
+            name[1..].to_owned(),
+            name.replacen('-', "_", 1),
+            name.replacen('p', "b", 1),
+        ];
+        for name in &near {
+            let sole = talk(served.address, &config, &with_value(name, value));
+            assert_eq!(
+                sole,
+                (REFUSAL.to_vec(), Ok(())),
+                "{name} as the head's one candidate"
+            );
+        }
+        assert_eq!(seen(&served.log).len(), 1, "the control's admission alone");
+        let refused = Refused {
+            direct: 0,
+            verified: 6,
+        };
+        assert_eq!(served.refusals.read(), refused);
+    }
 }
 
 mod ls_9_client_certificate_requested_not_required {
@@ -4007,25 +4049,25 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
         let head = request("POST", "/v1/intake", &lines, b"abc");
         let step = Duration::from_millis(1);
+        let (at, before) = (Duration::ZERO, Duration::from_nanos(1));
+        let (late, read) = (
+            Outcome::Closed(Closed::Deadline),
+            Outcome::Answered(Code::Ok),
+        );
         let rows = [
-            (
-                &b"defghij"[..],
-                Duration::ZERO,
-                Outcome::Closed(Closed::Deadline),
-            ),
-            (
-                b"defghij",
-                Duration::from_nanos(1),
-                Outcome::Answered(Code::Ok),
-            ),
-            (b"", Duration::ZERO, Outcome::Closed(Closed::Deadline)),
-            (b"", Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
+            (&b"defghij"[..], false, at, late),
+            (b"defghij", false, before, read),
+            (b"", false, at, late),
+            (b"", false, before, read),
+            (b"", true, at, late),
+            (b"", true, before, read),
         ];
         for version in VERSIONS {
             let config = presenting(&keys, version, &front);
-            for (later, early, outcome) in rows {
+            for (later, closes, early, outcome) in rows {
                 let duplex = Duplex::new(&config, &head, usize::MAX, step);
                 duplex.script().on_late = later.to_vec();
+                duplex.script().closes = closes;
                 let (listener, _) = wired(&keys, &front.pem);
                 let extra = Arc::new(Mutex::new(Duration::ZERO));
                 let last = Arc::new(Mutex::new(Duration::ZERO));
@@ -4061,7 +4103,10 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     base + at
                 };
                 let served = listener.connection(duplex.clone(), base, &now, &handler);
-                assert_eq!(served, outcome, "{version:?} {early:?} {later:?}");
+                assert_eq!(
+                    served, outcome,
+                    "{version:?} {early:?} {later:?} close alert {closes}"
+                );
                 let (body, ended, chunk) = log
                     .lock()
                     .expect("the handler's log")
@@ -4069,6 +4114,11 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     .expect("an admission");
                 let script = duplex.script();
                 assert_eq!(script.late, 1, "{version:?}: one refill behind the head");
+                assert_eq!(
+                    records(&script.late_out),
+                    usize::from(closes || !later.is_empty()),
+                    "{version:?}: the refill is one record, of the body or of the close alert, or no byte"
+                );
                 if outcome == Outcome::Answered(Code::Ok) {
                     let short = Err(io::ErrorKind::UnexpectedEof);
                     let due = if later.is_empty() { short } else { Ok(()) };
