@@ -49,6 +49,8 @@ const LIMITED: &str = "limited ";
 const READ: &str = "read ";
 const MEND: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const LIMIT_STARTS: usize = 6;
+const UNIT_CLOCK: &str = "TOD_TAKEN_UNIT_CLOCK";
+const UNIT_ROOT: &str = "TOD_TAKEN_UNIT_ROOT";
 const UP: &str = "up";
 const TAKEN: &str = "taken ";
 const ANSWERED: &str = "answered ";
@@ -882,6 +884,9 @@ fn full_child(spec: &str) {
 
 #[test]
 fn child() {
+    if let Ok(spec) = std::env::var(UNIT_CLOCK) {
+        return unit_child(&spec);
+    }
     let Some(role) = kill::role() else {
         return;
     };
@@ -1321,7 +1326,7 @@ fn lengths(layout: &Layout) -> String {
 }
 
 fn limiting(bytes: usize) -> String {
-    let limit = format!("exec prlimit --fsize={bytes} \"$0\" \"$@\"");
+    let limit = format!("exec prlimit --fsize={bytes} --core=0 \"$0\" \"$@\"");
     if std::env::var_os("TOD_TAKEN_SIGNAL").is_some() {
         return limit;
     }
@@ -1476,6 +1481,7 @@ struct Form {
     flow: usize,
     inside: bool,
     kill_first: Option<u64>,
+    unit: bool,
     keep: bool,
 }
 
@@ -1517,7 +1523,11 @@ fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) ->
             sent.extend(batch);
         }
         clock.advance(TERM);
-        let (code, told) = under_limit(&case, bytes, &format!("{LIMITED}{}", clock.now()));
+        let (code, told) = if form.unit {
+            under_unit(&case, bytes, clock.now())
+        } else {
+            under_limit(&case, bytes, &format!("{LIMITED}{}", clock.now()))
+        };
         let told = told.join(" | ");
         let moved = told
             .rsplit_once("clock ")
@@ -1566,7 +1576,8 @@ fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) ->
             TOD_TAKEN_INSIDE sends under the limit, TOD_TAKEN_KILL_FIRST kills a host with no limit that \
             many microseconds behind its start, TOD_TAKEN_KEEP leaves the root behind the starts, \
             TOD_TAKEN_MEND names another mend of a cut record file (cut, read or nolog), \
-            TOD_TAKEN_SIGNAL leaves the signal of a refused write at its default"]
+            TOD_TAKEN_SIGNAL leaves the signal of a refused write at its default, TOD_TAKEN_UNIT starts \
+            each host as a transient unit of the user's manager with LimitFSIZE"]
 fn a_sweep_of_file_size_limits_under_restarts() {
     let spec = std::env::var("TOD_TAKEN_LIMIT").expect("TOD_TAKEN_LIMIT is set");
     let [first, last, step, count, threads, len, starts, flow] = numbers(&spec);
@@ -1576,6 +1587,7 @@ fn a_sweep_of_file_size_limits_under_restarts() {
         flow,
         inside: std::env::var_os("TOD_TAKEN_INSIDE").is_some(),
         kill_first: micros.map(|micros| micros.parse().expect("a count of microseconds")),
+        unit: std::env::var_os("TOD_TAKEN_UNIT").is_some(),
         keep: std::env::var_os("TOD_TAKEN_KEEP").is_some(),
     };
     for bytes in (first..=last).step_by(step) {
@@ -1746,4 +1758,47 @@ fn a_spool_file_that_a_file_size_limit_cuts_inside_a_page_opens_again_with_each_
     );
     whole_end(&lines, "lifted", count);
     assert!(lines.iter().all(|line| !line.starts_with("mended")));
+}
+
+fn unit_child(spec: &str) {
+    let root = PathBuf::from(std::env::var_os(UNIT_ROOT).expect("the unit names its root"));
+    let scratch = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root");
+    let resolved = std::fs::canonicalize(&root).expect("the unit's root resolves");
+    assert!(
+        resolved.starts_with(&scratch) && resolved != scratch,
+        "the unit's root {} is no case directory",
+        root.display()
+    );
+    let clock = StoreClock::at(millis(spec));
+    let host = hosted(&root, &clock, support::tls(), made(&clock));
+    let ended = host.end();
+    kill::report(&format!("{ended}; clock {}", clock.now()));
+    std::process::exit(i32::from(!ended.starts_with("status 0;")));
+}
+
+fn under_unit(case: &Case, bytes: usize, at: u64) -> (String, Vec<String>) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let ran = Process::new("systemd-run")
+        .args(["--user", "--wait", "--pipe", "--collect"])
+        .arg(format!("--property=LimitFSIZE={bytes}"))
+        .arg("--property=LimitCORE=0")
+        .arg(format!("--setenv={UNIT_CLOCK}={at}"))
+        .arg(format!("--setenv={UNIT_ROOT}={}", case.root().display()))
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("systemd-run starts a transient unit of the user's manager");
+    let (out, err) = (
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr),
+    );
+    let said =
+        |line: &&str| line.contains("Finished with result") || line.contains("terminated with");
+    let result: Vec<&str> = err.lines().filter(said).map(str::trim).collect();
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    (
+        format!("the unit: {}", result.join(", ")),
+        lines.map(str::to_owned).collect(),
+    )
 }
