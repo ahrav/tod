@@ -1353,10 +1353,49 @@ fn under_limit(case: &Case, bytes: usize, role: &str) -> (Option<i32>, Vec<Strin
     (ran.status.code(), lines.map(str::to_owned).collect())
 }
 
+fn whole_pages(main: &Path) -> std::io::Result<u64> {
+    let file = std::fs::OpenOptions::new().write(true).open(main)?;
+    let length = file.metadata()?.len();
+    let whole = length - length % PAGE_BYTES as u64;
+    file.set_len(whole)?;
+    Ok(whole)
+}
+
+fn other_mend(main: &Path, kind: &str) -> String {
+    let read = || {
+        let connection = Connection::open(main).map_err(|error| error.to_string())?;
+        let count: Result<i64, _> =
+            connection.query_row("SELECT count(*) FROM main.record", [], |row| row.get(0));
+        count.map_err(|error| error.to_string())
+    };
+    let side = |suffix: &str| PathBuf::from(format!("{}{suffix}", main.display()));
+    match kind {
+        "cut" => format!("the part page cut off: {:?}", whole_pages(main)),
+        "read" => format!(
+            "an engine connection counts the rows and closes: {:?}",
+            caught(read)
+        ),
+        "nolog" => format!(
+            "the log removed {:?}, the index removed {:?}, the part page cut off: {:?}",
+            std::fs::remove_file(side("-wal")).is_ok(),
+            std::fs::remove_file(side("-shm")).is_ok(),
+            whole_pages(main)
+        ),
+        other => panic!("{other} names no mend"),
+    }
+}
+
 fn mended(layout: &Layout) -> String {
     let main = record_file(layout);
     let length = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len());
     let ahead = length(&main);
+    if let Ok(kind) = std::env::var("TOD_TAKEN_MEND") {
+        let done = other_mend(&main, &kind);
+        return format!(
+            "another mend: {done}; store.db {ahead} bytes ahead, {} behind",
+            length(&main)
+        );
+    }
     let pass = caught(|| {
         let text = |error: rusqlite::Error| error.to_string();
         let connection = Connection::open(&main).map_err(text)?;
@@ -1517,7 +1556,8 @@ fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) ->
             limit in bytes, the count of arrivals, the count of sender threads, the payload's length, the \
             count of starts under the limit and the count of arrivals ahead of each later start; \
             TOD_TAKEN_INSIDE sends under the limit, TOD_TAKEN_KILL_FIRST kills a host with no limit that \
-            many microseconds behind its start, TOD_TAKEN_KEEP leaves the root behind the starts"]
+            many microseconds behind its start, TOD_TAKEN_KEEP leaves the root behind the starts, \
+            TOD_TAKEN_MEND names another mend of a cut record file (cut, read or nolog)"]
 fn a_sweep_of_file_size_limits_under_restarts() {
     let spec = std::env::var("TOD_TAKEN_LIMIT").expect("TOD_TAKEN_LIMIT is set");
     let [first, last, step, count, threads, len, starts, flow] = numbers(&spec);
