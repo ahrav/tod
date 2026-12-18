@@ -32,10 +32,11 @@ impl Schedule {
 pub(super) fn script(
     world: &mut World,
     judge: &mut Judge,
-    schedule: &Schedule,
+    draws: &dyn Entropy,
     recovery: Recovery,
     facts: &mut Facts,
 ) -> Result<(), Missed> {
+    let schedule = Schedule::draw(draws);
     let correlation = CorrelationId::mint(START, schedule.correlation).ok_or(Missed)?;
     let played = recovery == Recovery::Played;
     let early = schedule.early && played;
@@ -50,22 +51,25 @@ pub(super) fn script(
     world.observe(judge)?;
     let lease = world.kernel.claim(task)?;
     world.observe(judge)?;
-    let completion = match early {
-        true => Some(taken(world, judge, "completion", Some(correlation))?),
-        false => None,
-    };
+    let completion = early.then(|| taken(world, judge, "completion", Some(correlation)));
+    let completion = completion.transpose()?;
     let deadline =
         Timestamp::from_millis(Clock::now(&*world.clock).as_millis() + schedule.deadline_ms);
     let request = WaitRequest::new(correlation, CompletionEvent, deadline, WithTask);
     facts.missed |= world.kernel.register_wait(&lease, request)? != registered_as;
     world.observe(judge)?;
+    let wait = |j: &Judge| j.last()?.wait(correlation).map(|w| (w.state, w.task));
+    let held = |judge: &Judge| judge.last()?.task(task).map(|t| (t.state, t.fencing_token));
+    facts.missed |= wait(judge) != Some((registered_as, task));
     let mut settled = 0;
     if played {
+        facts.missed |= held(judge) != Some((TaskState::Running, lease.token));
         world.kernel.cancel_task(task)?;
         world.observe(judge)?;
-        let held = judge.last().and_then(|last| last.task(task));
-        let fenced = held.is_some_and(|held| held.fencing_token > lease.token);
-        facts.missed |= !fenced || held.map(|held| held.state) != Some(TaskState::Cancelled);
+        let cancelled = held(judge);
+        let fenced = cancelled.is_some_and(|(_, token)| token > lease.token);
+        facts.missed |= !fenced || cancelled.map(|(state, _)| state) != Some(TaskState::Cancelled);
+        facts.missed |= wait(judge) != Some((first, task));
         for completion_now in [schedule.completion_first, !schedule.completion_first] {
             let settlement = match (completion_now, completion) {
                 (true, Some(id)) => Settlement::Completion(id),
@@ -82,10 +86,10 @@ pub(super) fn script(
             facts.missed |= outcome != SettleOutcome::AlreadySettled(first);
             facts.unseen = settled != 2;
             world.observe(judge)?;
+            facts.missed |= held(judge) != cancelled;
         }
     }
-    let stored = judge.last().and_then(|last| last.wait(correlation));
-    facts.missed |= stored.map(|wait| wait.state) != Some(first);
+    facts.missed |= wait(judge) != Some((first, task));
     Ok(())
 }
 
@@ -103,9 +107,9 @@ fn taken(
     world.observe(judge)?;
     let took = world.kernel.intake(&setup::source(), TAKE)?;
     world.observe(judge)?;
-    let [id] = took.stored[..] else {
+    let ([id], 0) = (&took.stored[..], took.duplicates) else {
         return Err(Missed);
     };
     let found = world.stored(judge, &arrival)?;
-    found.filter(|found| *found == id).ok_or(Missed)
+    found.filter(|found| found == id).ok_or(Missed)
 }

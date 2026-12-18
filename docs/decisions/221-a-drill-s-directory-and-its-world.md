@@ -37,18 +37,21 @@ A drill's stores stand beneath its directory, and on the deployment that directo
 six sentences that `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` quotes, which ask that every directory
 above a live store be writable by its owner alone, end for a store beneath a drill's directory as they end there
 for a load's: for the record store, the blob store and the spool inside the drill's `Scratch`. The caller's duty
-that file restates holds for the directory that `load::within` made and checked at mode 0700 alone: that directory
+that file restates holds for the directory that `load::within` made and checked at mode 0700, and for a directory
+that a caller of `World::build`, `play` or `judge` passes and `load::private` accepts: that directory
 and every directory beneath it stay in place and writable by their owner alone, each directory above it is owned
 by the run's user or by user 0 and writable by a group or others only where its sticky bit is set, and each path
 stays in place from its create or open until every handle drops and the last removal by name has run.
 
 A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name with
 `load::removed`, the removal of `load concurrent`, and then writes its line; `load::within` then removes the
-drill's directory with `fs::remove_dir`. A drill whose script reads `fail` or `invalid` starts no removal, writes
+drill's directory with `fs::remove_dir`. A drill whose script reads `fail` or `invalid`, or whose world was not
+built inside the directory that `load::within` made, starts no removal, writes
 its line and leaves its directory with everything in it, at mode 0700. A passing drill whose line could not be
 written leaves its drill directory, which its removal by name has emptied. A removal by name that fails turns the
-verdict to `invalid` before the line is written: `load::removed` unlinks the spool's files, the sink and the
-stores' files before it removes a directory, stops at its first error and restores nothing, so the directory then
+verdict to `invalid` before the line is written: `load::removed` runs three passes, the spool's files and its
+directory, then the two stores' files and directories, then the layout's directories and the run directory, each
+unlinking its files before its directories; it stops at its first error and restores nothing, so the directory then
 holds what the removal had not reached. The case
 `a_passing_world_whose_removal_fails_reads_invalid_and_keeps_its_directory` plants an unlisted file in the run
 directory and reads `invalid` with that file in place. The empty directory's own removal follows the line, so

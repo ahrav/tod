@@ -40,8 +40,9 @@ for an early run and `Cancelled` for a late one. Each take-in must store its one
 whose id the script binds or settles with. What it claims: over the stores on disk, the cancel takes effect, the
 first settlement stands and no
 later call rewrites the wait, which `i3_c` judges at each step behind it, and `end_waits` finds the wait settled.
-The drawn order shows in the stores of a late run alone, where the completion's event is taken in before or after
-the deadline; in an early run both later calls meet a wait that the registration settled.
+The drawn order shows in the stores of a late run alone, where the completion's event is taken in before the
+deadline when the completion goes first and at the deadline when the timeout goes first; in an early run both
+later calls meet a wait that the registration settled.
 
 What each drill leaves to the sealed cases of `crates/tod-core/tests/invariants.rs`:
 

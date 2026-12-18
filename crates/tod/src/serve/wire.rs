@@ -11,7 +11,7 @@ use tod_core::ports::record_store::{IndexEntry, PageLimit, Record, RecordStore};
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::{CompartmentId, ContentHash, DestinationId, Key, ScopeId};
+use tod_core::records::{Authority, CompartmentId, ContentHash, DestinationId, Key, ScopeId};
 use tod_host_os::{OsClock, OsEntropy};
 use tod_store_sqlite::HostClock;
 
@@ -138,13 +138,15 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Result<Compartme
         return Err(Reason::Stores);
     };
     let compartment = CompartmentId::of(scope.id);
+    let read = Authority::empty().with_read(compartment);
+    let granted = publish.iter().cloned().fold(read, Authority::with_publish);
     let placed = scope.id != ScopeId::STORE
         && scope.is_well_formed()
         && scope.parent.is_none()
         && cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
-        && scope.authority.publish_set().eq(publish);
+        && scope.authority == granted;
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
     let found = placed && matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
     found.then_some(compartment).ok_or(Reason::Stores)

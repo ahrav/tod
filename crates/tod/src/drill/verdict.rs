@@ -73,7 +73,7 @@ impl Judged {
     }
 }
 
-pub fn line(drill: Drill, seed: u64, judged: &Judged) -> String {
+pub(super) fn line(drill: Drill, seed: u64, judged: &Judged) -> String {
     let list = |words: &[&str]| {
         let quoted: Vec<String> = words.iter().map(|word| format!(r#""{word}""#)).collect();
         format!("[{}]", quoted.join(","))

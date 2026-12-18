@@ -448,14 +448,15 @@ mod sv_02_args_refused_line {
     const READS: [(&str, &str); 1] =
         [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
 
-    /// `two_arms` assumes each `parent()` call shares a line with its enclosing `run` call.
+    /// `two_arms` accepts line breaks within the load and drill call sites. Outside tests, the helper definition and
+    /// those two sites must account for all four `parent` matches.
     fn two_arms(text: &str) -> bool {
-        let kept = outside_tests(text);
-        let calls = kept.lines().filter(|line| line.contains("parent()"));
-        let calls: Vec<&str> = calls.filter(|line| !line.contains("fn parent()")).collect();
-        calls.len() == 2
-            && calls[0].contains("load::run(")
-            && calls[1].contains("drill::world::run(")
+        let kept: String = outside_tests(text).split_whitespace().collect();
+        let one = |site: &str| kept.matches(site).count() == 1;
+        let helper = "fnparent()->PathBuf{load::parent(std::env::var_os(\"TMPDIR\"))}";
+        let load = "load::run(name,&parent())";
+        let drill = "drill::world::run(name,drill::seed(),&parent(),";
+        kept.matches("parent").count() == 4 && one(helper) && one(load) && one(drill)
     }
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
@@ -517,6 +518,24 @@ mod sv_02_args_refused_line {
             !two_arms(&swapped),
             "a caller outside the drill arm is refused"
         );
+        let reflowed = main.replace(
+            "&parent(), Recovery",
+            "&parent(),\n                Recovery",
+        );
+        assert!(
+            two_arms(&reflowed),
+            "a reflowed call still stands in its arm"
+        );
+        let entry = "fn main() -> ExitCode {";
+        let refused = [
+            main.replace(entry, &format!("{entry}\n    let early = parent();")),
+            format!("{main}\nfn other() {{\n    let _ = parent;\n}}\n"),
+            main.replace("&parent());", "&parent()).max(parent());"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, main);
+            assert!(!two_arms(planted), "{planted}");
+        }
         let planted = [
             (
                 at("src/main.rs"),
