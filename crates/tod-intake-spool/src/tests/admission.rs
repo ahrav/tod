@@ -1705,7 +1705,7 @@ fn driven(named: &std::ffi::OsStr) {
         "two opens and their closes leave the driver, which runs this case alone, its count of descriptors"
     );
     let listings = || OWNERS.map(|name| found(&case.join(name)));
-    let listed = listings();
+    let ahead = listings();
     let refused = launched(&case, std::process::Command::new(&binary))
         .expect("run the child in this mount namespace");
     assert!(
@@ -1713,7 +1713,7 @@ fn driven(named: &std::ffi::OsStr) {
             && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
         "a child in the parent's own mount namespace refuses its handoff"
     );
-    assert_eq!(listings(), listed, "a refused handoff changes nothing");
+    assert_eq!(listings(), ahead, "a refused handoff changes nothing");
     let rows = if remapped(&case, &binary) {
         REMAPPED
     } else {

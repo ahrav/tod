@@ -6179,8 +6179,9 @@ mod acceptance {
                 "the walk leaves the wait's row as the cancel inside the probe wrote it"
             );
             assert!(
-                putting(&commits, &Key::Wait(job)).is_empty(),
-                "no commit of the walker puts the wait that the cancel closed"
+                putting(&commits, &Key::Wait(job)).is_empty()
+                    && putting(&commits, &Key::Task(task)).is_empty(),
+                "no commit of the walker puts the wait that the cancel closed or its task"
             );
 
             let mut world = World::new();
@@ -6566,8 +6567,9 @@ mod acceptance {
                 "the walk leaves the wait's row as the settle inside the probe wrote it"
             );
             assert!(
-                putting(&commits, &Key::Wait(job)).is_empty(),
-                "no commit of the walker puts the wait that the settle closed"
+                putting(&commits, &Key::Wait(job)).is_empty()
+                    && putting(&commits, &Key::Task(task)).is_empty(),
+                "no commit of the walker puts the wait that the settle closed or its task"
             );
         }
 

@@ -7726,37 +7726,44 @@ mod first_use {
             drop(reader);
             peer.dir.finish();
 
-            let peer = super::peer("beside_a_log_past_one_piece_lazily", 133, Durability::Full);
-            peer.connection
+            let lazy = super::peer("beside_a_log_past_one_piece_lazily", 133, Durability::Full);
+            lazy.connection
                 .pragma_update(None, "wal_autocheckpoint", 0)
                 .expect("turn the peer's automatic checkpoint off");
             let large: Vec<Vec<u8>> = (0..3).map(|n| numbered(n, 400 << 10)).collect();
             for payload in &large {
-                insert(&peer.connection, payload);
+                insert(&lazy.connection, payload);
             }
+            let log = log_len(&lazy.path);
             assert!(
-                log_len(&peer.path) > 1 << 20,
+                log > 1 << 20,
                 "the log runs past one piece of 1 MiB ahead of the lazy open's first use"
             );
-            let store = open(&peer.root);
-            assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let store = open(&lazy.root);
+            let start = written();
+            assert_eq!(store.put(lazy.at, B), Ok(ContentHash::of(B)));
+            let wrote = written() - start;
             assert_eq!(store.fault(), None);
             assert_eq!(
-                log_len(&peer.path),
+                log_len(&lazy.path),
                 0,
                 "the first use of the lazy open empties the log"
             );
-            drop((store, peer.connection));
-            let reader = open(&peer.root);
+            assert!(
+                wrote >= log,
+                "the first put of the lazy open writes the log's {log} bytes back: {wrote} bytes"
+            );
+            drop((store, lazy.connection));
+            let reader = open(&lazy.root);
             for payload in [A.to_vec(), B.to_vec()].into_iter().chain(large) {
                 assert_eq!(
-                    reader.get(peer.at, &ContentHash::of(&payload)),
+                    reader.get(lazy.at, &ContentHash::of(&payload)),
                     Ok(Some(payload.clone())),
                     "the file holds every payload of the log behind the lazy open"
                 );
             }
             drop(reader);
-            peer.dir.finish();
+            lazy.dir.finish();
         }
 
         #[test]
