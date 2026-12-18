@@ -274,17 +274,12 @@ pub struct Scratch {
 }
 
 impl Scratch {
-    /// `new` makes `root/<name>-<process id>-<nanoseconds since the epoch>-<count>` with mode 0700 through
-    /// `DirBuilder::create`, which fails where the name exists; the count rises by one with each call in the
-    /// process. The process's user owns the new directory. `remove` checks ancestor directories for the same
-    /// owner. Where the process's umask masks an owner permission bit, `new` restores mode 0700.
+    /// If the target path already exists, `new` returns `AlreadyExists`.
     /// `fs::set_permissions` follows symlinks at the directory path, so `root` must stay in place until `new`
     /// returns. Throughout the call, the run's user must own `root` and have exclusive write access to it.
     ///
     /// # Errors
     ///
-    /// `new` returns `InvalidInput` where the name with its suffix is more than one plain path component, and
-    /// the error of the clock reading, of resolving `root` or of making the directory.
     /// `new` propagates errors from `run_user` and returns `PermissionDenied` if the new directory's owner UID
     /// differs from the UID returned by `run_user`.
     /// Ahead of a change of mode, `new` returns `PermissionDenied` where `root` or a directory above it fails
@@ -295,6 +290,22 @@ impl Scratch {
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
         Self::at(root, &name)
+    }
+
+    /// The caller must meet the root ownership requirements of [`Self::new`].
+    pub fn fresh(root: &Path, name: &str) -> io::Result<Self> {
+        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        Self::available(root, &format!("{name}-{}-{count}", std::process::id()))
+    }
+
+    fn available(root: &Path, prefix: &str) -> io::Result<Self> {
+        for attempt in 0..=u64::MAX {
+            match Self::at(root, &format!("{prefix}-{attempt}")) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                made => return made,
+            }
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 
     pub(crate) fn at(root: &Path, name: &str) -> io::Result<Self> {
@@ -686,8 +697,15 @@ mod tests {
         fs::set_permissions(parent.path(), Permissions::from_mode(0o2700))
             .expect("the parent's mode is set");
         let inherited = mode(parent.path()) & 0o2000;
-        let case = Scratch::new(parent.path(), "stores-exists").expect("a new scratch directory");
-        let held = case.path().join("held");
+        let first = super::MADE.load(super::Ordering::Relaxed);
+        let case = Scratch::fresh(parent.path(), "stores-exists").expect("a new scratch directory");
+        let next = super::MADE.load(super::Ordering::Relaxed);
+        let prefix = format!("stores-exists-{}-", std::process::id());
+        let name = case.path().file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix(&prefix).unwrap();
+        let serial = suffix.strip_suffix("-0").and_then(|n| n.parse().ok());
+        assert!(serial.is_some_and(|n| (first..next).contains(&n)), "{name}");
+        let held = case.path().join("held-0");
         let file = held.join("file");
         DirBuilder::new()
             .mode(0o750)
@@ -710,15 +728,26 @@ mod tests {
             (found.dev(), found.ino(), found.mode() & 0o7777)
         };
         let before = identity(&held);
+        let invalid = Scratch::fresh(case.path(), "../outside").unwrap_err();
+        assert_eq!(invalid.kind(), ErrorKind::InvalidInput);
         assert_eq!(
             mode(case.path()) & !inherited,
             0o700,
             "the root is owner-only beside the set-group-id bit of its parent"
         );
-        let refused = Scratch::at(case.path(), "held")
+        let refused = Scratch::at(case.path(), "held-0")
             .err()
             .map(|error| error.kind());
         assert_eq!(refused, Some(ErrorKind::AlreadyExists), "the name exists");
+        let link = case.path().join("held-1");
+        symlink(&held, &link).expect("an occupied name");
+        let fresh = Scratch::available(case.path(), "held").expect("a fresh directory");
+        assert_eq!(fresh.path(), case.path().join("held-2"));
+        assert_eq!(fs::read_link(&link).expect("the link remains"), held);
+        fresh
+            .remove(&[], &[fresh.path().to_owned()])
+            .expect("removed");
+        fs::remove_file(link).expect("the link is removed");
         assert_eq!(
             identity(&held),
             before,
@@ -732,7 +761,7 @@ mod tests {
         );
         assert_eq!(
             names(case.path()),
-            ["held"],
+            ["held-0"],
             "nothing else is made beneath the root"
         );
         case.remove(&[file], &[held, case.path().to_path_buf()])

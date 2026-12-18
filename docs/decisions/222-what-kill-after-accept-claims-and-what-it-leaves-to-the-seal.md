@@ -25,7 +25,9 @@ hold one line of each of the two operations and its destination log one send of 
 step a snapshot goes to the judge, also after a step whose verb failed and before the script ends on it; the
 snapshot after the kill is the first that holds the holder's operation, and its
 destination log already holds the holder's reported send. The snapshot's destination log takes its sends from the
-holder's reported write and the hook's `deliver` calls, in that order.
+holder's reported write and the hook's `deliver` calls, in that order. Before dispatch the stored task must name
+the successor, with the returned expiry and fencing token. That token must exceed the dead holder's token. The
+retry of the second effect must preserve the entire versioned `Unknown` row, including its absent receipt.
 
 The facts as the script reads them: *unseen* stands until the holder reported its write, signal 9 ended it, and
 the snapshot after the kill held one operation, `Dispatched` with no receipt, with one line under its id in the
@@ -66,8 +68,9 @@ from the parsed fields and compares; the destination's crate offers no reading o
 comparison is the shorter form.
 
 What it claims: over the record store, the blob store and the file on disk, a write that a destination accepted
-and synced before a kill of its sender is confirmed by one lookup of the successor, which takes the task only past
-the dead lease by the store's clock and sends nothing; and a write whose answer was lost reads `Unknown`, takes no
+and synced before a kill of its sender is confirmed by at least one lookup of that operation by the successor.
+The successor takes the task only past the dead lease by the store's clock and never resends the write.
+A write whose answer was lost reads `Unknown`, takes no
 second send from a repeated `dispatch`, and is confirmed by a reconcile. Each accepted write stands as one line of
 the sink and is sent once. The case `at_seeds_0_to_11_a_killed_holders_write_is_confirmed_by_lookup_and_sent_once`
 holds it at the seeds 0 to 11.

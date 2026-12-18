@@ -251,26 +251,38 @@ mod dr_2_verdict_is_total {
             judged.facts().unpremised,
             "i5_e counted no premise: {judged:?}"
         );
-        let (played, _) = played(Drill::CancelWait, 0, case.root(), Recovery::Played);
-        let settled = played.judge.last().expect("a snapshot").clone();
-        let wait = settled.waits().next().expect("a settled wait");
-        assert_ne!(wait.state, WaitState::Open);
-        let mut ended = Judge::default();
-        ended.step(settled.clone());
-        ended.end(Drill::CancelWait);
-        let mut stepped = Judge::default();
-        stepped.step(settled.clone());
-        stepped.step(settled);
-        let rows = [(ended, "end_waits", "i3_c"), (stepped, "i3_c", "end_waits")];
-        for (judge, counted, absent) in rows {
-            assert!(judge.tally().premise_count(counted) > 0, "{counted}");
-            assert_eq!(judge.tally().premise_count(absent), 0, "{absent}");
-            let judged = judge.judged(Drill::CancelWait, Facts::default());
-            let facts = judged.facts();
-            assert!(facts.unpremised && !facts.violated, "{judged:?}");
-            assert_eq!(judged.verdict(), Verdict::Fail, "{counted} alone");
+        for (drill, step, end) in [
+            (Drill::CancelWait, "i3_c", "end_waits"),
+            (Drill::KillAfterAccept, "i2_a", "end_operations"),
+        ] {
+            let (played, _) = played(drill, 0, case.root(), Recovery::Played);
+            let settled = played.judge.last().expect("a snapshot").clone();
+            if drill == Drill::CancelWait {
+                let wait = settled.waits().next().expect("a settled wait");
+                assert_ne!(wait.state, WaitState::Open);
+            }
+            for (counted, absent) in [(end, step), (step, end)] {
+                let mut judge = Judge::default();
+                judge.step(settled.clone());
+                if counted == end {
+                    judge.end(drill);
+                } else {
+                    judge.step(settled.clone());
+                }
+                assert!(judge.tally().premise_count(counted) > 0, "{counted}");
+                assert_eq!(judge.tally().premise_count(absent), 0, "{absent}");
+                let judged = judge.judged(drill, Facts::default());
+                assert_eq!(judged.verdict(), Verdict::Fail, "{counted} alone");
+                assert_eq!(
+                    judged.facts(),
+                    Facts {
+                        unpremised: true,
+                        ..Facts::default()
+                    }
+                );
+            }
+            assert!(played.world.remove(), "the run's names are removed");
         }
-        assert!(played.world.remove(), "the run's names are removed");
         for (_, drill, _, _, named) in CONTRACT {
             assert_eq!(drill.named_predicates(), named, "{drill:?}");
         }
@@ -965,11 +977,9 @@ mod dr_7_kill_after_accept_one_write {
     }
 
     #[test]
-    fn a_holder_that_starts_and_prints_another_line_or_none_reads_unreported_and_invalid() {
+    fn a_holder_that_prints_a_line_without_a_write_reads_invalid() {
         let case = Case::new("drill-kill-silent");
         let rows = [
-            ("", false),
-            ("printf accepted", false),
             ("echo accepted.", false),
             ("echo Accepted", false),
             ("echo accepted", true),

@@ -1,4 +1,4 @@
-use tod_core::predicates::{Snapshot, Tally, check_state, check_step, i5_e};
+use tod_core::predicates::{Snapshot, Tally, check_state, check_step, i1_a, i5_e};
 use tod_core::records::SourceId;
 use tod_core::verbs::IntakeHealth;
 
@@ -99,6 +99,12 @@ fn join(tally: &mut Tally, more: Tally) {
 }
 
 impl Judge {
+    pub(super) fn source_overrun(&mut self, evidence: &Snapshot) {
+        if !self.tally.violations.iter().any(|v| v.clause == "I1.a") {
+            join(&mut self.tally, i1_a(evidence));
+        }
+    }
+
     pub fn step(&mut self, after: Snapshot) {
         join(&mut self.tally, check_state(&after));
         if let Some(before) = &self.last {

@@ -54,8 +54,8 @@ From `221-a-drill-s-directory-and-its-world.md`:
   acknowledged position below the base or past the spool's last position for the source (`IntakeSpool::last`,
   the base for a spool with no append, which reads 0) fails the snapshot. The drill moves the cursor through its
   own take-in alone, and the end condition `end_intake` reads a cursor at or past the pushes as full cover, so a
-  cursor past the spool's end is a world whose record store and spool disagree, and the judge receives no state
-  of it; the clause of `i1_a` for a stored count above the pushes then has no such state to read in a drill. The
+  cursor past the spool's end means the record store and spool disagree. The judge checks `i1_a` against the
+  observed source and records before rejecting the snapshot. It retains the violation and its last good state. The
   case `a_stored_cursor_one_past_the_spools_last_position_fails_the_snapshot` reads 0 for a cursor at an empty
   spool's base, a failed snapshot one past it, the count 1 at the last position after one append and a failed
   snapshot one past that; `each_snapshot_goes_to_check_state_with_the_spools_ordinals` keeps the acknowledgement
@@ -84,3 +84,14 @@ From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
   ends that drill's script before the successor and runs no end condition.
 - "A step is one act of the script: an append to the spool, a call of a kernel verb or a health reading." In its
   place: a step is one of those acts, or the holder's start, report and kill, which the drill observes as one step.
+
+The drill and its shared service-test fixture use `stores::Scratch::fresh`. A directory name includes the case
+name, process id, per-process serial number and attempt number. Exclusive directory creation decides whether
+the name is available. An occupied name stays untouched. This replaces the time field for these callers in:
+
+- `40-each-run-of-a-bench-or-an-on-disk-case-makes-a-scratch-direc.md`: "process id, the time in nanoseconds
+  since the epoch and a count that rises with each call in the process."
+- `216-the-service-s-cases-remove-their-case-directory-whole.md`: "a new name that holds the case, the process
+  id, the time and a count".
+
+Benchmarks keep the timestamped names from `stores::Scratch::new`.

@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -11,9 +10,9 @@ use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::intake::InMemoryIntake;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::Ports;
-use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    DestinationId, EffectKind, Operation, OperationId, OperationState, TaskId, Timestamp, WorkerId,
+    DestinationId, EffectKind, Key, Operation, OperationId, OperationState, TaskId, Timestamp,
+    WorkerId,
 };
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, Lease};
 use tod_destination_file::{Accepted, Call, HookedDestination};
@@ -22,8 +21,9 @@ use tod_store_sqlite::HostClock;
 
 use super::DESTINATION;
 use super::Recovery;
+use super::cancel_wait::taken;
 use super::verdict::{Facts, Judge};
-use super::world::{Missed, World, draw, taken};
+use super::world::{Missed, World, draw};
 use crate::cli::HOLDER;
 use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup;
@@ -161,16 +161,26 @@ fn recover(
     facts: &mut Facts,
     seen: &mut Seen,
 ) -> Result<(), Missed> {
-    let after = world.snapshot()?;
-    let operations: Vec<&Operation> = after.operations().collect();
+    if seen.reported {
+        let task = judge
+            .last()
+            .and_then(|last| last.task(cut.task))
+            .ok_or(Missed)?;
+        let write = request(KILLED)?;
+        world.holder_send = Some(OperationId::derive(
+            task.compartment,
+            task.id,
+            task.serves,
+            &write.kind,
+            &write.destination,
+        ));
+    }
+    let after = world.observe(judge)?;
+    let operations: Vec<_> = after.operations().collect();
     let [operation] = operations[..] else {
-        return world.observe(judge);
+        return Ok(());
     };
     let id = operation.id;
-    if seen.reported {
-        world.holder_sent(id);
-    }
-    world.observe(judge)?;
     let writes = after.destinations().values().flat_map(|log| &log.writes);
     facts.unseen = unseen(
         seen,
@@ -181,15 +191,21 @@ fn recover(
     if facts.unseen || run.recovery == Recovery::Left {
         return Ok(());
     }
-    let expiry = after.task(cut.task).and_then(|held| held.lease_expires_at);
-    let expiry = expiry.ok_or(Missed)?.as_millis();
+    let held = after.task(cut.task).ok_or(Missed)?;
+    let old = held.fencing_token;
+    let expiry = held.lease_expires_at.ok_or(Missed)?.as_millis();
+    if world.holder_send != Some(id)
+        || held.lease_holder.is_none()
+        || held.lease_holder == Some(world.worker)
+    {
+        return Err(Missed);
+    }
     let probe = cut.at.as_millis().checked_add(schedule.held_ms);
     world
         .clock
         .set(Timestamp::from_millis(probe.ok_or(Missed)?));
     let probed = world.kernel.claim(cut.task);
-    world.observe(judge)?;
-    seen.probed_at = judge.last().map(Snapshot::at);
+    seen.probed_at = Some(world.observe(judge)?.at());
     seen.lease_held = probed == Err(KernelError::LeaseHeld);
     if !seen.lease_held {
         return Err(Missed);
@@ -198,9 +214,18 @@ fn recover(
     world.clock.set(Timestamp::from_millis(past));
     let from = world.hook.calls().len();
     let claimed = world.kernel.claim(cut.task);
-    world.observe(judge)?;
-    seen.taken_at = judge.last().map(Snapshot::at);
+    let taken = world.observe(judge)?;
+    seen.taken_at = Some(taken.at());
     let lease = claimed?;
+    let owner = taken.task(cut.task).ok_or(Missed)?;
+    if lease.task != cut.task
+        || lease.token <= old
+        || owner.lease_holder != Some(world.worker)
+        || owner.fencing_token != lease.token
+        || owner.lease_expires_at != Some(lease.expires_at)
+    {
+        return Err(Missed);
+    }
     let dispatched = world.kernel.dispatch(&lease, id);
     world.observe(judge)?;
     seen.confirmed = Some(dispatched?);
@@ -227,15 +252,22 @@ fn lost(
     let from = world.hook.calls().len();
     world.hook.arm();
     let first = world.kernel.dispatch(lease, id);
-    world.observe(judge)?;
+    let last = world.observe(judge)?;
     seen.first = Some(first?);
-    if world.hook.calls()[from..] != [Call::Deliver(id), Call::Synced(id)] {
+    let key = Key::Operation(id);
+    let before = last.records().get(&key).ok_or(Missed)?.clone();
+    if !matches!(before.record(), Record::Operation(op) if op.state == OperationState::Unknown && op.receipt.is_none())
+        || world.hook.calls()[from..] != [Call::Deliver(id), Call::Synced(id)]
+    {
         return Err(Missed);
     }
     let retried = world.kernel.dispatch(lease, id);
-    world.observe(judge)?;
+    let after = world.observe(judge)?;
     seen.retried = Some(retried);
     seen.resend = world.hook.calls().split_off(from + 2);
+    if after.records().get(&key) != Some(&before) {
+        return Err(Missed);
+    }
     let reconciled = world.kernel.reconcile(id);
     world.observe(judge)?;
     seen.reconciled = Some(reconciled?);
@@ -244,14 +276,10 @@ fn lost(
 }
 
 fn killed(holder: &Path, dir: &Path, at: Timestamp, seed: u64) -> (bool, Option<i32>) {
-    let words: [OsString; 4] = [
-        HOLDER.into(),
-        dir.into(),
-        at.as_millis().to_string().into(),
-        seed.to_string().into(),
-    ];
     let started = Command::new(holder)
-        .args(words)
+        .arg(HOLDER)
+        .arg(dir)
+        .args([at.as_millis().to_string(), seed.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -259,16 +287,16 @@ fn killed(holder: &Path, dir: &Path, at: Timestamp, seed: u64) -> (bool, Option<
     let Ok(mut child) = started else {
         return (false, None);
     };
-    let mut line = Vec::new();
-    let bound = REPORT.len() as u64;
-    let read = child
-        .stdout
-        .take()
-        .map(|out| BufReader::new(out.take(bound)).read_until(b'\n', &mut line));
-    let reported = matches!(read, Some(Ok(_))) && line == REPORT.as_bytes();
+    let reported = child.stdout.take().is_some_and(reported);
     let _ = child.kill();
     let signal = child.wait().ok().and_then(|status| status.signal());
     (reported, signal)
+}
+
+fn reported(out: impl Read) -> bool {
+    let mut line = Vec::with_capacity(REPORT.len());
+    let mut bounded = BufReader::with_capacity(REPORT.len(), out.take(REPORT.len() as u64));
+    bounded.read_until(b'\n', &mut line).is_ok() && line == REPORT.as_bytes()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,9 +377,12 @@ fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
 
 fn one_task(records: &dyn RecordStore) -> Result<TaskId, Held> {
     let rows = records.scan(RecordKind::Task).map_err(failed)?;
-    match rows.iter().map(|row| row.record()).collect::<Vec<_>>()[..] {
-        [Record::Task(task)] => Ok(task.id),
-        _ => Err(Held::Failed),
+    if let [row] = rows.as_slice()
+        && let Record::Task(task) = row.record()
+    {
+        Ok(task.id)
+    } else {
+        Err(Held::Failed)
     }
 }
 
@@ -376,12 +407,26 @@ mod tests {
     use tod_destination_file::{Accepted, Call};
 
     use super::{Cut, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
+    use crate::drill::cancel_wait::taken;
     use crate::drill::verdict::{Facts, Judge, Verdict};
-    use crate::drill::world::{Missed, World, ended, taken};
+    use crate::drill::world::{Missed, World};
     use crate::drill::{Drill, Recovery};
     use crate::stores::Scratch;
 
     const SEED: u64 = 4;
+
+    #[test]
+    fn only_the_complete_first_report_line_counts() {
+        for (bytes, expected) in [
+            ("", false),
+            ("accepted", false),
+            ("\naccepted\n", false),
+            ("accepted!\n", false),
+            ("accepted\nmore", true),
+        ] {
+            assert_eq!(super::reported(bytes.as_bytes()), expected, "{bytes:?}");
+        }
+    }
 
     struct Stage {
         case: Scratch,
@@ -394,12 +439,13 @@ mod tests {
     /// `held` runs the holder in the test process so `accepted` can control whether dispatch returns or panics.
     fn held(name: &str, accepted: Accepted) -> Stage {
         let binary = std::env::current_exe().expect("the test binary");
-        let case = Scratch::new(binary.parent().unwrap(), name).expect("a case");
+        let case = Scratch::fresh(binary.parent().unwrap(), name).expect("a case");
         let drill = Drill::KillAfterAccept;
         let mut world = World::build(case.path(), drill, !SEED).expect("a world");
         let mut judge = Judge::default();
         let event = taken(&mut world, &mut judge, "trigger", None).expect("an event");
         let task = world.kernel.bind(event).expect("a bind").expect("a task");
+        world.observe(&mut judge).unwrap();
         world.mark().expect("the marker");
         let at = Clock::now(&*world.clock);
         let (kernel, held) = holder(world.root(), at, SEED, accepted).expect("the holder");
@@ -436,10 +482,7 @@ mod tests {
         let script: Result<(), Missed> = recover(
             world, judge, schedule, &run, &stage.cut, &mut facts, &mut seen,
         );
-        match script {
-            Ok(()) => ended(Drill::KillAfterAccept, judge, &facts),
-            Err(Missed) => facts.missed = true,
-        }
+        world.finish(Drill::KillAfterAccept, judge, &mut facts, script);
         (facts, seen)
     }
 
@@ -546,7 +589,121 @@ mod tests {
         assert_eq!(facts, missed, "{seen:?}");
         let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
         assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert_eq!(judged.violations(), ["I2.m", "I2.i"]);
         removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn the_cut_reads_once_and_judges_the_reported_send_in_that_reading() {
+        use std::{cell::Cell, rc::Rc};
+        let (ends, mut seen) = killed();
+        let mut stage = held("drill-one-read", ends);
+        let reads = Rc::new(Cell::new(0));
+        let count = reads.clone();
+        stage.world.inspect = Box::new(move |_| count.set(count.get() + 1));
+        let run = Run {
+            recovery: Recovery::Left,
+            holder: Path::new(""),
+            seed: SEED,
+        };
+        let mut facts = Facts {
+            unseen: true,
+            ..Facts::default()
+        };
+        recover(
+            &mut stage.world,
+            &mut stage.judge,
+            &Schedule::draw(&InMemoryEntropy::new(SEED)),
+            &run,
+            &stage.cut,
+            &mut facts,
+            &mut seen,
+        )
+        .unwrap();
+        assert!(!facts.unseen);
+        let log = stage
+            .judge
+            .last()
+            .unwrap()
+            .destinations()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(log.sends, [seen.killed.unwrap().id]);
+        assert_eq!(reads.get(), 1);
+        removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn recovery_rejects_a_claim_that_keeps_the_dead_holder_or_mismatches_the_token() {
+        use tod_core::ports::record_store::{Record, Versioned};
+        for keep_holder in [true, false] {
+            let (ends, seen) = killed();
+            let mut stage = held("drill-owner", ends);
+            let before = stage
+                .world
+                .snapshot()
+                .unwrap()
+                .task(stage.cut.task)
+                .unwrap()
+                .clone();
+            stage.world.inspect = Box::new(move |rows| {
+                for row in rows {
+                    if let Record::Task(mut task) = row.record().clone()
+                        && task.fencing_token > before.fencing_token
+                    {
+                        if keep_holder {
+                            task.lease_holder = before.lease_holder;
+                        } else {
+                            task.fencing_token = before.fencing_token;
+                        }
+                        *row = Versioned::new(Record::Task(task), row.version());
+                    }
+                }
+            });
+            let (facts, seen) = recovered(
+                &mut stage,
+                &Schedule::draw(&InMemoryEntropy::new(SEED)),
+                seen,
+            );
+            assert!(facts.missed, "holder retained: {keep_holder}");
+            assert!(seen.confirmed.is_none());
+            removed(stage.case, stage.world);
+        }
+    }
+
+    #[test]
+    fn recovery_rejects_a_retry_that_changes_the_unknown_record_or_its_version() {
+        use std::cell::Cell;
+        use tod_core::ports::record_store::{Record, Versioned};
+        for change_state in [true, false] {
+            let (ends, seen) = killed();
+            let mut stage = held("drill-retry", ends);
+            let first = Cell::new(true);
+            stage.world.inspect = Box::new(move |rows| {
+                for row in rows {
+                    if let Record::Operation(mut op) = row.record().clone()
+                        && op.state == OperationState::Unknown
+                        && !first.replace(false)
+                    {
+                        if change_state {
+                            op.state = OperationState::Dispatched;
+                        }
+                        *row = Versioned::new(
+                            Record::Operation(op),
+                            row.version() + u64::from(!change_state),
+                        );
+                    }
+                }
+            });
+            let (facts, _) = recovered(
+                &mut stage,
+                &Schedule::draw(&InMemoryEntropy::new(SEED)),
+                seen,
+            );
+            assert!(facts.missed, "state changed: {change_state}");
+            removed(stage.case, stage.world);
+        }
     }
 
     #[test]

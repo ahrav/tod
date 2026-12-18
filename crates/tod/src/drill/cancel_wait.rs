@@ -2,13 +2,13 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::records::CancelRule::WithTask;
 use tod_core::records::Trigger::CompletionEvent;
-use tod_core::records::{CorrelationId, TaskState, Timestamp, WaitState};
+use tod_core::records::{CorrelationId, EventId, TaskState, Timestamp, WaitState};
 use tod_core::verbs::{SettleOutcome, Settlement, WaitRequest};
 
 use super::Recovery;
 use super::verdict::{Facts, Judge};
-use super::world::{Missed, START, World, draw, taken};
-use crate::serve::setup::STALE_AFTER_MS;
+use super::world::{Missed, START, TAKE, World, arrival, draw};
+use crate::serve::setup::{self, STALE_AFTER_MS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schedule {
@@ -87,4 +87,25 @@ pub(super) fn script(
     let stored = judge.last().and_then(|last| last.wait(correlation));
     facts.missed |= stored.map(|wait| wait.state) != Some(first);
     Ok(())
+}
+
+pub(super) fn taken(
+    world: &mut World,
+    judge: &mut Judge,
+    key: &str,
+    correlation: Option<CorrelationId>,
+) -> Result<EventId, Missed> {
+    let arrival = match correlation {
+        Some(id) => arrival(key)?.with_correlation_id(id),
+        None => arrival(key)?,
+    };
+    world.append(&arrival)?;
+    world.observe(judge)?;
+    let took = world.kernel.intake(&setup::source(), TAKE);
+    world.observe(judge)?;
+    let [id] = took?.stored[..] else {
+        return Err(Missed);
+    };
+    let found = world.stored(judge, &arrival)?;
+    found.filter(|found| *found == id).ok_or(Missed)
 }
