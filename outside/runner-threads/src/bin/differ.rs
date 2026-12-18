@@ -9,6 +9,16 @@ struct Args {
     sequences: u64,
     each_mutant: bool,
     rest: bool,
+    variant: Option<Fault>,
+}
+
+fn variant(name: &str) -> Result<Fault, String> {
+    let named = Fault::ALL
+        .iter()
+        .find(|(fault, _, _)| format!("{fault:?}") == name);
+    named
+        .map(|(fault, _, _)| *fault)
+        .ok_or(format!("unknown variant {name}"))
 }
 
 fn args() -> Result<Args, String> {
@@ -17,9 +27,15 @@ fn args() -> Result<Args, String> {
         sequences: 10_000,
         each_mutant: false,
         rest: true,
+        variant: None,
     };
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
+        if word == "--variant" {
+            let name = words.next().ok_or("--variant takes a name")?;
+            parsed.variant = Some(variant(&name)?);
+            continue;
+        }
         let mut number = |name: &str| {
             let value = words.next().ok_or(format!("{name} takes a number"))?;
             value
@@ -46,7 +62,10 @@ fn show(found: &Difference) -> String {
 
 fn right(args: &Args) -> bool {
     let mut tally = Tally::default();
-    let subject = |make| Box::new(ThreadRunner::new(make)) as Box<dyn Subject>;
+    let subject = |make| match args.variant {
+        Some(fault) => Box::new(BrokenRunner::new(fault, make)) as Box<dyn Subject>,
+        None => Box::new(ThreadRunner::new(make)),
+    };
     for sequence in 0..args.sequences {
         drive(args.seed, sequence, &subject, args.rest, &mut tally);
     }
@@ -66,8 +85,11 @@ fn right(args: &Args) -> bool {
         ..
     } = tally;
     let rest = if args.rest { "with" } else { "without" };
+    let subject = args
+        .variant
+        .map_or("the thread runner".to_owned(), |fault| format!("{fault:?}"));
     println!(
-        "seed {}: {sequences} sequences, {rest} the wait for resting peers",
+        "seed {}: {sequences} sequences over {subject}, {rest} the wait for resting peers",
         args.seed
     );
     println!(

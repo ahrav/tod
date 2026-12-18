@@ -76,6 +76,7 @@ faults! {
         ExitDropsWaitingRequests = "a poll that finds the peer gone drops the requests that wait and reads the end";
         AnswerToAGonePeerRefused = "an answer that finds the peer gone ends the run as Exited and is Refused";
         RefusesAReplyOverTheFrame = "a reply whose encoded form passes the frame bound is Refused and ends the run as Broken";
+        ReadsAnExitInEveryCall = "answer and stop record a peer's exit as poll does, where no request is outstanding or waits";
 }
 
 type Key = [u8; 16];
@@ -122,6 +123,10 @@ impl Run {
                 Err(TryRecvError::Disconnected) => return true,
             }
         }
+    }
+
+    fn exit_unread(&mut self) -> bool {
+        self.end.is_none() && self.outstanding.is_none() && self.drain() && self.waiting.is_empty()
     }
 
     fn hand(&self, reply: RunReply) {
@@ -427,6 +432,11 @@ impl Runner for BrokenRunner {
                 return Err(no_run());
             }
         }
+        let unread = self.is(Fault::ReadsAnExitInEveryCall)
+            && state.runs.get_mut(&key).is_some_and(Run::exit_unread);
+        if unread {
+            self.end(&mut state, key, RunEnd::Exited);
+        }
         let run = state.runs.get_mut(&key).expect("the run was found");
         let answered = self.number(run.answered);
         let repeat = (1..=answered).contains(&seq);
@@ -517,10 +527,9 @@ impl Runner for BrokenRunner {
         }
         match state.runs[&key].end {
             None => {
-                let gone = self.is(Fault::StopOfAGonePeerRecordsExited)
-                    && state.runs.get_mut(&key).is_some_and(|run| {
-                        run.drain() && run.waiting.is_empty() && run.outstanding.is_none()
-                    });
+                let reads = self.is(Fault::StopOfAGonePeerRecordsExited)
+                    || self.is(Fault::ReadsAnExitInEveryCall);
+                let gone = reads && state.runs.get_mut(&key).is_some_and(Run::exit_unread);
                 let cause = if gone {
                     RunEnd::Exited
                 } else {
