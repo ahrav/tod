@@ -58,7 +58,8 @@ time in ascending event key, resuming behind the last key it read. A due deadlin
 alone finds, is settled by the take-in whose due page holds the wait, a page that resumes behind the last wait it read.
 Where the search for one wait's completion reads a full correlation page with no eligible event, it saves its position
 and ends that walk (`82-due-waits-resume-their-completion-search.md`), so that wait and the later waits of the page
-stay open until a later take-in.
+stay open until a later take-in. The due walk's settlement is the landed one and no promise that a stored completion
+wins: limit 8 names the two cases where a completion of a due wait can lose to the wait's timeout.
 
 **The rule that ties a cursor's staleness bound to the take-in.** A host registers a cursor whose `stale_after_ms`
 stands above 1,000 ms plus three of its longest store times between two passes of a worker, seeking passes included,
@@ -69,12 +70,19 @@ submit, at most two a wake, and each pass whose renewal the store refused adds o
 with seeking passes at the same rate, a bound above 31,000 ms plus the longest pass serves, but for unknown submits
 and refused renewals. While the store refuses every renewal, no running pass takes in, until a renewal commits, a
 cancel or another worker's claim ends the run, or its deadline does: up to `RunLimits::deadline_ms`, 600,000 ms in the
-service. In the service of #216 the bound is 60,000 ms, and the store time between two pass readings is the rest of
-one step, its alert call and an idle wait of up to 5,000 ms, so the rule holds while one step with its alert call
-lasts under 11,000 ms of store time. The rule sizes the bound against the gaps between take-ins whose cursor commit
-lands. The operator's read judges a source's health from its newest attempt, good or failed, and the stale-intake
-alert from the last good check alone (`70-the-long-outage-reads-unreadable-and-the-stale-alert-counts.md`), so a
-source whose take-ins fail within the bound reads `Unreadable` beside a stale-intake alert, as that entry intends.
+service. In the service of #216 the bound is 60,000 ms, and behind an idle step the loop asks the host's wait
+function for 5,000 ms, so the store time between two pass readings is the rest of one step, its alert call and that
+wait as the host serves it: the rule holds while the wait stays near 5,000 ms and one step with its alert call lasts
+under 11,000 ms of store time. A seeking step whose read of the store's scope fails, and a pass whose clock read
+fails, make no pass reading and take nothing in; each adds one step and one wait to the gap, and while such reads keep
+failing no figure bounds the age of the last good check. The rule sizes the bound against the gaps between take-ins
+whose cursor commit lands. The operator's read judges a source's health from its newest attempt, good or failed, with
+the cursor's creation before any attempt, and the stale-intake alert from the last good check, with the cursor's
+creation before one (`70-the-long-outage-reads-unreadable-and-the-stale-alert-counts.md`). A take-in stores a
+failure on the cursor where its spool read fails or its first arrival is refused, so such a source reads
+`Unreadable`, and beside it a stale-intake alert once its last good check is older than the bound, as that entry
+intends; a take-in that fails at a row read, a blob put, a clock read or a commit stores nothing, and its source reads
+`Stale` once its newest attempt is older than the bound.
 Where a cursor's bound lies under the time between two take-ins, the operator's read still names a live host's source
 stale and `raise_alerts` stores the note; this change leaves every line of the operator's read as it stands.
 
@@ -84,7 +92,8 @@ at any time, also while a run is in flight", #72's decision 6).
 
 - The cursor's row moves by one version with a new last good check where nothing is new, and by one more for each
   chunk of arrivals that the take-in stores.
-- A completion or a due deadline of one of the running task's own waits is settled: the wait reads `Completed` or
+- A completion or a due deadline of one of the running task's own waits is settled by the due walk's rules, with the
+  cases of limit 8: the wait reads `Completed` or
   `TimedOut`, and the settlement sets the task's bit (#174). The task's state, holder, token and expiry stand, and the
   run's next read is served as before. Its park passes where the task holds an open wait behind the step, one that
   stood before or one the park registers, and the park's other checks pass: it then stores the task `Pending`, and
@@ -101,8 +110,10 @@ at any time, also while a run is in flight", #72's decision 6).
   (`58-a-park-takes-no-completion-that-its-step-leaves-unlisted.md`); it stores no wait, and the run registers the
   same correlation with `RegisterWait` and plans again from the state that registration returns. A probe of a job's
   presence, a `JobRead` with a `max` of 0, is refused as `NotFound` and replied as invalid once the take-in settled the
-  job's wait, where before it answered the presence. A `Finish` that a stored open wait refused commits once the
-  take-in settled the task's last open wait. A peer that ends on a refused park leaves its task `Running`, listed one
+  job's wait, where before it answered the presence. A `Finish` that a stored open wait refused is judged again where
+  the run asks for it behind the take-in that settled the task's last open wait: the open wait no longer refuses it,
+  and it commits where its fence, its handled events, its evidence and its protected checks pass and the step leaves
+  no wait open. A peer that ends on a refused park leaves its task `Running`, listed one
   millisecond past its expiry; `claim` grants it again only while its count of grants since a committed step stands
   below `RESTART_BOUND` (`215-claim-refuses-a-task-at-the-restart-bound.md`), so a peer that ends so under its task's
   eighth grant leaves the task to an operator's cancel. A caller's own take-in beside a run, which the specification
@@ -148,11 +159,15 @@ entry states what replaces each sentence.
   bound; a waking pass still never does.
 - `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`: "does one bounded piece of work in a pass and
   returns what it did". A running pass's `WorkerPass` names its renewal and its relay and holds no report of its
-  take-in, so a pass that took in returns `Quiet` or `Relayed` as one that did not. Its two readers, `Stepped::idle`
-  of `crates/tod/src/serve/run.rs` and the tally of `crates/tod-runner-child/tests/support/world.rs`, read it so.
+  take-in, so a pass that took in returns `Quiet`, `Relayed` or, where its poll or relay found the run's end,
+  `Ended`, as one that did not. An end judged ahead of the take-in (the deadline, or a cancel or a lost lease that the
+  renewal reports) comes from a pass that took nothing in. The service's `Stepped::idle` of
+  `crates/tod/src/serve/run.rs`, which chooses the idle wait, and the tally of
+  `crates/tod-runner-child/tests/support/world.rs` read the pass kind and infer no take-in from it.
 - The specification's named limits (#72): "A run sees its own tool result or answer only after it parks or after the
   caller runs the take-in." Or after a pass of the run takes in: a pass that reads the store's clock at most 1,000 ms
-  and one step behind the result's arrival and settles the wait by the figures of "What the bound gives".
+  and one step behind the result's arrival and settles the wait by the figures of "What the bound gives", but for the
+  cases of limit 8.
 - `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`: "A pass reads the store's clock once, at its
   top, and judges the deadline and the renewal by that reading". It judges the take-in's turn by that reading too.
 - `82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md`: "In addition to the phase, lease, run ID,
@@ -164,10 +179,13 @@ entry states what replaces each sentence.
   `now - base > stale_after_ms`", with `base` the last good check. The sentence stands. It left unsaid that `base`
   stood still while a host's one worker held a run, and the rule above ties a cursor's staleness bound to the take-in's
   bound.
+- `82-the-worker-keeps-the-submitted-run-and-each-source-s-scan.md`: "Ending the run commits nothing." The end itself
+  still commits nothing. A pass at the bound whose poll or relay finds the end has made its take-in's commits first, as
+  a renewal in the same pass already could before this change.
 
-The first half of that sentence, that the worker "does one bounded piece of work in a pass" (#72's decision 4 and
-`82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md`), stands: a pass at the bound makes one take-in of
-at most one page a source and one relay, as a seeking pass makes one take-in and one claim.
+The first half of the sentence of `82-the-worker-is-a-value-its-caller-steps-and-its-relay-answers.md` quoted above,
+that the worker "does one bounded piece of work in a pass" (also #72's decision 4), stands: a pass at the bound makes
+one take-in of at most one page a source and one relay, as a seeking pass makes one take-in and one claim.
 
 **The limits that stay.**
 
@@ -183,31 +201,39 @@ at most one page a source and one relay, as a seeking pass makes one take-in and
    (`171-pending-events-reads-the-ids-of-a-source-s-pending-events.md`), both ahead of the relay. A take-in starts
    only where the renewal is not left due, so at the pass's reading more than 20,000 ms stand to the lease's expiry; a
    slow renewal commit in the same pass and the take-in's own calls spend that margin, and the pass judges neither the
-   lease nor the deadline again ahead of its relay. Against a store whose commits wait, one take-in tries the cursor's
-   commit for each source and each chunk of arrivals, up to two commits for each event of its pages and one for each
-   wait of its due page, each up to eight times on a conflict: these are counts, and no budget of time. P5-END's "none
-   at or past its deadline" (#72) holds by the reading at the top of the pass, so a take-in longer than the time left
-   to the deadline starts the relay past it, and the next pass ends the run. The code gives the take-in no bound in
-   store time, only counts: each source makes at most one chunk of arrivals for each `COMMIT_BOUND` arrivals of its
-   page and one that finds the spool empty, each chunk up to eight plans, then one pending summary and one page read;
-   each event of that page gets up to eight plans of a bind and eight of a settlement, or eight of a retirement; the
-   due walk reads one page of waits and gives each wait one correlation search and at most two settlements of up to
-   eight plans each. Each plan makes a bounded count of store calls and at most one commit, and a
-   bind of an event with no correlation id reads its scope chain, at most `TRANSACTION_BOUND` (64) rows. So the relay
-   starts past the deadline by at most the store time of the renewal's calls and the take-in's calls, a sum that
-   follows the store's slowest call. A take-in longer than the lease's margin
+   lease nor the deadline again ahead of its relay. P5-END's "none at or past its deadline" (#72) holds by the reading
+   at the top of the pass, so a take-in longer than the time left to the deadline starts the relay past it, and the
+   next pass ends the run. The code gives the take-in no bound in store time, only counts. Each source makes one chunk
+   for each spool read that returns arrivals, until its page of arrivals is consumed or a read returns none: one chunk
+   for each `COMMIT_BOUND` arrivals where every read fills its chunk, and up to one for each arrival of the page where
+   reads come back short. Each chunk takes up to eight plans, and a chunk whose spool read fails takes up to eight more
+   to store the failure. Then the source takes one pending summary and one page read, and each event of that page gets
+   up to eight plans of a bind and eight of a settlement, or eight of a retirement. The due walk reads one page of
+   waits and gives each wait one correlation search and at most two settlement calls of up to eight plans each. Each
+   plan makes at most one commit. A bind of an event with no correlation id reads the event, the store's scope and
+   every scope of the event's chain, a count that no constant bounds: `TRANSACTION_BOUND` (64) bounds the commit, and
+   a chain past 60 scopes is read once more and refused as `TooLarge`
+   (`205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md` counts 126 point reads at 61 scopes). Such an
+   event stays pending, so each later take-in whose page lists it walks the chain again. So the relay starts past the
+   deadline by the store time of the renewal's calls, the take-in's calls to the record store, the spool and the blob
+   store, the runner's poll that hands the request over and the worker's own work between them; these are counts and
+   no budget of time, and the sum follows the slowest of those calls. A take-in longer than the lease's margin
    lets the lease expire, open to another worker's claim. A successor's grant raises the token, so the run's fenced
    verbs answer `LeaseLost` from then; its reads, its wake context and its row keys, which the relay serves by the task
    alone, are served until a renewal or a fenced verb ends the run, and the grant retracts no effect admitted before
    it. `taken_at` holds the reading at the top of the pass, so where one take-in lasts the bound or longer, every
    running pass takes in.
 3. One take-in stores at most one page of arrivals a source, so a burst behind a held run drains at one page a source
-   for each take-in, and a take-in comes at most once a bound and once a step. A caller that waits behind a quiet
-   pass, as the service's loop waits up to `IDLE` (5,000 ms) of `crates/tod/src/serve/run.rs`, drains at that
-   caller's step.
-4. A park behind a take-in that settled the run's last open wait is refused, as stated above. No case of ticket 276
-   plants it: landed cases hold that a park with no open wait is refused, and a rule that would let such a park store
-   `Pending` changes a landed decision of #174.
+   for each take-in. The readings at the tops of the passes that take in stand at least one bound apart, and the
+   take-ins themselves can start closer together, behind a slow renewal. A caller that waits behind a quiet
+   pass, as the service's loop asks its wait function for `IDLE` (5,000 ms) of `crates/tod/src/serve/run.rs`, drains at
+   that caller's step.
+4. A park behind a take-in that settled the task's last open wait, where the park registers no open wait, is refused,
+   and so is a park that leaves unlisted the completion of a wait it registers, which a take-in stored ahead of the
+   registration; an open wait does not waive the park's other checks. A peer that ends on such a refusal leaves its
+   task to a claim only below the restart bound, as stated above. No case of ticket 276 plants it: landed cases hold
+   that a park with no open wait is refused, and a rule that would let such a park store `Pending` changes a landed
+   decision of #174.
 5. A cursor whose staleness bound lies under the time between two take-ins still reads stale for a live host, and
    nothing clears a stored alert's note: the note records an onset, and the operator's read prints no line for it once
    the condition has ended.
@@ -222,8 +248,13 @@ at most one page a source and one relay, as a seeking pass makes one take-in and
    correlation position, which this change applies to a held run's own waits, and C13 is a completion stored after the
    walk's last correlation read and ahead of the timeout's commit. The walk's reads share no snapshot, and the
    timeout's commit checks the wait's state and deadline and no completion, so in both cases the completion can lose
-   to the wait's timeout. A fix belongs to the take-in and the timeout's commit, which this change keeps as they
-   stand: it makes the absence of an eligible completion a condition of the timeout's commit.
+   to the wait's timeout. C12's case needs a completion whose event id sorts at or before the saved position, as an
+   id minted in the same millisecond or by a writer whose clock runs behind can; C13's case needs a second writer of
+   events between the walk's last correlation read and the timeout's commit. The take-in and the timeout's commit stay
+   as they stand in this change. A later change can make the absence of an eligible completion a condition of the
+   timeout that the worker's due walk offers, in seeking and running passes alike. `settle_wait` and the due walk share
+   one settling plan, and a caller's own `settle_wait` that offers a timeout first still settles `TimedOut`, the rule
+   of first settlement that the sealed invariant case holds; that later change keeps it.
 
 **The cases.** Two cases of `crates/tod-kernel/tests/acceptance_p5_loop.rs` hold the rule.
 `held_run_stores_a_delivery_within_its_take_in_bound` holds a run more than four times a cursor's staleness bound of
@@ -236,6 +267,7 @@ placed behind the relay turns it red.
 the bound, the run's first pass at the bound, a pass one millisecond short of it whose clock moves to the bound
 behind its one reading, the pass at it, a pass whose renewal the store refuses, the pass that renews and the pass at
 the deadline. The claiming pass and the run's first pass move the clock behind their one reading too, so a worker
-that kept a later reading misses the next bound. A second leg holds three waking passes, two behind unknown submits at
-the bound and one that renews, to no read of the cursor and no due walk, and the run's first pass behind them to the
-cursor's one commit.
+that kept a later reading misses the next bound. A second leg holds three waking passes, one behind an unknown submit
+at the bound, one behind a second unknown submit a millisecond short of the renewal, and one that renews, to no read
+of the cursor and no due walk, and the run's first pass behind them to the cursor's one commit. Case 1 also pushes a
+page and one more arrival during the run and holds the next take-in to that page and the one behind it to the tail.

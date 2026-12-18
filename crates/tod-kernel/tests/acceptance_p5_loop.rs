@@ -6227,11 +6227,8 @@ mod acceptance {
             let log = fx.log();
             let logged = &log[seen..];
             if asks {
-                let PassKind::Relayed(turn) = did else {
-                    panic!("the run holds by reads: {did:?}");
-                };
-                let kind = (turn.request, turn.refused);
-                assert_eq!(kind, (RequestKind::Read, None), "the run holds");
+                let relayed = turn(did, RequestKind::Read);
+                assert_eq!(relayed.refused, None, "the run holds by unrefused reads");
                 let [RunEvent::Asked(asked), RunEvent::Answered(seq, reply)] = logged else {
                     panic!("one request and its answer in the pass, logged {logged:?}");
                 };
@@ -6311,6 +6308,24 @@ mod acceptance {
                 assert_eq!(lease(&held), lease(&granted), "the run keeps its lease");
                 assert_eq!(fx.stops(), 0, "the run is kept");
                 modelled(&mut fx, step, &mut last, asks);
+                let burst: Vec<String> = (0..=page).map(|n| format!("burst-{n}")).collect();
+                let intake = fx.rig.ports.intake();
+                let push = |key: &String| intake.push(&source, arrival(key));
+                let ends: Vec<_> = burst.iter().map(push).collect();
+                let size = burst.len() - 1;
+                for stored in [size, size + 1] {
+                    let taken = last;
+                    while last == taken {
+                        modelled(&mut fx, step, &mut last, asks);
+                    }
+                    let found = burst.iter().filter(|key| delivered(&fx, key).is_some());
+                    let one = "a take-in stores one page of the burst";
+                    assert_eq!(found.count(), stored, "{one}");
+                    let acked = fx.rig.ports.intake().acked(&source);
+                    assert_eq!(acked, ends[stored - 1], "the take-in acknowledges its page");
+                }
+                let held = fx.rig.task(task).0;
+                assert_eq!(lease(&held), lease(&granted), "the run keeps its lease");
             }
         }
 
@@ -6396,16 +6411,17 @@ mod acceptance {
             let (applied, dropped) = (FailedCall::SubmitApplied, FailedCall::SubmitDropped);
             let wakes = [
                 (woke, Some(applied), false, PassKind::Quiet),
-                (woke, Some(dropped), false, PassKind::Quiet),
+                (renewal - 1, Some(dropped), false, PassKind::Quiet),
                 (renewal, None, true, PassKind::Started),
             ];
-            for (at, failed, renews, did) in wakes {
+            for (at, failed, renewing, did) in wakes {
                 if let Some(failed) = failed {
                     fx.runner.fail_next(failed, PortErrorKind::OutcomeUnknown);
                 }
                 let (pass, _, took) = placed(&mut fx, at);
                 let got = (pass.renewed, pass.did, took);
-                assert_eq!(got, (renews, did, None), "a waking pass at {at}");
+                let wake = format!("a waking pass at {at} behind {failed:?}");
+                assert_eq!(got, (renewing, did, None), "{wake}");
             }
             let wake = "no waking pass reads the cursor or walks the due page";
             assert_eq!((fx.store.reads(&cursor), walks(&fx)), seen, "{wake}");
