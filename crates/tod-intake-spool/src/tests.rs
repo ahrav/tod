@@ -1,3 +1,4 @@
+mod admission;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
@@ -1205,7 +1206,7 @@ fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
         before.1.as_ref().is_some_and(|log| !log.is_empty()),
         "the fixture's log holds frames"
     );
-    let refused = super::check_quiescent(&path);
+    let refused = super::check_quiescent(&path, super::run_user().expect("read the user"));
     assert_eq!(
         refused.expect_err("refused"),
         OpenError::ApplicationId { found: 7 },
@@ -1332,19 +1333,27 @@ fn a_handles_close_folds_its_log_into_the_file() {
     case.remove();
 }
 
-/// A file's base table and source table without the layout's CHECK constraints, as another program could
-/// leave them: the constraints keep a base and a position above 0, so the crate's own checks of the two are
-/// reached through such a file alone.
+/// Tests can use the returned connection to write rows that violate CHECK constraints.
 fn unchecked(dir: &Path) -> Connection {
     let edit = other(dir, Duration::from_secs(5));
-    edit.execute_batch(
-        "DROP TABLE base; DROP TABLE source;
-         CREATE TABLE base (id INTEGER PRIMARY KEY, position INTEGER NOT NULL) STRICT;
-         CREATE TABLE source (name BLOB NOT NULL PRIMARY KEY, last INTEGER NOT NULL, acked INTEGER NOT NULL)
-           STRICT, WITHOUT ROWID;",
-    )
-    .expect("replace the two tables");
+    edit.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .expect("switch the check constraints off");
     edit
+}
+
+fn layout_text(dir: &Path) {
+    let edit = other(dir, Duration::from_secs(5));
+    edit.execute_batch("PRAGMA writable_schema = ON")
+        .expect("let the connection write the schema table");
+    for (kind, name, _, sql) in SCHEMA {
+        let written = edit
+            .execute(
+                "UPDATE sqlite_schema SET sql = ?3 WHERE type = ?1 AND name = ?2",
+                params![kind, name, sql],
+            )
+            .expect("write the layout's text");
+        assert_eq!(written, 1, "{name}: one entry takes the layout's text");
+    }
 }
 
 #[test]
@@ -1352,9 +1361,6 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
     let mut case = case("base-below");
     let (dir, created) = spool(&mut case);
     drop(created);
-    unchecked(&dir)
-        .execute("INSERT INTO base (id, position) VALUES (1, 0)", [])
-        .expect("store a base");
     for base in [
         0_i64,
         -(1 << 20),
@@ -1363,7 +1369,7 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
         1 << 19,
         1 << 20,
     ] {
-        other(&dir, Duration::from_secs(5))
+        unchecked(&dir)
             .execute("UPDATE base SET position = ?1", [base])
             .expect("store the base");
         let opened = IntakeSpool::open(&dir);
@@ -1389,8 +1395,6 @@ fn invalid_source_positions_are_damage_in_every_call() {
     drop(created);
     let edit = unchecked(&dir);
     let base = i64::try_from(BASE).expect("fits");
-    edit.execute("INSERT INTO base (id, position) VALUES (1, ?1)", [base])
-        .expect("store the base");
     let rows = [
         ("zero", 0, 0),
         ("negative", -5, -5),
@@ -2182,8 +2186,10 @@ fn validation_only_authorizes_header_and_base_reads() {
         if let Some(sql) = sql {
             connection.execute_batch(sql).unwrap();
         }
-        let base_seen = Arc::new(AtomicBool::new(false));
-        let read_base = Arc::clone(&base_seen);
+        let base_reads = Arc::new(AtomicU64::new(0));
+        let read_base = Arc::clone(&base_reads);
+        let schema_seen = Arc::new(AtomicBool::new(false));
+        let read_schema = Arc::clone(&schema_seen);
         connection
             .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::Pragma {
@@ -2196,7 +2202,14 @@ fn validation_only_authorizes_header_and_base_reads() {
                     table_name: "base",
                     column_name: "id" | "position",
                 } => {
-                    read_base.store(true, Ordering::Relaxed);
+                    read_base.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Read {
+                    table_name: "sqlite_master",
+                    column_name: "type" | "name" | "tbl_name" | "sql",
+                } => {
+                    read_schema.store(true, Ordering::Relaxed);
                     Authorization::Allow
                 }
                 _ => Authorization::Deny,
@@ -2211,7 +2224,12 @@ fn validation_only_authorizes_header_and_base_reads() {
             Ok(BASE as i64)
         };
         assert_eq!(super::check(&connection), expected);
-        assert!(base_seen.load(Ordering::Relaxed));
+        assert_eq!(
+            base_reads.load(Ordering::Relaxed),
+            2,
+            "one statement names base, once by its id and once by its position"
+        );
+        assert!(schema_seen.load(Ordering::Relaxed));
     }
     case.remove();
 }
@@ -2358,25 +2376,30 @@ fn connect_follows_no_link_to_a_spool_file() {
 
 /// Each of the six calls, on a fresh handle, answers the source `name` as damage and closes its handle.
 fn damage_in_every_call(dir: &Path, name: &SourceId) {
-    type Call = fn(&IntakeSpool, &SourceId) -> bool;
-    let calls: [(&str, Call); 6] = [
-        ("last", |handle, name| unavailable(handle.last(name))),
-        ("acked", |handle, name| unavailable(handle.acked(name))),
-        ("a read from the start", |handle, name| {
-            unavailable(handle.read(name, Position::START, 4))
-        }),
-        ("a read after B", |handle, name| {
-            unavailable(handle.read(name, at(BASE), 4))
-        }),
-        ("an ack", |handle, name| {
-            unavailable(handle.ack(name, at(BASE + 1)))
-        }),
-        ("an append", |handle, name| {
-            unavailable(handle.append(name, &arrival("new")))
-        }),
-    ];
-    for (what, call) in calls {
-        let handle = IntakeSpool::open(dir).expect("open");
+    check_damage_calls(name, || IntakeSpool::open(dir).expect("open"));
+}
+
+type DamageCall = fn(&IntakeSpool, &SourceId) -> bool;
+const DAMAGE_CALLS: [(&str, DamageCall); 6] = [
+    ("last", |handle, name| unavailable(handle.last(name))),
+    ("acked", |handle, name| unavailable(handle.acked(name))),
+    ("a read from the start", |handle, name| {
+        unavailable(handle.read(name, Position::START, 4))
+    }),
+    ("a read after B", |handle, name| {
+        unavailable(handle.read(name, at(BASE), 4))
+    }),
+    ("an ack", |handle, name| {
+        unavailable(handle.ack(name, at(BASE + 1)))
+    }),
+    ("an append", |handle, name| {
+        unavailable(handle.append(name, &arrival("new")))
+    }),
+];
+
+fn check_damage_calls(name: &SourceId, mut next: impl FnMut() -> IntakeSpool) {
+    for (what, call) in DAMAGE_CALLS {
+        let handle = next();
         assert!(call(&handle, name), "{what} answers damage");
         assert!(handle.lock().is_none(), "{what} closes the handle");
     }
@@ -2483,6 +2506,7 @@ fn append_refuses_a_source_row_whose_counter_is_no_integer() {
         .expect("read the type");
     assert_eq!(kind, "real", "the fixture stores a REAL");
     drop(edit);
+    layout_text(&dir);
     let count = || -> (i64, f64) {
         let read = other(&dir, Duration::from_secs(5));
         (
@@ -2494,9 +2518,16 @@ fn append_refuses_a_source_row_whose_counter_is_no_integer() {
     };
     let before = count();
     let handle = IntakeSpool::open(&dir).expect("open");
+    let answer = handle.append(&name, &arrival("b"));
+    let detail = answer.as_ref().err().map(|error| error.detail().to_owned());
     assert!(
-        unavailable(handle.append(&name, &arrival("b"))),
+        unavailable(answer),
         "an append over a counter that is no integer fails"
+    );
+    assert_eq!(
+        detail.as_deref(),
+        Some("read the source's positions failed with code 0"),
+        "the read of the source's positions refuses the counter"
     );
     assert!(handle.lock().is_none(), "the append closes the handle");
     drop(handle);
@@ -3388,8 +3419,6 @@ fn open_refuses_a_file_replaced_between_its_check_and_its_kept_connection() {
     case.remove();
 }
 
-/// A delivery table without the layout's unique index, as another program could leave it, holds two rows at one
-/// position; `read` answers a repeat inside its window as damage, also at the window's last position.
 #[test]
 fn a_repeated_position_inside_a_reads_window_is_damage() {
     let mut case = case("repeated-position");
@@ -3401,16 +3430,19 @@ fn a_repeated_position_inside_a_reads_window_is_damage() {
     drop(created);
     let repeat = |at: u64| {
         let at = i64::try_from(at).expect("fits");
-        other(&dir, Duration::from_secs(5))
-            .execute(
-                "INSERT INTO delivery SELECT * FROM delivery WHERE position = ?1",
-                [at],
-            )
-            .expect("repeat the delivery");
+        let edit = other(&dir, Duration::from_secs(5));
+        edit.execute_batch("DROP INDEX delivery_position")
+            .expect("drop the unique index");
+        edit.execute(
+            "INSERT INTO delivery SELECT * FROM delivery WHERE position = ?1",
+            [at],
+        )
+        .expect("repeat the delivery");
+        edit.execute_batch("CREATE INDEX delivery_position ON delivery (source, position)")
+            .expect("make a plain index over the repeat");
+        drop(edit);
+        layout_text(&dir);
     };
-    other(&dir, Duration::from_secs(5))
-        .execute_batch("DROP INDEX delivery_position")
-        .expect("drop the unique index");
     repeat(BASE + 2);
     let before = stored_rows(&dir);
     let first = i64::try_from(BASE + 1).expect("fits");
@@ -3449,8 +3481,8 @@ fn a_repeated_position_inside_a_reads_window_is_damage() {
     case.remove();
 }
 
-/// A delivery table whose position admits NULL, as another program could leave it, holds a delivery of the
-/// source with no position; every call answers it as damage.
+/// The fixture rebuilds `delivery` with a nullable `position` so it can copy an existing delivery with `position`
+/// set to NULL.
 #[test]
 fn a_delivery_without_a_position_is_damage_in_every_call() {
     let mut case = case("null-position");
@@ -3458,6 +3490,8 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
+    let live =
+        DAMAGE_CALLS.map(|_| IntakeSpool::open(&dir).expect("open before the schema changes"));
     other(&dir, Duration::from_secs(5))
         .execute_batch(
         "ALTER TABLE delivery RENAME TO kept;
@@ -3479,6 +3513,15 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     };
     let before = rows();
     assert_eq!((before.1, before.2), (2, 1), "one delivery has no position");
+    let mut live = live.into_iter();
+    check_damage_calls(&name, || live.next().expect("one live handle per call"));
+    assert_eq!(rows(), before, "no live call wrote or pruned a row");
+    layout_text(&dir);
+    assert_eq!(
+        rows(),
+        before,
+        "restoring the schema text leaves the NULL on disk"
+    );
     damage_in_every_call(&dir, &name);
     assert_eq!(rows(), before, "no call wrote or pruned a row");
     case.remove();
@@ -4979,10 +5022,12 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
         if row == "a repeated row" {
             let raw = other(&dir, Duration::from_secs(5));
             raw.execute_batch(
-                "DROP INDEX delivery_position; INSERT INTO delivery SELECT * FROM delivery;",
+                "DROP INDEX delivery_position; INSERT INTO delivery SELECT * FROM delivery;
+                 CREATE INDEX delivery_position ON delivery (source, position);",
             )
             .expect("repeat the delivery's row");
             drop(raw);
+            layout_text(&dir);
         }
         let sparse = grow(&dir.join(FILE_NAME), pages);
         let mut handle = IntakeSpool::open(&dir).expect("the file opens");
@@ -6093,9 +6138,85 @@ fn open_refuses_a_log_or_an_index_with_a_second_link() {
     case.remove();
 }
 
+type AfterMetadata = Option<(PathBuf, Box<dyn FnOnce()>)>;
+
+type Positioned = Option<Vec<(&'static str, u64, usize)>>;
+
 thread_local! {
     static FAIL_METADATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static PASS_METADATA: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static AFTER_METADATA: std::cell::RefCell<AfterMetadata> = const { std::cell::RefCell::new(None) };
+    static POSITIONED: std::cell::RefCell<Positioned> = const { std::cell::RefCell::new(None) };
+    static PROBED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) mod recorded {
+    use std::fs::File;
+
+    pub(crate) trait FileExt {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
+    }
+
+    impl FileExt for File {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+            let call = super::lock_at("read");
+            let read = std::os::unix::fs::FileExt::read_at(self, buf, offset)?;
+            super::note((call, offset, read));
+            Ok(read)
+        }
+
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+            let call = super::lock_at("write");
+            std::os::unix::fs::FileExt::write_all_at(self, buf, offset)?;
+            super::note((call, offset, buf.len()));
+            Ok(())
+        }
+    }
+}
+
+const READ_LOCKED: &str = "read under the write lock";
+const WRITE_LOCKED: &str = "write under the write lock";
+
+/// The zero busy timeout lets `lock_at` sample write-lock contention before the file operation.
+fn lock_at(call: &'static str) -> &'static str {
+    let Some(dir) = PROBED.with_borrow(Clone::clone) else {
+        return call;
+    };
+    let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
+    match (call, probe) {
+        ("read", Err(error)) if super::busy(&error) => READ_LOCKED,
+        ("write", Err(error)) if super::busy(&error) => WRITE_LOCKED,
+        (_, Ok(())) => "call beside a free write lock",
+        (_, Err(_)) => "call beside a failed probe",
+    }
+}
+
+fn under_lock(calls: Vec<(&'static str, u64, usize)>) -> Vec<(&'static str, u64, usize)> {
+    let locked = |(call, at, length)| match call {
+        "read" => (READ_LOCKED, at, length),
+        "write" => (WRITE_LOCKED, at, length),
+        call => (call, at, length),
+    };
+    calls.into_iter().map(locked).collect()
+}
+
+fn note(call: (&'static str, u64, usize)) {
+    POSITIONED.with_borrow_mut(|calls| calls.as_mut().map(|calls| calls.push(call)));
+}
+
+fn positioned() -> Vec<(&'static str, u64, usize)> {
+    POSITIONED.replace(Some(Vec::new())).unwrap_or_default()
+}
+
+fn pieces(end: u64) -> Vec<(&'static str, u64, usize)> {
+    let piece = 1 << 20;
+    let mut calls = Vec::new();
+    for at in (0..end).step_by(piece) {
+        let length = usize::try_from((end - at).min(piece as u64)).expect("a piece");
+        calls.extend([("read", at, length), ("write", at, length)]);
+    }
+    calls
 }
 
 pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
@@ -6108,7 +6229,12 @@ pub(super) fn symlink_metadata(path: &Path) -> std::io::Result<std::fs::Metadata
     if FAIL_METADATA.with_borrow_mut(|fail| fail.take_if(|at| at == path).is_some()) {
         return Err(std::io::Error::from_raw_os_error(5));
     }
-    std::fs::symlink_metadata(path)
+    let found = std::fs::symlink_metadata(path);
+    let after = AFTER_METADATA.with_borrow_mut(|after| after.take_if(|(at, _)| at == path));
+    if let Some((_, after)) = after {
+        after();
+    }
+    found
 }
 
 #[test]
@@ -6175,7 +6301,10 @@ fn sound_refuses_an_index_of_another_kind_with_two_names() {
         step: super::LOG,
         code: 0,
     });
-    assert_eq!(super::sound(&file), refused);
+    assert_eq!(
+        super::sound(&file, super::run_user().expect("read the user")),
+        refused
+    );
     std::fs::remove_file(&index).expect("remove the FIFO's second name");
     let target = case.file(case.path().join("target"));
     File::create_new(&target).expect("make the link's target");
@@ -6187,7 +6316,10 @@ fn sound_refuses_an_index_of_another_kind_with_two_names() {
         (true, 2),
         "a link to a regular file with two names"
     );
-    assert_eq!(super::sound(&file), refused);
+    assert_eq!(
+        super::sound(&file, super::run_user().expect("read the user")),
+        refused
+    );
     case.remove();
 }
 
@@ -6270,7 +6402,7 @@ fn open_refuses_a_second_link_made_behind_its_first_check() {
 }
 
 #[test]
-fn open_admits_a_spool_file_with_a_second_link() {
+fn open_refuses_a_spool_file_with_a_second_link() {
     use std::os::unix::fs::MetadataExt;
     let mut case = case("second-link-main");
     let (dir, created) = spool(&mut case);
@@ -6281,7 +6413,13 @@ fn open_admits_a_spool_file_with_a_second_link() {
         .expect("read the spool file")
         .nlink();
     assert_eq!(links, 2, "the fixture's count of links");
-    drop(IntakeSpool::open(&dir).expect("open"));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: super::ONE_NAME,
+            code: 0
+        })
+    );
     case.remove();
 }
 
@@ -8109,6 +8247,28 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
     std::fs::hard_link(&path, &lock)
         .expect("put a second name of spool.db at the lock file's name");
     let before = (entries(), std::fs::read(&path).expect("read the main file"));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: super::ONE_NAME,
+            code: 0
+        }),
+        "a second name of spool.db at the lock file's name is refused at the one-name step"
+    );
+    assert_eq!(
+        (
+            record_locks(&path),
+            (entries(), std::fs::read(&path).expect("read the main file"))
+        ),
+        (Vec::new(), before),
+        "the refusal leaves no lock of the process on the main file, and the entries and the bytes as found"
+    );
+    std::fs::remove_file(&lock).expect("remove the second name of spool.db");
+    std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
+    std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o600)).expect("set 0600");
+    let spare = case.file(case.path().join("spare-lock"));
+    std::fs::hard_link(&lock, &spare).expect("give the lock file a second name");
+    let before = (entries(), std::fs::read(&path).expect("read the main file"));
     let first = IntakeSpool::open(&dir).expect("open beside the linked lock file");
     assert_eq!(
         record_locks(&path),
@@ -8159,11 +8319,6 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
         before.0,
         "the directory's entries stand as they were"
     );
-    std::fs::remove_file(&lock).expect("remove the second name of spool.db");
-    std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
-    std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o600)).expect("set 0600");
-    let spare = case.file(case.path().join("spare-lock"));
-    std::fs::hard_link(&lock, &spare).expect("give the lock file a second name");
     let before = entries();
     let third = IntakeSpool::open(&dir).expect("open beside a lock file with a spare name");
     assert!(
@@ -8810,18 +8965,28 @@ fn recording<'a>(calls: &'a Calls, dir: &'a Path) -> impl Fn(&File) -> std::io::
     }
 }
 
-fn watched(
+fn pragmas(
     at: &Path,
-    mut judge: impl FnMut(&str) -> Authorization + Send + 'static,
+    mut judge: impl FnMut(&str, Option<&str>) -> Authorization + Send + 'static,
+) -> Result<Connection, OpenError> {
+    watching(at, move |action| match action {
+        AuthAction::Pragma {
+            pragma_name,
+            pragma_value,
+        } => judge(pragma_name, pragma_value),
+        _ => Authorization::Allow,
+    })
+}
+
+fn watching(
+    at: &Path,
+    mut judge: impl FnMut(AuthAction<'_>) -> Authorization + Send + 'static,
 ) -> Result<Connection, OpenError> {
     let mut connection = connect(at)?;
     connection
         .busy_timeout(Duration::ZERO)
         .expect("set a zero busy timeout");
-    let judged = move |context: AuthContext<'_>| match context.action {
-        AuthAction::Pragma { pragma_name, .. } => judge(pragma_name),
-        _ => Authorization::Allow,
-    };
+    let judged = move |context: AuthContext<'_>| judge(context.action);
     connection
         .authorizer(Some(judged))
         .expect("install the authorizer");
@@ -8832,6 +8997,10 @@ fn checkpoint_pragma(pragma: &str) -> bool {
     pragma.eq_ignore_ascii_case("wal_checkpoint")
 }
 
+fn checkpoint_mode(pragma: &str, value: Option<&str>, mode: &str) -> bool {
+    checkpoint_pragma(pragma) && value.is_some_and(|value| value.eq_ignore_ascii_case(mode))
+}
+
 fn counting(
     count: &Arc<AtomicU64>,
     deny: bool,
@@ -8839,12 +9008,12 @@ fn counting(
     let count = Arc::clone(count);
     move |at: &Path| {
         let seen = Arc::clone(&count);
-        watched(at, move |pragma| {
+        pragmas(at, move |pragma, value| {
             if !checkpoint_pragma(pragma) {
                 return Authorization::Allow;
             }
             seen.fetch_add(1, Ordering::Relaxed);
-            if deny {
+            if deny && checkpoint_mode(pragma, value, "truncate") {
                 Authorization::Deny
             } else {
                 Authorization::Allow
@@ -8975,8 +9144,8 @@ fn opened_image(ack: bool, lock: ImageLock) {
     let leg = format!("acknowledged {ack}, {lock:?}");
     assert_eq!(
         calls.take(),
-        [("directory", found), ("log", 0)],
-        "{leg}: the directory's sync, then the emptied log's"
+        [("directory", found), ("log", found), ("log", 0)],
+        "{leg}: the directory's sync, then the log's at its length and the emptied log's"
     );
     let gate = if gated {
         "under the opening lock"
@@ -8985,7 +9154,7 @@ fn opened_image(ack: bool, lock: ImageLock) {
     };
     assert_eq!(
         locks.take(),
-        [(held, gate), (held, gate)],
+        [(held, gate), (held, gate), (held, gate)],
         "{leg}: the locks at each sync"
     );
     if lock == ImageLock::NoLockFile {
@@ -9042,7 +9211,7 @@ fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
     let (seen, at_dir, fixture) = (Arc::clone(&events), dir.clone(), Arc::clone(&holder));
     let hooked = move |at: &Path| {
         let (seen, dir, holder) = (Arc::clone(&seen), at_dir.clone(), Arc::clone(&fixture));
-        watched(at, move |pragma| {
+        pragmas(at, move |pragma, _| {
             if checkpoint_pragma(pragma) {
                 let event = ("checkpoint", opener_seen(&dir, &holder), log_length(&dir));
                 seen.lock().expect("the events' lock").push(event);
@@ -9064,6 +9233,8 @@ fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
         [
             ("directory", OWN_SHARED, found),
             ("checkpoint", OWN_SHARED, found),
+            ("log", OWN_SHARED, found),
+            ("checkpoint", OWN_SHARED, found),
             ("log", OWN_SHARED, 0),
         ],
         "with the fixture's lock released, the opener's shared lock refuses an exclusive probe at each point"
@@ -9084,8 +9255,10 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let (dir, _) = two_commits(&mut case, false);
         let before = files(&dir);
         let peer = std::cell::RefCell::new(None);
+        let statements = Arc::new(AtomicU64::new(0));
+        let counted = counting(&statements, false);
         let started = |at: &Path| {
-            let kept = watched(at, |_| Authorization::Allow)?;
+            let kept = counted(at)?;
             let other = other(&dir, Duration::ZERO);
             other
                 .set_db_config(super::HOLD, true)
@@ -9108,20 +9281,43 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let hold = |at: &Path| File::open(at);
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
         let sync = recording(&calls, &dir);
+        let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let time = || std::fs::metadata(&log).and_then(|found| found.modified());
+        File::options()
+            .write(true)
+            .open(&log)
+            .and_then(|log| log.set_modified(past))
+            .expect("set the log's modification time");
         let refused = IntakeSpool::enter(&dir, started, hold, &sync);
         let busy = OpenError::Failed {
             step: "empty the spool's log",
             code: 5,
         };
         assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
+        assert_eq!(
+            statements.load(Ordering::Relaxed),
+            if writer { 1 } else { 2 },
+            "{leg}: the refused open compiles the reading, and the truncating statement where it took the write lock alone"
+        );
         let length = u64::try_from(before.1.len()).expect("a length");
+        let synced = if writer {
+            &[][..]
+        } else {
+            &[("log", length)][..]
+        };
         assert_eq!(
             calls.take(),
-            [("directory", length)],
-            "{leg}: the refused open syncs the directory alone"
+            [&[("directory", length)][..], synced].concat(),
+            "{leg}: the refused open syncs the directory, and the log where it took the write lock"
         );
         let after = files(&dir);
         assert_eq!(after.1, before.1, "{leg}: the log keeps its bytes");
+        assert_eq!(
+            time().expect("read the log's time") == past,
+            writer,
+            "{leg}: the refused open writes the log where it took the write lock alone"
+        );
         assert_eq!(
             after.0 == before.0,
             writer,
@@ -9137,7 +9333,7 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
             IntakeSpool::enter(&dir, counting(&count, false), hold, &sync).expect("the next open");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (1, vec![("directory", length), ("log", 0)]),
+            (2, vec![("directory", length), ("log", length), ("log", 0)]),
             "{leg}: the next open runs the step again and empties the log"
         );
         assert_eq!(
@@ -9304,20 +9500,20 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     };
     assert_eq!(
         (refused.map(drop), count.load(Ordering::Relaxed)),
-        (Err(denied), 1),
-        "the denied statement refuses the open behind one compilation"
+        (Err(denied), 2),
+        "the denied truncating statement refuses the open behind the reading"
     );
     let length = u64::try_from(before.1.len()).expect("a length");
     assert_eq!(
         calls.take(),
-        [("directory", length)],
-        "the refused open syncs the directory alone"
+        [("directory", length), ("log", length)],
+        "the refused open syncs the directory and the log at its length"
     );
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the denied statement",
     );
     case.remove();
@@ -9330,12 +9526,21 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         let mut case = case("step-order");
         let (dir, _) = two_commits(&mut case, false);
         let found = log_length(&dir);
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let set_log_time_back = || {
+            let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+            let log = File::options().write(true).open(log).expect("open the log");
+            log.set_modified(past)
+                .expect("set the log's modification time");
+        };
         let events = Arc::new(Mutex::new(Vec::new()));
         let (seen, at_dir) = (Arc::clone(&events), dir.clone());
         let hooked = move |at: &Path| {
             let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
-            watched(at, move |pragma| {
-                let name = if checkpoint_pragma(pragma) {
+            pragmas(at, move |pragma, value| {
+                let name = if checkpoint_mode(pragma, value, "noop") {
+                    "reading"
+                } else if checkpoint_pragma(pragma) {
                     "checkpoint"
                 } else if pragma.eq_ignore_ascii_case("synchronous") {
                     "sync level"
@@ -9347,27 +9552,36 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
                 Authorization::Allow
             })
         };
+        let refuse = std::cell::Cell::new(fails.then_some(found));
         let sync = |handle: &File| {
             let (name, length) = synced(handle, &dir);
+            let time = |file: &File| file.metadata().and_then(|found| found.modified());
+            let name = match name {
+                "log" if time(handle).expect("read the log's time") == past => "unwritten log",
+                name => name,
+            };
             let event = (name, lock_seen(&dir), length);
             events.lock().expect("the events' lock").push(event);
-            if fails && name == "log" {
+            if name == "log" && refuse.get() == Some(length) {
                 return Err(std::io::Error::from_raw_os_error(5));
             }
             handle.sync_all()
         };
         let record = || std::mem::take(&mut *events.lock().expect("the events' lock"));
         settled(&dir);
+        set_log_time_back();
         let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
         let order = [
             ("sync level", HELD, found),
             ("sync level", HELD, found),
             ("directory", HELD, found),
+            ("reading", HELD, found),
+            ("log", HELD, found),
             ("checkpoint", HELD, found),
             ("log", HELD, 0),
         ];
-        assert_eq!(record(), order, "failing {fails}: the step's order");
         if !fails {
+            assert_eq!(record(), order, "the step's order");
             drop(opened.expect("open"));
             case.remove();
             continue;
@@ -9377,9 +9591,18 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             code: 5,
         };
         assert_eq!(
-            opened.map(drop),
-            Err(failed.clone()),
-            "a failed sync of the log refuses the open"
+            (opened.map(drop), record(), log_length(&dir)),
+            (Err(failed.clone()), order[..5].to_vec(), found),
+            "a failed first sync of the log refuses the open ahead of the checkpoint"
+        );
+        refuse.set(Some(0));
+        settled(&dir);
+        set_log_time_back();
+        let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
+        assert_eq!(
+            (opened.map(drop), record()),
+            (Err(failed.clone()), order.to_vec()),
+            "a failed sync of the emptied log refuses the open"
         );
         settled(&dir);
         let again = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
@@ -9410,6 +9633,743 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             "the deliveries read back"
         );
         drop(handle);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_copies_no_frame() {
+    let mut case = case("cut-log");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let main = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
+    let (cut, at_log) = (found - 100, super::sidecar(&dir.join(FILE_NAME), "-wal"));
+    let behind = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&behind);
+    let hooked = move |at: &Path| {
+        let (log, counted) = (at_log.clone(), Arc::clone(&counted));
+        let (mut read, mut short) = (false, false);
+        watching(at, move |action| {
+            match action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if short && checkpoint_pragma(pragma_name) =>
+                {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                }
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } if checkpoint_mode(pragma_name, pragma_value, "noop") => read = true,
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } if read => {
+                    read = false;
+                    short = true;
+                    set_len(&log, cut);
+                }
+                _ => {}
+            }
+            Authorization::Allow
+        })
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    PROBED.set(Some(dir.clone()));
+    drop(positioned());
+    let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync).map(drop);
+    PROBED.set(None);
+    let short = OpenError::Failed {
+        step: "sync the spool's log",
+        code: 0,
+    };
+    assert_eq!(
+        (refused, calls.take()),
+        (Err(short), vec![("directory", found)]),
+        "a log cut short of the reading's frames refuses the open ahead of the log's sync"
+    );
+    let kept = usize::try_from(cut).expect("a length");
+    assert_eq!(
+        (behind.load(Ordering::Relaxed), positioned()),
+        (
+            0,
+            under_lock(vec![
+                ("read", 0, kept),
+                ("write", 0, kept),
+                ("read", cut, 0)
+            ])
+        ),
+        "no checkpoint statement is compiled behind the cut, and the write lock is held ahead of the read of \
+         the log's prefix, of its write and of the read that meets the log's end"
+    );
+    assert_eq!(
+        (
+            std::fs::read(dir.join(FILE_NAME)).expect("read the spool file"),
+            log_length(&dir)
+        ),
+        (main, cut),
+        "the spool file keeps its bytes and no checkpoint ran on the log"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoint() {
+    use std::sync::Mutex;
+    let mut case = case("second-write");
+    let (dir, _) = two_commits(&mut case, false);
+    let key = DeliveryKey::new("large").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
+    let mut peer = short(&dir);
+    peer.threshold = u64::MAX;
+    for _ in 0..5 {
+        peer.append(&source("producer"), &large)
+            .expect("append a delivery longer than a piece");
+    }
+    let held = peer
+        .lock()
+        .as_ref()
+        .map(|kept| kept.set_db_config(super::HOLD, true));
+    held.expect("a live connection")
+        .expect("keep the log at the peer's close");
+    drop(peer);
+    let frames = log_length(&dir);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    set_len(&log, frames + 65_536 + 24);
+    let found = log_length(&dir);
+    let planted = std::fs::read(&log).expect("read the log");
+    assert!(
+        frames > 5 << 20,
+        "the log's frames span more than five pieces"
+    );
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (seen, at_dir) = (Arc::clone(&events), dir.clone());
+    let hooked = move |at: &Path| {
+        let (seen, dir) = (Arc::clone(&seen), at_dir.clone());
+        watching(at, move |action| {
+            let name = match action {
+                AuthAction::Transaction { operation } => match operation {
+                    TransactionOperation::Begin => "BEGIN",
+                    TransactionOperation::Rollback => "ROLLBACK",
+                    _ => "another transaction statement",
+                },
+                AuthAction::Pragma {
+                    pragma_name,
+                    pragma_value,
+                } if checkpoint_pragma(pragma_name) => {
+                    match pragma_value.map(str::to_ascii_uppercase).as_deref() {
+                        Some("NOOP") => "reading",
+                        Some("TRUNCATE") => "truncating statement",
+                        _ => "another checkpoint",
+                    }
+                }
+                _ => return Authorization::Allow,
+            };
+            match name {
+                "reading" => {
+                    drop(positioned());
+                    PROBED.set(Some(dir.clone()));
+                }
+                "BEGIN" => note(("BEGIN", 0, 0)),
+                _ => {}
+            }
+            let event = (name, log_length(&dir));
+            seen.lock().expect("the events' lock").push(event);
+            Authorization::Allow
+        })
+    };
+    let sync = |handle: &File| {
+        let (name, length) = synced(handle, &dir);
+        let name = match name {
+            "log" if length == found => {
+                PROBED.set(None);
+                *written.lock().expect("the calls' lock") = positioned();
+                let probe = other(&dir, Duration::ZERO).execute_batch("BEGIN IMMEDIATE");
+                match (probe, std::fs::read(&log).expect("read the log") == planted) {
+                    (_, false) => "log with other bytes",
+                    (Err(error), true) if super::busy(&error) => "log under the write lock",
+                    (Ok(()), true) => "log beside a free write lock",
+                    (Err(_), true) => "log beside a failed probe",
+                }
+            }
+            name => name,
+        };
+        events
+            .lock()
+            .expect("the events' lock")
+            .push((name, length));
+        handle.sync_all()
+    };
+    settled(&dir);
+    let handle = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync)
+        .expect("open beside a log that holds bytes");
+    let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
+    let from = record
+        .iter()
+        .position(|(name, _)| *name == "reading")
+        .expect("the step reads the log's frame count");
+    assert_eq!(
+        record[from..],
+        [
+            ("reading", found),
+            ("BEGIN", found),
+            ("log under the write lock", found),
+            ("ROLLBACK", found),
+            ("truncating statement", found),
+            ("log", 0),
+        ],
+        "the reading, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
+    );
+    let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
+    assert_eq!(
+        written,
+        [vec![("BEGIN", 0, 0)], under_lock(pieces(frames))].concat(),
+        "from the reading to the log's sync: BEGIN, then each piece of the header and the counted frames read and \
+         written back at its own offset with the write lock held ahead of each call, and nothing of the zeros \
+         past them"
+    );
+    let (_, acked, mut deliveries) = second_commit(false);
+    deliveries.extend(std::iter::repeat_n(large, 5));
+    let (last, read_acked, read) = account(&handle);
+    let brief = |arrivals: &[Arrival]| {
+        let each = |arrival: &Arrival| (arrival.key().as_str().to_owned(), arrival.payload().len());
+        arrivals.iter().map(each).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (last, read_acked, brief(&read), read == deliveries),
+        (at(BASE + 8), acked, brief(&deliveries), true),
+        "the handle reads back the second commit's deliveries and the five that span the pieces: the positions, \
+         each key with its payload's length, and whether every delivery equals the appended one"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpoint() {
+    use std::sync::Mutex;
+    let denied = OpenError::Failed {
+        step: super::EMPTY,
+        code: 23,
+    };
+    let failed = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 5,
+    };
+    let all = ["reading", "page size", "BEGIN", "log", "ROLLBACK"];
+    for (fault, fails, answer, seen) in [
+        ("reading", false, &denied, &all[..1]),
+        ("page size", false, &denied, &all[..2]),
+        ("BEGIN", false, &denied, &all[..3]),
+        ("ROLLBACK", false, &denied, &all[..]),
+        ("log", true, &failed, &all[..]),
+        ("ROLLBACK", true, &failed, &all[..]),
+    ] {
+        let leg = format!("{fault} refused, the log's sync failing {fails}");
+        let mut case = case("write-refused");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        let found = u64::try_from(before.1.len()).expect("a length");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&events);
+        let hooked = move |at: &Path| {
+            let (noted, mut armed) = (Arc::clone(&noted), false);
+            watching(at, move |action| {
+                let name = match action {
+                    AuthAction::Pragma {
+                        pragma_name,
+                        pragma_value,
+                    } if checkpoint_mode(pragma_name, pragma_value, "noop") => "reading",
+                    AuthAction::Pragma { pragma_name, .. } if checkpoint_pragma(pragma_name) => {
+                        "checkpoint"
+                    }
+                    AuthAction::Pragma { pragma_name, .. }
+                        if pragma_name.eq_ignore_ascii_case("page_size") =>
+                    {
+                        "page size"
+                    }
+                    AuthAction::Transaction { operation } => match operation {
+                        TransactionOperation::Begin => "BEGIN",
+                        TransactionOperation::Rollback => "ROLLBACK",
+                        _ => "another transaction statement",
+                    },
+                    _ => return Authorization::Allow,
+                };
+                armed |= name == "reading";
+                if !armed {
+                    return Authorization::Allow;
+                }
+                noted.lock().expect("the events' lock").push(name);
+                if name == fault {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            })
+        };
+        let sync = |handle: &File| {
+            if synced(handle, &dir).0 == "log" {
+                events.lock().expect("the events' lock").push("log");
+                if fails {
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+            }
+            handle.sync_all()
+        };
+        settled(&dir);
+        let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync);
+        assert_eq!(
+            (
+                refused.map(drop),
+                events.lock().expect("the events' lock").clone()
+            ),
+            (Err(answer.clone()), seen.to_vec()),
+            "{leg}: the answer, and the write's statements and syncs from the reading on"
+        );
+        assert_eq!(
+            files(&dir),
+            before,
+            "{leg}: the file and the log keep their bytes"
+        );
+        reopens(
+            &dir,
+            2,
+            &[("directory", found), ("log", found), ("log", 0)],
+            &leg,
+        );
+        case.remove();
+    }
+}
+
+#[test]
+fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_calls() {
+    use std::os::unix::fs::FileExt;
+    let key = DeliveryKey::new("large").expect("a valid key");
+    let kind = EventKind::new("failure-bundle").expect("a valid kind");
+    let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
+    let mut case = case("rewrite-direct");
+    let (dir, log) = logged(&mut case, 8_192, &[large]);
+    let extent = std::fs::metadata(&log).expect("read the log").len();
+    set_len(&log, extent + 65_536 + 24);
+    let before = files(&dir);
+    let mut connection = other(&dir, Duration::ZERO);
+    let begins = Arc::new(AtomicU64::new(0));
+    let begun = Arc::clone(&begins);
+    let counted = move |context: AuthContext<'_>| {
+        let begin = TransactionOperation::Begin;
+        if matches!(context.action, AuthAction::Transaction { operation } if operation == begin) {
+            begun.fetch_add(1, Ordering::Relaxed);
+        }
+        Authorization::Allow
+    };
+    connection
+        .authorizer(Some(counted))
+        .expect("install the authorizer");
+    connection
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at close");
+    let calls = std::cell::RefCell::new(Vec::new());
+    let sync = |handle: &File| {
+        calls.borrow_mut().push(positioned());
+        handle.sync_all()
+    };
+    let opened = |read: bool, write: bool| {
+        let file = File::options().read(read).write(write).open(&log);
+        file.expect("open the log")
+    };
+    let failed = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 9,
+    };
+    let countless = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    let memory = Connection::open_in_memory().expect("open a connection with no log");
+    let single = case.path().join("single.db");
+    let single = case.database(single);
+    let one = Connection::open(&single).expect("open a database of one table");
+    one.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); \
+         PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (1)",
+    )
+    .expect("commit one frame into an emptied log");
+    let single_log = super::sidecar(&single, "-wal");
+    let whole = std::fs::metadata(&single_log)
+        .expect("read the one-frame log")
+        .len();
+    assert_eq!(
+        whole,
+        32 + 24 + 4096,
+        "the log holds its header and one frame"
+    );
+    set_len(&single_log, whole - 100);
+    let cut = usize::try_from(whole - 100).expect("a length");
+    let short = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 0,
+    };
+    let one_frame = File::options().read(true).write(true).open(&single_log);
+    for (on, descriptor, answer, synced, after, leg) in [
+        (
+            &connection,
+            opened(true, true),
+            Ok(()),
+            vec![pieces(extent)],
+            vec![],
+            "a descriptor that reads and writes",
+        ),
+        (
+            &connection,
+            opened(true, false),
+            Err(failed.clone()),
+            vec![],
+            vec![("read", 0, 1 << 20)],
+            "a descriptor that refuses writes",
+        ),
+        (
+            &connection,
+            opened(false, true),
+            Err(failed),
+            vec![],
+            vec![],
+            "a descriptor that refuses reads",
+        ),
+        (
+            &memory,
+            opened(true, true),
+            Err(countless),
+            vec![],
+            vec![],
+            "a reading with no frame count",
+        ),
+        (
+            &one,
+            one_frame.expect("open the one-frame log"),
+            Err(short),
+            vec![],
+            vec![
+                ("read", 0, cut),
+                ("write", 0, cut),
+                ("read", whole - 100, 0),
+            ],
+            "a log cut short of its one counted frame",
+        ),
+    ] {
+        drop(positioned());
+        assert_eq!(
+            (
+                super::rewrite(on, &descriptor, &sync),
+                calls.take(),
+                positioned()
+            ),
+            (answer, synced, after),
+            "{leg}: the answer, the calls ahead of each sync, and the calls behind the last"
+        );
+        assert!(on.is_autocommit(), "{leg}: no transaction stays open");
+    }
+    assert_eq!(
+        begins.swap(0, Ordering::Relaxed),
+        3,
+        "each of the three calls on the spool's connection compiled BEGIN IMMEDIATE once"
+    );
+    let writer = other(&dir, Duration::ZERO);
+    writer
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at the writer's close");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    let index = File::options()
+        .read(true)
+        .write(true)
+        .open(super::sidecar(&dir.join(FILE_NAME), "-shm"))
+        .expect("open the log's index");
+    let mut copy = [0];
+    index
+        .read_exact_at(&mut copy, 8)
+        .expect("read a byte of the index header's first copy");
+    let set = |byte: u8| index.write_all_at(&[byte], 8);
+    set(!copy[0]).expect("change a byte of the index header's first copy");
+    let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    });
+    drop(positioned());
+    let refused = super::rewrite(&connection, &opened(true, true), &sync);
+    set(copy[0]).expect("put the byte back");
+    let busy = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    assert_eq!(
+        (
+            reading,
+            refused,
+            begins.load(Ordering::Relaxed),
+            calls.take(),
+            positioned()
+        ),
+        (Ok((1, -1)), Err(busy), 0, vec![], vec![]),
+        "beside a writer and an index header whose two copies differ, the engine's reading answers busy with no \
+         frame count, and the write answers busy ahead of BEGIN IMMEDIATE and of any read, write or sync"
+    );
+    assert!(
+        connection.is_autocommit(),
+        "a busy reading: no transaction stays open"
+    );
+    drop(writer);
+    assert_eq!(files(&dir), before, "the file and the log keep their bytes");
+    drop((connection, one));
+    case.remove();
+}
+
+#[test]
+fn a_writer_that_takes_the_lock_behind_the_write_holds_the_checkpoint_back() {
+    use std::sync::Mutex;
+    let mut case = case("busy-checkpoint");
+    let (dir, _) = two_commits(&mut case, false);
+    let before = files(&dir);
+    let found = u64::try_from(before.1.len()).expect("a length");
+    let peer = Arc::new(Mutex::new(None));
+    let (held, at_dir) = (Arc::clone(&peer), dir.clone());
+    let started = move |at: &Path| {
+        let (held, dir) = (Arc::clone(&held), at_dir.clone());
+        pragmas(at, move |pragma, value| {
+            if checkpoint_mode(pragma, value, "truncate") {
+                let writer = other(&dir, Duration::ZERO);
+                writer
+                    .set_db_config(super::HOLD, true)
+                    .expect("keep the log at the peer's close");
+                writer
+                    .execute_batch("BEGIN IMMEDIATE")
+                    .expect("take the write lock ahead of the checkpoint");
+                *held.lock().expect("the peer's lock") = Some(writer);
+            }
+            Authorization::Allow
+        })
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    let refused = IntakeSpool::enter(&dir, started, |at: &Path| File::open(at), &sync);
+    let busy = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    assert_eq!(
+        refused.map(drop),
+        Err(busy),
+        "the busy answer at the checkpoint"
+    );
+    let writer = peer.lock().expect("the peer's lock").take();
+    assert!(
+        writer.is_some(),
+        "the peer took the write lock at the truncating statement"
+    );
+    assert_eq!(
+        calls.take(),
+        [("directory", found), ("log", found)],
+        "the refused open syncs the directory and the log at its length"
+    );
+    assert_eq!(files(&dir), before, "the file and the log keep their bytes");
+    drop(writer);
+    reopens(
+        &dir,
+        2,
+        &[("directory", found), ("log", found), ("log", 0)],
+        "behind the writer",
+    );
+    case.remove();
+}
+
+#[test]
+fn the_write_waits_for_a_writer_under_the_kept_connections_busy_handler() {
+    use std::sync::Mutex;
+    let mut case = case("write-waits");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let held = Arc::new(AtomicU64::new(0));
+    let writer = Arc::new(Mutex::new(None));
+    let (seen, slot, at_dir) = (Arc::clone(&held), Arc::clone(&writer), dir.clone());
+    let started = move |at: &Path| {
+        let (seen, read, leaving) = (Arc::clone(&seen), Arc::clone(&slot), Arc::clone(&slot));
+        let mut kept = pragmas(at, move |pragma, value| {
+            let holds = read.lock().expect("the writer's lock").is_some();
+            if checkpoint_mode(pragma, value, "noop") && holds {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        })?;
+        let leaves = move |_| leaving.lock().expect("the writer's lock").take().is_some();
+        kept.busy_handler(Some(leaves))
+            .expect("install the busy handler");
+        let writer = other(&at_dir, Duration::ZERO);
+        writer
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at the writer's close");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("take the write lock");
+        *slot.lock().expect("the writer's lock") = Some(writer);
+        Ok(kept)
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    let opened = IntakeSpool::enter(&dir, started, |at: &Path| File::open(at), &sync);
+    let left = writer.lock().expect("the writer's lock").is_none();
+    assert_eq!(
+        (
+            opened.as_ref().map(drop),
+            held.load(Ordering::Relaxed),
+            left,
+            calls.take()
+        ),
+        (
+            Ok(()),
+            1,
+            true,
+            vec![("directory", found), ("log", found), ("log", 0)]
+        ),
+        "beside a writer that holds the write lock at the reading, BEGIN IMMEDIATE runs under the kept \
+         connection's busy handler, the writer leaves inside it, and the open writes, syncs and empties the log"
+    );
+    let handle = opened.expect("the open beside a writer that leaves");
+    assert_eq!(
+        account(&handle),
+        second_commit(false),
+        "the deliveries read back"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Plant {
+        Link,
+        SecondName,
+        Moved,
+        LogsSecondName,
+        Absent,
+    }
+    for (plant, length, leg) in [
+        (Plant::Link, 4096, "a link to another file"),
+        (Plant::SecondName, 4096, "a second name of another file"),
+        (Plant::Moved, 4096, "another file moved to the log's name"),
+        (Plant::Moved, 0, "an empty file moved to the log's name"),
+        (Plant::LogsSecondName, 0, "a second name of the log"),
+        (Plant::Absent, 4096, "no entry at the log's name"),
+    ] {
+        let mut case = case("step-swapped");
+        let (dir, _) = two_commits(&mut case, false);
+        let found = log_length(&dir);
+        let main = dir.canonicalize().expect("the spool path").join(FILE_NAME);
+        let log = super::sidecar(&main, "-wal");
+        let moved = case.file(case.path().join("log-moved"));
+        let target = case.file(case.path().join("target"));
+        let named = case.file(case.path().join("log-named"));
+        std::fs::write(&target, vec![9; length]).expect("write the other file");
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let time = |path: &Path| std::fs::metadata(path).and_then(|found| found.modified());
+        for file in [&target, &log] {
+            File::options()
+                .write(true)
+                .open(file)
+                .and_then(|file| file.set_modified(past))
+                .expect("set the file's time");
+        }
+        let planted = files(&dir).1;
+        let before = std::fs::read(&main).expect("read the file");
+        let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
+        let armed = std::cell::Cell::new(false);
+        let sync = |handle: &File| {
+            calls.borrow_mut().push(synced(handle, &dir));
+            if !armed.replace(true) {
+                let (at, moved, target, named) =
+                    (log.clone(), moved.clone(), target.clone(), named.clone());
+                let swap = move || {
+                    let planted = match plant {
+                        Plant::LogsSecondName => std::fs::hard_link(&at, &named),
+                        _ => std::fs::rename(&at, &moved).and_then(|()| match plant {
+                            Plant::Link => std::os::unix::fs::symlink(&target, &at),
+                            Plant::SecondName => std::fs::hard_link(&target, &at),
+                            Plant::Absent => Ok(()),
+                            _ => std::fs::rename(&target, &at),
+                        }),
+                    };
+                    planted.expect("change the entry at the log's name");
+                };
+                AFTER_METADATA.set(Some((log.clone(), Box::new(swap))));
+            }
+            handle.sync_all()
+        };
+        settled(&dir);
+        let hold = |at: &Path| File::open(at);
+        let refused = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync);
+        let entry = match plant {
+            Plant::Absent => OpenError::Failed {
+                step: super::LOG_SYNC,
+                code: 2,
+            },
+            _ => OpenError::Failed {
+                step: super::LOG,
+                code: 0,
+            },
+        };
+        assert_eq!(
+            (refused.map(drop), count.load(Ordering::Relaxed)),
+            (Err(entry), 0),
+            "{leg}: refused at the log's entry, or at its open where the entry left, with no checkpoint statement"
+        );
+        assert!(
+            AFTER_METADATA.with_borrow(Option::is_none),
+            "{leg}: the entry changed behind the step's check"
+        );
+        assert_eq!(
+            calls.take(),
+            [("directory", found)],
+            "{leg}: the directory's sync alone"
+        );
+        let (kept, bytes) = match plant {
+            Plant::Link | Plant::SecondName | Plant::Absent => (&target, vec![9; length]),
+            Plant::Moved => (&log, vec![9; length]),
+            Plant::LogsSecondName => (&log, planted),
+        };
+        assert_eq!(
+            (
+                std::fs::read(kept).expect("read the file at its name"),
+                time(kept).expect("read the file's time") == past,
+            ),
+            (bytes, true),
+            "{leg}: the file the step did not take keeps its bytes and its time"
+        );
+        assert_eq!(
+            std::fs::read(&main).expect("read the file"),
+            before,
+            "{leg}: the file keeps its bytes"
+        );
+        if plant == Plant::LogsSecondName {
+            std::fs::remove_file(&named).expect("remove the log's second name");
+        } else if plant == Plant::Absent {
+            assert!(
+                super::absent(&log),
+                "{leg}: the step's open made no file at the log's name"
+            );
+            std::fs::rename(&moved, &log).expect("put the log back");
+        } else {
+            std::fs::remove_file(&log).expect("remove the planted name");
+            std::fs::rename(&moved, &log).expect("put the log back");
+        }
+        reopens(
+            &dir,
+            2,
+            &[("directory", found), ("log", found), ("log", 0)],
+            leg,
+        );
         case.remove();
     }
 }
@@ -9603,8 +10563,8 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
         let before = files(&dir);
         let denying = |file: &Path| {
             let mut truncated = false;
-            watched(file, move |pragma| {
-                truncated |= checkpoint_pragma(pragma);
+            pragmas(file, move |pragma, value| {
+                truncated |= checkpoint_mode(pragma, value, "truncate");
                 if pragma.eq_ignore_ascii_case("busy_timeout") && (truncated || !late) {
                     Authorization::Deny
                 } else {
@@ -9624,8 +10584,8 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
         let length = u64::try_from(before.1.len()).expect("a length");
         assert_eq!(
             calls.take(),
-            [("directory", length)],
-            "{leg}: the refused open syncs the directory alone"
+            [("directory", length), ("log", length)],
+            "{leg}: the refused open syncs the directory and the log at its length"
         );
         if late {
             assert_eq!(log_length(&dir), 0, "{leg}: the step truncated the log");
@@ -9636,7 +10596,12 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
                 before,
                 "{leg}: the file and the log keep their bytes"
             );
-            reopens(&dir, 1, &[("directory", length), ("log", 0)], leg);
+            reopens(
+                &dir,
+                2,
+                &[("directory", length), ("log", length), ("log", 0)],
+                leg,
+            );
         }
         case.remove();
     }
@@ -9677,8 +10642,8 @@ fn a_failed_read_of_the_logs_entry_refuses_the_open_at_the_step() {
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the failed read",
     );
     case.remove();
@@ -9692,8 +10657,15 @@ fn an_owed_step_without_the_directory_handle_refuses_the_open() {
     for owed in [super::Owed::Made, super::Owed::Bytes, super::Owed::Stood] {
         let main = dir.join(FILE_NAME);
         let connection = other(&dir, Duration::ZERO);
-        let refused =
-            IntakeSpool::admit(connection, &main, None, None, &File::sync_all, true, owed);
+        let refused = IntakeSpool::admit(
+            connection,
+            &main,
+            &mut None,
+            None,
+            &File::sync_all,
+            true,
+            owed,
+        );
         let live = OpenError::Failed {
             step: super::LIVE,
             code: 0,
@@ -9709,6 +10681,7 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
     use std::os::unix::fs::MetadataExt;
     let mut case = case("step-descriptor");
     let (dir, _) = two_commits(&mut case, false);
+    let length = log_length(&dir);
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
     let moved = case.file(case.path().join("log-moved"));
     let identity = |file: &std::fs::Metadata| (file.dev(), file.ino());
@@ -9717,9 +10690,9 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
     let replacing = move |file: &Path| {
         let (log, moved) = (at_log.clone(), at_moved.clone());
         let mut truncated = false;
-        watched(file, move |pragma| {
+        pragmas(file, move |pragma, value| {
             if checkpoint_pragma(pragma) {
-                truncated = true;
+                truncated = checkpoint_mode(pragma, value, "truncate");
             } else if truncated && pragma.eq_ignore_ascii_case("busy_timeout") {
                 truncated = false;
                 std::fs::rename(&log, &moved).expect("move the emptied log away");
@@ -9739,7 +10712,9 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
                 found.len(),
             );
             synced.borrow_mut().push(event);
-            std::fs::rename(&moved, &log)?;
+            if identity(&named) != opened {
+                std::fs::rename(&moved, &log)?;
+            }
         }
         handle.sync_all()
     };
@@ -9748,8 +10723,8 @@ fn the_step_syncs_the_log_it_opened_ahead_of_the_checkpoint_beside_another_file_
         .expect("open beside a replaced entry");
     assert_eq!(
         synced.take(),
-        [(true, false, 0)],
-        "one sync, of the emptied log that the step opened, while another file stands at the log's name"
+        [(true, true, length), (true, false, 0)],
+        "the log's sync at its length, then the emptied log's, while another file stands at the log's name"
     );
     assert_eq!(
         account(&handle),
@@ -9798,8 +10773,8 @@ fn a_failed_read_of_the_logs_entry_ahead_of_the_kept_connection_refuses_the_open
     let length = u64::try_from(before.1.len()).expect("a length");
     reopens(
         &dir,
-        1,
-        &[("directory", length), ("log", 0)],
+        2,
+        &[("directory", length), ("log", length), ("log", 0)],
         "the failed read ahead of the kept connection",
     );
     case.remove();
@@ -9838,8 +10813,8 @@ fn a_first_open_empties_a_log_that_gains_bytes_behind_its_read_of_an_absent_entr
     assert!(length > 0, "the peer's commit stands in the log");
     assert_eq!(
         (count.load(Ordering::Relaxed), calls.take()),
-        (1, vec![("directory", length), ("log", 0)]),
-        "one checkpoint statement, the directory's sync and the emptied log's"
+        (2, vec![("directory", length), ("log", length), ("log", 0)]),
+        "the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
     );
     assert_eq!(log_length(&dir), 0, "the open emptied the log");
     let batch = handle.read(&name, Position::START, 4).expect("read");
@@ -9854,10 +10829,16 @@ fn a_first_open_empties_a_log_that_gains_bytes_behind_its_read_of_an_absent_entr
 
 #[test]
 fn an_open_empties_a_log_that_holds_its_header_alone() {
-    for shared in [false, true] {
+    for (shared, length) in [(false, 32), (true, 32), (false, 31)] {
         let mut case = case("header-only");
         let (dir, _) = two_commits(&mut case, false);
-        set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), 32);
+        set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), length);
+        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        File::options()
+            .write(true)
+            .open(super::sidecar(&dir.join(FILE_NAME), "-wal"))
+            .and_then(|log| log.set_modified(past))
+            .expect("set the log's modification time");
         let holder = File::open(&dir).expect("open the spool directory");
         if shared {
             holder
@@ -9867,24 +10848,35 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
             settled(&dir);
         }
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
-        let sync = recording(&calls, &dir);
+        let moved = std::cell::Cell::new(None);
+        let sync = |handle: &File| {
+            let call = synced(handle, &dir);
+            if call == ("log", length) {
+                let time = handle.metadata().and_then(|found| found.modified());
+                moved.set(Some(time.expect("read the log's time") != past));
+            }
+            calls.borrow_mut().push(call);
+            handle.sync_all()
+        };
         let hold = |at: &Path| File::open(at);
         let handle = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
-            .expect("open beside a log of 32 bytes");
+            .expect("open beside a log of its header or less");
+        let leg = format!("shared {shared}, a log of {length} bytes");
+        assert_eq!(
+            moved.get(),
+            Some(true),
+            "{leg}: the step writes the log's bytes ahead of the log's sync at its length"
+        );
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (1, vec![("directory", 32), ("log", 0)]),
-            "shared {shared}: one checkpoint statement, the directory's sync and the emptied log's"
+            (2, vec![("directory", length), ("log", length), ("log", 0)]),
+            "{leg}: the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
         );
-        assert_eq!(
-            log_length(&dir),
-            0,
-            "shared {shared}: the open emptied the log"
-        );
+        assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
         assert_eq!(
             account(&handle),
             (at(BASE + 1), at(BASE), vec![arrival("first")]),
-            "shared {shared}: the delivery that the file holds reads back"
+            "{leg}: the delivery that the file holds reads back"
         );
         drop((handle, holder));
         case.remove();
@@ -9945,8 +10937,8 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         assert_eq!(files(&dir), before, "the file and the log keep their bytes");
         reopens(
             &dir,
-            1,
-            &[("directory", length), ("log", 0)],
+            2,
+            &[("directory", length), ("log", length), ("log", 0)],
             "the log's refused open",
         );
         case.remove();
@@ -10066,11 +11058,11 @@ fn the_size_check_runs_in_no_view_of_the_spool_file() {
     let mut case = case("size-check-direct");
     let (dir, created) = spool(&mut case);
     drop(created);
+    let handle = IntakeSpool::open(&dir).expect("open");
     let edit = other(&dir, Duration::ZERO);
     edit.execute_batch("CREATE VIEW sized AS SELECT spool_check_size(1, 1, 0, 0, 0, 0, 0) AS fits")
         .expect("store a view that calls the size check");
     drop(edit);
-    let handle = IntakeSpool::open(&dir).expect("open");
     {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");
@@ -10144,7 +11136,7 @@ fn the_repair_refuses_an_index_with_a_different_owner() {
     let planted = observed(&index).expect("the planted index");
     let other_owner = owner_of(&index) ^ 1;
     assert_eq!(
-        super::owner_only(&index, other_owner),
+        super::index_owner_only(&index, other_owner),
         Err(OpenError::Failed {
             step: super::LOG,
             code: 1
@@ -10437,7 +11429,7 @@ fn open_refuses_an_index_that_is_no_regular_file() {
 fn the_repair_preserves_irregular_index_entries() {
     irregular_indices(|dir| {
         assert_eq!(
-            super::owner_only(&index_of(dir), owner_of(&dir.join(FILE_NAME))),
+            super::index_owner_only(&index_of(dir), owner_of(&dir.join(FILE_NAME))),
             Ok(())
         );
     });
@@ -10576,7 +11568,7 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
         };
         BEFORE_READ.set(Some((index.clone(), 1, made_change)));
         assert_eq!(
-            super::owner_only(&index, owner_of(case.path())),
+            super::index_owner_only(&index, owner_of(case.path())),
             Ok(()),
             "{change:?}"
         );
@@ -10609,7 +11601,7 @@ fn the_repair_leaves_a_named_pipe_at_a_masked_mode() {
     set_mode(&index, 0o400);
     let planted = observed(&index).expect("the planted pipe");
     assert_eq!(
-        super::owner_only(&index, owner_of(case.path())),
+        super::index_owner_only(&index, owner_of(case.path())),
         Ok(()),
         "a named pipe at 0400"
     );
@@ -10633,7 +11625,7 @@ fn the_repair_makes_one_read_of_an_index_at_0600_or_with_bytes_and_changes_nothi
         PASS_METADATA.set(1);
         FAIL_METADATA.set(Some(index.clone()));
         assert_eq!(
-            super::owner_only(&index, owner_of(case.path())),
+            super::index_owner_only(&index, owner_of(case.path())),
             Ok(()),
             "{row}"
         );
@@ -10663,7 +11655,7 @@ fn a_failed_read_of_the_repair_leaves_the_index_s_mode() {
         };
         let row = format!("the read behind {passed} passed reads fails");
         assert_eq!(
-            super::owner_only(&index, owner_of(case.path())),
+            super::index_owner_only(&index, owner_of(case.path())),
             Err(failed),
             "{row}"
         );

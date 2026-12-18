@@ -342,6 +342,11 @@ mod witness {
                 "{}: a fault lands at seed 63",
                 case.name
             );
+            assert!(
+                !off.words.is_empty(),
+                "{}: the report names a landed word with the oracle off",
+                case.name
+            );
             assert_eq!(on.digest(), off.digest(), "{}", case.name);
             assert_eq!(on.witnesses, off.witnesses, "{}", case.name);
         }
