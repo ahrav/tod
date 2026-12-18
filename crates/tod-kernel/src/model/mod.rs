@@ -274,6 +274,9 @@ impl Kernel {
         if lease.task != task.id {
             return Err(KernelError::WrongTask);
         }
+        if task.lease_holder.is_none() || !task.is_well_formed() {
+            return Err(KernelError::NotLeased);
+        }
         let Some((row, _)) = self.load::<Spend>(&Key::Spend(task.scope))? else {
             return Ok(());
         };
@@ -652,8 +655,12 @@ impl Turn<'_> {
 
 #[cfg(test)]
 mod tests {
-    use tod_core::records::{ContentHash, EvidenceRef, Timestamp, TraceId};
+    use tod_core::records::{
+        CompartmentId, ContentHash, EvidenceRef, FencingToken, Key, ScopeId, Serves, Task, TaskId,
+        Timestamp, TraceId, WorkerId,
+    };
     use tod_core::trace::{MAX_MANIFEST_LEN, Manifest, ManifestError};
+    use tod_core::verbs::Lease;
 
     use super::MOST_PARTS;
 
@@ -692,26 +699,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_settling_pass_refuses_a_lease_of_another_task() {
+    /// The store holds `stored` and one spend row for `stored.scope`. The row's one hold uses the checkpoint ID
+    /// from a run of `turn_of` as its correlation ID.
+    fn with_left_hold(turn_of: TaskId, stored: &Task) -> crate::Kernel {
         use tod_core::ports::record_store::{Expect, Record, Transaction};
         use tod_core::ports::wiring::InMemoryPorts;
-        use tod_core::records::{
-            Admit, CompartmentId, CorrelationId, Cost, FencingToken, Hold, Key, RunId, ScopeId,
-            Serves, Spend, Task, TaskId, WorkerId,
-        };
+        use tod_core::records::{Admit, CorrelationId, Cost, Hold, RunId, Spend, WorkerId};
         use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
-        use tod_core::verbs::Lease;
 
         let at = Timestamp::from_millis(1);
         let memory = InMemoryPorts::new(3);
         let kernel = crate::Kernel::new(memory.ports(), WorkerId::mint(at, 1).unwrap());
-        let scope = ScopeId::mint(at, 2).unwrap();
-        let home = CompartmentId::of(scope);
-        let (held, other) = (TaskId::mint(at, 3).unwrap(), TaskId::mint(at, 4).unwrap());
+        let (scope, home) = (stored.scope, stored.compartment);
         let run = RunId::mint(at, 5).unwrap();
         let anchor = run_entry_id(run, TraceLabel::Checkpoint, 0);
-        let context = TraceContext::new(other, run, Cost::from_billionths(0), scope, home);
+        let context = TraceContext::new(turn_of, run, Cost::from_billionths(0), scope, home);
         kernel
             .write_entry_at(anchor, &context, TraceLabel::Checkpoint.kind(), b"", &[])
             .unwrap();
@@ -722,13 +724,20 @@ mod tests {
         else {
             panic!("a hold under the cap");
         };
-        let stored = Transaction::new()
+        let rows = Transaction::new()
             .put(Record::Spend(row), Expect::Absent)
-            .put(
-                Record::Task(Task::new(held, Serves::Goal, scope, home, at)),
-                Expect::Absent,
-            );
-        kernel.ports.record_store.commit(stored).unwrap();
+            .put(Record::Task(stored.clone()), Expect::Absent);
+        kernel.ports.record_store.commit(rows).unwrap();
+        kernel
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_a_lease_of_another_task() {
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let (held, other) = (TaskId::mint(at, 3).unwrap(), TaskId::mint(at, 4).unwrap());
+        let kernel = with_left_hold(other, &Task::new(held, Serves::Goal, scope, home, at));
         let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
         let before = spend();
         let lease = Lease::new(held, FencingToken::new(0).unwrap(), at);
@@ -738,6 +747,38 @@ mod tests {
             Err(crate::KernelError::WrongTask)
         );
         assert_eq!(spend(), before, "the other task's hold stands");
+    }
+
+    #[test]
+    fn the_settling_pass_refuses_a_task_row_with_no_whole_lease() {
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let holder = Some(WorkerId::mint(at, 4).unwrap());
+        let token = FencingToken::new(1).unwrap();
+        let not_leased = Err(crate::KernelError::NotLeased);
+        let rows = [
+            ("a holder and an expiry", holder, Some(at), Ok(())),
+            ("no holder and no expiry", None, None, not_leased.clone()),
+            ("a holder and no expiry", holder, None, not_leased.clone()),
+            ("an expiry and no holder", None, Some(at), not_leased),
+        ];
+        for (name, lease_holder, lease_expires_at, want) in rows {
+            let task = Task {
+                lease_holder,
+                lease_expires_at,
+                fencing_token: token,
+                ..Task::new(id, Serves::Goal, scope, home, at)
+            };
+            let kernel = with_left_hold(id, &task);
+            let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
+            let before = spend();
+            let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+            assert_eq!(answer, want, "{name}: the pass's answer");
+            let rule = "the hold stands where the pass refuses the row, and only there";
+            assert_eq!(spend() == before, want.is_err(), "{name}: {rule}");
+        }
     }
 
     /// The fixture models a turn's manifest.

@@ -35,7 +35,9 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   under the same id would let the turn that loses the position, which releases its hold at nothing, remove the
   hold that the winning turn sends under.
 - **The settling pass.** `Kernel::settle_left_holds(lease, task)`, crate-private, takes a lease and the task row
-  of the lease's task, and refuses a task row of another task with `WrongTask` ahead of any read. Its caller holds
+  of the lease's task. Ahead of any read it refuses a task row of another task with `WrongTask`, and then a task
+  row that holds no holder or half a lease with `NotLeased`, by the shape test that the lease read `fenced` makes
+  of a row; it reads the task row no more often for that. Its caller holds
   the lease and has no turn of the task under way under the lease's token, which no code of the pass checks. It
   reads the spend row of the task row's scope by one key read, and an absent row ends it. For each hold of the
   row, in the row's order, it makes one key read of the trace entry at the hold's bytes. A hold whose bytes name
