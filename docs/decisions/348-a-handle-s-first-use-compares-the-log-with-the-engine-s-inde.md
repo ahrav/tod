@@ -24,7 +24,8 @@ change too, so they did not tell the two apart there, and the probe step holds t
 The form. The step runs at a handle's first use of a compartment, a `get` or a `put`, and compares what it reads with
 what the engine admitted. `rewrite` reads the page size with `PRAGMA main.page_size`, runs `BEGIN IMMEDIATE` on the
 compartment's connection and reads that the connection left autocommit, and then, in `compare`: it reads both copies
-of the index header and the copied count behind them, and refuses where the two copies differ; where the admitted
+of the index header and the copied count behind them, and refuses where the two copies differ or where the header
+is not one the engine wrote (its byte 12 or its own checksum); where the admitted
 count is 0 it requires nothing of the log and reads, writes and syncs none of it; else it refuses a copied count
 above the admitted count and a log file shorter than its header and that many frames, with nothing written; it
 reads the log's header of 32 bytes and refuses salts unlike the index header's, and else writes the header back and
@@ -61,8 +62,13 @@ under the admitted count (67214); a writer that starts the log again publishes a
 (69114, 69115), and frames that a later writer commits under a stale copied count are not copied by a checkpoint
 (69176, 69208) and are dropped by a truncating one all the same (69315 to 69338), so the step refuses a copied
 count above an admitted count of 1 or more, and at a count of 0 its pass clears it (69337). The engine writes both
-copies under the write lock (67846 to 67858), and a reader that finds them unequal runs recovery under that lock
-(69573, 69668 to 69684), so two copies that differ under the step's lock are no state the engine leaves. A
+copies under the write lock (67846 to 67858), the second copy first and the first copy last, and a reader that finds
+them unequal runs recovery under that lock (69573, 69668 to 69684); `BEGIN IMMEDIATE` compares only the first copy
+with the connection's snapshot (70693), so a writer killed between its writes of the two copies, behind the step's
+read of the header at its `BEGIN IMMEDIATE`, leaves them unequal under the step's lock, and the step refuses there.
+The step refuses as well a header whose byte 12 (`isInit`) is not 1, or whose own checksum, the engine's sum in the
+host's word order over bytes 0 to 39 (67853), differs from the words at bytes 40 and 44, as the engine's own read of
+the header does (69575 to 69581): a file at the index's name that the engine did not write, all zeros among them. A
 connection in the exclusive locking mode at its first read keeps the index in its own memory (68626, 67684) and
 cannot leave that mode (66370); the admission refuses a main locking mode other than normal and the lazy open sets
 none, and an index file that cannot be opened or read all the same is refused. Every write of the header stands
@@ -70,7 +76,9 @@ under the write lock (recovery 68309, 68476; a commit 71016, 71217; a restart by
 69312, 69106 to 69114), which `BEGIN IMMEDIATE` takes (70682), failing where the header moved since the connection's
 own read of it (70693): from `BEGIN IMMEDIATE` to `ROLLBACK` no connection changes bytes 0 to 95 that the step
 reads, a peer's passive checkpoint can only raise the copied count at bytes 96 to 99 and never above the admitted
-count (69291), and a commit between the `ROLLBACK` and the pass is synced by its writer.
+count (69291), and a commit between the `ROLLBACK` and the pass is synced by its writer. Since that raise can fall
+inside the step's read, the step reads bytes 96 to 99 again one byte at a time, the most significant byte first, so
+the count it compares stands at or under the count at that read's end and never above the admitted count.
 
 The shared descriptor. The engine holds its locks on the log as `fcntl` record locks on the index file
 (`unixShmSystemLock`, 45405), and the system releases every such lock of a process on a file when the process closes
@@ -78,11 +86,15 @@ any descriptor on it; in the outside harness a live producer died by a bus error
 against 0 of 4 with the descriptor kept. So the crate holds at most one descriptor on the index of a compartment's
 file, shared among its handles on that file: the crate's list `INDEXES` holds one entry for each such file, keyed by
 the file's device and inode, with a count of shares and the descriptor that a step opened. Each admission takes a
-share, step or no step: the lazy open ahead of its connection's open, on a file that the making of a new compartment
-has published by then, and `adopt` at its entry. The open compartment keeps the share as the field behind its
+share, step or no step: the lazy open ahead of its connection's open, keyed by the metadata of its own check of the
+file's entry, on a file that the making of a new compartment has published by then, and `adopt` at its entry. The
+open compartment keeps the share as the field behind its
 connection and gives it up behind that connection's close; a refused admission gives it up behind the close of its
-own connection. The step finds the entry by the file's device and inode, opens the index read-only into it where it
-holds no descriptor of the file at the index's name, and reads the 100 bytes through that descriptor with a
+own connection. The step finds the entry by the file's device and inode. It keeps the entry's descriptor where that
+descriptor names the file at the index's name; it opens the index read-only into the entry where the entry holds no
+descriptor, or holds one on a file that has no link left; and it refuses where the entry's descriptor cannot be
+read or names another file that still has a link, so a descriptor on an index that the engine may still map stays
+open. It reads the 100 bytes through that descriptor with a
 positioned read; where the index's name is gone, or the open or the read fails, it refuses. The last share's drop
 removes the entry and closes its descriptor under the list's lock. The index's name is the file's path with `-shm`
 appended, by the crate's function that names the log, for an adopted connection too. The cost is one open descriptor
@@ -119,13 +131,18 @@ that then passed would give the close setting back on a handle whose puts stay r
 
 What it answers, for a `get` as for a put. A comparison that fails (salts that differ, a checksum that differs, a
 log shorter than its admitted frames, a copied count above an admitted count of 1 or more, two copies of the index
-header that differ, or an index file that cannot be opened or read) answers the refusal above. The port's sentence
+header that differ, a header that the engine did not write, or an index file that cannot be opened or read, or
+whose name names another file than the entry's descriptor while that descriptor's file keeps a link) answers the
+refusal above. The port's sentence
 on a read, "`get` returns `Some(bytes)` for a matching `(compartment, hash)` and `None` for a missing key", binds no
 error, and `get` returns the port's `Result`: a refused or a busy first `get` answers through it. Every other answer
 is the base's: a failed read, write or sync of the log quarantines at `sync the compartment's log` with the system's
 code; a busy `BEGIN IMMEDIATE`, and an engine error of class busy of the page size or of the `ROLLBACK`, is the step's
 busy answer, `empty the compartment's log failed: busy error, code 5`, with the handle usable, the first use still
 owed and no byte written; any other engine error of those statements quarantines at `empty the compartment's log`. A
+first use whose pass answers busy has read, summed, written back and synced every admitted frame already, and each
+further `get` or put of that compartment runs that work again under the write lock until a pass completes; that
+cost is read in the code, not measured. A
 `get` beside a peer's write lock answers busy behind the connection's busy timeout, 5 seconds on a lazy open. A
 quarantining failure beside a log that held bytes holds the connection's close checkpoint, which copies by the same
 unchecked read as the pass (69488) and does not run where the setting holds it (63202).
@@ -163,7 +180,8 @@ under `Full`: it can answer what a first put can answer ahead of its statement, 
 writes where a `get` wrote nothing. On a handle that the block quarantined, a `get` of a compartment whose block has
 not passed there answers the quarantine, and a `get` of a compartment with no file answers the quarantine where it
 answered `Ok(None)`. A healthy log pays the checksum, and a first `get` pays the step: by a release build on the
-builder's host at a load average of 11 to 15 on 32 cores (medians of 7 runs a side), a first `get` took 1.27 ms
+builder's host at a load average of 11 to 15 on 32 cores (medians of 7 runs a side, each a fresh store opened
+beside a log that its peer left with the close checkpoint held), a first `get` took 1.27 ms
 against the base's 0.26 beside an empty log and 9.64 ms against 0.98 beside 1,005 frames, and a first put 1.29 ms
 against 1.23 and 9.65 ms against 9.62. A log at its bound, all admitted and none copied
 behind a peer that reads for long, is unmeasured for this store. Beside a log that holds bytes and no admitted frame,
@@ -177,14 +195,15 @@ Sentences that read narrower now. The second write's entry is quoted in its land
 | `294-the-first-use-writes-the-log-again-before-it-copies-a-frame.md`: "Ahead of the step's pass it reads the log's frame count with `PRAGMA main.wal_checkpoint(NOOP)`", "The frame count is the reading's, taken ahead of the lock", and "A reading whose row has a nonzero status, or a frame count of -1, answers busy with code 5" | The count is the index header's, read under the write lock. The reading and its answers leave the step; the page size is read as before. |
 | The same entry: "up to the log's length that the descriptor reads under the lock" and "The clamp takes a log that a writer outside the crate cut short the same way, with no check of why it is short" | Behind a peer's truncating checkpoint the count under the lock is 0, and the step reads and writes nothing. The bound by the file's length leaves: a log shorter than its admitted frames is refused with no byte written. |
 | The same entry: "The code judges no frame and holds no checksum." | The step runs the engine's checksum over the log header and the frames it reads, and compares it and the header's salts with what the engine admitted. |
-| The same entry, its limit "A rebuild of the index behind the reading": "the rebuild can expose frames past the count" | The count is read under the write lock, with the two copies equal; a rebuild behind the `ROLLBACK` needs a writer that changed the header in between, whose frames stand behind its own sync. Read in the engine's source, not run. |
-| The same entry: "So a handle that only reads beside such a log, or whose first use there is still owed, answered busy or failed, closes with no checkpoint" | It holds for a handle that makes no call there, or whose first use is owed, answered busy or failed. A handle's first `get` is its first use and runs the step. |
-| The same entry: "The step at a handle's first `get`, which would make a handle that only reads write to the file and to the log, is not taken either.", and its limit "A log left by a reader" | This entry takes the step at a first `get`, and that limit leaves under `Full`: the reader's first `get` empties the log. |
+| The same entry, its limit "A rebuild of the index behind the reading": "the rebuild can expose frames past the count" | The count is read under the write lock, with the two copies equal; a rebuild behind the `ROLLBACK` needs a writer that changed the header in between. A writer whose frames the rebuild admits stands behind its own sync; a writer killed inside its restart of the log there can leave a copied count above a later commit's count, which the pass reads unchecked (limit 1's table). Read in the engine's source, not run. |
+| The same entry: "So a handle that only reads beside such a log, or whose first use there is still owed, answered busy or failed, closes with no checkpoint" | It holds for a handle that makes no call there, or whose first use is owed, answered busy or failed, or skipped under a replaced root. A handle's first `get` under `Full` beside its kept root is its first use and runs the step; where that first use passes, the handle gives the close setting back. |
+| The same entry: "The step at a handle's first `get`, which would make a handle that only reads write to the file and to the log, is not taken either.", and its limit "A log left by a reader" | This entry takes the step at a first `get`, and that limit leaves under `Full` where the first use passes: that reader's first `get` empties the log. Under a replaced root (limit 5), and where the first use answers busy or a refusal, the log stays, and a connection that admission found beside a nonempty log keeps its close checkpoint held. |
 | The same entry, its limit "A page dropped ahead of the write": "the write reads the device's older bytes back, writes them again, and the pass copies them unchecked", and the crate text's "`empty` can copy older bytes", whose sentence this change takes out of the crate text with the sentence ahead of it | The step refuses that log, syncs nothing and runs no pass, and a later handle recovers what the device holds. The check of the log's checksums and the step at a first `get`, which that entry's last sentence leaves outside it, are this entry. |
 | The crate text, `crates/tod-blob-fs/src/lib.rs`: "The adapter opens the log alone beside the engine", which this change takes out of the crate text; `38-the-engine-files-stand-at-0600-whatever-the-umask.md` 15 to 17: "closing any descriptor of a file releases every POSIX lock the process holds on it, and the engine holds the locks of the log on the index"; and `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 43 to 44: "the lock that marks a live peer stands on the index, which the adapter does not open" | The adapter opens the log and, to read its header, the index, whose descriptor it closes only behind the close of its last connection on that file; it reads no lock of it. The hazard and the repair stand as written. |
 | The crate text: "while `get` still answers", of a quarantined handle, which this change takes out of the crate text | A `get` still answers where the compartment's block has passed on that handle, and on a handle that another step quarantined. On a handle that the block quarantined, a `get` of a compartment whose block has not passed answers the quarantine. |
 | `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` 202 to 203: "handle's first put or batch into the compartment runs the step ahead of its probes", and the crate text's "runs the handle's first-use syncs through the path `put` uses" and "the first put of a handle syncs the root and the log" | Behind a `get` that ran the block, a put or a batch runs the root's sync alone; that `get` synced the log. |
 | `38-two-durability-modes.md` 49 to 50: "the checkpoint at the last close of a connection that only read" | Under `Full` a handle that read has run its first use. The sentence holds under `NoSync`, and for a handle that made no call. |
+| `38-the-quarantine-and-its-results.md` 13 to 15: "a later `get` on the compartment opens the file again through the checks; that connection serves reads alone, since the handle puts nothing more" | Under `Full` the connection that such a `get` opens runs the first-use block ahead of its statement, which writes the log back and runs the pass beside a log that holds bytes. Where the handle's fault carries one of the block's three step texts, the `get` answers the quarantine and opens nothing. |
 
 `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 29 to 30, on a quarantined handle's close, "its close
 then copies no frame and keeps the log, and a later open rebuilds the index and checks each frame", stands whole: a
@@ -202,17 +221,22 @@ the row of entry 226 above: the step runs at a handle's first `get` or `put`. `3
 | Admitted frames that no sync has made durable, at a handle's first put | keeps it closed | closes it: the step writes the log again and syncs it ahead of the pass | |
 | The same, at a handle that reads ahead of its first put | closes it: the first `get` runs the step (cases 5, 6) | no: the handle reads through them | |
 | The log's bytes are not the admitted ones: the kernel dropped clean pages ahead of the step's read (cases 1, 3, 5); a turned-back transaction's frames stand at an admitted put's place (case 7); the log is shorter than its admitted frames (case 14); or the copied count stands above an admitted count of 1 or more (case 13) | closes each: the call is refused and nothing is copied | no: it copies the device's bytes, or in the last state copies nothing and empties the log | |
+| A log cut to 0 bytes beside an index that admits frames | no step: the block's probe of the log's first byte reads none | no step | A checkpoint that reads an admitted frame past the log's end meets the engine's short-read error and copies no frame (44231, 69271 to 69272). Read in the engine's source, not run; no case reaches it. |
 | An index that admits no frame, a count of 0, under salts unlike those of a log that keeps its old header and frames | closed: the step requires nothing of the log and reads and writes none of it, and the engine admits none of its frames (case 15) | closed | None. Reached on the default branch by five roads beside a holder, run outside the repository: a failed truncation inside a first-use step, or inside the pass at the log's bound; a writer that ends, or whose write fails, between the index header's restart and the log header's write; and a failed sync of the new header whose pages are dropped. No acknowledged write was absent on any, and a comparison that requires the salts at a count of 0 refused a healthy start. |
 | A handle between its admission and its first use | no | no | It holds frames that no sync of its own covers and copies none: its close checkpoint is held (moved case 8). |
 | A stale copied count that later puts have reached or passed | no | no | It reads as a count that a checkpoint left. It needs a writer killed inside the engine's restart of the log while another connection keeps the index; no case reaches it. |
+| A copied count above the admitted count that arises behind the step's `ROLLBACK` | no: the step reads the count under its lock alone | no | The pass reads it unchecked, copies no frame at or under it and truncates the log; the engine's readers skip those frames already (70213, 70545). It needs a writer killed inside the engine's restart of the log between the step's `ROLLBACK` and its pass; no case reaches it. |
 | Dropped frames beside a second connection that runs a checkpoint of its own while the index counts them, at its pass, at its close or by the engine's automatic checkpoint | no: a refusal protects the calling handle alone, and every further first use meets it until the last connection on the file has ended | no | That connection copies by the unchecked read. No case runs a peer that copies. |
 
-   The last two rows need a second connection on the compartment's file. With one process and one handle on a root,
+   The last three rows need a second connection on the compartment's file, and the row of a log cut to 0 bytes a
+   writer outside the engine. With one process and one handle on a root,
    every state of the table that can arise is closed once the handle's first call on that compartment has returned.
 2. Bytes 8 to 23 of a frame header, and a change that the checksum cannot tell. The engine's checksum covers a frame
    header's first 8 bytes and its page, and no frame's salts or stored checksum. A frame of an earlier generation with
    the admitted frame's page number, commit mark and page passes the comparison, and so does a change of a page that
-   leaves the engine's sum equal, as moved cases 9 to 11, 18 and 21 make one.
+   leaves the engine's sum equal, as moved cases 9 to 11, 18 and 21 make one. The log header's own stored checksum,
+   its bytes 24 to 31, is not compared either, and the step writes it back as it reads it: the engine writes those
+   bytes once for each generation of the log with bytes 0 to 23, which the running checksum covers.
 3. A read ahead of the step. The admission's checks read the file through the index ahead of the first use; where
    the pages left ahead of those reads, a check can answer its own error first.
 4. What is read and not measured. The engine's lines of this entry are read in its source. The cases write the
@@ -236,7 +260,12 @@ the row of entry 226 above: the step runs at a handle's first `get` or `put`. `3
     a `get`. Where that block refuses, the fault stays the earlier one and each further `get` of that compartment runs
     the block again. The put that fails at the root's sync is the put whose block is then owed, so one handle of one
     process reaches it, and each further `get` costs one step under the write lock (about 20 ms at the threshold,
-    about 3 s near the bound). No case holds this.
+    about 3 s near the bound). No case holds this. A first use whose connection stays inside its transaction behind
+    one more `ROLLBACK` closes that connection and quarantines at `close a connection left inside its transaction`,
+    a step text outside the block's three, so the next `get` of that compartment opens it again and runs the block.
+12. The index's map of frames to pages. The pass and every other checkpoint take each frame's page in the file from
+    the engine's tables in the index behind its first 100 bytes, which the step does not read; a change of those
+    tables beside an intact header and log reaches the file unchecked, as it reaches every reader (69258 to 69277).
 
 Outside this entry: one crate for what the three adapters share, and a rule of the deployment in place of the
 comparison.
@@ -245,9 +274,11 @@ comparison.
 
 The layout and byte order of the index header, the salts' copy of the log header, the engine's checksum and its byte
 order, the order of the index header's restart and the log's truncation, the copied count and its stale state, the
-equality of the two copies under the write lock, the index kept in memory under the exclusive locking mode, the
+order of the two copies' writes and the comparison of the first copy alone at `BEGIN IMMEDIATE`, the header's own
+checksum and `isInit` byte, the index kept in memory under the exclusive locking mode, the
 header writes that stand under the write lock, the spill of a large transaction's frames, the next connection's
-truncation of the index and its recovery, and the unchecked read of the pass and of the close checkpoint: each is
+truncation of the index and its recovery, the engine's short-read error at a checkpoint's read past the log's end,
+the pass's map of frames to pages, and the unchecked read of the pass and of the close checkpoint: each is
 read in `sqlite3.c` at the lines cited above. The cases run the engine over each of the first-use states of limit 1
 that they name and read its answers; none of them measures the engine's code paths themselves. The harness figures of
 the opening paragraph, the five roads to a count of 0 and the 60 device recordings were run outside the repository,
