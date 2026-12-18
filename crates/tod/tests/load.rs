@@ -195,9 +195,6 @@ impl Fixture {
         for dir in [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool] {
             self.keep(dir, true);
         }
-        if fs::symlink_metadata(layout.client()).is_ok_and(|held| held.is_dir()) {
-            self.keep(layout.client(), true);
-        }
         let blob = |scope: ScopeId| {
             let bytes = CompartmentId::of(scope).scope().to_bytes();
             let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1654,6 +1651,7 @@ mod ld_5_concurrent_ends_300_runs {
             assert_eq!(before.0, before.1, "{ids:?}: the spool is drained");
             let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
             case.stores(case.root(), &*opened.records);
+            case.keep(case.layout().client(), true);
             let (figures, calls) = watched(&opened, false);
             drop(opened);
             assert_eq!(figures, Err(Word::Workload), "{ids:?}");
@@ -1791,6 +1789,7 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(serve(), 0, "the service handles one arrival");
         let records = support::open_records(&donor.layout(), &clock);
         donor.stores(donor.root(), &records);
+        donor.keep(donor.layout().client(), true);
         let (events, tasks) = (
             support::rows(&records, RecordKind::Event),
             support::rows(&records, RecordKind::Task),
