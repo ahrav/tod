@@ -2449,6 +2449,24 @@ mod tests {
     ];
 
     #[test]
+    fn a_refuse_grant_is_legal_on_deliver_alone_and_leaves_a_send_with_no_write() {
+        for method in METHODS {
+            let legal = method == Method::Deliver;
+            assert_eq!(method.allows(Grant::Refuse), legal, "{method:?}");
+        }
+        let rig = rig();
+        let operation = operation(3, b"body");
+        rig.engine.grant(A, 0, Grant::Refuse);
+        let refused = rig.a.destination.deliver(&operation, b"body");
+        assert_eq!(failed(refused), Some(PortErrorKind::Refused));
+        let destination = rig.adapters.destination();
+        assert_eq!(destination.sends(&to()), vec![operation.id]);
+        assert!(destination.writes(&to()).is_empty());
+        assert_eq!(failed(rig.a.destination.deliver(&operation, b"body")), None);
+        assert_eq!(destination.writes(&to()).len(), 1);
+    }
+
+    #[test]
     fn a_grant_that_the_table_rules_out_panics() {
         for method in METHODS {
             let (port, fail_before, apply_and_fail) = row(method);
