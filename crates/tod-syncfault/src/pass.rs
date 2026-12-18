@@ -220,7 +220,8 @@ impl Held {
 
 fn arrival(n: u64) -> Arrival {
     let kind = EventKind::new("note").expect("a valid kind");
-    Arrival::new(delivery(n), kind, Vec::new(), payload(n))
+    let body = sized(n, sized_by("PASS_BODY", 3_000));
+    Arrival::new(delivery(n), kind, Vec::new(), body)
 }
 
 fn feed() -> SourceId {
@@ -399,6 +400,10 @@ pub fn run(args: &[&str]) -> ExitCode {
             }
             std::process::exit(i32::from(!done))
         }
+        ["written-out", dir] => {
+            sync_the_logs(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
         ["check", store, dir, log] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let store = match held(store, &dir) {
@@ -420,7 +425,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
