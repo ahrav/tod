@@ -1285,6 +1285,59 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_var_or_var_tod_with_every_owner_bit_keeps_its_mode() {
+        for (at, kept) in [("var", 0o755), ("var/tod", 0o750)] {
+            let case = Case::new("setup-kept");
+            make_tod(&case);
+            fs::set_permissions(case.dir().join(at), Permissions::from_mode(kept)).expect("a mode");
+            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+            assert_eq!(mode(&case.dir().join(at)), kept, "{at}");
+            case.finish(&[], &[]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_data_whose_path_the_system_refuses_answers_stores_and_draws_no_staging_name() {
+        const LONGEST: usize = 4095;
+        let case = Case::new("setup-long");
+        let room = LONGEST - "/var/tod".len();
+        let mut root = case.dir().to_path_buf();
+        let mut made = Vec::new();
+        while root.as_os_str().len() < room {
+            let left = room - root.as_os_str().len() - 1;
+            let take = left.min(255);
+            let take = take - usize::from(left - take == 1);
+            root.push("d".repeat(take));
+            fs::create_dir(&root).expect("a nested directory");
+            made.push(root.clone());
+        }
+        let layout = Layout::new(&root).expect("the long root resolves");
+        assert_eq!(layout.tod().as_os_str().len(), LONGEST);
+        let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+        let (entropy, publish) = (case.entropy(), BTreeSet::new());
+        let ids: (&dyn tod_core::ports::clock::Clock, &dyn Entropy) = (&clock, &entropy);
+        let refused = setup::set_up(&layout, &store_clock(START), &publish, ids, &no_stops());
+        assert_eq!(refused.err(), Some(Reason::Stores));
+        assert_eq!(
+            fs::symlink_metadata(layout.data())
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::InvalidFilename),
+            "the control: the system refuses the path of data and takes the path of var/tod"
+        );
+        assert_eq!(
+            entropy.next_u128(),
+            case.draws().0,
+            "the refused set-up draws no staging name"
+        );
+        assert_eq!(listing(layout.tod()), Vec::new(), "nothing is built");
+        made.reverse();
+        let dirs = [vec![layout.tod().to_path_buf(), root.join("var")], made].concat();
+        case.finish(&[], &dirs);
+    }
+
+    #[test]
     fn a_var_or_var_tod_that_is_a_link_or_that_others_can_write_is_refused() {
         for at in ["var", "var/tod"] {
             let case = Case::new("setup-link");
