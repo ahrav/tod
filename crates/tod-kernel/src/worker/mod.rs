@@ -26,6 +26,8 @@ const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
 
+const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
+
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
 /// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +156,9 @@ pub struct Worker {
     claim_after: Option<(Timestamp, Key)>,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
+    walk_after: Option<(Timestamp, Key)>,
+    walk_through: Timestamp,
+    walk_ended: Option<Timestamp>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -202,6 +207,9 @@ impl Worker {
             completion_after: None,
             claim_after: None,
             kept: VecDeque::new(),
+            walk_after: None,
+            walk_through: Timestamp::from_millis(0),
+            walk_ended: None,
             limits,
             model: None,
             phase: Phase::Seeking,
@@ -411,10 +419,13 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.repeated(|| self.kernel.wake_context(lease.task))?;
+        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
-        let jobs = self.kernel.jobs(lease.task)?;
+        let mut jobs = self.kernel.jobs(lease.task)?;
+        if self.kernel.serve_gone(lease, &owner, &jobs)? {
+            jobs = self.kernel.jobs(lease.task)?;
+        }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
         self.repeated(|| self.kernel.begin_run(lease, run_id, &pairs))?;
         Ok((run, relay::Rule::new(run_id, self.model.clone())))

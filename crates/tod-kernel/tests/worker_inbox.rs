@@ -238,7 +238,7 @@ impl RecordStore for BentDue {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        if index != DueIndex::OpenWaitDeadline {
+        if index != DueIndex::OpenWaitDeadline || through != self.store.now()? {
             return self.store.records_due(index, through, after, limit);
         }
         locked(&self.cursors).push(after.cloned());
@@ -1103,11 +1103,17 @@ fn a_deferred_id_is_offered_the_completion_its_search_finds() {
 #[test]
 fn an_unread_event_of_another_task_withholds_no_timeout() {
     let mut fx = Unread::new(|_, other| Some(other));
+    let mut want = TakeIn::default();
+    want.settled = 1;
     let took = fx.take_in(1);
     assert_eq!(
         (took.offered, took.settled),
         (0, 1),
         "an event bound to another task cannot complete the wait, so its failed read withholds no timeout"
+    );
+    assert_eq!(
+        took, want,
+        "the take-in times the wait out and stores, binds, offers and retires nothing"
     );
     assert_eq!(fx.rig.wait(fx.id).state, WaitState::TimedOut);
     assert_eq!(fx.rig.task(fx.waiting).0.state, TaskState::Pending);

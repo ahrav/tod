@@ -2240,7 +2240,7 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("unlisted");
-            *locked(&fx.clocked.fail_due) = Some(1);
+            *locked(&fx.clocked.fail_due) = Some(2);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
@@ -2496,6 +2496,17 @@ mod acceptance {
                     |key: &&Key| matches!(key, Key::Note(_)) || **key == Key::Task(pending);
                 gets[from..].iter().filter(looked).cloned().collect()
             };
+            let ahead = Arc::new(Mutex::new(Vec::new()));
+            let (seen, handle) = (ahead.clone(), fx.rig.worker_store());
+            fx.store.before_get(Key::Task(pending), move || {
+                *locked(&seen) = handle.scan(RecordKind::Note).unwrap();
+            });
+            let again = bound[stream.index(bound.len())];
+            let (rival, refused) = (fx.rig.other_worker(), Arc::new(Mutex::new(None)));
+            let answer = refused.clone();
+            fx.store.after_get(Key::Task(pending), move || {
+                *locked(&answer) = Some(rival.claim(again));
+            });
 
             let from = fx.store.gets().len();
             let pages = claimable_pages(&fx);
@@ -2519,6 +2530,22 @@ mod acceptance {
             let written = notes(&fx);
             let stored: Vec<Key> = written.iter().map(|row| row.record().key()).collect();
             assert_eq!(stored, keys, "each refused claim writes its stand's note");
+            let ran = fx.store.ran();
+            assert_eq!(
+                (ran.before_get, ran.after_get),
+                (1, 1),
+                "the two hooks at the pending task's claim ran"
+            );
+            assert_eq!(
+                *locked(&refused),
+                Some(Err(KernelError::RestartBound)),
+                "inside the pending task's claim, a second worker's claim of one stand is refused at the stand's note"
+            );
+            assert_eq!(
+                written,
+                *locked(&ahead),
+                "the 64 notes behind the grant stand as they stood ahead of it, each with its version and its payload"
+            );
             let texts = locked(&fx.blobs.puts).clone();
             assert_eq!(
                 texts,
@@ -2582,13 +2609,16 @@ mod acceptance {
                 (128, 3, false),
                 (192, 4, false),
                 (256, 1, true),
+                (320, 2, true),
             ];
             for (resting, pages, idle) in rows {
                 let row = format!("behind {resting} tasks at the bound");
                 let (mut fx, bound, eligible) = fixture(resting, 4);
                 let before: Vec<_> = bound.iter().map(|&id| fx.rig.task(id)).collect();
+                let stands: Vec<Key> = bound.iter().map(|&id| Key::Task(id)).collect();
                 for (n, &pending) in eligible.iter().enumerate() {
                     let what = format!("{row}, eligible task {n}");
+                    let from = fx.store.gets().len();
                     if idle {
                         let start = claimable_pages(&fx);
                         let did = fx.did();
@@ -2604,6 +2634,15 @@ mod acceptance {
                     assert_eq!(fx.did(), PassKind::Claimed, "{what}: the pass claims");
                     let read = claimable_pages(&fx) - start;
                     assert_eq!(read, pages, "{what}: the claiming pass's page reads");
+                    let gets = fx.store.gets();
+                    let task = |key: &&Key| matches!(key, Key::Task(_));
+                    let tried: Vec<&Key> = gets[from..].iter().filter(task).collect();
+                    let granted = Key::Task(pending);
+                    let sweep: Vec<&Key> = stands.iter().chain([&granted]).collect();
+                    assert_eq!(
+                        tried, sweep,
+                        "{what}: one claim of each resting task of each page, in the listing's order, ahead of the claimed task's"
+                    );
                     let claimed = fx.rig.task(pending).0;
                     let held = (claimed.state, claimed.grants_since_step);
                     assert_eq!(held, (TaskState::Running, 1), "{what}: the claimed task");
@@ -2652,7 +2691,7 @@ mod acceptance {
 
             let (mut fx, _, eligible) = fixture(64, 1);
             let what = "behind 64 tasks at the bound, a failed read of the second page";
-            *locked(&fx.clocked.fail_due) = Some(2);
+            *locked(&fx.clocked.fail_due) = Some(3);
             let start = claimable_pages(&fx);
             assert_eq!(fx.did(), PassKind::Idle, "{what}");
             assert_eq!(
@@ -2768,6 +2807,96 @@ mod acceptance {
                 };
                 assert_eq!(read, expected, "{what}: the next pass {next}");
             }
+
+            let mut places = Stream::new(tod_seed(), &format!("{name}: places"));
+            let (mut fx, bound, eligible) = fixture(128, 1);
+            let what = "a full second page with a claim answered LeaseHeld";
+            let held = bound[64 + places.index(64)];
+            let stored = fx.rig.task(held).0;
+            let (holder, token) = (stored.lease_holder.unwrap(), stored.fencing_token);
+            let lease = Lease::new(held, token, stored.lease_expires_at.unwrap());
+            let second = Kernel::new(fx.rig.worker_ports().0, holder);
+            let renewals = Arc::new(Mutex::new(Vec::new()));
+            let log = renewals.clone();
+            fx.store.before_get(Key::Task(held), move || {
+                locked(&log).push(second.renew(&lease));
+            });
+            let (from, start) = (fx.store.gets().len(), claimable_pages(&fx));
+            assert_eq!(fx.did(), PassKind::Idle, "{what}");
+            let read = claimable_pages(&fx) - start;
+            assert_eq!(read, 2, "{what}: two pages read, and no third");
+            let renewed = Timestamp::from_millis(fx.now() + LEASE_TERM_MS);
+            assert_eq!(
+                *locked(&renewals),
+                [Ok(Lease::new(held, token, renewed))],
+                "{what}: the holder's renewal lands ahead of the claim's read"
+            );
+            let gets = fx.store.gets();
+            let tried: Vec<Key> = gets[from..]
+                .iter()
+                .filter(|key| matches!(key, Key::Task(_)))
+                .cloned()
+                .collect();
+            let listed: Vec<Key> = bound.iter().map(|&id| Key::Task(id)).collect();
+            assert_eq!(
+                tried, listed,
+                "{what}: one claim of each task of the two full pages, in the listing's order"
+            );
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            let others = "the notes of the claims that answered RestartBound";
+            assert_eq!(notes.len(), 127, "{what}: {others}");
+            let state = fx.rig.task(eligible[0]).0.state;
+            assert_eq!(
+                state,
+                TaskState::Pending,
+                "{what}: the task behind the second page"
+            );
+            let start = claimable_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Claimed, "{what}: the next pass");
+            let read = claimable_pages(&fx) - start;
+            assert_eq!(
+                read, 1,
+                "{what}: the next pass reads behind the kept cursor"
+            );
+            let claimed = fx.rig.task(eligible[0]).0;
+            let granted = (claimed.state, claimed.grants_since_step);
+            assert_eq!(
+                granted,
+                (TaskState::Running, 1),
+                "{what}: the next pass claims the task behind the second page"
+            );
+
+            let (mut fx, bound, eligible) = fixture(63, 1);
+            let what = "a full page with a cancel in its middle";
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let full: Vec<TaskId> = bound.iter().chain(&eligible).copied().collect();
+            assert_eq!(
+                listed, full,
+                "{what}: 63 resting tasks and the eligible task fill the page"
+            );
+            let middle = bound[1 + places.index(61)];
+            let second = fx.rig.other_worker();
+            let cancel = move || assert_eq!(second.cancel_task(middle), Ok(()));
+            fx.store.after_get(Key::Task(listed[0]), cancel);
+            let start = claimable_pages(&fx);
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "{what}: the pass claims the eligible task behind the cancelled one"
+            );
+            assert_eq!(claimable_pages(&fx) - start, 1, "{what}: one page read");
+            let cancelled = fx.rig.task(middle).0.state;
+            assert_eq!(cancelled, TaskState::Cancelled, "{what}: the cause fired");
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            let others = "the notes of the claims that answered RestartBound";
+            assert_eq!(notes.len(), 62, "{what}: {others}");
+            let claimed = fx.rig.task(eligible[0]).0;
+            let granted = (claimed.state, claimed.grants_since_step);
+            assert_eq!(
+                granted,
+                (TaskState::Running, 1),
+                "{what}: the eligible task, the page's last"
+            );
         }
 
         #[test]
