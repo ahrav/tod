@@ -360,8 +360,14 @@ impl FsBlobStore {
             held.unsigned_abs().saturating_mul(page.unsigned_abs()),
             page,
         )?;
-        Ok(page.max(512).unsigned_abs())
+        Ok(page_bytes(page))
     }
+}
+
+/// The page size in bytes that the bound and the handle's pass count with: the engine's answer, at least its
+/// smallest page of 512 bytes.
+fn page_bytes(page: i64) -> u64 {
+    page.max(512).unsigned_abs()
 }
 
 /// `Bound` holds the largest compartment's file the checks pass, in two limbs: its length in bytes and its
@@ -400,7 +406,7 @@ impl Bound {
     /// counted as a page, than the lower of `most` and `longest` in whole pages. Admission calls it on the
     /// file's length by metadata and on the engine's committed page count times the page size.
     pub(crate) fn holds(self, len: u64, page: i64) -> Result<(), OpenError> {
-        let page = page.max(512).unsigned_abs();
+        let page = page_bytes(page);
         if len.div_ceil(page) > self.most.min(self.longest / page) {
             return Err(OpenError::Length { found: len });
         }
@@ -411,7 +417,7 @@ impl Bound {
     /// both terms give a cap of `BOUND.most - 1` pages. With the chunk size cleared, a store connection's file
     /// is its pages alone, so a file at the cap passes both limbs.
     pub(crate) fn pages(self, page: i64) -> i64 {
-        let pages = (self.longest / page.max(512).unsigned_abs()).min(self.most.saturating_sub(1));
+        let pages = (self.longest / page_bytes(page)).min(self.most.saturating_sub(1));
         i64::try_from(pages).unwrap_or(i64::MAX)
     }
 }

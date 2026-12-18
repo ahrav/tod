@@ -33,8 +33,8 @@ pub(crate) const THRESHOLD: u64 = 1_000;
 const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
 /// Multiplying the handle's threshold by `SMALLEST_FRAME` gives the byte gate of the reading behind a commit; at the
-/// starting threshold a log that holds a compartment's `frames` is longer than the gate at every page size the engine
-/// takes, so the first put that reads the log's length after the crossing opens the gate.
+/// starting threshold a log that holds a compartment's `pass_at` frames is longer than the gate at every page size the
+/// engine takes, so the first put that reads the log's length after the crossing opens the gate.
 const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
@@ -189,7 +189,7 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
-            let pass_at = entry.frames(threshold);
+            let pass_at = entry.pass_at(threshold);
             let connection = &mut entry.connection;
             let copied = copy(connection, pass_at);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
@@ -199,9 +199,10 @@ impl FsBlobStore {
 }
 
 impl Compartment {
-    /// The log's frame count at which a put's commit runs a `FULL` pass on this compartment: the bytes of
-    /// `threshold` frames of 1,024-byte pages counted in the file's own pages, rounded down.
-    pub(crate) const fn frames(&self, threshold: u64) -> u64 {
+    /// The count of the handle's pass on this compartment: the bytes of `threshold` frames of 1,024-byte pages
+    /// counted in the file's own pages, rounded down. The reading behind a commit that opens the byte gate runs
+    /// a `FULL` pass where the log holds at least this many frames and more frames than the mark.
+    pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
         threshold.saturating_mul(THRESHOLD_PAGE) / self.page
     }
 }

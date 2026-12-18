@@ -6834,72 +6834,151 @@ mod first_use {
             dir.finish();
         }
 
+        const LARGE: usize = 260 << 10;
+        const MARGIN: i64 = 600;
+
+        fn admits(store: &FsBlobStore, at: CompartmentId, page: i64, automatic: i64, count: u64) {
+            let payload = numbered(0, 3_000);
+            let hash = ContentHash::of(&payload);
+            assert_eq!(store.put(at, &payload), Ok(hash), "{page}");
+            assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())), "{page}");
+            let level = match store.durability() {
+                Durability::Full => 2,
+                Durability::NoSync => 1,
+            };
+            assert_eq!(
+                [
+                    pragma(store, at, "page_size"),
+                    pragma(store, at, "synchronous"),
+                    pragma(store, at, "wal_autocheckpoint"),
+                ],
+                [page, level, automatic],
+                "the file keeps its pages, and the connection its level and threshold"
+            );
+            let state = store.lock();
+            assert_eq!(
+                state.open[&at].pass_at(state.threshold),
+                count,
+                "a pass at 1,024,000 bytes of {page}-byte pages"
+            );
+        }
+
+        fn crosses(store: &FsBlobStore, at: CompartmentId, page: i64, count: u64) {
+            let durability = store.durability();
+            let counts = compiled(store, at);
+            let third = open_file(&store.path(at)).expect("open a third connection");
+            let count = i64::try_from(count).expect("a count fits i64");
+            let mut log = reading(&third).1;
+            for n in 1.. {
+                assert!(n < 1_000, "puts reach {count} frames of {page} bytes");
+                let bytes = numbered(n, if count - log > MARGIN { LARGE } else { 100 });
+                assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)), "{page}");
+                let (busy, frames, mark) = reading(&third);
+                let ([_, full, ..], _) = counts.taken();
+                if frames >= count {
+                    assert_eq!(
+                        (full, busy, mark),
+                        (1, 0, frames),
+                        "{durability:?}: the put that leaves {frames} frames of {page} bytes runs one full pass, and it is whole"
+                    );
+                    return;
+                }
+                assert_eq!(
+                    (full, mark),
+                    (0, 0),
+                    "{durability:?}: a log of {frames} frames of {page} bytes stands uncopied"
+                );
+                log = frames;
+            }
+        }
+
         #[test]
         fn a_file_keeps_its_page_size_and_counts_its_threshold_in_its_pages() {
-            let legs = [
-                (124, 512, 2_000, Durability::Full),
-                (125, 1024, 1_000, Durability::Full),
-                (126, 4096, 250, Durability::Full),
-                (127, 512, 2_000, Durability::NoSync),
+            let full = [
+                (124, 512, 2_000, false),
+                (125, 1024, 1_000, false),
+                (126, 4096, 250, false),
+                (128, 4096, 250, true),
             ];
-            for (draw, page, pass_at, durability) in legs {
-                let at = compartment(draw);
-                let dir = fresh(&format!("a_file_keeps_its_page_size_{draw}"));
-                let root = dir.join("root");
-                made_store(&dir, &root, &[at]);
-                drop(created(&dir, &root, durability));
-                let path = root.join(crate::hex(at) + ".db");
+            let ats = full.map(|(draw, ..)| compartment(draw));
+            let dir = fresh("a_file_keeps_its_page_size");
+            let root = dir.join("root");
+            made_store(&dir, &root, &ats);
+            drop(created(&dir, &root, Durability::Full));
+            for (&at, (_, page, ..)) in ats.iter().zip(full) {
                 if page != 512 {
+                    let path = root.join(crate::hex(at) + ".db");
                     plain_file(&path, at, page)
                         .close()
                         .expect("close the plain connection");
                     owner_only_files(&path);
                 }
-                let store = open(&root);
-                let payload = numbered(0, 3_000);
-                let hash = ContentHash::of(&payload);
-                assert_eq!(store.put(at, &payload), Ok(hash), "{page}");
-                assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())), "{page}");
-                assert_eq!(
-                    (store.durability(), pragma(&store, at, "page_size")),
-                    (durability, page),
-                    "the file keeps its pages"
-                );
-                assert_eq!(pragma(&store, at, "wal_autocheckpoint"), 0, "{page}");
-                let state = store.lock();
-                assert_eq!(
-                    state.open[&at].frames(state.threshold),
-                    pass_at,
-                    "a pass at 1,024,000 bytes of {page}-byte pages"
-                );
-                drop(state);
-                let counts = compiled(&store, at);
-                let third = open_file(&path).expect("open a third connection");
-                let count = i64::try_from(pass_at).expect("a count fits i64");
-                let mut log = reading(&third).1;
-                for n in 1.. {
-                    assert!(n < 1_000, "puts reach {count} frames of {page} bytes");
-                    let bytes = numbered(n, if count - log > 600 { 260 << 10 } else { 100 });
-                    assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)), "{page}");
-                    let (busy, frames, mark) = reading(&third);
-                    let ([_, full, ..], _) = counts.taken();
-                    if frames >= count {
-                        assert_eq!(
-                            (full, busy, mark),
-                            (1, 0, frames),
-                            "{durability:?}: the put that leaves {frames} frames of {page} bytes runs one full pass, and it is whole"
-                        );
-                        break;
-                    }
-                    assert_eq!(
-                        (full, mark),
-                        (0, 0),
-                        "{durability:?}: a log of {frames} frames of {page} bytes stands uncopied"
-                    );
-                    log = frames;
+            }
+            let store = open(&root);
+            for (&at, (_, page, count, adopt)) in ats.iter().zip(full) {
+                if adopt {
+                    let connection =
+                        open_file(&store.path(at)).expect("open the caller's connection");
+                    store
+                        .adopt(at, connection)
+                        .expect("adopt the caller's connection");
                 }
-                drop((third, store));
-                dir.finish();
+                admits(&store, at, page, if adopt { 1_000 } else { 0 }, count);
+            }
+            for (&at, (_, page, count, _)) in ats.iter().zip(full) {
+                crosses(&store, at, page, count);
+            }
+            drop(store);
+            dir.finish();
+            let at = compartment(127);
+            let dir = fresh("a_file_keeps_its_page_size_under_nosync");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            drop(created(&dir, &root, Durability::NoSync));
+            let store = open(&root);
+            admits(&store, at, 512, 0, 2_000);
+            crosses(&store, at, 512, 2_000);
+            let path = store.path(at);
+            let length = log_len(&path);
+            store.lock().bound = length;
+            let counts = compiled(&store, at);
+            let bytes = numbered(1_000, 100);
+            assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+            assert_eq!(
+                counts.taken().0[2],
+                1,
+                "under NoSync the put beside a log at the bound runs one truncating pass"
+            );
+            assert!(
+                log_len(&path) < length,
+                "under NoSync the truncating pass leaves a log shorter than the bound of {length} bytes"
+            );
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn the_count_is_1_024_000_bytes_of_the_files_pages_rounded_down() {
+            for (page, count) in [
+                (512, 2_000),
+                (1_024, 1_000),
+                (2_048, 500),
+                (4_096, 250),
+                (8_192, 125),
+                (16_384, 62),
+                (32_768, 31),
+                (65_536, 15),
+            ] {
+                let entry = crate::Compartment {
+                    connection: Connection::open_in_memory().expect("open a connection"),
+                    synced: false,
+                    page,
+                };
+                assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
+                assert!(
+                    32 + count * (page + 24) > crate::write::THRESHOLD * 536,
+                    "a log of {count} frames of {page} bytes is longer than the byte gate"
+                );
             }
         }
 

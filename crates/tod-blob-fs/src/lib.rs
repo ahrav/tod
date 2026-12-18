@@ -156,8 +156,9 @@
 //! an attached database directly after the transaction check, and then clear the main file's
 //! chunk size and set `mmap_size` to 0 on each connection they check, before the first check whose refusal
 //! turns the close checkpoint back on, so the file's length is its page count times its page size after a
-//! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower limit in whole
-//! pages of the file's page size, 2^31 - 1 at the store's 512-byte pages and at 1,024-byte pages, or to an
+//! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower of the byte limit
+//! in whole pages of the file's page size and one page under the page limit, 2^31 - 1 at the store's 512-byte
+//! pages and at 1,024-byte pages, or to an
 //! adopted connection's own limit where that is lower, and read the engine's answer; an answer under the
 //! cap, or none, is `Unsupported`. They then read `max_page_count` back, which the engine raises to the
 //! file's committed page count, and refuse as `Length` a count past the same bound. A put that would grow
@@ -277,8 +278,8 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
-    /// The log's frame count at which a put's commit runs a `FULL` pass on a file of 1,024-byte pages; a file
-    /// of other pages runs it at the same bytes counted in its own pages, as [`Compartment::frames`] gives.
+    /// The count in frames of 1,024-byte pages from which the reading behind a put's commit runs a `FULL` pass; a
+    /// file of other pages counts the same bytes in its own pages, as [`Compartment::pass_at`] gives.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
@@ -289,7 +290,8 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
-    /// The file's page size, which admission reads ahead of the page cap.
+    /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
+    /// of 512 bytes.
     page: u64,
 }
 
