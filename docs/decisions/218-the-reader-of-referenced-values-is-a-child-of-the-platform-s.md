@@ -45,7 +45,12 @@ The facts that LS-10 leaves open:
   the read begins and against other accounts that cannot write the checked directories; a process of the run's
   user that changes the home while a child runs stands outside it. The reader also refuses a client's path or a
   home that is not absolute with `Fault::Start`, and the entry
-  makes the client's path absolute against its caller's working directory before its first write.
+  makes the client's path absolute against its caller's working directory before its first write. Ahead of each
+  start of a child the reader resolves both paths in its own process: it canonicalizes the client's path and the
+  home, checks the resolved home for the two entries, and gives the child the resolved program and the resolved
+  home as `HOME` and as its working directory. So a link on either path, such as one through `/proc/self`, names
+  in the child what it named in the reader. A path that does not resolve reads `Fault::Start`, a failed lookup of
+  the home's own name among them, and a home whose own name is a link still reads `Fault::Home`.
 - The deadline and the wait are parameters of the reader. The entry's constant `tod::serve::READ_DEADLINE` is 5
   seconds, which `main` passes from PR8 on. The wait, `tod_reference_reader::Wait`, is given the end of the
   child's output and the deadline and says whether the output ended in time; `Box::new(Ended::within)` waits on the

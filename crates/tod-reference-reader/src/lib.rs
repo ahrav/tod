@@ -157,11 +157,16 @@ impl Reader {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
         }
-        if steered(&self.home) {
+        let resolved = (fs::canonicalize(&self.client), fs::canonicalize(&self.home));
+        if self.home.is_symlink() || resolved.1.as_ref().is_ok_and(|home| steered(home)) {
             return Err(Fault::Home);
         }
+        let (Ok(client), Ok(home)) = resolved else {
+            return Err(Fault::Start);
+        };
         let begun = Instant::now();
-        let mut child = self.command(reference).spawn().map_err(|_| Fault::Start)?;
+        let spawned = self.command(&client, &home, reference).spawn();
+        let mut child = spawned.map_err(|_| Fault::Start)?;
         let stdout = child.stdout.take();
         let child = Held(Arc::new(Mutex::new(child)));
         let stdout = stdout.ok_or(Fault::Start)?;
@@ -169,16 +174,13 @@ impl Reader {
         answer(&output, kind)
     }
 
-    fn command(&self, reference: &str) -> Command {
-        let mut command = Command::new(&self.client);
+    fn command(&self, client: &Path, home: &Path, reference: &str) -> Command {
+        let mut command = Command::new(client);
         command
             .args(ARGUMENTS)
             .args([self.region.as_str(), "--name", reference]);
-        command
-            .env_clear()
-            .envs(ENVIRONMENT)
-            .env("HOME", &self.home);
-        command.current_dir(&self.home);
+        command.env_clear().envs(ENVIRONMENT).env("HOME", home);
+        command.current_dir(home);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

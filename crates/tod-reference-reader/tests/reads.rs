@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::panic::{self, AssertUnwindSafe};
@@ -716,6 +717,37 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         "value"
     );
     assert!(marker.exists(), "the control's child started");
+}
+
+#[test]
+fn a_client_and_a_home_named_through_a_link_reach_the_child_resolved() {
+    let scratch = Scratch::new("linked");
+    let report = "printf '%s\\n' \"$0\" \"$HOME\" > \"{root}/named\"\npwd -P >> \"{root}/named\"\n";
+    scratch.client("client", &[report, PRINT].concat());
+    let held = File::open(&scratch.root).expect("the scratch directory");
+    let through = PathBuf::from(format!("/proc/self/fd/{}", held.as_raw_fd()));
+    assert!(
+        through.is_symlink() && !through.join("home").is_symlink(),
+        "the control: both paths pass a link, and the home's own name is a directory"
+    );
+    let reader = guarded(&through.join("client"), &through.join("home"));
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, "value"));
+    let value = reader.read("tls-key", Kind::Sealed);
+    assert_eq!(
+        value.as_ref().map(|value| value.as_str()),
+        Ok("value"),
+        "the child runs the client that the link named in the reader's process"
+    );
+    written(writer);
+    let root = fs::canonicalize(&scratch.root).expect("the scratch directory");
+    let (client, home) = (root.join("client"), root.join("home"));
+    let named = fs::read_to_string(scratch.path("named")).expect("the stand-in's names");
+    let named: Vec<&Path> = named.lines().map(Path::new).collect();
+    assert_eq!(
+        named,
+        [client.as_path(), home.as_path(), home.as_path()],
+        "the child's program, its HOME and its directory are the resolved paths"
+    );
 }
 
 #[test]
