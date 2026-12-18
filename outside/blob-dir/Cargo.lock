@@ -33,6 +33,7 @@ version = "0.1.0"
 dependencies = [
  "tod-blob-fs",
  "tod-core",
+ "tod-kernel",
 ]
 
 [[package]]
@@ -268,6 +269,13 @@ dependencies = [
  "blake3",
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "tod-kernel"
+version = "0.1.0"
+dependencies = [
+ "tod-core",
 ]
 
 [[package]]
