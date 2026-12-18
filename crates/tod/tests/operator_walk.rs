@@ -17,15 +17,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use tod::serve::Host;
 use tod::serve::health::{Reason, Status};
-use tod::serve::layout::Layout;
+use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Faults, IDLE, LIMITS, Stepped, Stepper, Wait, Woke};
 use tod::serve::setup::STALE_AFTER_MS;
 use tod::serve::wire::{self, Fixed};
@@ -38,6 +38,7 @@ use tod_core::records::{
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
 use tod_host_os::{OsClock, OsEntropy};
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, Kernel, KernelError, PassKind, Worker};
 
 use support::{Case, Log};
@@ -603,6 +604,8 @@ const WAIT_MS: u64 = 2_000;
 
 struct ParkingPeer {
     runs: Arc<AtomicUsize>,
+    wait_ms: u64,
+    waited: Arc<Mutex<Option<CorrelationId>>>,
 }
 
 impl ScriptedPeer for ParkingPeer {
@@ -616,13 +619,15 @@ impl ScriptedPeer for ParkingPeer {
         let step = if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {
             let now = tod::load::host_clock()();
             let id = CorrelationId::mint(now, 1).expect("an id inside the range");
-            let deadline = Timestamp::from_millis(now.as_millis() + WAIT_MS);
+            *self.waited.lock().expect("the wait's id") = Some(id);
+            let deadline = Timestamp::from_millis(now.as_millis() + self.wait_ms);
             let wait =
                 WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask);
             let handled = context.pending_events.clone();
             Step::new(handled, vec![wait], Vec::new(), StepEnd::Park)
         } else {
-            Step::new(Vec::new(), Vec::new(), Vec::new(), StepEnd::Finish)
+            let handled = context.pending_events.clone();
+            Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish)
         };
         PeerMove::Ask(RunRequest::CommitStep(step))
     }
@@ -633,15 +638,21 @@ struct Parked {
     runner: Arc<InMemoryRunner>,
     runs: Arc<AtomicUsize>,
     at: Instant,
+    waited: CorrelationId,
 }
 
-fn parked(case: &Case) -> Parked {
+fn parked(case: &Case, wait_ms: u64) -> Parked {
     let (layout, data) = (case.layout(), case.layout().data().to_path_buf());
     let (runner, runs) = (InMemoryRunner::default(), Arc::new(AtomicUsize::new(0)));
-    let counted = Arc::clone(&runs);
+    let waited = Arc::new(Mutex::new(None));
+    let (counted, named) = (Arc::clone(&runs), Arc::clone(&waited));
     runner.on_submit(Box::new(move |_| {
-        let runs = Arc::clone(&counted);
-        Box::new(ParkingPeer { runs })
+        let (runs, waited) = (Arc::clone(&counted), Arc::clone(&named));
+        Box::new(ParkingPeer {
+            runs,
+            wait_ms,
+            waited,
+        })
     }));
     let runner = Arc::new(runner);
     let mut service = Service::with_peer(case.root(), Arc::clone(&runner));
@@ -657,12 +668,33 @@ fn parked(case: &Case) -> Parked {
     assert_eq!(tasks[0].state, TaskState::Waiting);
     note("beside the service the word ends at status 3");
     held(&data, &["status", DATA]);
+    let waited = waited.lock().expect("the wait's id").expect("a wait");
     Parked {
         service,
         runner,
         runs,
         at,
+        waited,
     }
+}
+
+fn ran_again(service: &mut Service, at: Instant) -> Duration {
+    let limit = Duration::from_millis(LEASE_TERM_MS + 10_000);
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let steps = service.wake();
+        if ended(&steps, EndCause::Finished) == 1 {
+            return at.elapsed();
+        }
+        assert!(at.elapsed() < limit, "no run within {limit:?} of the park");
+    }
+}
+
+fn complete(layout: &Layout, id: CorrelationId) {
+    let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("the case's spool handle");
+    let arrival = support::arrival("done-1").with_correlation_id(id);
+    let appended = spool.append(&support::source(), &arrival);
+    appended.expect("the append returns");
 }
 
 #[test]
@@ -671,7 +703,7 @@ fn a_task_that_waits_is_shown_by_no_word_and_finishes_behind_its_wait_s_deadline
     let data = case.layout().data().to_path_buf();
     let Parked {
         mut service, runs, ..
-    } = parked(&case);
+    } = parked(&case, WAIT_MS);
 
     note("the case sleeps past the wait's deadline");
     std::thread::sleep(Duration::from_millis(WAIT_MS + 500));
@@ -695,7 +727,8 @@ fn a_task_that_waits_across_a_restart_runs_again_behind_the_stopped_worker_s_lea
         runner,
         runs,
         at,
-    } = parked(&case);
+        ..
+    } = parked(&case, WAIT_MS);
 
     note(
         "the service stops at the end of its wait; on the stopped root status lists no waiting task",
@@ -717,15 +750,7 @@ fn a_task_that_waits_across_a_restart_runs_again_behind_the_stopped_worker_s_lea
     assert_eq!(tasks[0].state, TaskState::Pending);
 
     note("the wait answers again each second until the task has run again");
-    let limit = Duration::from_millis(LEASE_TERM_MS + 10_000);
-    let finished = loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let steps = service.wake();
-        if ended(&steps, EndCause::Finished) == 1 {
-            break at.elapsed();
-        }
-        assert!(at.elapsed() < limit, "no run within {limit:?} of the park");
-    };
+    let finished = ran_again(&mut service, at);
     println!(
         "restart: finished_behind_the_park_ms={}",
         finished.as_millis()
@@ -738,6 +763,87 @@ fn a_task_that_waits_across_a_restart_runs_again_behind_the_stopped_worker_s_lea
     let (_, tasks) = rows(&data);
     assert_eq!(tasks[0].state, TaskState::Done);
     assert_eq!(runs.load(Ordering::SeqCst), 2);
+    assert_eq!(service.stop(), 0);
+    case.finish();
+}
+
+const LONG_WAIT_MS: u64 = 120_000;
+
+fn completed(data: &Path, runs: &AtomicUsize) {
+    let (events, tasks) = rows(data);
+    assert_eq!((events.len(), tasks.len()), (2, 1));
+    assert!(
+        events
+            .iter()
+            .all(|event| event.status == EventStatus::Handled),
+        "{events:?}"
+    );
+    assert_eq!(tasks[0].state, TaskState::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_completion_runs_the_task_that_waits_in_the_pass_that_takes_it_in() {
+    let case = Case::new("walk-completion");
+    let (layout, data) = (case.layout(), case.layout().data().to_path_buf());
+    let Parked {
+        mut service,
+        runs,
+        at,
+        waited,
+        ..
+    } = parked(&case, LONG_WAIT_MS);
+
+    note("an arrival with the wait's correlation id; the service that parked the task takes it in");
+    complete(&layout, waited);
+    let steps = service.wake();
+    assert_eq!(ended(&steps, EndCause::Finished), 1, "{steps:?}");
+    println!(
+        "completion: finished_behind_the_park_ms={}",
+        at.elapsed().as_millis()
+    );
+    completed(&data, &runs);
+    assert_eq!(service.stop(), 0);
+    case.finish();
+}
+
+#[test]
+fn a_completion_behind_a_restart_runs_the_task_behind_the_stopped_worker_s_lease() {
+    let case = Case::new("walk-completion-restart");
+    let (layout, data) = (case.layout(), case.layout().data().to_path_buf());
+    let Parked {
+        service,
+        runner,
+        runs,
+        at,
+        waited,
+    } = parked(&case, LONG_WAIT_MS);
+
+    note("the service stops at the end of its wait and a service starts again");
+    assert_eq!(service.stop(), 0);
+    let mut service = Service::with_peer(case.root(), runner);
+
+    note(
+        "an arrival with the wait's correlation id; the new worker settles the wait and claims nothing",
+    );
+    complete(&layout, waited);
+    let steps = service.wake();
+    assert_eq!(ended(&steps, EndCause::Finished), 0, "{steps:?}");
+    let (_, tasks) = rows(&data);
+    assert_eq!(tasks[0].state, TaskState::Pending);
+
+    note("the wait answers again each second until the task has run again");
+    let finished = ran_again(&mut service, at);
+    println!(
+        "restart: completion finished_behind_the_park_ms={}",
+        finished.as_millis()
+    );
+    let term = Duration::from_millis(LEASE_TERM_MS);
+    assert!(
+        finished + Duration::from_secs(2) >= term,
+        "the task ran again {finished:?} behind its park, ahead of the stopped worker's lease"
+    );
+    completed(&data, &runs);
     assert_eq!(service.stop(), 0);
     case.finish();
 }
