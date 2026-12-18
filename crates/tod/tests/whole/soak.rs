@@ -43,6 +43,7 @@ const ROOT_DIR: &str = "TOD_WHOLE_SOAK_ROOT";
 const SLOW_MS: &str = "TOD_WHOLE_SOAK_SLOW_MS";
 const SETTLE_MS: &str = "TOD_WHOLE_SOAK_SETTLE_MS";
 const RESPAWN_MS: &str = "TOD_WHOLE_SOAK_RESPAWN_MS";
+const UNREAD: &str = "TOD_WHOLE_SOAK_UNREAD";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
 const SLOW: &str = "soak-slow.log";
@@ -521,6 +522,7 @@ pub fn soak() {
     let paused = number(PAUSED_MS).map(|millis| Duration::from_millis(millis as u64));
     let settle = number(SETTLE_MS).map(|millis| Duration::from_millis(millis as u64));
     let respawn = millis(RESPAWN_MS, 0);
+    let unread = number(UNREAD).is_some();
     let (appended, finished) = (root.join(APPENDED), root.join(FINISHED));
     let kinds = std::env::var(STOPS).unwrap_or_else(|_| "drain,kill".to_owned());
     let kinds: Vec<&str> = kinds.split(',').collect();
@@ -572,7 +574,9 @@ pub fn soak() {
                 began.elapsed().as_millis(),
                 unix_ms()
             );
-            observe(&root, &label);
+            if last || !unread {
+                observe(&root, &label);
+            }
             if last && ended.contains("code=Some(0)") {
                 break;
             }
