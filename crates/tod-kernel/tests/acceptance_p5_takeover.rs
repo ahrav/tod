@@ -5975,7 +5975,9 @@ mod acceptance {
             world.sandbox = Some(sent.clone());
             let (first, failed, _) = parked_call(&world, "failed", &input, true);
             world.at(START + 1);
-            let (_, served, _) = parked_call(&world, "served", &input, true);
+            let mut own = input.clone();
+            own.input.push(1);
+            let (_, served, _) = parked_call(&world, "served", &own, true);
             assert!(world.rig.wait(failed).deadline < world.rig.wait(served).deadline);
             let submits = world.submitted();
             let instance_of = |job: CorrelationId| {
@@ -5993,7 +5995,7 @@ mod acceptance {
             );
             assert_eq!(
                 sent.sent(),
-                [(instance_of(served), served, input.input.clone())],
+                [(instance_of(served), served, own.input.clone())],
                 "the walk goes on past the call whose serve failed and serves the next"
             );
             assert_eq!(

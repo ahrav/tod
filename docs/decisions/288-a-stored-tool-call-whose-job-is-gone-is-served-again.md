@@ -154,8 +154,9 @@ take-ins of the walk that reaches it; a repeat costs one submit. A call that the
 once a walk, by each worker, until its deadline.
 
 **What a run and a caller see.** A run that wakes beside a call the waking pass served again reads the call's wait
-`Open` and its job as the second read of the jobs probed it: `Live` where the sandbox took the repeat, and `Gone` or
-`Unknown` in the states of limits 1 and 2. Behind `Live` it parks and is woken by the result. A run that wakes beside a cancelled
+`Open` and its job as the second read of the jobs probed it: `Live` where the sandbox took the repeat and that
+probe reached it, `Unknown` where the probe did not reach the sandbox (limit 1), and `Gone` where the sandbox took
+nothing (limit 2). Behind `Live` it parks and is woken by the result. A run that wakes beside a cancelled
 call reads the wait `Cancelled` and decides: the landed rule lets it make the call again as a new call. A parked
 task whose call the walk cancelled becomes `Pending` and is run again. `Worker::pass`, `WorkerPass`, `PassKind`,
 `EndCause` and `TakeIn` keep their variants and fields. A run's own second call stays what it is: a run that makes
