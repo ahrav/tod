@@ -1289,6 +1289,8 @@ mod dr_7_kill_after_accept_one_write {
     fn a_holder_that_prints_a_line_without_a_write_reads_invalid() {
         let case = Case::new("drill-kill-silent");
         let rows = [
+            ("", false),
+            ("printf accepted", false),
             ("echo accepted.", false),
             ("echo Accepted", false),
             ("echo accepted", true),
