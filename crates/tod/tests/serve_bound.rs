@@ -2361,14 +2361,28 @@ fn an_idle_pass_behind_tasks_at_the_bound_takes_five_point_reads_a_task_of_its_p
         4 * page
     );
     let (full, short) = ([322, 4, 128, 1], [130, 4, 64, 1]);
-    assert_eq!(empty, [[2, 4, 0, 1]; 2]);
-    assert_eq!(one, [full, short, full, short]);
-    assert_eq!(parked, [short; 4]);
+    assert_eq!(empty, [with_walk([2, 4, 0, 1]), [2, 4, 0, 1]]);
+    assert_eq!(one, [with_walk(full), short, full, short]);
+    assert_eq!(parked, [with_walk(short), short, short, short]);
     let noted = [322, 3, 128, 65];
     let again = [322, 3, 128, 1];
-    let walk = [full, noted, noted, noted, short, again, again, again, full];
+    let walk = [
+        with_walk(full),
+        noted,
+        noted,
+        noted,
+        short,
+        again,
+        with_walk(again),
+        again,
+        full,
+    ];
     assert_eq!(four[..9], walk);
     assert_eq!(four[9], [130, 3, 64, 1]);
+}
+
+fn with_walk([points, listings, rows, commits]: [usize; 4]) -> [usize; 4] {
+    [points + 1, listings + 1, rows, commits]
 }
 
 /// Eight marked tasks arrive inside each of the first `RESTART_BOUND` waits, and one unmarked task inside each
