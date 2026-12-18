@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 pub const MODIFY: u32 = 0x2;
+pub const ATTRIB: u32 = 0x4;
 pub const CLOSE_WRITE: u32 = 0x8;
 pub const CLOSE_NOWRITE: u32 = 0x10;
 pub const OPEN: u32 = 0x20;
@@ -17,6 +18,7 @@ pub const MOVED_TO: u32 = 0x80;
 pub const CREATE: u32 = 0x100;
 pub const DELETE: u32 = 0x200;
 pub const NAMES: u32 = MOVED_FROM | MOVED_TO | CREATE | DELETE;
+pub const ALL_EVENTS: u32 = 0xfff;
 
 /// `Event` holds the watched path, the event's mask, and the child name for directory-entry events.
 pub type Event = (PathBuf, u32, String);
@@ -55,8 +57,55 @@ const QUEUE_FLAGS: std::ffi::c_int = match std::env::consts::ARCH.as_bytes() {
     _ => 0o4000 | 0o2_000_000,
 };
 
-/// `during` watches `paths` for `mask` on a non-blocking, close-on-exec queue, runs `run`, and returns the
-/// events it reads after `run` returns until the first `WouldBlock`.
+#[cfg(target_os = "linux")]
+pub struct Queue {
+    file: std::fs::File,
+    watched: Vec<std::ffi::c_int>,
+    paths: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Queue {
+    pub fn new(paths: Vec<PathBuf>, mask: u32) -> Self {
+        use std::ffi::CString;
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        // SAFETY: `inotify_init1` takes one integer and returns a new descriptor or -1.
+        let queue = unsafe { inotify_init1(QUEUE_FLAGS) };
+        assert!(queue >= 0, "an inotify instance");
+        // SAFETY: `queue` is an open descriptor created above, and `file` is its only owner.
+        let file = unsafe { File::from_raw_fd(queue) };
+        let watch = |path: &Path| {
+            let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
+            // SAFETY: `name` is a NUL-terminated string that outlives the call.
+            let watched = unsafe { inotify_add_watch(queue, name.as_ptr(), mask) };
+            assert!(watched >= 0, "a watch on {}", path.display());
+            watched
+        };
+        let watched = paths.iter().map(|path| watch(path)).collect();
+        Self {
+            file,
+            watched,
+            paths,
+        }
+    }
+
+    pub fn drain(&mut self) -> Vec<Event> {
+        use std::io::{ErrorKind, Read};
+        let (mut seen, mut bytes) = (Vec::new(), [0_u8; 4096]);
+        loop {
+            match self.file.read(&mut bytes) {
+                Ok(0) => panic!("the queue reads an empty batch"),
+                Ok(read) => decode(&bytes[..read], &self.watched, &self.paths, &mut seen),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return seen,
+                Err(error) => panic!("the queue reads: {error}"),
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn during<T>(
     _: &Path,
@@ -64,35 +113,8 @@ pub fn during<T>(
     mask: u32,
     run: impl FnOnce() -> T,
 ) -> (T, Vec<Event>) {
-    use std::ffi::{CString, c_int};
-    use std::fs::File;
-    use std::io::{ErrorKind, Read};
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    // SAFETY: `inotify_init1` takes one integer and returns a new descriptor or -1.
-    let queue = unsafe { inotify_init1(QUEUE_FLAGS) };
-    assert!(queue >= 0, "an inotify instance");
-    // SAFETY: `queue` is an open descriptor created above, and `file` is its only owner.
-    let mut file = unsafe { File::from_raw_fd(queue) };
-    let watch = |path: &Path| {
-        let name = CString::new(path.as_os_str().as_bytes()).expect("a path");
-        // SAFETY: `name` is a NUL-terminated string that outlives the call.
-        let watched = unsafe { inotify_add_watch(queue, name.as_ptr(), mask) };
-        assert!(watched >= 0, "a watch on {}", path.display());
-        watched
-    };
-    let watched: Vec<c_int> = paths.iter().map(|path| watch(path)).collect();
-    let out = run();
-    let (mut seen, mut bytes) = (Vec::new(), [0_u8; 4096]);
-    loop {
-        match file.read(&mut bytes) {
-            Ok(0) => panic!("the queue reads an empty batch"),
-            Ok(read) => decode(&bytes[..read], &watched, paths, &mut seen),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return (out, seen),
-            Err(error) => panic!("the queue reads: {error}"),
-        }
-    }
+    let mut queue = Queue::new(paths.to_vec(), mask);
+    (run(), queue.drain())
 }
 
 /// `decode` appends to `seen` the events of one read of the queue, each with the path of its watch, and fails on

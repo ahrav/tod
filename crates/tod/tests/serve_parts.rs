@@ -1001,14 +1001,34 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
     }
 
-    #[test]
-    fn a_data_that_links_to_a_directory_is_refused_and_its_target_never_opens() {
+    fn linked_data() -> (Case, PathBuf) {
         let case = Case::new("setup-data-link");
         make_tod(&case);
         let target = case.dir().join("target");
         fs::create_dir(&target).expect("a directory outside var/tod");
         symlink(&target, case.data()).expect("a link at data");
+        (case, target)
+    }
+
+    #[test]
+    fn a_data_that_links_to_a_directory_is_refused_with_the_listing_unchanged() {
+        let (case, target) = linked_data();
         let listed = listing(&case.tod());
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Stores));
+        assert_eq!(
+            listing(&case.tod()),
+            listed,
+            "the set-up builds nothing beside the link"
+        );
+        let data = case.data();
+        case.finish(&[data], &[target]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_data_that_links_to_a_directory_is_refused_and_its_target_never_opens() {
+        let (case, target) = linked_data();
         let (tod, end) = ([case.tod()], case.dir().join("watch-end"));
         let ((refused, used), named) = watch::during(&end, &tod, watch::NAMES, || {
             uses(&case, std::slice::from_ref(&target), || {
@@ -1016,11 +1036,6 @@ mod sv_05_setup_acts_by_what_it_finds {
             })
         });
         assert_eq!(refused, Some(Reason::Stores));
-        assert_eq!(
-            listing(&case.tod()),
-            listed,
-            "the set-up builds nothing beside the link"
-        );
         assert_eq!(
             named,
             Vec::new(),
@@ -1031,9 +1046,6 @@ mod sv_05_setup_acts_by_what_it_finds {
             Vec::new(),
             "the set-up leaves the link's target unopened"
         );
-        if cfg!(not(target_os = "linux")) {
-            eprintln!("no watch on this target: the row holds the reason and the listing alone");
-        }
         let data = case.data();
         case.finish(&[data], &[target]);
     }
@@ -1489,31 +1501,37 @@ mod sv_05_setup_acts_by_what_it_finds {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_set_up_keeps_its_one_open_of_the_staging_directory_through_the_rename_and_the_open() {
-        let case = Case::new("setup-one-lease");
-        let copy = Arc::new(Mutex::new(None));
-        let kept = Arc::clone(&copy);
-        let stops: Stops = Arc::new(move |stop| {
-            if let Stop::Staging(path) = stop {
-                let real = fs::canonicalize(path).expect("the staging directory resolves");
-                // SAFETY: The set-up keeps the lease descriptor open throughout `shared(&real)`.
-                *locked(&kept) = Some(unsafe { shared(&real) });
+        for duplicate_first in [true, false] {
+            let case = Case::new("setup-one-lease");
+            let copy = Arc::new(Mutex::new(None));
+            let kept = Arc::clone(&copy);
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Staging(path) = stop {
+                    let real = fs::canonicalize(path).expect("the staging directory resolves");
+                    // SAFETY: The set-up keeps the lease descriptor open throughout `shared(&real)`.
+                    *locked(&kept) = Some(unsafe { shared(&real) });
+                }
+            });
+            let opened = set_up(&case, &stops);
+            let duplicate = locked(&copy)
+                .take()
+                .expect("a duplicate of the lease's descriptor");
+            let opened =
+                opened.expect("the set-up keeps the lease's open through the rename and the open");
+            let contention = || tod::stores::lock(&case.data()).err();
+            let held = Some(tod::stores::Unlocked::Held);
+            if duplicate_first {
+                drop(duplicate);
+                assert_eq!(contention(), held, "the opened value holds the lease");
+                drop(opened);
+            } else {
+                drop(opened);
+                assert_eq!(contention(), held, "the staging duplicate holds the lease");
+                drop(duplicate);
             }
-        });
-        let opened = set_up(&case, &stops);
-        let duplicate = locked(&copy).take();
-        assert!(duplicate.is_some(), "a duplicate of the lease's descriptor");
-        let opened =
-            opened.expect("the set-up keeps the lease's open through the rename and the open");
-        drop(duplicate);
-        let held = tod::stores::lock(&case.data()).err();
-        assert_eq!(
-            held,
-            Some(tod::stores::Unlocked::Held),
-            "the opened value holds the lease"
-        );
-        drop(opened);
-        drop(tod::stores::lock(&case.data()).expect("the lease once the opened value dropped"));
-        case.finish(&[], &[]);
+            drop(tod::stores::lock(&case.data()).expect("the lease once both references drop"));
+            case.finish(&[], &[]);
+        }
     }
 
     #[test]

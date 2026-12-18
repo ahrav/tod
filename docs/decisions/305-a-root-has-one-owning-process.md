@@ -56,15 +56,17 @@ command, since the lease tells the two apart by nothing. A later ticket under #2
 to the owning process and replaces the held arm; until it lands the line above is what a command on a held root
 prints.
 
-**Held until the last engine connection has closed.** Each lock is owned by what owns the handles: the lease is the
-last field of `Opened`, the service's lock the last field of `Wired`, and in `main` the lease is bound for the whole
-arm of a command, so it drops behind the command's ports. The entry keeps the wired value until it returns, and the
-process ends there. The order rests on the fields' order and on the binding's name: a `let` whose pattern ignores
-the field, or binds it by `_`, releases the lock at the end of that statement, and a reorder of the fields compiles.
-Fields that one pattern binds by value drop in the reverse order of their bindings, so a pattern that binds the
-lock last releases it first; a caller that takes the value apart binds the lock first or drops the handles by name.
-In `main` the running arm binds the lease as `_lease`, which holds it to the end of the arm, and on a failed store
-open `leased` drops the lease before `main` writes its line. Three
+**Normal shutdown.** Rust drops an intact struct's fields in declaration order. `Opened` drops its four handles
+before `lease`; `Wired` drops `opened` before `lock`. A caller that clones a handle keeps `Opened` alive until
+the clone drops. A caller that moves a handle out keeps the lease until the moved handle closes.
+
+The wildcard `_` neither binds nor moves a field. In `let Opened { lease: _, .. } = opened;`, the named `opened`
+still owns its lease after the statement. If the initializer instead produces a temporary `Opened` in that same
+pattern, the temporary drops with its lease at the end of the statement. Fields moved into local bindings in one
+pattern drop in reverse binding order. In `main`, `_lease` is a named binding: it owns the lease for the successful
+match arm, and the command's `ports` drops before the arm releases it. A wildcard there would leave the lease in
+the match scrutinee, which lives through the arm. On a failed store open, `leased` drops the lease before
+`main` writes its line. Three
 groups of cases (a second start, two first starts and a command held inside its run) see from outside that each lock
 stands for its holder's life. The order of the last drops rests on the declaration order and on the rustdoc of both
 values, which states it, and on Linux the case
@@ -74,20 +76,21 @@ service's lock in that order. The loads, the drills and the cases that set a roo
 value before the second set-up, which takes the lease again; one process holds one wired value of a root at a time.
 The cases take their locks in the test process and run one case to a process, as `cargo nextest` runs them; in a
 process that runs cases on threads, a sibling case's child holds a copy of a lock from its fork to its exec.
-At a kill the system closes every descriptor of the process. Linux drops a process's record locks on a file where
-the file's descriptor leaves the process's table, and a lock of this kind at the last release of the open file,
-which for an ending process runs behind the close of all its descriptors (read in the kernel's source at the tag
-`v6.18`: `close_files`, `filp_close` and `filp_flush` for the record locks; `fput_close`, `__fput_deferred` and
-`__fput` for this lock, which an ending task runs as task work; and `exit_files` ahead of `exit_task_work` in
-`do_exit`). So a successor that takes the lease finds no record lock of the dead process on an engine file, and its
-first connection rebuilds the engine's index. The lease rests on the system for this order, which holds where the
-ending process drops the last reference to the lease's open file. A
-child that the holder forked and that has not yet reached its exec, or another process that holds a reference to
-that open file for an instant, as a read of the holder's `/proc/<pid>/fdinfo` entry does, can drop the last
-reference ahead of the ending process's close of an engine file, and the lock is then released while a record lock
-of the ending process stands. No case can hold the
-order inside a dying process; the cases hold its two halves: a killed holder leaves a lease that the next command
-and the next start take, and a holder that a stop signal holds keeps it.
+
+**Process death.** `SIGKILL` bypasses Rust drop order. Linux releases the process's record locks on an engine file
+when it closes a descriptor for that file. It releases the directory lease on final release of the directory's
+open file description. On the Linux `v6.18` exit path, when the exiting task drops the last reference in
+`close_files`, final release runs as task work after the descriptor table closes (`exit_files` precedes
+`exit_task_work` in `do_exit`). In that case the engine record locks are gone before the successor takes the lease.
+
+Another task can hold the last reference, for example through an inherited descriptor or while reading the
+holder's `/proc/<pid>/fdinfo` entry for the lease. If it releases that reference after the exiting holder
+closes its directory descriptor but before the holder closes an engine
+descriptor, a successor can acquire the lease while an engine record lock still stands. Lease acquisition alone
+therefore cannot guarantee Scope 5's ordering during exit or that the successor's first connection rebuilds the
+index. The kill case waits for the holder's exit before it runs the next command and starts the service. It also
+checks that a command is refused while the holder is stopped by `SIGSTOP`. It does not exercise takeover during
+exit or establish data loss in that interval.
 
 **A stopped root.** On a root whose lease is free each command runs as before, and every landed case of the four
 commands passes unedited, since no case runs a command beside a process that holds this lease. A `pause` that the
@@ -208,8 +211,8 @@ every landed entry keep their bytes.
 - `220-the-sentences-of-decision-71-that-the-command-load-ends.md`: "An operator line takes the path that sentence
   names", the sentence "`main` parses the command line, opens the two stores through `stores::open`, builds `Ports`
   over them with the core's in-memory clock, entropy, intake and destination, calls `operator::run` and converts its
-  `Exit` once". An operator line takes the lease on its root ahead of that open, and on a held root it opens nothing
-  and converts `Exit::Held`.
+  `Exit` once". An operator line opens its root directory to try the lease before opening the stores. On contention
+  it closes the directory descriptor, opens no store and converts `Exit::Held`.
 - `216-the-service-s-entry-is-library-code-of-the-package-tod.md`: "It makes `var` and `var/tod` ahead of the
   `starting` write, since the health file stands in `var/tod`; a root where they cannot be made ends the start at
   status 1 with no file written." Between the making and the `starting` write the start takes the service's lock,
@@ -219,5 +222,8 @@ every landed entry keep their bytes.
 - `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md`: "The name `data` alone decides what a start
   does." The service's lock on `var/tod` decides first; the kind of `data`, read without following a link, decides
   next, so a directory takes the lease, a missing name builds and every other entry ends the set-up with `stores`; and
-  on a standing directory the lease decides whether the start opens it. The build's "a drop of every handle" keeps the lease's descriptor of the staging directory, which the
-  rename carries to `data`, and "Every start then syncs `var/tod` and opens `data`." holds behind the lease.
+  on a standing directory the lease decides whether the start opens the stores. The build's "a drop of every handle"
+  keeps the lease's descriptor of the staging directory, which the rename carries to `data`.
+  Both "every start syncs `var/tod` itself, which holds the entry `data`." and "Every start then syncs `var/tod` and
+  opens `data`." apply to starts that reach `setup::open` with the data lease. That function syncs `var/tod` before
+  it checks and opens the stores. A start refused at either lock returns before that sync.

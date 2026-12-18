@@ -737,6 +737,17 @@ impl Child {
         self.process.id()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_zombie(&mut self) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            if process_state(self.id()) == 'Z' {
+                return self.remaining().map(drop);
+            }
+            std::thread::yield_now();
+        }
+    }
+
     pub fn signal(&mut self, number: i32) -> bool {
         let ended = self.process.try_wait().expect("the child status reads");
         ended.is_none() && signal(self.process.id(), number)
@@ -869,6 +880,13 @@ pub fn fill_within(pipe: std::os::fd::BorrowedFd<'_>, budget: usize) -> usize {
 }
 
 pub const SIGTERM: i32 = 15;
+
+#[cfg(target_os = "linux")]
+pub fn process_state(pid: u32) -> char {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("the child's process state");
+    let (_, fields) = stat.rsplit_once(')').expect("the child's command name");
+    fields.trim_start().chars().next().expect("the state field")
+}
 
 unsafe extern "C" {
     /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by

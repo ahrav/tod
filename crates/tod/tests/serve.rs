@@ -86,11 +86,16 @@ fn child() {
             });
             (dir.clone(), stops)
         }
-        "ready" => {
+        "ready" | "hold published" => {
             let read = layout.clone();
+            let hold = role == "hold published";
             let stepped = std::sync::atomic::AtomicBool::new(false);
             let stops = support::stops(move |stop| match stop {
                 Stop::Written(status) => println!("@written {}", status.word()),
+                Stop::Starting if hold => {
+                    println!("@published");
+                    held();
+                }
                 Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
                     println!("@stepped {}", support::status(&read).0);
                 }
@@ -3891,15 +3896,7 @@ mod the_guard_of_a_test_child {
             .stderr(Stdio::piped());
         let mut child = Child::start(command, "gone");
         child.drained().expect("both pipes end");
-        let stat = format!("/proc/{}/stat", child.id());
-        loop {
-            let read = std::fs::read_to_string(&stat).expect("the state of an unreaped child");
-            let state = read.rsplit_once(')').map(|(_, rest)| rest.trim_start());
-            if state.is_some_and(|state| state.starts_with('Z')) {
-                break;
-            }
-            std::thread::yield_now();
-        }
+        child.wait_for_zombie().expect("an unreaped child");
         assert!(
             !child.signal(0),
             "the guard sends no signal behind the child's end"
@@ -3920,18 +3917,10 @@ mod the_guard_of_a_test_child {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = Child::start(command, "made");
-        let stat = format!("/proc/{}/stat", child.id());
-        let zombie = || {
-            let read = std::fs::read_to_string(&stat).unwrap_or_default();
-            let state = read.rsplit_once(')').map(|(_, rest)| rest.trim_start());
-            state.is_some_and(|state| state.starts_with('Z'))
-        };
+        child.wait_for_zombie().expect("an unreaped child");
         let mut first = true;
         let waited = child.reached(|| {
             if std::mem::take(&mut first) {
-                while !zombie() {
-                    std::thread::yield_now();
-                }
                 return false;
             }
             made.exists()
@@ -3939,6 +3928,20 @@ mod the_guard_of_a_test_child {
         waited.expect("a state that stands behind the child's end");
         drop(child);
         case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waiting_for_a_zombie_obeys_the_child_deadline() {
+        let mut command = shell("read line");
+        command.stdin(Stdio::piped());
+        let mut child = Child::start(command, "reading");
+        child.expire_in(Duration::from_millis(25));
+        let stopped = child
+            .wait_for_zombie()
+            .expect_err("the live child times out");
+        assert!(stopped.why.contains("ran past its deadline"), "{stopped:?}");
+        assert_eq!(stopped.status.signal(), Some(9));
     }
 
     fn shell(script: &str) -> Command {
@@ -4710,18 +4713,18 @@ mod cq_17_a_root_has_one_owning_process {
         assert_eq!(ran.status.code(), Some(0), "{what}: {ran:?}");
     }
 
-    fn watched<T>(case: &Case, beside: &[&Path], run: impl FnOnce() -> T) -> (T, Vec<Event>) {
+    fn queue(case: &Case, beside: &[&Path]) -> watch::Queue {
         let data = case.layout().data().to_path_buf();
         let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
         let mut dirs: Vec<PathBuf> = beside.iter().map(|dir| dir.to_path_buf()).collect();
         dirs.push(data);
         dirs.extend(parts);
-        watch::during(
-            &case.root().join("watch-end"),
-            &dirs,
-            watch::USES | watch::NAMES,
-            run,
-        )
+        watch::Queue::new(dirs, watch::ALL_EVENTS)
+    }
+
+    fn watched<T>(case: &Case, beside: &[&Path], run: impl FnOnce() -> T) -> (T, Vec<Event>) {
+        let mut queue = queue(case, beside);
+        (run(), queue.drain())
     }
 
     fn second_start(case: &Case, file: &Path) -> Ran {
@@ -4782,13 +4785,6 @@ mod cq_17_a_root_has_one_owning_process {
         path
     }
 
-    /// The state letter of the process `pid`, the field behind its name in `/proc/<pid>/stat`.
-    fn state(pid: u32) -> Option<char> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let (_, rest) = stat.rsplit_once(')')?;
-        rest.trim_start().chars().next()
-    }
-
     fn paused(records: &dyn RecordStore) -> bool {
         let row = records.get(&Key::Scope(ScopeId::STORE));
         let row = row.expect("the store's scope row reads");
@@ -4802,8 +4798,27 @@ mod cq_17_a_root_has_one_owning_process {
         let data = case.layout().data().to_path_buf();
         let mut holder = holder(&case, "hold");
         holder.line(OUT, "@waiting");
+        let mut queue = queue(&case, &[]);
+        for part in ["records", "blobs", "spool"] {
+            let path = data.join(part);
+            let mode = std::fs::metadata(&path)
+                .expect("a store directory")
+                .permissions();
+            std::fs::set_permissions(&path, mode).expect("reapply its mode");
+            let mask = watch::ATTRIB | watch::IS_DIR;
+            let mut control = queue.drain();
+            control.sort();
+            assert_eq!(
+                control,
+                [
+                    (data.clone(), mask, part.to_owned()),
+                    (path, mask, String::new())
+                ]
+            );
+        }
         for word in ["status", "pause", "resume", "cancel"] {
-            let (refusal, events) = watched(&case, &[], || command(word, &data));
+            let refusal = command(word, &data);
+            let events = queue.drain();
             refused(&refusal, word);
             assert_eq!(
                 events,
@@ -4812,7 +4827,17 @@ mod cq_17_a_root_has_one_owning_process {
             );
         }
         released(holder);
-        let (control, events) = watched(&case, &[], || command("status", &data));
+        let teardown = queue.drain();
+        assert!(
+            teardown.contains(&(
+                data.clone(),
+                watch::CLOSE_NOWRITE | watch::IS_DIR,
+                String::new()
+            )),
+            "the holder's lease closes: {teardown:?}"
+        );
+        let control = command("status", &data);
+        let events = queue.drain();
         succeeded(&control, "the control");
         let records = data.join("records");
         assert!(
@@ -4859,20 +4884,20 @@ mod cq_17_a_root_has_one_owning_process {
             watch::looked(layout.tod()),
             "the second start's lock of var/tod alone"
         );
+        let scope = support::registered(&support::open_records(&layout, &StoreClock::at(START)));
         let ((), events) = watched(&case, &[layout.tod()], || released(holder));
-        closed_in_order(&events, layout.tod(), layout.data());
+        closed_in_order(&events, layout.tod(), layout.data(), scope);
         case.finish();
     }
 
-    /// A guard: it passes on the base as well.
     #[test]
     fn a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume() {
         let case = Case::new("serve-own-stopped");
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         let data = layout.data().to_path_buf();
-        let mut holder = holder(&case, "hold");
-        holder.line(OUT, "@waiting");
-        released(holder);
+        let mut first = holder(&case, "hold");
+        first.line(OUT, "@waiting");
+        released(first);
         let pause = command("pause", &data);
         succeeded(&pause, "the pause");
         let line = String::from_utf8_lossy(&pause.stdout);
@@ -4883,11 +4908,16 @@ mod cq_17_a_root_has_one_owning_process {
             "{line}"
         );
         support::append(&layout, &["a"]);
-        assert_eq!(start(&case), 0);
+        let mut paused_service = holder(&case, "hold");
+        paused_service.line(OUT, "@waiting");
         let records = support::open_records(&layout, &clock);
         let events = support::events(&records);
+        let delivery = tod_core::records::DeliveryId::new(
+            support::source(),
+            tod_core::records::DeliveryKey::new("a").expect("a delivery key"),
+        );
         assert!(
-            matches!(&events[..], [event] if event.status == EventStatus::Pending && event.task.is_none()),
+            matches!(&events[..], [event] if event.delivery_id == delivery && event.status == EventStatus::Pending && event.task.is_none()),
             "{events:?}"
         );
         assert!(
@@ -4895,6 +4925,7 @@ mod cq_17_a_root_has_one_owning_process {
             "no task under the pause"
         );
         drop(records);
+        released(paused_service);
         succeeded(&command("resume", &data), "the resume");
         assert_eq!(start(&case), 0);
         support::delivered(&layout, &clock, &["a"]);
@@ -4918,10 +4949,14 @@ mod cq_17_a_root_has_one_owning_process {
         let id = stopped.id();
         assert!(stopped.signal(SIGSTOP), "the stop signal is sent");
         stopped
-            .reached_alive(|| state(id) == Some('T'))
+            .reached_alive(|| support::process_state(id) == 'T')
             .unwrap_or_else(|failed| panic!("{} before the holder's stop", failed.why));
         refused(&command("status", &data), "status");
-        assert_eq!(state(id), Some('T'), "the holder is still stopped");
+        assert_eq!(
+            support::process_state(id),
+            'T',
+            "the holder is still stopped"
+        );
         assert!(stopped.signal(SIGCONT), "the signal to go on is sent");
         released(stopped);
         succeeded(&command("status", &data), "behind the holder's end");
@@ -5034,7 +5069,14 @@ mod cq_17_a_root_has_one_owning_process {
         let (tod, end) = ([layout.tod().to_path_buf()], case.root().join("watch-end"));
         let ((beside, events), named) = watch::during(&end, &tod, watch::NAMES, || {
             watched(&case, &[], || {
-                support::spawn("child", "ready", case.root(), &LINE)
+                let mut child = holder(&case, "hold published");
+                child.line(OUT, "@published");
+                let live = support::health(&layout);
+                assert_eq!(live["status"], "starting");
+                assert_eq!(live["pid"], child.id());
+                assert!(live["reason"].is_null(), "{live}");
+                child.close_input();
+                child.ended()
             })
         });
         assert_eq!(beside.status.code(), Some(1), "{beside:?}");
@@ -5119,9 +5161,22 @@ mod cq_17_a_root_has_one_owning_process {
         pause.until("the pause's commit", || paused(&records));
         drop(records);
         refused(&command("status", &data), "status");
-        pause.attach(OUT, reader, filled + support::CAPTURE);
-        let pause_run = pause.ended();
+        let (pause_run, events) = watched(&case, &[], || {
+            pause.attach(OUT, reader, filled + support::CAPTURE);
+            pause.ended()
+        });
         succeeded(&pause_run, "the held pause");
+        let lease = last_close(&events, &data, "");
+        let records = last_close(&events, &data.join("records"), tod_store_sqlite::FILE_NAME);
+        let blob = last_close(
+            &events,
+            &data.join("blobs"),
+            &format!("{}.db", ScopeId::STORE),
+        );
+        assert!(
+            records < lease && blob < lease,
+            "the pause's databases close ahead of its lease: {events:?}"
+        );
         let out = String::from_utf8(pause_run.stdout).expect("UTF-8");
         let line = out.trim_start_matches('\n');
         assert_eq!(
@@ -5242,37 +5297,38 @@ mod cq_17_a_root_has_one_owning_process {
         let wired = support::wired(&case, &StoreClock::at(START));
         let layout = case.layout();
         let (tod, data) = (layout.tod(), layout.data());
+        let scope = support::registered(&*wired.opened.records);
         let ((), events) = watched(&case, &[tod], || drop(wired));
-        closed_in_order(&events, tod, data);
+        closed_in_order(&events, tod, data, scope);
         case.finish();
     }
 
-    /// The final close events for `data` and `tod` mark release of the lease and the service lock, respectively.
-    fn closed_in_order(events: &[Event], tod: &Path, data: &Path) {
+    fn last_close(events: &[Event], dir: &Path, file: &str) -> usize {
         let closes = watch::CLOSE_WRITE | watch::CLOSE_NOWRITE;
-        let own = |dir: &Path| {
-            let close =
-                |(path, mask, name): &Event| path == dir && name.is_empty() && mask & closes != 0;
-            events.iter().rposition(close)
-        };
+        events
+            .iter()
+            .rposition(|(path, mask, name)| path == dir && name == file && mask & closes != 0)
+            .unwrap_or_else(|| panic!("no close for {} in {events:?}", dir.join(file).display()))
+    }
+
+    /// The final close events for `data` and `tod` mark release of the lease and the service lock, respectively.
+    fn closed_in_order(events: &[Event], tod: &Path, data: &Path, scope: ScopeId) {
+        let closes = watch::CLOSE_WRITE | watch::CLOSE_NOWRITE;
+        let lease = last_close(events, data, "");
+        let lock = last_close(events, tod, "");
         let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
-        let named = |dir: PathBuf, file: &str| {
-            let close =
-                |(path, mask, name): &Event| *path == dir && name == file && mask & closes != 0;
-            events.iter().rposition(close)
-        };
         let handles = [
-            named(data.to_path_buf(), "sink.jsonl"),
-            named(data.join("records"), tod_store_sqlite::FILE_NAME),
-            named(data.join("spool"), tod_intake_spool::FILE_NAME),
-            events
-                .iter()
-                .rposition(|(path, mask, _)| parts.contains(path) && mask & closes != 0),
+            last_close(events, data, "sink.jsonl"),
+            last_close(events, &parts[0], tod_store_sqlite::FILE_NAME),
+            last_close(events, &parts[1], &format!("{scope}.db")),
+            last_close(events, &parts[2], tod_intake_spool::FILE_NAME),
         ];
-        let handles: Option<Vec<usize>> = handles.into_iter().collect();
-        let last = handles.and_then(|handles| handles.into_iter().max());
         assert!(
-            matches!((last, own(data), own(tod)), (Some(last), Some(lease), Some(lock)) if last < lease && lease < lock),
+            handles.into_iter().all(|at| at < lease)
+                && lease < lock
+                && !events[lease..]
+                    .iter()
+                    .any(|(path, mask, _)| parts.contains(path) && mask & closes != 0),
             "the sink and the stores close, then the lease, then the service's lock: {events:?}"
         );
     }
