@@ -1,6 +1,10 @@
 //! Tod's file destination: a file that holds one line for each operation id it accepted. The service's sink and
 //! the wired tests use it.
 //!
+//! [`HookedDestination`] wraps the file destination for the drill `kill-after-accept`: it records each `deliver`,
+//! `lookup` and append's sync, and runs the drill's closure after each newly appended line. The service's sink
+//! is the plain [`FileDestination`].
+//!
 //! One held write is one line of ASCII with no space, followed by one line end:
 //!
 //! ```text
@@ -356,9 +360,10 @@ pub type Accepted = Box<dyn Fn(&Operation, &Receipt, &[Call]) + Send + Sync>;
 /// after each accepted write.
 ///
 /// `deliver` runs `accepted` only when it appends its key's line: it records `Synced` after the line's sync
-/// returns, releases the file's exclusive lock and the handle's mutex, and then runs `accepted` once. After
-/// [`HookedDestination::arm`], the next `deliver` that appends answers `OutcomeUnknown` once `accepted` returns,
-/// and its synced line stays in the file.
+/// returns, releases the file's exclusive lock and the handle's mutex, and then runs `accepted` once with the
+/// record through that `Synced`. After [`HookedDestination::arm`], the next `deliver` that appends answers
+/// `OutcomeUnknown` once `accepted` returns, and its synced line stays in the file. The append holds the
+/// record's lock from recording `Synced` through taking the armed answer.
 pub struct HookedDestination {
     plain: FileDestination,
     calls: Mutex<Vec<Call>>,
@@ -407,33 +412,53 @@ impl HookedDestination {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `delivered` records `Synced` after the data sync succeeds and before it releases the file's lock.
-    fn delivered(&self, operation: &Operation, payload: &[u8]) -> Result<Delivery, PortError> {
+    /// `delivered` records `Synced` after the data sync succeeds and before it releases the file's lock. For an
+    /// appended line it also returns the record through that `Synced` and whether the write took the armed
+    /// answer, both read under the record's lock.
+    fn delivered(
+        &self,
+        operation: &Operation,
+        payload: &[u8],
+    ) -> Result<(Delivery, Option<Taken>), PortError> {
         let key = key_prefix(operation);
         let mut handle = self.plain.handle();
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
         let delivered = append_once(file, operation, &key, payload);
+        let mut taken = None;
         if let Ok(Delivery::Appended(_)) = delivered {
-            self.record().push(Call::Synced(operation.id));
+            let mut record = self.record();
+            record.push(Call::Synced(operation.id));
+            let lost = self.armed.swap(false, Ordering::SeqCst);
+            taken = Some(Taken {
+                calls: record.clone(),
+                lost,
+            });
         }
         let released = file.unlock();
         let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
-        settle(&mut handle, released, delivered, appended)
+        let delivery = settle(&mut handle, released, delivered, appended)?;
+        Ok((delivery, taken))
     }
+}
+
+/// What an appending `deliver` read under the record's lock: the record through its `Synced`, and whether it took
+/// the armed answer.
+struct Taken {
+    calls: Vec<Call>,
+    lost: bool,
 }
 
 impl Destination for HookedDestination {
     fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
         self.record().push(Call::Deliver(operation.id));
-        let receipt = match self.delivered(operation, payload)? {
-            Delivery::Held(receipt) => return Ok(receipt),
-            Delivery::Appended(receipt) => receipt,
+        let (receipt, taken) = match self.delivered(operation, payload)? {
+            (Delivery::Appended(receipt), Some(taken)) => (receipt, taken),
+            (Delivery::Held(receipt) | Delivery::Appended(receipt), _) => return Ok(receipt),
         };
-        let calls = self.calls();
-        (self.accepted)(operation, &receipt, &calls);
-        if self.armed.swap(false, Ordering::SeqCst) {
+        (self.accepted)(operation, &receipt, &taken.calls);
+        if taken.lost {
             let detail = "the hooked destination lost the answer of an accepted write";
             return Err(PortError::new(PortErrorKind::OutcomeUnknown, detail));
         }

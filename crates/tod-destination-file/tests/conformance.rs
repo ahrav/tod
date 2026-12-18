@@ -745,14 +745,16 @@ mod conformance {
 /// DR-9: the hooked form under the port's two suites, its closure's count, its record's order, the lock it
 /// leaves free for its closure, and an armed write.
 mod hooked {
-    use std::fs::File;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, PoisonError};
 
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::destination::{Destination, conformance, conformance_shared};
-    use tod_core::records::{Operation, OperationId, Receipt};
+    use tod_core::records::{ContentHash, Operation, OperationId, Receipt};
     use tod_destination_file::{Accepted, Call, FileDestination, HookedDestination};
 
     use crate::{PAYLOADS, Scratch, file, held, lines};
@@ -804,7 +806,9 @@ mod hooked {
         assert_eq!(one.lookup(&first), Ok(None));
         let line_1 = one.deliver(&first, PAYLOADS[0]).expect("deliver answers");
         assert_eq!(ones.load(Ordering::SeqCst), 1, "a new key runs the closure");
-        assert_eq!(one.deliver(&first, PAYLOADS[1]), Ok(line_1.clone()));
+        let mut reworded = first.clone();
+        reworded.payload_hash = ContentHash::of(PAYLOADS[1]);
+        assert_eq!(one.deliver(&reworded, PAYLOADS[1]), Ok(line_1.clone()));
         assert_eq!(two.deliver(&first, PAYLOADS[0]), Ok(line_1));
         let counts = [ones.load(Ordering::SeqCst), twos.load(Ordering::SeqCst)];
         assert_eq!(counts, [1, 0], "a repeat runs no closure on either handle");
@@ -923,5 +927,122 @@ mod hooked {
         assert_eq!(hooked.deliver(&third, PAYLOADS[0]), Ok(line_3), "one write");
         assert_eq!(held(&scratch.file, second.id), [PAYLOADS[0]]);
         scratch.finish();
+    }
+
+    /// When `operation.id == gated`, the hook signals `inside` and blocks until the case sends on `release`.
+    fn gated(
+        path: &Path,
+        gated: OperationId,
+    ) -> (Arc<HookedDestination>, Receiver<()>, Sender<()>) {
+        let (entered, inside) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let accepted: Accepted = Box::new(move |operation, _, _| {
+            if operation.id == gated {
+                entered.send(()).expect("the case waits");
+                let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+                released.recv().expect("the case releases the closure");
+            }
+        });
+        let hooked = HookedDestination::open(path, accepted).expect("the hooked form");
+        (Arc::new(hooked), inside, release)
+    }
+
+    fn kind(
+        answer: Result<Receipt, tod_core::port_error::PortError>,
+    ) -> Result<Receipt, PortErrorKind> {
+        answer.map_err(|error| error.kind())
+    }
+
+    #[test]
+    fn the_armed_answer_goes_to_the_append_made_while_armed_whichever_closure_ends_first() {
+        let scratch = Scratch::new("hooked-armed-order");
+        let (first, second) = (operation("first"), operation("second"));
+        let (hooked, inside, release) = gated(&scratch.file, first.id);
+        hooked.arm();
+        let writer = hooked.clone();
+        let held_open = std::thread::spawn(move || kind(writer.deliver(&first, PAYLOADS[0])));
+        inside.recv().expect("the first closure runs");
+        let line_2 = Receipt::new("line-2").expect("a receipt");
+        let answered = kind(hooked.deliver(&second, PAYLOADS[0]));
+        assert_eq!(
+            answered,
+            Ok(line_2.clone()),
+            "the write after the armed one"
+        );
+        release.send(()).expect("the first closure waits");
+        let lost = held_open.join().expect("the first write answers");
+        assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the armed write");
+        let first = operation("first");
+        let line_1 = Receipt::new("line-1").expect("a receipt");
+        assert_eq!(hooked.lookup(&first), Ok(Some(line_1)));
+        assert_eq!(hooked.lookup(&second), Ok(Some(line_2)));
+        scratch.finish();
+    }
+
+    #[test]
+    fn an_arm_made_while_a_closure_runs_goes_to_the_next_append() {
+        let scratch = Scratch::new("hooked-armed-inside");
+        let (first, second) = (operation("first"), operation("second"));
+        let (hooked, inside, release) = gated(&scratch.file, first.id);
+        let writer = hooked.clone();
+        let held_open = std::thread::spawn(move || kind(writer.deliver(&first, PAYLOADS[0])));
+        inside.recv().expect("the first closure runs");
+        hooked.arm();
+        release.send(()).expect("the first closure waits");
+        let line_1 = Receipt::new("line-1").expect("a receipt");
+        assert_eq!(
+            held_open.join().expect("the first write answers"),
+            Ok(line_1)
+        );
+        let lost = kind(hooked.deliver(&second, PAYLOADS[0]));
+        assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the next append");
+        let line_2 = Receipt::new("line-2").expect("a receipt");
+        assert_eq!(hooked.lookup(&second), Ok(Some(line_2)));
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_fresh_key_over_a_partial_last_line_records_no_sync_and_runs_no_closure() {
+        let scratch = Scratch::new("hooked-torn");
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&scratch.file)
+            .expect("open the case's file");
+        file.write_all(br#"{"key":"ab"#).expect("a partial line");
+        let before = fs::read(&scratch.file).expect("read the case's file");
+        let (hooked, runs) = counted(&scratch.file);
+        let fresh = operation("fresh");
+        let answer = kind(hooked.deliver(&fresh, PAYLOADS[0]));
+        assert_eq!(answer, Err(PortErrorKind::Unavailable));
+        assert_eq!(
+            fs::read(&scratch.file).expect("read the case's file"),
+            before
+        );
+        assert_eq!(hooked.calls(), [Call::Deliver(fresh.id)]);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        scratch.finish();
+    }
+
+    /// `/proc/thread-self/comm` supports locking, exposes the thread name as one line, and reports a successful
+    /// write before `sync_data` fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_through_the_hooked_form_records_no_sync_and_runs_no_closure() {
+        let unsynced = Path::new("/proc/thread-self/comm");
+        let name = fs::read(unsynced).expect("read the thread's name");
+        let (hooked, runs) = counted(unsynced);
+        let unsynced_write = crate::operation("unsynced", PAYLOADS[0]);
+        let answer = kind(hooked.deliver(&unsynced_write, PAYLOADS[0]));
+        let changed = fs::read(unsynced).expect("read the thread's name") != name;
+        let mut comm = OpenOptions::new()
+            .write(true)
+            .open(unsynced)
+            .expect("the case needs this host to open /proc/thread-self/comm for writing");
+        comm.write_all(&name).expect("put the thread's name back");
+        assert!(changed, "the file accepted the line's bytes");
+        assert_eq!(answer, Err(PortErrorKind::OutcomeUnknown));
+        assert_eq!(hooked.calls(), [Call::Deliver(unsynced_write.id)]);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 }
