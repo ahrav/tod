@@ -3176,6 +3176,37 @@ mod directory_sync {
         dir.finish();
     }
 
+    #[test]
+    fn the_root_fault_names_a_failed_open_of_the_root_and_a_root_that_opened_has_none() {
+        let at = compartment(152);
+        let dir = fresh("root-fault");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        drop(created(&dir, &root, Durability::Full));
+        assert_eq!(
+            open(&root).root_fault(),
+            None,
+            "a root whose handle opened has no fault"
+        );
+        let denied: OpenDir<'_> = &|_: &Path| Err(Error::from_raw_os_error(13));
+        let store = FsBlobStore::enter(&root, denied).expect("open records the failed open");
+        let fault = store
+            .root_fault()
+            .expect("the failed open of the root is the root's fault");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (ROOT_SYNC, ErrorClass::Io, 13),
+            "the root's fault names the step, the class and the system's code"
+        );
+        assert_eq!(
+            store.fault(),
+            None,
+            "no put ran, so the handle has no fault"
+        );
+        drop(store);
+        dir.finish();
+    }
+
     /// SYNC-5: the first put syncs the very handle that `open`'s function returned: a socket returned there
     /// answers the socket's error at "sync the root".
     #[test]
@@ -7022,6 +7053,100 @@ mod first_use {
                 "a locked step releases the cached pages"
             );
             sibling
+                .execute_batch("COMMIT")
+                .expect("the sibling ends its read");
+            drop((log, store, sibling, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn a_pass_that_a_shared_cache_locks_behind_the_second_write_releases_the_cached_pages() {
+            const LOCKED: &str = "empty the compartment's log failed: busy error, code 6";
+            let peer = peer("a_pass_that_a_shared_cache_locks", 151, Durability::Full);
+            let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_SHARED_CACHE;
+            let store = open(&peer.root);
+            let mut connection = Connection::open_with_flags(&peer.path, flags)
+                .expect("open the handle's connection");
+            no_wait(&mut connection);
+            let sibling = Connection::open_with_flags(&peer.path, flags)
+                .expect("open a sibling on the cache");
+            let sibling = Arc::new(Mutex::new(sibling));
+            let armed = Arc::new(AtomicBool::new(false));
+            let (reader, due) = (Arc::clone(&sibling), Arc::clone(&armed));
+            connection
+                .rollback_hook(Some(move || {
+                    if due.swap(false, Ordering::SeqCst) {
+                        let reader = reader.lock().expect("take the sibling");
+                        drop(reader.execute_batch("BEGIN; SELECT count(*) FROM meta;"));
+                    }
+                }))
+                .expect("install the rollback hook");
+            store
+                .adopt(peer.at, connection)
+                .expect("adopt the connection");
+            let hash = ContentHash::of(B);
+            assert_eq!(
+                store.get(peer.at, &hash),
+                Ok(Some(B.to_vec())),
+                "a get warms the cache"
+            );
+            let name = sidecar(&peer.path, "-wal");
+            let bytes = saved(&name);
+            let at = bytes
+                .get(peer.cut..)
+                .expect("the log reaches the cut")
+                .windows(B.len())
+                .position(|window| window == B)
+                .expect("B's frame holds B")
+                + peer.cut;
+            let log = OpenOptions::new()
+                .write(true)
+                .open(&name)
+                .expect("open the log");
+            log.write_all_at(
+                b"the peer's payload X",
+                u64::try_from(at).expect("an offset fits u64"),
+            )
+            .expect("change B's bytes in its frame");
+            let changed = saved(&name);
+            assert_eq!(
+                store.get(peer.at, &hash),
+                Ok(Some(B.to_vec())),
+                "the cache answers B beside the changed frame"
+            );
+            armed.store(true, Ordering::SeqCst);
+            let error = store
+                .put(peer.at, B)
+                .expect_err("the sibling's transaction locks the pass");
+            assert!(
+                !armed.load(Ordering::SeqCst),
+                "the second write's ROLLBACK ran the hook"
+            );
+            assert!(
+                !sibling.lock().expect("take the sibling").is_autocommit(),
+                "the sibling reads inside its transaction from the second write's ROLLBACK on"
+            );
+            assert_eq!(
+                (error.kind(), error.detail()),
+                (PortErrorKind::Unavailable, LOCKED),
+                "the pass answers the shared cache's lock as busy"
+            );
+            assert_eq!(store.fault(), None, "a locked pass quarantines nothing");
+            assert_eq!(saved(&name), changed, "the locked pass copies no frame");
+            let read = store.get(peer.at, &hash).expect_err(
+                "behind the locked pass the handle reads B's frame as the log holds it",
+            );
+            assert_eq!(
+                (read.kind(), read.detail()),
+                (
+                    PortErrorKind::Refused,
+                    "the stored bytes do not match their hash"
+                ),
+                "a locked pass releases the cached pages"
+            );
+            sibling
+                .lock()
+                .expect("take the sibling")
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
             drop((log, store, sibling, peer.connection));
