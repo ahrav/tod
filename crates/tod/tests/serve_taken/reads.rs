@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use tod::serve::Tls;
 use tod::serve::health::{Reason, Status};
+use tod::serve::layout::Layout;
 use tod::serve::run::{self, Faults, Stepped, Stepper, Wait};
 use tod::serve::stop::Stop;
 use tod::serve::wire;
@@ -27,7 +28,10 @@ use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
 
 use super::support::{self, Case, START, StoreClock};
-use super::{TERM, health_line, made, numbers, restarted, spool_dir, unavailable};
+use super::{
+    NAMESPACE, Process, Stdio, TERM, TEST, TOKEN, alerts, fill_volume_but, found, health_line,
+    kill, made, namespaces, numbers, restarted, spool_dir, unavailable,
+};
 
 /// `chain` filters `HELPERS`, so each chain names the kernel's verbs and their callers.
 const HELPERS: [&str; 17] = [
@@ -362,8 +366,8 @@ fn served(case: &Case, clock: &StoreClock, tls: Tls, wait: Wait, traced: bool) -
     }
 }
 
-fn send_all(case: &Case, prefix: &str, count: usize, subjects: u128, len: usize) {
-    let spool = IntakeSpool::open(&spool_dir(&case.layout())).expect("the spool opens");
+fn send_all(layout: &Layout, prefix: &str, count: usize, subjects: u128, len: usize) {
+    let spool = IntakeSpool::open(&spool_dir(layout)).expect("the spool opens");
     let at = Timestamp::from_millis(START);
     let kind = EventKind::new("feed.mail").expect("an event kind");
     for nth in 0..count {
@@ -379,8 +383,8 @@ fn send_all(case: &Case, prefix: &str, count: usize, subjects: u128, len: usize)
 }
 
 /// `ends` groups task and trace summaries by delivery key so runs can be compared across different task IDs.
-fn ends(case: &Case, clock: &StoreClock) -> Vec<String> {
-    let records = support::open_records(&case.layout(), clock);
+fn ends(layout: &Layout, clock: &StoreClock) -> Vec<String> {
+    let records = support::open_records(layout, clock);
     let (mut events, mut tasks) = (Vec::new(), BTreeMap::new());
     let mut entries: BTreeMap<TaskId, Vec<String>> = BTreeMap::new();
     let mut others: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -468,12 +472,12 @@ fn run_of(
     let first = restarted(case.root(), &clock, &keys, 1);
     assert!(first[0].starts_with("status 0;"), "{first:?}");
     if earlier.0 > 0 {
-        send_all(&case, "e", earlier.0, earlier.1 as u128, 0);
+        send_all(&case.layout(), "e", earlier.0, earlier.1 as u128, 0);
         clock.advance(TERM);
         let ahead = restarted(case.root(), &clock, &keys, 1);
         assert!(ahead[0].starts_with("status 0;"), "{ahead:?}");
     }
-    send_all(&case, "a", count, subjects as u128, len);
+    send_all(&case.layout(), "a", count, subjects as u128, len);
     clock.advance(TERM);
     if let Some(dir) = std::env::var_os("TOD_TAKEN_READS_FILL") {
         let filler = std::path::Path::new(&dir).join("fill");
@@ -481,7 +485,7 @@ fn run_of(
         while std::io::Write::write_all(&mut file, &[0; 4096]).is_ok() {}
         let stalled = restarted(case.root(), &clock, &keys, 1);
         let health = health_line(&case.layout());
-        let left = ends(&case, &clock);
+        let left = ends(&case.layout(), &clock);
         let pending = left.iter().filter(|line| line.contains(" Pending "));
         let pending = pending.count();
         println!("filled\t{stalled:?}\thealth {health}\t{pending} pending of {count}");
@@ -490,7 +494,7 @@ fn run_of(
         clock.advance(TERM);
     }
     let served = served(&case, &clock, keys.tls(), made(&clock), traced);
-    let ends = ends(&case, &clock);
+    let ends = ends(&case.layout(), &clock);
     case.finish();
     (served, ends)
 }
@@ -624,5 +628,102 @@ fn a_read_of_a_small_row_reads_a_whole_event_of_the_largest_count_of_subjects_fr
         "{read} bytes read for a row of {len} bytes"
     );
     drop(records);
+    case.finish();
+}
+
+pub(super) const TEMP: &str = "temp ";
+
+pub(super) fn temp_child(spec: &str) {
+    let [count, subjects] = numbers(spec);
+    let root = kill::dir();
+    let temp = std::env::var_os("SQLITE_TMPDIR").expect("the temporary volume is named");
+    let (clock, keys) = (StoreClock::at(START), support::keys());
+    let layout = Layout::new(&root).expect("the root resolves");
+    let first = restarted(&root, &clock, &keys, 1);
+    kill::report(&format!("the set-up: {first:?}"));
+    send_all(&layout, "a", count, subjects as u128, 0);
+    let fill = std::path::Path::new(&temp).join("fill");
+    fill_volume_but(&fill, 0);
+    clock.advance(TERM);
+    let stalled = restarted(&root, &clock, &keys, 1);
+    let left = ends(&layout, &clock);
+    let pending = left.iter().filter(|line| line.contains(" Pending "));
+    kill::report(&format!(
+        "full: {stalled:?}; health {}; {} pending of {count}; {}",
+        health_line(&layout),
+        pending.count(),
+        alerts(&layout, &root, &clock)
+    ));
+    std::fs::remove_file(&fill).expect("the fill file is removed");
+    clock.advance(TERM);
+    let freed = restarted(&root, &clock, &keys, 1);
+    let left = ends(&layout, &clock);
+    let ended = |line: &&String| line.contains(" Handled ") && line.contains("; task Done ");
+    kill::report(&format!(
+        "freed: {freed:?}; health {}; {} ended of {count}; {}",
+        health_line(&layout),
+        left.iter().filter(ended).count(),
+        alerts(&layout, &root, &clock)
+    ));
+}
+
+fn with_a_temporary_volume(case: &Case, kib: usize, role: &str) -> Vec<String> {
+    let (volume, root) = (case.root().join("temp"), case.root().join("root"));
+    std::fs::create_dir(&volume).expect("the mount point is made");
+    std::fs::create_dir(&root).expect("the root's directory is made");
+    let script = format!(
+        "mount -t tmpfs -o size={kib}k,mode=700 tmpfs \"$1\" || exit 71; shift; exec \"$@\""
+    );
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let ran = Process::new("unshare")
+        .args(["-Urm", "sh", "-c", &script, "sh"])
+        .arg(&volume)
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", role)
+        .env("TOD_KILL_DIR", &root)
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .env("SQLITE_TMPDIR", &volume)
+        .stdin(Stdio::null())
+        .output()
+        .expect("the case runs in a mount namespace");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(ran.status.success(), "the child: {out}\n{err}");
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    lines.map(str::to_owned).collect()
+}
+
+#[test]
+fn a_full_temporary_directory_leaves_a_page_of_large_events_pending_with_no_fault_until_it_is_freed()
+ {
+    if !namespaces() {
+        return support::waived("taken-reads-temporary", NAMESPACE);
+    }
+    let spec = std::env::var("TOD_TAKEN_READS_TEMP");
+    let spec = spec.unwrap_or_else(|_| "6 32640 65536".to_owned());
+    let [count, subjects, kib] = numbers(&spec);
+    let case = Case::new("serve-taken-reads-temp");
+    let lines = with_a_temporary_volume(&case, kib, &format!("{TEMP}{count} {subjects}"));
+    eprintln!("reads: a full temporary directory: {lines:?}");
+    let full = found(&lines, "full: ");
+    assert!(
+        full.contains("\"status 0; records=- blobs=- spool=-; "),
+        "{full}"
+    );
+    assert!(full.contains(", finished 0, ended otherwise 0\""), "{full}");
+    assert!(
+        full.contains(&format!("; {count} pending of {count}; ")),
+        "{full}"
+    );
+    let freed = found(&lines, "freed: ");
+    assert!(
+        freed.contains("\"status 0; records=- blobs=- spool=-; "),
+        "{freed}"
+    );
+    assert!(
+        freed.contains(&format!("; {count} ended of {count}; ")),
+        "{freed}"
+    );
     case.finish();
 }

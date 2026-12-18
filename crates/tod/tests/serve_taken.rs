@@ -911,6 +911,9 @@ fn child() {
     let Some(role) = kill::role() else {
         return;
     };
+    if let Some(spec) = role.strip_prefix(reads::TEMP) {
+        return reads::temp_child(spec);
+    }
     if let Some(spec) = role.strip_prefix(FRESH) {
         return fresh_full_child(spec);
     }
