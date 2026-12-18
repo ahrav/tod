@@ -1,9 +1,7 @@
 //! A Tod host keeps both stores under one root, and the wiring refuses a root that holds only one of them.
 //!
-//! The caller keeps the directory chain in place and protected from other writers from `create` or `open`
-//! until both handles are dropped. Only the stores' own handles may make or replace entries in their
-//! directories. The checks read names; the owner or a privileged process can change an entry between
-//! a check and its use.
+//! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
+//! call of `create` or `open` until both returned handles are dropped.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions};
@@ -36,8 +34,8 @@ pub enum Error {
     OneOfTwo,
     /// `open` requires `Durability::Full`; `NotFull` carries the durability reported by the blob store.
     NotFull(Durability),
-    /// A store directory or its path failed resolution, creation, admission, or sync.
-    /// Admission checks directory type, ownership, and write permissions.
+    /// Resolving, making, checking or syncing the root failed. `NotADirectory` names a root that is a link or
+    /// another file, and `PermissionDenied` a root that a group or other user can write.
     Root(ErrorKind),
     /// The record store's adapter returned a handle whose `fault()` names this fault.
     Quarantined(tod_store_sqlite::Fault),
@@ -100,7 +98,7 @@ fn create_with(
 ) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
     make_private_root(&root).map_err(root_error)?;
-    if store_pair(&root)?.is_some() {
+    if one_of_two(&root)? {
         return Err(Error::Records(tod_store_sqlite::OpenError::PathExists));
     }
     File::open(root.join(".."))
@@ -114,13 +112,11 @@ fn create_with(
 
 /// `open` requires both stores to exist under `root` and opens them in place. It resolves `root` to an
 /// absolute path once and uses that path for every check and both adapters.
-/// The run's user must own the root and store directories, with write access reserved to the owner.
-/// Higher directories may also belong to root, and their sticky bit permits a shared writable ancestor.
 ///
 /// # Errors
 ///
-/// `open` returns `Root` if the root is absent or a directory fails the type, owner or permission checks;
-/// `OneOfTwo` when exactly one store path exists; `NotFull` for a blob store of another durability;
+/// `open` returns `Root` for a root that is absent, a link, another file or a directory a group or other user
+/// can write; `OneOfTwo` when exactly one store path exists; `NotFull` for a blob store of another durability;
 /// and `Quarantined` when the record store's handle holds a fault, with both handles dropped. `open` wraps
 /// adapter errors in `Records` or `Blobs`.
 pub fn open(root: &Path) -> Result<Stores, Error> {
@@ -134,12 +130,8 @@ pub fn open(root: &Path) -> Result<Stores, Error> {
 /// The errors of `open`.
 pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
     let root = resolve(root).map_err(root_error)?;
-    let uid = run_user().map_err(root_error)?;
-    check_store_root(&root, uid).map_err(root_error)?;
-    let pair = store_pair(&root)?.ok_or(Error::Blobs(tod_blob_fs::OpenError::NotDirectory))?;
-    for dir in pair {
-        trusted_directory(&dir, false, uid).map_err(Error::Root)?;
-    }
+    check_private_root(&root).map_err(root_error)?;
+    one_of_two(&root)?;
     let blobs = FsBlobStore::open(&root.join(BLOBS)).map_err(Error::Blobs)?;
     if blobs.durability() != Durability::Full {
         return Err(Error::NotFull(blobs.durability()));
@@ -236,24 +228,16 @@ pub(crate) fn check_private_root(root: &Path) -> io::Result<Metadata> {
 }
 
 pub(crate) fn stands(path: &Path) -> io::Result<bool> {
-    entry(path).map(|found| found.is_some())
-}
-
-fn entry(path: &Path) -> io::Result<Option<Metadata>> {
     match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        found => found.map(Some),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        found => found.map(|_| true),
     }
 }
 
-fn store_pair(root: &Path) -> Result<Option<[Metadata; 2]>, Error> {
-    let records = entry(&root.join(RECORDS)).map_err(root_error)?;
-    let blobs = entry(&root.join(BLOBS)).map_err(root_error)?;
-    match (records, blobs) {
-        (Some(records), Some(blobs)) => Ok(Some([records, blobs])),
-        (None, None) => Ok(None),
-        _ => Err(Error::OneOfTwo),
-    }
+fn one_of_two(root: &Path) -> Result<bool, Error> {
+    let records = stands(&root.join(RECORDS)).map_err(root_error)?;
+    let blobs = stands(&root.join(BLOBS)).map_err(root_error)?;
+    (records == blobs).then_some(records).ok_or(Error::OneOfTwo)
 }
 
 /// `Place` identifies where a `Scratch` removal stopped by filesystem role or argument index.
@@ -387,33 +371,17 @@ impl Scratch {
 }
 
 pub(crate) fn refused<'a>(path: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
-    refused_directory(path.parent()?, root, uid)
-}
-
-pub(crate) fn check_store_root(root: &Path, uid: u32) -> io::Result<()> {
-    refused_directory(root, root, uid).map_or(Ok(()), |(_, kind)| Err(kind.into()))
-}
-
-fn refused_directory<'a>(dir: &'a Path, root: &Path, uid: u32) -> Option<(&'a Path, ErrorKind)> {
-    let chain: Vec<&Path> = dir.ancestors().collect();
+    let chain: Vec<&Path> = path.ancestors().skip(1).collect();
     chain.into_iter().rev().find_map(|dir| {
         let above = !dir.starts_with(root);
-        fs::symlink_metadata(dir)
-            .map_err(|error| error.kind())
-            .and_then(|found| trusted_directory(&found, above, uid))
-            .err()
-            .map(|kind| (dir, kind))
+        let kind = match fs::symlink_metadata(dir) {
+            Err(error) => error.kind(),
+            Ok(found) if !found.is_dir() => ErrorKind::NotADirectory,
+            Ok(found) if closed(found.uid(), found.mode(), above, uid) => return None,
+            Ok(_) => ErrorKind::PermissionDenied,
+        };
+        Some((dir, kind))
     })
-}
-
-fn trusted_directory(found: &Metadata, above: bool, uid: u32) -> Result<(), ErrorKind> {
-    if !found.is_dir() {
-        Err(ErrorKind::NotADirectory)
-    } else if closed(found.uid(), found.mode(), above, uid) {
-        Ok(())
-    } else {
-        Err(ErrorKind::PermissionDenied)
-    }
 }
 
 fn closed(owner: u32, mode: u32, above: bool, uid: u32) -> bool {
@@ -452,21 +420,6 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).expect("the name reads").mode() & 0o7777
-    }
-
-    #[test]
-    fn open_refuses_a_store_below_a_group_writable_ancestor() {
-        let case = scratch("open-chain");
-        let root = case.path().join("root");
-        drop(super::create(&root).expect("a pair of stores"));
-        fs::set_permissions(case.path(), Permissions::from_mode(0o770)).expect("set fixture mode");
-        let result = super::open(&root).map(drop);
-        fs::set_permissions(case.path(), Permissions::from_mode(0o700))
-            .expect("restore fixture mode");
-        case.remove_stores(&root, &[]).expect("remove both stores");
-        case.remove(&[], &[case.path().to_owned()])
-            .expect("remove fixture");
-        assert_eq!(result, Err(Error::Root(ErrorKind::PermissionDenied)));
     }
 
     #[cfg(all(feature = "intake-spool", feature = "destination-file"))]

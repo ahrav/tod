@@ -136,13 +136,15 @@ check refused each wording of its doc comment, and the case stands without one.
    connection of the same process can once every connection of that process on the file has closed. The rustdoc of
    `create` asks the caller to close other SQLite clients before opening the first handle.
 6. Caller admission. Both metadata reads inspect the named entry without following its final link. The change of
-   mode resolves the path again. Before allowing repair, the caller must establish that the spool directory has
-   the intended owner and that the path to it is trusted. Service setup checks the directories above `var` before
-   making `var/tod`. Each must be a directory owned by root or the run user, with the sticky bit set if a group or
-   other user can write it. Setup also checks that the existing spool directory belongs to the run user and has
-   all three owner permissions and no group or other permissions. The caller must keep that path stable and allow only
-   the spool's handles to make or replace entries in its directory. The exclusive spool lock coordinates those
-   handles. The adapter holds no descriptor of the index during repair.
+   mode resolves the path again and follows a link: a link that replaced the entry between a read and the change
+   would have its target's mode set. Before allowing repair, the caller must establish that the spool directory has
+   the intended owner and that the path to it is trusted. The adapter repairs by name inside a directory that its
+   caller keeps closed to other writers, which the service's set-up holds for `var` and `var/tod` since ticket 304
+   (mode 0700 and the service's user), and a check of the chain above the root is a ticket of the service. Setup
+   also checks that the existing spool directory belongs to the run user and has all three owner permissions and
+   no group or other permissions. The caller must keep that path stable and allow only the spool's handles to make
+   or replace entries in its directory. The exclusive spool lock coordinates those handles. The adapter holds no
+   descriptor of the index during repair.
 7. The change of mode reaches storage with a later write of the file system's log. Where power is lost first, the
    index can stand at its masked mode again, and the next open of a first handle repairs it again: the engine's
    truncation of the index to 3 bytes is a later change of the same inode, which the order of item 8 keeps behind

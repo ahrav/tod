@@ -81,14 +81,6 @@ of its sync.
 
 The landed entries keep their bytes; each sentence below reads as stated.
 
-- `40-the-package-tod-wires-the-two-stores-behind-two-features.md` assigns trust above the root to the caller.
-  The host now checks that chain and the two store directories when opening an existing pair. The caller still
-  keeps the chain stable while the handles are live.
-- `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` assigns the service root and its ancestors
-  to the caller. `Layout::make` checks the chain above `var` before creating the layout, including on health writes.
-- `60-recovery-throughput-is-measured-over-the-sqlite-store-the-bu.md` and
-  `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` describe the recovery driver checking the scratch root's
-  mode. The driver also checks directory ownership and the chain above that root before creating its private run.
 - `38-two-named-limits-of-the-owner-only-modes.md` (lines 9 to 12 and 16 to 17): "a log or index that a process
   killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired", and,
   of both limits, "they stand for the record store". The first limit ends for the record store's index where it
@@ -158,15 +150,14 @@ asserts that the engine file stands at 0600 while the handle is open; the log's 
    the engine's code 8, and beside an empty log the handle's first commit fails. A store with a pending layout step
    or form-level raise fails earlier, where the engine refuses that write.
 6. Caller admission. Both metadata reads inspect the named entry without following its final link. The change of
-   mode resolves the path again. Before allowing repair, the caller must establish that the store directory has
-   the intended owner and that the path to it is trusted. Tod's `stores::open_on` checks the root and its ancestors
-   before opening either store. The root and both existing store directories must belong to the run user and have
-   no group or other write bit. Higher directories may also belong to root; a group- or other-writable higher directory must have
-   its sticky bit set. Each component must be a directory when inspected without following its final link.
-   These checks apply at admission; the caller must keep
-   the directory and its ancestors stable and allow only processes of this binary to create or replace entries
-   while the store is in use. Direct users of `SqliteStore::open` have the same obligation. The repair holds no
-   descriptor of the index.
+   mode resolves the path again and follows a link: a link that replaced the entry between a read and the change
+   would have its target's mode set. Before allowing repair, the caller must establish that the store directory has
+   the intended owner and that the path to it is trusted. The adapter repairs by name inside a directory that its
+   caller keeps closed to other writers, which the service's set-up holds for `var` and `var/tod` since ticket 304
+   (mode 0700 and the service's user), and a check of the chain above the root is a ticket of the service. The
+   caller must keep the directory and its ancestors stable and allow only processes of this binary to create or
+   replace entries while the store is in use. Direct users of `SqliteStore::open` have the same obligation. The
+   repair holds no descriptor of the index.
 7. The change of mode reaches storage with a later write of the file system's log. Where power is lost first, the
    index can stand at its masked mode again, and the next `open` repairs it again: the engine's truncation of the
    index to 3 bytes is a later change of the same inode, which the order of item 8 keeps behind the change of mode.
