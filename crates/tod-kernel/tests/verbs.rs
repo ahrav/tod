@@ -2425,6 +2425,99 @@ fn a_repeated_registration_checks_its_lease_again_after_a_peer_raises_the_token(
     }
 }
 
+/// For a `Confirmed` operation, `request_effect` returns the stored operation's id while the lease's token
+/// remains current. A peer's cancel or claim lands after the read of the operation and raises the token: the
+/// call reads the task again and answers `LeaseLost`.
+#[test]
+fn a_repeated_request_of_a_sent_effect_checks_its_lease_again_after_a_peer_raises_the_token() {
+    for cancel in [true, false] {
+        let rig = Rig::new();
+        let lease = rig.leased_task("start");
+        let effect = || {
+            EffectRequest::new(
+                EffectKind::new("comment").unwrap(),
+                tracker(),
+                b"x".to_vec(),
+            )
+        };
+        let operation = rig.kernel.request_effect(&lease, effect()).unwrap();
+        assert_eq!(
+            rig.kernel.dispatch(&lease, operation),
+            Ok(OperationState::Confirmed)
+        );
+        let sent = rig.row(&Key::Operation(operation));
+        // Lease expiry lets a peer claim the task while `request_effect` still accepts the current token.
+        let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+        rig.ports.record_store().set(past);
+        assert_eq!(rig.kernel.request_effect(&lease, effect()), Ok(operation));
+        let store = Hooked::over(rig.worker_store());
+        let kernel = kernel_on(&rig, store.clone());
+        let (peer, task, token) = (rig.other_worker(), lease.task, lease.token);
+        store.after_get(Key::Operation(operation), move || {
+            if cancel {
+                assert_eq!(peer.cancel_task(task), Ok(()));
+            } else {
+                assert!(peer.claim(task).is_ok_and(|taken| taken.token > token));
+            }
+        });
+        let commits = store.records().commits();
+        assert_eq!(
+            kernel.request_effect(&lease, effect()),
+            Err(KernelError::LeaseLost),
+            "cancel: {cancel}"
+        );
+        assert_eq!(store.ran().after_get, 1, "the peer acted inside the call");
+        assert_eq!(store.records().commits(), commits, "cancel: {cancel}");
+        assert_eq!(
+            rig.row(&Key::Operation(operation)),
+            sent,
+            "cancel: {cancel}"
+        );
+        assert!(rig.task(task).0.fencing_token > token, "cancel: {cancel}");
+    }
+}
+
+/// After the settlement reads the stored wait's task key as absent, a peer stores that task `Waiting`. The
+/// settlement's commit conflicts on `Key::Task(task)`, and the next plan wakes the task in the commit that
+/// settles the wait.
+#[test]
+fn a_settlement_beside_a_task_row_stored_after_its_read_plans_again_and_wakes_the_task() {
+    let rig = Rig::new();
+    let task = TaskId::mint(rig.at(), rig.draw()).unwrap();
+    let correlation = rig.correlation();
+    let compartment = CompartmentId::of(rig.scope);
+    let open = Wait::new(
+        correlation,
+        task,
+        Trigger::CompletionEvent,
+        Timestamp::from_millis(START + 50),
+        CancelRule::WithTask,
+        rig.scope,
+        compartment,
+        rig.at(),
+    );
+    rig.put(Record::Wait(open));
+    rig.ports
+        .record_store()
+        .set(Timestamp::from_millis(START + 50));
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let mut parked = Task::new(task, Serves::Goal, rig.scope, compartment, rig.at());
+    parked.state = TaskState::Waiting;
+    store.after_get(Key::Task(task), peer_put(&rig, Record::Task(parked)));
+    assert_eq!(
+        kernel.settle_wait(correlation, Settlement::Timeout),
+        Ok(SettleOutcome::Settled)
+    );
+    assert_eq!(store.ran().after_get, 1, "the peer acted inside the call");
+    assert_eq!(
+        store.commit_attempts(),
+        [Err(CommitError::Conflict(Key::Task(task))), Ok(())]
+    );
+    assert_eq!(rig.wait(correlation).state, WaitState::TimedOut);
+    assert_eq!(rig.task(task).0.state, TaskState::Pending);
+}
+
 #[test]
 fn registration_returns_the_wait_completed_by_a_concurrent_finish() {
     let rig = Rig::new();
