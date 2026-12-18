@@ -1060,6 +1060,8 @@ mod tests {
         /// `ScopeMoved` stores each event that a transaction puts with the cursor, and that cursor, under
         /// `ScopeId::STORE`.
         ScopeMoved,
+        /// `NoteTwice` follows each commit that puts a note with a second put of the same note.
+        NoteTwice,
     }
 
     struct Faulted {
@@ -1261,6 +1263,14 @@ mod tests {
             }
             let woken = self.woken(&transaction);
             self.real.commit(stored)?;
+            for put in transaction.puts() {
+                if let (Some(Fault::NoteTwice), Record::Note(note)) = (self.fault, put.record()) {
+                    let row = self.real.get(&Key::Note(note.id)).expect("a read");
+                    let again = Expect::Version(row.expect("the note's row").version());
+                    let again = Transaction::new().put(put.record().clone(), again);
+                    self.real.commit(again).expect("the note is put again");
+                }
+            }
             woken.map_or(Ok(()), |woken| self.real.commit(woken))
         }
     }
@@ -1372,6 +1382,11 @@ mod tests {
     #[test]
     fn a_take_in_that_stores_its_rows_under_another_scope_reads_fail_by_a_missed_answer() {
         pinned("drill-pin-scope", Drill::StopIntake, 0, Fault::ScopeMoved);
+    }
+
+    #[test]
+    fn a_raise_that_puts_the_stale_note_twice_reads_fail_by_a_missed_answer() {
+        pinned("drill-pin-note", Drill::StopIntake, 0, Fault::NoteTwice);
     }
 
     #[test]

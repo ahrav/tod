@@ -71,7 +71,7 @@ pub(super) fn script(
     let raised = raise(world, judge)?;
     let rows = judge.last().ok_or(Missed)?.records();
     let row = rows.get(&Key::Note(id)).cloned();
-    facts.missed |= row.as_ref().map(Versioned::record) != note.map(Record::Note).as_ref();
+    facts.missed |= row != note.map(|note| Versioned::new(Record::Note(note), 1));
     let before = cursor_row(judge);
     let alerts = world.kernel.status()?.alerts;
     let ours =
