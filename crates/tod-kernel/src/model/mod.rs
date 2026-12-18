@@ -314,6 +314,11 @@ impl Kernel {
         let turn_entry =
             |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
         let Some(request) = turn_entry(TraceLabel::Request)? else {
+            for label in OUTCOMES {
+                if turn_entry(label)?.is_some() {
+                    return Err(KernelError::Contended);
+                }
+            }
             return Ok(NOTHING);
         };
         let placed = |entry: &TraceEntry| {

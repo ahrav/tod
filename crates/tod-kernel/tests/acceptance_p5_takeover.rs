@@ -4327,7 +4327,7 @@ mod acceptance {
             }
             two_left_holds_leg(seed);
             use TraceLabel::{Fault, LateOutput, Request};
-            let standing: [(&str, u64, &[Plant], bool); 8] = [
+            let standing: [(&str, u64, &[Plant], bool); 9] = [
                 (
                     "kill 4, a second outcome",
                     4,
@@ -4371,6 +4371,12 @@ mod acceptance {
                     false,
                 ),
                 ("kill 3, a doubled hold", 3, &[], true),
+                (
+                    "kill 2, a late output and no request",
+                    2,
+                    &[(LateOutput, LateOutput, false)],
+                    false,
+                ),
             ];
             for leg in standing {
                 standing_hold_leg(seed, leg);
@@ -4394,11 +4400,15 @@ mod acceptance {
             assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
             killed_call(&mut first, applied);
             let run = entries_of(&world, task, TraceLabel::Checkpoint)[0].run;
-            let request = entry_at(&world, run_entry_id(run, TraceLabel::Request, 0));
-            let request = request.expect("the dead turn's request entry");
+            let own = |label| entry_at(&world, run_entry_id(run, label, 0));
+            let rule = "a request entry stands behind the turn's third commit alone";
+            let sent = own(TraceLabel::Request).is_some();
+            assert_eq!(sent, applied >= REQUEST_COMMIT, "{name}: {rule}");
+            let newest = own(TraceLabel::Request).or_else(|| own(TraceLabel::Input));
+            let newest = newest.expect("the dead turn's request entry, or its input entry");
             let elsewhere = ScopeId::mint(world.rig.at(), world.rig.draw()).unwrap();
             for &(slot, kind, moved) in plants {
-                let mut entry = request.clone();
+                let mut entry = newest.clone();
                 entry.id = run_entry_id(run, slot, 0);
                 entry.kind = kind.kind();
                 if moved {
