@@ -13,6 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -126,7 +127,8 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
-    share: Option<Share>,
+    // Drop the SQLite connection before the share whose last drop closes the crate's descriptors on the index.
+    index_share: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
 }
@@ -144,17 +146,17 @@ impl std::ops::DerefMut for LiveConnection {
     }
 }
 
-/// `INDEXES` holds at most one `Index` for each `key`, and its `descriptors` stay open until the last `Share` of
-/// that `key` drops and closes them while the `list` guard holds the `INDEXES` lock.
+/// `INDEXES` holds at most one `Index` per key. Its `descriptors` stay open until the last `Share` of that key
+/// drops and closes them while the `list` guard holds the `INDEXES` lock.
+#[derive(Default)]
 struct Index {
-    key: (u64, u64),
     shares: usize,
     descriptors: Vec<File>,
 }
 
-static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+static INDEXES: Mutex<BTreeMap<(u64, u64), Index>> = Mutex::new(BTreeMap::new());
 
-fn indexes() -> MutexGuard<'static, Vec<Index>> {
+fn indexes() -> MutexGuard<'static, BTreeMap<(u64, u64), Index>> {
     INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -168,15 +170,7 @@ struct Share((u64, u64));
 impl Share {
     fn take(path: &Path) -> Option<Self> {
         let key = identity(&fs::symlink_metadata(path).ok()?);
-        let mut list = indexes();
-        match list.iter_mut().find(|entry| entry.key == key) {
-            Some(entry) => entry.shares += 1,
-            None => list.push(Index {
-                key,
-                shares: 1,
-                descriptors: Vec::new(),
-            }),
-        }
+        indexes().entry(key).or_default().shares += 1;
         Some(Self(key))
     }
 }
@@ -184,12 +178,11 @@ impl Share {
 impl Drop for Share {
     fn drop(&mut self) {
         let mut list = indexes();
-        let Some(at) = list.iter().position(|entry| entry.key == self.0) else {
-            return;
-        };
-        list[at].shares -= 1;
-        if list[at].shares == 0 {
-            list.swap_remove(at);
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.shares -= 1;
+            if entry.shares == 0 {
+                list.remove(&self.0);
+            }
         }
     }
 }
@@ -335,6 +328,7 @@ impl IntakeSpool {
             ],
         )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
+        // Holding `_share` across `lay` keeps the share count for `path` above zero before `connect` opens it.
         let _share = Share::take(&path);
         Self::lay(
             connect(&path)?,
@@ -365,7 +359,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
-            share: None,
+            index_share: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -424,11 +418,14 @@ impl IntakeSpool {
     /// errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
     /// checkpoint returns `Failed` at "empty the spool's log" with code 5; another engine error of
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
-    /// engine's code. Under the write lock `rewrite` compares the log with the engine's index header, and a log
-    /// whose header salts or `checksum` over the admitted frames differ from the index header's, a log shorter
-    /// than those frames, a copied count above an admitted count of 1 or more, two copies of the index header
-    /// that differ, and an index header that `indexed` cannot read return `Failed` at "compare the log with the
-    /// engine's index" with code 0 before log sync or checkpointing. A failed open, read, write or sync
+    /// engine's code. Under the write lock `rewrite` compares the log with the engine's index header: its admitted
+    /// count is the word at byte 16 of the index, and its copied count the word at byte 96. A log whose header
+    /// salts or `checksum` over the admitted frames differ from the index header's, a log shorter than those
+    /// frames, a copied count above an admitted count of 1 or more, two copies of the index header that differ,
+    /// an index header whose version word is not 3007000, whose byte 12 is not 1 or whose `checksum` over its
+    /// first 40 bytes differs from its words at 40 and 44, and an index header that `indexed` cannot read return
+    /// `Failed` at "compare the log with the engine's index" with code 0 before log sync or checkpointing. A
+    /// failed open, read, write or sync
     /// of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
@@ -513,6 +510,8 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
+                // Holding `_attempt` across `check_quiescent` keeps the share count for `path` above zero even if
+                // another handle drops its `Share`.
                 let _attempt = Share::take(&path);
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
@@ -578,7 +577,7 @@ impl IntakeSpool {
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
-            share: Share::take(path),
+            index_share: Share::take(path),
             db: connection,
             live,
         };
@@ -626,7 +625,7 @@ impl IntakeSpool {
             }
             empty_log(
                 &mut connection.db,
-                connection.share.as_ref(),
+                connection.index_share.as_ref(),
                 path,
                 owed,
                 sync,
@@ -1225,10 +1224,6 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let refused = || OpenError::Failed {
-        step: COMPARE,
-        code: 0,
-    };
     let page: i64 = connection
         .query_row("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(EMPTY))?;
@@ -1237,34 +1232,33 @@ fn rewrite(
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = (|| {
-        let index = share
-            .and_then(|share| indexed(share, path))
-            .ok_or_else(refused)?;
+    let held = (|| {
+        let Some(index) = share.and_then(|share| indexed(share, path)) else {
+            return Ok(false);
+        };
         let word = |at: usize| {
             u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
         };
-        if index[..48] != index[48..96] {
-            return Err(refused());
+        let sealed = checksum((0, 0), &index[..40], cfg!(target_endian = "big"));
+        if index[..48] != index[48..96]
+            || (word(0), index[12], sealed) != (3_007_000, 1, (word(40), word(44)))
+        {
+            return Ok(false);
         }
         let frames = u64::from(word(16));
         if frames == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let end = 32 + frames * frame;
-        if u64::from(word(96)) > frames
-            || log.metadata().map_err(OpenError::io(LOG_SYNC))?.len() < end
-        {
-            return Err(refused());
+        if u64::from(word(96)) > frames || log.metadata()?.len() < end {
+            return Ok(false);
         }
         let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0)
-            .map_err(OpenError::io(LOG_SYNC))?;
+        log.read_exact_at(&mut header, 0)?;
         if header[16..24] != index[32..40] {
-            return Err(refused());
+            return Ok(false);
         }
-        log.write_all_at(&header, 0)
-            .map_err(OpenError::io(LOG_SYNC))?;
+        log.write_all_at(&header, 0)?;
         let big = header[3] & 1 == 1;
         let mut sum = checksum((0, 0), &header[..24], big);
         let most = frame * ((1 << 20) / frame).max(1);
@@ -1273,22 +1267,25 @@ fn rewrite(
         let mut at = 32;
         while at < end {
             let piece = &mut piece[..size(end - at)];
-            log.read_exact_at(piece, at)
-                .map_err(OpenError::io(LOG_SYNC))?;
+            log.read_exact_at(piece, at)?;
             for one in piece.chunks(each) {
                 sum = checksum(checksum(sum, &one[..8], big), &one[24..], big);
             }
-            log.write_all_at(piece, at)
-                .map_err(OpenError::io(LOG_SYNC))?;
+            log.write_all_at(piece, at)?;
             at += piece.len() as u64;
         }
         if sum != (word(24), word(28)) {
-            return Err(refused());
+            return Ok(false);
         }
-        sync(log).map_err(OpenError::io(LOG_SYNC))
+        sync(log).map(|()| true)
     })();
     let ended = connection.execute_batch("ROLLBACK");
-    written?;
+    if !held.map_err(OpenError::io(LOG_SYNC))? {
+        return Err(OpenError::Failed {
+            step: COMPARE,
+            code: 0,
+        });
+    }
     ended.map_err(OpenError::engine(EMPTY))
 }
 
@@ -1316,7 +1313,7 @@ fn indexed(share: &Share, path: &Path) -> Option<[u8; 100]> {
         .ok()
         .filter(fs::Metadata::is_file)?;
     let mut list = indexes();
-    let entry = list.iter_mut().find(|entry| entry.key == key)?;
+    let entry = list.get_mut(&key)?;
     let same = |held: &File| {
         held.metadata()
             .is_ok_and(|found| identity(&found) == identity(&named))
