@@ -8,6 +8,8 @@ use crate::scenarios::waits::I6_CRASH_SHAPE;
 
 pub const I6_BOUND: &str = "sim::i6::a_step_over_the_bound_is_refused_under_its_lease";
 
+pub const I6_BOUND_NAMED: &str = "sim::i6::a_park_over_the_bound_that_names_a_wait_is_refused";
+
 /// Mixed rows on two to three slots, so a settlement can wake a task while its holder plans a step.
 pub const I6_BOUND_SHAPE: Shape = Shape {
     slots: (2, 3),
@@ -23,11 +25,30 @@ fn bound(seed: u64, oracle: Oracle) -> Report {
     })
 }
 
+fn named(seed: u64, oracle: Oracle) -> Report {
+    captured(I6_BOUND_NAMED, seed, || {
+        let mut plan = TaskPlan::new(&I6_BOUND_SHAPE, I6_BOUND_NAMED, seed);
+        plan.bulk_named = true;
+        run(
+            scenario(&plan, &I6_BOUND_SHAPE),
+            I6_BOUND_NAMED,
+            seed,
+            oracle,
+        )
+    })
+}
+
 #[must_use]
 pub fn cases() -> Vec<Case> {
-    vec![Case {
+    let bound = Case {
         name: I6_BOUND,
         invariant: 6,
         run: bound,
-    }]
+    };
+    let named = Case {
+        name: I6_BOUND_NAMED,
+        invariant: 6,
+        run: named,
+    };
+    vec![bound, named]
 }

@@ -413,6 +413,7 @@ mod tests {
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
             bulk: false,
+            bulk_named: false,
             park_early: false,
         });
         (rig, slot, plan, task)

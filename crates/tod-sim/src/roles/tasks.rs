@@ -522,6 +522,7 @@ pub struct Run {
     /// asks for them.
     bulk: bool,
     bulk_park: bool,
+    bulk_named: bool,
     /// The wait rows, by plan ordinal and row, whose park beside a pending completion this slot tried.
     parked_beside: BTreeSet<(usize, usize)>,
     /// Each slot selects a given operation for at most one `dispatch` retry after reading it as `Failed`.
@@ -550,6 +551,7 @@ impl Run {
             sending,
             bulk: true,
             bulk_park: true,
+            bulk_named: true,
             parked_beside: BTreeSet::new(),
             settled: BTreeSet::new(),
         }
@@ -611,6 +613,16 @@ impl Run {
         let to = match rows[row] {
             RowPlan::Effect(to) => to,
             RowPlan::Wait(wait) => {
+                let named = self.plan.bulk_named && self.bulk_named;
+                if named
+                    && ctx.phase() == Phase::Fault
+                    && held.view.wait(wait.correlation).is_none()
+                {
+                    self.bulk_named = false;
+                    let request = waits::request(ctx, &wait, false);
+                    let step = (vec![event.id], Some(request), StepEnd::Park);
+                    return self.over_the_bound(ctx, &held, row, step, &[wait.correlation]);
+                }
                 if self.plan.park_early
                     && !self.parked_beside.contains(&(held.at, row))
                     && let Some(did) = waits::park_beside(ctx, &held, row, wait, event.id)?
@@ -930,6 +942,7 @@ mod tests {
             findings: 0,
             ahead: false,
             bulk: false,
+            bulk_named: false,
             park_early: false,
         })
     }
@@ -1765,6 +1778,7 @@ mod tests {
                 findings: 0,
                 ahead: false,
                 bulk: false,
+                bulk_named: false,
                 park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
@@ -1819,6 +1833,7 @@ mod tests {
                 expected: expected.clone(),
                 ahead: true,
                 bulk: false,
+                bulk_named: false,
                 park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
@@ -1859,6 +1874,7 @@ mod tests {
         let plan = Arc::new(TaskPlan {
             ahead: true,
             bulk: false,
+            bulk_named: false,
             park_early: false,
             ..(*plan(expected.clone(), None)).clone()
         });

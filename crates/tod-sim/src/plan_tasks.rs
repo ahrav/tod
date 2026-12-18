@@ -74,6 +74,7 @@ pub struct TaskPlan {
     /// Each slot's run step tries in the fault phase, once each, a step and a park over the transaction
     /// bound, which name `BULK` intents.
     pub bulk: bool,
+    pub bulk_named: bool,
     pub park_early: bool,
 }
 
@@ -191,6 +192,7 @@ impl TaskPlan {
             closing,
             ahead: shape.waits.ahead,
             bulk: false,
+            bulk_named: false,
             park_early: false,
         }
     }

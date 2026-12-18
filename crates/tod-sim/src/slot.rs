@@ -555,12 +555,11 @@ pub enum Ground {
         scope: ScopeId,
         least: usize,
     },
-    /// For a continuing or parking step with at least `TRANSACTION_BOUND` destinations, one snapshot must show
-    /// `task` running. If the parking step supplies no waits (`park` is true), the same snapshot must also
-    /// contain an open wait for `task`.
+    /// For a continuing or parking step over `TRANSACTION_BOUND`, one snapshot must show `task` running.
     Step {
         task: TaskId,
         park: bool,
+        wait: Option<CorrelationId>,
     },
 }
 
@@ -583,12 +582,26 @@ impl Ground {
             Self::TooLarge { scope, least } => {
                 chain(snapshot, *scope).is_some_and(|chain| chain.len() >= *least)
             }
-            Self::Step { task, park } => {
-                let running = |held: &tod_core::records::Task| held.state == TaskState::Running;
+            Self::Step { task, park, wait } => {
+                let running = |held: &&tod_core::records::Task| held.state == TaskState::Running;
+                let Some(held) = snapshot.task(*task).filter(running) else {
+                    return false;
+                };
                 let open = |wait: &tod_core::records::Wait| {
                     wait.task == *task && wait.state == WaitState::Open
                 };
-                snapshot.task(*task).is_some_and(running) && (!*park || snapshot.waits().any(open))
+                let completes = |event: &tod_core::records::Event| {
+                    event.correlation_id == *wait
+                        && event.status == EventStatus::Pending
+                        && event.compartment == held.compartment
+                        && event.task.is_none_or(|bound| bound == *task)
+                };
+                let unstored = wait.is_some_and(|id| snapshot.wait(id).is_none());
+                match (*park, unstored) {
+                    (false, _) => true,
+                    (true, true) => !snapshot.events().any(completes),
+                    (true, false) => snapshot.waits().any(open),
+                }
             }
         }
     }
@@ -654,9 +667,9 @@ pub fn grounds(
             },
             Some(lease),
         ) if *then != StepEnd::Finish && destinations.len() + 2 > TRANSACTION_BOUND => {
-            let park = *then == StepEnd::Park && waits.is_empty();
-            let task = lease.task;
-            grounds.push(Ground::Step { task, park });
+            let park = *then == StepEnd::Park && waits.len() <= 1;
+            let (task, wait) = (lease.task, waits.first().copied());
+            grounds.push(Ground::Step { task, park, wait });
         }
         (
             Verb::CommitStep {

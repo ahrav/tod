@@ -10,8 +10,8 @@ const WITNESSES: [(&str, Option<&str>); 2] = [
 const ORACLE_SEED: u64 = 7;
 
 fn run(seed: u64) -> Report {
-    let [case] = &cases()[..] else {
-        panic!("one case");
+    let [case, _] = &cases()[..] else {
+        panic!("two cases");
     };
     (case.run)(seed, Oracle::On)
 }
