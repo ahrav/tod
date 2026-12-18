@@ -2547,16 +2547,8 @@ mod acceptance {
             let name = "seeking_passes_read_on_past_full_pages_at_the_restart_bound";
             let mut stream = Stream::new(tod_seed(), name);
             let page = 64;
-            let rows = [
-                (63, 1, false),
-                (64, 2, false),
-                (128, 3, false),
-                (192, 4, false),
-                (256, 1, true),
-            ];
-            for (resting, pages, idle) in rows {
-                let row = format!("behind {resting} tasks at the bound");
-                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let mut fixture = |resting: usize, eligible: usize| {
+                let fx = Fixture::new(limits(200, LONG, page), 0, &[]);
                 let (at, scope) = (fx.rig.at(), fx.rig.scope);
                 let other = WorkerId::mint(at, fx.rig.draw()).unwrap();
                 let expired = Timestamp::from_millis(START - stream.between(2, 1_000));
@@ -2576,12 +2568,24 @@ mod acceptance {
                     fx.rig.put(Record::Task(row));
                     bound.push(id);
                 }
-                let mut eligible = Vec::new();
-                for _ in 0..4 {
+                let mut pending = Vec::new();
+                for _ in 0..eligible {
                     let (id, row) = task(&fx);
                     fx.rig.put(Record::Task(row));
-                    eligible.push(id);
+                    pending.push(id);
                 }
+                (fx, bound, pending)
+            };
+            let rows = [
+                (63, 1, false),
+                (64, 2, false),
+                (128, 3, false),
+                (192, 4, false),
+                (256, 1, true),
+            ];
+            for (resting, pages, idle) in rows {
+                let row = format!("behind {resting} tasks at the bound");
+                let (mut fx, bound, eligible) = fixture(resting, 4);
                 let before: Vec<_> = bound.iter().map(|&id| fx.rig.task(id)).collect();
                 for (n, &pending) in eligible.iter().enumerate() {
                     let what = format!("{row}, eligible task {n}");
@@ -2616,6 +2620,26 @@ mod acceptance {
                 let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
                 assert_eq!(notes.len(), resting, "{row}: one note for each stand");
             }
+
+            let (mut fx, bound, _) = fixture(100, 0);
+            fx.store
+                .fail_get_of(Key::Task(bound[70]), PortErrorKind::Unavailable);
+            let ends = [
+                "a claim answered Unavailable on the second page",
+                "a short second page",
+                "a short second page again",
+            ];
+            for what in ends {
+                let start = claimable_pages(&fx);
+                assert_eq!(
+                    fx.did(),
+                    PassKind::Idle,
+                    "behind 100 tasks at the bound: {what}"
+                );
+                let read = claimable_pages(&fx) - start;
+                let first = "the pass reads from the first page, the cursor dropped";
+                assert_eq!(read, 2, "behind 100 tasks at the bound, {what}: {first}");
+            }
         }
 
         #[test]
@@ -2641,17 +2665,30 @@ mod acceptance {
             let parked = fx.rig.task(task);
             let expiry = parked.0.lease_expires_at.unwrap().as_millis();
             let end = expiry + 10 * LEASE_TERM_MS;
+            let alert = Alert::RestartBound {
+                task,
+                onset: parked.0.created_at,
+                token: parked.0.fencing_token,
+            };
+            let note = Key::Note(alert.id().unwrap());
             for at in [
                 expiry + 1,
                 expiry + stream.between(2, 10 * LEASE_TERM_MS),
                 end,
             ] {
                 fx.at(at - START);
-                let pages = claimable_pages(&fx);
+                let (pages, read) = (claimable_pages(&fx), fx.store.reads(&note));
                 assert_eq!(fx.did(), PassKind::Idle, "at {at}: inside the rest");
                 assert_eq!(claimable_pages(&fx) - pages, 1, "at {at}: one short page");
+                let looked = fx.store.reads(&note) - read;
+                assert_eq!(
+                    looked, 1,
+                    "at {at}: the pass's claim is refused at the stand's note"
+                );
                 assert_eq!(fx.rig.task(task), parked, "at {at}: the row unchanged");
             }
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            assert_eq!(notes.len(), 1, "the refusals write the stand's one note");
             fx.at(end + 1 - START);
             assert_eq!(
                 fx.did(),
@@ -2999,13 +3036,15 @@ mod acceptance {
                 listed,
                 "{leg}: the task at the bound is listed ahead of the pending task, which is listed from one millisecond past its claimable time"
             );
-            let (pages, mut reads) = if late_renewal {
-                let listing = [Key::Task(bound), note.clone()];
-                (3, [listing.clone(), listing].concat())
+            let (pages, reads) = if late_renewal {
+                let (task, granted) = (Key::Task(bound), Key::Task(pending));
+                (
+                    3,
+                    vec![task.clone(), note.clone(), task, note.clone(), granted],
+                )
             } else {
-                (2, vec![Key::Task(bound), note.clone()])
+                (2, vec![Key::Task(bound), note.clone(), Key::Task(pending)])
             };
-            reads.push(Key::Task(pending));
             assert_eq!(
                 pass_seen(&mut fx, &written),
                 Seen {

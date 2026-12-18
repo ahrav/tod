@@ -304,18 +304,18 @@ impl Worker {
             let Ok(listed) = self.claimable_page(after.as_ref()) else {
                 return (Phase::Seeking, PassKind::Idle);
             };
-            let mut resting = true;
+            let mut all_bound = true;
             for &(task, _) in &listed {
                 match self.kernel.claim(task) {
                     Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
                     Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
                     Err(KernelError::RestartBound) => {}
-                    Err(_) => resting = false,
+                    Err(_) => all_bound = false,
                 }
             }
             let last = listed.last().filter(|_| listed.len() == page.get());
             after = last.map(|&(task, at)| (at, Key::Task(task)));
-            if after.is_none() || !resting {
+            if after.is_none() || !all_bound {
                 break;
             }
         }

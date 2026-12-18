@@ -19,11 +19,13 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
 /// at the bound, `claim` writes a single alert and `status` lists that same alert.
 pub(crate) fn restart_alert(task: &Task) -> Alert {
     let excess = task.grants_since_step.saturating_sub(RESTART_BOUND);
-    let token = task.fencing_token.get().saturating_sub(u64::from(excess));
+    let token = task.fencing_token.get().checked_sub(u64::from(excess));
     Alert::RestartBound {
         task: task.id,
         onset: task.created_at,
-        token: FencingToken::new(token).unwrap_or(FencingToken::INITIAL),
+        token: token
+            .and_then(FencingToken::new)
+            .unwrap_or(FencingToken::INITIAL),
     }
 }
 
@@ -37,15 +39,16 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
         .ok_or(KernelError::OutOfRange)
 }
 
-/// `resting` is true while `now` stands at or before the task's `lease_expires_at` plus `rest_ms` of its
-/// `grants_since_step`, and for a task with no expiry or a sum past `u64::MAX`.
+/// A task with `grants_since_step >= RESTART_BOUND` rests through the deadline
+/// `lease_expires_at + rest_ms(grants_since_step)`. If `lease_expires_at` is `None` or the sum exceeds `u64::MAX`,
+/// the task rests for every `now`.
 fn resting(task: &Task, now: Timestamp) -> bool {
     let end = task.lease_expires_at.and_then(|expiry| {
         expiry
             .as_millis()
             .checked_add(rest_ms(task.grants_since_step))
     });
-    end.is_none_or(|end| now.as_millis() <= end)
+    task.grants_since_step >= RESTART_BOUND && end.is_none_or(|end| now.as_millis() <= end)
 }
 
 impl Kernel {
@@ -97,7 +100,7 @@ impl Kernel {
             {
                 return Err(KernelError::LeaseHeld);
             }
-            if held.grants_since_step >= RESTART_BOUND && resting(&held, now) {
+            if resting(&held, now) {
                 return self.refuse_at_restart_bound(unpaused, &held, version, now);
             }
             let token = held

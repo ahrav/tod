@@ -14,10 +14,11 @@ brought the count to the bound: the row's token less the count's excess over the
 `crates/tod-kernel/src/leases/mod.rs` reads it. Each grant raises the count and the token by one, and no other put
 of a claimable task's row moves the token, so the read finds the stand's token on every row that the kernel
 writes. For a row whose excess stands above its token, which no verb writes, the read saturates at token 0. At a
-count at `u32::MAX` a grant raises the token alone, so the stand's token rises with each grant and each rest writes
-a note; no row that the kernel writes reaches that count. The alert's code, text and id frame stand as #215 has
-them: the id still hashes the token, so a later stand of the task, behind a step and eight more grants, takes
-another id.
+count at `u32::MAX` a grant raises the token alone, so where the row's token stands above the count's excess the
+stand's token rises with each grant and each rest writes a note, and where it stands below, as on a row at token 8,
+the read stays at token 0 and the stand keeps one note; no row that the kernel writes reaches that count. The
+alert's code, text and id frame stand as #215 has them: the id still hashes the token, so a later stand of the
+task, behind a step and eight more grants, takes another id.
 
 **One note a stand.** A refusal looks up the note at the stand's id and, where it is absent, writes it as #215
 writes it: the text's blob first, then the note, expected absent, under checks of the store's row and of the task's

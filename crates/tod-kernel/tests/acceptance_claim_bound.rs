@@ -1823,18 +1823,13 @@ mod acceptance {
                 "the row's own token takes another id"
             );
             fx.rig.observer().advance(fx.draw(0, 1_000));
+            let answer = fx.kernel.claim(task);
+            assert_eq!(answer, Err(KernelError::RestartBound), "the rest");
+            assert!(fx.note(id).is_some(), "the note at the id of token 0");
             for grant in 1..=3_u64 {
                 let what = format!("grant {grant}");
                 let (row, _) = fx.row(task);
                 let end = row.lease_expires_at.unwrap().as_millis() + 320 * LEASE_TERM_MS;
-                if grant == 1 {
-                    let answer = fx.kernel.claim(task);
-                    assert_eq!(answer, Err(KernelError::RestartBound), "{what}: the rest");
-                    assert!(
-                        fx.note(id).is_some(),
-                        "{what}: the note at the id of token 0"
-                    );
-                }
                 fx.rig.observer().set(Timestamp::from_millis(end));
                 fx.refused(task, KernelError::RestartBound);
                 fx.rig.observer().set(Timestamp::from_millis(end + 1));

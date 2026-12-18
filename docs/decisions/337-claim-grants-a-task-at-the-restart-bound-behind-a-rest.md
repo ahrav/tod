@@ -90,7 +90,7 @@ alike:
   the same one, with no fenced verb: the road of the rig's four seed lines, 32 of whose 32 grants are such
   takeovers;
 - a run that ends with no step for its own reason, eight times;
-- under #306, whose pull request was open when this entry was written: a seeking pass whose take-in's
+- under #306, landed by pull request #321: a seeking pass whose take-in's
   acknowledgement fails on a dead spool still claims in the same step, the service ends at status 1 with the reason
   `stores`, and the grant is spent with no step. No case of this ticket runs that road.
 

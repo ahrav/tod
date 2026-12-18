@@ -5,9 +5,11 @@ A run of the rig lets a rest of `337-claim-grants-a-task-at-the-restart-bound-be
 gains no acceptance of a task at the bound as blocked. The rig's liveness bound, its fault words, its episodes,
 its roles and its end rule keep every line.
 
-**The clock instant.** `Run::instants` of `crates/tod-sim/src/engine.rs` gives, for a task whose count stands at or
-above `RESTART_BOUND`, its stored expiry plus `rest_ms` of its count, where it gave the expiry; the instant of a task
-below the bound stays the expiry, and the instant of a sum past `u64::MAX` is one that no clock reaches. The fault
+**The clock instant.** `Run::instants` of `crates/tod-sim/src/engine.rs` gives, for a task that is neither done nor
+cancelled and whose count stands at or above `RESTART_BOUND`, its stored expiry plus `rest_ms` of its count, where
+it gave the expiry; the instant of a task below the bound stays the expiry, and so does the instant of a done or
+cancelled task, which the fault phase keeps and which takes no claim. The instant of a sum past `u64::MAX` is one
+that no clock reaches. The fault
 phase and the liveness phase move the store's clock one millisecond past an instant that the clock can reach, so a
 claim behind the rest is granted inside the run, the task steps, and the end rule reads its work done. The unit
 case `the_liveness_clock_moves_past_the_rest_of_a_task_at_the_restart_bound` of `crates/tod-sim/src/engine/tests.rs`

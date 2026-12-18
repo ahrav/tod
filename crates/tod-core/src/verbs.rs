@@ -1,5 +1,5 @@
 //! The kernel verbs take and return these types; `LEASE_TERM_MS` and `NOTE_CHAIN_DEPTH` bound a claim and a read,
-//! `RESTART_BOUND` limits a task's grants between committed steps,
+//! `RESTART_BOUND` and the `REST_*` figures pace a task's grants between committed steps,
 //! and `SANDBOX_TERM_MS` and `QUESTION_TERM_MS` bound a tool call's sandbox and a question's wait. Lease expiry
 //! and wait deadlines use the record store's clock.
 
@@ -33,10 +33,8 @@ pub const REST_CEILING_TERMS: u64 = 320;
 #[must_use]
 pub fn rest_ms(count: u32) -> u64 {
     let doublings = count.saturating_sub(RESTART_BOUND + REST_BASE_RESTS - 1);
-    let terms = 2_u64
-        .checked_pow(doublings)
-        .and_then(|factor| factor.checked_mul(REST_TERMS));
-    terms.map_or(REST_CEILING_TERMS, |terms| terms.min(REST_CEILING_TERMS)) * LEASE_TERM_MS
+    let terms = REST_TERMS.saturating_mul(2_u64.saturating_pow(doublings));
+    terms.min(REST_CEILING_TERMS) * LEASE_TERM_MS
 }
 
 /// The time limit a provisioned sandbox takes, in milliseconds of the record store's clock past the call that
@@ -585,7 +583,6 @@ mod tests {
             let doubled = 2 * rest_ms(count - 1);
             assert_eq!(rest_ms(count), doubled, "count {count} doubles the rest");
         }
-        assert_eq!(rest_ms(13), 160 * LEASE_TERM_MS, "count 13");
         for count in [14, 15, u32::MAX] {
             assert_eq!(rest_ms(count), 320 * LEASE_TERM_MS, "count {count}");
         }

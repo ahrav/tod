@@ -973,7 +973,7 @@ impl Run {
                 let instant = match record {
                     Record::Task(task) => {
                         let ended = matches!(task.state, TaskState::Done | TaskState::Cancelled);
-                        let rest = if task.grants_since_step >= RESTART_BOUND {
+                        let rest = if task.grants_since_step >= RESTART_BOUND && !ended {
                             rest_ms(task.grants_since_step)
                         } else {
                             0

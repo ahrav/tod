@@ -20,13 +20,15 @@ times from `TOD_SEED`. The numbers go on from the fourteen of
 
 Beside its sentence, case 16 starts its first rest behind a renewal under the last grant's token, so the rest
 counts from the renewed expiry, and claims once at a drawn time inside each rest; its grants read one clock and
-make one commit with no put. Case 17 reads `status` under the live lease of a grant behind a rest, which lists no
+make one commit with no blob put. Case 17 reads `status` under the live lease of a grant behind a rest, which lists no
 restart alert for the task, at that lease's expiry, which lists none, and from one millisecond past it, which lists
 the stand's alert again. Case 18 also reads a task inside its rest under the pause, which answers `Paused`, and a
 pause that commits inside the grant's commit behind a rest, which fails it with `Paused` and a conflict on the
-store's row. Case 20 reads each row at the bound as stored and one note for each. Case 21's runner refuses eight
-submits and then answers; each pass inside the rest reads one short page. The kernel's cases state no equality of
-the rest's function.
+store's row. Case 20 reads each row at the bound as stored and one note for each; behind 100 tasks at the
+bound and no eligible task, a claim answered `Unavailable` on the second page and a short second page each end the
+pass `Idle` with the cursor dropped, so each next pass reads two pages from the first. Case 21's runner refuses eight
+submits and then answers; each pass inside the rest reads one short page and looks up the stand's note once, and
+the rest leaves one note. The kernel's cases state no equality of the rest's function.
 
 The unit case `the_rest_of_a_count_doubles_from_ten_lease_terms_to_its_ceiling` in the test module of
 `crates/tod-core/src/verbs.rs` holds the rest's table against the three constants: each count from 0 to 9 gives ten
@@ -68,7 +70,10 @@ the read now falls; the assertions that name a second seeking pass leave with th
   and the pending task's claimable time. New: one pass reads `Claimed` with three page reads: the task at the bound,
   refused with its note's put; the task listed again, refused at the stand's note with no put; the pending task,
   granted. The renewed row stands ungranted and the text is put once. Leaving: the assertions on a second and a
-  third seeking pass, with "no pass ahead of the last grants the pending task".
+  third seeking pass, with "no pass ahead of the last grants the pending task". Two first-pass assertions fold
+  into the case's last one, which reads the task at the bound as stored, or one version on with the renewed expiry
+  behind the late renewal, and the text put once: "the first refused claim leaves the task's row at its stored
+  version" and "the renewal's commit moves the task's expiry, one version on, and nothing else".
 
 Two forge rows that no verb writes, a count past the bound at the token 8, and read the alert at the row's own
 token. Each forged row becomes one the kernel can write, its token raised with its count, and each expectation is

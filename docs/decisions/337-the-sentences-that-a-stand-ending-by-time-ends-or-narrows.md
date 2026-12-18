@@ -128,13 +128,16 @@ task, at a higher token behind a step and eight more grants, takes another note"
 the rustdoc of `AlertKind::RestartBound`, which names the refusal that the alert reports, in a file that this ticket
 leaves.
 
-**The rustdoc.** The change edits the module line of `crates/tod-core/src/verbs.rs`, documents `REST_TERMS`,
-`REST_BASE_RESTS` and `REST_CEILING_TERMS`, and in `crates/tod-kernel/src/leases/mod.rs` gives `restart_alert` the
-stand's token and the new `resting` its rule. The worker's comment check refused three wordings each of the other
-rustdoc that the change touches, so these landed sentences keep their bytes and are narrowed or ended here:
+**The rustdoc.** The change edits the module line of `crates/tod-core/src/verbs.rs` to say that `RESTART_BOUND` and
+the `REST_*` figures pace a task's grants, documents `REST_TERMS`, `REST_BASE_RESTS` and `REST_CEILING_TERMS`, and in
+`crates/tod-kernel/src/leases/mod.rs` gives `restart_alert` the stand's token and the new `resting` its rule. The
+worker's comment check refused two or three wordings each of the other rustdoc that the change touches, so these
+landed sentences keep their bytes and are narrowed or ended here:
 
-- Of `RESTART_BOUND`, "`claim` refuses a task whose `grants_since_step` is at least `RESTART_BOUND`" narrows to a
-  task inside its rest; `rest_ms` carries no rustdoc, and the rule's entry states its schedule.
+- Of `RESTART_BOUND`, "`RESTART_BOUND` limits grants per task between committed steps" ends, as the sentence of
+  #215 above that the bound "bounds a task's restarts": it paces them. Its "`claim` refuses a task whose
+  `grants_since_step` is at least `RESTART_BOUND`" narrows to a task inside its rest; `rest_ms` carries no rustdoc,
+  and the rule's entry states its schedule.
 - Of `claim`, "a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`" narrows to a resting task, and
   "A grant stores the count plus one" to a count below `u32::MAX`, where the raise saturates.
 - Of `claim`, "A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`", and of its
