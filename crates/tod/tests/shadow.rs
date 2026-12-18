@@ -9,8 +9,9 @@ use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tod::serve::layout::Layout;
 use tod::serve::run::Woke;
@@ -136,10 +137,76 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     fs::create_dir(&root).expect("the service root");
     let name = stringify!(shadow_child);
     let mut command = support::rerun(name, name, case.root(), &[]);
-    command.arg("--ignored");
-    let run = support::ran_with(command, name, "");
+    command
+        .arg("--ignored")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let run = support::Child::grouped(command, name).ended();
     assert!(run.status.success(), "{run:?}");
     assert!(String::from_utf8_lossy(&run.stdout).contains("test result: ok. 1 passed;"));
+    case.finish();
+}
+
+/// In the role `WRITERS` the child starts a stand-in whose three writers wait to open their pipes, prints the
+/// writers' process ids and the stand-in's directory on one line, and parks.
+const WRITERS: &str = "writers";
+
+const ESRCH: i32 = 3;
+
+/// A process that has ended holds the state `Z` in `/proc/<pid>/stat` until its parent reaps it. The state
+/// follows the command name, which stands in parentheses.
+fn ended(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with('Z')),
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+        }
+    }
+}
+
+#[test]
+fn a_stop_by_the_guard_ends_the_writers_of_the_childs_stand_in() {
+    use std::os::unix::process::ExitStatusExt;
+    let case = Case::new("shadow-stop");
+    let mut command = support::rerun(stringify!(shadow_child), WRITERS, case.root(), &[]);
+    command
+        .arg("--ignored")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::grouped(command, WRITERS);
+    let leader = child.id().to_string();
+    let line = child.line(support::ERR, "@writers ");
+    let mut fields = line["@writers ".len()..].splitn(4, ' ');
+    let pids = fields.by_ref().take(3);
+    let pids: Vec<u32> = pids.map(|pid| pid.parse().expect("a process id")).collect();
+    let root = PathBuf::from(fields.next().expect("the stand-in's directory"));
+    assert_eq!(pids.len(), 3, "{line}");
+    assert!(
+        !pids.iter().any(|pid| ended(*pid)),
+        "each writer of {pids:?} waits to open its pipe"
+    );
+    child.expire_in(Duration::ZERO);
+    let stopped = child.read_line(support::ERR, "@");
+    let stopped = stopped.expect_err("the guard stops the child at its deadline");
+    assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.why);
+    let deadline = Instant::now() + support::DEADLINE;
+    while !pids.iter().all(|pid| ended(*pid)) {
+        assert!(
+            Instant::now() < deadline,
+            "a writer of {pids:?} outlives the guard's stop"
+        );
+        std::thread::yield_now();
+    }
+    let name = root.file_name().and_then(|name| name.to_str());
+    assert!(
+        root.parent() == case.root().parent()
+            && name.is_some_and(|name| support::case_name(name, &leader)),
+        "{} is a case directory of the stopped child",
+        root.display()
+    );
+    fs::remove_dir_all(&root).expect("the stopped child's stand-in directory is removed");
     case.finish();
 }
 
@@ -147,6 +214,15 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 #[ignore = "the parent starts this child in its case directory"]
 fn shadow_child() {
     let (role, _) = support::role().expect("the parent names the child's role");
+    if role == WRITERS {
+        let mut stand_in = support::StandIn::new();
+        stand_in.serve(&support::keys());
+        let pids: Vec<String> = stand_in.writers().iter().map(u32::to_string).collect();
+        eprintln!("@writers {} {}", pids.join(" "), stand_in.root().display());
+        loop {
+            std::thread::park();
+        }
+    }
     assert_eq!(role, stringify!(shadow_child));
     let case = std::env::current_dir().expect("the case directory");
     let root = case.join("service");

@@ -63,5 +63,9 @@ that paragraph of the listener's entry stands.
 
 This entry narrows a statement in `216-the-service-s-cases-remove-their-case-directory-whole.md`: "Each child
 process of these cases runs under one guard of the fixture, `support::Child`." The service fixture uses that
-guard for the service process. `StandIn` owns its FIFO writer processes and kills and reaps them on drop, so
-writers waiting on a reference that the service never requested also exit.
+guard for the service process. `StandIn` owns its FIFO writer processes and kills and reaps them where its drop
+runs, so writers waiting on a reference that the service never requested also exit there. The shadow case builds
+its `StandIn` in a child under that guard, and a stop by the guard runs no drop in the child.
+`support::Child::grouped` starts that child as the leader of a process group, and the guard's stop and its drop
+of a running child send SIGKILL to the group, which ends the writers that wait to open a pipe. A signal that ends
+the parent test itself runs no guard, and the child then runs on to its own end in its own group.

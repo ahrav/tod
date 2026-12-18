@@ -605,6 +605,8 @@ pub struct Stopped {
 
 /// `Child` guards one child process of a case. `attach` gives each pipe it reads a bound in bytes, and `within`
 /// sets the child's deadline after `spawn` returns. When the guard stops the child, it waits for the exit status.
+/// A child started by `grouped` leads a process group. On stop, the guard signals that group if `try_wait`
+/// returns `Ok(None)`.
 pub struct Child {
     process: std::process::Child,
     role: String,
@@ -612,11 +614,31 @@ pub struct Child {
     sender: Sender<Piped>,
     events: Receiver<Piped>,
     pipes: [Pipe; 2],
+    grouped: bool,
 }
 
 impl Child {
     pub fn start(command: Command, role: &str) -> Self {
         Self::within(command, role, DEADLINE)
+    }
+
+    /// `grouped` starts the child as the leader of a new process group, so the processes that the child starts
+    /// inherit that group by default. `halt` sends SIGKILL to the group if `try_wait` returns `Ok(None)`.
+    pub fn grouped(mut command: Command, role: &str) -> Self {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = Self::start(command, role);
+        child.grouped = true;
+        child
+    }
+
+    /// For a child started by `grouped`, the PID is also the process group ID. The system reserves the PID until a
+    /// wait reaps the child, so after `try_wait` returns `Ok(None)`, `halt` targets the original process group.
+    fn halt(&mut self) {
+        if self.grouped && matches!(self.process.try_wait(), Ok(None)) {
+            let group = i32::try_from(self.process.id()).expect("a process id");
+            let _ = kill(-group, SIGKILL);
+        }
+        let _ = self.process.kill();
     }
 
     pub fn within(mut command: Command, role: &str, deadline: Duration) -> Self {
@@ -630,6 +652,7 @@ impl Child {
             sender,
             events,
             pipes: Default::default(),
+            grouped: false,
         };
         if let Some(out) = out {
             child.attach(OUT, out, CAPTURE);
@@ -670,7 +693,7 @@ impl Child {
     }
 
     fn stop(&mut self, why: &str) -> Stopped {
-        let _ = self.process.kill();
+        self.halt();
         let status = self.process.wait().expect("the child is reaped");
         let why = format!("the child of the role {} {why}", self.role);
         Stopped { why, status }
@@ -830,7 +853,7 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        let _ = self.process.kill();
+        self.halt();
         let _ = self.process.wait();
     }
 }
@@ -857,11 +880,12 @@ pub fn fill_standard_output() -> usize {
 }
 
 pub const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 
 unsafe extern "C" {
-    /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
-    /// value, reads no memory of the caller and reports a refusal through its return value. `pid_t` and `int`
-    /// must be ABI-compatible with `i32`.
+    /// For `pid > 0`, POSIX `kill` targets one process, and for `pid < -1` each process of the group `-pid`. The
+    /// declaration is `safe`: the call takes two integers by value, reads no memory of the caller and reports a
+    /// refusal through its return value. `pid_t` and `int` must be ABI-compatible with `i32`.
     safe fn kill(pid: i32, signal: i32) -> i32;
 }
 
@@ -1144,6 +1168,10 @@ impl StandIn {
 
     pub fn root(&self) -> &Path {
         self.case.root()
+    }
+
+    pub fn writers(&self) -> Vec<u32> {
+        self.writers.iter().map(std::process::Child::id).collect()
     }
 
     /// `report` reads the last start of the stand-in for `reference`: its home, its working directory, the targets
