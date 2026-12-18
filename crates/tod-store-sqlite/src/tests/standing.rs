@@ -21,7 +21,7 @@ use tod_core::records::{
     SubjectId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, encode,
 };
 
-use super::{after_steps, clock, connect, fresh, remove, subject};
+use super::{after_steps, clock, connect, fresh, live, remove, subject};
 use crate::{FILE_NAME, SqliteStore};
 
 const KEY_ORDER_STEP: &str = "\
@@ -584,7 +584,7 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
         let fill_ms = filling.elapsed().as_millis();
         let before = picture(&store);
         drop(store);
-        println!("filled ms={fill_ms} {before:?}");
+        println!("\nfilled ms={fill_ms} {before:?}");
         Some(before)
     };
     if let Some(keep) = std::env::var_os("TOD_STANDING_KEEP") {
@@ -625,6 +625,15 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     watcher.join().expect("the log's watcher");
     let probe = probe.and_then(|probe| probe.join().expect("the second writer"));
     let store = store.expect("open the standing store");
+    let emptying = Instant::now();
+    if !later.is_empty() {
+        let inner = store.inner.lock().expect("lock");
+        let busy: i64 = live(&inner)
+            .query_row(crate::store::TRUNCATE, [], |row| row.get(0))
+            .expect("empty the log");
+        assert_eq!(busy, 0, "the checkpoint ran whole");
+    }
+    let empty_ms = emptying.elapsed().as_millis();
     let (file_after, log_after) = lengths(&dir);
     let reading = Instant::now();
     let after = picture(&store);
@@ -632,7 +641,7 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     drop(store);
     println!(
         "row step={step} events={events} subjects={subjects} smalls={smalls} records={} bytes={} \
-         file_before={file_before} log_before={log_before} open_ms={open_ms} log_peak={} \
+         file_before={file_before} log_before={log_before} open_ms={open_ms} empty_ms={empty_ms} log_peak={} \
          log_grew_until_ms={} file_after={file_after} log_after={log_after} picture_ms={picture_ms} \
          hash={:016x} second_writer={probe:?}",
         after.records,
