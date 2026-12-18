@@ -1025,6 +1025,8 @@ enum Opener {
     /// The holder fails to sync the source compartment's log. The service opens alone and pauses before its
     /// first write or sync of that log.
     Blob,
+    /// The holder fails to sync `spool.db-wal`. The service opens alone.
+    Spool,
 }
 
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
@@ -1095,13 +1097,15 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     first.wait().expect("wait for the first start");
 
     fs::write(case.dir.join("step-holder"), "ahead").expect("write the holder's step");
-    let alone = matches!(opener, Opener::Alone | Opener::Blob);
+    let alone = matches!(opener, Opener::Alone | Opener::Blob | Opener::Spool);
     let failed = if opener == Opener::Blob {
         let listed = fs::read_dir(data.join("blobs")).expect("list the blob store");
         let mut names = listed.filter_map(Result::ok).map(|entry| entry.file_name());
         let file = names.find(|name| name.to_string_lossy().ends_with(".db"));
         let file = file.expect("the source's compartment");
         format!("{}-wal", file.to_string_lossy())
+    } else if opener == Opener::Spool {
+        "spool.db-wal".to_owned()
     } else {
         "store.db-wal".to_owned()
     };
@@ -1166,7 +1170,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         }
     }
 
-    if opener == Opener::Blob {
+    if matches!(opener, Opener::Blob | Opener::Spool) {
         feed(&["b3".to_owned()]);
     }
     fs::write(case.dir.join("step-holder"), "behind").expect("write the holder's step");
@@ -1178,6 +1182,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         let whole = match opener {
             Opener::Alone => cached > 2 && commit == cached,
             Opener::Blob => data.join("blobs").join(&failed).exists(),
+            Opener::Spool => data.join("spool").join(&failed).exists(),
             _ if leased => cached > 2 && commit == cached,
             _ => cached == 2 && commit == 2,
         };
@@ -1191,10 +1196,14 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     }
 
     let shadow = case.dir.join("shadow");
-    let mut start = if opener == Opener::Service {
+    let mut start = if matches!(opener, Opener::Service | Opener::Spool) {
         fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
         let start = serve("later").spawn().expect("start the later service");
-        stand_behind_recovery(&shadow, "store.db", 1);
+        if opener == Opener::Spool {
+            stand_behind_recovery(&shadow, "spool.db", 3);
+        } else {
+            stand_behind_recovery(&shadow, "store.db", 1);
+        }
         start
     } else {
         let kind = if alone { "any touch" } else { "any copy" };
@@ -1261,6 +1270,9 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         start = serve("further").spawn().expect("start a further service");
     }
 
+    if opener == Opener::Spool {
+        feed(&["c1".to_owned()]);
+    }
     let status = Command::new(TOD).arg("status").arg(&data).output();
     let status = status.expect("start tod status");
     let said = String::from_utf8_lossy(&status.stdout).into_owned();
@@ -1389,6 +1401,26 @@ fn the_service_alone_opens_where_a_compartments_log_pages_leave_behind_a_kill_in
         true,
         true,
         Opener::Blob,
+    ));
+}
+
+#[test]
+fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_acknowledgement() {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Spool,
+    ));
+}
+
+#[test]
+#[ignore = "fails on main at 7f628b97: the spool's first-use step writes back and copies frames the device never held, and an append answers code 11"]
+fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_its_acknowledgement()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Spool,
     ));
 }
 
