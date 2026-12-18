@@ -7716,6 +7716,8 @@ mod directory_sync {
         mod the_step_compares_the_log {
             use std::cell::RefCell;
 
+            use super::super::super::identity;
+            use super::super::log;
             use super::super::open_empties_the_log::first_read;
             use super::*;
 
@@ -7750,19 +7752,15 @@ mod directory_sync {
             }
 
             fn write_log(dir: &Path, bytes: &[u8]) {
-                let log = File::options().write(true).open(log_path(dir));
+                let log = File::options().write(true).open(log(dir));
                 let log = log.expect("open the log through the case's own descriptor");
                 log.write_all_at(bytes, 0).expect("write over the log");
-            }
-
-            fn log_path(dir: &Path) -> PathBuf {
-                dir.join(format!("{FILE_NAME}-wal"))
             }
 
             fn set_fixed(dir: &Path) {
                 File::options()
                     .write(true)
-                    .open(log_path(dir))
+                    .open(log(dir))
                     .and_then(|file| file.set_modified(UNIX_EPOCH + FIXED))
                     .expect("set the log's modification time");
             }
@@ -7806,7 +7804,7 @@ mod directory_sync {
                 dir: &Path,
                 connection: Connection,
             ) -> (Result<SqliteStore, OpenError>, Vec<String>) {
-                let (calls, log) = (RefCell::new(Vec::new()), log_path(dir));
+                let (calls, log) = (RefCell::new(Vec::new()), log(dir));
                 let sync = |handle: &File| {
                     let found = handle.metadata()?;
                     let same = |path: &Path| {
@@ -7900,6 +7898,41 @@ mod directory_sync {
             }
 
             #[test]
+            fn a_drop_of_a_commit_under_an_intact_last_frame_is_refused() {
+                let (dir, _) = filled("compare-middle", &[put(2)], &[put(3), put(4)]);
+                let mut copy = read_log(&dir, u64::MAX);
+                assert_eq!(
+                    copy.len(),
+                    12_392,
+                    "the log holds the commits of records 2 to 4 in three frames"
+                );
+                copy[4_152..8_272].fill(0);
+                let main = read_live(&dir.join(FILE_NAME));
+                let mut connection = connect(&dir);
+                let (at, left) = (dir.clone(), copy.clone());
+                let checkpoints = stopped(&mut connection, move || write_log(&at, &left));
+                refused(&dir, adopted(&dir, connection), &checkpoints, &main, &copy);
+                later(&dir, &[subject(1), subject(2)], &[subject(3), subject(4)]);
+                remove(&dir);
+            }
+
+            #[test]
+            fn the_checksum_reads_each_word_in_the_order_the_magic_number_names() {
+                let bytes = [1, 0, 0, 0, 2, 0, 0, 0];
+                assert_eq!(
+                    crate::checksum([0, 0], &bytes, false),
+                    [1, 3],
+                    "little-endian words"
+                );
+                let big = [0x0100_0000, 0x0300_0000];
+                assert_eq!(
+                    crate::checksum([0, 0], &bytes, true),
+                    big,
+                    "big-endian words"
+                );
+            }
+
+            #[test]
             fn with_no_drop_the_same_stop_passes_and_the_pass_empties_the_log() {
                 let (dir, _) = two_commits("compare-control");
                 set_fixed(&dir);
@@ -7938,9 +7971,24 @@ mod directory_sync {
                 );
                 let (copy, main) = (device(&dir, &saved), read_live(&dir.join(FILE_NAME)));
                 let mut connection = connect(&dir);
-                let (at, left) = (dir.clone(), copy.clone());
-                let checkpoints = stopped(&mut connection, move || write_log(&at, &left));
-                refused(&dir, adopted(&dir, connection), &checkpoints, &main, &copy);
+                let (at, left, start) = (dir.clone(), copy.clone(), Arc::new(Mutex::new(None)));
+                let started = Arc::clone(&start);
+                let checkpoints = stopped(&mut connection, move || {
+                    write_log(&at, &left);
+                    *started.lock().expect("the start") = Some(written_by_this_thread());
+                });
+                let answer = adopted(&dir, connection);
+                let wrote = written_by_this_thread();
+                let start = start.lock().expect("the start").take();
+                match (start.flatten(), wrote) {
+                    (Some(start), Some(wrote)) => assert_eq!(
+                        wrote.checked_sub(start),
+                        Some(3_914_032),
+                        "the bytes written between the stop and the call's answer: the header and every admitted frame"
+                    ),
+                    _ => assert!(no_proc_io(), "a reading of the bytes written failed"),
+                }
+                refused(&dir, answer, &checkpoints, &main, &copy);
                 let whole = [subject(1), large(2), large(3), large(4), large(5)];
                 later(&dir, &whole, &[large(6)]);
                 remove(&dir);
@@ -8018,6 +8066,25 @@ mod directory_sync {
                     "the device's copy holds a frame at each admitted frame's place: {}",
                     saved.len()
                 );
+                let (big, be) = (saved[3] & 1 == 1, |bytes: &[u8]| {
+                    u32::from_be_bytes(bytes.try_into().expect("four bytes"))
+                });
+                let (first, second) = (&saved[32..4_152], &saved[4_152..8_272]);
+                let chained = [be(&first[16..20]), be(&first[20..24])];
+                let chained = crate::checksum(
+                    crate::checksum(chained, &second[..8], big),
+                    &second[24..],
+                    big,
+                );
+                assert_eq!(
+                    (
+                        &second[8..16],
+                        &second[4..8],
+                        [be(&second[16..20]), be(&second[20..24])]
+                    ),
+                    (&saved[16..24], &[0_u8; 4][..], chained),
+                    "the spilled frame at record 3's place holds the header's salts, no commit mark and the log's own chain"
+                );
                 let (copy, main) = (device(&dir, &saved), read_live(&dir.join(FILE_NAME)));
                 let mut connection = connect(&dir);
                 let (at, left) = (dir.clone(), copy.clone());
@@ -8074,7 +8141,7 @@ mod directory_sync {
                     set_fixed(&at);
                 });
                 refused(&dir, adopted(&dir, connection), &checkpoints, &main, &copy);
-                let time = fs::metadata(log_path(&dir)).and_then(|found| found.modified());
+                let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
                 let fixed = UNIX_EPOCH + FIXED;
                 assert_eq!(
                     time.ok(),
@@ -8143,6 +8210,7 @@ mod directory_sync {
                 let mut connection = connect(&dir);
                 let held = Arc::new(Mutex::new(None));
                 let (index, kept) = (dir.join(format!("{FILE_NAME}-shm")), Arc::clone(&held));
+                let fixed = dir.clone();
                 let checkpoints = stopped(&mut connection, move || {
                     let file = File::options().read(true).write(true).open(&index);
                     let file = file.expect("open the index through the case's own descriptor");
@@ -8153,8 +8221,14 @@ mod directory_sync {
                     file.write_all_at(&(count + 1).to_ne_bytes(), 96)
                         .expect("write the copied count");
                     *kept.lock().expect("the descriptor") = Some((file, count));
+                    set_fixed(&fixed);
                 });
                 refused(&dir, adopted(&dir, connection), &checkpoints, &main, &log);
+                assert_eq!(
+                    time(&dir),
+                    Some(UNIX_EPOCH + FIXED),
+                    "the log's modification time has not moved"
+                );
                 let count = held
                     .lock()
                     .expect("the descriptor")
@@ -8166,17 +8240,66 @@ mod directory_sync {
                 remove(&dir);
             }
 
+            fn time(dir: &Path) -> Option<std::time::SystemTime> {
+                fs::metadata(log(dir))
+                    .and_then(|found| found.modified())
+                    .ok()
+            }
+
+            #[test]
+            fn a_copied_count_equal_to_the_admitted_count_passes() {
+                let dir = logged_store("compare-copied-equal");
+                let mut connection = connect(&dir);
+                let (at, seen) = (dir.clone(), Arc::new(Mutex::new(None)));
+                let row = Arc::clone(&seen);
+                let checkpoints = stopped(&mut connection, move || {
+                    let sql = "PRAGMA main.wal_checkpoint(PASSIVE)";
+                    let read = connect(&at).query_row(sql, [], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    });
+                    *row.lock().expect("the peer's row") = Some(read);
+                });
+                let (answer, syncs) = adopted(&dir, connection);
+                let row = seen.lock().expect("the peer's row").take();
+                assert_eq!(
+                    row,
+                    Some(Ok((0, 1, 1))),
+                    "a peer's pass copied the one admitted frame at the stop"
+                );
+                let store = answer.expect("the call");
+                assert_eq!(
+                    syncs,
+                    [
+                        "the log at 4152, moved: true",
+                        "the log at 0, moved: true",
+                        "the directory"
+                    ],
+                    "the written log's sync, the emptied log's, then the directory"
+                );
+                let compiled = checkpoints.load(Ordering::SeqCst);
+                assert_eq!(compiled, 1, "one checkpoint statement behind the stop");
+                reads(&store, &[subject(1), subject(2)], &[]);
+                drop(store);
+                remove(&dir);
+            }
+
             #[test]
             fn a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written() {
                 let dir = logged_store("compare-cut");
+                let cut = log(&dir);
                 let (main, log) = bytes(&dir);
                 assert_eq!(log.len(), 4_152, "the log holds its header and one frame");
                 let mut connection = connect(&dir);
-                let cut = log_path(&dir);
+                let fixed = dir.clone();
                 let checkpoints = stopped(&mut connection, move || {
                     let file = File::options().write(true).open(&cut);
                     let cut = file.and_then(|file| file.set_len(4_052));
                     cut.expect("cut 100 bytes off the log");
+                    set_fixed(&fixed);
                 });
                 refused(
                     &dir,
@@ -8184,6 +8307,11 @@ mod directory_sync {
                     &checkpoints,
                     &main,
                     &log[..4_052],
+                );
+                assert_eq!(
+                    time(&dir),
+                    Some(UNIX_EPOCH + FIXED),
+                    "the log's modification time has not moved"
                 );
                 remove(&dir);
             }
@@ -8228,6 +8356,7 @@ mod directory_sync {
                 remove(&dir);
             }
 
+            #[cfg(target_os = "linux")]
             fn entry(key: (u64, u64)) -> Option<(usize, bool)> {
                 let list = crate::SHARES
                     .lock()
@@ -8236,11 +8365,7 @@ mod directory_sync {
                 Some((entry.shares, entry.index.is_some()))
             }
 
-            fn file_key(main: &Path) -> (u64, u64) {
-                let found = fs::metadata(main).expect("read the store file's metadata");
-                (found.dev(), found.ino())
-            }
-
+            #[cfg(target_os = "linux")]
             fn index_of(dir: &Path) -> PathBuf {
                 let canonical =
                     fs::canonicalize(dir).expect("the store directory's canonical path");
@@ -8279,7 +8404,7 @@ mod directory_sync {
             #[test]
             fn the_shared_descriptor_closes_with_the_last_handle_and_behind_a_refusal() {
                 let dir = logged_store("compare-shared");
-                let (key, index) = (file_key(&dir.join(FILE_NAME)), index_of(&dir));
+                let (key, index) = (identity(&dir.join(FILE_NAME)), index_of(&dir));
                 let store = SqliteStore::open(&dir, clock()).expect("an open that runs the step");
                 assert_eq!(
                     (entry(key), links(&index)),
@@ -8291,9 +8416,9 @@ mod directory_sync {
                 remove(&dir);
 
                 let dir = logged_store("compare-shared-refused");
-                let (key, index) = (file_key(&dir.join(FILE_NAME)), index_of(&dir));
+                let (key, index) = (identity(&dir.join(FILE_NAME)), index_of(&dir));
                 let mut connection = connect(&dir);
-                let (seen, cut) = (Arc::new(Mutex::new(None)), log_path(&dir));
+                let (seen, cut) = (Arc::new(Mutex::new(None)), log(&dir));
                 let at_stop = Arc::clone(&seen);
                 let _ = stopped(&mut connection, move || {
                     *at_stop.lock().expect("the entry at the stop") = Some(entry(key));
@@ -8314,7 +8439,7 @@ mod directory_sync {
 
                 let dir = logged_store("compare-shared-linked");
                 let (main, second) = (dir.join(FILE_NAME), dir.join("second"));
-                let (key, index) = (file_key(&main), index_of(&dir));
+                let (key, index) = (identity(&main), index_of(&dir));
                 let connection = connect(&dir);
                 fs::hard_link(&main, &second).expect("give the store file a second name");
                 let answer = SqliteStore::from_connection(connection, clock()).map(drop);
@@ -8347,23 +8472,30 @@ mod directory_sync {
                         (dir, first.expect("the first handle opens the store"))
                     };
                     first.commit(put(7)).expect("the first handle commits");
-                    let (key, index) = (file_key(&dir.join(FILE_NAME)), index_of(&dir));
+                    let (key, index) = (identity(&dir.join(FILE_NAME)), index_of(&dir));
                     let ahead = shared_byte(&index);
                     let second = SqliteStore::open(&dir, clock()).expect("a second open");
-                    assert_eq!(entry(key), Some((2, true)), "the second open ran the step");
-                    drop(second);
-                    assert_eq!(
-                        (ahead, shared_byte(&index)),
-                        (true, true),
-                        "the lock table lists the process's shared byte on the index ahead of the second open and behind the second handle's drop; created: {created}"
-                    );
+                    let ran = entry(key);
                     first
                         .commit(put(8))
                         .expect("the first handle commits again");
-                    assert!(
-                        holds(&first, 8),
-                        "the first handle reads; created: {created}"
+                    let third = SqliteStore::open(&dir, clock()).expect("a third open");
+                    let reused = entry(key);
+                    drop((third, second));
+                    assert_eq!(
+                        (ahead, shared_byte(&index)),
+                        (true, true),
+                        "the lock table lists the process's shared byte on the index ahead of the second open and behind the third and the second handle's drops; created: {created}"
                     );
+                    assert_eq!(
+                        (ran, reused),
+                        (Some((2, true)), Some((3, true))),
+                        "the second open ran the step, and the third's step read through the same entry"
+                    );
+                    first
+                        .commit(put(9))
+                        .expect("the first handle commits once more");
+                    reads(&first, &[subject(8), subject(9)], &[]);
                     drop(first);
                     assert_eq!(
                         (entry(key), links(&index)),

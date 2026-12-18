@@ -121,6 +121,7 @@ struct Inner {
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// Fields drop in their order, so `connection` closes ahead of this share's drop.
     _share: Share,
 }
 
@@ -312,7 +313,7 @@ impl SqliteStore {
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
     /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
-    /// When `rewrite_prefix` answers `None` for the index's salts, or a sum other than the index header's, `open` returns `OpenError::Failed` at `COMPARE` with class `ErrorClass::Other` and code 0.
+    /// When `compare` returns `Err(REFUSED)`, `open` returns `OpenError::Failed` at `COMPARE` with class `ErrorClass::Other` and code 0.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
@@ -520,7 +521,7 @@ impl SqliteStore {
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
-    /// If the log's salts differ from the index's, or the sum from `rewrite_prefix` differs from the index header's, `from_connection` returns `REFUSED`: `OpenError::Failed` with step `COMPARE`, class `ErrorClass::Other` and code 0.
+    /// When `compare` returns `Err(REFUSED)`, `from_connection` returns `OpenError::Failed` with step `COMPARE`, class `ErrorClass::Other` and code 0.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
@@ -1085,20 +1086,22 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
 
 /// `index_header` reads through the index descriptor retained in `SHARES`, preserving the engine's record locks.
 fn index_header(main: &Path) -> Option<[u8; 100]> {
-    let (file, named) = (
-        fs::metadata(main).ok()?,
-        fs::metadata(sidecar(main, "-shm")).ok()?,
-    );
+    let shm = sidecar(main, "-shm");
+    let (file, named) = (fs::metadata(main).ok()?, fs::symlink_metadata(&shm).ok()?);
+    let key = (file.dev(), file.ino());
+    let at = Some((named.dev(), named.ino())).filter(|at| named.is_file() && *at != key)?;
     let mut list = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = list
-        .iter_mut()
-        .find(|entry| entry.key == (file.dev(), file.ino()))?;
-    let held = entry.index.as_ref().and_then(|index| index.metadata().ok());
-    if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
-        entry.index = Some(File::open(sidecar(main, "-shm")).ok()?);
+    let entry = list.iter_mut().find(|entry| entry.key == key)?;
+    let identity = |index: &File| index.metadata().map(|held| (held.dev(), held.ino()));
+    match entry.index.as_ref().map(identity) {
+        Some(Err(_)) => return None,
+        Some(Ok(held)) if held == at => {}
+        _ => entry.index = Some(File::open(&shm).ok()?),
     }
+    let index = entry.index.as_ref();
+    let index = index.filter(|index| identity(index).is_ok_and(|held| held == at))?;
     let mut header = [0; 100];
-    entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
+    index.read_exact_at(&mut header, 0).ok()?;
     Some(header)
 }
 
@@ -1159,7 +1162,8 @@ fn rewrite_prefix(
         return Ok(None);
     }
     log.write_all_at(&header, 0)?;
-    let (big, frame) = (header[3] & 1 == 1, usize::try_from(frame).unwrap_or(PIECE));
+    let big = header[3] & 1 == 1;
+    let frame = usize::try_from(frame).unwrap_or(PIECE);
     let mut sum = checksum([0, 0], &header[..24], big);
     let mut piece = vec![0; (PIECE / frame).max(1) * frame];
     for at in (32..end).step_by(piece.len()) {
