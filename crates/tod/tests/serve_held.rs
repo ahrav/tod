@@ -33,8 +33,8 @@ use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Tra
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
     Authority, CancelRule, CompartmentId, CorrelationId, DestinationId, EffectKind, Event, EventId,
-    EventStatus, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Task, TaskId,
-    TaskState, Timestamp, Trigger, WorkerId,
+    EventStatus, Key, Operation, OperationId, OperationState, Receipt, ScopeId, Serves, Task,
+    TaskId, TaskState, Timestamp, Trigger, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
@@ -2310,6 +2310,65 @@ fn a_full_volume_inside_the_sinks_line_ends_the_service_and_leaves_a_partial_lin
             !torn.is_empty(),
             "a count of free pages leaves a partial line"
         );
+    }
+    case.finish();
+}
+
+fn made_operation(salt: u128) -> Operation {
+    let at = Timestamp::from_millis(START);
+    let scope = ScopeId::mint(at, 1).expect("a scope's id");
+    let compartment = CompartmentId::of(scope);
+    let task = TaskId::mint(at, salt).expect("a task's id");
+    let kind = EffectKind::new("comment").expect("an effect's kind");
+    let id = OperationId::derive(compartment, task, Serves::Goal, &kind, &destination());
+    let hash = tod_core::records::ContentHash::of(PAYLOAD);
+    Operation::new(id, task, hash, destination(), scope, compartment, at)
+}
+
+fn line_of(operation: &Operation, ordinal: usize) -> String {
+    let key = hex(operation.id.as_bytes());
+    let hash = hex(operation.payload_hash.as_bytes());
+    sink_line(&key, &hex(PAYLOAD), &hash, ordinal)
+}
+
+const LOOKUPS: usize = 64;
+
+#[test]
+fn a_partial_line_refuses_the_lookup_of_each_key_it_can_open_on_every_call() {
+    let case = Case::new("serve-held-lengths");
+    let path = case.root().join(SINK);
+    let (held, torn) = (made_operation(2), made_operation(3));
+    let first_digit = |row: &Operation| hex(row.id.as_bytes()).as_bytes()[0];
+    let others = (4..).map(made_operation);
+    let other = others.take(64).find(|row| first_digit(row) != first_digit(&torn));
+    let other = other.expect("a key with another first digit");
+    let (whole, line) = (line_of(&held, 1), line_of(&torn, 2));
+    for cut in [1, KEY_OPENS, KEY_OPENS + 1, 40, 72, 73, 74, 100, line.len() - 1] {
+        let bytes = [whole.as_bytes(), &line.as_bytes()[..cut]].concat();
+        std::fs::write(&path, &bytes).expect("the file is written");
+        let sink = FileDestination::open(&path).expect("the file opens");
+        let rows = [&held, &torn, &other];
+        let looks = |sink: &FileDestination| rows.map(|row| looked(sink, row));
+        let once = looks(&sink);
+        for _ in 0..LOOKUPS {
+            assert_eq!(looks(&sink), once, "a later lookup answers as the first");
+        }
+        let sends = rows.map(|row| match sink.deliver(row, PAYLOAD) {
+            Ok(receipt) => receipt.as_str().to_owned(),
+            Err(error) => format!("{:?}", error.kind()),
+        });
+        drop(sink);
+        let successor = FileDestination::open(&path).expect("the file opens again");
+        assert_eq!(looks(&successor), once, "a new handle answers as the first");
+        let left = std::fs::read(&path).expect("the file reads");
+        assert_eq!(left, bytes, "no call changes the file");
+        eprintln!(
+            "held: lengths: a partial line of {cut} bytes: lookup of a held key, of the line's key and \
+             of a third key {once:?}; deliver {sends:?}"
+        );
+        let third = if cut <= KEY_OPENS { UNAVAILABLE } else { "None" };
+        assert_eq!(once, ["Some(line-1)", UNAVAILABLE, third]);
+        assert_eq!(sends, ["line-1", "Unavailable", "Unavailable"]);
     }
     case.finish();
 }
