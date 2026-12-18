@@ -89,6 +89,7 @@ impl Fixture {
             fail_due: Mutex::new(None),
             show_claimable: Mutex::new(None),
             after_now: Mutex::new(None),
+            fail_reading: Mutex::new(None),
             gets: AtomicUsize::new(0),
         });
         let own = rig.ports.worker();
@@ -402,6 +403,8 @@ struct Clocked {
     /// With `after_now` set, the next `now` that reaches `inner.now()` consumes the timestamp, sets the clock to it,
     /// and returns the pre-update result.
     after_now: Mutex<Option<Timestamp>>,
+    /// The count of `now` calls that answer before one fails `Unavailable`.
+    fail_reading: Mutex<Option<usize>>,
     /// The count of `get` calls since the last `now` call.
     gets: AtomicUsize,
 }
@@ -420,6 +423,19 @@ impl RecordStore for Clocked {
                 "an armed clock failure",
             ));
         }
+        let mut armed = locked(&self.fail_reading);
+        match armed.as_mut() {
+            Some(0) => {
+                *armed = None;
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "an armed reading failure",
+                ));
+            }
+            Some(left) => *left -= 1,
+            None => {}
+        }
+        drop(armed);
         if let Some(at) = locked(&self.after_now).take() {
             let now = self.inner.now();
             self.inner.records().set(at);
@@ -6481,6 +6497,156 @@ mod acceptance {
             let want = (PassKind::Quiet, vec![Ok(())], Some(START + renewal));
             let first = "the run's first pass takes in";
             assert_eq!((pass.did, tried, took), want, "{first}");
+        }
+
+        /// `written` collects the key of each put of every commit that applies from this call on, in order.
+        fn written(fx: &Fixture) -> Arc<Mutex<Vec<Key>>> {
+            let keys = Arc::new(Mutex::new(vec![]));
+            let kept = keys.clone();
+            fx.store.record_commits(move |transaction| {
+                locked(&kept).extend(transaction.puts().iter().map(Put::key));
+            });
+            keys
+        }
+
+        #[test]
+        fn held_run_ends_at_a_deadline_that_its_take_in_reaches() {
+            let seed = tod_seed();
+            let name = "held_run_ends_at_a_deadline_that_its_take_in_reaches";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 16);
+            let claimed = stream.between(1, 5_000);
+            let below = stream.between(1, TAKE_IN_MS - 1);
+            let ran = stream.between(TAKE_IN_MS, LEASE_TERM_MS / 3 - 2_001);
+            let left = ran + stream.between(1, 2_000);
+            let read = Turn {
+                request: RequestKind::Read,
+                refused: None,
+                dispatched: false,
+            };
+            for short in [0, 1] {
+                let mut fx = Fixture::new(limits(200, left, page), 0, &[]);
+                let task = fx.task("recheck");
+                fx.play(seed, move |_| reader(Key::Task(task)));
+                fx.at(claimed);
+                fx.start();
+                let deadline = START + claimed + left;
+                let reads = fx.store.clock_reads();
+                let (pass, tried, took) = placed(&mut fx, claimed + below);
+                let want = (false, PassKind::Relayed(read.clone()), vec![], None);
+                let got = (pass.renewed, pass.did, tried, took);
+                assert_eq!(got, want, "a pass below the bound");
+                let top = "a pass that takes nothing in reads the store's clock at its top alone";
+                assert_eq!(fx.store.clock_reads() - reads, 1, "{top}");
+
+                let handle = fx.rig.worker_store();
+                let carried = Timestamp::from_millis(deadline - short);
+                fx.store.before_commit(move || handle.set(carried));
+                let keys = written(&fx);
+                let (polls, answers) = (fx.polls(), locked(&fx.logged.answers).clone());
+                let (mut log, row, reads) = (fx.log(), fx.rig.task(task), fx.store.clock_reads());
+                let (pass, tried, took) = placed(&mut fx, claimed + ran);
+                let leg = format!("the take-in carries the clock {short} ms short of the deadline");
+                let got = (pass.renewed, pass.did, tried, took);
+                let cursor = Key::SourceCursor(fx.rig.source.clone());
+                let taken = Some(START + claimed + ran);
+                if short == 0 {
+                    let ended = PassKind::Ended(EndCause::Deadline);
+                    assert_eq!(got, (false, ended, vec![Ok(())], taken), "{leg}");
+                    assert_eq!(fx.polls(), polls, "{leg}: no poll");
+                    let answered = locked(&fx.logged.answers).clone();
+                    assert_eq!(answered, answers, "{leg}: no answer");
+                    log.extend([RunEvent::Stopped, RunEvent::Ended(RunEnd::Stopped)]);
+                    assert_eq!(fx.log(), log, "{leg}: one stop and no hand-over");
+                    let stops = locked(&fx.logged.stops).clone();
+                    assert_eq!(stops, [fx.run()], "{leg}: the worker stops the run once");
+                } else {
+                    assert_eq!(
+                        got,
+                        (false, PassKind::Relayed(read.clone()), vec![Ok(())], taken),
+                        "{leg}"
+                    );
+                    assert_eq!(fx.polls(), polls + 1, "{leg}: one poll");
+                    let reply = RunReply::Record(Record::Task(row.0.clone()));
+                    log.extend([RunEvent::Asked(2), RunEvent::Answered(2, reply)]);
+                    assert_eq!(fx.log(), log, "{leg}: the relay of the queued read");
+                    assert_eq!(fx.stops(), 0, "{leg}: the run is kept");
+                }
+                assert_eq!(
+                    fx.now(),
+                    deadline - short,
+                    "{leg}: the hook moved the clock"
+                );
+                assert_eq!(
+                    *locked(&keys),
+                    [cursor],
+                    "{leg}: the take-in's commit alone"
+                );
+                assert_eq!(fx.rig.task(task), row, "{leg}: the run's task row stands");
+                let readings = "the reading at the top, the take-in's four and the one behind them";
+                assert_eq!(fx.store.clock_reads() - reads, 6, "{leg}: {readings}");
+            }
+        }
+
+        #[test]
+        fn held_run_keeps_its_phase_where_the_reading_behind_its_take_in_fails() {
+            let seed = tod_seed();
+            let name = "held_run_keeps_its_phase_where_the_reading_behind_its_take_in_fails";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 16);
+            let claimed = stream.between(1, 5_000);
+            let at = claimed + LEASE_TERM_MS / 3 + stream.between(0, 2_000);
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let task = fx.task("recheck-fails");
+            fx.play(seed, move |_| reader(Key::Task(task)));
+            fx.at(claimed);
+            fx.start();
+            let answering = "the reading at the top, the renewal's and the take-in's four answer";
+            *locked(&fx.clocked.fail_reading) = Some(6);
+            let (polls, answers) = (fx.polls(), locked(&fx.logged.answers).clone());
+            let (log, reads) = (fx.log(), fx.store.clock_reads());
+            let (pass, tried, took) = placed(&mut fx, at);
+            let got = (pass.renewed, pass.did, tried, took);
+            let want = (
+                true,
+                PassKind::Quiet,
+                vec![Ok(()), Ok(())],
+                Some(START + at),
+            );
+            assert_eq!(got, want, "the pass whose reading behind its take-in fails");
+            assert_eq!(*locked(&fx.clocked.fail_reading), None, "the failure fired");
+            assert_eq!(fx.store.clock_reads() - reads, 6, "{answering}");
+            assert_eq!(fx.polls(), polls, "no poll");
+            assert_eq!(*locked(&fx.logged.answers), answers, "no answer");
+            assert_eq!(fx.log(), log, "no stop and no hand-over");
+            let renewed = START + at + LEASE_TERM_MS;
+            assert_eq!(fx.expiry(task), renewed, "the pass renewed the lease");
+
+            let read = Turn {
+                request: RequestKind::Read,
+                refused: None,
+                dispatched: false,
+            };
+            let (pass, tried, took) = placed(&mut fx, at + TAKE_IN_MS - 1);
+            let got = (pass.renewed, pass.did, tried, took);
+            let want = (false, PassKind::Relayed(read.clone()), vec![], None);
+            let kept = "the next pass relays under the renewed lease and takes nothing in";
+            assert_eq!(got, want, "{kept}");
+            let reply = RunReply::Record(Record::Task(fx.rig.task(task).0));
+            assert_eq!(fx.reply(1), reply, "the run's first request");
+            let (pass, tried, took) = placed(&mut fx, at + TAKE_IN_MS);
+            let got = (pass.renewed, pass.did, tried, took);
+            let want = (
+                false,
+                PassKind::Relayed(read),
+                vec![Ok(())],
+                Some(START + at + TAKE_IN_MS),
+            );
+            assert_eq!(
+                got, want,
+                "the pass a bound behind the failed pass's reading takes in"
+            );
+            assert_eq!(fx.expiry(task), renewed, "no pass renews again");
         }
     }
 }
