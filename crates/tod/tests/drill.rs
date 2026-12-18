@@ -1605,6 +1605,60 @@ mod dr_1_the_hidden_word {
     }
 
     #[test]
+    fn the_hidden_word_refuses_a_relative_marked_root_whose_chain_holds_a_sticky_writable_directory()
+     {
+        let live = Case::new("drill-hidden-relative");
+        let elsewhere = Case::new("drill-hidden-relative-tmp");
+        let world = World::build(live.root(), Drill::KillAfterAccept, 0).expect("a world");
+        let mut made = fs::read_dir(live.root()).expect("a listing");
+        let run = made.next().expect("the run directory").expect("an entry");
+        let run = run.path();
+        assert!(made.next().is_none(), "one run directory");
+        let tmp = dir(&elsewhere, "tmp", 0o700);
+        let end = elsewhere.root().join("watch-end");
+        let marker = marked(&run);
+        let name = Path::new(run.file_name().expect("the run directory's name"));
+        let spellings = [(run.as_path(), tmp.as_path()), (name, live.root())];
+        let at = drill::world::START.as_millis().to_string();
+        let held = |root: &Path, cwd: &Path| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command
+                .arg(HOLDER)
+                .arg(root)
+                .args([at.as_str(), "0"])
+                .env("TMPDIR", &tmp)
+                .current_dir(cwd)
+                .stdin(Stdio::null());
+            let output = command.output().expect("the binary runs");
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let streams = (text(&output.stdout), text(&output.stderr));
+            (output.status.code(), streams)
+        };
+        let silent = (String::new(), String::new());
+        for (root, cwd) in spellings {
+            let read = held(root, cwd);
+            assert_eq!(read, (Some(1), silent.clone()), "{}", root.display());
+        }
+        let var = run.join("var");
+        fs::set_permissions(&var, Permissions::from_mode(0o1777)).expect("the mode is set");
+        let before = tree(&run);
+        let usage = (String::new(), format!("{USAGE}\n"));
+        for (root, cwd) in spellings {
+            let read = held(root, cwd);
+            assert_eq!(read, (Some(2), usage.clone()), "{}", root.display());
+            unopened(&run, &end, || held(root, cwd));
+            assert_eq!(tree(&run), before, "{}", root.display());
+        }
+        fs::set_permissions(&var, Permissions::from_mode(0o700)).expect("the mode is set back");
+        fs::remove_file(&marker).expect("the marker is removed");
+        assert!(world.remove(), "the run's names are removed");
+        assert_eq!(support::listing(&tmp), Vec::new());
+        for case in [live, elsewhere] {
+            case.finish();
+        }
+    }
+
+    #[test]
     fn no_file_of_the_service_names_the_hooked_form() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut service = vec![src.join("serve.rs")];

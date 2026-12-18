@@ -340,8 +340,9 @@ fn holder(
         return Err(Held::Usage);
     }
     let uid = stores::run_user().map_err(failed)?;
-    let layout = Layout::new(dir).map_err(failed)?;
-    if !confined(dir, &layout, uid) || budgeted(layout.data()).is_err() {
+    let root = stores::resolve(dir).map_err(failed)?;
+    let layout = Layout::new(&root).map_err(failed)?;
+    if !confined(&root, &layout, uid) || budgeted(layout.data()).is_err() {
         return Err(Held::Usage);
     }
     let entropy = Arc::new(InMemoryEntropy::new(seed));

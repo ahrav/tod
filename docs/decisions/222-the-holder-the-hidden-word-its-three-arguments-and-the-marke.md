@@ -24,7 +24,17 @@ private layout. Before it opens a store or the sink, `drill::kill::hold` reads b
 at the last component, that `<directory>/drill`, the record store's file and the sink are regular files of the
 run's user with one link and no group or other bits, that the data, records and blobs directories are private
 directories of the run's user, and that each directory from `<directory>` down to the data directory is a
-directory of the run's user that no group or other user can write (`stores::refused`). It then reads that the
+directory of the run's user that no group or other user can write (`stores::refused`). Behind its first read of
+the marker the holder resolves `<directory>` once to an absolute path and uses that one root for the layout and
+for this check, so a directory inside the root is judged as inside it however the caller spelled the root: the
+exceptions of `stores::refused` for a directory of the system's first user or one with the sticky bit hold above
+the root alone. The case
+`the_hidden_word_refuses_a_relative_marked_root_whose_chain_holds_a_sticky_writable_directory` gives the built
+binary the marked run directory of a world that the case holds open, by its absolute path and by its name from
+the directory above it. With `var` at mode 0700 both spellings pass the layout check and exit 1, since the store
+holds no task. With `var` at mode 1777, which any user can write under the sticky bit, both read status 2 and the
+usage line, with the run directory unopened. The
+holder then reads that the
 record store's file and its log together hold at most 8 MiB, `drill::world::STORE_BUDGET`, by
 `drill::world::budgeted`, the check that the world's snapshot runs ahead of its scan: the holder scans the task
 kind to find its one task through a handle of its own, which the budget on the world's handle does not guard. The
