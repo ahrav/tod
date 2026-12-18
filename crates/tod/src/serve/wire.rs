@@ -1,6 +1,6 @@
 use std::sync::Arc;
 #[cfg(feature = "listener-https")]
-use std::{collections::BTreeSet, net::IpAddr, path::Path};
+use std::{collections::BTreeSet, io::Write, net::IpAddr, path::Path};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -33,6 +33,8 @@ use super::{
     layout::{Layout, SPOOL},
     setup,
 };
+#[cfg(feature = "listener-https")]
+use crate::stores::{self, Lock, Unlocked};
 
 pub struct Fixed {
     pub runner: Arc<InMemoryRunner>,
@@ -62,6 +64,9 @@ pub struct Wired {
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
     pub listener: Bound,
+    /// The service locks `var/tod` before its first health-file write. Keeping `lock` last holds that lock
+    /// while `Wired` drops the opened handles and their lease.
+    pub lock: Lock,
 }
 
 #[must_use]
@@ -101,6 +106,17 @@ pub fn wire(
     let layout = Layout::new(root).ok()?;
     let clock = Arc::new(OsClock::system());
     layout.make().ok()?;
+    let lock = match stores::lock(layout.tod()) {
+        Ok(lock) => lock,
+        Err(Unlocked::Held) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "tod serve: another process holds the root"
+            );
+            return None;
+        }
+        Err(Unlocked::Failed(_)) => return None,
+    };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
     let started = open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy)| {
@@ -118,6 +134,7 @@ pub fn wire(
             clock,
             entropy,
             listener,
+            lock,
         }),
         Err(reason) => {
             let _ = health.write(Status::Unhealthy(reason));

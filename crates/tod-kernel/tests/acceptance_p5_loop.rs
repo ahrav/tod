@@ -2240,7 +2240,7 @@ mod acceptance {
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("unlisted");
-            *locked(&fx.clocked.fail_due) = Some(1);
+            *locked(&fx.clocked.fail_due) = Some(2);
             assert_eq!(
                 fx.did(),
                 PassKind::Idle,
@@ -2652,7 +2652,7 @@ mod acceptance {
 
             let (mut fx, _, eligible) = fixture(64, 1);
             let what = "behind 64 tasks at the bound, a failed read of the second page";
-            *locked(&fx.clocked.fail_due) = Some(2);
+            *locked(&fx.clocked.fail_due) = Some(3);
             let start = claimable_pages(&fx);
             assert_eq!(fx.did(), PassKind::Idle, "{what}");
             assert_eq!(
