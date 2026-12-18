@@ -25,6 +25,7 @@ const ROOMY: u64 = 1 << 50;
 struct Holds {
     inner: Arc<dyn ModelAccess>,
     last: Mutex<Cost>,
+    counts: Mutex<(u64, u64)>,
 }
 
 impl ModelAccess for Holds {
@@ -43,7 +44,13 @@ impl ModelAccess for Holds {
         correlation: CorrelationId,
         request: &ModelRequest<'_>,
     ) -> Result<ModelAnswer, ModelError> {
-        self.inner.call(correlation, request)
+        let answer = self.inner.call(correlation, request);
+        if let Ok(answer) = &answer {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            counts.0 += answer.usage.input;
+            counts.1 += answer.usage.cached;
+        }
+        answer
     }
 }
 
@@ -68,24 +75,29 @@ fn world(model: Arc<dyn ModelAccess>, cap: u64) -> World {
     let home = CompartmentId::of(scope);
     let authority = Authority::empty().with_read(home);
     let budget = Budget::capped_at(Cost::from_billionths(cap));
-    let task = TaskId::mint(at(), 2).expect("a time inside the id range");
-    for record in [
-        Record::Scope(Scope::new(scope, authority, budget, home, at())),
-        Record::Task(Task::new(task, Serves::Goal, scope, home, at())),
-    ] {
-        let put = Transaction::new().put(record, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
-    }
+    let record = Record::Scope(Scope::new(scope, authority, budget, home, at()));
+    let put = Transaction::new().put(record, Expect::Absent);
+    assert_eq!(memory.record_store().commit(put), Ok(()));
+    handle(memory, model, scope, 2)
+}
+
+fn handle(memory: InMemoryPorts, model: Arc<dyn ModelAccess>, scope: ScopeId, n: u128) -> World {
+    let home = CompartmentId::of(scope);
+    let task = TaskId::mint(at(), n).expect("a time inside the id range");
+    let record = Record::Task(Task::new(task, Serves::Goal, scope, home, at()));
+    let put = Transaction::new().put(record, Expect::Absent);
+    assert_eq!(memory.record_store().commit(put), Ok(()));
     let holds = Arc::new(Holds {
         inner: model,
         last: Mutex::new(Cost::from_billionths(0)),
+        counts: Mutex::default(),
     });
     let mut ports = memory.ports();
     ports.model_access = holds.clone();
-    let worker = WorkerId::mint(at(), 3).expect("a time inside the id range");
+    let worker = WorkerId::mint(at(), n + 1).expect("a time inside the id range");
     let kernel = Kernel::new(ports, worker);
     let lease = kernel.claim(task).expect("a new task is claimable");
-    let run = RunId::mint(at(), 4).expect("a time inside the id range");
+    let run = RunId::mint(at(), n + 2).expect("a time inside the id range");
     kernel.begin_run(&lease, run, &[]).expect("the run begins");
     World {
         memory,
@@ -315,8 +327,81 @@ fn capped(subject: &Subject, event: Event, policy: &ModelPolicy) -> (usize, Stri
         }
     }
     world.close(&mut sum);
+    let counts = *world
+        .holds
+        .counts
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let end = format!(
+        "{end}; {} input tokens, {} of them cached",
+        counts.0, counts.1
+    );
     let billed = subject.provider.billed().iter().sum();
     (sum.turns, end, sum, billed)
+}
+
+#[test]
+fn two_handles_over_one_adapter() {
+    let subject = rig::sound();
+    let policy = policy("small", 64);
+    let mut first = world(subject.model.clone(), ROOMY);
+    let mut second = handle(
+        first.memory.worker(),
+        subject.model.clone(),
+        first.scope,
+        12,
+    );
+    let (mut ours, mut theirs) = (Figures::default(), Figures::default());
+    let turns = |world: &mut World, sum: &mut Figures| {
+        let rows = (0..40).map(|_| world.turn(Event::Plain, &policy, NO_LIMIT, sum));
+        rows.map(|row| row.outcome).collect::<Vec<String>>()
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| turns(&mut first, &mut ours));
+        let right = scope.spawn(|| turns(&mut second, &mut theirs));
+        (
+            left.join().expect("a thread"),
+            right.join().expect("a thread"),
+        )
+    });
+    first.close(&mut ours);
+    let answered = |rows: &[String]| rows.iter().filter(|row| *row == "Answered End").count();
+    let other: Vec<&String> = left
+        .iter()
+        .chain(&right)
+        .filter(|row| *row != "Answered End")
+        .collect();
+    let billed: u64 = subject.provider.billed().iter().sum();
+    let requests = subject.provider.requests().len();
+    println!(
+        "two handles: {} and {} turns answered",
+        answered(&left),
+        answered(&right)
+    );
+    println!("two handles: other outcomes {other:?}");
+    let charged = ours.charged + theirs.charged;
+    let (settled, left_over) = (ours.settled, ours.holds_left);
+    println!("two handles: charged {charged}, settled {settled}, holds left {left_over}");
+    println!("two handles: the provider billed {billed} for {requests} requests");
+}
+
+#[test]
+fn one_limit_under_two_units() {
+    let policy = policy("small", 8);
+    let stand_in: Arc<dyn ModelAccess> = Arc::new(InMemoryModelAccess::new(11));
+    let sound = rig::sound();
+    for (name, model) in [
+        ("in-memory", stand_in),
+        ("the wire adapter", sound.model.clone()),
+    ] {
+        let world = world(model, ROOMY);
+        let (kernel, lease) = (&world.kernel, &world.lease);
+        let outcome = kernel.model_call(lease, world.run, &policy, b"what is next?", NO_LIMIT);
+        let Ok(ModelOutcome::Answered { output, stop, .. }) = outcome else {
+            panic!("{name}: {outcome:?}");
+        };
+        println!("{name}\ta limit of 8\t{stop:?}\t{} bytes", output.len());
+    }
 }
 
 #[test]
