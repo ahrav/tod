@@ -1,7 +1,9 @@
 use tod_core::machines;
 use tod_core::ports::record_store::{Expect, Record, Transaction};
-use tod_core::records::{Alert, Key, Note, ScopeId, Task, TaskId, TaskState, Timestamp};
-use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND};
+use tod_core::records::{
+    Alert, FencingToken, Key, Note, ScopeId, Task, TaskId, TaskState, Timestamp,
+};
+use tod_core::verbs::{LEASE_TERM_MS, Lease, RESTART_BOUND, rest_ms};
 
 use crate::gate::expect_of;
 use crate::{Kernel, KernelError, Plan, commit_error, unavailable};
@@ -13,13 +15,15 @@ pub(crate) fn guarded(lease: &Lease, version: u64) -> Transaction {
         .fence(lease.task, lease.token)
 }
 
-/// The restart alert of `task` at the token it holds: the one alert that `claim` writes and `status` lists for a
-/// stand at the bound.
+/// `restart_alert` uses the token from the grant that brought `grants_since_step` to `RESTART_BOUND`. For a stand
+/// at the bound, `claim` writes a single alert and `status` lists that same alert.
 pub(crate) fn restart_alert(task: &Task) -> Alert {
+    let excess = task.grants_since_step.saturating_sub(RESTART_BOUND);
+    let token = task.fencing_token.get().saturating_sub(u64::from(excess));
     Alert::RestartBound {
         task: task.id,
         onset: task.created_at,
-        token: task.fencing_token,
+        token: FencingToken::new(token).unwrap_or(FencingToken::INITIAL),
     }
 }
 
@@ -31,6 +35,17 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
         .filter(|&at| at < u64::MAX)
         .map(Timestamp::from_millis)
         .ok_or(KernelError::OutOfRange)
+}
+
+/// `resting` is true while `now` stands at or before the task's `lease_expires_at` plus `rest_ms` of its
+/// `grants_since_step`, and for a task with no expiry or a sum past `u64::MAX`.
+fn resting(task: &Task, now: Timestamp) -> bool {
+    let end = task.lease_expires_at.and_then(|expiry| {
+        expiry
+            .as_millis()
+            .checked_add(rest_ms(task.grants_since_step))
+    });
+    end.is_none_or(|end| now.as_millis() <= end)
 }
 
 impl Kernel {
@@ -82,7 +97,7 @@ impl Kernel {
             {
                 return Err(KernelError::LeaseHeld);
             }
-            if held.grants_since_step >= RESTART_BOUND {
+            if held.grants_since_step >= RESTART_BOUND && resting(&held, now) {
                 return self.refuse_at_restart_bound(unpaused, &held, version, now);
             }
             let token = held
@@ -95,7 +110,7 @@ impl Kernel {
             held.lease_holder = Some(self.worker);
             held.lease_expires_at = Some(expires_at);
             held.fencing_token = token;
-            held.grants_since_step += 1;
+            held.grants_since_step = held.grants_since_step.saturating_add(1);
             let put = unpaused.put(Record::Task(held), Expect::Version(version));
             Ok(Plan::Commit(put, Ok(Lease::new(task, token, expires_at))))
         })?

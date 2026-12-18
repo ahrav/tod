@@ -23,6 +23,8 @@ use crate::{Kernel, KernelError, Plan, unpack};
 mod inbox;
 mod relay;
 
+const SEEK_PAGES: usize = 4;
+
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 
@@ -294,22 +296,30 @@ impl Worker {
         self.take_in();
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
-        let after = self.claim_after.take();
+        let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
             return ended;
         }
-        let Ok(listed) = self.claimable_page(after.as_ref()) else {
-            return (Phase::Seeking, PassKind::Idle);
-        };
-        for &(task, _) in &listed {
-            match self.kernel.claim(task) {
-                Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
-                Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
-                Err(_) => {}
+        for _ in 0..SEEK_PAGES {
+            let Ok(listed) = self.claimable_page(after.as_ref()) else {
+                return (Phase::Seeking, PassKind::Idle);
+            };
+            let mut resting = true;
+            for &(task, _) in &listed {
+                match self.kernel.claim(task) {
+                    Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
+                    Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
+                    Err(KernelError::RestartBound) => {}
+                    Err(_) => resting = false,
+                }
+            }
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|&(task, at)| (at, Key::Task(task)));
+            if after.is_none() || !resting {
+                break;
             }
         }
-        let last = listed.last().filter(|_| listed.len() == page.get());
-        self.claim_after = last.map(|&(task, at)| (at, Key::Task(task)));
+        self.claim_after = after;
         (Phase::Seeking, PassKind::Idle)
     }
 

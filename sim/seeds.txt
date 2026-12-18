@@ -80,6 +80,10 @@
 60 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
 61 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
 62 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, I11.W5, with K02, the probe's planted writer that puts no entry for a receipt, in a scratch copy of the kernel of ceaa148c; the case passes at ceaa148c (ticket 194)
+59079 # failed: sim::i2::one_action_one_write_across_workers, end_work(I6.i), at 0507a1da, on a task that eight takeovers of a lease past its expiry left at the restart bound with open work; passes where claim grants the task behind its rest and the rig's clock moves past that rest (ticket 337)
+33663 # failed: sim::i3::waits_settle_once_under_racing_settlers, end_work(I6.i), at 0507a1da, on a task that eight takeovers of a lease past its expiry left at the restart bound with open work; passes where claim grants the task behind its rest and the rig's clock moves past that rest (ticket 337)
+37575 # failed: sim::i3::waits_settle_once_under_racing_settlers, end_work(I6.i), at 0507a1da, on a task that eight takeovers of a lease past its expiry left at the restart bound with open work; passes where claim grants the task behind its rest and the rig's clock moves past that rest (ticket 337)
+63210 # failed: sim::i11::each_receipt_and_error_walks_to_the_event_that_started_its_task, end_work(I6.i), at 0507a1da, on a task that eight takeovers of a lease past its expiry left at the restart bound with open work; passes where claim grants the task behind its rest and the rig's clock moves past that rest (ticket 337)
 0 # starter: cohort 0, episode digit 0
 9 # starter: cohort 1, episode digit 1
 18 # starter: cohort 2, episode digit 2

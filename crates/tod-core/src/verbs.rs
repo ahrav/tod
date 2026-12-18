@@ -1,5 +1,5 @@
 //! The kernel verbs take and return these types; `LEASE_TERM_MS` and `NOTE_CHAIN_DEPTH` bound a claim and a read,
-//! `RESTART_BOUND` bounds a task's grants between committed steps,
+//! `RESTART_BOUND` limits a task's grants between committed steps,
 //! and `SANDBOX_TERM_MS` and `QUESTION_TERM_MS` bound a tool call's sandbox and a question's wait. Lease expiry
 //! and wait deadlines use the record store's clock.
 
@@ -20,6 +20,24 @@ pub const NOTE_CHAIN_DEPTH: usize = 8;
 /// `RESTART_BOUND` limits grants per task between committed steps: `claim` refuses a task whose
 /// `grants_since_step` is at least `RESTART_BOUND`.
 pub const RESTART_BOUND: u32 = 8;
+
+/// For `count < RESTART_BOUND + REST_BASE_RESTS`, `rest_ms` returns `REST_TERMS * LEASE_TERM_MS`.
+pub const REST_TERMS: u64 = 10;
+
+/// The number of counts from `RESTART_BOUND` whose rest is `REST_TERMS` lease terms.
+pub const REST_BASE_RESTS: u32 = 2;
+
+/// The longest rest, in lease terms.
+pub const REST_CEILING_TERMS: u64 = 320;
+
+#[must_use]
+pub fn rest_ms(count: u32) -> u64 {
+    let doublings = count.saturating_sub(RESTART_BOUND + REST_BASE_RESTS - 1);
+    let terms = 2_u64
+        .checked_pow(doublings)
+        .and_then(|factor| factor.checked_mul(REST_TERMS));
+    terms.map_or(REST_CEILING_TERMS, |terms| terms.min(REST_CEILING_TERMS)) * LEASE_TERM_MS
+}
 
 /// The time limit a provisioned sandbox takes, in milliseconds of the record store's clock past the call that
 /// provisions it: a working figure with no measurement behind it.
@@ -450,7 +468,8 @@ impl IntakeOutcome {
 mod tests {
     use super::{
         CallKind, HealthState, IntakeHealth, LEASE_TERM_MS, NOTE_CHAIN_DEPTH, QUESTION_TERM_MS,
-        SANDBOX_TERM_MS, call_note_id,
+        REST_BASE_RESTS, REST_CEILING_TERMS, REST_TERMS, RESTART_BOUND, SANDBOX_TERM_MS,
+        call_note_id, rest_ms,
     };
     use crate::records::{CorrelationId, NoteId, Position, Timestamp};
 
@@ -545,6 +564,33 @@ mod tests {
             "30 seconds in store-clock milliseconds"
         );
         assert_eq!(NOTE_CHAIN_DEPTH, 8, "8 citations along one chain");
+    }
+
+    #[test]
+    fn the_rest_of_a_count_doubles_from_ten_lease_terms_to_its_ceiling() {
+        assert_eq!(
+            (
+                RESTART_BOUND,
+                REST_TERMS,
+                REST_BASE_RESTS,
+                REST_CEILING_TERMS
+            ),
+            (8, 10, 2, 320),
+            "the figures of the schedule"
+        );
+        for count in 0..=9 {
+            assert_eq!(rest_ms(count), 10 * LEASE_TERM_MS, "count {count}");
+        }
+        for count in 10..=13 {
+            let doubled = 2 * rest_ms(count - 1);
+            assert_eq!(rest_ms(count), doubled, "count {count} doubles the rest");
+        }
+        assert_eq!(rest_ms(13), 160 * LEASE_TERM_MS, "count 13");
+        for count in [14, 15, u32::MAX] {
+            assert_eq!(rest_ms(count), 320 * LEASE_TERM_MS, "count {count}");
+        }
+        assert_eq!(rest_ms(8), 300_000, "the base rest in milliseconds");
+        assert_eq!(rest_ms(14), 9_600_000, "the ceiling in milliseconds");
     }
 
     #[test]

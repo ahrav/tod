@@ -3221,6 +3221,76 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
 }
 
 #[test]
+fn the_liveness_clock_moves_past_the_rest_of_a_task_at_the_restart_bound() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{FencingToken, Key, Timestamp};
+    use tod_core::verbs::LEASE_TERM_MS;
+    type Forged = Arc<Mutex<Option<(FencingToken, Option<Timestamp>)>>>;
+    let rester = |count: u32, forged: &Forged, done: &Arc<Mutex<bool>>| {
+        let (forged, done) = (Arc::clone(forged), Arc::clone(done));
+        let mut finished = false;
+        holder(move |ctx, event, lease| {
+            let first = *hold(&forged, "forged");
+            match first {
+                None => {
+                    let store = ctx.world().host().record_store();
+                    let row = store.get(&Key::Task(lease.task)).unwrap().unwrap();
+                    let Record::Task(mut task) = row.record().clone() else {
+                        panic!("a task under the task's key");
+                    };
+                    task.grants_since_step = count;
+                    *hold(&forged, "forged") = Some((lease.token, task.lease_expires_at));
+                    let put =
+                        Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
+                    store.commit(put).expect("the count's put");
+                    Some(Ok(None))
+                }
+                Some((token, _)) if token == lease.token => None,
+                Some(_) if std::mem::replace(&mut finished, true) => None,
+                Some(_) => {
+                    let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+                    let verb = crate::roles::step_verb(&step);
+                    let result = ctx.call(verb, Some(&lease), |kernel| {
+                        kernel.commit_step(&lease, step)
+                    });
+                    *hold(&done, "done") = result.is_ok();
+                    Some(taken(result))
+                }
+            }
+        })
+    };
+    for (count, rest) in [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)] {
+        let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
+        let slots = vec![
+            vec![pump(), rester(count, &forged, &done)],
+            vec![rester(count, &forged, &done)],
+        ];
+        let scenario = Scenario {
+            decisions: Vec::new(),
+            profile: Profile {
+                drawn_crashes: false,
+                ..profile(&[])
+            },
+            ..scenario(slots, one_arrival())
+        };
+        let report = run(scenario, CASE, 0, Oracle::Off);
+        passed(&report);
+        let (_, expiry) = hold(&forged, "forged").expect("the first grant");
+        let past = expiry.expect("the first grant's expiry").as_millis() + rest + 1;
+        assert_eq!(
+            clock_moves(&report),
+            [past],
+            "count {count}: {}",
+            report.line()
+        );
+        assert!(
+            *hold(&done, "done"),
+            "count {count}: the other worker finishes the task"
+        );
+    }
+}
+
+#[test]
 fn the_store_clock_s_reach_ends_where_a_skewed_slot_clock_leaves_the_id_range() {
     let last = (1_u64 << 48) - 1;
     let ahead = 1 + crate::faults::MAX_CLOCK_OFFSET_MS;
