@@ -858,3 +858,139 @@ fn record_store_reads_every_commit_behind_a_one_frame_commit_that_a_kill_ended_a
 fn record_store_reads_every_commit_where_the_device_holds_a_one_frame_commit_that_a_kill_ended() {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(ONE_FRAME, true));
 }
+
+/// The binary crate's `main.rs`, built as a target of this package.
+const TOD: &str = env!("CARGO_BIN_EXE_tod-under-syncfault");
+
+/// `tod pause` on a root made by the wiring, beside a holder of the root's record store. The library ends the
+/// command behind the first frame of its commit to that store, ahead of the frame with the commit mark.
+/// With `emptied` a start of 30 puts ends ahead of the holder, so the holder's own open empties a log.
+/// `behind_a_pause_that_a_kill_ended` returns the check's line for the acknowledged puts and the first
+/// line that `tod status` prints.
+fn behind_a_pause_that_a_kill_ended(emptied: bool, evict: bool) -> (String, String) {
+    let case = Case::new();
+    let root = case.dir.join("world/root");
+    let log = case.dir.join("log");
+    let wal = root.join("records/store.db-wal");
+    output(case.under_the_library().arg("root").arg(&root));
+    let puts = |count: &str| {
+        let mut command = case.under_the_library();
+        command.args(["pass", "puts", "records"]);
+        command.arg(&root).arg(&log).arg(count);
+        command
+    };
+    if emptied {
+        let started = puts("30").status().expect("start the set-up");
+        assert!(started.success(), "the set-up start puts 30 times");
+    }
+    let (step, gate) = (case.dir.join("step"), case.dir.join("holder"));
+    fs::write(&step, "ahead").expect("write the holder's step");
+    let mut holder = puts("4")
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL_FILE", "store.db-wal")
+        .env("PASS_WAIT", &gate)
+        .spawn()
+        .expect("start the holder");
+    wait_for(&case.dir.join("holder.reached"), "the holder commits once");
+    let mut pause = Command::new(TOD);
+    pause.arg("pause").arg(&root);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("SYNCFAULT_") {
+            pause.env_remove(name);
+        }
+    }
+    let ended = pause
+        .env("LD_PRELOAD", library())
+        .env("SYNCFAULT_SHADOW", case.dir.join("shadow"))
+        .env("SYNCFAULT_STEP", case.dir.join("step-of-the-command"))
+        .env("SYNCFAULT_KERNEL", "skip")
+        .env("SYNCFAULT_NAMES", "journal")
+        .env("SYNCFAULT_DATA", "drop")
+        .env("SYNCFAULT_FAIL", "0")
+        .env("SYNCFAULT_CUT_LOG_WRITES", "2")
+        .env("SYNCFAULT_CUT_LOG", "store.db-wal")
+        .status()
+        .expect("start the command");
+    assert!(ended.success(), "the command ends at its cut");
+    let (left, left_chain, last_commit) = ends(&wal);
+    assert!(
+        left == 1 && left_chain == 1 && last_commit == 0,
+        "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
+    );
+    fs::write(&step, "behind").expect("write the holder's step");
+    fs::write(&gate, "").expect("release the holder");
+    let ended = holder.wait().expect("wait for the holder");
+    assert!(!ended.success(), "the holder's commit fails");
+    let device = case.dir.join("device");
+    let mut command = Command::new(EXE);
+    output(
+        command
+            .args(["image", "synced"])
+            .arg(&case.dir)
+            .arg(&device),
+    );
+    assert_ne!(
+        first_frame(&device.join("root/records/store.db-wal")),
+        first_frame(&wal),
+        "the device's first frame is the command's"
+    );
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+    let mut later = puts("20");
+    let mut later = later
+        .env("PASS_ON", "3")
+        .spawn()
+        .expect("start the later process");
+    stand_behind_recovery(&shadow, "store.db", 1);
+    if evict {
+        case.restore_the_logs_from_the_synced_image();
+    }
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    later.wait().expect("wait for the later process");
+    let mut check = Command::new(EXE);
+    check
+        .args(["pass", "check", "records"])
+        .arg(&root)
+        .arg(&log);
+    let sum = check.output().expect("start the check");
+    let sum = String::from_utf8_lossy(&sum.stdout).into_owned();
+    let status = Command::new(TOD).arg("status").arg(&root).output();
+    let status = status.expect("start tod status");
+    let said = String::from_utf8_lossy(&status.stdout).into_owned();
+    (
+        sum.lines().next().unwrap_or_default().to_owned(),
+        said.lines().next().unwrap_or_default().to_owned(),
+    )
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_pause_that_a_kill_ended_beside_a_holder() {
+    let (sum, said) = behind_a_pause_that_a_kill_ended(true, false);
+    reads_every_put(&sum);
+    assert!(said.contains(" paused=no "), "tod status: {said}");
+}
+
+#[test]
+#[ignore = "fails on main at dc3b2627: the first-use step copies the first frame of a command that a kill ended"]
+fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended()
+ {
+    let (sum, said) = behind_a_pause_that_a_kill_ended(true, true);
+    reads_every_put(&sum);
+    assert!(said.contains(" paused=no "), "tod status: {said}");
+}
+
+#[test]
+fn no_pause_stands_behind_a_pause_that_a_kill_ended_ahead_of_its_commit_mark() {
+    let (sum, said) = behind_a_pause_that_a_kill_ended(false, false);
+    reads_every_put(&sum);
+    assert!(said.contains(" paused=no "), "tod status: {said}");
+}
+
+#[test]
+#[ignore = "fails on main at dc3b2627: the first-use step copies the first frame of a command that a kill ended"]
+fn no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended() {
+    let (sum, said) = behind_a_pause_that_a_kill_ended(false, true);
+    reads_every_put(&sum);
+    assert!(said.contains(" paused=no "), "tod status: {said}");
+}

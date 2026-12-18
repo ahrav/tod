@@ -58,10 +58,11 @@
 //! numbered `SYNCFAULT_CUT_HEADER`. Otherwise, on the call numbered `SYNCFAULT_FAIL_HEADER`, `refused_header`
 //! sets `errno` to `EIO` and returns `true`.
 //!
-//! With `SYNCFAULT_CUT_LOG_WRITES` set to N, each process keeps one count of its `pwrite` calls to tracked
-//! logs. A 32-byte `pwrite` at offset 0 of any tracked log starts the count at zero. The process ends ahead
-//! of the next sync or non-header `pwrite` on a tracked log when the count is N, and `sync.log` holds one
-//! line for the cut.
+//! With `SYNCFAULT_CUT_LOG_WRITES` set to N, each process keeps one count of its `pwrite` calls to the
+//! tracked WALs whose descriptor names end with `SYNCFAULT_CUT_LOG`. An unset or empty `SYNCFAULT_CUT_LOG`
+//! selects every tracked WAL. A 32-byte `pwrite` at offset 0 of a selected WAL starts the count at zero.
+//! The process ends ahead of the next sync or non-header `pwrite` on a selected WAL when the count is N,
+//! and `sync.log` holds one line for the cut.
 //!
 //! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
@@ -143,6 +144,9 @@ struct Config {
     /// `cut_log_writes` is the count of `pwrite` calls to tracked logs, behind the process's latest write of a
     /// log header, at which the process exits before its next non-header `pwrite` or sync on a tracked log.
     cut_log_writes: Option<usize>,
+    /// `cut_log` selects tracked WALs by descriptor-name suffix for the `pwrite` count; `-wal` selects every
+    /// tracked WAL.
+    cut_log: String,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
     /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
@@ -211,6 +215,9 @@ fn load() -> Option<Config> {
         fail_header: text("SYNCFAULT_FAIL_HEADER").parse().unwrap_or(0),
         cut_header: text("SYNCFAULT_CUT_HEADER").parse().unwrap_or(0),
         cut_log_writes: text("SYNCFAULT_CUT_LOG_WRITES").parse().ok(),
+        cut_log: Some(text("SYNCFAULT_CUT_LOG"))
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_else(|| "-wal".to_owned()),
         full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
         full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
         full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
@@ -1015,7 +1022,8 @@ fn cut_behind_log_writes(fd: c_int, kind: &str, write: Option<(off_t, size_t)>) 
             return;
         };
         let name = descriptor_name(fd);
-        if !name.ends_with("-wal") || !matches!(config.fid_of_fd(fd), Some((_, false))) {
+        let selected = name.ends_with("-wal") && name.ends_with(config.cut_log.as_str());
+        if !selected || !matches!(config.fid_of_fd(fd), Some((_, false))) {
             return;
         }
         if write == Some((0, 32)) {
