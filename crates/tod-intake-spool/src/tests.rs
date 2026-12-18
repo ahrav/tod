@@ -10556,8 +10556,15 @@ fn an_owed_step_without_the_directory_handle_refuses_the_open() {
     for owed in [super::Owed::Made, super::Owed::Bytes, super::Owed::Stood] {
         let main = dir.join(FILE_NAME);
         let connection = other(&dir, Duration::ZERO);
-        let refused =
-            IntakeSpool::admit(connection, &main, None, None, &File::sync_all, true, owed);
+        let refused = IntakeSpool::admit(
+            connection,
+            &main,
+            &mut None,
+            None,
+            &File::sync_all,
+            true,
+            owed,
+        );
         let live = OpenError::Failed {
             step: super::LIVE,
             code: 0,

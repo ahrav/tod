@@ -58,8 +58,19 @@ such as 0700. An open under the shared lock runs no repair, since beside a live
 handle the log is that handle's, and `create` runs none. The repair stands behind the passed check, so an open
 that the check refuses leaves the log's mode as found. If `kept` fails, `open` restores the previous permissions
 under the exclusive lock only if the same empty, single-link file of this user still has mode 0600. A failed
-metadata read or mode change during restoration returns its own error. After `kept` succeeds, a failure in
-`admit` can leave the log at 0600 or at the mode the engine gave it. The
+metadata read or mode change during restoration returns its own error. A refusal of `admit` behind a passed
+`kept` gets the same undo, under the same conditions, while the open still holds the directory's lock
+exclusively: a refusal at the hold on the close checkpoint, at the kept connection's check or its base, at the
+size check's registration, at the synchronous setting, at the directory's sync or in the step that empties and
+syncs the log; and, in a spool without a usable lock file, where the open never shares the lock, a refusal at
+the automatic checkpoint's setting or at the release of the close checkpoint. The undo runs behind the kept
+connection's close and ahead of the lock's release. In a spool with a usable lock file a first handle's open gives
+no undo to its last three refusals, which stand at and behind its attempt to share the directory's lock: a failure
+of that attempt, of the automatic checkpoint's setting or of the release of the close checkpoint leaves the log
+at 0600 or at the mode the engine gave it, since the lock is no longer exclusive there. Two states leave the
+undo nothing to set: where `spool.db` stands at another admitted mode than 0600 the engine's open has given the
+log that mode, which the undo leaves, and behind a failed directory sync the engine's close removes the empty
+log, as `open`'s doc states. The
 condition on the owner keeps the repair off a file of
 another owner, which the kept connection's entries' read then refuses.
 
@@ -186,7 +197,7 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    as on a passed one; the entries' read judges the owner's read bit and write bit of a log's mode alone and admits
    a log whose mode holds a set-id or sticky bit, so an admitted log can lose a set-id bit by that change.
 
-**The cases.** Fifteen unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
+**The cases.** Sixteen unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
 starts its own test binary once as a driver, which runs that case alone and makes every further launch, so that
 no other case of the test process meets a launch that copies its descriptors, and their locks, into a child for
 the span of the child's start. The driver starts the test binary again through

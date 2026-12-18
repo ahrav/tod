@@ -482,9 +482,14 @@ impl IntakeSpool {
                             Some(found) => (Owed::Stood, repair(&log, &found, user)?),
                             None => (Owed::Made, None),
                         };
-                        let kept = match kept(&connect, &path, user) {
+                        let mut live = Some(live);
+                        let opened = kept(&connect, &path, user).and_then(|kept| {
+                            Self::admit(kept, &path, &mut live, Some(base), sync, gated, owed)
+                        });
+                        match opened {
                             Err(error) => {
                                 if let Some((identity, mode)) = prior
+                                    && live.is_some()
                                     && let Some(now) = optional_metadata(&log)?
                                     && empty_identity(&now, user) == Some(identity)
                                     && now.permissions().mode() & 0o7777 == OWNER_FILE
@@ -494,14 +499,13 @@ impl IntakeSpool {
                                 }
                                 return Err(error);
                             }
-                            Ok(kept) => kept,
-                        };
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
+                            Ok(handle) => return Ok(handle),
+                        }
                     }
                     Ok((base, log)) => {
                         if let Some(kept) = joined(&connect, &path, user)? {
                             let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
-                            let live = Some(live);
+                            let live = &mut Some(live);
                             return Self::admit(kept, &path, live, Some(base), sync, true, owed);
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
@@ -537,18 +541,23 @@ impl IntakeSpool {
     fn adopt(
         connection: Connection,
         path: &Path,
-        live: Option<File>,
+        mut live: Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
+        let live = &mut live;
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
     /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
+    /// An error before the `live.try_lock_shared()` call leaves the file in `held`, so the caller still holds its
+    /// lock. If `shared` is `Err`, `connection` owns the file and drops it as `admit` returns the error. When `share`
+    /// is false, an error of `PRAGMA wal_autocheckpoint = 0` or of the last `set_db_config` also leaves the file in
+    /// `held`.
     fn admit(
         connection: Connection,
         path: &Path,
-        live: Option<File>,
+        held: &mut Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
@@ -557,7 +566,7 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
-            live,
+            live: None,
         };
         connection
             .set_db_config(HOLD, true)
@@ -593,7 +602,7 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
-        if let Some(live) = &connection.live {
+        if let Some(live) = held.as_ref() {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
                     // The sync's error is the answer, also where this release fails.
@@ -604,7 +613,9 @@ impl IntakeSpool {
             empty_log(&mut connection.db, path, owed, sync)?;
             if share {
                 let started = std::time::Instant::now();
-                until(|| started.elapsed(), || live.try_lock_shared())?;
+                let shared = until(|| started.elapsed(), || live.try_lock_shared());
+                connection.live = held.take();
+                shared?;
             }
         } else if !matches!(owed, Owed::Nothing) {
             return Err(OpenError::Failed {
@@ -618,6 +629,7 @@ impl IntakeSpool {
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
+        connection.live = connection.live.or(held.take());
         Ok(Self {
             base,
             connection: Mutex::new(Some(connection)),

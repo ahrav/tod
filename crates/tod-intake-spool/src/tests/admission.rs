@@ -533,6 +533,163 @@ fn a_refused_open_leaves_an_empty_logs_mode() {
 }
 
 #[test]
+fn an_admission_refused_behind_the_kept_connection_leaves_an_empty_logs_mode_as_found() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::{Arc, Mutex};
+    const SYNC: &str = "the log's sync fails";
+    const CHECK: &str = "the kept connection's check answers the schema";
+    const DIRECTORY: &str = "the directory's sync fails";
+    const ALONE: &str =
+        "the automatic checkpoint's pragma is denied in a spool without a lock file";
+    const SHARED: &str = "the same pragma is denied behind the attempt to share the lock";
+    let io = |step| OpenError::Failed { step, code: 5 };
+    let denied = OpenError::Failed {
+        step: "turn the automatic checkpoint off",
+        code: rusqlite::ffi::SQLITE_AUTH,
+    };
+    let rows = [
+        (SYNC, io(crate::LOG_SYNC), Some((0o400, 0))),
+        (CHECK, OpenError::Schema, Some((0o400, 0))),
+        (DIRECTORY, io(crate::DIR_SYNC), None),
+        (ALONE, denied.clone(), Some((0o400, 0))),
+        (SHARED, denied, Some((0o600, 0))),
+    ];
+    let state = |log: &Path| {
+        let seen = fs::symlink_metadata(log).ok()?;
+        Some((seen.mode() & 0o777, seen.len()))
+    };
+    let mut case = case("late-refusal-log-mode");
+    for (index, (row, answer, left)) in rows.into_iter().enumerate() {
+        let dir = stored(&mut case, &format!("spool-{index}"), &["a"]);
+        let resolved = dir.canonicalize().expect("the spool path");
+        let log = sidecar(&resolved.join(FILE_NAME), "-wal");
+        if row == ALONE {
+            fs::remove_file(dir.join(crate::LOCK_FILE)).expect("remove the lock file");
+        }
+        File::create_new(&log).expect("make an empty log");
+        mode(&log, 0o400);
+        let planted = fs::symlink_metadata(&log).expect("the log stands").ino();
+        alone(&dir);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let refuse = {
+            let (dir, log, events) = (dir.clone(), log.clone(), Arc::clone(&events));
+            move || {
+                let mut all = events.lock().expect("the events");
+                if !all.is_empty() {
+                    return;
+                }
+                all.push(("refused", state(&log)));
+                let (dir, at, events) = (dir.clone(), log.clone(), Arc::clone(&events));
+                let sample = move || {
+                    let event = (super::lock_seen(&dir), state(&at));
+                    events.lock().expect("the events").push(event);
+                };
+                super::AFTER_METADATA.set(Some((log.clone(), Box::new(sample))));
+            }
+        };
+        let rest = || -> Vec<Found> {
+            let engine = |entry: &Found| entry.0 == "spool.db-wal" || entry.0 == "spool.db-shm";
+            found(&dir)
+                .into_iter()
+                .filter(|entry| !engine(entry))
+                .collect()
+        };
+        let before = std::cell::RefCell::new(None);
+        let opened = IntakeSpool::enter(
+            &dir,
+            |at: &Path| {
+                if row == CHECK {
+                    let edit = other(&dir, Duration::from_secs(5));
+                    edit.set_db_config(crate::HOLD, true)
+                        .expect("keep the log at close");
+                    edit.execute_batch(
+                        "CREATE VIEW extra AS SELECT 1; PRAGMA wal_checkpoint(TRUNCATE)",
+                    )
+                    .expect("change the schema behind the check and leave the log empty");
+                }
+                before.replace(Some(rest()));
+                let mut connection = connect(at)?;
+                let refuse = refuse.clone();
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                        AuthAction::Read {
+                            table_name: "sqlite_master",
+                            ..
+                        } if row == CHECK => {
+                            refuse();
+                            Authorization::Allow
+                        }
+                        AuthAction::Pragma {
+                            pragma_name: "wal_autocheckpoint",
+                            ..
+                        } if row == ALONE || row == SHARED => {
+                            refuse();
+                            Authorization::Deny
+                        }
+                        _ => Authorization::Allow,
+                    }))
+                    .expect("set the authorizer");
+                Ok(connection)
+            },
+            |at: &Path| File::open(at),
+            &|handle: &File| {
+                let directory = handle.metadata()?.is_dir();
+                if (row == SYNC && !directory) || (row == DIRECTORY && directory) {
+                    refuse();
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+                handle.sync_all()
+            },
+        );
+        assert_eq!(opened.map(drop), Err(answer), "{row}");
+        let unread = super::AFTER_METADATA.take().is_some();
+        let events = events.lock().expect("the events").clone();
+        let repaired = ("refused", Some((0o600, 0)));
+        if row == SHARED {
+            assert_eq!(
+                (events, unread),
+                (vec![repaired], true),
+                "{row}: behind the attempt to share the lock the open reads the log's entry no more"
+            );
+        } else {
+            let met = if row == DIRECTORY { None } else { repaired.1 };
+            assert_eq!(
+                (events, unread),
+                (vec![repaired, (super::HELD, met)], false),
+                "{row}: the refusal meets the empty log at 0600, and the open's next read of the log's \
+                 entry runs while the directory's lock is held exclusively"
+            );
+        }
+        assert_eq!(
+            state(&log),
+            left,
+            "{row}: the log at the mode the open found, at 0600 behind the attempt to share the lock, \
+             or removed by the engine's close behind the directory's failed sync"
+        );
+        if left.is_some() {
+            let seen = fs::symlink_metadata(&log).expect("the log stands");
+            assert_eq!(
+                (seen.ino(), seen.nlink()),
+                (planted, 1),
+                "{row}: the planted log stands under its one name"
+            );
+        }
+        assert_eq!(
+            Some(rest()),
+            before.take(),
+            "{row}: every other name, mode and byte as the kept connection's connect met them"
+        );
+        if row != CHECK {
+            let handle = IntakeSpool::open(&dir).expect("behind the refusal the spool opens");
+            reads(&handle, &["a"]);
+            assert_eq!(state(&log), Some((0o600, 0)), "{row}: the control's open");
+            drop(handle);
+        }
+    }
+    case.remove();
+}
+
+#[test]
 fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
     let mut case = case("repair");
     let dir = case.dir(case.path().join("files"));
