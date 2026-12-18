@@ -16,12 +16,12 @@ use tod::serve::wire;
 use tod_core::port_error::PortError;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, Record, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::records::{
-    CorrelationId, DeliveryId, DeliveryKey, EventId, EventKind, Key, SourceId, SubjectId, TaskId,
-    Timestamp, encode,
+    ContentHash, CorrelationId, DeliveryId, DeliveryKey, Event, EventId, EventKind, Key, SourceId,
+    SubjectId, TaskId, Timestamp, encode,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
@@ -319,6 +319,7 @@ fn label(stepped: &Stepped) -> String {
 struct Served {
     status: u8,
     millis: u128,
+    whole: [u64; 4],
     reads: Arc<Reads>,
 }
 
@@ -350,21 +351,23 @@ fn served(case: &Case, clock: &StoreClock, tls: Tls, wait: Wait, traced: bool) -
     health.write(settled).expect("the settled line is written");
     let _serving = wired.listener.serve(unavailable());
     reads.close("the start");
-    let began = Instant::now();
+    let (began, before) = (Instant::now(), io());
     let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let after = io();
     Served {
         status,
         millis: began.elapsed().as_millis(),
+        whole: [0, 1, 2, 3].map(|at| after[at] - before[at]),
         reads,
     }
 }
 
-fn send_all(case: &Case, count: usize, subjects: u128, len: usize) {
+fn send_all(case: &Case, prefix: &str, count: usize, subjects: u128, len: usize) {
     let spool = IntakeSpool::open(&spool_dir(&case.layout())).expect("the spool opens");
     let at = Timestamp::from_millis(START);
     let kind = EventKind::new("feed.mail").expect("an event kind");
     for nth in 0..count {
-        let key = format!("a{nth:03}");
+        let key = format!("{prefix}{nth:03}");
         let name = DeliveryKey::new(&key).expect("a delivery key");
         let ids = (0..subjects).map(|id| SubjectId::mint(at, id).expect("an id inside the range"));
         let mut payload = key.into_bytes();
@@ -453,12 +456,24 @@ fn table(reads: &Reads, head: &str) -> String {
     lines
 }
 
-fn run_of(count: usize, subjects: usize, len: usize, traced: bool) -> (Served, Vec<String>) {
+/// When `earlier.0 > 0`, a separate start processes `earlier.0` arrivals with `earlier.1` subjects each before
+/// measurement. `Served` reports measurements from the start that processes `count` arrivals.
+fn run_of(
+    [count, subjects, len]: [usize; 3],
+    traced: bool,
+    earlier: (usize, usize),
+) -> (Served, Vec<String>) {
     let case = Case::new("serve-taken-reads");
     let (clock, keys) = (StoreClock::at(START), support::keys());
     let first = restarted(case.root(), &clock, &keys, 1);
     assert!(first[0].starts_with("status 0;"), "{first:?}");
-    send_all(&case, count, subjects as u128, len);
+    if earlier.0 > 0 {
+        send_all(&case, "e", earlier.0, earlier.1 as u128, 0);
+        clock.advance(TERM);
+        let ahead = restarted(case.root(), &clock, &keys, 1);
+        assert!(ahead[0].starts_with("status 0;"), "{ahead:?}");
+    }
+    send_all(&case, "a", count, subjects as u128, len);
     clock.advance(TERM);
     let served = served(&case, &clock, keys.tls(), made(&clock), traced);
     let ends = ends(&case, &clock);
@@ -468,20 +483,131 @@ fn run_of(count: usize, subjects: usize, len: usize, traced: bool) -> (Served, V
 
 #[test]
 #[ignore = "rows for a table: TOD_TAKEN_READS holds the count of arrivals, the count of subjects an arrival, \
-            the payload's length, and 1 where each call's chain of kernel functions is read from a backtrace"]
+            the payload's length, and 1 where each call's chain of kernel functions is read from a backtrace; \
+            two further numbers give a count of arrivals and their subjects that an earlier start ends"]
 fn a_table_of_what_the_loop_reads_through_the_record_store() {
     let spec = std::env::var("TOD_TAKEN_READS").expect("TOD_TAKEN_READS is set");
-    let [count, subjects, len, traced] = numbers(&spec);
-    let (served, ends) = run_of(count, subjects, len, traced == 1);
+    let (spec, earlier) = match spec.match_indices(' ').nth(3) {
+        Some((at, _)) => (&spec[..at], numbers::<2>(&spec[at + 1..])),
+        None => (spec.as_str(), [0, 0]),
+    };
+    let [count, subjects, len, traced] = numbers(spec);
+    let (served, ends) = run_of(
+        [count, subjects, len],
+        traced == 1,
+        (earlier[0], earlier[1]),
+    );
     let head = format!("{count}\t{subjects}\t{len}");
+    println!();
     print!("{}", table(&served.reads, &head));
     for line in &ends {
         println!("end\t{line}");
     }
     let (status, millis) = (served.status, served.millis);
     let passes = held(&served.reads.passes).clone();
+    let [read, reads, written, writes] = served.whole;
+    let sample = served.reads.sample[0];
     println!(
-        "ran\t{head}\tstatus {status}\t{millis} ms\tdigest {:016x}\tpasses {passes:?}",
+        "ran\t{head}\tstatus {status}\t{millis} ms\tdigest {:016x}\tthe loop's thread read {read} bytes in \
+         {reads} calls and wrote {written} in {writes}, a sample {sample} bytes\tearlier {earlier:?}\tpasses \
+         {passes:?}",
         digest(&ends)
     );
+}
+
+fn event_rows(reads: &Reads, pass: &str, port: &str, selector: &str) -> u64 {
+    let closed = held(&reads.closed);
+    let wanted = closed
+        .iter()
+        .filter(|((at, _, by, of), _)| at == pass && *by == port && of == selector);
+    wanted.map(|(_, count)| count.event_rows).sum()
+}
+
+#[test]
+fn a_start_over_a_page_of_arrivals_reads_an_events_record_once_for_each_pending_event_and_five_times_more()
+ {
+    const ARRIVALS: u64 = 8;
+    let (served, ends) = run_of([8, 62, 0], false, (0, 0));
+    assert_eq!(served.status, 0, "the start ends clean");
+    let ended = |line: &&String| line.contains(" Handled ") && line.contains("; task Done ");
+    assert_eq!(ends.iter().filter(ended).count(), 8, "{ends:?}");
+    let rows = |pass, port, selector| event_rows(&served.reads, pass, port, selector);
+    let listed = rows("seek, claimed", "records_with", "PendingSource");
+    assert_eq!(
+        listed,
+        ARRIVALS * (ARRIVALS + 1) / 2,
+        "each claiming pass lists the page"
+    );
+    let by_key = rows("seek, claimed", "get", "Event");
+    let again = ARRIVALS * (ARRIVALS - 1) / 2;
+    assert_eq!(
+        by_key,
+        ARRIVALS + again,
+        "the bind, and each bound event at each later pass"
+    );
+    let woken = rows("wake, started", "records_with", "PendingEventTask");
+    assert_eq!(woken, 2 * ARRIVALS, "the waking pass lists its event twice");
+    let asked = rows("relay WakeContext", "records_with", "PendingEventTask");
+    assert_eq!(asked, ARRIVALS, "the run's context lists its event");
+    let handled = rows("relay, ended Finished", "get", "Event");
+    assert_eq!(handled, ARRIVALS, "the step reads the event it handles");
+    let closed = held(&served.reads.closed);
+    let reads = closed
+        .iter()
+        .filter(|((_, _, port, _), _)| *port != "commit");
+    let read: u64 = reads.map(|(_, count)| count.event_rows).sum();
+    assert_eq!(read, ARRIVALS * ARRIVALS + 5 * ARRIVALS);
+}
+
+#[test]
+fn a_read_of_a_small_row_reads_a_whole_event_of_the_largest_count_of_subjects_from_the_files() {
+    let case = Case::new("serve-taken-reads-row");
+    let (clock, keys) = (StoreClock::at(START), support::keys());
+    let first = restarted(case.root(), &clock, &keys, 1);
+    assert!(first[0].starts_with("status 0;"), "{first:?}");
+    let (source, at) = (support::source(), Timestamp::from_millis(START));
+    let small = Key::SourceCursor(source.clone());
+    let mut longest = 0;
+    {
+        let records = support::open_records(&case.layout(), &clock);
+        let cursor = records.get(&small).expect("the cursor reads");
+        let Some(Record::SourceCursor(cursor)) = cursor.map(Versioned::into_record) else {
+            panic!("the set-up stores the source's cursor");
+        };
+        for nth in 0..8 {
+            let id = EventId::mint(at, nth).expect("an id inside the range");
+            let name = DeliveryKey::new(&format!("b{nth:03}")).expect("a delivery key");
+            let delivery = DeliveryId::new(source.clone(), name);
+            let kind = EventKind::new("feed.mail").expect("an event kind");
+            let payload = ContentHash::of(b"a payload");
+            let (scope, home) = (cursor.scope, cursor.compartment);
+            let mut event = Event::new(id, delivery, kind, payload, scope, home, at);
+            let ids =
+                (0..65_280).map(|id| SubjectId::mint(at, id).expect("an id inside the range"));
+            event.subjects = ids.collect();
+            let record = Record::Event(event);
+            longest = encode(&record).expect("the event fits a record").len();
+            let put = Transaction::new().put(record, Expect::Absent);
+            records.commit(put).expect("the event is stored");
+        }
+    }
+    let records = support::open_records(&case.layout(), &clock);
+    let before = io();
+    let row = records.get(&small).expect("the cursor reads");
+    let after = io();
+    let row = row.expect("the cursor stands");
+    let len = encode(row.record())
+        .expect("the cursor fits a record")
+        .len();
+    let read = usize::try_from(after[0] - before[0]).expect("a count of bytes");
+    println!(
+        "a row of {len} bytes read {read} bytes of the files beside events of {longest} bytes"
+    );
+    assert!(len < 4096, "the cursor's row is {len} bytes");
+    assert!(
+        read >= longest,
+        "{read} bytes read for a row of {len} bytes"
+    );
+    drop(records);
+    case.finish();
 }
