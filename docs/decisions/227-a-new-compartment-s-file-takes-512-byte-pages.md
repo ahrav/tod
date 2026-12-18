@@ -123,7 +123,8 @@ each of the engine's eight page sizes, from 2,000 at 512 bytes to 15 at 65,536, 
 calls, and that a log of that count is longer than the byte gate the write path computes; it checks the rounding and
 the gate's arithmetic and drives no checkpoint.
 
-By the lead's rulings on the base that moved under this ticket and on the review's first round, seven landed cases
+By the lead's rulings on the base that moved under this ticket, on the review's first round and on the forward merge
+of the default branch, eight landed cases
 that read figures of 1,024-byte pages rewrite their compartment's file at 1,024-byte pages through a plain connection
 before their first open, in commits of their own, with every assertion kept; the helper `repaged` reads the page
 size and the log's mode back.
@@ -145,7 +146,17 @@ no log ahead of the rewrite and again behind it. The seventh,
 chunk clear of admission taken out: past 160 pages of 512 bytes its chunks round the file to 131,072 bytes, inside
 the small bound. At 1,024-byte pages the second rounding reaches 262,144 bytes, past the bound, so the case fails
 without the clear, as its figures assume; it rewrites its file behind the first handle's drop and ahead of the first
-chunked `adopt`. By the same rulings the two cases of the read within a bound each
+chunked `adopt`. The eighth is the acceptance case `a_flipped_byte_is_refused_and_repaired`, which the default
+branch's restored check draws at a target of 200 to 900 bytes and which finds the payload as one contiguous run of
+bytes in the closed file: at 512-byte pages a payload longer than about 440 bytes continues on overflow pages, so the
+case rewrites its file behind the first store's drop and ahead of its read of the file, every draw kept. The case
+`a_flipped_byte_on_the_stores_512_byte_pages_is_refused_and_repaired` holds that obligation on the store's own layout:
+on a fresh store a payload of 200 to 400 bytes stands once, whole, on its row's page of a file of 512-byte pages; a
+byte flipped in the file is refused, leaves the damaged bytes as they were and is repaired by a put; and a payload of
+more than one page whose last byte is changed through the case's own connection is refused and repaired. No case
+flips a byte of a continued page in the file itself at 512-byte pages: that leg changes it through the engine, and a
+search that follows the continuation chain is a row for the stores' list. By the same rulings the two cases of the
+read within a bound each
 gain a row on a file the store builds at 512-byte pages: a payload of 400 bytes that lies on its row's page, and the
 payload of 2,000 bytes on overflow pages with one of 400 bytes beside it, each read within less than its length with
 the landed assertion on what the engine loads. The two kill cases, `a_kill_leaves_a_payload_whole_or_absent` and
@@ -157,7 +168,8 @@ lowers it on its rewritten file of 1,024-byte pages, where it counts 2.
 
 **The burst's span.** A system-call trace of the burst bench, from a binary built as the measure gate builds it, reads
 the span's sync calls, its syncs of blob logs that grow their file and its checkpoints of blob files as 340, 100 and
-0 at the base, `dc3b2627`, and at the head, `50bc03cb`: behind the batch put both page sizes make the same syncs. A
+0 at the base, `7f628b97`, as at `dc3b2627`, and at the head, `61707872`: behind the batch put both page sizes make
+the same syncs. A
 build of the base with 512-byte pages and the count kept at 1,000 frames reads the same three counts, so in this
 span the count by size neither adds nor removes a checkpoint. In that span no sync is added, removed or moved, and no
 sync level changes anywhere. On a file of pages larger than 1,024 bytes, with steady small puts and passes that no
@@ -198,8 +210,8 @@ system:
 
 | | `hot_bytes` | `bytes_per_event` | Distance from the derived limit |
 |---|---|---|---|
-| The base, `dc3b2627` | 382,857,216 | 3,828.57216 | 1.175 |
-| The head, `50bc03cb` | 378,195,968 | 3,781.95968 | 1.160 |
+| The base, `7f628b97`, as at `dc3b2627` | 382,857,216 | 3,828.57216 | 1.175 |
+| The head, `61707872` | 378,195,968 | 3,781.95968 | 1.160 |
 
 The head prints 4,661,248 bytes fewer, 46.61248 an event. The pair reads `owed`: close would be 358,489,199 bytes or
 less. The base holds two landings that lengthen every stored event, and it prints 1,613,824 bytes more than the
