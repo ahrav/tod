@@ -42,6 +42,10 @@ name = "serve_failed_write"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
+name = "serve_bound"
+required-features = ["intake-spool", "host-os", "destination-file"]
+
+[[test]]
 name = "shadow"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
@@ -102,6 +106,7 @@ tod-core = { path = "../tod-core", features = ["fixtures"] }
 tod-destination-file = { path = "../tod-destination-file" }
 # The row count of a compartment's file in `tests/mix.rs` reads it through a connection of the test's own, and
 # `tests/serve.rs` quarantines a store's handle through a commit hook of such a connection.
+# `tests/verb_cost.rs` counts engine steps through the connection's progress handler, which `hooks` compiles.
 rusqlite = { workspace = true, features = ["hooks"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
