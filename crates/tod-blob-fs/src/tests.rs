@@ -2476,6 +2476,11 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
     store
         .adopt(home, chunked(&path, 40 << 10))
         .expect("adopt the first chunked connection");
+    assert_eq!(
+        pragma(&store, home, "page_size"),
+        1024,
+        "the case's file has 1,024-byte pages"
+    );
     while pragma(&store, home, "page_count") <= 160 {
         let payload = numbered(acknowledged.len(), 4000);
         assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
@@ -2782,7 +2787,7 @@ fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connecti
         .execute_batch(&format!("PRAGMA page_size = {page}"))
         .expect("set the page size");
     let mode: String = plain
-        .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
         .expect("switch to the write-ahead log");
     assert_eq!(mode, "wal");
     plain
@@ -2800,17 +2805,19 @@ fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connecti
 /// page size.
 fn repaged(path: &Path, page: i64) {
     let plain = rusqlite::Connection::open(path).expect("open the closed file");
+    let mode: String = plain
+        .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("leave the write-ahead log");
+    assert_eq!(mode, "delete", "the file leaves the write-ahead log");
     plain
-        .execute_batch(&format!(
-            "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
-        ))
+        .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
         .expect("rewrite the file's pages");
+    let mode: String = plain
+        .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("return to the write-ahead log");
     let found: i64 = plain
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("read the page size back");
-    let mode: String = plain
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .expect("read the journal mode back");
     assert_eq!(
         (found, mode.as_str()),
         (page, "wal"),

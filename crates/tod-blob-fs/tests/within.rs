@@ -71,17 +71,19 @@ mod within {
     /// that page size.
     fn repaged(path: &Path, page: usize) {
         let plain = Connection::open(path).expect("open the closed file");
+        let mode: String = plain
+            .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .expect("leave the write-ahead log");
+        assert_eq!(mode, "delete", "the file leaves the write-ahead log");
         plain
-            .execute_batch(&format!(
-                "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
-            ))
+            .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
             .expect("rewrite the file's pages");
+        let mode: String = plain
+            .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .expect("return to the write-ahead log");
         let found: i64 = plain
             .query_row("PRAGMA page_size", [], |row| row.get(0))
             .expect("read the page size back");
-        let mode: String = plain
-            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-            .expect("read the journal mode back");
         assert_eq!(
             (found, mode.as_str()),
             (i64::try_from(page).expect("a page size fits i64"), "wal"),
