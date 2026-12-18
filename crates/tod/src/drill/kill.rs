@@ -879,12 +879,12 @@ mod tests {
         for change_state in [true, false] {
             let (ends, seen) = killed();
             let mut stage = held("drill-retry", ends);
-            let first = Cell::new(true);
+            let scans = Cell::new(0);
             stage.world.inspect = Box::new(move |rows| {
                 for row in rows {
                     if let Record::Operation(mut op) = row.record().clone()
                         && op.state == OperationState::Unknown
-                        && !first.replace(false)
+                        && scans.replace(scans.get() + 1) >= 2
                     {
                         if change_state {
                             op.state = OperationState::Dispatched;
@@ -896,12 +896,15 @@ mod tests {
                     }
                 }
             });
-            let (facts, _) = recovered(
+            let (facts, seen) = recovered(
                 &mut stage,
                 &Schedule::draw(&InMemoryEntropy::new(SEED)),
                 seen,
             );
             assert!(facts.missed, "state changed: {change_state}");
+            let retried = Some(Err(super::KernelError::OutcomeUnknown));
+            assert_eq!(seen.retried, retried, "state changed: {change_state}");
+            assert_eq!(seen.reconciled, None, "state changed: {change_state}");
             removed(stage.case, stage.world);
         }
     }

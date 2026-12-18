@@ -36,6 +36,10 @@ returned, and it keeps that task's id beside the derived send. The snapshot's de
 holder's reported write and the hook's `deliver` calls, in that order. Before dispatch the stored task must name
 the successor, with the returned expiry and fencing token. That token must exceed the dead holder's token. The
 retry of the second effect must preserve the entire versioned `Unknown` row, including its absent receipt.
+The case `recovery_rejects_a_retry_that_changes_the_unknown_record_or_its_version` holds the comparison behind the
+retry: it leaves both scans of the snapshot behind the first `dispatch` alone, changes the row's state or its
+version alike in both scans of the snapshot behind the retry, and reads the retry's answer `OutcomeUnknown`, a
+missed answer and no `reconcile`.
 
 The facts as the script reads them: *unseen* stands until the holder reported its write, signal 9 ended it, and
 the snapshot after the kill held one operation, `Dispatched` with no receipt, with one line under its id in the
