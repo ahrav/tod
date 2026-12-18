@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tod_reference_reader::{
@@ -661,54 +661,50 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let scratch = Scratch::new("closed");
     let hold = scratch.fifo("hold");
     scratch.fifo("closed");
-    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\necho closed > \"{root}/closed\"\nexec /bin/cat \"{root}/hold\" > /dev/null\n";
+    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\necho closed > \"{root}/closed\"\nread -r release < \"{root}/hold\" && test \"$release\" = release\n";
     let client = scratch.client("client", &[PID, body].concat());
     let pipe = scratch.pipe("tls-key");
-    let writer = answer(&pipe, parameter(SECURE, "value"));
-    let closed = scratch.path("closed");
-    let wait: Wait = Box::new(move |ended: &Ended, deadline: Duration| {
-        let begun = Instant::now();
-        let line = checkpoint(closed.clone()).recv_timeout(GUARD);
-        assert_eq!(
-            line.ok().and_then(Result::ok).as_deref(),
-            Some(&b"closed\n"[..]),
-            "the stand-in closed its output and runs on"
+    for release in [None, Some(hold)] {
+        let expired = release.is_none();
+        let writer = answer(&pipe, parameter(SECURE, "value"));
+        let (closed, pid) = (scratch.path("closed"), scratch.path("pid"));
+        let wait: Wait = Box::new(move |ended, _| {
+            let line = checkpoint(closed.clone()).recv_timeout(GUARD);
+            assert_eq!(
+                line.ok().and_then(Result::ok).as_deref(),
+                Some(&b"closed\n"[..])
+            );
+            let pid = fs::read_to_string(&pid).expect("the stand-in's pid");
+            let pid = pid.trim().parse().expect("a process id");
+            assert!(!gone(pid), "the stand-in is alive after closing stdout");
+            let Some(hold) = &release else { return false };
+            let release = answer(hold, b"release\n".to_vec());
+            assert!(ended.within(GUARD), "the released child finishes");
+            assert!(gone(pid), "the wait observes completion only after reaping");
+            written(release);
+            true
+        });
+        let reader = Reader::new(
+            client.clone(),
+            REGION.to_owned(),
+            scratch.home(),
+            GUARD,
+            wait,
         );
-        ended.within(begun.elapsed() + deadline)
-    });
-    let deadline = Duration::from_millis(50);
-    let reader = Reader::new(
-        client.clone(),
-        REGION.to_owned(),
-        scratch.home(),
-        deadline,
-        wait,
-    );
-    fault(reader.read("tls-key", Kind::Sealed), Fault::Late);
-    written(writer);
-    assert!(
-        gone(scratch.pid()),
-        "the reader killed and reaped the stand-in"
-    );
-
-    let writer = answer(&pipe, parameter(SECURE, "value"));
-    let drained = checkpoint(scratch.path("closed"));
-    let release = answer(&hold, Vec::new());
-    let value = guarded(&client, &scratch.home()).read("tls-key", Kind::Sealed);
-    let drained = drained.recv_timeout(GUARD);
-    assert_eq!(
-        drained.ok().and_then(Result::ok).as_deref(),
-        Some(&b"closed\n"[..]),
-        "the control's stand-in passed its checkpoint"
-    );
-    written(writer);
-    written(release);
-    assert_eq!(
-        value
-            .expect("the control: a child that ends after its output reads")
-            .as_str(),
-        "value"
-    );
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || done.send(reader.read("tls-key", Kind::Sealed)));
+        let value = result.recv_timeout(GUARD).expect("the read finishes");
+        if expired {
+            fault(value, Fault::Late);
+        } else {
+            assert_eq!(
+                value.expect("the released child's answer").as_str(),
+                "value"
+            );
+        }
+        assert!(gone(scratch.pid()), "the reader reaped the stand-in");
+        written(writer);
+    }
 }
 
 #[test]
@@ -723,16 +719,17 @@ fn a_checkpoint_that_no_stand_in_writes_ends_at_its_callers_guard() {
     );
     let line = checkpoint(closed.path.clone());
     assert_eq!(
-        line.recv_timeout(Duration::from_millis(100)).map(drop),
+        line.recv_timeout(Duration::ZERO).map(drop),
         Err(RecvTimeoutError::Timeout),
         "the caller's guard ends the wait for a line that no stand-in writes"
     );
-    written(answer(&closed, Vec::new()));
+    let release = answer(&closed, Vec::new());
     assert_eq!(
         line.recv_timeout(GUARD).ok().and_then(Result::ok),
         Some(Vec::new()),
         "the helper ends where a writer opens and closes the pipe"
     );
+    written(release);
 }
 
 #[test]

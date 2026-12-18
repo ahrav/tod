@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 pub use zeroize::Zeroizing;
 
-/// A read accepts at most `BOUND` bytes of client output.
+/// The largest accepted client output, in bytes. The reader consumes at most one additional byte
+/// to distinguish an output of exactly `BOUND` bytes from overflow, which returns [`Fault::Long`].
 pub const BOUND: usize = 16 * 1024;
 
 /// The client's arguments ahead of the region's value.
@@ -203,7 +204,13 @@ impl Reader {
         let (sender, output) = mpsc::channel();
         let watched = Arc::clone(child);
         let reading = move || {
-            let _ = sender.send(ended(stdout, &watched));
+            let _ = sender.send(ended(stdout, || {
+                let status = exited(&watched)?;
+                if status.is_none() {
+                    thread::sleep(EXIT_POLL);
+                }
+                Ok(status)
+            }));
         };
         let reading = thread::Builder::new()
             .spawn(reading)
@@ -224,17 +231,16 @@ impl Reader {
     }
 }
 
-/// `ended` reads the child's output to its end and then polls the child every `EXIT_POLL` until it has exited.
-fn ended(stdout: impl Read, child: &Mutex<Child>) -> Output {
+fn ended(stdout: impl Read, mut poll: impl FnMut() -> io::Result<Option<ExitStatus>>) -> Output {
     let output = bounded(stdout).map_err(|_| Fault::Status)?;
     if output.len() > BOUND {
         return Err(Fault::Long);
     }
     loop {
-        match exited(child) {
+        match poll() {
             Ok(Some(status)) if status.success() => return Ok(output),
             Ok(Some(_)) | Err(_) => return Err(Fault::Status),
-            Ok(None) => thread::sleep(EXIT_POLL),
+            Ok(None) => continue,
         }
     }
 }
@@ -406,6 +412,18 @@ mod tests {
     use super::*;
 
     fn zeroed<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    #[test]
+    fn eof_with_a_running_child_requires_another_exit_poll() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let mut polls = [None, Some(ExitStatus::from_raw(0))].into_iter();
+        let output = ended(&b"value"[..], || {
+            Ok(polls.next().expect("at most two polls"))
+        });
+        assert_eq!(&**output.expect("the child's output"), b"value");
+        assert_eq!(polls.len(), 0, "the worker observed the child's exit");
+    }
 
     #[test]
     fn the_pipe_buffer_takes_one_byte_past_the_bound_and_zeroes_on_drop() {

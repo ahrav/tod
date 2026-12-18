@@ -132,22 +132,48 @@ fn admitted(outside: &[(PathBuf, bool)]) -> bool {
 #[test]
 fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let case = Case::new("shadow");
-    let clock = StoreClock::at(START);
     let root = case.root().join("service");
-    let beside = case.root().join("spool-beside");
+    fs::create_dir(&root).expect("the service root");
+    let name = stringify!(shadow_child);
+    let mut command = support::rerun(name, name, &root, &[]);
+    command.arg("--ignored").env("TOD_SHADOW_CASE", case.root());
+    let run = support::ran_with(command, name, "");
+    assert!(run.status.success(), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stdout).contains("test result: ok. 1 passed;"));
+    case.finish();
+}
+
+#[test]
+#[ignore = "the parent supplies the case directory and sets the working directory"]
+fn shadow_child() {
+    let case = PathBuf::from(std::env::var_os("TOD_SHADOW_CASE").expect("the parent's case"));
+    let clock = StoreClock::at(START);
+    let root = case.join("service");
+    let beside = case.join("spool-beside");
     assert_eq!(
         beside.parent(),
         root.parent(),
         "the control is a sibling of the service root"
     );
     fs::create_dir_all(root.join("var")).expect("var");
+    assert_eq!(std::env::current_dir().expect("the fixture cwd"), root);
     let planted = [root.join("planted"), root.join("var").join("planted")];
     for path in &planted {
         fs::write(path, "a planted file").expect("a planted file");
     }
     let service = Layout::new(&root).expect("the case root resolves");
     let tod = service.tod().to_path_buf();
-    let (before, listed) = (descriptors(), observed(case.root(), &tod));
+    let (before, listed) = (descriptors(), observed(&case, &tod));
+    let relative = Path::new("relative-write-control");
+    fs::write(relative, "control").expect("a write relative to the working directory");
+    assert!(
+        observed(&case, &tod)
+            .iter()
+            .any(|(path, ..)| path == &root.join(relative)),
+        "the case listing sees the relative write in the service root"
+    );
+    fs::remove_file(relative).expect("remove the relative-write control");
+    assert_eq!(observed(&case, &tod), listed);
 
     let table = fs::File::open("/proc/self/fd").expect("a second descriptor for the table");
     assert!(descriptors().contains_key(&table.as_raw_fd()));
@@ -156,14 +182,18 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let keys = support::keys();
     let mut stand_in = support::StandIn::new();
-    let mut wired = || {
+    let order = [support::KEY, support::CHAIN, support::ANCHOR];
+    let mut wired = |start| {
         stand_in.serve(&keys);
         let reads = support::reads(&stand_in);
-        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops(), reads)
-            .expect("the service root wires")
+        let wiring =
+            tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops(), reads)
+                .expect("the service root wires");
+        assert_eq!(stand_in.order(), order.repeat(start), "wire start {start}");
+        wiring
     };
-    let fresh = wired();
-    let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
+    let fresh = wired(1);
+    let live = vec![(outside(&before, &tod), observed(&case, &tod))];
     assert_eq!(
         ports(&before, &tod),
         [fresh.listener.address().port()],
@@ -191,9 +221,9 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         entropy,
         reader,
         listener,
-    } = wired();
+    } = wired(2);
     let mut live = live;
-    live.push((outside(&before, &tod), observed(case.root(), &tod)));
+    live.push((outside(&before, &tod), observed(&case, &tod)));
     for (held, listing) in &live {
         assert!(admitted(held), "a live wiring: {held:?}");
         assert_eq!(
@@ -246,7 +276,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let returned = before.clone();
-    let (log, scope, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
+    let (log, scope, kept) = (Arc::clone(&seen), case.clone(), tod.clone());
     let (appended, at, control_path) = (service.clone(), clock.clone(), beside.clone());
     let wait = Box::new(move |_| {
         let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -268,6 +298,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         tod::serve::entry(support::line(), &root, host, references, program),
         0
     );
+    assert_eq!(stand_in.order(), order.repeat(3), "entry start");
     assert_eq!(
         outside(&returned, &tod),
         Vec::new(),
@@ -294,7 +325,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         assert_eq!(*listing, listed, "the root outside var/tod");
     }
     let mut files = Vec::new();
-    support::files_under(case.root(), &mut files);
+    support::files_under(&case, &mut files);
     let stray: Vec<_> = files
         .iter()
         .filter(|file| {
@@ -314,5 +345,4 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         "the listing observer fails the control"
     );
     assert!(control_listing.iter().any(|(path, ..)| path == &beside));
-    case.finish();
 }

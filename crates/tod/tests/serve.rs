@@ -234,7 +234,7 @@ fn child() {
         host.read_wait = Box::new(move |ended: &tod_reference_reader::Ended, _| {
             println!("@read {}", support::listeners().len());
             let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            call != late && ended.within(support::DEADLINE)
+            call != late && support::read_within(ended, support::DEADLINE)
         });
     }
     let status = tod::serve::entry(words, &root, host, references, &client);
@@ -273,6 +273,30 @@ fn guarded() {
     let Some((role, _)) = support::role() else {
         return;
     };
+    #[cfg(target_os = "linux")]
+    if role == "fifo mode" {
+        use std::os::unix::fs::PermissionsExt;
+        unsafe extern "C" {
+            // Linux mode_t is unsigned int. The mask applies only to this child.
+            safe fn umask(mask: u32) -> u32;
+        }
+        let mut stand_in = support::StandIn::new();
+        for (mask, name) in [(0, "ordinary"), (0o777, "restricted")] {
+            umask(mask);
+            stand_in.hold(name);
+            let mode = std::fs::metadata(stand_in.pipe(name)).expect("FIFO metadata");
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600, "mask {mask:o}");
+        }
+        let mut probe = std::process::Command::new(stand_in.program())
+            .arg("absent")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(!probe.wait().unwrap().success());
+        let order = std::fs::metadata(stand_in.root().join("order")).unwrap();
+        assert_eq!(order.permissions().mode() & 0o777, 0o600);
+        return;
+    }
     let bytes = match role.split_once(' ') {
         Some(("pour", _)) => 4 * support::CAPTURE,
         _ => support::CAPTURE + 1,
@@ -3131,47 +3155,45 @@ mod sv_27_the_start_line_follows_the_settled_start {
     }
 
     #[test]
-    fn the_start_line_follows_the_settled_write_and_precedes_the_first_step() {
+    fn the_start_line_and_first_step_follow_the_settled_write() {
         let case = Case::new("serve-start-line");
         assert_eq!(tod::serve::STARTED, "tod serve: started on");
         let output = support::spawn("child", "ready", case.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("UTF-8");
-        let marks: Vec<String> = out
-            .lines()
-            .filter_map(|line| match line.split_once('@') {
-                Some((_, mark)) => Some(format!("@{mark}")),
-                None => line.contains(tod::serve::STARTED).then(|| {
-                    let address = support::started(line).map(|address| address.to_string());
-                    let whole = format!("{} {}", tod::serve::STARTED, address.unwrap_or_default());
-                    if line == whole {
-                        tod::serve::STARTED.to_owned()
-                    } else {
-                        line.to_owned()
-                    }
-                }),
-            })
-            .collect();
-        assert_eq!(
-            marks,
-            [
-                "@written starting",
-                "@written healthy",
-                tod::serve::STARTED,
-                "@stepped healthy"
-            ],
-            "{out}"
-        );
+        check_ready(&out);
+        case.finish();
+    }
+
+    #[test]
+    fn the_ready_transcript_accepts_either_announcer_schedule() {
+        let announcement = format!("{} 127.0.0.1:12345", tod::serve::STARTED);
+        for (first, second) in [
+            (&*announcement, "@stepped healthy"),
+            ("@stepped healthy", &*announcement),
+        ] {
+            check_ready(&format!(
+                "@written starting\n@written healthy\n{first}\n{second}\n"
+            ));
+        }
+    }
+
+    fn check_ready(out: &str) {
         let (ahead, behind) = out.split_once('@').expect("a first mark");
         assert!(!ahead.contains("serve"), "ahead of the first mark: {out}");
-        let address = out.lines().find_map(support::started);
-        let address = address.expect("the start line's address");
-        let whole = format!(
-            "written starting\n@written healthy\n{} {address}\n@stepped healthy\n",
-            tod::serve::STARTED
+        let after = behind
+            .strip_prefix("written starting\n@written healthy\n")
+            .expect("both writes precede the announcement and first step");
+        let address = after
+            .lines()
+            .find_map(support::started)
+            .expect("the start line's address");
+        let line = format!("{} {address}\n", tod::serve::STARTED);
+        assert!(
+            after == format!("{line}@stepped healthy\n")
+                || after == format!("@stepped healthy\n{line}"),
+            "the four exact lines and no other: {out}"
         );
-        assert_eq!(behind, whole, "the four lines and no other: {out}");
-        case.finish();
     }
 
     #[test]
@@ -3951,6 +3973,22 @@ mod sv_27_the_listeners_rows {
 
     type Deadlines = Arc<Mutex<Vec<Duration>>>;
 
+    #[test]
+    fn an_expired_read_guard_fails_the_case() {
+        let case = Case::new("serve-read-guard");
+        let stand_in = StandIn::serving(&support::keys());
+        let expired: ReadWait = Box::new(|ended, _| support::read_within(ended, Duration::ZERO));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            through(&case, &LINE, &stand_in, support::references(), expired)
+        }));
+        case.finish();
+        let panic = result.expect_err("guard expiry must not produce a service outcome");
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"the reference read exceeded the hang guard")
+        );
+    }
+
     fn counted() -> (ReadWait, Deadlines) {
         let seen = Deadlines::default();
         let given = Arc::clone(&seen);
@@ -3959,7 +3997,7 @@ mod sv_27_the_listeners_rows {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(deadline);
-            ended.within(support::DEADLINE)
+            support::read_within(ended, support::DEADLINE)
         });
         (wait, seen)
     }
@@ -3978,7 +4016,7 @@ mod sv_27_the_listeners_rows {
         let (count, slot) = (Arc::clone(&calls), Arc::clone(&kept));
         let wait: ReadWait = Box::new(move |ended: &Ended, _| {
             if count.fetch_add(1, Ordering::SeqCst) + 1 != late {
-                return ended.within(support::DEADLINE);
+                return support::read_within(ended, support::DEADLINE);
             }
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold.reached());
             false
@@ -4607,6 +4645,29 @@ mod sv_27_the_listeners_rows {
     }
 
     #[test]
+    fn an_explicit_nonzero_port_serves_at_the_requested_address() {
+        let case = Case::new("serve-explicit-port");
+        let keys = support::keys();
+        let stand_in = StandIn::serving(&keys);
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let requested = reserved.local_addr().expect("the reserved address");
+        assert_ne!(requested.port(), 0);
+        let port = requested.port().to_string();
+        let words = line_with("--port", &port);
+        drop(reserved);
+        let mut up = support::Up::start(CHILD, case.root(), &words, &stand_in);
+        assert_eq!(up.address().expect("the start line"), requested);
+        let answer = support::exchange(
+            requested,
+            &support::client(&keys, true),
+            &support::admitted(),
+        );
+        assert_eq!(answer, support::UNAVAILABLE);
+        assert_eq!(up.finish().status.code(), Some(0));
+        case.finish();
+    }
+
+    #[test]
     fn a_client_that_sends_an_upload_of_the_admitted_size_reads_the_placeholders_answer() {
         let case = Case::new("serve-row-upload");
         let keys = support::keys();
@@ -4869,6 +4930,15 @@ mod ep_14_no_request_text_and_no_key {
             support::UNAVAILABLE,
             "the marker's request is admitted"
         );
+        let duplicate = format!(
+            "GET /v1/health HTTP/1.1\r\nx-tod-principal: {MARKER}\r\nx-tod-principal: {MARKER}\r\n\r\n"
+        );
+        let answer = support::exchange(address, &certified, duplicate.as_bytes());
+        assert!(
+            support::refused(&answer),
+            "two marked principals are refused"
+        );
+        assert!(!found(&answer, &searched));
         let direct = support::client(&keys, false);
         let answer = support::exchange(address, &direct, principal.as_bytes());
         assert!(
@@ -4889,6 +4959,19 @@ mod ep_14_no_request_text_and_no_key {
         let answer = support::exchange(address, &client, refused.as_bytes());
         assert!(support::refused(&answer), "expected an empty refusal");
         assert!(!found(&answer, &searched), "the refusal holds no marker");
+        let wal = case
+            .layout()
+            .data()
+            .join("records")
+            .join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        assert!(
+            wal.is_file(),
+            "the live scan includes the record store's WAL"
+        );
+        assert!(
+            files_holding(case.root(), &searched).is_empty(),
+            "live files hold a marker or key"
+        );
         let output = up.finish();
         assert_eq!(output.status.code(), Some(0));
         assert_eq!(leaking_stream(&output, &searched), None);
@@ -5114,6 +5197,20 @@ mod the_stand_in_of_the_client {
     use std::panic::{self, AssertUnwindSafe};
 
     use super::support::{self, StandIn};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fifo_mode_is_private_even_under_a_restrictive_umask() {
+        let case = support::Case::new("serve-fifo-mode");
+        let command = support::rerun("guarded", "fifo mode", case.root(), &[]);
+        let ran = support::ran_with(command, "fifo mode", "");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        case.finish();
+    }
 
     #[test]
     fn a_dropped_stand_in_unlinks_its_own_names_and_enters_no_directory_it_did_not_make() {

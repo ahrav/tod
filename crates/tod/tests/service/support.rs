@@ -1070,7 +1070,7 @@ impl StandIn {
         let program = dir.join("client");
         let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
         let script = format!(
-            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\nprintf '%s\\n' \"$$\" > \"{text}/pid-$name\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
+            "#!/bin/sh\numask 077\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\nprintf '%s\\n' \"$$\" > \"{text}/pid-$name\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
         );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
@@ -1137,7 +1137,10 @@ impl StandIn {
             "{reference} names one entry of the stand-in's directory"
         );
         let pipe = self.pipe(reference);
-        let made = Command::new("mkfifo").arg(&pipe).status();
+        let made = Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&pipe)
+            .status();
         assert!(made.expect("mkfifo runs").success(), "a named pipe");
         let held = fs::symlink_metadata(&pipe).expect("the pipe reads");
         let made = (held.dev(), held.ino());
@@ -1237,7 +1240,15 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
 
 /// `guarded_read` waits for a read's end up to `DEADLINE`, the cases' hang guard, whatever deadline it is given.
 pub fn guarded_read() -> tod_reference_reader::Wait {
-    Box::new(|ended: &Ended, _| ended.within(DEADLINE))
+    Box::new(|ended: &Ended, _| read_within(ended, DEADLINE))
+}
+
+pub fn read_within(ended: &Ended, guard: Duration) -> bool {
+    assert!(
+        ended.within(guard),
+        "the reference read exceeded the hang guard"
+    );
+    true
 }
 
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
