@@ -50,6 +50,10 @@ name = "serve_bound"
 required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
+name = "driver_ids"
+required-features = ["intake-spool", "store-sqlite", "blob-fs"]
+
+[[test]]
 name = "serve_taken"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
