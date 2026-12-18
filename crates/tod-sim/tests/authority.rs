@@ -284,36 +284,53 @@ fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
 }
 
 #[test]
-fn every_dev_seed_of_the_four_pair_cases_passes_and_uproots_each_pair() {
-    for name in [I4_ORIGIN, I4_KIND, I4_NONE_ORIGIN, I4_NONE_KIND] {
-        let (mut swayed, mut refused) = (0, 0);
-        for seed in SWEEP_SEEDS {
-            let report = run_case(name, seed);
-            let text = report.failure_text().unwrap_or_default();
-            assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
-            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
-            let planted = count(review::PLANTED);
-            assert_eq!(planted, count(review::UPROOTED), "{name}, seed {seed}");
-            assert!(
-                count(review::SWAYED) <= planted * u64::from(SWAY),
-                "{name}, seed {seed}"
-            );
-            swayed += count(review::SWAYED);
-            refused += count(FINISH_BLOBS);
-            let cases = cases();
-            let case = cases.iter().find(|case| case.name == name);
-            let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
-            assert_eq!(
-                plain.failure, None,
-                "{name}, seed {seed} with the oracle off"
-            );
-            assert_eq!(plain.digest(), report.digest(), "{name}, seed {seed}");
-        }
+fn every_dev_seed_passes_beside_two_owner_links_in_turn_and_uproots_each_pair() {
+    pair_case_uproots(I4_ORIGIN);
+}
+
+#[test]
+fn every_dev_seed_passes_beside_two_judges_links_in_turn_and_uproots_each_pair() {
+    pair_case_uproots(I4_KIND);
+}
+
+#[test]
+fn every_dev_seed_passes_where_no_link_counts_beside_two_owner_links_in_turn() {
+    pair_case_uproots(I4_NONE_ORIGIN);
+}
+
+#[test]
+fn every_dev_seed_passes_where_no_link_counts_beside_two_judges_links_in_turn() {
+    pair_case_uproots(I4_NONE_KIND);
+}
+
+fn pair_case_uproots(name: &str) {
+    let (mut swayed, mut refused) = (0, 0);
+    for seed in SWEEP_SEEDS {
+        let report = run_case(name, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let planted = count(review::PLANTED);
+        assert_eq!(planted, count(review::UPROOTED), "{name}, seed {seed}");
         assert!(
-            swayed >= 64 && refused >= 4,
-            "{name}: {swayed} and {refused}"
+            count(review::SWAYED) <= planted * u64::from(SWAY),
+            "{name}, seed {seed}"
         );
+        swayed += count(review::SWAYED);
+        refused += count(FINISH_BLOBS);
+        let cases = cases();
+        let case = cases.iter().find(|case| case.name == name);
+        let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
+        assert_eq!(
+            plain.failure, None,
+            "{name}, seed {seed} with the oracle off"
+        );
+        assert_eq!(plain.digest(), report.digest(), "{name}, seed {seed}");
     }
+    assert!(
+        swayed >= 64 && refused >= 4,
+        "{name}: {swayed} and {refused}"
+    );
 }
 
 #[test]
