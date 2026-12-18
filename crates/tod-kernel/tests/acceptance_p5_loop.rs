@@ -2701,6 +2701,69 @@ mod acceptance {
                 read, 1,
                 "{what}: the next pass reads behind the kept cursor"
             );
+
+            for cause in [
+                KernelError::Paused,
+                KernelError::Contended,
+                KernelError::IllegalTransition,
+            ] {
+                let what = format!("a full page with a claim answered {cause:?}");
+                let (mut fx, _, eligible) = fixture(64, 1);
+                let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+                let (first, last) = (listed[0], listed[63]);
+                let mut store = Scope::store(fx.rig.at());
+                let noted = match cause {
+                    KernelError::Paused => {
+                        store.paused_at = Some(fx.rig.at());
+                        fx.rig.put(Record::Scope(store.clone()));
+                        0
+                    }
+                    KernelError::Contended => {
+                        contend(&fx, first);
+                        63
+                    }
+                    _ => {
+                        let worker = WorkerId::mint(fx.rig.at(), fx.rig.draw()).unwrap();
+                        let second = Kernel::new(fx.rig.worker_ports().0, worker);
+                        let cancel = move || assert_eq!(second.cancel_task(last), Ok(()));
+                        fx.store.after_get(Key::Task(first), cancel);
+                        63
+                    }
+                };
+                let (attempts, start) = (fx.store.commit_attempts().len(), claimable_pages(&fx));
+                assert_eq!(fx.did(), PassKind::Idle, "{what}");
+                assert_eq!(claimable_pages(&fx) - start, 1, "{what}: one page read");
+                let conflict = Err(CommitError::Conflict(Key::Task(first)));
+                let tried = &fx.store.commit_attempts()[attempts..];
+                let conflicts = tried.iter().filter(|tried| **tried == conflict).count();
+                let cancelled = fx.rig.task(last).0.state == TaskState::Cancelled;
+                let planted = match cause {
+                    KernelError::Paused => (0, false),
+                    KernelError::Contended => (8, false),
+                    _ => (0, true),
+                };
+                assert_eq!((conflicts, cancelled), planted, "{what}: the cause fired");
+                let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+                let others = "the notes of the claims that answered RestartBound";
+                assert_eq!(notes.len(), noted, "{what}: {others}");
+                let state = fx.rig.task(eligible[0]).0.state;
+                assert_eq!(
+                    state,
+                    TaskState::Pending,
+                    "{what}: the task behind the page"
+                );
+                if cause == KernelError::Paused {
+                    store.paused_at = None;
+                    fx.rig.put(Record::Scope(store));
+                }
+                let start = claimable_pages(&fx);
+                assert_eq!(fx.did(), PassKind::Claimed, "{what}: the next pass");
+                let read = claimable_pages(&fx) - start;
+                assert_eq!(
+                    read, 1,
+                    "{what}: the next pass reads behind the kept cursor"
+                );
+            }
         }
 
         #[test]

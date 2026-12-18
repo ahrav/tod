@@ -1862,6 +1862,68 @@ mod acceptance {
         }
 
         #[test]
+        fn a_takeover_behind_the_rest_names_its_worker_and_fences_the_last_holder() {
+            let name = "a_takeover_behind_the_rest_names_its_worker_and_fences_the_last_holder";
+            let fx = Fx::new(name);
+            let task = fx.task();
+            let last = fx.grants(task, RESTART_BOUND);
+            let (taker, _) = fx.rival_on_blobs();
+            let end = last.expires_at.as_millis() + 10 * LEASE_TERM_MS;
+            fx.rig.observer().set(Timestamp::from_millis(end));
+            let what = "another worker's claim on the rest's last millisecond";
+            assert_eq!(taker.claim(task), Err(KernelError::RestartBound), "{what}");
+            assert_eq!(fx.notes(), 1, "{what} writes the stand's note");
+            let (before, _) = fx.row(task);
+            assert_eq!(before.lease_holder, Some(fx.worker), "the last holder");
+            let past = end + fx.draw(1, 1_000);
+            fx.rig.observer().set(Timestamp::from_millis(past));
+            let taken = taker.claim(task);
+            let taken = taken.expect("another worker's claim behind the rest");
+            let (after, _) = fx.row(task);
+            let what = "the takeover behind the rest";
+            assert!(after.lease_holder.is_some(), "{what} stores a holder");
+            assert_ne!(
+                after.lease_holder, before.lease_holder,
+                "{what}: its worker"
+            );
+            let next = before.fencing_token.successor().unwrap();
+            let stored = (
+                taken.token,
+                after.fencing_token,
+                after.grants_since_step,
+                after.lease_expires_at,
+            );
+            let expires_at = Timestamp::from_millis(past + LEASE_TERM_MS);
+            let want = (next, next, RESTART_BOUND + 1, Some(expires_at));
+            assert_eq!(stored, want, "{what}");
+
+            let what = "under the taker's live lease";
+            fx.refused(task, KernelError::LeaseHeld);
+            let renewed = fx.kernel.renew(&last);
+            assert_eq!(
+                renewed,
+                Err(KernelError::LeaseLost),
+                "{what}: the last token"
+            );
+            let stepped = fx.kernel.commit_step(&last, continuing());
+            assert_eq!(
+                stepped,
+                Err(KernelError::LeaseLost),
+                "{what}: the last token"
+            );
+            let own = taker.claim(task);
+            assert_eq!(own, Err(KernelError::RestartBound), "{what}: its own claim");
+            assert_eq!(
+                fx.row(task).0,
+                after,
+                "{what}: no refused call writes the row"
+            );
+            assert_eq!(taker.commit_step(&taken, continuing()), Ok(()), "{what}");
+            assert_eq!(fx.row(task).0.grants_since_step, 0, "the step stores 0");
+            assert_eq!(fx.notes(), 1, "one note for the stand");
+        }
+
+        #[test]
         fn a_count_at_its_greatest_value_rests_at_the_ceiling_and_stays() {
             let fx = Fx::new("a_count_at_its_greatest_value_rests_at_the_ceiling_and_stays");
             let task = fx.forged(8, u32::MAX, false);
