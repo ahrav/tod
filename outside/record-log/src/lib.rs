@@ -1,5 +1,6 @@
 //! The adapter stores commits in one append-only file.
 
+pub mod batch;
 mod broken;
 pub mod clock;
 #[cfg(feature = "mutants")]
