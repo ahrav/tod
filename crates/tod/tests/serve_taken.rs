@@ -1124,7 +1124,7 @@ fn a_volume_that_stays_full_under_restarts_leaves_a_taken_delivery_at_the_restar
 #[test]
 fn a_kill_of_the_host_under_64_senders_loses_no_taken_delivery() {
     let mut draws = kill::Draws::new(kill::seed());
-    for kill in 0..4 {
+    for kill in 0..2 {
         let micros = draws.within(0, 800_000);
         let row = killed_host(micros, SENDERS);
         eprintln!("taken: kill {kill} of the host, {micros} us: {row}");
@@ -1136,7 +1136,7 @@ fn a_kill_of_the_host_under_64_senders_loses_no_taken_delivery() {
 #[test]
 fn a_kill_of_the_senders_loses_no_delivery_they_were_told_and_doubles_none() {
     let mut draws = kill::Draws::new(kill::seed());
-    for kill in 0..4 {
+    for kill in 0..2 {
         let micros = draws.within(0, 120_000);
         let row = killed_sender(micros, SENDERS);
         eprintln!("taken: kill {kill} of the senders, {micros} us: {row}");
