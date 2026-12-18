@@ -602,15 +602,16 @@ impl Refusal {
 }
 
 /// `planned` returns the first refusal in the kernel's check order for `verb` over `view`. A missing task
-/// returns `Absent`. A task row whose token differs from `token` returns `None`, since the fence answers that
-/// call. A step follows `commit_step`, which accepts a named wait of another task.
+/// returns `Some(Absent)`. `planned` returns `None` on a token mismatch or failed lease check.
 #[must_use]
 pub fn planned(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Refusal> {
     use Refusal::{Absent, Foreign, Illegal};
     let Some(held) = view.task(task) else {
         return Some(Absent);
     };
-    if held.fencing_token != token {
+    let granted = (1..u64::MAX).contains(&token.get());
+    let leased = granted && held.lease_holder.is_some() && held.is_well_formed();
+    if held.fencing_token != token || !leased {
         return None;
     }
     let idle = held.state != TaskState::Running;
@@ -2220,10 +2221,13 @@ mod tests {
             let row = |state| {
                 let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
                 held.state = state;
+                held.fencing_token = FencingToken::INITIAL.successor().expect("a token");
+                held.lease_holder = tod_core::records::WorkerId::mint(START, 40);
+                held.lease_expires_at = Some(START);
                 Record::Task(held)
             };
             let view = |state, rows: Vec<Record>| snapshot([vec![row(state)], rows].concat());
-            let token = FencingToken::INITIAL;
+            let token = FencingToken::INITIAL.successor().expect("a token");
             let of = |view: &Snapshot, verb: &Verb| planned(view, task(), token, verb);
             let step =
                 |then, handled: &[EventId], waits: &[CorrelationId], sends| Verb::CommitStep {
@@ -2245,6 +2249,13 @@ mod tests {
                 assert_eq!(of(&parked, verb), Some(Illegal));
                 assert_eq!(of(&view(Running, Vec::new()), verb), None);
             }
+            let mut made = Task::new(task(), Serves::Goal, scope(), home(), START);
+            made.state = Waiting;
+            let unheld = snapshot(vec![Record::Task(made.clone())]);
+            assert_eq!(planned(&unheld, task(), made.fencing_token, &request), None);
+            made.fencing_token = token;
+            let loose = snapshot(vec![Record::Task(made)]);
+            assert_eq!(planned(&loose, task(), token, &request), None);
 
             let mut sent = operation();
             let intended = Record::Operation(sent.clone());
