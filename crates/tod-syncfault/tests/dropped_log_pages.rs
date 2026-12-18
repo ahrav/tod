@@ -1017,6 +1017,9 @@ enum Opener {
     Service,
     /// If the checkpoint reaches its first write to `store.db`, `tod status` pauses before the write.
     Status,
+    /// If the checkpoint reaches its first write to `store.db`, the service pauses before the write. The
+    /// first sync of `spool.db-wal` fails.
+    Refused,
 }
 
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
@@ -1157,18 +1160,27 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         start
     } else {
         fs::write(shadow.join("hold.arm"), "any copy").expect("arm the gate");
-        let mut status = tod("status").spawn().expect("start tod status");
+        let mut first = if opener == Opener::Status {
+            tod("status")
+        } else {
+            let mut refused = serve("later");
+            refused
+                .env("SYNCFAULT_FAIL", "1")
+                .env("SYNCFAULT_FAIL_FILE", "spool.db-wal");
+            refused
+        };
+        let mut first = first.spawn().expect("start the first opener");
         let began = Instant::now();
         while !shadow.join("hold.reached").exists()
-            && status.try_wait().expect("the command's state").is_none()
+            && first.try_wait().expect("the opener's state").is_none()
         {
             assert!(
                 began.elapsed() < Duration::from_secs(120),
-                "tod status reaches its checkpoint's copy or ends"
+                "the first opener reaches its checkpoint's copy or ends"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        status
+        first
     };
     if evict {
         case.restore_the_logs_from_the_synced_image();
@@ -1186,6 +1198,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             held(&notes(label), started) == 1 || held(&notes(label), "end\t") == 1
         });
         opened = held(&notes(label), started) == 1;
+        assert!(
+            !(opened && opener == Opener::Refused && label == "later"),
+            "the start whose spool's sync fails ends"
+        );
         if opened {
             fs::write(case.dir.join(format!("stop-{label}")), "").expect("stop the start");
         }
@@ -1264,6 +1280,27 @@ fn the_service_opens_behind_a_tod_status_that_opened_first_behind_a_kill_inside_
         true,
         false,
         Opener::Status,
+    ));
+}
+
+#[test]
+fn the_service_opens_behind_a_start_that_ended_ahead_of_its_first_commit_behind_a_kill_inside_its_failed_commit()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        false,
+        Opener::Refused,
+    ));
+}
+
+#[test]
+#[ignore = "fails on main at 2bec8744: the first-use step of a start that ends ahead of its first commit copies a frame the device never held into the page of the table meta"]
+fn the_service_opens_where_a_start_ended_ahead_of_its_first_commit_and_the_device_holds_the_first_frame_of_a_pause()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(
+        true,
+        true,
+        Opener::Refused,
     ));
 }
 
