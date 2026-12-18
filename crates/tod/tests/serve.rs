@@ -5170,12 +5170,22 @@ mod cq_17_a_root_has_one_owning_process {
             std::fs::set_permissions(&data, mode).expect("the mode of data");
         };
         mode(0o300);
-        let unread = command("status", &data);
-        mode(0o700);
-        assert_eq!(unread.status.code(), Some(1), "{unread:?}");
-        let err = String::from_utf8_lossy(&unread.stderr);
-        assert_eq!(err, "tod status: the stores did not open\n");
-        assert!(unread.stdout.is_empty(), "{unread:?}");
+        let denied = std::fs::File::open(&data).map(drop);
+        let denied = denied.map_err(|error| error.kind());
+        if denied == Err(std::io::ErrorKind::PermissionDenied) {
+            let unread = command("status", &data);
+            mode(0o700);
+            assert_eq!(unread.status.code(), Some(1), "{unread:?}");
+            let err = String::from_utf8_lossy(&unread.stderr);
+            assert_eq!(err, "tod status: the stores did not open\n");
+            assert!(unread.stdout.is_empty(), "{unread:?}");
+        } else {
+            mode(0o700);
+            assert_eq!(denied, Ok(()), "the case's own open of data at mode 0300");
+            eprintln!(
+                "passed over: data at mode 0300: this process opens a directory of mode 0300"
+            );
+        }
         let absent = command("status", &case.root().join("absent"));
         assert_eq!(absent.status.code(), Some(1), "{absent:?}");
         let err = String::from_utf8_lossy(&absent.stderr);
