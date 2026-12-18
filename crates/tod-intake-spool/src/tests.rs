@@ -2184,8 +2184,8 @@ fn validation_only_authorizes_header_and_base_reads() {
         if let Some(sql) = sql {
             connection.execute_batch(sql).unwrap();
         }
-        let base_seen = Arc::new(AtomicBool::new(false));
-        let read_base = Arc::clone(&base_seen);
+        let base_reads = Arc::new(AtomicU64::new(0));
+        let read_base = Arc::clone(&base_reads);
         let schema_seen = Arc::new(AtomicBool::new(false));
         let read_schema = Arc::clone(&schema_seen);
         connection
@@ -2200,7 +2200,7 @@ fn validation_only_authorizes_header_and_base_reads() {
                     table_name: "base",
                     column_name: "id" | "position",
                 } => {
-                    read_base.store(true, Ordering::Relaxed);
+                    read_base.fetch_add(1, Ordering::Relaxed);
                     Authorization::Allow
                 }
                 AuthAction::Read {
@@ -2222,7 +2222,11 @@ fn validation_only_authorizes_header_and_base_reads() {
             Ok(BASE as i64)
         };
         assert_eq!(super::check(&connection), expected);
-        assert!(base_seen.load(Ordering::Relaxed));
+        assert_eq!(
+            base_reads.load(Ordering::Relaxed),
+            2,
+            "one statement names base, once by its id and once by its position"
+        );
         assert!(schema_seen.load(Ordering::Relaxed));
     }
     case.remove();
