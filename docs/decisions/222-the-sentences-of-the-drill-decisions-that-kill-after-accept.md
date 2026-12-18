@@ -31,7 +31,9 @@ From `221-the-command-drill-its-words-its-statuses-and-its-line.md`:
   `drill::world::run(drill, seed, parent, recovery, holder, out, err)`, where `holder` is the path of the binary
   the drill starts as its holder; it still takes any `u64` seed as an argument, and `drill::world::play`, `played`
   and `judge` take the same path. The two writers are #221's: `out` takes the drill's line and `err` takes the one
-  line `tod drill: DIRECTORY was not removed`. A `pass` is written and flushed after `World::remove` removed the
+  line `tod drill: DIRECTORY was not removed`, or for `kill-after-accept` the one line
+  `tod drill: the last state was not read`, which this entry states below; the first follows a `pass` and the
+  second a `fail`, so a run writes one of them at most. A `pass` is written and flushed after `World::remove` removed the
   run directory's names, the marker `drill` of `kill-after-accept` among them; a failure of that removal reads
   `invalid` and writes nothing to `err`. The removal of the outer directory, the one `load::within` made under
   the parent, follows the flushed `pass`; where it fails, `run` writes that one line to `err` and answers `Ok`, so
@@ -128,17 +130,25 @@ Two related descriptions change with these rules:
 - `221-the-command-drill-its-words-its-statuses-and-its-line.md`: "the drill's end condition, which judges a
   script that reached its end, is not called." For `kill-after-accept` behind a seen kill, a script that an
   error ended runs the end check where a snapshot read the state that the script's last act left. Each step of
-  the recovery is one act and then a snapshot, so that state is read in two cases: the step's own snapshot read
-  and the script then rejected the step's answer, or the one more snapshot behind the error read. The end check
-  judges the latest snapshot. A rejected step that has its snapshot needs no second one: where the one more
-  snapshot fails behind it, the line still holds its end clauses. Where the step's own snapshot failed and the
-  one more snapshot fails as well, the last act may have committed and its state is unread: the end check is
-  not run, no row of an older snapshot is blamed, and the line reads `fail` by the missed answer with no end
-  clause, which is how the line says that the last state was not read. The case
+  the recovery is one act and then a snapshot. Where the step's own snapshot read and the script then rejected
+  the step's answer, the script holds the current state: the end check judges that snapshot directly and the
+  stores are read no further, so a reading that stalls or fails behind the error withholds neither the verdict
+  nor its end clauses. Where the step's own snapshot failed, the script holds nothing of the last act, and one
+  more snapshot is read. Where that one reads, the end check judges it. Where it fails as well, the last act may
+  have committed and its state is unread: the end check is not run and no row of an older snapshot is blamed.
+  `World::finish` carries that reason out as a value of its own, `Unread`, `Played` holds it, and `run` writes
+  one line for it on `err`, `tod drill: the last state was not read`. The line on standard output keeps its form
+  and its status: it reads `fail` by the missed answer, with the clauses of the step checks alone. The two lines
+  are read together. A `fail` on standard output with that line on `err` says that the script's last act was not
+  read and the end check did not run. A `fail` with no violation and nothing on `err` says that the kill was
+  seen, the state behind the script's last act was read and the end check judged it clean: the failure is then
+  a missed answer alone, a call log that departs from the expected one among them. The case
   `behind_a_seen_kill_a_failed_read_keeps_the_end_clauses_of_a_read_state_and_blames_no_unread_one` holds
-  both: a snapshot of a killed write still `Dispatched` and then a failed read reads `fail` with `I2.m` and
-  `I2.i`, and a failed read behind the successor's first claim, with the next read failed as well, reads `fail`
-  with no clause. The other drills retain their error behavior.
+  both rows: a snapshot of a killed write still `Dispatched` behind a claim the script rejected reads `fail` with
+  `I2.m` and `I2.i`, with no further read of the stores and nothing on the error writer; a failed read behind the
+  successor's first claim, with the one more read failed as well, reads `fail` with no clause and that line on
+  the error writer. The other drills, and `kill-after-accept` ahead of a seen kill, retain their error behavior:
+  one more snapshot behind a script error and no end check.
 - `221-a-drill-s-directory-and-its-world.md`: "One function builds the snapshot that the judge reads,
   `World::snapshot`." `World::observe` and `World::snapshot` share `World::read`; observation forwards cursor
   overrun evidence to the judge even when the read rejects the snapshot.

@@ -255,25 +255,25 @@ impl World {
         Ok(())
     }
 
-    /// After a script error, `finish` attempts one more snapshot read. For `kill-after-accept` with its fault
-    /// seen, the end check then runs where that read or the script's latest read succeeded.
     pub(super) fn finish(
         &self,
         drill: Drill,
         judge: &mut Judge,
         facts: &mut Facts,
         script: Result<(), Missed>,
-    ) {
+    ) -> Option<Unread> {
         if script.is_err() {
             facts.missed = true;
-            let unread = judge.unread;
-            if (self.observe(judge).is_err() && unread) || drill != Drill::KillAfterAccept {
-                return;
+            let witnessed = drill == Drill::KillAfterAccept && !facts.unseen;
+            let unread = (judge.unread || !witnessed) && self.observe(judge).is_err();
+            if unread || !witnessed {
+                return (unread && witnessed).then_some(Unread);
             }
         }
         if drill != Drill::KillAfterAccept || !facts.unseen {
             judge.end(drill);
         }
+        None
     }
 
     pub fn remove(self) -> bool {
@@ -345,6 +345,18 @@ pub struct Played {
     pub judge: Judge,
     pub facts: Facts,
     pub seen: kill::Seen,
+    pub unread: Option<Unread>,
+}
+
+/// After a script failure following a witnessed `KillAfterAccept` kill, `World::finish` returns `Some(Unread)`
+/// if both the read of the script's final state and the retry fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unread;
+
+impl Unread {
+    pub(super) fn tell(self, err: &mut dyn Write) {
+        let _ = writeln!(err, "tod drill: the last state was not read");
+    }
 }
 
 pub fn play(
@@ -384,12 +396,13 @@ fn played(drill: Drill, seed: u64, mut world: World, recovery: Recovery, holder:
             )
         }
     };
-    world.finish(drill, &mut judge, &mut facts, played);
+    let unread = world.finish(drill, &mut judge, &mut facts, played);
     Played {
         world,
         judge,
         facts,
         seen,
+        unread,
     }
 }
 
@@ -417,15 +430,20 @@ pub fn run(
     let print = |out: &mut dyn Write, judged: &Judged| {
         writeln!(out, "{}", line(drill, seed, judged)).and_then(|()| out.flush())
     };
-    let (mut written, mut flushed) = (None, None);
+    let (mut written, mut flushed, mut unread) = (None, None, None);
     let ended = load::within(parent, |dir| {
-        let judged = judge(drill, seed, dir, recovery, holder);
+        let played = play(drill, seed, dir, recovery, holder);
+        unread = played.as_ref().and_then(|played| played.unread);
+        let judged = played.map_or_else(Judged::unbuilt, |played| judged(drill, played));
         let done = written.insert(print(out, &judged));
         let kept = io::Error::from(io::ErrorKind::Other);
         let removable = judged.verdict() == Verdict::Pass && done.is_ok();
         flushed = removable.then(|| dir.to_path_buf());
         removable.then_some(()).ok_or(kept)
     });
+    if let Some(unread) = unread {
+        unread.tell(err);
+    }
     if let (Err(_), Some(dir)) = (ended, flushed) {
         let _ = writeln!(err, "tod drill: {} was not removed", dir.display());
     }

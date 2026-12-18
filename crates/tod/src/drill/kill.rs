@@ -751,7 +751,7 @@ mod tests {
     fn behind_a_seen_kill_a_failed_read_keeps_the_end_clauses_of_a_read_state_and_blames_no_unread_one()
      {
         use crate::serve::layout::{Layout, SINK};
-        use std::{cell::Cell, fs};
+        use std::{cell::Cell, fs, rc::Rc};
         for (unread, clauses) in [(false, &["I2.m", "I2.i"][..]), (true, &[])] {
             let (ends, mut seen) = killed();
             let mut stage = held("drill-last-state", ends);
@@ -765,15 +765,13 @@ mod tests {
                     fs::create_dir(&sink).unwrap();
                 }
             };
-            let reads = Cell::new(0);
-            if unread {
-                let hide = hide.clone();
-                stage.world.inspect = Box::new(move |_| {
-                    if reads.replace(reads.get() + 1) == 2 {
-                        hide();
-                    }
-                });
-            }
+            let reads = Rc::new(Cell::new(0));
+            let (count, hidden) = (reads.clone(), hide.clone());
+            stage.world.inspect = Box::new(move |_| {
+                if count.replace(count.get() + 1) == 2 && unread {
+                    hidden();
+                }
+            });
             let granted = Schedule {
                 held_ms: LEASE_TERM_MS + 1,
                 past_ms: 1,
@@ -801,7 +799,23 @@ mod tests {
             if !unread {
                 hide();
             }
-            world.finish(Drill::KillAfterAccept, judge, &mut facts, script);
+            let before = reads.get();
+            let reason = world.finish(Drill::KillAfterAccept, judge, &mut facts, script);
+            let further = reads.get() - before;
+            assert_eq!(
+                further,
+                usize::from(unread),
+                "unread {unread}: the further reads"
+            );
+            let mut err = Vec::new();
+            if let Some(reason) = reason {
+                reason.tell(&mut err);
+            }
+            let line = match unread {
+                true => "tod drill: the last state was not read\n",
+                false => "",
+            };
+            assert_eq!(String::from_utf8_lossy(&err), line, "unread {unread}");
             let missed = Facts {
                 missed: true,
                 ..Facts::default()
