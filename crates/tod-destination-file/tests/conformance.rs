@@ -923,6 +923,53 @@ mod hooked {
         scratch.finish();
     }
 
+    #[test]
+    fn an_arm_stands_across_lookups_and_a_fresh_deliver_that_fails_until_the_next_append() {
+        use PortErrorKind::{OutcomeUnknown, Unavailable};
+        let scratch = Scratch::new("hooked-armed-kept");
+        let (hooked, runs) = counted(&scratch.file);
+        let (first, second, third) = (operation("first"), operation("second"), operation("third"));
+        let line_1 = hooked
+            .deliver(&first, PAYLOADS[0])
+            .expect("deliver answers");
+        hooked.arm();
+        assert_eq!(hooked.lookup(&first), Ok(Some(line_1)), "a held key");
+        assert_eq!(hooked.lookup(&second), Ok(None), "a fresh key");
+        let half = usize::try_from(HookedDestination::BOUND / 2).expect("a count");
+        let long = vec![b'x'; half + 1];
+        let refused = crate::operation("long", &long);
+        let answer = kind(hooked.deliver(&refused, &long));
+        assert_eq!(answer, Err(Unavailable), "a fresh key past the bound");
+        assert_eq!(
+            lines(&scratch.file).len(),
+            1,
+            "the failed deliver appends no line"
+        );
+        let lost = kind(hooked.deliver(&second, PAYLOADS[0]));
+        assert_eq!(lost, Err(OutcomeUnknown), "the next append takes the arm");
+        let line_2 = Receipt::new("line-2").expect("a receipt");
+        assert_eq!(hooked.lookup(&second), Ok(Some(line_2)));
+        let line_3 = Receipt::new("line-3").expect("a receipt");
+        assert_eq!(hooked.deliver(&third, PAYLOADS[0]), Ok(line_3), "one write");
+        let ran: Vec<_> = runs.try_iter().collect();
+        assert_eq!(ran, [first.id, second.id, third.id]);
+        let (one, two) = (first.id, second.id);
+        let calls = [
+            Call::Deliver(one),
+            Call::Synced(one),
+            Call::Lookup(one),
+            Call::Lookup(two),
+            Call::Deliver(refused.id),
+            Call::Deliver(two),
+            Call::Synced(two),
+            Call::Lookup(two),
+            Call::Deliver(third.id),
+            Call::Synced(third.id),
+        ];
+        assert_eq!(hooked.calls(), calls);
+        scratch.finish();
+    }
+
     /// `Step::Inside` signals that the gated operation has entered the closure. `Step::Answered` carries the
     /// answer from `deliver` for that operation.
     #[derive(Debug, PartialEq, Eq)]
@@ -1112,6 +1159,11 @@ mod hooked {
         assert!(error.to_string().contains("requested length"), "{error}");
         let receipt = hooked.deliver(&fresh, PAYLOADS[0]).unwrap();
         assert_eq!(padding.metadata().unwrap().len(), HookedDestination::BOUND);
+        assert_eq!(
+            padding.metadata().unwrap().len(),
+            1_048_576,
+            "the stated size"
+        );
         assert_eq!(hooked.lookup(&fresh), Ok(Some(receipt)));
         assert_eq!(runs.try_iter().collect::<Vec<_>>(), [fresh.id]);
         let next = operation("next");
@@ -1124,6 +1176,7 @@ mod hooked {
     fn a_file_past_the_bound_answers_unavailable_to_both_calls_and_gains_no_byte() {
         use PortErrorKind::Unavailable;
         let scratch = Scratch::new("hooked-long");
+        assert_eq!(HookedDestination::BOUND, 1_048_576, "the stated size");
         let (hooked, runs) = counted(&scratch.file);
         let (held, fresh) = (operation("held"), operation("fresh"));
         let line_1 = hooked.deliver(&held, PAYLOADS[0]).expect("deliver answers");
@@ -1149,6 +1202,7 @@ mod hooked {
             "the encoded append exceeds the bound"
         );
         assert_eq!(file.metadata().unwrap().len(), HookedDestination::BOUND);
+        assert_eq!(file.metadata().unwrap().len(), 1_048_576, "at the bound");
         assert_eq!(synced(&hooked.calls()), 1);
         file.write_all(b"\n").expect("one byte past the bound");
         let before = fs::read(&scratch.file).expect("read the case's file");
