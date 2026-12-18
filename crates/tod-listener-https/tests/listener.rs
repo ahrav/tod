@@ -4072,6 +4072,39 @@ mod ls_7_an_admitted_requests_outcomes {
     }
 
     #[test]
+    fn a_body_that_the_peers_close_alert_ends_short_reads_as_an_error_and_not_as_a_whole_body() {
+        let keys = keys();
+        let front = front("case front");
+        let served = serve_wired(&keys, &front.pem);
+        let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+        let head = request("POST", "/v1/intake", &lines, b"abc");
+        for version in VERSIONS {
+            let mut stream = handshaken(served.address, &presenting(&keys, version, &front));
+            stream.write_all(&head).expect("the head and three bytes");
+            stream.conn.send_close_notify();
+            while stream.conn.wants_write() {
+                stream
+                    .conn
+                    .write_tls(&mut stream.sock)
+                    .expect("the request and the close alert are sent");
+            }
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer).map(|_| ());
+            assert_eq!(
+                (answer, read.map_err(|error| error.kind())),
+                (answered(), Ok(())),
+                "{version:?}: the handler's answer"
+            );
+            let last = seen(&served.log).pop().expect("an admission");
+            assert_eq!(
+                (last.length, last.body, last.ended),
+                (10, b"abc".to_vec(), Err(io::ErrorKind::UnexpectedEof)),
+                "{version:?}: three of ten declared bytes and then the peer's close alert"
+            );
+        }
+    }
+
+    #[test]
     fn each_code_a_handler_answers_is_the_outcomes_code_and_the_answers_status_line() {
         let keys = keys();
         let front = front("case front");
