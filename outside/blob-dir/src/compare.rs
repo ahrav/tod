@@ -61,10 +61,8 @@ pub fn run<S: BlobStore>(index: u64, sequence: &Sequence, open: &dyn Fn() -> S) 
     let memory = InMemoryBlobStore::new();
     let mut store = open();
     for (number, call) in sequence.calls.iter().enumerate() {
-        let differs = |call: String, memory: String, directory: String| {
-            format!(
-                "sequence {index} call {number}: {call}: in-memory {memory}, directory {directory}"
-            )
+        let differs = |call: String, memory: String, adapter: String| {
+            format!("sequence {index} call {number}: {call}: in-memory {memory}, adapter {adapter}")
         };
         match call {
             Call::Put {
