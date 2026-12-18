@@ -2849,6 +2849,38 @@ mod acceptance {
                 (TaskState::Running, 1),
                 "{what}: the next pass claims the task behind the second page"
             );
+
+            let (mut fx, bound, eligible) = fixture(63, 1);
+            let what = "a full page with a cancel in its middle";
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let full: Vec<TaskId> = bound.iter().chain(&eligible).copied().collect();
+            assert_eq!(
+                listed, full,
+                "{what}: 63 resting tasks and the eligible task fill the page"
+            );
+            let middle = bound[1 + places.index(61)];
+            let second = fx.rig.other_worker();
+            let cancel = move || assert_eq!(second.cancel_task(middle), Ok(()));
+            fx.store.after_get(Key::Task(listed[0]), cancel);
+            let start = claimable_pages(&fx);
+            assert_eq!(
+                fx.did(),
+                PassKind::Claimed,
+                "{what}: the pass claims the eligible task behind the cancelled one"
+            );
+            assert_eq!(claimable_pages(&fx) - start, 1, "{what}: one page read");
+            let cancelled = fx.rig.task(middle).0.state;
+            assert_eq!(cancelled, TaskState::Cancelled, "{what}: the cause fired");
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            let others = "the notes of the claims that answered RestartBound";
+            assert_eq!(notes.len(), 62, "{what}: {others}");
+            let claimed = fx.rig.task(eligible[0]).0;
+            let granted = (claimed.state, claimed.grants_since_step);
+            assert_eq!(
+                granted,
+                (TaskState::Running, 1),
+                "{what}: the eligible task, the page's last"
+            );
         }
 
         #[test]
