@@ -308,7 +308,14 @@ fn opened(layout: &Layout, clock: &StoreClock, publish: bool) -> Opened {
     let set: BTreeSet<DestinationId> = publish.then(destination).into_iter().collect();
     let entropy = OsEntropy::system().expect("the host's entropy");
     let ids: (&dyn Clock, &dyn Entropy) = (&OsClock::system(), &entropy);
-    let made = setup::set_up(layout, &clock.host(), &set, ids, &support::no_stops());
+    let made = setup::set_up(
+        layout,
+        &clock.host(),
+        &set,
+        ids,
+        &support::no_stops(),
+        support::fns(),
+    );
     made.unwrap_or_else(|reason| panic!("the root sets up: {reason:?}"))
 }
 

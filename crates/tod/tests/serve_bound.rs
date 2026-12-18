@@ -369,6 +369,7 @@ fn entered(case: &Case, clock: &StoreClock, rounds: usize) -> Vec<Stepped> {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: support::fns(),
     };
     let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
     assert_eq!(status, 0, "the entry's status");
@@ -723,6 +724,7 @@ fn ended_behind_claim(case: &Case, clock: &StoreClock) -> bool {
             store_clock: clock.host(),
             wait: support::done_at_first_wait(),
             stops,
+            fns: support::fns(),
         };
         tod::serve::entry(support::line(), case.root(), host, support::tls())
     }));
@@ -741,6 +743,7 @@ fn run_to_the_end(case: &Case, clock: &StoreClock) -> Passes {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: support::fns(),
     };
     assert_eq!(
         tod::serve::entry(support::line(), case.root(), host, support::tls()),
@@ -892,6 +895,7 @@ fn real_time(case: &Case, fault: Duration, total: Duration) -> Vec<(u128, String
         store_clock: Arc::new(|| Timestamp::from_millis(wall())),
         wait,
         stops,
+        fns: support::fns(),
     };
     assert_eq!(
         tod::serve::entry(support::line(), case.root(), host, support::tls()),
@@ -1264,6 +1268,7 @@ fn child() {
         store_clock: clock.host(),
         wait: support::done_at_first_wait(),
         stops,
+        fns: support::fns(),
     };
     let status = tod::serve::entry(support::line(), &kill::dir(), host, support::read_tls());
     kill::report(&format!("ended {status}"));
@@ -2486,6 +2491,7 @@ fn in_real_time_two_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_ten_s
         store_clock: Arc::new(|| Timestamp::from_millis(wall())),
         wait,
         stops,
+        fns: support::fns(),
     };
     assert_eq!(
         tod::serve::entry(support::line(), case.root(), host, support::tls()),
