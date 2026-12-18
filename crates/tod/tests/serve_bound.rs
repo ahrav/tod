@@ -2401,6 +2401,52 @@ fn arrivals_beside_tasks_that_reach_the_bound_in_turn(lands: &[usize]) -> (Vec<u
     (idle, row)
 }
 
+fn status_behind_one_parked_task(parks: Parks) -> Row {
+    let (case, clock) = set_up("serve-park-status", &["p0"]);
+    let mut course = Course::quiet(1, Box::new(|_| {}));
+    course.peers = Some(parkers(parks));
+    assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
+    let mut course = Course::quiet(8, Box::new(|_| {}));
+    course.peers = Some(parkers(Parks::Never));
+    let row = measured(&case, &clock, course);
+    assert_eq!(waiting(&row.held), 1, "the task stays parked");
+    case.finish();
+    row
+}
+
+fn source_line(row: &Row) -> &str {
+    let source = |line: &&String| line.starts_with("source=");
+    row.lines.iter().find(source).expect("the source's line")
+}
+
+#[test]
+fn one_parked_task_with_its_event_pending_keeps_its_source_busy_under_a_pending_alert() {
+    let row = status_behind_one_parked_task(Parks::Pending);
+    let line = source_line(&row);
+    eprintln!(
+        "stand: one task parked with its event pending, eight lease terms on: {line}; pending alerts \
+         {}, health {}",
+        alerts(&row.lines, "pending"),
+        row.health
+    );
+    assert!(
+        line.contains(" state=busy ") && line.contains(" pending=1 "),
+        "{line}"
+    );
+    assert_eq!(alerts(&row.lines, "pending"), 1, "{:?}", row.lines);
+
+    let row = status_behind_one_parked_task(Parks::Handled);
+    let line = source_line(&row);
+    eprintln!(
+        "stand: one task parked with its event handled, eight lease terms on: {line}; pending alerts \
+         {}, health {}",
+        alerts(&row.lines, "pending"),
+        row.health
+    );
+    assert!(line.contains(" pending=0 "), "{line}");
+    assert_eq!(alerts(&row.lines, "pending"), 0, "{:?}", row.lines);
+}
+
 #[test]
 fn tasks_that_reach_the_bound_in_turn_hold_later_claims_from_the_sixty_fourth_on() {
     let page = tod::serve::run::PAGE.get();
