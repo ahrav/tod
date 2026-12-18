@@ -405,14 +405,24 @@ impl Inner {
         let Some(connection) = &self.connection else {
             return Err(CommitError::Unavailable);
         };
-        let judged = match connection.execute_batch("BEGIN IMMEDIATE") {
-            Err(error) => {
-                let found = Fault::engine(Phase::Begin, &error);
-                if busy_start(found, connection.is_autocommit()) {
-                    return Err(CommitError::Unavailable);
+        let mut left = self.again;
+        let started = loop {
+            match connection.execute_batch("BEGIN IMMEDIATE") {
+                Err(error) => {
+                    let found = Fault::engine(Phase::Begin, &error);
+                    if !busy_start(found, connection.is_autocommit()) {
+                        break Err(Stop::Fault(found));
+                    }
+                    if left == 0 {
+                        return Err(CommitError::Unavailable);
+                    }
+                    left -= 1;
                 }
-                Err(Stop::Fault(found))
+                Ok(()) => break Ok(()),
             }
+        };
+        let judged = match started {
+            Err(stop) => Err(stop),
             Ok(()) => boundary(connection, false, Phase::Begin)
                 .and_then(|()| {
                     judge(
