@@ -32,7 +32,7 @@ its tally. The
 snapshot after the kill is the first that holds the holder's operation, and its
 destination log already holds the holder's reported send. The drill derives that send's id from the one task
 that the snapshot ahead of the kill holds, so one snapshot behind the kill judges the cut whatever id `bind`
-returned. The snapshot's destination log takes its sends from the
+returned, and it keeps that task's id beside the derived send. The snapshot's destination log takes its sends from the
 holder's reported write and the hook's `deliver` calls, in that order. Before dispatch the stored task must name
 the successor, with the returned expiry and fencing token. That token must exceed the dead holder's token. The
 retry of the second effect must preserve the entire versioned `Unknown` row, including its absent receipt.
@@ -49,10 +49,15 @@ unless a step check found a violation; the unit case
 dispatch confirmed its write, and
 `a_holder_that_ended_after_its_sync_with_no_signal_9_reads_invalid_and_runs_no_end_check` for one that ended
 inside its closure and left the operation `Dispatched` with its line held. The operation's `created_at` is the reading the drill gave the holder.
-*missed* holds where the id that `bind` returned names no task of the snapshot after the kill, which ends the
-script behind the seen fault and ahead of the successor's first claim (the case
-`a_bind_that_returns_another_id_than_the_stored_tasks_reads_fail_with_the_cut_witnessed` reads `fail` with
-`I2.m` and `I2.i`), where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
+An id of `bind` that differs from the kept id of the one task stored ahead of the kill is refused behind the
+witnessed cut and ahead of the choice whether the successor is played. The refusal ends the script with no error,
+under the control as under the played recovery, so the end condition judges the snapshot behind the kill and the
+line reads `fail` with `I2.m` and `I2.i`; it sets no fact, so *missed* stays clear. The cases
+`a_bind_that_returns_another_id_than_the_stored_tasks_reads_fail_with_the_cut_witnessed`, for an id that has no
+row, and `a_bind_that_returns_the_id_of_another_task_that_has_a_row_reads_fail_with_the_cut_witnessed`, for the id
+of a second task under both recoveries, hold it.
+*missed* holds where the snapshot after the kill holds no row of the stored task, where the successor's first
+claim did not answer `LeaseHeld`, its dispatch did not answer
 `Confirmed`, its record holds no lookup or anything other than a lookup of the operation (`drill::kill::resent`),
 a sum of a reading and an offset passes `u64`, or an answer, a record or the last snapshot's lines and sends of
 the lost write depart from the list above. `drill::kill::missed` judges the answers behind the kill together,

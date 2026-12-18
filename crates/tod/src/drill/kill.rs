@@ -168,8 +168,10 @@ fn recover(
     seen: &mut Seen,
 ) -> Result<(), Missed> {
     let stored: Vec<_> = judge.last().into_iter().flat_map(Snapshot::tasks).collect();
+    let mut stored_task = None;
     if let (true, [task]) = (seen.reported, &stored[..]) {
         let write = request(KILLED)?;
+        stored_task = Some(task.id);
         world.holder_send = Some(OperationId::derive(
             task.compartment,
             task.id,
@@ -191,7 +193,8 @@ fn recover(
         writes.filter(|write| write.operation == id).count(),
     );
     seen.killed = Some(operation.clone());
-    if facts.unseen || run.recovery == Recovery::Left {
+    let refused = stored_task != Some(cut.task);
+    if facts.unseen || refused || run.recovery == Recovery::Left {
         return Ok(());
     }
     let held = after.task(cut.task).ok_or(Missed)?;
@@ -681,11 +684,7 @@ mod tests {
         assert_ne!(stage.cut.task, stored, "the returned id");
         let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
         let (facts, seen) = recovered(&mut stage, &schedule, observed);
-        let missed = Facts {
-            missed: true,
-            ..Facts::default()
-        };
-        assert_eq!(facts, missed, "the cut is witnessed: {seen:?}");
+        assert_eq!(facts, Facts::default(), "the cut is witnessed: {seen:?}");
         let killed = seen.killed.as_ref().expect("the holder's operation");
         assert_eq!(killed.task, stored, "the stored task's write");
         assert_eq!(killed.state, OperationState::Dispatched);
@@ -699,6 +698,53 @@ mod tests {
         assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
         assert_eq!(judged.violations(), ["I2.m", "I2.i"]);
         removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn a_bind_that_returns_the_id_of_another_task_that_has_a_row_reads_fail_with_the_cut_witnessed()
+    {
+        for recovery in [Recovery::Left, Recovery::Played] {
+            let (ends, mut seen) = killed();
+            let mut stage = held("drill-other-row", ends);
+            let stored = stage.cut.task;
+            let (world, judge) = (&mut stage.world, &mut stage.judge);
+            let aside = &mut Judge::default();
+            let event = taken_in(world, aside, "other", None, true).expect("a second event");
+            let other = world.kernel.bind(event).expect("a bind");
+            let other = other.expect("a second task");
+            assert_ne!(other, stored, "{recovery:?}: the returned id");
+            let cut = Cut {
+                task: other,
+                at: stage.cut.at,
+            };
+            let run = Run {
+                recovery,
+                holder: Path::new(""),
+                seed: SEED,
+            };
+            let mut facts = Facts {
+                unseen: true,
+                ..Facts::default()
+            };
+            let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
+            let script = recover(world, judge, &schedule, &run, &cut, &mut facts, &mut seen);
+            assert_eq!(script, Ok(()), "{recovery:?}: {seen:?}");
+            let last = judge.last().expect("a snapshot");
+            assert!(last.task(other).is_some(), "{recovery:?}: its row stands");
+            world.finish(Drill::KillAfterAccept, judge, &mut facts, script);
+            assert_eq!(facts, Facts::default(), "{recovery:?}: {seen:?}");
+            let killed = seen.killed.as_ref().expect("the holder's operation");
+            assert_eq!(killed.task, stored, "{recovery:?}: the stored task's write");
+            assert_eq!(killed.state, OperationState::Dispatched, "{recovery:?}");
+            let claims = (seen.probed_at, seen.taken_at, seen.confirmed);
+            assert_eq!(claims, (None, None, None), "{recovery:?}: no claim");
+            let calls = world.hook.calls();
+            assert!(calls.is_empty(), "{recovery:?}: the successor made no call");
+            let judged = judge.judged(Drill::KillAfterAccept, facts);
+            assert_eq!(judged.verdict(), Verdict::Fail, "{recovery:?}: {judged:?}");
+            assert_eq!(judged.violations(), ["I2.m", "I2.i"], "{recovery:?}");
+            removed(stage.case, stage.world);
+        }
     }
 
     #[test]
