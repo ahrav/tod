@@ -125,7 +125,15 @@ fn holder_keeps_its_shared_lock(store: &str) {
     }
     let passed = synced(&dir, &name) - before;
     let inode = fs::metadata(&main).expect("the main file").ino();
-    let held = read_locks(holder.id(), inode);
+    // A single `/proc/locks` read can list zero or multiple entries for the holder's main file.
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        held = read_locks(holder.id(), inode);
+        if !held.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     fs::write(&gate, b"").expect("release the holder");
     let ended = holder.wait().expect("wait for the holder");
     assert!(ended.success(), "the holder ended with {ended}");
