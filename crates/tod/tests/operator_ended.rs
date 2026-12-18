@@ -1174,6 +1174,46 @@ fn timed_out_waits(data: &Path, task: &str) -> usize {
     waits.iter().filter(timed_out).count()
 }
 
+const COMPLETIONS: (&str, usize) = ("TOD_ENDED_COMPLETIONS", 0);
+
+/// The correlation ids of the waits of `task`.
+fn wait_ids(data: &Path, task: &str) -> Vec<CorrelationId> {
+    let opened = stores::open_on(data, tod::load::host_clock()).expect("the stores open");
+    let waits = support::rows(&opened.records, RecordKind::Wait);
+    let of_task = |row: &Record| match row {
+        Record::Wait(wait) if wait.task.to_string() == task => Some(wait.correlation_id),
+        _ => None,
+    };
+    waits.iter().filter_map(of_task).collect()
+}
+
+/// The state of `task`, the states of its waits, and the status of the event delivered under `key` with
+/// whether that event is bound to `task`.
+fn completion_row(data: &Path, task: &str, key: &str) -> String {
+    let opened = stores::open_on(data, tod::load::host_clock()).expect("the stores open");
+    let tasks = support::tasks(&opened.records);
+    let state = tasks.iter().find(|held| held.id.to_string() == task);
+    let state = state.map(|held| held.state);
+    let waits = support::rows(&opened.records, RecordKind::Wait);
+    let of_task = |row: &Record| match row {
+        Record::Wait(wait) if wait.task.to_string() == task => Some(wait.state),
+        _ => None,
+    };
+    let waits: Vec<WaitState> = waits.iter().filter_map(of_task).collect();
+    let events = support::events(&opened.records);
+    let event = events
+        .iter()
+        .find(|event| event.delivery_id.key().as_str() == key);
+    let bound = |event: &tod_core::records::Event| {
+        let to_task = event.task.is_some_and(|id| id.to_string() == task);
+        (event.status, to_task)
+    };
+    format!(
+        "task={state:?} waits={waits:?} event_and_bound_to_the_task={:?}",
+        event.map(bound)
+    )
+}
+
 /// A task that waits holds its waits, and `tod cancel` commits the task's cancel and then the cancel of its
 /// waits. Each round ends the command on one waiting task. A round that finds the task `Cancelled` with an open
 /// wait starts and stops the service over it, says the command again and requires every wait cancelled.
@@ -1196,7 +1236,7 @@ fn tod_cancel_ended_by_a_signal_on_a_task_that_waits_is_finished_by_the_command_
         .filter(|(_, row)| row.0 == TaskState::Waiting);
     let waiting: Vec<String> = waiting.map(|(id, _)| id.clone()).collect();
     assert_eq!(waiting.len(), rounds.len(), "one waiting task an arrival");
-    let (mut parts, mut kept) = (0, Vec::new());
+    let (mut parts, mut kept, mut wholes) = (0, Vec::new(), Vec::new());
     let parked = Instant::now();
     for (round, task) in rounds.iter().zip(&waiting) {
         let nth = round.nth;
@@ -1233,6 +1273,9 @@ fn tod_cancel_ended_by_a_signal_on_a_task_that_waits_is_finished_by_the_command_
         );
         run.tally(class, round.delay);
         parts += usize::from(effect == "part");
+        if effect == "whole" {
+            wholes.push(task.clone());
+        }
         run.start(nth);
         run.stop(nth);
         if effect == "part" && knob(KEEP_PARTS) > 0 {
@@ -1245,6 +1288,41 @@ fn tod_cancel_ended_by_a_signal_on_a_task_that_waits_is_finished_by_the_command_
             let whole = (Some(TaskState::Cancelled), 0, waits);
             assert_eq!(waits_of(&run.data, task), whole, "round {nth}");
         }
+    }
+    if knob(COMPLETIONS) > 0 {
+        let mut sent = Vec::new();
+        for (kind, tasks) in [("part", &kept), ("whole", &wholes)] {
+            for (nth, task) in tasks.iter().take(knob(COMPLETIONS)).enumerate() {
+                for (place, id) in wait_ids(&run.data, task).into_iter().enumerate() {
+                    let key = format!("done-{kind}-{nth:05}-{place}");
+                    let arrival = arrival(&key, knob(BODY)).with_correlation_id(id);
+                    let appended = run.spool.append(&support::source(), &arrival);
+                    appended.expect("the append returns");
+                    run.ids.push(key.clone());
+                    sent.push((kind, task.clone(), key));
+                }
+            }
+        }
+        run.start(0);
+        let live = run.live.as_mut().expect("a running service");
+        assert!(rest(live, &run.data), "the root comes to rest");
+        run.stop(0);
+        for (kind, task, key) in &sent {
+            let row = completion_row(&run.data, task, key);
+            println!("completion: case=ended-parked kind={kind} {row}");
+            let settled = if *kind == "part" {
+                "Completed"
+            } else {
+                "Cancelled"
+            };
+            let waits = vec![settled; waits].join(", ");
+            let expected = format!(
+                "task=Some(Cancelled) waits=[{waits}] \
+                 event_and_bound_to_the_task=Some((Handled, true))"
+            );
+            assert_eq!(row, expected, "the completion {key} of a {kind} cancel");
+        }
+        kept.clear();
     }
     if !kept.is_empty() {
         let deadline = Duration::from_millis(knob(WAIT_MS) as u64) + Duration::from_secs(3);
