@@ -656,7 +656,7 @@ fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_ent
         .downcast_ref::<String>()
         .expect("the wait's failure holds its message");
     assert!(
-        message.contains("a stat line holds a process group"),
+        message.contains("a stat line holds a process group: -2"),
         "the failure names the stat line's process group: {message}"
     );
     assert_eq!(
