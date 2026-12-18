@@ -259,6 +259,7 @@ pub fn run(root: &Path) -> i32 {
     let launch = pass(launch, crate::agent::WORK);
     let launch = pass(launch, crate::agent::THINK);
     let launch = pass(launch, crate::agent::STEP_EVERY);
+    let launch = pass(launch, crate::agent::HANDLE_FIRST);
     let launch = pass(launch, "TOD_SEED");
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,

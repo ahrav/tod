@@ -120,17 +120,18 @@ pub fn play(root: &Path) -> ! {
         Share::Whole
     };
     let task = context.task.id.to_string();
+    let mut pending = context.pending_events;
     let turns = crate::agent::work(
         root,
         &task,
         share,
+        &mut pending,
         &|request| ask(root, request),
         &|line| note(root, line),
     );
     if let Err(reply) = turns {
         refused(root, "work", &reply);
     }
-    let mut pending = context.pending_events;
     let model_turn = |turn: u32| {
         let question = format!("question {turn} of the task").into_bytes();
         // A turn answered `Busy` sent nothing, so the peer asks again, up to 20 times.

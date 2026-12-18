@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use tod_core::records::EventId;
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{Step, StepEnd};
 
@@ -18,6 +19,7 @@ pub const THINK: &str = "TOD_WHOLE_THINK";
 /// At each positive multiple of `STEP_EVERY`, the peer commits a continuing step. On other turns, the peer
 /// reads the task's row keys.
 pub const STEP_EVERY: &str = "TOD_WHOLE_STEP_EVERY";
+pub const HANDLE_FIRST: &str = "TOD_WHOLE_HANDLE_FIRST";
 const OPS: &str = "TOD_WHOLE_FEED_OPS";
 const OPS_SPAN_MS: &str = "TOD_WHOLE_FEED_OPS_SPAN_MS";
 const OPS_WORDS: &str = "TOD_WHOLE_FEED_OPS_WORDS";
@@ -55,6 +57,7 @@ pub fn work(
     root: &Path,
     task: &str,
     share: Share,
+    pending: &mut Vec<EventId>,
     ask: &dyn Fn(&RunRequest) -> RunReply,
     note: &dyn Fn(&str),
 ) -> Result<(), RunReply> {
@@ -77,6 +80,7 @@ pub fn work(
     };
     let every = number(STEP_EVERY).unwrap_or(0) as u64;
     let think = span(THINK);
+    let first = std::env::var(HANDLE_FIRST).is_ok_and(|set| !set.is_empty());
     note(&format!("work needs={needs} done={done} upto={upto}"));
     for turn in done + 1..=upto {
         if let Some(think) = think {
@@ -84,7 +88,8 @@ pub fn work(
             std::thread::sleep(Duration::from_millis(within(think, drawn)));
         }
         if every > 0 && turn % every == 0 {
-            let step = Step::new(vec![], vec![], vec![], StepEnd::Continue);
+            let handled = if first { std::mem::take(pending) } else { Vec::new() };
+            let step = Step::new(handled, vec![], vec![], StepEnd::Continue);
             match ask(&RunRequest::CommitStep(step)) {
                 RunReply::Stepped => keep(turn),
                 other => return Err(other),
