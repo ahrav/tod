@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tod_core::port_error::PortError;
@@ -108,26 +109,29 @@ fn world(flaw: Flaw, cap: u64) -> World {
     let home = CompartmentId::of(scope);
     let authority = Authority::empty().with_read(home);
     let budget = Budget::capped_at(Cost::from_billionths(cap));
-    let task = TaskId::mint(at(), 2).expect("a time inside the id range");
-    let rows = [
-        Record::Scope(Scope::new(scope, authority, budget, home, at())),
-        Record::Task(Task::new(task, Serves::Goal, scope, home, at())),
-    ];
-    for row in rows {
-        let put = Transaction::new().put(row, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
-    }
+    let row = Record::Scope(Scope::new(scope, authority, budget, home, at()));
+    let put = Transaction::new().put(row, Expect::Absent);
+    assert_eq!(memory.record_store().commit(put), Ok(()));
     let model = Arc::new(Flawed {
         inner: InMemoryModelAccess::new(11),
         flaw,
         seen: Mutex::default(),
     });
+    seat(memory, model, scope, 2)
+}
+
+fn seat(memory: InMemoryPorts, model: Arc<Flawed>, scope: ScopeId, n: u128) -> World {
+    let home = CompartmentId::of(scope);
+    let task = TaskId::mint(at(), n).expect("a time inside the id range");
+    let row = Record::Task(Task::new(task, Serves::Goal, scope, home, at()));
+    let put = Transaction::new().put(row, Expect::Absent);
+    assert_eq!(memory.record_store().commit(put), Ok(()));
     let mut ports = memory.ports();
     ports.model_access = model.clone();
-    let worker = WorkerId::mint(at(), 3).expect("a time inside the id range");
+    let worker = WorkerId::mint(at(), n + 1).expect("a time inside the id range");
     let kernel = Kernel::new(ports, worker);
     let lease = kernel.claim(task).expect("a new task is claimable");
-    let run = RunId::mint(at(), 4).expect("a time inside the id range");
+    let run = RunId::mint(at(), n + 2).expect("a time inside the id range");
     kernel.begin_run(&lease, run, &[]).expect("the run begins");
     let model_version = ModelVersion::new("small").expect("a model name of 1 to 256 bytes");
     let rules = InstructionVersion::new("rules-1").expect("a version of 1 to 256 bytes");
@@ -270,6 +274,54 @@ fn a_scope_stays_within_its_cap_over_an_adapter_above_its_quotes() {
     let settled = world.spend().settled.billionths();
     println!("denied at turn {turns}\tsettled {settled} under a cap of {cap}");
     assert!(turns >= 2 && settled <= cap);
+}
+
+#[test]
+#[ignore = "red on main at c65e123f, where a turn settles the cost its adapter reports"]
+fn two_turns_in_flight_stay_within_the_cap_over_an_adapter_above_its_quotes() {
+    let probe = world(Flaw::Sound, ROOMY);
+    let _ = probe.turn(0);
+    let quote = probe.last().quote.billionths();
+    for holds in 4..=12 {
+        let cap = quote * holds;
+        let first = world(Flaw::CostIsTwiceTheQuote, cap);
+        let (memory, model) = (first.memory.worker(), first.model.clone());
+        let other = Mutex::new(seat(memory, model, first.scope, 12));
+        let inside = AtomicBool::new(false);
+        let sums = Arc::new(Mutex::new(Vec::new()));
+        let nested = Arc::clone(&sums);
+        first.model.inner.on_call(Box::new(move || {
+            if inside.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let other = other.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut sums = nested.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = other.turn(sums.len());
+            sums.push(other.spend().sum());
+            inside.store(false, Ordering::SeqCst);
+        }));
+        let mut made = 0;
+        for n in 0..64 {
+            if first.turn(n) == Err(KernelError::Denied(DenialKind::Budget)) {
+                break;
+            }
+            made += 1;
+            let mut sums = sums.lock().unwrap_or_else(PoisonError::into_inner);
+            sums.push(first.spend().sum());
+        }
+        let sums = sums.lock().unwrap_or_else(PoisonError::into_inner);
+        first.model.inner.on_call(Box::new(|| {}));
+        let most = sums.iter().max().copied().flatten();
+        let most = most.expect("a sum inside the range").billionths();
+        let spend = first.spend();
+        let settled = spend.settled.billionths();
+        println!(
+            "a cap of {cap}\t{made} turns\tthe greatest sum {most}\tsettled {settled}\tholds left {}",
+            spend.holds.len()
+        );
+        assert!(most <= cap, "a sum of {most} above the cap of {cap}");
+        assert!(made >= 1 && settled <= cap && spend.holds.is_empty());
+    }
 }
 
 #[test]
