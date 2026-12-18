@@ -238,6 +238,27 @@ file longer than its live frames, the thread writes as many bytes as the header 
 pass meets the handle's own transaction and answers busy with code 6; and the decoder of the reading, on synthetic
 rows of a count of 2^31 frames or more and of the busy and uncounted rows.
 
+The probe of the pull request ran the harness over this entry's code on one host, three runs of each test binary
+with the same result. Of the nine blob store cases at `74a923b5`, 8 pass on the base `ba3d7c01`, where the proof
+case of `blob_store_keeps_its_puts_inside_the_next_handles_copy` fails, and 9 pass with this entry's code. Of the 45
+blob store cases of `failed_log_sync.rs` on the branch `bet-11` at `205ed118`, 41 pass on the base, which fails that
+proof case and those of `blob_store_keeps_its_puts_inside_the_copy_behind_a_reopen_of_a_filled_compartment`,
+`blob_store_keeps_a_filled_compartment_inside_the_next_starts_copy` and
+`blob_store_keeps_a_filled_compartment_inside_the_next_starts_copy_behind_a_close_on_a_failing_device`, and 45 pass
+with this entry's code. One sweep of `blobs-getter` with the binary at `74a923b5` and its default settings read an
+acknowledged payload absent in 74 of 12,320 rows on the base, 62 inside the reader's close and 12 behind a failed
+`create` (limit 8), and in 12 of 6,588 rows with this entry's code, the 12 behind a failed `create`. The probe
+planted 52 defects in the code of the two rules, one at a time. The crate's cases caught 42 of them, and 48 with
+four cases and one assertion that the probe added: a denied `ROLLBACK` of the second write quarantines at the step;
+a reading that answers no frame count, beside a peer's write lock and an index header whose two copies differ,
+answers busy and compiles no `BEGIN`; a handle admitted beside a log that a peer empties ahead of its first put
+takes its close setting at that put; beside a file of 4,096-byte pages the thread writes each counted frame whole;
+and beside a log past 1 MiB the thread makes two write calls or more. Four planted defects turn no case red: the
+log's sync moved ahead of the write; `ROLLBACK` moved ahead of that sync; the sync of the emptied log left out
+behind the pass beside a log that held bytes; and a failed write that returns with its transaction open, which the
+write path's cleanup rolls back in the same put. The first three rest on a read of the code, as limit 6 states.
+The 45 cases also pass on a build whose second write runs no sync, since the engine syncs the log ahead of its copy.
+
 This entry corrects two sentences of `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`,
 which keeps its bytes. Its limit 8 says that no case of that entry runs under `NoSync`; the case
 `tests::first_use::passes::under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run` does. Its
