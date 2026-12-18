@@ -193,7 +193,8 @@ Beside the drop the comparison refuses two states that the step met before it:
 ## Limits
 
 1. **The states of a log at a first open.** A state is closed where the step copies no frame into the spool's
-   file but one whose bytes the engine admitted. With one process and one kept connection on a spool these are
+   file but one whose bytes the engine admitted. With one process and one kept connection on a spool, and where
+   a passing sync puts the written-back blocks on the device (limit 5 keeps the storage where it does not), these are
    closed: admitted frames in the page cache that no sync has made durable (the step writes them back and syncs
    them); clean pages that the kernel dropped ahead of the step's read, so the device's older bytes stand at
    their place; a turned-back write's frames at an admitted append's place; a log shorter than its admitted
