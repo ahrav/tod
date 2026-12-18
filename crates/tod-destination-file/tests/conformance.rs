@@ -804,10 +804,12 @@ mod hooked {
         let mut reworded = first.clone();
         reworded.payload_hash = ContentHash::of(PAYLOADS[1]);
         assert_eq!(one.deliver(&reworded, PAYLOADS[1]), Ok(line_1.clone()));
+        let held_line = line_1.clone();
         assert_eq!(two.deliver(&first, PAYLOADS[0]), Ok(line_1));
         assert_eq!(ones.try_iter().chain(twos.try_iter()).count(), 0);
         let line_2 = two.deliver(&second, PAYLOADS[0]).expect("deliver answers");
         assert_eq!(twos.try_recv(), Ok(second.id));
+        assert_eq!(twos.try_iter().count(), 0, "one run for the new key");
         let (id, other) = (first.id, second.id);
         assert_eq!(
             one.calls(),
@@ -821,6 +823,9 @@ mod hooked {
         let two_calls = [Call::Deliver(id), Call::Deliver(other), Call::Synced(other)];
         assert_eq!(two.calls(), two_calls);
         assert_eq!(one.lookup(&second), Ok(Some(line_2)));
+        assert_eq!(lines(&scratch.file).len(), 2);
+        assert_eq!(one.deliver(&first, PAYLOADS[1]), Ok(held_line));
+        assert_eq!(ones.try_iter().chain(twos.try_iter()).count(), 0);
         assert_eq!(lines(&scratch.file).len(), 2);
         scratch.finish();
     }
