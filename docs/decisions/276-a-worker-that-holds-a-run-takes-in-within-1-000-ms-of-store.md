@@ -40,8 +40,8 @@ that value:
   6 record-store calls (one of them the cursor's commit) and 2 spool calls for each further source where nothing is
   new, 2 record-store calls for each bound event pending in a page, and 10 record-store calls, 2 spool calls and one
   blob put more for an arrival that it stores and binds. A relayed read whose own trigger is pending in the page thus
-  makes 19 calls at the bound against 7 below it. So a held run adds at most one take-in for each 1,000 ms of store
-  time, whatever the caller's step.
+  makes 17 record-store calls and 2 spool calls at the bound against 7 record-store calls below it. So a held run adds
+  at most one take-in for each 1,000 ms of store time, whatever the caller's step.
 
 **What the bound gives.** A caller's step is the store time between two passes it makes. A delivery appended to a
 listed source during a held run is stored as an event by the end of the first running pass whose reading stands
@@ -49,8 +49,9 @@ listed source during a held run is stored as an event by the end of the first ru
 pass ends the run ahead of its take-in (at the deadline, or on a cancel or a lost lease that the renewal reports), the
 next pass seeks and takes in, so the figure is two steps; each pass whose renewal the store refused adds one more. A
 completion or a due deadline of a wait is settled by the same take-in. Both figures hold for an item in the take-in's
-current page: an arrival among the first page of its source behind the cursor's position, and a wait in the page of
-the due walk, which resumes behind the last wait it read.
+current page: an arrival among the first page of its source behind the cursor's position, a completion whose stored
+event falls in the take-in's page of its source's pending events, which a take-in walks one page at a time, oldest
+first, and a wait in the page of the due walk, which resumes behind the last wait it read.
 
 **The rule that ties a cursor's staleness bound to the take-in.** A host registers a cursor whose `stale_after_ms`
 stands above 1,000 ms plus three of its longest store times between two passes of a worker, seeking passes included,
@@ -59,9 +60,10 @@ that ends the run returns ahead of its take-in: a seeking pass, the waking pass,
 run, and the next seeking pass. Each further waking pass behind an unknown submit, at most two a wake, and each pass
 whose renewal the store refused adds one more step. Under the specification's C10 (a pass at least every 10,000 ms),
 with seeking passes at the same rate, a bound above 31,000 ms plus the longest pass serves, but for unknown submits
-and refused renewals. While the store refuses every renewal, no running pass takes in, until a renewal commits, the
-run's deadline ends the run or another worker's claim fences it. The service of #216 keeps the rule: its bound is
-60,000 ms and its longest wait between two passes is 5,000 ms. Where a cursor's bound lies under the time between two
+and refused renewals. While the store refuses every renewal, no running pass takes in, until a renewal commits, a
+cancel or another worker's claim ends the run, or its deadline does: up to `RunLimits::deadline_ms`, 600,000 ms in the
+service. The service of #216 keeps the rule: its bound is 60,000 ms and its longest wait between two passes is
+5,000 ms. Where a cursor's bound lies under the time between two
 take-ins, the operator's read still names a live host's source stale and `raise_alerts` stores the note; this change
 leaves every line of the operator's read as it stands.
 
@@ -146,10 +148,11 @@ at most one page a source and one relay, as a seeking pass makes one take-in and
    judgments and its relay, under the run's lease, where before this change the worker held no run while it took in;
    one take-in is at most one page a source. A take-in starts only where the renewal is not left due, so more than
    20,000 ms of the lease stand ahead of it, and behind the deadline judgment. Against a store whose commits wait, one
-   take-in can try a commit for each event of its pages and each wait of its due page, so a slow take-in can outlast
-   that margin and start the relay past the run's deadline; a lease that expired meanwhile is open to another
-   worker's claim, whose grant fences the run's later verbs. `taken_at` holds the reading at the top of the pass, so
-   where one take-in lasts the bound or longer, every running pass takes in.
+   take-in tries the cursor's commit for each source and each chunk of arrivals, up to two commits for each event of
+   its pages and one for each wait of its due page, each up to eight times on a conflict. A take-in longer than the
+   time left to the deadline starts the relay past it, and one longer than that margin lets the lease expire, open to
+   another worker's claim, whose grant fences the run's later verbs. `taken_at` holds the reading at the top of the
+   pass, so where one take-in lasts the bound or longer, every running pass takes in.
 3. One take-in stores at most one page of arrivals a source, so a burst behind a held run drains at one page a source
    for each take-in, and a take-in comes at most once a bound and once a step. A caller that waits behind a quiet
    pass, as the service's loop waits up to `IDLE` (5,000 ms) of `crates/tod/src/serve/run.rs`, drains at that

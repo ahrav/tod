@@ -6246,20 +6246,22 @@ mod acceptance {
             did
         }
 
-        /// The second result holds only this pass's commit attempts, and the third whether it ran the take-in.
-        fn placed(fx: &mut Fixture, at: u64) -> (WorkerPass, Vec<Result<(), CommitError>>, bool) {
+        /// The second tuple element contains only the pass's commit attempts.
+        fn placed(
+            fx: &mut Fixture,
+            at: u64,
+        ) -> (WorkerPass, Vec<Result<(), CommitError>>, Option<u64>) {
             let (before, attempts) = (source_row(fx), fx.store.commit_attempts().len());
             fx.at(at);
             let pass = fx.pass();
             let tried = fx.store.commit_attempts()[attempts..].to_vec();
             let (cursor, version) = source_row(fx);
-            let took = (&cursor, version) != (&before.0, before.1);
-            if took {
-                let checked = cursor.checked_at.map(Timestamp::as_millis);
-                assert_eq!(checked, Some(START + at), "the take-in's good check");
+            let moved = (&cursor, version) != (&before.0, before.1);
+            if moved {
                 assert_eq!(version, before.1 + 1, "the cursor's one commit");
             }
-            (pass, tried, took)
+            let checked = cursor.checked_at.map(Timestamp::as_millis);
+            (pass, tried, checked.filter(|_| moved))
         }
 
         #[test]
@@ -6330,10 +6332,10 @@ mod acceptance {
             let expiry = fx.expiry(task);
 
             let (pass, _, took) = placed(&mut fx, woke);
-            let want = (false, PassKind::Started, false);
+            let want = (false, PassKind::Started, None);
             assert_eq!((pass.renewed, pass.did, took), want, "the waking pass");
             let (pass, tried, took) = placed(&mut fx, woke);
-            let want = (PassKind::Quiet, true);
+            let want = (PassKind::Quiet, Some(START + woke));
             assert_eq!((pass.did, took), want, "the run's first pass at the bound");
             assert_eq!(tried, [Ok(())], "the cursor's one commit");
             let cursor = Key::SourceCursor(fx.rig.source.clone());
@@ -6341,30 +6343,36 @@ mod acceptance {
             *locked(&fx.clocked.after_now) =
                 Some(Timestamp::from_millis(START + woke + TAKE_IN_MS));
             let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS - 1);
-            let (want, read) = ((PassKind::Quiet, 0, false, reads), fx.store.reads(&cursor));
+            let (want, read) = ((PassKind::Quiet, 0, None, reads), fx.store.reads(&cursor));
             let short = "a pass one millisecond short of the bound reads and commits nothing";
             assert_eq!((pass.did, tried.len(), took, read), want, "{short}");
+            let moved = START + woke + TAKE_IN_MS;
+            assert_eq!(fx.now(), moved, "the clock moves past the pass's reading");
             let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS);
-            assert_eq!((pass.did, took), (PassKind::Quiet, true), "at the bound");
+            assert_eq!(
+                (pass.did, took),
+                (PassKind::Quiet, Some(moved)),
+                "at the bound"
+            );
             assert_eq!(tried, [Ok(())], "the cursor's one commit");
 
             contend(&fx, task);
             let (pass, tried, took) = placed(&mut fx, refused);
-            let want = (true, PassKind::Quiet, false);
+            let want = (true, PassKind::Quiet, None);
             assert_eq!((pass.renewed, pass.did, took), want, "a refused renewal");
             let refusal = vec![Err(CommitError::Conflict(Key::Task(task))); 8];
             assert_eq!(tried, refusal, "the renewal's commits alone, each refused");
             let kept = fx.expiry(task);
             assert_eq!(kept, expiry, "the refused renewal moves no expiry");
             let (pass, tried, took) = placed(&mut fx, renews);
-            let want = (true, PassKind::Quiet, true);
+            let want = (true, PassKind::Quiet, Some(START + renews));
             assert_eq!((pass.renewed, pass.did, took), want, "the pass that renews");
             let both = "the renewal's commit and the cursor's";
             assert_eq!(tried, [Ok(()), Ok(())], "{both}");
             assert_eq!(fx.expiry(task), START + renews + LEASE_TERM_MS);
 
             let (pass, tried, took) = placed(&mut fx, ends);
-            let want = (false, PassKind::Ended(EndCause::Deadline), false);
+            let want = (false, PassKind::Ended(EndCause::Deadline), None);
             assert_eq!((pass.renewed, pass.did, took), want, "the deadline");
             assert_eq!(tried, [], "the pass at the deadline commits nothing");
             assert_eq!(fx.stops(), 1, "the worker stops the run at its deadline");
