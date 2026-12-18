@@ -1259,11 +1259,12 @@ mod sv_05_setup_acts_by_what_it_finds {
             };
             fs::set_permissions(&at, Permissions::from_mode(0o750)).expect("a mode");
             let before = listing(&case.data());
-            assert_eq!(
-                set_up(&case, &no_stops()).err(),
-                Some(reason),
-                "{part}: 0750"
-            );
+            let refused = if part.is_empty() {
+                refusal(&case, "data: 0750")
+            } else {
+                set_up(&case, &no_stops()).err()
+            };
+            assert_eq!(refused, Some(reason), "{part}: 0750");
             assert_eq!(listing(&case.data()), before, "{part}: nothing changes");
             fs::set_permissions(&at, Permissions::from_mode(0o700)).expect("a mode");
             case.finish(&[], &[]);
