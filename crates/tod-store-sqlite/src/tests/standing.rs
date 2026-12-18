@@ -540,15 +540,19 @@ fn copy_store(from: &Path, to: &Path) {
     }
 }
 
+fn raw(dir: &Path) -> Connection {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Connection::open_with_flags(dir.join(FILE_NAME), flags).expect("open the store file")
+}
+
 fn second_writer(dir: &Path, done: &AtomicBool) -> Option<(u128, bool)> {
     std::thread::sleep(Duration::from_millis(100));
     if done.load(Ordering::SeqCst) {
         return None;
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let connection = Connection::open_with_flags(dir.join(FILE_NAME), flags).ok()?;
+    let connection = raw(dir);
     connection.busy_timeout(Duration::from_secs(5)).ok()?;
     let asked = Instant::now();
     let answer = connection.execute_batch("BEGIN IMMEDIATE; ROLLBACK");
@@ -573,8 +577,11 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
         "rowid" => &[ROWID_STEP],
         other => panic!("TOD_STANDING_STEP names no step: {other}"),
     };
-    let dir = fresh("standing-rows");
-    let before = if let Some(from) = std::env::var_os("TOD_STANDING_FROM") {
+    let at = std::env::var_os("TOD_STANDING_AT").map(std::path::PathBuf::from);
+    let dir = at.clone().unwrap_or_else(|| fresh("standing-rows"));
+    let before = if at.is_some() {
+        None
+    } else if let Some(from) = std::env::var_os("TOD_STANDING_FROM") {
         let made = fs::DirBuilder::new().mode(0o700).create(&dir);
         made.expect("make the store directory");
         copy_store(Path::new(&from), &dir);
@@ -619,6 +626,8 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     });
     let store = if later.is_empty() {
         SqliteStore::open(&dir, clock())
+    } else if at.is_some() {
+        SqliteStore::with_steps(raw(&dir), clock(), &after_steps(later))
     } else {
         SqliteStore::with_steps(connect(&dir), clock(), &after_steps(later))
     };
@@ -655,5 +664,7 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     if let Some(before) = before {
         assert_eq!(after, before, "every record and every listing");
     }
-    remove(&dir);
+    if at.is_none() {
+        remove(&dir);
+    }
 }
