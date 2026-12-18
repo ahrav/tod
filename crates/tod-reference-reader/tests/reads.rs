@@ -208,23 +208,40 @@ fn guarded(client: &Path, home: &Path) -> Reader {
     )
 }
 
-fn answer(pipe: &Pipe, bytes: Vec<u8>) -> JoinHandle<io::Result<()>> {
-    let (path, made) = (pipe.path.clone(), pipe.made);
-    thread::spawn(move || {
-        let mut opened = OpenOptions::new().write(true).open(&path)?;
-        let held = opened.metadata()?;
-        if !held.file_type().is_fifo() || (held.dev(), held.ino()) != made {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        opened.write_all(&bytes)
-    })
+/// `Writer` lets the caller drive the reader while the worker blocks on FIFO I/O.
+struct Writer {
+    thread: JoinHandle<()>,
+    result: Receiver<io::Result<()>>,
 }
 
-fn written(writer: JoinHandle<io::Result<()>>) {
-    writer
-        .join()
-        .expect("the writer")
-        .expect("the answer written");
+impl Writer {
+    fn ended(self) -> io::Result<()> {
+        let result = self.result.recv_timeout(GUARD);
+        let result = result.expect("the writer sends its result inside the guard");
+        self.thread.join().expect("the writer");
+        result
+    }
+}
+
+fn answer(pipe: &Pipe, bytes: Vec<u8>) -> Writer {
+    let (path, made) = (pipe.path.clone(), pipe.made);
+    let (sender, result) = mpsc::channel();
+    let thread = thread::spawn(move || {
+        let write = || -> io::Result<()> {
+            let mut opened = OpenOptions::new().write(true).open(&path)?;
+            let held = opened.metadata()?;
+            if !held.file_type().is_fifo() || (held.dev(), held.ino()) != made {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            opened.write_all(&bytes)
+        };
+        let _ = sender.send(write());
+    });
+    Writer { thread, result }
+}
+
+fn written(writer: Writer) {
+    writer.ended().expect("the answer written");
 }
 
 fn checkpoint(pipe: PathBuf) -> Receiver<io::Result<Vec<u8>>> {
@@ -463,7 +480,7 @@ fn output_past_the_bound_gives_long_with_the_child_gone_and_output_of_the_bound_
         fault(reader.read("tls-key", Kind::Plain), Fault::Long),
         &value,
     );
-    let _ = writer.join().expect("the writer");
+    let _ = writer.ended();
     assert!(gone(scratch.pid()), "the reader reaped the stand-in");
 
     let past_the_pipes = 16 * PIPE_PAGES * page_size();
@@ -476,7 +493,7 @@ fn output_past_the_bound_gives_long_with_the_child_gone_and_output_of_the_bound_
         &token,
     );
     assert!(
-        writer.join().expect("the writer").is_err(),
+        writer.ended().is_err(),
         "the reader stopped reading before the writer's end"
     );
     assert!(
@@ -661,7 +678,7 @@ fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let scratch = Scratch::new("closed");
     let hold = scratch.fifo("hold");
     scratch.fifo("closed");
-    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\"\nexec >&-\necho closed > \"{root}/closed\"\nread -r release < \"{root}/hold\" && test \"$release\" = release\n";
+    let body = "for name; do :; done\n/bin/cat \"{root}/pipes/$name\" || exit 1\nexec >&-\necho closed > \"{root}/closed\"\nread -r release < \"{root}/hold\" && test \"$release\" = release\n";
     let client = scratch.client("client", &[PID, body].concat());
     let pipe = scratch.pipe("tls-key");
     for release in [None, Some(hold)] {
@@ -997,8 +1014,8 @@ fn an_answer_goes_to_the_pipe_that_the_fixture_made_and_to_no_other_file_at_its_
     let scratch = Scratch::new("renamed");
     let pipe = scratch.pipe("tls-key");
     let refused = |pipe: &Pipe| {
-        let written = answer(pipe, b"an answer".to_vec()).join();
-        written.expect("the writer").map_err(|error| error.kind())
+        let written = answer(pipe, b"an answer".to_vec()).ended();
+        written.map_err(|error| error.kind())
     };
     fs::rename(&pipe.path, scratch.own("pipes/aside")).expect("the pipe moved aside");
     fs::write(&pipe.path, "kept").expect("a file at the pipe's name");
