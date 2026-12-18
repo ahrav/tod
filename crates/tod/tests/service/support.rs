@@ -826,23 +826,6 @@ pub fn signal(pid: u32, number: i32) -> bool {
     kill(pid, number) == 0
 }
 
-/// `exited` returns if reading `/proc/{pid}/stat` fails or the state it shows starts with `Z` (a zombie awaiting
-/// reaping). After a read that satisfies neither return condition, `exited` panics if the deadline has expired.
-pub fn exited(pid: u32) {
-    let end = Instant::now() + DEADLINE;
-    let zombie = |stat: String| {
-        let state = stat.rsplit_once(") ");
-        state.is_some_and(|(_, state)| state.starts_with('Z'))
-    };
-    while !fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, zombie) {
-        assert!(
-            Instant::now() < end,
-            "the process {pid} runs past the hang guard"
-        );
-        std::thread::park_timeout(Duration::from_millis(1));
-    }
-}
-
 pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("a listing") {
         let path = entry.expect("an entry").path();

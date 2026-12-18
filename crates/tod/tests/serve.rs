@@ -5055,6 +5055,7 @@ mod ep_14_no_request_text_and_no_key {
 
 #[test]
 fn a_dropped_up_reaps_a_child_that_never_reaches_its_start_line() {
+    use std::io::Write;
     let case = Case::new("serve-up-dropped");
     let mut stand_in = support::StandIn::new();
     let hold = stand_in.hold(support::KEY);
@@ -5062,21 +5063,28 @@ fn a_dropped_up_reaps_a_child_that_never_reaches_its_start_line() {
     support::give(&mut command, &stand_in, &support::references());
     let mut up = support::Up::guard(command, "held", "");
     let pid = up.id();
-    let kept = hold.reached();
+    let mut kept = hold.reached();
     assert_eq!(
         stand_in.order(),
         [support::KEY],
         "the key's read started its stand-in"
     );
-    let reading = hold.pid();
     assert!(
-        support::signal(pid, 0) && up.running() && support::signal(reading, 0),
+        support::signal(pid, 0) && up.running() && support::signal(hold.pid(), 0),
         "the child runs, blocked on the read of its key, and the key's stand-in holds its pipe open"
     );
     drop(up);
     assert!(!support::signal(pid, 0), "the child is reaped");
-    drop(kept);
-    support::exited(reading);
+    let closed = loop {
+        if let Err(error) = kept.write(b"x") {
+            break error.kind();
+        }
+    };
+    assert_eq!(
+        closed,
+        std::io::ErrorKind::BrokenPipe,
+        "the key's stand-in ends at its first write, whose reader the drop ended, and closes its pipe"
+    );
     case.finish();
 }
 
