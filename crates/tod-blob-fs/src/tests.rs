@@ -548,15 +548,17 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
     let log = crate::file::sidecar(&store.path(at), "-wal");
     let aside = dir.made_file(dir.join("log-aside"));
     fs::rename(&log, &aside).expect("move the log's name aside");
-    std::os::unix::fs::symlink(control, &log).expect("link the log's name to the control file");
+    fs::File::create(&log).expect("make a file at the log's name");
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o000))
+        .expect("set the file's mode to 0000");
     assert_eq!(
         fs::File::open(&log).map(drop).map_err(|error| error.kind()),
         Err(std::io::ErrorKind::PermissionDenied),
         "the system denies a read open of {}",
-        control.display()
+        log.display()
     );
     let put = store.put(at, b"w");
-    fs::remove_file(&log).expect("remove the link");
+    fs::remove_file(&log).expect("remove the file");
     fs::rename(&aside, &log).expect("restore the log's name");
     let error = put.expect_err("the log cannot be opened");
     assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
@@ -8123,7 +8125,7 @@ mod first_use {
                 let armed = Arc::new(AtomicBool::new(false));
                 let fired = Arc::new(AtomicBool::new(false));
                 let (due, seen) = (Arc::clone(&armed), Arc::clone(&fired));
-                let store = adopted(&peer, |connection| {
+                let mut store = adopted(&peer, |connection| {
                     connection
                         .authorizer(Some(move |context: AuthContext<'_>| {
                             let refused = match leg {
@@ -8148,18 +8150,10 @@ mod first_use {
                 drop(peer.connection);
                 let before = snapshot(&peer.path);
                 armed.store(true, Ordering::SeqCst);
-                let log = sidecar(&peer.path, "-wal");
-                let aside = peer.dir.made_file(peer.dir.join("aside"));
                 if leg == "sync" {
-                    fs::rename(&log, &aside).expect("move the log's name aside");
-                    std::os::unix::fs::symlink("/dev/zero", &log)
-                        .expect("link the log's name to a device that refuses a sync");
+                    store.sync_log = crate::tests::refused_sync;
                 }
                 let put = store.put(peer.at, B);
-                if leg == "sync" {
-                    fs::remove_file(&log).expect("remove the link");
-                    fs::rename(&aside, &log).expect("restore the log's name");
-                }
                 let error = put.expect_err("the failed first use fails the put");
                 assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
                 let fault = store.fault().expect("the handle is quarantined");
