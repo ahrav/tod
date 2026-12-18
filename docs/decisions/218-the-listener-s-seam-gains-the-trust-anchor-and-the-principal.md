@@ -10,6 +10,15 @@ verifier over a wired gate's trust anchor, and `ListenerError::Key` for every ot
 answers `ListenerError::Anchor` where the bundle is longer than `ANCHOR_BYTES`, the PEM parser refuses the bundle,
 the bundle holds no certificate, or the TLS library refuses one of its certificates as a trust anchor.
 
+The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
+base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the
+listener's crate, `nested`, reads the text ahead of that reader: the bundle in `Gate::anchored`, where it answers
+`ListenerError::Anchor`, and the chain in `Listener::new`, where it answers `ListenerError::Chain`. It refuses a
+text in which a `-----BEGIN ` line stands inside an open block. It ends lines at `\n` and at `\r` and takes a
+block's label and its `-----END ` line as that reader does, so text outside blocks and a closed block of another
+label pass as before. The key's text stays with the reader alone: the TLS library takes a key only where it and
+the leaf's public key are one key pair.
+
 "A handler is called with the gate's `Admission`, which shows the action and the declared length": from this
 change the admission also shows the principal's one value, `Admission::principal`, which no handler reads in this
 increment.

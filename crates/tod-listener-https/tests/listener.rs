@@ -1107,6 +1107,12 @@ mod ep_14_no_request_text_and_no_key {
     pub(super) const UNDECODED: &str =
         "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
 
+    pub(super) fn restarted(pem: &str, end: &str) -> String {
+        let mut lines: Vec<&str> = pem.lines().collect();
+        lines.insert(2, lines[0]);
+        lines.join(end) + end
+    }
+
     fn refusals(keys: &Keys, other: &str, planted: &str) -> Vec<(String, String, ListenerError)> {
         let (key, chain) = (keys.key.clone(), keys.chain.clone());
         let end = "-----END CERTIFICATE-----\n";
@@ -1141,6 +1147,7 @@ mod ep_14_no_request_text_and_no_key {
                 format!("{leaf}{end}{JUNK}{issuer}"),
                 ListenerError::Chain,
             ),
+            (key.clone(), restarted(&chain, "\r"), ListenerError::Chain),
             (key, format!("{chain}{JUNK}"), ListenerError::Chain),
         ]
     }
@@ -4246,7 +4253,7 @@ mod gt_2_the_verified_count {
 }
 
 mod gt_5_admission_through_the_anchor {
-    use super::ep_14_no_request_text_and_no_key::{JUNK, UNDECODED};
+    use super::ep_14_no_request_text_and_no_key::{JUNK, UNDECODED, restarted};
     use super::*;
 
     #[test]
@@ -4302,6 +4309,10 @@ mod gt_5_admission_through_the_anchor {
                 "a certificate and a block that holds no certificate",
                 format!("{}{JUNK}", anchor.pem),
             ),
+            (
+                "a block that holds a second BEGIN line",
+                restarted(&anchor.pem, "\n"),
+            ),
         ];
         for (row, bundle) in &refused {
             let error = Gate::anchored(bundle).err();
@@ -4311,6 +4322,7 @@ mod gt_5_admission_through_the_anchor {
             anchor.pem.clone(),
             format!("{}{}", anchor.pem, second.pem),
             format!("{}\n{}", anchor.pem, second.pem),
+            format!("front one\n{}front two\n{}", anchor.pem, second.pem),
         ];
         for bundle in held {
             let gate = Gate::anchored(&bundle);

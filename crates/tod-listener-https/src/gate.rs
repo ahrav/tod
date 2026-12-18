@@ -238,7 +238,7 @@ impl Gate {
     /// `anchored` returns [`ListenerError::Anchor`] if PEM parsing fails, the bundle contains no certificates,
     /// or the TLS library refuses a certificate of the bundle as a trust anchor.
     pub fn anchored(bundle: &str) -> Result<Self, ListenerError> {
-        if bundle.len() > ANCHOR_BYTES {
+        if bundle.len() > ANCHOR_BYTES || nested(bundle) {
             return Err(ListenerError::Anchor);
         }
         let anchor =
@@ -317,6 +317,26 @@ impl Gate {
             principal,
         })
     }
+}
+
+/// `nested` returns `true` for a PEM text in which a `-----BEGIN ` line stands inside an open block. Lines end
+/// at `\n` and at `\r`. A `-----BEGIN ` line opens a block under its label, the text up to the first `-` of the
+/// line's closing run of `-` and spaces. A line that starts with `-----END `, that label and `-----` closes the
+/// block.
+pub(crate) fn nested(text: &str) -> bool {
+    let mut open = None;
+    for line in text.split(['\n', '\r']) {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if open.is_some() {
+                return true;
+            }
+            let body = rest.trim_end_matches(['-', ' ']).len();
+            open = Some(&rest[..body + rest[body..].find('-').unwrap_or(0)]);
+        } else if open.is_some_and(|label| line.starts_with(&format!("-----END {label}-----"))) {
+            open = None;
+        }
+    }
+    false
 }
 
 fn principal(head: &Head) -> Option<String> {

@@ -131,6 +131,9 @@ impl Listener {
     /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
     /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
+        if crate::gate::nested(chain) {
+            return Err(ListenerError::Chain);
+        }
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();
         let chain = chain.ok().filter(|chain| !chain.is_empty());
         let chain = chain.ok_or(ListenerError::Chain)?;
