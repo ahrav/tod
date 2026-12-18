@@ -1,0 +1,34 @@
+[package]
+name = "destination-dir"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A destination adapter over one directory, one file a write, written from the port's documents and its conformance suites; with wrong variants of it and a seeded comparison with the in-memory adapter."
+
+# A workspace of its own: the crate stands outside `crates/` and takes `tod-core` by its path.
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` compiles the wrong variants of the adapter, each with one rule of the port broken.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+destination-dir = { path = ".", features = ["mutants"] }
+# The kernel, whose `dispatch` and `reconcile_task` verbs `tests/kernel.rs` runs over the adapter and its variants.
+tod-kernel = { path = "../../crates/tod-kernel" }
+# The workspace's file destination, which `tests/shipped.rs` runs under the further cases and the comparison.
+tod-destination-file = { path = "../../crates/tod-destination-file" }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]
