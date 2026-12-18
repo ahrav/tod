@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::thread;
 
 use record_log::clock::fixed_clock;
+use record_log::further::update_stores_every_field;
 use record_log::mutant::{Mutant, Rule};
 use record_log::scratch::Scratch;
 use record_log::{Durability, LogStore};
@@ -40,7 +41,7 @@ fn new_log(scratch: &Scratch) {
 }
 
 /// The three suite functions over handles of one store value, under the runs of the core's case.
-fn one_value(mutant: Option<Mutant>) -> Option<String> {
+fn one_value(mutant: Option<Mutant>, further: bool) -> Option<String> {
     let scratch = Scratch::new("one-value");
     new_log(&scratch);
     caught(|| {
@@ -55,6 +56,9 @@ fn one_value(mutant: Option<Mutant>) -> Option<String> {
             assert!(store.plant(key, version), "the fixture route finds the row");
         };
         conformance_max_version(&store, &plant, 5);
+        if further {
+            update_stores_every_field(&store, &store.handle(), 9);
+        }
     })
 }
 
@@ -80,7 +84,9 @@ fn text(verdict: &Option<String>) -> String {
     }
 }
 
-type Verdicts = (Mutant, Option<String>, Option<String>);
+/// A variant with its verdict over handles of one value, over further opens, and, where both are green, over
+/// handles of one value with the further case behind the suite.
+type Verdicts = (Mutant, Option<String>, Option<String>, Option<String>);
 
 fn verdicts() -> Vec<Verdicts> {
     let next = Mutex::new(Mutant::ALL.iter().copied());
@@ -92,7 +98,12 @@ fn verdicts() -> Vec<Verdicts> {
                     let Some(mutant) = next.lock().expect("the list").next() else {
                         return;
                     };
-                    let row = (mutant, one_value(Some(mutant)), two_opens(Some(mutant)));
+                    let (one, two) = (one_value(Some(mutant), false), two_opens(Some(mutant)));
+                    let further = match (&one, &two) {
+                        (None, None) => one_value(Some(mutant), true),
+                        _ => Some("not run".to_owned()),
+                    };
+                    let row = (mutant, one, two, further);
                     done.lock().expect("the verdicts").push(row);
                 }
             });
@@ -146,39 +157,56 @@ const GREEN_OVER_ONE_VALUE_ONLY: &[Mutant] = &[
     Mutant::FrameVersionsAllOne,
 ];
 
+/// The variants of `GREEN` under which the further case `update_stores_every_field` returns behind the suite.
+const GREEN_WITH_FURTHER: &[Mutant] = &[
+    Mutant::CommitJudgesOutsideTheLock,
+    Mutant::ScanReadsTwoStates,
+    Mutant::GuardOnlyCommitWritesNoMark,
+    Mutant::FailedReadIsOutcomeUnknown,
+];
+
 #[test]
 fn the_suite_over_each_wrong_variant() {
     let hook = panic::take_hook();
     panic::set_hook(Box::new(|_| {}));
-    let right = (one_value(None), two_opens(None));
+    let right = (one_value(None, true), two_opens(None));
     let verdicts = verdicts();
     panic::set_hook(hook);
-    assert_eq!(right, (None, None), "the suite returns over the adapter");
+    assert_eq!(
+        right,
+        (None, None),
+        "the suite and the further case return over the adapter"
+    );
 
-    let (mut green, mut one_value_only) = (Vec::new(), Vec::new());
-    for (mutant, one, two) in &verdicts {
+    let (mut green, mut one_value_only, mut with_further) = (Vec::new(), Vec::new(), Vec::new());
+    for (mutant, one, two, further) in &verdicts {
         println!(
-            "{} | {:?} | {} | one value: {} | two opens: {}",
+            "{} | {:?} | {} | one value: {} | two opens: {} | with the further case: {}",
             mutant.name(),
             mutant.rule(),
             mutant.what(),
             text(one),
-            text(two)
+            text(two),
+            text(further)
         );
         match (one, two) {
             (None, None) => green.push(*mutant),
             (None, Some(_)) => one_value_only.push(*mutant),
             _ => {}
         }
+        if further.is_none() {
+            with_further.push(*mutant);
+        }
     }
     for rule in Rule::ALL {
         let of_rule = |mutant: &&Mutant| mutant.rule() == rule;
         println!(
-            "rule {rule:?} ({}): {} variants, {} green over both, {} green over one value only",
+            "rule {rule:?} ({}): {} variants, {} green over both, {} green over one value only, {} green with the further case",
             rule.text(),
             Mutant::ALL.iter().filter(of_rule).count(),
             green.iter().filter(of_rule).count(),
-            one_value_only.iter().filter(of_rule).count()
+            one_value_only.iter().filter(of_rule).count(),
+            with_further.iter().filter(of_rule).count()
         );
     }
     let stated = |mutant: &&Mutant| mutant.rule() != Rule::Unstated;
@@ -192,6 +220,8 @@ fn the_suite_over_each_wrong_variant() {
     );
     println!("green over both: {green:?}");
     println!("green over one value only: {one_value_only:?}");
+    println!("green with the further case: {with_further:?}");
     assert_eq!(green, GREEN, "the variants the suite passes");
     assert_eq!(one_value_only, GREEN_OVER_ONE_VALUE_ONLY);
+    assert_eq!(with_further, GREEN_WITH_FURTHER);
 }
