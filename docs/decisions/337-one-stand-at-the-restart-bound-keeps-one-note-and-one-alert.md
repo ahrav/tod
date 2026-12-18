@@ -46,7 +46,9 @@ and the token rise together. The line keeps
 its bytes, `alert kind=restarts subject=<task id> onset_ms=<the task's creation time> recorded=yes|no`, and states
 neither the count nor the time of the next grant; a figure in it returns with a ticket that changes `status`.
 Under the live lease of a grant behind a rest the task is running and is not listed, as #215's rule has it for
-every live lease; it is listed again from one millisecond past that lease's expiry, with the same alert. For a
+every live lease; it is listed again from one millisecond past that lease's expiry. While both counters rise,
+the alert keeps its id. After a grant at a saturated count, the new id can read `recorded=no` even though
+the previous alert's note still exists. For a
 task that reached the bound by grants whose answers were lost, `tod status` prints the same line: `recorded=no`
 until a refusal's note commit applies, then `yes`. The listing reads the task's row and the note and no checkpoint
 entry, so a task with no checkpoint entry reads as any other.

@@ -181,15 +181,14 @@ narrowed or ended here:
   wording passed it. It names the refusal's note path, whose answers the paragraph below it states. "A grant stores
   the count plus one." is deleted: the raise saturates at `u32::MAX`, and the comment check refused a wording that
   named the saturation.
-- Of `claim`, "A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`." is deleted. Of
-  its refusal `refuse_at_restart_bound`, "(one task at one fencing token)" keeps its landed bytes: the comment check
-  refused its deletion and two rewordings of its lines. It ends as CL-11 above.
+- Of `claim` and `refuse_at_restart_bound`, the definition of a stand as one task at one fencing token ends as
+  CL-11 above. A step or cancel ends the stand; a grant behind a rest changes the token without ending it.
 - Of `KernelError::RestartBound`, "The first such answer at one fencing token of the task follows the commit of the
   restart alert's note." is deleted; "`claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`."
   stays, true and incomplete.
 - The seek of `crates/tod-kernel/src/worker/mod.rs` and `SEEK_PAGES` carry no rustdoc of the read-on; the
   read-on's entry states it. The module line of that file, "Each pass judges time by one reading of the store's clock
-  at its top.", keeps its landed bytes, since the comment check refused its deletion and two rewordings; it narrows
+  at its top.", narrows
   to the run's deadline, the test of whether a renewal is due and the kept tasks' leases. Each timed page read of a
   due index, the take-in's among them, reads the clock again, and so do `renew` and each claim attempt that reaches
   its lease checks.
