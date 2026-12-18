@@ -6,7 +6,7 @@ use tod_core::ports::model_access::{ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{CommitError, Expect, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     ContentHash, ContentHasher, CorrelationId, Cost, EvidenceRef, Key, PayloadRef, RunId, ScopeId,
-    Task, TaskState, TraceEntry, TraceId,
+    Spend, Task, TaskState, Timestamp, TraceEntry, TraceId,
 };
 use tod_core::trace::{
     MAX_MANIFEST_LEN, Manifest, ManifestError, TraceContext, TraceError, TraceLabel, run_entry_id,
@@ -38,6 +38,22 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
         .ok()
         .and_then(|more| len.checked_add(more))
         .ok_or(KernelError::OutOfRange)
+}
+
+/// `recast` keeps all 16 id bytes by using the first six as the minting timestamp.
+fn recast<T>(bytes: [u8; 16], mint: fn(Timestamp, u128) -> Option<T>) -> T {
+    let mut millis = [0; 8];
+    millis[2..].copy_from_slice(&bytes[..6]);
+    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
+    mint(at, u128::from_be_bytes(bytes)).expect("six bytes of time lie inside the id range")
+}
+
+fn hold_id(run: RunId, position: u64) -> CorrelationId {
+    let behind = match position.checked_sub(1) {
+        None => run_entry_id(run, TraceLabel::Checkpoint, 0),
+        Some(before) => run_entry_id(run, TraceLabel::Input, before),
+    };
+    recast(behind.to_bytes(), CorrelationId::mint)
 }
 
 impl Kernel {
@@ -255,6 +271,42 @@ impl Kernel {
         (outcome, told.0)
     }
 
+    pub(crate) fn settle_left_holds(&self, lease: &Lease, task: &Task) -> Result<(), KernelError> {
+        let Some((row, _)) = self.load::<Spend>(&Key::Spend(task.scope))? else {
+            return Ok(());
+        };
+        for hold in row.holds {
+            let behind = Key::TraceEntry(recast(hold.correlation.to_bytes(), TraceId::mint));
+            let run = match self.load::<TraceEntry>(&behind)? {
+                Some((entry, _)) if entry.task == task.id => entry.run,
+                _ => continue,
+            };
+            let fits = (0..=MOST_PARTS as u64).find(|&at| hold_id(run, at) == hold.correlation);
+            let Some(position) = fits else {
+                continue;
+            };
+            let entry =
+                |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
+            let mut charge = NOTHING;
+            if entry(TraceLabel::Request)?.is_some() {
+                charge = hold.amount;
+                let outcomes = [
+                    TraceLabel::Output,
+                    TraceLabel::Fault,
+                    TraceLabel::LateOutput,
+                ];
+                for label in outcomes {
+                    if let Some(outcome) = entry(label)? {
+                        charge = outcome.cost;
+                        break;
+                    }
+                }
+            }
+            self.settle_applied(task.scope, hold.correlation, charge, Some(lease))?;
+        }
+        Ok(())
+    }
+
     fn turn(
         &self,
         lease: &Lease,
@@ -298,9 +350,15 @@ impl Kernel {
             return Ok(ModelOutcome::OverLimit);
         }
         let hash = hasher.finish();
-        let correlation = self.mint(CorrelationId::mint)?;
         let placed = Some((task.scope, task.compartment));
-        let scope = self.reserve_placed(lease, correlation, hold, placed)?;
+        let mut correlation = hold_id(run, history.position);
+        let scope = match self.reserve_placed(lease, correlation, hold, placed) {
+            Err(KernelError::IllegalTransition) => {
+                correlation = self.mint(CorrelationId::mint)?;
+                self.reserve_placed(lease, correlation, hold, placed)?
+            }
+            reserved => reserved?,
+        };
         let turn = Turn {
             kernel: self,
             lease,
@@ -537,7 +595,7 @@ impl Turn<'_> {
             write(label, &[output, late])
         };
         // `settle` attempts to charge the hold for the outcome before returning a trace-write error.
-        let settled = kernel.settle_applied(self.scope, self.correlation, asked);
+        let settled = kernel.settle_applied(self.scope, self.correlation, asked, None);
         let charge = if matches!(settled, Ok(true)) {
             asked
         } else {

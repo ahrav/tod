@@ -161,16 +161,18 @@ impl Kernel {
         correlation: CorrelationId,
         charge: Cost,
     ) -> Result<(), KernelError> {
-        self.settle_applied(scope, correlation, charge).map(|_| ())
+        self.settle_applied(scope, correlation, charge, None)
+            .map(|_| ())
     }
 
     /// `settle_applied` returns `Ok(true)` when the spend update commits and `Ok(false)` when the spend row or
-    /// matching hold is missing.
+    /// matching hold is missing. With `fence`, the commit also carries that lease's fence.
     pub(crate) fn settle_applied(
         &self,
         scope: ScopeId,
         correlation: CorrelationId,
         charge: Cost,
+        fence: Option<&Lease>,
     ) -> Result<bool, KernelError> {
         self.attempt(|| {
             let Some((row, version)) = self.load::<Spend>(&Key::Spend(scope))? else {
@@ -180,7 +182,10 @@ impl Kernel {
                 Settle::NoHold => Ok(Plan::Done(false)),
                 Settle::Overflow => Err(KernelError::OutOfRange),
                 Settle::Settled(next) => {
-                    let put = Transaction::new().put(Record::Spend(next), Expect::Version(version));
+                    let fenced = fence.map_or_else(Transaction::new, |lease| {
+                        Transaction::new().fence(lease.task, lease.token)
+                    });
+                    let put = fenced.put(Record::Spend(next), Expect::Version(version));
                     Ok(Plan::Commit(put, true))
                 }
             }

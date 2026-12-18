@@ -958,7 +958,10 @@ fn dead_hold_leg(seed: u64, measured: Option<(Cost, usize)>) -> (Cost, usize) {
         .iter()
         .map(|h| (h.amount, h.reserved_at))
         .collect();
-    assert_eq!(holds, [(hold, reserved_at)], "the dead hold alone stands");
+    assert!(
+        holds.is_empty(),
+        "the waking pass released the dead hold: {holds:?}"
+    );
     (hold, len)
 }
 

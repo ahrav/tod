@@ -1058,11 +1058,7 @@ mod acceptance {
                 );
                 let moved = spend_of(rig, case.scope).unwrap().1 - version;
                 assert_eq!(moved, 2, "turn {at} reserves once and settles once");
-                assert_eq!(
-                    handle.draws.drawn(),
-                    minted + 1,
-                    "turn {at} mints one id, its hold's"
-                );
+                assert_eq!(handle.draws.drawn(), minted, "turn {at} mints no id");
                 let ModelOutcome::Answered {
                     output: returned,
                     stop: got,
@@ -1358,13 +1354,7 @@ mod acceptance {
                     "the task moved under the quote"
                 );
                 let planned = usize::from(moment != "the snapshot");
-                let want = (
-                    ran + 1,
-                    reads + 3,
-                    quotes + planned,
-                    minted + planned,
-                    tried,
-                );
+                let want = (ran + 1, reads + 3, quotes + planned, minted, tried);
                 let rule =
                     "the move fired once, the task was read three times, and no commit was tried";
                 assert_eq!(seen(), want, "{moment}: {rule}");
@@ -1616,13 +1606,7 @@ mod acceptance {
                     "the task changed compartment under the quote"
                 );
                 let planned = usize::from(moment != "the snapshot");
-                let want = (
-                    ran + 1,
-                    reads + 3,
-                    quotes + planned,
-                    minted + planned,
-                    tried,
-                );
+                let want = (ran + 1, reads + 3, quotes + planned, minted, tried);
                 let rule =
                     "the move fired once, the task was read three times, and no commit was tried";
                 assert_eq!(seen(), want, "{moment}: {rule}");
@@ -3746,11 +3730,7 @@ mod acceptance {
                 assert_eq!(case.stand_in().calls().len(), 1, "{point}: one send");
                 assert_eq!(handle.quotes.invoked(), 1, "{point}");
                 assert_eq!(handle.quotes.seen().len(), 1, "{point}: one quote");
-                assert_eq!(
-                    handle.draws.drawn(),
-                    minted + 1,
-                    "{point}: one id, the hold's"
-                );
+                assert_eq!(handle.draws.drawn(), minted, "{point}: no id");
                 let wrote = handle.blobs.puts()[puts..].to_vec();
                 assert_eq!(
                     wrote[..2],
