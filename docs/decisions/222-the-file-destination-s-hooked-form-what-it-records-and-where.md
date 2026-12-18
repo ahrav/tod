@@ -2,12 +2,22 @@
 Area: File destination
 
 `tod-destination-file` holds a second type beside `FileDestination`: `HookedDestination`, the hooked form, a
-wrapper that holds one `FileDestination` opened on the same file, a record of its events, an armed flag and the
+wrapper that holds one `FileDestination`, a record of its events, an armed flag and the
 caller's closure. It is a wrapper beside the plain form, and no second constructor of `FileDestination`, because
 a wrapper leaves every line of the plain form as it stands: `FileDestination`'s fields, its `open`, its `deliver`
 and its `lookup` keep their bytes, and so do its unit cases and its suite runs. The wrapper stands in the
 adapter's own crate, since an adapter crate depends on no other adapter crate and the drill that uses it is a
 command of the binary, and the package `tod` implements no port trait in `src/`.
+
+Its two constructors: `HookedDestination::over` takes an open `FileDestination` behind an `Arc` and shares that
+handle, with its mutex and its descriptor, with the handle's other holders; `HookedDestination::open` opens the
+file at a path and wraps the new handle. The drill's world calls `over` with the handle that set-up opened, so the
+world holds one descriptor of the sink, and a send of the successor lands in the file set-up opened whatever the
+sink's path names by then. The holder child is a second process, which reaches the sink by its path alone, so it
+calls `open`. The unit case
+`a_send_through_the_hook_lands_in_the_file_set_up_opened_whatever_the_sinks_name_holds` of
+`crates/tod/src/drill/world.rs` counts one descriptor of the sink in the world's process on Linux, renames the
+sink away, places another file under its name and reads the hook's line in the file set-up opened.
 
 What it records, in the order the events occur, under a mutex of its own: `Call::Deliver(id)` as each `deliver`
 begins, `Call::Lookup(id)` as each `lookup` begins, and `Call::Synced(id)` once a `deliver` appended its key's

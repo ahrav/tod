@@ -35,8 +35,8 @@ From `221-a-drill-s-directory-and-its-world.md`:
 
 - "The kernel is `Kernel` over `serve::wire::service_ports` of the opened root and the fixed peer's in-memory parts,
   the ports the service builds." In its place: the kernel is `Kernel` over `serve::wire::service_ports` with its
-  destination replaced by a hooked form opened on the sink, `HookedDestination` with a closure that does nothing;
-  the set-up's plain handle of the sink stays open beside it.
+  destination replaced by a hooked form over the handle of the sink that set-up opened, `HookedDestination::over`
+  with a closure that does nothing; the world opens the sink once and holds one descriptor of it.
 - "and whose sends are empty". In its place: the log's sends are the holder's reported write, where the drill
   started a holder, followed by each operation id of a `deliver` in the hook's record, in call order; for
   `stop-intake` and `cancel-wait`, which send nothing, they stay empty.
@@ -52,8 +52,7 @@ From `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`:
   premise for each operation of the earlier snapshot of each step, and `end_operations` one for each operation of
   the last snapshot, so theirs show that the stores held the operations invariant 2 speaks of.
 - "The facts as `drill::verdict::Judge` and the two scripts read them". In its place: the three scripts; the facts
-  of `kill-after-accept` stand in `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`, and its
-  *unbuilt* also holds where the world's hooked form of the sink did not open.
+  of `kill-after-accept` stand in `222-what-kill-after-accept-claims-and-what-it-leaves-to-the-seal.md`.
 
 From `221-what-each-drill-claims-and-what-it-leaves-to-the-sealed-case.md`:
 

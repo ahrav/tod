@@ -71,8 +71,8 @@ impl World {
         let compartment = wire::registered(&opened, &publish).ok()?;
         let base = opened.spool.acked(&setup::source()).ok()?;
         let mut ports = wire::service_ports(&opened, &Fixed::default(), clock.clone(), entropy);
-        let sink = layout.data().join(SINK);
-        let hook = Arc::new(HookedDestination::open(&sink, Box::new(|_, _, _| {})).ok()?);
+        let hook = HookedDestination::over(Arc::clone(&opened.sink), Box::new(|_, _, _| {}));
+        let hook = Arc::new(hook);
         ports.destination = hook.clone();
         Some(Self {
             run,
@@ -356,6 +356,7 @@ pub fn run(
 mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
 
     use tod_core::ports::destination::Destination;
@@ -453,6 +454,38 @@ mod tests {
         fs::write(&repeated, format!("{first}{again}")).unwrap();
         assert_eq!(held_writes(&repeated), Err(Missed), "a repeated key");
         fs::remove_file(&repeated).unwrap();
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_send_through_the_hook_lands_in_the_file_set_up_opened_whatever_the_sinks_name_holds() {
+        let case = case("drill-hook");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 6).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let made = fs::metadata(&sink).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let descriptors = fs::read_dir("/proc/self/fd").unwrap();
+            let open = descriptors.filter(|entry| {
+                let found = fs::metadata(entry.as_ref().unwrap().path());
+                found.is_ok_and(|found| (found.dev(), found.ino()) == (made.dev(), made.ino()))
+            });
+            assert_eq!(open.count(), 1, "the world holds one sink descriptor");
+        }
+        let moved = sink.with_extension("moved");
+        fs::rename(&sink, &moved).unwrap();
+        fs::write(&sink, b"").unwrap();
+        let sent = operation(&world, "post", b"one");
+        let receipt = world.hook.deliver(&sent, b"one").expect("a write");
+        assert_eq!(receipt, Receipt::new("line-1").unwrap());
+        assert_eq!(world.opened.sink.lookup(&sent), Ok(Some(receipt)));
+        let text = fs::read_to_string(&moved).unwrap();
+        let landed = held_write(1, &text).map(|write| write.operation);
+        assert_eq!(landed, Some(sent.id), "in the file set-up opened");
+        assert_eq!(fs::read(&sink).unwrap(), b"", "the file under the name");
+        fs::remove_file(&sink).unwrap();
+        fs::rename(&moved, &sink).unwrap();
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }

@@ -24,7 +24,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::Destination;
@@ -365,7 +365,7 @@ pub type Accepted = Box<dyn Fn(&Operation, &Receipt, &[Call]) + Send + Sync>;
 /// `OutcomeUnknown` once `accepted` returns, and its synced line stays in the file. The append holds the
 /// record's lock from recording `Synced` through taking the armed answer.
 pub struct HookedDestination {
-    plain: FileDestination,
+    plain: Arc<FileDestination>,
     calls: Mutex<Vec<Call>>,
     armed: AtomicBool,
     accepted: Accepted,
@@ -389,12 +389,18 @@ impl HookedDestination {
     ///
     /// The errors of [`FileDestination::open`].
     pub fn open(path: &Path, accepted: Accepted) -> Result<Self, OpenError> {
-        Ok(Self {
-            plain: FileDestination::open(path)?,
+        FileDestination::open(path).map(|plain| Self::over(Arc::new(plain), accepted))
+    }
+
+    /// The hook shares the open `FileDestination` with other holders of `plain`.
+    #[must_use]
+    pub fn over(plain: Arc<FileDestination>, accepted: Accepted) -> Self {
+        Self {
+            plain,
             calls: Mutex::new(Vec::new()),
             armed: AtomicBool::new(false),
             accepted,
-        })
+        }
     }
 
     /// `calls` returns a snapshot of the record in recording order.
