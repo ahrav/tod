@@ -1893,6 +1893,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         Intake(Arc<AtomicUsize>),
         Spool,
         SpoolAtWait,
+        SpoolAtDone,
     }
 
     /// When `spool.last` meets a delivery with no source row, it returns an error and leaves the spool handle dead.
@@ -2016,8 +2017,9 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             matches!(plant, Plant::BlobsAtWait),
             matches!(plant, Plant::BlobsAtDone),
         );
-        let dying =
-            matches!(plant, Plant::SpoolAtWait).then(|| (layout.clone(), opened.spool.clone()));
+        let spool_at_done = matches!(plant, Plant::SpoolAtDone);
+        let dying = matches!(plant, Plant::SpoolAtWait | Plant::SpoolAtDone)
+            .then(|| (layout.clone(), opened.spool.clone()));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
                 quarantine(&store, &armed);
@@ -2028,7 +2030,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             if blobs_at_wait || blobs_at_done {
                 blob_fault.as_ref().expect("the blob plant")();
             }
-            let done = at_done || blobs_at_done;
+            let done = at_done || blobs_at_done || spool_at_done;
             if counted.fetch_add(1, Ordering::SeqCst) < 3 && !done {
                 Woke::Again
             } else {
@@ -2153,6 +2155,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn a_spool_handle_that_dies_inside_a_wait_that_answers_done_ends_the_loop_unhealthy() {
+        let case = Case::new("serve-fault-spool-at-done");
+        assert_eq!(looped(&case, Plant::SpoolAtDone), (1, 1, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
     fn an_unavailable_intake_keeps_the_loop_stepping() {
         let case = Case::new("serve-fault-intake");
         let reads = Arc::new(AtomicUsize::new(0));
@@ -2176,6 +2190,133 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         assert_eq!(support::events(&records).len(), 0);
         drop(records);
         case.finish();
+    }
+
+    enum Held {
+        WriteLock,
+        Snapshot,
+    }
+
+    const FRAMES_PAST_THE_LOG_BOUND: u64 = 1 << 28;
+
+    fn refused_at_the_first_step(name: &str, held: &Held) {
+        let case = Case::new(name);
+        let clock = StoreClock::at(START);
+        let Wired {
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            listener: _,
+        } = support::wired(&case, &clock);
+        let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
+        health.write(settled).expect("the settled line");
+        let line = support::inode(layout.health());
+        let dir = layout.data().join(tod::serve::layout::SPOOL);
+        let file = dir.join(tod_intake_spool::FILE_NAME);
+        let source = support::source();
+        let producer = tod_intake_spool::IntakeSpool::open(&dir).expect("a producer's handle");
+        let producer = Arc::new(producer);
+        let before = producer.acked(&source).expect("acked");
+        let first = producer.append(&source, &support::arrival("a"));
+        let first = first.expect("the append returns");
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let other = Connection::open_with_flags(&file, flags).expect("a connection of the case");
+        match held {
+            Held::WriteLock => other
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("the write lock"),
+            Held::Snapshot => {
+                other.execute_batch("BEGIN").expect("a read transaction");
+                let rows = other.query_row("SELECT count(*) FROM delivery", [], |row| row.get(0));
+                assert_eq!(rows, Ok(1_i64), "the snapshot holds the delivery");
+                let page = other.query_row("PRAGMA page_size", [], |row| row.get::<_, u32>(0));
+                let page = u64::from(page.expect("the page size"));
+                let log = dir.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+                let found = std::fs::symlink_metadata(&log).expect("the spool's log stands");
+                assert!(found.is_file(), "the spool's log is a regular file");
+                let log = std::fs::OpenOptions::new().write(true).open(log);
+                let length = 32 + FRAMES_PAST_THE_LOG_BOUND * (page + 24);
+                log.expect("the spool's log opens")
+                    .set_len(length)
+                    .expect("the log's length with no byte written");
+            }
+        }
+        let other = Arc::new(Mutex::new(Some(other)));
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (records, spool) = (opened.records.clone(), opened.spool.clone());
+        let (noted, feed) = (Arc::clone(&seen), Arc::clone(&producer));
+        let (at, named) = (layout.clone(), source.clone());
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let stored = support::events(&*records).len();
+                let acked = feed.acked(&named).expect("acked");
+                let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+                noted.push((stored, acked));
+                if noted.len() == 1 {
+                    assert!(!spool.is_dead(), "the answer leaves the handle alive");
+                    assert_eq!(support::status(&at), support::gate(), "the line");
+                    let held = other.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let held = held.expect("the second connection");
+                    held.execute_batch("ROLLBACK").expect("the release");
+                    drop(held);
+                    let next = feed.append(&named, &support::arrival("b"));
+                    next.expect("the append behind the release");
+                }
+            }
+        });
+        let wait = Box::new(|_| Woke::Done);
+        let (wait, stops) = support::guarded(wait, stops);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health);
+        let last = producer.last(&source).expect("last");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
+        assert!(
+            before < first && first < last,
+            "{before:?} {first:?} {last:?}"
+        );
+        assert_eq!(
+            (seen.first(), seen.last()),
+            (Some(&(1, before)), Some(&(2, last))),
+            "the held step stores its arrival unacknowledged, and the loop ends behind both"
+        );
+        assert!(
+            seen.iter()
+                .all(|step| *step == (1, before) || *step == (2, last)),
+            "the acknowledgement moves in the step that takes the next arrival in: {seen:?}"
+        );
+        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(
+            support::inode(layout.health()),
+            line,
+            "the health file keeps its line"
+        );
+        drop((health, opened, faults, producer, stops));
+        let fresh = tod_intake_spool::IntakeSpool::open(&dir).expect("a fresh handle");
+        assert_eq!(
+            (fresh.acked(&source), fresh.last(&source)),
+            (Ok(last), Ok(last)),
+            "the spool stands acknowledged through its last position"
+        );
+        drop(fresh);
+        support::delivered(&layout, &clock, &["a", "b"]);
+        case.finish();
+    }
+
+    #[test]
+    fn a_live_spool_that_answers_busy_at_a_step_keeps_the_loop_stepping() {
+        refused_at_the_first_step("serve-busy-spool", &Held::WriteLock);
+    }
+
+    #[test]
+    fn a_live_spool_that_answers_full_at_a_step_keeps_the_loop_stepping() {
+        refused_at_the_first_step("serve-full-spool", &Held::Snapshot);
     }
 
     #[test]
