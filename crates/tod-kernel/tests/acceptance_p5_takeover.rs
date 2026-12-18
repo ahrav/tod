@@ -4890,6 +4890,9 @@ mod acceptance {
                 let mut fresh = world.plain(64);
                 fresh.play_with(taker(&input));
                 let commits = applied(&fresh);
+                if at_limit {
+                    world.at(stored.deadline.as_millis() - 1);
+                }
                 assert_eq!(fresh.did(), PassKind::Claimed, "{leg}");
                 if at_limit {
                     let past = u64::from(leg == "past its limit");
