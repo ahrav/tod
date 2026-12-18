@@ -278,14 +278,15 @@ mod tests {
         OperationId, Position, Receipt, ScopeId, Serves, TaskId, Timestamp, WaitState,
     };
 
+    use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_store_sqlite::HostClock;
 
     use super::{
         DESTINATION, Missed, START, World, arrival, fresh_base, held_write, held_writes, hex,
         judge, judged, played,
     };
-    use crate::drill::verdict::{Judge, Judged, Verdict};
-    use crate::drill::{Drill, Recovery, cancel_wait};
+    use crate::drill::verdict::{Facts, Judge, Judged, Verdict};
+    use crate::drill::{Drill, Recovery, cancel_wait, stop_intake};
     use crate::load;
     use crate::serve::Stops;
     use crate::serve::layout::SINK;
@@ -699,6 +700,58 @@ mod tests {
         assert_eq!(fresh_base(&reopened), None, "one append, acknowledged");
         drop(reopened);
         assert!(load::removed(&run, compartment).is_ok(), "the run's names");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_health_answer_whose_snapshot_failed_is_judged_once_by_the_next_snapshot_that_reads() {
+        let case = case("drill-held-answer");
+        let world = World::build(case.path(), Drill::StopIntake, 9).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let aside = case.path().join("sink-aside");
+        let unreadable = |on: bool| {
+            if on {
+                fs::rename(&sink, &aside).unwrap();
+                fs::create_dir(&sink).unwrap();
+            } else {
+                fs::remove_dir(&sink).unwrap();
+                fs::rename(&aside, &sink).unwrap();
+            }
+        };
+        let counted = |judge: &Judge| judge.tally().premise_count("i5_e");
+        let mut judge = Judge::default();
+        world.observe(&mut judge).expect("a snapshot");
+        unreadable(true);
+        let read = stop_intake::reading(&world, &mut judge);
+        assert_eq!(read, Err(Missed), "the reading's own snapshot fails");
+        assert_eq!(counted(&judge), 0, "no snapshot read behind the answer");
+        unreadable(false);
+        world
+            .observe(&mut judge)
+            .expect("the snapshot behind a step's error");
+        assert_eq!(counted(&judge), 1, "the kernel's answer");
+        assert!(judge.tally().is_clean(), "{:?}", judge.tally());
+        let stale = IntakeHealth::new(HealthState::Stale, Position::START, 0);
+        judge.health(&setup::source(), &stale);
+        unreadable(true);
+        assert_eq!(world.observe(&mut judge), Err(Missed));
+        assert_eq!(counted(&judge), 1, "no snapshot read behind the answer");
+        assert!(judge.tally().is_clean(), "{:?}", judge.tally());
+        unreadable(false);
+        world
+            .observe(&mut judge)
+            .expect("the snapshot behind a step's error");
+        world.observe(&mut judge).expect("a further snapshot");
+        assert_eq!(counted(&judge), 2, "the stale answer, judged once");
+        let facts = Facts {
+            unseen: true,
+            missed: true,
+            ..Facts::default()
+        };
+        let judged = judge.judged(Drill::StopIntake, facts);
+        assert_eq!(judged.violations(), ["I5.e"], "{judged:?}");
+        assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
 }

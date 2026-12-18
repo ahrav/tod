@@ -98,10 +98,10 @@ fn raise(world: &World, judge: &mut Judge) -> Result<Vec<NoteId>, Missed> {
     Ok(raised)
 }
 
-fn reading(world: &World, judge: &mut Judge) -> Result<HealthState, Missed> {
+pub(super) fn reading(world: &World, judge: &mut Judge) -> Result<HealthState, Missed> {
     let source = setup::source();
     let answer = world.kernel.intake_health(&source)?;
-    world.observe(judge)?;
     judge.health(&source, &answer);
+    world.observe(judge)?;
     Ok(answer.state)
 }

@@ -222,6 +222,8 @@ mod dr_2_verdict_is_total {
                 let source = tod::serve::setup::source();
                 let quiet = IntakeHealth::new(HealthState::Quiet, Position::START, 0);
                 judge.health(&source, &quiet);
+                assert_eq!(judge.tally().premise_count("i5_e"), 0, "held");
+                world.observe(&mut judge).expect("a snapshot");
                 assert_eq!(judge.tally().premise_count("i5_e"), 1);
                 let judged = judge.judged(drill, Facts::default());
                 assert!(

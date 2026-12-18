@@ -47,7 +47,10 @@ the script and reads as a missed expected answer, and so does a `cancel-wait` ta
 arrival as exactly one event, or a bind that answers no task; a directory, a set-up or a registration that fails
 reads as a world that was not built. A script that a step's error ended takes one more snapshot, whose rows go to
 `check_state` and `check_step` where it reads, since an erring verb may have committed, and the drill's end
-condition, which judges a script that reached its end, is not called. By the verdict's order of
+condition, which judges a script that reached its end, is not called. A health reading whose own snapshot failed
+goes to `i5_e` with that one more snapshot where it reads, and to no snapshot where that one fails as well; the
+case `a_health_answer_whose_snapshot_failed_is_judged_once_by_the_next_snapshot_that_reads` holds both. By the
+verdict's order of
 `221-the-verdict-s-order-and-why-a-pass-needs-a-premise.md`, a step that errs before the drill observed its fault
 leaves that fault unseen and prints `invalid`, and one that errs after prints `fail`, unless a predicate reported a
 violation, which prints `fail` in both cases.

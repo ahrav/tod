@@ -18,7 +18,8 @@ for `stop-intake`, and `i3_c` and `end_waits` for `cancel-wait`. `i5_e` counts o
 handed, so its count above zero shows that the judge read the source's health; `end_intake` counts a premise for
 each distinct pushed delivery, `i3_c` for each wait settled before a step, and `end_waits` for each stored wait, so
 a count above zero shows that the predicate had an obligation of the invariant to judge, and its clauses show
-whether the stores met it. `Judge::health` and `Judge::end` add nothing before the first snapshot, so a judge that
+whether the stores met it. `Judge::health` holds a reading for the next snapshot that `Judge::step` takes, where
+`i5_e` judges it once, and `Judge::end` adds nothing before the first snapshot, so a judge that
 holds none counts no premise and reads `fail`.
 
 The facts as `drill::verdict::Judge` and the two scripts read them. A `Judged` holds the facts and the clause ids
