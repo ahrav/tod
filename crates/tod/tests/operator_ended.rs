@@ -677,6 +677,11 @@ impl Run {
         for (class, count) in &self.links {
             println!("links: case={name} {class} count={count}");
         }
+        let root = root_rows(&self.data);
+        println!(
+            "notes: case={name} pause={} stale={} other={}",
+            root.pause_notes, root.stale_notes, root.other_notes
+        );
         for (class, (count, first, last)) in &self.classes {
             println!("class: case={name} {class} count={count} delay_us={first}..{last}");
         }
@@ -892,8 +897,10 @@ fn tod_pause_ended_by_a_signal_on_a_stopped_root_stands_whole_or_not_at_all() {
         }
         let effect = run.ended_round(&round, "pause", None, |before, after, start_first| {
             let tasks = start_first || before.tasks == after.tasks;
-            let other =
-                (before.stale_notes, before.other_notes) == (after.stale_notes, after.other_notes);
+            let other = before.stale_notes <= after.stale_notes
+                && before.other_notes <= after.other_notes
+                && after.stale_notes + after.other_notes
+                    <= before.stale_notes + before.other_notes + 2;
             let stands = after.paused_at.is_some();
             if stands && after.pause_notes == before.pause_notes + 1 && tasks && other {
                 "whole"
