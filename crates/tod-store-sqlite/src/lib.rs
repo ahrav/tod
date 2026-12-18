@@ -167,8 +167,7 @@ impl SqliteStore {
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
-    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
-    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
     /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
