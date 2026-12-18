@@ -1323,6 +1323,8 @@ const OTHER_OWNER_DRIVER: &str = "TOD_SPOOL_OTHER_OWNER_DRIVER";
 const BOUND: &str = "other-owner: the namespace's child ran";
 const UNBOUND: &str = "other-owner: the host binds no file of another owner";
 const UNORDERED: &str = "other-owner: the host binds no log without its owner's write bit";
+const ORDERED: &str =
+    "other-owner: the namespace's child judged the log without its owner's write bit";
 const REMAPPED: &str = "other-owner: the repair's child ran under a late user map";
 const UNMAPPED: &str = "other-owner: the host starts no child under a late user map";
 const FIRST_READ: &str = "other-owner: the repair's child took its first read";
@@ -1526,6 +1528,9 @@ fn bound_and_refused(case: &Path) {
             });
             assert!(unchanged, "{}: sound changed an entry", dir.display());
         }
+        if source == UNWRITABLE {
+            println!("{ORDERED}");
+        }
     }
     let handle = IntakeSpool::open(&control).expect("the control opens inside the namespace");
     reads(&handle, &["a"]);
@@ -1722,8 +1727,16 @@ fn driven(named: &std::ffi::OsStr) {
         "the case in the namespace: {out}\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+    assert_eq!(
+        out.matches(ORDERED).count(),
+        usize::from(ordering),
+        "the child reports the log without its owner's write bit as judged where the probe bound its \
+         file, and nowhere else: {out}"
+    );
     println!("{BOUND}");
-    if !ordering {
+    if ordering {
+        println!("{ORDERED}");
+    } else {
         println!("{UNORDERED}");
     }
 }
@@ -1818,6 +1831,11 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
     assert!(
         unordered == 0 || (unordered == 1 && arms == [1, 0]),
         "the driver names the log without its owner's write bit as left at most once, beside the namespace's child: {out}"
+    );
+    assert_eq!(
+        out.matches(ORDERED).count() + unordered,
+        usize::from(arms == [1, 0]),
+        "beside the namespace's child the driver names that log once, as judged by the child or as left: {out}"
     );
     assert_eq!(
         dirs.each_ref().map(|dir| found(dir)),
