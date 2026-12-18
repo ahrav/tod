@@ -169,7 +169,7 @@ impl SqliteStore {
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
     /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
-    /// caller has had exclusive access since, and creates again; the layout can already stand.
+    /// caller has had exclusive access since, and creates again.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
