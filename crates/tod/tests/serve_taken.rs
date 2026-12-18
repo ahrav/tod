@@ -13,9 +13,9 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tod::cli::Command;
@@ -141,7 +141,9 @@ fn answers(sent: &[Sent]) -> String {
         count.0 += 1;
         count.1 += usize::from(one.dead);
     }
-    let lines = counts.iter().map(|(word, (count, dead))| format!("{count} [{word}] dead {dead}"));
+    let lines = counts
+        .iter()
+        .map(|(word, (count, dead))| format!("{count} [{word}] dead {dead}"));
     lines.collect::<Vec<_>>().join(", ")
 }
 
@@ -387,7 +389,10 @@ fn health_line(layout: &Layout) -> String {
 }
 
 fn free_pages(root: &Path) -> String {
-    let ran = Process::new("stat").args(["-f", "-c", "%a"]).arg(root).output();
+    let ran = Process::new("stat")
+        .args(["-f", "-c", "%a"])
+        .arg(root)
+        .output();
     ran.map_or_else(
         |_| "unread".to_owned(),
         |ran| String::from_utf8_lossy(&ran.stdout).trim().to_owned(),
@@ -443,7 +448,9 @@ fn stored(layout: &Layout, clock: &StoreClock) -> Result<Stored, String> {
     );
     let mut events: BTreeMap<String, Ends> = BTreeMap::new();
     for event in &found {
-        let task = event.task.and_then(|id| tasks.iter().find(|task| task.id == id));
+        let task = event
+            .task
+            .and_then(|id| tasks.iter().find(|task| task.id == id));
         let key = event.delivery_id.key().as_str().to_owned();
         let ends = events.entry(key).or_default();
         ends.push((event.status, task.map(|task| task.state)));
@@ -453,7 +460,10 @@ fn stored(layout: &Layout, clock: &StoreClock) -> Result<Stored, String> {
     Ok(Stored {
         events,
         tasks: tasks.len(),
-        done: tasks.iter().filter(|task| task.state == TaskState::Done).count(),
+        done: tasks
+            .iter()
+            .filter(|task| task.state == TaskState::Done)
+            .count(),
         bound: tasks.iter().filter(at_bound).count(),
         grants: open.map(|task| task.grants_since_step).max().unwrap_or(0),
     })
@@ -468,13 +478,23 @@ fn seen(layout: &Layout, clock: &StoreClock, sent: &[Sent]) -> String {
     let taken: Vec<&str> = taken.map(|one| one.key.as_str()).collect();
     let judged = match (&spool, &records) {
         (Ok(spool), Ok(records)) => {
-            let held = |key: &&&str| spool.keys.contains(**key) || records.events.contains_key(**key);
+            let held =
+                |key: &&&str| spool.keys.contains(**key) || records.events.contains_key(**key);
             let absent = taken.len() - taken.iter().filter(held).count();
             let refused = sent.iter().filter(|one| one.position.is_none());
             let kept = |one: &&Sent| held(&&one.key.as_str());
             let kept = refused.filter(kept).count();
-            let doubled = records.events.values().filter(|ends| ends.len() > 1).count();
-            let ended = |one: &&Sent| records.events.get(&one.key).is_some_and(|ends| *ends == [ENDED]);
+            let doubled = records
+                .events
+                .values()
+                .filter(|ends| ends.len() > 1)
+                .count();
+            let ended = |one: &&Sent| {
+                records
+                    .events
+                    .get(&one.key)
+                    .is_some_and(|ends| *ends == [ENDED])
+            };
             let ended = sent.iter().filter(ended).count();
             format!(
                 "taken {}, absent {absent}, refused and stored {kept}, doubled {doubled}, ended {ended} \
@@ -604,17 +624,24 @@ fn full_child(spec: &str) {
     ));
     kill::report(&format!("while full: {}", seen(&layout, &clock, &sent)));
     let mut fills = vec![fill];
+    let mut spent = 0;
     for start in 0..stuck {
         let fill = root.join(format!("fill-{start}"));
         let _ = filled_but(&fill, free);
         fills.push(fill);
         let starts = restarted(&root, &clock, &keys, 1);
+        spent += usize::from(!starts[0].ends_with("ended otherwise 0"));
         kill::report(&format!(
             "start {start} while full: {starts:?}; health {}; free pages {}",
             health_line(&layout),
             free_pages(&root)
         ));
     }
+    kill::report(&format!(
+        "starts while full: {stuck}, a run ended with no step in {spent}, the store clock moved {} \
+         lease terms",
+        (clock.now() - START) / TERM
+    ));
     for fill in &fills {
         std::fs::remove_file(fill).expect("a fill file is removed");
     }
@@ -853,9 +880,14 @@ fn a_sweep_of_free_pages_under_senders() {
 const SENDERS: [usize; 3] = [64, 8, 0];
 
 fn ended_whole(row: &str, count: usize) {
-    let (_, starts) = row.split_once("new starts: ").expect("the row's new starts");
+    let (_, starts) = row
+        .split_once("new starts: ")
+        .expect("the row's new starts");
     let (starts, end) = starts.split_once("at the end: ").expect("the row's end");
-    assert!(starts.starts_with("[\"status 0;"), "the first new start: {row}");
+    assert!(
+        starts.starts_with("[\"status 0;"),
+        "the first new start: {row}"
+    );
     let holds = [
         "absent 0, ".to_owned(),
         "doubled 0, ".to_owned(),
@@ -897,8 +929,15 @@ fn a_volume_that_fills_under_64_senders_loses_no_taken_delivery_and_heals_with_t
         assert!(kinds.ends_with(", other 0"), "{kinds}");
         let first = found(&lines, "first host: ");
         let faulted = !first.contains("; records=- blobs=- spool=-; ");
-        assert_eq!(first.starts_with("first host: status 1;"), faulted, "{first}");
-        assert!(faulted || first.starts_with("first host: status 0;"), "{first}");
+        assert_eq!(
+            first.starts_with("first host: status 1;"),
+            faulted,
+            "{first}"
+        );
+        assert!(
+            faulted || first.starts_with("first host: status 0;"),
+            "{first}"
+        );
         judged_whole(found(&lines, "while full: "));
         judged_whole(found(&lines, "freed: "));
         let again = found(&lines, "sent again: ");
@@ -915,6 +954,49 @@ fn a_volume_that_fills_under_64_senders_loses_no_taken_delivery_and_heals_with_t
     }
     assert!(refused > 0, "a count of free pages refuses a sender");
     assert!(ended > 0, "a count of free pages ends the first host");
+    case.finish();
+}
+
+#[test]
+fn a_volume_that_stays_full_under_restarts_leaves_a_taken_delivery_at_the_restart_bound() {
+    if !namespaces() {
+        return support::waived("taken-full-volume", NAMESPACE);
+    }
+    let case = Case::new("serve-taken-stuck");
+    let stuck = format!(", 1 at the bound, {RESTART_BOUND} grants at most on an open task");
+    let mut held = Vec::new();
+    for free in 31..=36 {
+        let role = format!("{FULL}{free} 2 2 0 20");
+        let lines = on_a_volume(&case, &format!("vol-{free}"), &role);
+        let (freed, end) = (found(&lines, "freed: "), found(&lines, "at the end: "));
+        let starts = found(&lines, "new starts: ");
+        judged_whole(freed);
+        if !freed.contains(&stuck) {
+            ended_whole(&format!("{starts}; {end}"), 2);
+            continue;
+        }
+        held.push(free);
+        let spent = found(&lines, "starts while full: ");
+        assert!(starts.starts_with("new starts: [\"status 0;"), "{starts}");
+        let holds = [
+            "absent 0, ",
+            "doubled 0, ",
+            "ended 1 of 2; ",
+            "spool: 0 positions behind the last, 0 deliveries, 0 keys; ",
+            "records: 2 keys under events, 2 tasks, 1 done",
+            stuck.as_str(),
+        ];
+        for held in holds {
+            assert!(end.contains(held), "{held}: {end}");
+        }
+        assert_eq!(end.matches("alert kind=restarts ").count(), 1, "{end}");
+        eprintln!("taken: stuck: free {free}: {spent}; {starts}; {end}");
+    }
+    assert!(
+        !held.is_empty(),
+        "a count of free pages spends a task's grants"
+    );
+    eprintln!("taken: stuck: a task stands at the restart bound at {held:?} free pages");
     case.finish();
 }
 
@@ -937,7 +1019,9 @@ fn a_kill_of_the_senders_loses_no_delivery_they_were_told_and_doubles_none() {
         let micros = draws.within(0, 120_000);
         let row = killed_sender(micros, SENDERS);
         eprintln!("taken: kill {kill} of the senders, {micros} us: {row}");
-        let (_, behind) = row.split_once("behind the kill: ").expect("the row's first read");
+        let (_, behind) = row
+            .split_once("behind the kill: ")
+            .expect("the row's first read");
         judged_whole(behind.split_once("; sent again: ").expect("the resend").0);
         ended_whole(&row, SENDERS[0]);
     }
