@@ -1657,6 +1657,8 @@ fn a_settlement_refuses_another_correlation_another_task_and_an_absent_event() {
         rig.row(&Key::Event(elsewhere)),
         rig.row(&Key::Event(theirs)),
     );
+    assert_eq!(rig.event_status(elsewhere), EventStatus::Pending);
+    assert_eq!(rig.event_status(theirs), EventStatus::Pending);
     let cases = [
         (elsewhere, Err(KernelError::NotCorrelated)),
         (theirs, Err(KernelError::WrongTask)),

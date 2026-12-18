@@ -2471,6 +2471,7 @@ mod tests {
         for method in METHODS {
             let (port, fail_before, apply_and_fail) = row(method);
             assert_eq!(method.port(), port, "{method:?}");
+            assert_eq!(plain(method).port(), port, "{method:?}");
             assert!(method.allows(Grant::Proceed), "{method:?}");
             assert!(method.allows(Grant::Crash), "{method:?}");
             assert_eq!(method.allows(Grant::FailBefore), fail_before, "{method:?}");
