@@ -228,8 +228,11 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     for id in &outcome.stored {
         keys.push(names_its_payload(&rig, *id, compartment));
     }
-    keys.sort();
-    assert_eq!(keys, ["a", "b", "c"], "one event a distinct delivery");
+    assert_eq!(
+        keys,
+        ["c", "a", "b"],
+        "one event a distinct delivery, in the order the deliveries were first seen"
+    );
     push(&rig, &["a", "c"]);
     let outcome = kernel
         .intake(&rig.source, 8)
@@ -255,11 +258,10 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     for id in &outcome.stored {
         keys.push(names_its_payload(&rig, *id, compartment));
     }
-    keys.sort();
     assert_eq!(
         keys,
         ["e", "f"],
-        "one event a new delivery behind the repeat"
+        "one event a new delivery behind the repeat, in the order of the deliveries"
     );
     assert_eq!(
         locked(&batches.calls)[1..],
