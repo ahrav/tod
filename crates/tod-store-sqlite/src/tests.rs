@@ -7078,6 +7078,72 @@ mod directory_sync {
         }
 
         #[test]
+        fn a_busy_begin_with_an_extended_code_is_the_steps_busy_answer() {
+            let dir = logged_store("second-write-stale-snapshot");
+            let side = dir.join("side");
+            let peer = Connection::open(&side).expect("make a second main file");
+            peer.execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE held (draw INTEGER); INSERT INTO held VALUES (1)",
+            )
+            .expect("give the second file a log and a row");
+            let connection = connect(&dir);
+            connection
+                .execute(
+                    "ATTACH DATABASE ?1 AS side",
+                    [side.to_str().expect("a path of text")],
+                )
+                .expect("attach the second file");
+            let mut read = connection
+                .prepare("SELECT draw FROM side.held")
+                .expect("prepare a read of the second file");
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .open(dir.join(format!("{FILE_NAME}-wal")));
+            let file = file.expect("open the log");
+            let synced = std::cell::Cell::new(0);
+            let sync = |handle: &File| {
+                synced.set(synced.get() + 1);
+                handle.sync_all()
+            };
+            for step in [false, true] {
+                let mut rows = read.query([]).expect("start the read");
+                let held = rows.next().expect("read a row").is_some();
+                assert!(held, "the read holds a snapshot of the second file");
+                peer.execute("INSERT INTO held VALUES (2)", [])
+                    .expect("commit behind the snapshot");
+                if step {
+                    let before = bytes(&dir);
+                    let answer = crate::rewrite(&connection, &file, &sync);
+                    assert_eq!(
+                        answer,
+                        Err(busy()),
+                        "the step's busy answer carries the primary busy code"
+                    );
+                    assert_eq!(synced.get(), 0, "no sync of the log");
+                    assert!(connection.is_autocommit(), "no transaction stays open");
+                    assert_eq!(bytes(&dir), before, "the file and the log keep their bytes");
+                } else {
+                    let begun = connection.execute_batch("BEGIN IMMEDIATE");
+                    let code = begun.as_ref().err().map(crate::error::extended_code);
+                    assert_eq!(
+                        code,
+                        Some(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT),
+                        "the engine answers a write transaction over the stale snapshot with an extended busy code: {begun:?}"
+                    );
+                }
+            }
+            drop(read);
+            connection
+                .execute_batch("DETACH DATABASE side")
+                .expect("detach the second file");
+            drop(connection);
+            drop(peer);
+            fs::remove_file(&side).expect("remove the second file");
+            remove(&dir);
+        }
+
+        #[test]
         fn a_refusal_of_the_second_write_ends_its_transaction_unless_its_rollback_is_ignored() {
             const BEGIN_CALL: usize = 3;
             struct Leg {
