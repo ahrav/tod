@@ -49,7 +49,15 @@ dispatch returns exits 0 having printed no report, and any failure of a step exi
 error; `main` releases its lock of standard output before it calls `drill::kill::hold`.
 
 `drill::world::run`, `judge` and `play` take the path of the binary that they start as the holder. `main` passes
-its own path, from `std::env::current_exe`, and a case passes the built binary's, `CARGO_BIN_EXE_tod`. The drill
+its own path as `drill::kill::image` gives it, and a case passes the built binary's, `CARGO_BIN_EXE_tod`. On
+Linux `image` gives `/proc/self/exe` itself, the running image's entry, so the holder is the image that runs the
+drill whatever file stands at the binary's path by then, and `main` reads no file name through
+`std::env::current_exe`; where `/proc` is not mounted the holder does not start and the drill reads `invalid`. On
+another target `image` gives the path that `std::env::current_exe` reads. The ticket's sentence that the binary
+passes its own path is read so: its own path is the running image's entry. The case
+`the_holder_is_the_running_image_whatever_stands_at_the_binarys_path` runs the drill from a copy of the built
+binary whose name is removed before its start, with a planted program at the path that `std::env::current_exe`
+reads for that process, and reads `pass` and no start of the planted program. The drill
 starts the holder with standard input and standard output on pipes and standard error on the null device, reads
 at most the report's nine bytes, up to the first line end, kills the holder with `SIGKILL` and waits for its exit.
 The holder discards what it reads of standard input. A drill waits on the holder's line and on its exit alone:

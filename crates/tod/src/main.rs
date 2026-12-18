@@ -40,7 +40,7 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Drill(name)) => {
-            let holder = std::env::current_exe().unwrap_or_default();
+            let holder = drill::kill::image();
             let (seed, recovery) = (drill::seed(), Recovery::Played);
             match drill::world::run(name, seed, &parent(), recovery, &holder, &mut out) {
                 Ok(()) => Exit::Ran,

@@ -898,6 +898,38 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
+    /// After the unlink, `std::env::current_exe` reads a path that ends in ` (deleted)` for the drill's process,
+    /// so executing the path returned by `current_exe` would start the planted program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_holder_is_the_running_image_whatever_stands_at_the_binarys_path() {
+        assert_eq!(kill::image(), Path::new("/proc/self/exe"));
+        let case = Case::new("drill-image");
+        let tmp = dir(&case, "tmp", 0o700);
+        let copy = case.root().join("tod-copy");
+        fs::copy(env!("CARGO_BIN_EXE_tod"), &copy).expect("a copy of the binary");
+        let image = fs::File::open(&copy).expect("the copy opens");
+        fs::remove_file(&copy).expect("the copy's name is removed");
+        let planted = case.root().join("tod-copy (deleted)");
+        fs::write(&planted, "#!/bin/sh\n: > \"$0.started\"\n").expect("a planted program");
+        fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
+        let mut command = Command::new("/proc/self/fd/0");
+        command
+            .args(line_words(Drill::KillAfterAccept))
+            .env("TMPDIR", &tmp)
+            .current_dir(case.root())
+            .stdin(Stdio::from(image))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = capture(&mut command, Stream::Out);
+        let (line, value) = one_line(&output.stdout);
+        assert_eq!(value["result"], "pass", "{line}");
+        assert_eq!(output.status.code(), Some(0), "{line}");
+        let witness = case.root().join("tod-copy (deleted).started");
+        assert!(!witness.exists(), "the planted program did not start");
+        case.finish();
+    }
+
     #[test]
     fn a_holder_that_does_not_start_reads_invalid() {
         let case = Case::new("drill-kill-unreported");

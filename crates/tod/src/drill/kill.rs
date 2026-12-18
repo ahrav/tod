@@ -91,6 +91,16 @@ pub fn resent(successor: &[Call], id: OperationId) -> bool {
     successor.is_empty() || successor.iter().any(|call| *call != Call::Lookup(id))
 }
 
+/// On Linux, `/proc/self/exe` refers to the running process's executable file even after its original path is
+/// unlinked.
+#[must_use]
+pub fn image() -> PathBuf {
+    if cfg!(target_os = "linux") {
+        return PathBuf::from("/proc/self/exe");
+    }
+    std::env::current_exe().unwrap_or_default()
+}
+
 fn request(kind: &str) -> Result<EffectRequest, Missed> {
     let effect = EffectKind::new(kind).map_err(|_| Missed)?;
     let to = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
