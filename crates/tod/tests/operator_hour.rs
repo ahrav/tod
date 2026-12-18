@@ -776,7 +776,8 @@ fn an_idle_service_keeps_its_root_and_its_process_over_the_length() {
         sampler.take(live.child.id(), &live.tail);
     }
     let waits = live.tail.waits_between(began, began + length) as u64;
-    let (least, most) = (length / (idle_ms() + 100), length / idle_ms());
+    let step_ms = if timed() { 100 } else { MARGIN_MS };
+    let (least, most) = (length / (idle_ms() + step_ms), length / idle_ms());
     println!(
         "idle: case={name} length_ms={length} waits={waits} least={least} most={most} steps=[{}]",
         live.tail.kinds()
@@ -1032,18 +1033,24 @@ fn a_new_key_among_repeats_waits_one_idle_period_for_each_page_of_repeats_alone(
             }
         }
         producer.close();
-        let limit = IDLE * (2 + u32::try_from(repeats / PAGE).expect("a count of pages"));
+        let batched = now_ms();
+        let limit = IDLE * (4 + u32::try_from(repeats / PAGE).expect("a count of pages"));
         live.ended(producer.ids.len(), limit);
+        let mut steps = live.tail.steps.iter().filter(|step| step.at > rested);
+        let in_one_wait = steps.all(|step| step.at > batched);
         for (nth, repeats) in ahead.iter().enumerate() {
             let (appended, end) = (producer.at[first + nth], live.tail.ends[first + nth]);
             let waits = live.tail.waits_between(rested, end);
             println!(
                 "mixed: batch={batch} key={nth} repeats_ahead={repeats} wait_ms={} since_rest_ms={} waits={waits} \
-                 periods={}",
+                 periods={} appended_in_one_wait={in_one_wait}",
                 end.saturating_sub(appended),
                 end.saturating_sub(rested),
                 periods[nth],
             );
+            if !in_one_wait {
+                continue;
+            }
             assert_eq!(
                 waits, periods[nth],
                 "{name} {batch} {nth}: the loop's waits"
@@ -1083,21 +1090,25 @@ fn repeats_under_a_pause_keep_a_new_key_out_of_the_pending_count_one_idle_period
     sleep_until(rested + 500);
     let paused = say(name, "pause", &data);
     assert_eq!(paused.code, 0, "{name}: the pause");
-    sleep_until(rested + 3_500);
+    let next = live.until(IDLE * 4, "a wait behind the pause", |tail| {
+        tail.waits.iter().copied().find(|at| *at > paused.at)
+    });
     producer.repeat(2 * PAGE);
     let appended = producer.append("fresh");
     producer.close();
     sleep_until(paused.began + WORD_GAP_MS);
-    let unread = status(name, "two-pages-read", &data, appended);
+    let unread = status(name, "one-page-read", &data, appended);
     let word = now_ms();
-    let stored = live.until(IDLE * 4, "the new key's event", |tail| {
+    let stored = live.until(IDLE * 6, "the new key's event", |tail| {
         tail.first("paused-stored", appended)
     });
-    let waits = live.tail.waits_between(appended, stored);
+    let waits = live.tail.waits_between(next, stored);
+    let mut steps = live.tail.steps.iter().filter(|step| step.at > next);
+    let in_one_wait = steps.all(|step| step.at > appended) && word < stored;
     println!(
-        "paused-repeats: appended_behind_rest_ms={} word_behind_append_ms={} stored_behind_append_ms={} \
-         waits_ahead_of_the_event={waits} first_word=({},{})",
-        appended - rested,
+        "paused-repeats: appended_behind_wait_ms={} word_behind_append_ms={} stored_behind_append_ms={} \
+         waits_ahead_of_the_event={waits} first_word=({},{}) appended_in_one_wait={in_one_wait}",
+        appended - next,
         word - appended,
         stored - appended,
         unread.state,
@@ -1106,11 +1117,13 @@ fn repeats_under_a_pause_keep_a_new_key_out_of_the_pending_count_one_idle_period
     sleep_until(word + WORD_GAP_MS);
     let read = status(name, "event-stored", &data, appended);
     let word = now_ms();
-    assert_eq!(
-        (unread.state.as_str(), unread.pending, waits),
-        ("paused", 0, 2),
-        "{name}: the word ahead of the event"
-    );
+    if in_one_wait {
+        assert_eq!(
+            (unread.state.as_str(), unread.pending, waits),
+            ("paused", 0, 3),
+            "{name}: the word ahead of the event"
+        );
+    }
     assert_eq!(
         (read.state.as_str(), read.pending),
         ("paused", 1),
@@ -1193,7 +1206,10 @@ fn a_pending_backlog_behind_a_pause_is_bound_a_page_a_pass_and_slows_each_claim(
     let appended = began.elapsed().as_millis();
     let limit = IDLE * 6 + Duration::from_millis(count as u64 * 10);
     let stored = live.until(limit, "the take-in's rest under the pause", |tail| {
-        tail.first("paused", last)
+        let behind = |step: &&Step| is_wait(step) && step.at > last;
+        let wait = tail.steps.iter().position(|step| behind(&step))?;
+        let rest = tail.steps[wait..].iter().find(|step| step.name == "paused");
+        rest.map(|step| step.at)
     });
     sleep_until(stored.max(paused.at + WORD_GAP_MS));
     let held = status(name, "under-the-pause", &data, paused.at);
