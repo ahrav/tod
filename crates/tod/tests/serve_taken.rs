@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,8 +184,10 @@ struct Tally {
     causes: Mutex<Vec<String>>,
 }
 
-fn tallied(tally: &Arc<Tally>) -> Stops {
-    let tally = Arc::clone(tally);
+static LAST_FINISH: AtomicU64 = AtomicU64::new(0);
+
+fn tallied(tally: &Arc<Tally>, clock: &StoreClock) -> Stops {
+    let (tally, clock) = (Arc::clone(tally), clock.clone());
     support::stops(move |stop| {
         let Stop::Stepped(stepped) = stop else {
             return;
@@ -195,6 +197,7 @@ fn tallied(tally: &Arc<Tally>) -> Stops {
             match &pass.did {
                 PassKind::Ended(EndCause::Finished) => {
                     tally.finished.fetch_add(1, Ordering::SeqCst);
+                    LAST_FINISH.store(clock.now(), Ordering::SeqCst);
                 }
                 PassKind::Ended(cause) => {
                     tally.failed.fetch_add(1, Ordering::SeqCst);
@@ -235,7 +238,7 @@ fn entered(
     up: &mpsc::Sender<Up>,
 ) -> (u8, String) {
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
-    let stops = tallied(tally);
+    let stops = tallied(tally, clock);
     let Some(wired) = wire::wire(&args, root, &clock.host(), &stops, tls) else {
         return (1, "unwired".to_owned());
     };
@@ -424,12 +427,17 @@ fn real_child(spec: &str) {
     ));
 }
 
+fn rounds() -> usize {
+    let set = std::env::var("TOD_TAKEN_ROUNDS");
+    set.map_or(ROUNDS, |rounds| rounds.parse().expect("a count of waits"))
+}
+
 fn made(clock: &StoreClock) -> Wait {
-    let (clock, mut waits) = (clock.clone(), 0);
+    let (clock, mut waits, rounds) = (clock.clone(), 0, rounds());
     Box::new(move |_| {
         waits += 1;
         clock.advance(TERM);
-        if waits >= ROUNDS {
+        if waits >= rounds {
             Woke::Done
         } else {
             Woke::Again
@@ -738,9 +746,11 @@ fn full_child(spec: &str) {
     kill::report(&format!("freed: {}", seen(&layout, &clock, &sent)));
     let again = resent(&layout, &sent, len);
     kill::report(&format!("sent again: {}", answers(&again)));
+    let freed_at = clock.now();
     let starts = restarted(&root, &clock, &keys, STARTS);
+    let last = LAST_FINISH.load(Ordering::SeqCst).saturating_sub(freed_at) / TERM;
     kill::report(&format!(
-        "new starts: {starts:?}; health {}",
+        "new starts: {starts:?}; health {}; the last finish {last} lease terms behind the freed space",
         health_line(&layout)
     ));
     kill::report(&format!(
