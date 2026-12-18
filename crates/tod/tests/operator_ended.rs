@@ -10,24 +10,30 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tod::serve::Host;
+use tod::serve::health::{Reason, Status};
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{LIMITS, Stepped, Wait, Woke};
+use tod::serve::run::{Faults, LIMITS, Stepped, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::wire::{self, Fixed};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind};
+use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::records::{
-    AlertKind, ContentHash, DeliveryKey, EventKind, EventStatus, ScopeId, TaskState,
+    AlertKind, CancelRule, ContentHash, CorrelationId, DeliveryKey, EventKind, EventStatus,
+    ScopeId, TaskState, Timestamp, Trigger, WaitState,
 };
+use tod_core::run::{RunReply, RunRequest};
+use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_host_os::{OsClock, OsEntropy};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{PassKind, Worker};
@@ -49,6 +55,12 @@ const REST: Duration = Duration::from_secs(180);
 const SETTLE: Duration = Duration::from_secs(240);
 
 const REST_WORD: &str = "rest";
+
+const UP: &str = "up";
+
+const PARK: &str = "park";
+
+const PARKING: &str = "parking";
 
 const SIGINT: i32 = 2;
 
@@ -103,7 +115,7 @@ fn step_name(stepped: &Stepped) -> String {
 
 #[test]
 fn child() {
-    let Some((_, words)) = support::role() else {
+    let Some((role, words)) = support::role() else {
         return;
     };
     let root = std::env::current_dir().expect("the child's working directory");
@@ -149,7 +161,11 @@ fn child() {
         stops,
         fns: tod::serve::host::HostFns::system(),
     };
-    let status = tod::serve::entry(words, &root, host, tls);
+    let status = if role == PARK {
+        parking_entry(words, &root, host, tls)
+    } else {
+        tod::serve::entry(words, &root, host, tls)
+    };
     let steps = steps.lock().expect("the steps");
     let counts = steps.counts.iter();
     let counts: Vec<String> = counts
@@ -162,17 +178,17 @@ fn child() {
 struct Live(Child);
 
 impl Live {
-    fn start(root: &Path) -> Result<Self, Stopped> {
-        let mut command = support::rerun(CHILD, "up", root, &support::LINE);
+    fn start(root: &Path, role: &str) -> Result<Self, Stopped> {
+        let mut command = support::rerun(CHILD, role, root, &support::LINE);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = Child::within(command, "up", CHILD_DEADLINE);
+        let mut child = Child::within(command, role, CHILD_DEADLINE);
         child.feed(support::keys().text().as_bytes());
         loop {
             let line = child.read_line(OUT, "")?;
-            if support::started(&line).is_some() {
+            if support::started(&line).is_some() || line.ends_with(PARKING) {
                 return Ok(Self(child));
             }
         }
@@ -483,6 +499,7 @@ fn bind_one(root: &Path, data: &Path, id: &str, body: usize) -> String {
 
 struct Run {
     name: &'static str,
+    role: &'static str,
     case: Case,
     layout: Layout,
     data: PathBuf,
@@ -499,15 +516,20 @@ struct Run {
 
 impl Run {
     fn new(name: &'static str) -> Self {
+        Self::with(name, UP)
+    }
+
+    fn with(name: &'static str, role: &'static str) -> Self {
         let case = Case::new(name);
         let layout = case.layout();
         let data = layout.data().to_path_buf();
-        let live = Live::start(case.root());
+        let live = Live::start(case.root(), role);
         let live = live.unwrap_or_else(|stopped| panic!("the first start: {}", stopped.why));
         gate(&layout, &live);
         let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
         Self {
             name,
+            role,
             case,
             layout,
             data,
@@ -565,7 +587,7 @@ impl Run {
 
     /// `start` requires the start line of the first try and the health line of a started service.
     fn start(&mut self, round: usize) {
-        let live = Live::start(self.case.root());
+        let live = Live::start(self.case.root(), self.role);
         let live =
             live.unwrap_or_else(|stopped| panic!("round {round}: the start: {}", stopped.why));
         gate(&self.layout, &live);
@@ -593,7 +615,7 @@ impl Run {
         }
         let began = Instant::now();
         loop {
-            let live = Live::start(self.case.root());
+            let live = Live::start(self.case.root(), self.role);
             let mut live = live.unwrap_or_else(|stopped| panic!("{}", stopped.why));
             let rested = rest(&mut live, &self.data);
             let ran = live.stop();
@@ -609,41 +631,50 @@ impl Run {
                     "settle: case={name} settle_ms={}",
                     began.elapsed().as_millis()
                 );
-                for (word, lengths) in &mut self.lengths {
-                    lengths.sort_unstable();
-                    let (count, median) = (lengths.len(), lengths[lengths.len() / 2]);
-                    let (first, last) = (lengths[0], lengths[count - 1]);
-                    println!(
-                        "length: case={name} word={word} count={count} min_us={first} \
-                         median_us={median} max_us={last}"
-                    );
-                }
-                let names = names_under(&self.data);
-                let private = names.iter().filter(|name| name.contains("/.new-"));
-                println!(
-                    "private: case={name} names_under_the_root={} private_names={}",
-                    names.len(),
-                    private.count()
-                );
-                for (left, count) in &self.left {
-                    println!("left: case={name} name={left} count={count}");
-                }
-                for (class, (count, first, last)) in &self.classes {
-                    println!("class: case={name} {class} count={count} delay_us={first}..{last}");
-                }
-                println!(
-                    "run: case={name} words={} starts={} arrivals={} cancelled={}",
-                    self.words,
-                    self.starts,
-                    self.ids.len(),
-                    self.cancelled.len()
-                );
+                self.show();
                 assert!(rows.whole(self.ids.len()), "the rows: {rows:?}");
                 break;
             }
             std::thread::sleep(Duration::from_secs(2));
         }
         self.case.finish();
+    }
+}
+
+impl Run {
+    /// Prints the lengths of the commands that ran to their own end, the names that ended commands left
+    /// under the root, and the count and the delays of each class of ended command.
+    fn show(&mut self) {
+        let name = self.name;
+        for (word, lengths) in &mut self.lengths {
+            lengths.sort_unstable();
+            let (count, median) = (lengths.len(), lengths[lengths.len() / 2]);
+            let (first, last) = (lengths[0], lengths[count - 1]);
+            println!(
+                "length: case={name} word={word} count={count} min_us={first} \
+                 median_us={median} max_us={last}"
+            );
+        }
+        let names = names_under(&self.data);
+        let private = names.iter().filter(|name| name.contains("/.new-"));
+        println!(
+            "private: case={name} names_under_the_root={} private_names={}",
+            names.len(),
+            private.count()
+        );
+        for (left, count) in &self.left {
+            println!("left: case={name} name={left} count={count}");
+        }
+        for (class, (count, first, last)) in &self.classes {
+            println!("class: case={name} {class} count={count} delay_us={first}..{last}");
+        }
+        println!(
+            "run: case={name} words={} starts={} arrivals={} cancelled={}",
+            self.words,
+            self.starts,
+            self.ids.len(),
+            self.cancelled.len()
+        );
     }
 }
 
@@ -656,23 +687,37 @@ struct Round {
     delay: Duration,
 }
 
+/// A process that ignores a signal hands that on to each command it starts, which then runs to its own end.
+fn ignored(signal: i32) -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").expect("the process's status reads");
+    let line = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    let mask = u64::from_str_radix(line.expect("the ignored set").trim(), 16);
+    mask.expect("a mask") & (1 << (signal - 1)) != 0
+}
+
+/// The rounds of a sweep: at each delay one round for each signal of `SIGNALS` that this process does not
+/// ignore.
 fn plan() -> Vec<Round> {
     let (first, last, step) = (knob(MIN_US), knob(MAX_US), knob(STEP_US).max(1));
+    let sent = SIGNALS.iter().filter(|(_, signal)| !ignored(*signal));
+    let sent: Vec<(&'static str, i32)> = sent.copied().collect();
     let mut rounds = Vec::new();
     for delay in (first..=last).step_by(step) {
-        for (name, signal) in SIGNALS {
+        for (name, signal) in &sent {
             rounds.push(Round {
                 nth: rounds.len() + 1,
                 name,
-                signal,
+                signal: *signal,
                 delay: Duration::from_micros(delay as u64),
             });
         }
     }
+    let names: Vec<&str> = sent.iter().map(|(name, _)| *name).collect();
     println!(
-        "set: rounds={} delay_us={first}..{last} step_us={step} per={}",
+        "set: rounds={} delay_us={first}..{last} step_us={step} per={} signals={}",
         rounds.len(),
-        knob(PER)
+        knob(PER),
+        names.join(",")
     );
     rounds
 }
@@ -1014,7 +1059,7 @@ fn a_stop_signal_spread_over_a_drain_leaves_at_most_one_task_claimed_and_later_s
             running.map(|(id, row)| (id.clone(), row.1)).collect();
         let new = running.difference(&seen).count();
         assert!(new <= 1, "stop {nth}: {new} new claims with no finish");
-        open = run.ids.len() - done;
+        open = run.ids.len() - done - running.len();
         let worked = ended.is_some_and(|ended| ended > 0);
         let draining = worked && (pending > 0 || new > 0);
         in_a_drain += usize::from(draining);
@@ -1034,4 +1079,199 @@ fn a_stop_signal_spread_over_a_drain_leaves_at_most_one_task_claimed_and_later_s
          outside_a_drain={outside}"
     );
     run.settle();
+}
+
+const WAITS: (&str, usize) = ("TOD_ENDED_WAITS", 1);
+
+const KEEP_PARTS: (&str, usize) = ("TOD_ENDED_KEEP_PARTS", 0);
+
+const WAIT_MS: (&str, usize) = ("TOD_ENDED_WAIT_MS", 600_000);
+
+static DRAWS: AtomicU64 = AtomicU64::new(1);
+
+/// The peer of the parking role. A task's first run registers `waits` waits on completion events and parks;
+/// a run that finds a wait of the task or a woken task finishes.
+struct ParkingPeer {
+    waits: usize,
+    wait_ms: u64,
+}
+
+impl ScriptedPeer for ParkingPeer {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::WakeContext);
+        };
+        let RunReply::WakeContext(context) = reply else {
+            return PeerMove::Exit;
+        };
+        let handled = context.pending_events.clone();
+        let step = if context.waits.is_empty() && !context.task.woken {
+            let now = tod::load::host_clock()();
+            let deadline = Timestamp::from_millis(now.as_millis() + self.wait_ms);
+            let wait = |_| {
+                let draw = u128::from(DRAWS.fetch_add(1, Ordering::SeqCst));
+                let draw = (u128::from(std::process::id()) << 64) | draw;
+                let id = CorrelationId::mint(now, draw).expect("an id inside the range");
+                WaitRequest::new(id, Trigger::CompletionEvent, deadline, CancelRule::WithTask)
+            };
+            let waits = (0..self.waits).map(wait).collect();
+            Step::new(handled, waits, Vec::new(), StepEnd::Park)
+        } else {
+            Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish)
+        };
+        PeerMove::Ask(RunRequest::CommitStep(step))
+    }
+}
+
+/// The service's loop over `root` with `ParkingPeer` as the peer of each run. It writes the health line of a
+/// started service and prints `PARKING` where `tod::serve::entry` prints its start line.
+fn parking_entry(words: Vec<OsString>, root: &Path, host: Host, tls: tod::serve::Tls) -> u8 {
+    let args = tod::serve::args::parse(words).expect("the deployment's line");
+    let wired = wire::wire(&args, root, &host.store_clock, &host.stops, tls, host.fns);
+    let wired = wired.expect("the root wires");
+    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+    let runner = InMemoryRunner::default();
+    let (waits, wait_ms) = (knob(WAITS), knob(WAIT_MS) as u64);
+    runner.on_submit(Box::new(move |_| Box::new(ParkingPeer { waits, wait_ms })));
+    let stepper = Stepper::new(ports, Arc::new(runner)).expect("a stepper over the runner");
+    let gate = Status::Unhealthy(Reason::Gate);
+    health.write(gate).expect("the settled line is written");
+    println!("{PARKING}");
+    tod::serve::run::run(stepper, &faults, host.wait, &host.stops, &mut health)
+}
+
+/// The state of `task` and the counts of its open and its cancelled waits.
+fn waits_of(data: &Path, task: &str) -> (Option<TaskState>, usize, usize) {
+    let opened = stores::open_on(data, tod::load::host_clock()).expect("the stores open");
+    let tasks = support::tasks(&opened.records);
+    let state = tasks.iter().find(|held| held.id.to_string() == task);
+    let (mut open, mut cancelled) = (0, 0);
+    for row in support::rows(&opened.records, RecordKind::Wait) {
+        let Record::Wait(wait) = row else {
+            continue;
+        };
+        if wait.task.to_string() == task {
+            open += usize::from(wait.state == WaitState::Open);
+            cancelled += usize::from(wait.state == WaitState::Cancelled);
+        }
+    }
+    (state.map(|held| held.state), open, cancelled)
+}
+
+/// A task that waits holds its waits, and `tod cancel` commits the task's cancel and then the cancel of its
+/// waits. Each round ends the command on one waiting task. A round that finds the task `Cancelled` with an open
+/// wait starts and stops the service over it, says the command again and requires every wait cancelled.
+#[test]
+fn tod_cancel_ended_by_a_signal_on_a_task_that_waits_is_finished_by_the_command_said_again() {
+    let rounds = plan();
+    let waits = knob(WAITS);
+    let mut run = Run::with("ended-parked", PARK);
+    println!("set: case=ended-parked waits={waits}");
+    for round in &rounds {
+        run.feed(&format!("parked-{:05}", round.nth), 1);
+    }
+    let live = run.live.as_mut().expect("a running service");
+    assert!(rest(live, &run.data), "the root comes to rest");
+    run.stop(0);
+    let root = root_rows(&run.data);
+    let waiting = root
+        .tasks
+        .iter()
+        .filter(|(_, row)| row.0 == TaskState::Waiting);
+    let waiting: Vec<String> = waiting.map(|(id, _)| id.clone()).collect();
+    assert_eq!(waiting.len(), rounds.len(), "one waiting task an arrival");
+    let (mut parts, mut kept) = (0, Vec::new());
+    let parked = Instant::now();
+    for (round, task) in rounds.iter().zip(&waiting) {
+        let nth = round.nth;
+        let ended = end_word("cancel", &run.data, Some(task), round.signal, round.delay);
+        run.whole("status", None);
+        let found = waits_of(&run.data, task);
+        let effect = match found {
+            (Some(TaskState::Waiting), open, 0) if open == waits => "absent",
+            (Some(TaskState::Cancelled), 0, cancelled) if cancelled == waits => "whole",
+            (Some(TaskState::Cancelled), _, _) => "part",
+            other => panic!("round {nth}: the task and its waits read {other:?}"),
+        };
+        let printed = !ended.out.is_empty();
+        assert!(
+            !printed || effect == "whole",
+            "round {nth}: {:?}",
+            ended.out
+        );
+        let end = if ended.signal.is_some() {
+            "signal"
+        } else {
+            "status-0"
+        };
+        let (signal, delay) = (round.name, round.delay.as_micros());
+        println!(
+            "ended: case=ended-parked round={nth} word=cancel signal={signal} delay_us={delay} end={end} \
+             printed={printed} effect={effect} open_waits={} cancelled_waits={} took_us={}",
+            found.1,
+            found.2,
+            ended.took.as_micros()
+        );
+        let class = format!(
+            "word=cancel signal={signal} end={end} printed={printed} effect={effect} first=status"
+        );
+        run.tally(class, round.delay);
+        parts += usize::from(effect == "part");
+        run.start(nth);
+        run.stop(nth);
+        if effect == "part" && knob(KEEP_PARTS) > 0 {
+            kept.push(task.clone());
+        } else if effect == "part" {
+            let stood = waits_of(&run.data, task);
+            println!("part: case=ended-parked round={nth} behind_a_start={stood:?}");
+            let again = run.whole("cancel", Some(task));
+            assert_eq!(again.out, format!("task id={task} state=cancelled\n"));
+            let whole = (Some(TaskState::Cancelled), 0, waits);
+            assert_eq!(waits_of(&run.data, task), whole, "round {nth}");
+        }
+    }
+    if !kept.is_empty() {
+        let deadline = Duration::from_millis(knob(WAIT_MS) as u64) + Duration::from_secs(3);
+        run.start(0);
+        std::thread::sleep(deadline.saturating_sub(parked.elapsed()));
+        let live = run.live.as_mut().expect("a running service");
+        assert!(rest(live, &run.data), "the root comes to rest");
+        run.stop(0);
+        for task in &kept {
+            let found = waits_of(&run.data, task);
+            println!("kept: case=ended-parked task_and_open_and_cancelled_waits={found:?}");
+            assert_eq!(found, (Some(TaskState::Cancelled), 0, 0), "a kept part");
+        }
+        let root = root_rows(&run.data);
+        let states = root.tasks.values().map(|row| format!("{:?}", row.0));
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for state in states {
+            *counts.entry(state).or_default() += 1;
+        }
+        println!(
+            "kept: case=ended-parked parts_kept={} tasks={counts:?}",
+            kept.len()
+        );
+    }
+    println!("run: case=ended-parked parts={parts}");
+    run.show();
+    let opened = stores::open_on(&run.data, tod::load::host_clock()).expect("the stores open");
+    let events = support::events(&opened.records);
+    let handled = |event: &&tod_core::records::Event| event.status == EventStatus::Handled;
+    let keys: BTreeSet<&str> = events
+        .iter()
+        .map(|event| event.delivery_id.key().as_str())
+        .collect();
+    assert_eq!(
+        (
+            events.len(),
+            events.iter().filter(handled).count(),
+            keys.len()
+        ),
+        (run.ids.len(), run.ids.len(), run.ids.len()),
+        "each arrival is one handled event"
+    );
+    drop(opened);
+    run.case.finish();
 }
