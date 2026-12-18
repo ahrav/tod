@@ -382,7 +382,7 @@ impl fmt::Debug for HookedDestination {
 }
 
 impl HookedDestination {
-    /// `read` accepts files up to this length in bytes.
+    /// `read`, `deliver` and `lookup` accept files up to this length in bytes.
     pub const BOUND: u64 = 1 << 20;
 
     /// The record starts empty whatever lines the file already holds, and `accepted` runs after each accepted
@@ -458,7 +458,7 @@ impl HookedDestination {
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let delivered = append_once(file, operation, &key, payload);
+        let delivered = bounded(file).and_then(|()| append_once(file, operation, &key, payload));
         let mut taken = None;
         if let Ok(Delivery::Appended(_)) = delivered {
             let mut record = self.record();
@@ -482,6 +482,12 @@ fn within(length: u64) -> Result<(), PortError> {
         return Err(PortError::new(PortErrorKind::Unavailable, detail));
     }
     Ok(())
+}
+
+fn bounded(file: &File) -> Result<(), PortError> {
+    let found = file.metadata();
+    let found = found.map_err(|error| failed(PortErrorKind::Unavailable, "length read", &error))?;
+    within(found.len())
 }
 
 /// What an appending `deliver` read under the record's lock: the record through its `Synced`, and whether it took
@@ -508,6 +514,7 @@ impl Destination for HookedDestination {
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         self.record().push(Call::Lookup(operation.id));
+        bounded(self.plain.handle().as_ref().ok_or_else(retired)?)?;
         self.plain.lookup(operation)
     }
 }

@@ -1024,6 +1024,56 @@ mod hooked {
         scratch.finish();
     }
 
+    #[test]
+    fn a_file_past_the_bound_answers_unavailable_to_both_calls_and_gains_no_byte() {
+        use PortErrorKind::Unavailable;
+        let scratch = Scratch::new("hooked-long");
+        let (hooked, runs) = counted(&scratch.file);
+        let (held, fresh) = (operation("held"), operation("fresh"));
+        let line_1 = hooked.deliver(&held, PAYLOADS[0]).expect("deliver answers");
+        let line = fs::metadata(&scratch.file)
+            .expect("the file's length")
+            .len();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&scratch.file)
+            .expect("open the case's file");
+        let empty_lines = usize::try_from(HookedDestination::BOUND - line).expect("a count");
+        file.write_all(&vec![b'\n'; empty_lines])
+            .expect("complete lines up to the bound");
+        assert_eq!(
+            hooked.lookup(&held),
+            Ok(Some(line_1.clone())),
+            "at the bound"
+        );
+        file.write_all(b"\n").expect("one byte past the bound");
+        let before = fs::read(&scratch.file).expect("read the case's file");
+        assert_eq!(before.len() as u64, HookedDestination::BOUND + 1);
+        for operation in [&held, &fresh] {
+            let sent = kind(hooked.deliver(operation, PAYLOADS[0]));
+            assert_eq!(sent, Err(Unavailable), "a deliver past the bound");
+            let looked = hooked.lookup(operation).map_err(|error| error.kind());
+            assert_eq!(looked, Err(Unavailable), "a lookup past the bound");
+            let read = hooked.read().map_err(|error| error.kind());
+            assert_eq!(read.err(), Some(Unavailable), "a read past the bound");
+        }
+        let after = fs::read(&scratch.file).expect("read the case's file");
+        assert!(after == before, "the file keeps its bytes");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            1,
+            "the held key's closure alone"
+        );
+        file.set_len(line).expect("cut the file to its one line");
+        assert_eq!(hooked.lookup(&held), Ok(Some(line_1)));
+        let (_, bytes) = hooked.read().expect("a read within the bound");
+        assert_eq!(bytes, &before[..bytes.len()]);
+        assert_eq!(bytes.len() as u64, line);
+        let line_2 = Receipt::new("line-2").expect("a receipt");
+        assert_eq!(hooked.deliver(&fresh, PAYLOADS[0]), Ok(line_2));
+        scratch.finish();
+    }
+
     /// `/proc/thread-self/comm` supports locking, exposes the thread name as one line, and reports a successful
     /// write before `sync_data` fails.
     #[cfg(target_os = "linux")]

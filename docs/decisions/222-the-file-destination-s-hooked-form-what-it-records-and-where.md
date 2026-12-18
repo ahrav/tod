@@ -35,6 +35,18 @@ than the bound, for a failed lock, read or release, and on a retired handle. `BO
 bound stands above two thousand times what a drill writes, and one read holds at most the bound and one byte in
 memory. The drill's snapshot takes the sink's lines from this read.
 
+The same bound holds the hooked form's `deliver` and `lookup`. A `deliver` reads the file's length through the
+descriptor under the exclusive lock, ahead of `append_once`, and a `lookup` reads it ahead of the plain form's
+`lookup`; where the length stands above `BOUND` the call answers `Unavailable`, appends nothing and leaves its
+entry in the record. A `lookup` reads the length before the plain form takes its shared lock, so its read holds
+at most the bound and the lines that writers append between the two. The bound holds the holder child as well,
+which opens a sink it did not make. The plain form's `deliver`, `lookup` and `find` keep their bytes, so the
+service's sink reads its whole file as before. The case
+`hooked::a_file_past_the_bound_answers_unavailable_to_both_calls_and_gains_no_byte` fills a file of one held line
+with complete empty lines up to the bound, where a lookup answers, adds one byte, reads `Unavailable` from
+`deliver`, `lookup` and `read` for the held key and a fresh one with the file's bytes unchanged, and reads both
+calls answer again once the file is cut back to its line.
+
 Where its closure runs: after a `deliver` appended its key's line and the sync returned, the wrapper records
 `Synced`, copies the record and takes the armed flag in one hold of the record's mutex, under the handle's mutex.
 It then releases the file's exclusive lock and the handle's mutex and calls the closure once, with the operation,
