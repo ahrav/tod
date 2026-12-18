@@ -36,7 +36,8 @@
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
 //! `rewrite`, it stops ahead of its next `pwrite` to a log. With `byte`, it stops ahead of its next `pread`
-//! of one byte from a log, the read by which a store's open tells a log that holds bytes. The stopped
+//! of one byte from a log, the read by which a store's open tells a log that holds bytes. With `touch`, it
+//! stops ahead of its next `pwrite` to a log or its next `fsync` or `fdatasync` of a log. The stopped
 //! thread removes `hold.arm`, writes
 //! `hold.reached` and goes on once `hold.release` stands.
 //!
@@ -511,6 +512,7 @@ fn event(fd: c_int, kind: &str, at: i64, count: u64) -> bool {
 }
 
 fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_int {
+    gate(fd, "touch");
     cut_behind_log_writes(fd, kind, None);
     let _ = event(fd, kind, 0, 0);
     let tracked = track(|config| {
@@ -628,10 +630,9 @@ fn gate(fd: c_int, kind: &str) {
             let name = descriptor_name(fd);
             name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
         };
-        // `read` stops at any tracked file, `rewrite` and `byte` at a log, and `copy` at a main file.
         let fits = || match kind {
             "read" => true,
-            "rewrite" | "byte" => descriptor_name(fd).ends_with("-wal"),
+            "rewrite" | "byte" | "touch" => descriptor_name(fd).ends_with("-wal"),
             _ => !log(),
         };
         if armed
@@ -954,6 +955,7 @@ pub unsafe extern "C" fn pwrite(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
+    gate(fd, "touch");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
@@ -983,6 +985,7 @@ pub unsafe extern "C" fn pwrite64(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
+    gate(fd, "touch");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
