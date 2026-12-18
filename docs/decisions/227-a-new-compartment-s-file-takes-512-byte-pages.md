@@ -111,9 +111,10 @@ case `the_count_is_1_024_000_bytes_of_the_files_pages_rounded_down` reads the co
 each of the engine's eight page sizes, from 2,000 at 512 bytes to 15 at 65,536, and that a log of that count is
 longer than the byte gate.
 
-By the lead's two rulings on the base that moved under this ticket, six landed cases that read figures of 1,024-byte
-pages rewrite their compartment's file at 1,024-byte pages through a plain connection before their first open, in a
-commit of their own, with every assertion kept; the helper `repaged` reads the page size and the log's mode back.
+By the lead's rulings on the base that moved under this ticket and on the review's first round, seven landed cases
+that read figures of 1,024-byte pages rewrite their compartment's file at 1,024-byte pages through a plain connection
+before their first open, in commits of their own, with every assertion kept; the helper `repaged` reads the page
+size and the log's mode back.
 Four are red as landed: on the tree with the page size at 512 and nothing else changed,
 `a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte` and
 `a_read_within_less_than_the_payload_loads_no_payload_in_the_engine` (a payload of 500 bytes lies on its row's page
@@ -127,7 +128,12 @@ fall: `a_pass_that_a_reader_holds_back_marks_no_frame`, whose assertion `full ==
 1,000 as its file's count, and `a_failed_pass_is_the_answer_of_the_put_that_ran_it`, whose put of 600 KiB runs no
 pass at 1,000 frames of 1,024-byte pages and leaves 1,212 frames, under 2,000, at 512. Each of the two reads its page
 size as 1,024 on the handle's connection, and the case of the held-back pass reads that the store's last close left
-no log ahead of the rewrite and again behind it. By the same rulings the two cases of the read within a bound each
+no log ahead of the rewrite and again behind it. The seventh,
+`a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound`, passed at 512-byte pages with the
+chunk clear of admission taken out: past 160 pages of 512 bytes its chunks round the file to 131,072 bytes, inside
+the small bound. At 1,024-byte pages the second rounding reaches 262,144 bytes, past the bound, so the case fails
+without the clear, as its figures assume; it rewrites its file behind the first handle's drop and ahead of the first
+chunked `adopt`. By the same rulings the two cases of the read within a bound each
 gain a row on a file the store builds at 512-byte pages: a payload of 400 bytes that lies on its row's page, and the
 payload of 2,000 bytes on overflow pages with one of 400 bytes beside it, each read within less than its length with
 the landed assertion on what the engine loads. The two kill cases, `a_kill_leaves_a_payload_whole_or_absent` and
