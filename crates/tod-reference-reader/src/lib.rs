@@ -103,8 +103,6 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// `within` waits for a read result and counts time elapsed since `self.begun` toward `deadline`. A result,
-    /// including a fault, makes this and later calls return `true`.
     #[must_use]
     pub fn within(&self, deadline: Duration) -> bool {
         let left = deadline.saturating_sub(self.begun.elapsed());
