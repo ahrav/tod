@@ -7661,5 +7661,90 @@ mod acceptance {
                 "no commit puts the wait"
             );
         }
+
+        #[test]
+        fn repeat_judges_read_authority_on_one_state_of_the_chain() {
+            let seed = tod_seed();
+            let name = "repeat_judges_read_authority_on_one_state_of_the_chain";
+            let input = tool_input(&mut Stream::new(seed, name));
+            let denied = || PassKind::Ended(EndCause::NotStarted);
+            let legs = [
+                ("a move between two granting parents", PassKind::Started, 2),
+                ("a grant removed for good", denied(), 1),
+                ("the reverse mix", denied(), 2),
+            ];
+            for (leg, did, probes) in legs {
+                let mut world = World::new();
+                let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+                world.sandbox = Some(probed.clone());
+                let stored = dead_call(&world, &input, None);
+                let (task, job) = (stored.task, stored.job);
+                let rig = &world.rig;
+                let child = rig.scope;
+                let [old, new] = [(); 2].map(|()| ScopeId::mint(rig.at(), rig.draw()).unwrap());
+                let scope = |id, parent, grants: bool| {
+                    let reads = if grants { vec![child] } else { vec![] };
+                    Record::Scope(rig.scope_record(id, parent, &reads))
+                };
+                let reverse = leg == "the reverse mix";
+                rig.put(scope(old, None, true));
+                rig.put(scope(new, None, !reverse));
+                rig.put(scope(child, Some(old), true));
+                let mut fresh = world.plain(64);
+                fresh.play_with(reader(vec![]));
+                assert_eq!(fresh.did(), PassKind::Claimed, "{leg}");
+                let first = reverse.then(|| peer_put(rig, scope(old, None, false)));
+                let rows = match leg {
+                    "a grant removed for good" => vec![scope(old, None, false)],
+                    _ => vec![scope(child, Some(new), true), scope(old, None, reverse)],
+                };
+                let peer = rig.worker_store();
+                let seen = Arc::new(Mutex::new(Vec::new()));
+                let (at_edit, reads) = (seen.clone(), fresh.store.clone());
+                let edit = move || {
+                    *locked(&at_edit) = reads.gets();
+                    let commit = rows.into_iter().fold(Transaction::new(), |commit, row| {
+                        let stored = peer.get(&row.key()).unwrap().expect("a stored scope");
+                        let version = stored.version();
+                        let expect = tod_core::ports::record_store::Expect::Version(version);
+                        commit.put(row, expect)
+                    });
+                    assert_eq!(peer.commit(commit), Ok(()));
+                };
+                let store = fresh.store.clone();
+                probed.arm(job, move || {
+                    if let Some(first) = first {
+                        first();
+                    }
+                    store.before_get(Key::Scope(old), edit);
+                });
+                assert_eq!(
+                    fresh.did(),
+                    did,
+                    "{leg}: rows of two committed states answer no denial, and a chain that reads \
+                     one state without the grant answers one"
+                );
+                let gets = locked(&seen).clone();
+                assert_eq!(
+                    gets.rchunks(3).next(),
+                    Some(&[Key::Task(task), Key::Scope(child), Key::Scope(old)][..]),
+                    "{leg}: the edit committed inside the repeat's reads of the chain, behind the \
+                     child's row and ahead of the old parent's"
+                );
+                assert_eq!(
+                    probed.probes(),
+                    vec![(ResourceHandle::Job(job), Presence::Gone); probes],
+                    "{leg}: a denial ends the wake at the first read of the jobs, and a quiet end \
+                     of the repeat lets the wake read them again"
+                );
+                assert!(
+                    fresh.puts.withins().is_empty() && fresh.puts.gets().is_empty(),
+                    "{leg}: no read of the command"
+                );
+                assert!(probed.sent().is_empty(), "{leg}: no submit");
+                assert_eq!(world.submitted().len(), 1, "{leg}");
+                assert_eq!(world.rig.wait(job).state, WaitState::Open, "{leg}");
+            }
+        }
     }
 }
