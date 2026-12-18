@@ -19,12 +19,14 @@ lease's task in the waking pass, the parked task whose row the walk read), stand
 holds a deadline after its creation. A wait whose deadline lies at or before its creation gets no submit and no
 cancel and is left to the settlement of due waits, since the walk runs even in a take-in whose due page failed.
 The probe itself is made only for a call whose note stands in its wait's compartment, as the checkpoint's reader
-`probed_wait_stands` requires, and `jobs` probes a row of its page only where it is an `Open` wait of the task it
-reads. The rule reads `Compute::held` of the wait's task and looks for the instance whose
+`probed_wait_stands` requires, and `jobs` answers `Unavailable` for a page row that is no `Open` wait of the
+task it reads, so the wake ends ahead of any probe of that row. The rule reads `Compute::held` of the wait's task and looks for the instance whose
 limit equals the wait's deadline, which is the limit of the call's own instance, since `run_tool` stores that limit
 as the deadline. Among several instances of that limit it takes the greatest handle, as `run_tool`'s own choice of
-an instance does, so the repeat names the call's instance wherever no instance of that limit with a greater handle
-was provisioned behind the call.
+an instance does, so the repeat names the call's instance while that instance is still held and is the greatest
+handle of its limit. The deadline selects a candidate and identifies no instance: where the call's instance was
+lost beside a sibling of the same limit, the repeat names the sibling, and an id the sandbox never accepted starts
+its job there.
 
 | What the rule finds | What it does |
 |---|---|
@@ -55,15 +57,17 @@ was provisioned behind the call.
   instances, so an instance of the wait's limit that is provisioned for the task behind that read can take another
   worker's repeat ahead of the cancel's commit (limit 6).
 - The search for a stored completion is the one the due walk makes ahead of a timeout: the wait's stored pending
-  events, read to their end through the kernel's search `completion_of`. A completion that the search finds holds
-  the cancel. The search and the cancel's commit are two operations, so a result stored between them does not
-  hold it (limit 8). A failed read of the instances is never read as no instance, and it cancels nothing.
+  events, read to their end through the kernel's search `completion_of` within the one pass, where the due walk
+  resumes its search across passes; a correlation bucket of many pages costs its pages in that pass. A completion
+  that the search finds holds the cancel. The search and the cancel's commit are separate operations, so a result
+  stored from the search's first read to the cancel's commit does not hold it (limit 8). A failed read of the instances is never read as no instance, and it cancels nothing.
 - A cancelled wait is `Cancelled`, the state a run already reads behind a refused first submit. A run may make the
   call again as a new call with a new id, which finds or provisions an instance as every call does.
 
-**In the waking pass.** Behind its read of the task's jobs, where a report reads `Gone`, the waking pass calls the
-crate-private `Kernel::serve_gone` under its lease and then reads the jobs again, so the run's checkpoint holds the
-probes behind the repeat. With no `Gone` report the pass makes no added call.
+**In the waking pass.** Behind its read of the task's jobs the waking pass calls the crate-private
+`Kernel::serve_gone` with the task row of its wake context; where a report reads `Gone`, `serve_gone` serves the
+calls under the lease and the pass reads the jobs again, so the run's checkpoint holds the probes behind the repeat.
+With no `Gone` report `serve_gone` returns at once and the pass makes no added port call.
 
 - For each `Gone` report `serve_gone` loads the wait and goes on only where it reads `Open` and stands as the rule
   asks, then applies the rule. Its cancel is `run_tool`'s own `cancel_call`, which judges the lease as `renew` does
@@ -92,8 +96,10 @@ another caller of `Compute::provision` gave a later limit, is eligible for the f
 sandbox term of its deadline. Eligibility is no promise of a visit ahead of the deadline: a take-in settles its due
 waits ahead of the walk, and the walk reads one page a take-in, so one worker can time such a call out inside that
 window before its walk reaches the call's page. Such a call then gets the timeout's answer, as before this change. A call made behind the first page on a new instance has its deadline past the bound and waits
-for the next walk. A call made meanwhile on an instance whose limit lies inside the bound joins the walk where its
-deadline sorts behind the cursor, so a walk ends once fewer than a page of such calls arrive between two take-ins.
+for the next walk. Any open wait whose deadline lies inside the bound and sorts behind the cursor joins the walk, a call made
+meanwhile on a held instance and a wait a run registers alike, so a walk ends only once fewer than a page of such
+waits arrive between two take-ins or once the store's clock passes the bound; a call the walk has passed meanwhile
+can reach its timeout before the next walk.
 The worker keeps the walk's cursor, its bound and the clock reading of the page that ended the last walk; a new
 worker starts its first walk in its first take-in. A page shorter than the page limit ends a walk, and the next walk
 starts once one period has passed since that page's clock reading.
@@ -117,9 +123,10 @@ starts once one period has passed since that page's clock reading.
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
   with no fence that puts the wait `Cancelled` under the version read and the task `Pending` under the version
   read, as a completion and a timeout put a parked task. It is made only where, in each of its plans, the wait still
-  reads `Open` under the parked task whose row the walk read and that task's row still reads `Waiting` and well
-  formed; a task that
-  woke meanwhile and a wait moved to another task end it with no commit, and a row that moved makes it plan again.
+  reads equal to the wait the rule judged (its owner, compartment, deadline and state alike) and that task's row
+  still reads `Waiting` and well formed; a task that woke meanwhile and a wait that moved end it with no commit, and
+  a task row that moved makes it plan again. The waking pass's cancel is `cancel_call`, whose bytes stand: it judges
+  the wait's task and state again and the lease, and no other field of the wait.
 - A call whose serve fails (a read of its rows, of the instances, of the command, of the clock or of the stored
   completions, or the cancel's commit) is passed: the error is dropped, the cursor moves behind its row, and the
   walk goes on, as the due walk goes on behind a failed settle. The next walk meets the call again. A failed read
@@ -162,7 +169,10 @@ with no job in the states of limits 1, 2, 4 and 5 below.
 - `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md`: "A report's presence is one probe's answer
   and settles no wait: a call whose wait is `Open` is not made again, whatever its probe reads". A run makes no
   such call again, as before. The kernel submits it again under its own id where its probe reads `Gone`, and
-  cancels its wait where the task holds no instance of the wait's limit and no stored completion stands pending.
+  cancels its wait where the task holds no instance of the wait's limit and the search finds no pending completion.
+  The same entry's "It pages the task's `Open` waits to the end and reports, for each at whose derived tool-call id a
+  note stands": `jobs` now reports a note in its wait's compartment alone and answers `Unavailable` for a page row
+  that is no `Open` wait of its task.
 - `81-a-refused-or-unavailable-submit-is-a-second-writer-of-cancel.md`: "Probes settle no wait: a call whose wait
   is `Open` is not made again, whatever the probe of its job reads", narrowed as the sentence above; and that
   entry's account of who calls the cancel and of its fence, "For an `Open` wait of the lease's task the cancel
@@ -219,7 +229,8 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    has ended at its limit and that `held` no longer lists is a lost instance to the rule: its call's wait is
    cancelled where a walk or a waking pass meets it ahead of the due walk's timeout, so a wait at or past its
    deadline ends `Cancelled` or `TimedOut` by which pass comes first.
-6. Each worker walks on its own count of store time, so two workers probe each parked call twice in a period. Two
+6. Each worker walks on its own count of store time, so two workers each probe a parked call once in each of their
+   walks. Two
    walks that meet at one call submit twice, and the second submit answers `Duplicate`; two cancels of one wait
    commit once. The read of the instances is a snapshot: a cancel judged on one worker's read can commit beside one
    repeat that a second worker submitted, behind that read and ahead of the cancel's commit, to a replacement
@@ -233,15 +244,15 @@ with no job in the states of limits 1, 2, 4 and 5 below.
    that stands in the source behind a backlog, does not hold it: its wait is cancelled, the result then ends
    `Handled` with no row changed, and the run makes the call a second time. This needs the call's instance to be
    lost while the result is still under way to the store. The same holds for a result that another worker stores
-   between the rule's search and its cancel's commit.
+   from the rule's search's first read to its cancel's commit.
 9. Over adapters that lose every job and instance at a restart, as the workspace's in-memory ones do, the restarted
-   host's first walk cancels one lost call of each parked task, one page of open waits a take-in, and stores the
-   task `Pending`; the task's other open calls, and the calls of each task that was running, are cancelled at its
+   host's first walk cancels one lost call of each parked task that it reaches ahead of the call's timeout, one page
+   of open waits a take-in, and stores the task `Pending`; the task's other open calls, and the calls of each task that was running, are cancelled at its
    next wake. The run reads the cancel; what it loses is the work of the job that was running.
 10. Every worker that takes in over one store must reach the same sandbox and compute authority. A worker whose
     adapters are another backend, as a second process over the workspace's in-memory adapters is, reads every
-    other worker's parked call as gone with no instance and cancels its wait, one call a parked task at its first
-    take-in and in each period; in its waking pass it does the same for a task it took over. Before this change
+    other worker's parked call as gone with no instance and cancels its wait, one call a parked task in each of its
+    walks, the first starting at its first take-in; in its waking pass it does the same for a task it took over. Before this change
     such a worker read the
     probes and acted on none. The first deployment runs one serving process for a store, and no code of this
     change guards the condition.
