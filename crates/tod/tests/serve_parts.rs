@@ -1,3 +1,6 @@
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -619,10 +622,12 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] = [(
-        "src/main.rs",
-        "load::run(name, &load::parent(std::env::var_os(\"TMPDIR\")))",
-    )];
+    const READS: [(&str, &str); 1] =
+        [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
+
+    fn two_arms(text: &str) -> bool {
+        crate::parent_arms::two_arms(&outside_tests(text))
+    }
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
     /// matches, and the count of each entry's matches in its file.
@@ -670,6 +675,38 @@ mod sv_02_args_refused_line {
         assert_eq!(counts, [1], "each read of the list stands once in its file");
         let read = READS[0].1;
         let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        let main = found.iter().find(|(path, _)| *path == at("src/main.rs"));
+        let main = &main.expect("src/main.rs is read").1;
+        assert!(
+            two_arms(main),
+            "parent() serves the load and drill arms alone"
+        );
+        let third = format!("{main}\nfn other() {{\n    let _ = status(&parent());\n}}\n");
+        assert!(!two_arms(&third), "a third caller of parent() is refused");
+        let swapped = main.replace("drill::world::run(", "operator::run(");
+        crate::parent_arms::check_relocations(main, two_arms);
+        assert!(
+            !two_arms(&swapped),
+            "a caller outside the drill arm is refused"
+        );
+        let reflowed = main.replace(
+            "&parent(), Recovery",
+            "&parent(),\n                Recovery",
+        );
+        assert!(
+            two_arms(&reflowed),
+            "a reflowed call still stands in its arm"
+        );
+        let entry = "fn main() -> ExitCode {";
+        let refused = [
+            main.replace(entry, &format!("{entry}\n    let early = parent();")),
+            format!("{main}\nfn other() {{\n    let _ = parent;\n}}\n"),
+            main.replace("&parent());", "&parent()).max(parent());"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, main);
+            assert!(!two_arms(planted), "{planted}");
+        }
         let planted = [
             (
                 at("src/main.rs"),

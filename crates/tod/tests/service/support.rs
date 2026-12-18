@@ -6,7 +6,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,11 +15,9 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::Tls;
-use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
-use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
@@ -38,23 +35,11 @@ use tod_core::records::{
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::SqliteStore;
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::pki_types::CertificateDer;
-
-pub const LINE: [&str; 10] = [
-    "--mode",
-    "shadow",
-    "--bind",
-    "127.0.0.1",
-    "--port",
-    "0",
-    "--destination",
-    "private",
-    "--region",
-    "test-1",
-];
+#[path = "case.rs"]
+mod case;
+pub use case::*;
 
 pub const START: u64 = 1_750_000_000_000;
 
@@ -66,76 +51,6 @@ pub fn words(line: &[&str]) -> Vec<OsString> {
 
 pub fn line() -> Vec<OsString> {
     words(&LINE)
-}
-
-pub struct Case {
-    dir: PathBuf,
-    made: (u64, u64),
-}
-
-impl Case {
-    pub fn new(name: &str) -> Self {
-        let root =
-            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
-        let scratch = stores::Scratch::new(&root, name).expect("a new case directory");
-        let dir = scratch.path().to_path_buf();
-        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
-        Self {
-            dir,
-            made: (made.dev(), made.ino()),
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir).expect("the case root resolves")
-    }
-
-    pub fn finish(self) {
-        self.unreplaced();
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
-    }
-
-    pub fn finish_empty(self, child: &str) {
-        self.unreplaced();
-        let inner = self.dir.join(child);
-        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
-        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
-    }
-
-    fn unreplaced(&self) {
-        let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
-        assert!(
-            found.is_dir() && (found.dev(), found.ino()) == self.made,
-            "{} is another directory than the one the case made",
-            self.dir.display()
-        );
-    }
-}
-
-#[derive(Clone)]
-pub struct StoreClock(Arc<AtomicU64>);
-
-impl StoreClock {
-    pub fn at(millis: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(millis)))
-    }
-
-    pub fn host(&self) -> HostClock {
-        let reading = Arc::clone(&self.0);
-        Arc::new(move || Timestamp::from_millis(reading.load(Ordering::SeqCst)))
-    }
-
-    pub fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    pub fn advance(&self, millis: u64) {
-        self.0.fetch_add(millis, Ordering::SeqCst);
-    }
 }
 
 pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
@@ -197,14 +112,6 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         wait,
         stops,
         fns: fns(),
-    }
-}
-
-pub fn fns() -> HostFns {
-    HostFns {
-        file_system: |_| Some(XFS.to_owned()),
-        umask: || Some(0o022),
-        sync: fs::File::sync_all,
     }
 }
 
@@ -407,23 +314,6 @@ pub fn status(layout: &Layout) -> (String, serde_json::Value) {
     (status, file["reason"].clone())
 }
 
-pub fn inode(path: &Path) -> u64 {
-    fs::symlink_metadata(path).expect("the name reads").ino()
-}
-
-pub fn listing(dir: &Path) -> Vec<(String, u64)> {
-    let mut names: Vec<(String, u64)> = fs::read_dir(dir)
-        .expect("a listing")
-        .map(|entry| {
-            let entry = entry.expect("an entry");
-            let name = entry.file_name().into_string().expect("a UTF-8 name");
-            (name, inode(&entry.path()))
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 pub fn source() -> SourceId {
     SourceId::new("intake").expect("the source's name")
 }
@@ -450,16 +340,6 @@ pub fn pause(layout: &Layout, clock: &StoreClock) {
 
 pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
-}
-
-pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    wired_at(case.root(), clock)
-}
-
-pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
-    let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), tls(), fns());
-    wired.expect("the root wires")
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -1005,59 +885,6 @@ pub fn idle(stepped: &Stepped) -> bool {
             }
         },
     }
-}
-
-/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
-/// signs it, and `authority` is the root that signs the intermediate.
-pub struct Keys {
-    pub key_pem: String,
-    pub chain_pem: String,
-    pub authority: CertificateDer<'static>,
-}
-
-impl Keys {
-    pub fn tls(&self) -> Tls {
-        Tls {
-            key_pem: self.key_pem.clone(),
-            chain_pem: self.chain_pem.clone(),
-        }
-    }
-
-    /// `text` adds a newline after each PEM to form the empty-line delimiters for `read_tls`.
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n", self.key_pem, self.chain_pem)
-    }
-}
-
-pub fn keys() -> Keys {
-    let authority = |name: &str| {
-        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        (params, KeyPair::generate().expect("a key"))
-    };
-    let (root, root_key) = authority("case root");
-    let root_cert = root.self_signed(&root_key).expect("the root");
-    let (middle, middle_key) = authority("case intermediate");
-    let middle_cert = middle
-        .signed_by(&middle_key, &Issuer::new(root, root_key))
-        .expect("the intermediate");
-    let leaf_key = KeyPair::generate().expect("a key");
-    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
-    let leaf = leaf
-        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
-        .expect("the leaf");
-    Keys {
-        key_pem: leaf_key.serialize_pem(),
-        chain_pem: leaf.pem() + &middle_cert.pem(),
-        authority: root_cert.der().clone(),
-    }
-}
-
-pub fn tls() -> Tls {
-    keys().tls()
 }
 
 /// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.

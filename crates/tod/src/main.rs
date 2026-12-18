@@ -1,9 +1,10 @@
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use tod::cli::{self, Line};
+use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
 use tod::stores::{self, Lock, Stores, Unlocked};
@@ -17,6 +18,10 @@ use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::Timestamp;
 
+fn parent() -> PathBuf {
+    load::parent(std::env::var_os("TMPDIR"))
+}
+
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
     let exit = match cli::line(std::env::args_os().skip(1)) {
@@ -25,11 +30,27 @@ fn main() -> ExitCode {
             Exit::Usage
         }
         Ok(Line::Load(name)) => {
-            let line = load::run(name, &load::parent(std::env::var_os("TMPDIR")));
+            let line = load::run(name, &parent());
             match writeln!(out, "{line}").and_then(|()| out.flush()) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {
                     let _ = writeln!(err, "tod load: standard output failed");
+                    Exit::Failed
+                }
+            }
+        }
+        Ok(Line::Drill(name)) => {
+            match drill::world::run(
+                name,
+                drill::seed(),
+                &parent(),
+                Recovery::Played,
+                &mut out,
+                &mut err,
+            ) {
+                Ok(()) => Exit::Ran,
+                Err(_) => {
+                    let _ = writeln!(err, "tod drill: standard output failed");
                     Exit::Failed
                 }
             }
