@@ -426,24 +426,37 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
             "blob number {number} of many in one compartment gives the hash of its bytes"
         );
     }
-    for (number, blob) in many.iter().enumerate() {
+    for (number, blob) in many.into_iter().enumerate() {
         assert_eq!(
-            get(home, &ContentHash::of(blob)),
-            Some(blob.clone()),
+            get(home, &ContentHash::of(&blob)),
+            Some(blob),
             "blob number {number} of many in one compartment reads back"
         );
     }
+    for (key, blob) in [(&hash, &bytes), (&long_hash, &long)] {
+        assert_eq!(
+            get(home, key).map(|read| (read.len(), read == *blob)),
+            Some((blob.len(), true)),
+            "an earlier blob reads back whole behind the numbered blobs"
+        );
+    }
+    let home_bits = u128::from_be_bytes(home.scope().to_bytes());
     let later = CompartmentId::of(
-        ScopeId::mint(Timestamp::from_millis(1), (u128::from(run) << 16) | 1)
+        ScopeId::mint(Timestamp::from_millis(1), home_bits)
             .expect("time 1 lies inside the id range"),
     );
-    for key in [&hash, &empty, &long_hash] {
+    for key in [&hash, &empty] {
         assert_eq!(
             get(later, key),
             None,
             "a compartment that differs from another in its time bits alone holds none of its blobs"
         );
     }
+    assert_eq!(
+        get(later, &long_hash).map(|read| read.len()),
+        None,
+        "a compartment that differs from another in its time bits alone holds none of its blobs"
+    );
 }
 
 #[cfg(test)]
