@@ -1141,18 +1141,29 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             .stdout(std::process::Stdio::null());
         command
     };
+    let mut leased = false;
     if !alone {
+        let before = ends(&wal);
         let ended = tod("pause")
             .env("SYNCFAULT_CUT_LOG_WRITES", "2")
             .env("SYNCFAULT_CUT_LOG", "store.db-wal")
             .status()
             .expect("start the command");
-        assert!(ended.success(), "the command ends at its cut");
-        let (left, left_chain, last_commit) = ends(&wal);
-        assert!(
-            left == 1 && left_chain == 1 && last_commit == 0,
-            "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
-        );
+        leased = ended.code() == Some(3);
+        if leased {
+            assert_eq!(
+                ends(&wal),
+                before,
+                "a command that the root's lock refuses writes no frame"
+            );
+        } else {
+            assert!(ended.success(), "the command ends at its cut");
+            let (left, left_chain, last_commit) = ends(&wal);
+            assert!(
+                left == 1 && left_chain == 1 && last_commit == 0,
+                "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
+            );
+        }
     }
 
     if opener == Opener::Blob {
@@ -1167,6 +1178,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         let whole = match opener {
             Opener::Alone => cached > 2 && commit == cached,
             Opener::Blob => data.join("blobs").join(&failed).exists(),
+            _ if leased => cached > 2 && commit == cached,
             _ => cached == 2 && commit == 2,
         };
         assert!(
