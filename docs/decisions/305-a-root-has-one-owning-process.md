@@ -151,9 +151,11 @@ the operator keeps each store directory a plain child of its own data directory.
 second name of an engine's main file in another root, shares that file under a second lease as well; the set-up
 refuses a main file with a second name, the four commands open the stores as before, and the operator keeps each
 engine file a plain file of its own store directory. Any process that can search the path to a directory and open
-it for reading can hold its lock. A `var/tod` whose bits give read to a group or to others lets another
-account hold the service's lock, and each start then ends at status 1 with the held line; a command's `<root>`
-that a group or others can read is held so too, and each command there ends at status 3.
+it for reading can hold its lock. A `var/tod` whose bits give read to a group or to others is refused since issue
+304 by `Layout::make`, which the wiring runs ahead of its attempt at the service's lock
+(`304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`): each start there ends at status 1 with no
+line and no write of the health file. A command's `<root>` that a group or others can read lets another account
+hold its lock, and each command there ends at status 3.
 
 **Why the directory, why there, and why two locks.** The lease stands on the data directory itself and on no file of
 its own. A lock file would be one more name that a command creates in every root it is given, `status` among them,
@@ -229,6 +231,12 @@ every landed entry keep their bytes.
   it checks and opens the stores. A start refused at either lock returns before that sync.
 - `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`, "then on a root with no `data` the file
   system of `var/tod`": behind `Layout::make` the set-up reads the kind of `data`, so a directory takes the lease
-  there and a missing name goes on to the file system of `var/tod`. The sync of `var/tod` "ahead of every check
-  and every open of the data directory on every start" stands behind one open of that directory, the lease's, which
-  `set_up` takes on `data` or `build` on its staging directory, and ahead of every other.
+  there and a missing name goes on to the file system of `var/tod`. Its sentence on the sync reads: "The set-up's
+  three syncs of its own run through `HostFns::sync`, whose host form is `File::sync_all`: the sink's file and then
+  the staging directory, behind the sink's making and ahead of the stop point that follows it, so ahead of the
+  rename, each of which ends a failed start with `sink`; and `var/tod` at the head of the open, behind the rename
+  on a first start and ahead of every check and every open of the data directory on every start, which ends a
+  failed start with `stores`." This entry narrows the part on `var/tod` to a start that reaches `open`. There the
+  read of the kind of the name `data` and the lease come first, the lease by an open of `data` or, on a first
+  start, of the staging directory that the rename carries to `data`; then the sync of `var/tod`; then the checks of
+  the reopen and the adapters' opens. A `data` that stands and is no directory is refused ahead of the sync.
