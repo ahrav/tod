@@ -909,6 +909,9 @@ fn child() {
     let Some(role) = kill::role() else {
         return;
     };
+    if let Some(spec) = role.strip_prefix(FRESH) {
+        return fresh_full_child(spec);
+    }
     if let Some(spec) = role.strip_prefix(FULL) {
         return full_child(spec);
     }
@@ -2424,5 +2427,65 @@ fn eight_set_ups_that_a_descriptor_limit_fails_strand_a_fresh_root_until_the_lef
     ];
     for held in holds {
         assert!(served.contains(&held), "{held}: {served}");
+    }
+}
+
+const FRESH: &str = "fresh ";
+
+fn fresh_full_child(spec: &str) {
+    let [free, starts] = numbers(spec);
+    let root = kill::dir();
+    let (clock, keys) = (StoreClock::at(START), support::keys());
+    let layout = Layout::new(&root).expect("the root resolves");
+    let fill = root.join("fill");
+    fill_volume_but(&fill, free);
+    for start in 0..starts {
+        let ended = restarted(&root, &clock, &keys, 1);
+        kill::report(&format!(
+            "start {start} on the full volume: {ended:?}; health {}; {}; free pages {}",
+            health_line(&layout),
+            left(&layout),
+            free_pages(&root)
+        ));
+    }
+    std::fs::remove_file(&fill).expect("the fill file is removed");
+    let freed = restarted(&root, &clock, &keys, STARTS);
+    let opened = freed.iter().any(|start| start.starts_with("status 0;"));
+    kill::report(&format!(
+        "freed: new starts {freed:?}; health {}; {}",
+        health_line(&layout),
+        left(&layout)
+    ));
+    if !opened {
+        let removed = remove_leftovers(&layout);
+        let again = restarted(&root, &clock, &keys, STARTS);
+        kill::report(&format!(
+            "mended: {removed} leftovers removed; new starts {again:?}; health {}; {}",
+            health_line(&layout),
+            left(&layout)
+        ));
+    }
+    let sent = produce(&layout, "a", 8, 2, 0);
+    let served = restarted(&root, &clock, &keys, 1);
+    kill::report(&format!(
+        "served: new starts {served:?}; at the end: {}",
+        seen(&layout, &clock, &sent)
+    ));
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_TAKEN_FRESH_FULL holds the first, the last and the step of the count of \
+            free pages on a tmpfs volume, and the count of starts on a fresh root of that volume; it needs a \
+            mount namespace of the case's own"]
+fn a_sweep_of_free_pages_on_a_fresh_root() {
+    let spec = std::env::var("TOD_TAKEN_FRESH_FULL").expect("TOD_TAKEN_FRESH_FULL is set");
+    let [first, last, step, starts] = numbers(&spec);
+    assert!(namespaces(), "{NAMESPACE}");
+    for free in (first..=last).step_by(step) {
+        let case = Case::new("serve-taken-fresh-full");
+        for line in on_a_volume(&case, "vol", &format!("{FRESH}{free} {starts}")) {
+            eprintln!("taken: fresh: free {free}: {line}");
+        }
+        case.finish();
     }
 }
