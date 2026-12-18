@@ -597,3 +597,13 @@ fn two_scopes_at_one_version_each_take_a_note_of_their_own() {
         assert!(texts.iter().any(|text| states(text, figures)), "{texts:?}");
     }
 }
+
+#[test]
+fn status_lists_no_alert_for_a_store_that_holds_the_note() {
+    let world = world(Refusal::None, at());
+    world.answered_whole(0);
+    assert_eq!(world.notes().len(), 1);
+    let status = world.kernel.status().expect("the status read");
+    println!("{:?}", status.alerts);
+    assert!(status.alerts.is_empty());
+}
