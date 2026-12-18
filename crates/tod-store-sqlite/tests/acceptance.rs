@@ -3,6 +3,8 @@ mod engine_mutex;
 #[path = "acceptance/harness.rs"]
 mod harness;
 mod level_1;
+#[path = "acceptance/other_owner.rs"]
+mod other_owner;
 #[path = "acceptance/quarantine.rs"]
 mod quarantine;
 #[path = "acceptance/raise.rs"]
@@ -455,6 +457,13 @@ mod acceptance {
             #[test]
             fn kills_the_writer() {
                 crate::recovered::case();
+            }
+        }
+
+        mod open_admits_a_standing_file_by_its_owner {
+            #[test]
+            fn refuses_another_owner() {
+                crate::other_owner::case();
             }
         }
     }
