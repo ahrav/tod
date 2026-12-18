@@ -446,3 +446,89 @@ fn blob_store_reads_every_payload_behind_a_refused_batch_that_spilled() {
 fn blob_store_reads_every_payload_where_the_device_holds_a_refused_batchs_frames() {
     reads_every_put(&behind_a_turned_back_batch(true, true));
 }
+
+/// A holder puts once and stands. A second process puts a batch through a handle of its own and ends inside
+/// the batch, behind 744 frames that the batch spilled. The holder's next put syncs the log's header, which
+/// writes those frames out, and its commit meets the failed sync.
+fn behind_a_batch_that_a_kill_ended(evict: bool) -> String {
+    let case = Case::new();
+    let started = case.puts("blobs", "30").status().expect("start the set-up");
+    assert!(started.success(), "the set-up start puts 30 times");
+    let (step, gate) = (case.dir.join("step"), case.dir.join("holder"));
+    fs::write(&step, "ahead").expect("write the holder's step");
+    let mut holder = case.puts("blobs", "4");
+    let mut holder = holder
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL_FILE", ".db-wal")
+        .env("PASS_WAIT", &gate)
+        .spawn()
+        .expect("start the holder");
+    wait_for(&case.dir.join("holder.reached"), "the holder puts once");
+    let mut batch = case.under_the_library();
+    let ended = batch
+        .args(["pass", "batch"])
+        .arg(case.dir.join("world"))
+        .arg(case.dir.join("log"))
+        .args(["0", "0"])
+        .env("PASS_COMMIT", "1")
+        .env("SYNCFAULT_STEP", case.dir.join("step-of-the-batch"))
+        .env("SYNCFAULT_EVENTS", "1")
+        .env("SYNCFAULT_CUT_EVENT", "1500")
+        .status()
+        .expect("start the batch's process");
+    assert!(ended.success(), "the batch's process ends at its cut");
+    let live = blob_log(&case.dir.join("world"));
+    let (spilled, spilled_chain, no_commit) = ends(&live);
+    assert!(
+        spilled > 6 && spilled_chain == spilled && no_commit == 0,
+        "the log holds the batch's frames and no commit: {spilled}, {spilled_chain}, {no_commit}"
+    );
+    fs::write(&step, "behind").expect("write the holder's step");
+    fs::write(&gate, "").expect("release the holder");
+    let ended = holder.wait().expect("wait for the holder");
+    assert!(!ended.success(), "the holder's put fails");
+    let device = case.dir.join("device");
+    let mut command = Command::new(EXE);
+    output(
+        command
+            .args(["image", "synced"])
+            .arg(&case.dir)
+            .arg(&device),
+    );
+    let (_, cached_chain, cached_commit) = ends(&live);
+    let (_, device_chain, device_commit) = ends(&blob_log(&device));
+    assert_eq!(
+        cached_chain, cached_commit,
+        "the page cache holds the failed commit's frames"
+    );
+    assert!(
+        device_commit < cached_commit && device_chain >= cached_commit,
+        "the device holds the batch's frames under the failed commit: {device_chain}, {device_commit}"
+    );
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+    let mut later = case.puts("blobs", "20");
+    let mut later = later
+        .env("PASS_ON", "3")
+        .spawn()
+        .expect("start the later process");
+    stand_behind_recovery(&shadow, ".db");
+    if evict {
+        case.restore_the_logs_from_the_synced_image();
+    }
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    later.wait().expect("wait for the later process");
+    case.check("blobs")
+}
+
+#[test]
+fn blob_store_reads_every_payload_behind_a_batch_that_a_kill_ended_beside_a_holder() {
+    reads_every_put(&behind_a_batch_that_a_kill_ended(false));
+}
+
+#[test]
+#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of a batch that a kill ended"]
+fn blob_store_reads_every_payload_where_the_device_holds_the_frames_of_a_batch_that_a_kill_ended() {
+    reads_every_put(&behind_a_batch_that_a_kill_ended(true));
+}
