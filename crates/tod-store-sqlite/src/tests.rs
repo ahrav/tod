@@ -2162,6 +2162,7 @@ mod adapter {
 
         for (ignored, phase) in [
             (TransactionOperation::Begin, Phase::Begin),
+            // The binding reports `COMMIT` to the authorizer as `TransactionOperation::Unknown`.
             (TransactionOperation::Unknown, Phase::Commit),
         ] {
             let (dir, store) = store_with("ignored-boundary", subject(1));

@@ -683,6 +683,8 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     let index_socket = parent.join("index_socket");
     owner_store(&index_socket, &base);
     let index = index_socket.join(format!("{FILE_NAME}-shm"));
+    // Linux limits a Unix socket's pathname to 107 bytes. The bind names the index through `/proc/self/fd`
+    // and the descriptor of `held`, so the length of `index_socket` stays out of the bind's pathname.
     let held = File::open(&index_socket).expect("hold the store directory");
     let through = format!("/proc/self/fd/{}/{FILE_NAME}-shm", held.as_raw_fd());
     let listener = std::os::unix::net::UnixListener::bind(through)
