@@ -67,12 +67,25 @@ enum Answer {
     Unavailable,
     Refused,
     Duplicate,
+    Marked,
 }
+
+const MARK: char = 't';
 
 struct Gate {
     inner: Arc<dyn Runner>,
     down: Arc<AtomicBool>,
     answer: Answer,
+    records: Arc<dyn RecordStore>,
+}
+
+impl Gate {
+    fn marked(&self, task: TaskId) -> bool {
+        let marked = |event: &Event| {
+            event.task == Some(task) && event.delivery_id.key().as_str().starts_with(MARK)
+        };
+        support::events(&*self.records).iter().any(marked)
+    }
 }
 
 impl Runner for Gate {
@@ -81,7 +94,8 @@ impl Runner for Gate {
             return self.inner.submit(correlation, task);
         }
         match self.answer {
-            Answer::Unavailable => Err(PortError::new(
+            Answer::Marked if !self.marked(task) => self.inner.submit(correlation, task),
+            Answer::Unavailable | Answer::Marked => Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "the case's runner is down",
             )),
@@ -319,6 +333,7 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
                 inner,
                 down: Arc::clone(&down),
                 answer,
+                records: opened.records.clone(),
             });
             let begin: Switch = Arc::new(move || down.store(true, Ordering::SeqCst));
             let end: Switch = Arc::new(move || up.store(false, Ordering::SeqCst));
@@ -2349,6 +2364,50 @@ fn an_idle_pass_behind_tasks_at_the_bound_takes_five_point_reads_a_task_of_its_p
     let walk = [full, noted, noted, noted, short, again, again, again, full];
     assert_eq!(four[..9], walk);
     assert_eq!(four[9], [130, 3, 64, 1]);
+}
+
+/// Eight marked tasks arrive inside each of the first `RESTART_BOUND` waits, and one unmarked task inside each
+/// wait of `lands`. The returned waits are the idle waits from each unmarked task's landing to its start.
+fn arrivals_beside_tasks_that_reach_the_bound_in_turn(lands: &[usize]) -> (Vec<usize>, Row) {
+    let (case, clock) = set_up("serve-stand-thin", &[]);
+    let waves = RESTART_BOUND as usize;
+    let waits = lands.last().map_or(0, |last| last + 4);
+    let mut course = Course::of(Shape::Submit(Answer::Marked), waits);
+    course.calm = 0;
+    let (layout, at) = (case.layout(), lands.to_vec());
+    course.each = Box::new(move |waited| {
+        if waited <= waves {
+            let ids: Vec<String> = (0..8).map(|n| format!("t{waited}-{n}")).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            support::append(&layout, &ids);
+        }
+        if at.contains(&waited) {
+            support::append(&layout, &[format!("n{waited}").as_str()]);
+        }
+    });
+    let row = measured(&case, &clock, course);
+    let starts = waits_before(&row.steps, PassKind::Started);
+    let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(starts.iter().copied()).collect();
+    let idle = idle_waits(&pairs);
+    eprintln!(
+        "stand: eight tasks reach the bound a lease term through {waves} terms; one arrival inside each \
+         of the waits {lands:?}: started behind the waits {starts:?}, idle waits to each start {idle:?}; at \
+         the bound {}, done {}",
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    assert_eq!(starts.len(), lands.len(), "one start an unmarked arrival");
+    case.finish();
+    (idle, row)
+}
+
+#[test]
+fn tasks_that_reach_the_bound_in_turn_hold_later_claims_from_the_sixty_fourth_on() {
+    let page = tod::serve::run::PAGE.get();
+    let lands = [9, 11, 13, 15, 18, 22, 26, 30];
+    let (idle, row) = arrivals_beside_tasks_that_reach_the_bound_in_turn(&lands);
+    assert_eq!(idle, [0, 0, 0, 0, 1, 2, 1, 2]);
+    assert_eq!((row.held.at_bound(), row.held.done()), (page, lands.len()));
 }
 
 #[test]
