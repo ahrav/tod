@@ -6610,6 +6610,11 @@ mod acceptance {
                         .collect::<Vec<_>>()
                 };
                 let before = rows(&fx);
+                assert!(
+                    before
+                        .iter()
+                        .all(|(row, _)| row.state == TaskState::Pending)
+                );
                 let (row_reads, page_reads) = (fx.store.reads(&store_row), claimable_pages(&fx));
                 let did = stepped(&mut fx, step);
                 assert_eq!(did, PassKind::Idle, "a paused pass over a full page");
