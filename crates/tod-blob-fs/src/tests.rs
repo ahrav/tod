@@ -5219,22 +5219,26 @@ mod first_use {
                     ErrorClass::Other,
                     0,
                 ),
+                0,
             ),
             (
                 "sync",
                 156,
                 ("sync the compartment's log", ErrorClass::Io, 22),
+                1,
             ),
         ];
-        for (leg, draw, expected) in legs {
+        for (leg, draw, expected, passes) in legs {
             let peer = peer(
                 &format!("a_failed_sync_behind_the_checkpoint_{leg}"),
                 draw,
                 Durability::Full,
             );
+            let counts = Arc::new(Counts::default());
             let store = adopted(&peer, |connection| {
                 no_wait(connection);
                 threshold(connection);
+                counting(connection, &counts);
             });
             if leg == "sync" {
                 assert_eq!(
@@ -5254,7 +5258,9 @@ mod first_use {
             fs::rename(&log, &aside).expect("move the log's name aside");
             std::os::unix::fs::symlink("/dev/zero", &log)
                 .expect("link the log's name to a device that reads a byte");
+            let (checkpoints, _) = counts.read();
             let put = store.put(peer.at, B);
+            let ran = counts.read().0 - checkpoints;
             fs::remove_file(&log).expect("remove the link");
             let left = fs::symlink_metadata(&aside)
                 .expect("read the log at its new name")
@@ -5268,6 +5274,10 @@ mod first_use {
                 (fault.step, fault.class, fault.code),
                 expected,
                 "{leg}: {fault}"
+            );
+            assert_eq!(
+                ran, passes,
+                "{leg}: the checkpoint statements that the first use compiled"
             );
             assert_eq!(
                 left, held,
