@@ -546,8 +546,14 @@ fn spool_log(world: &Path) -> PathBuf {
 /// A holder appends once and stands. A producer of a second process ends inside an append of a payload of
 /// 1,048,576 bytes, which leaves 143 uncommitted frames in the log. A third process syncs the log, which
 /// stands for the kernel's write-out. The holder's next append syncs the log's header, and its commit meets
-/// the failed sync. With `exit` set to `crash` the holder's process ends inside that sync.
-fn a_holder_fails_behind_a_producer_that_a_kill_ended(case: &Case, exit: &str) -> bool {
+/// the failed sync. With `exit` set to `crash` the holder's process ends inside that sync. When `second` is
+/// true, a second producer appends once before the 1,048,576-byte append and keeps the spool open after the
+/// holder exits; the test then kills the second producer.
+fn a_holder_fails_behind_a_producer_that_a_kill_ended(
+    case: &Case,
+    exit: &str,
+    second: bool,
+) -> bool {
     let started = case.puts("spool", "30").status().expect("start the set-up");
     assert!(started.success(), "the set-up start appends 30 times");
     let (step, gate) = (case.dir.join("step"), case.dir.join("holder"));
@@ -562,6 +568,20 @@ fn a_holder_fails_behind_a_producer_that_a_kill_ended(case: &Case, exit: &str) -
         .spawn()
         .expect("start the holder");
     wait_for(&case.dir.join("holder.reached"), "the holder appends once");
+    let mut kept = None;
+    if second {
+        let mut producer = case.puts("spool", "2");
+        let producer = producer
+            .env("SYNCFAULT_STEP", case.dir.join("step-of-the-second"))
+            .env("PASS_WAIT", case.dir.join("second"))
+            .spawn()
+            .expect("start the second producer");
+        wait_for(
+            &case.dir.join("second.reached"),
+            "the second producer appends once",
+        );
+        kept = Some(producer);
+    }
     let mut producer = case.puts("spool", "1");
     let ended = producer
         .env("PASS_BODY", "1048576")
@@ -587,12 +607,16 @@ fn a_holder_fails_behind_a_producer_that_a_kill_ended(case: &Case, exit: &str) -
     fs::write(&step, "behind").expect("write the holder's step");
     fs::write(&gate, "").expect("release the holder");
     let ended = holder.wait().expect("wait for the holder");
+    if let Some(mut producer) = kept {
+        producer.kill().expect("end the second producer");
+        producer.wait().expect("wait for the second producer");
+    }
     ended.success()
 }
 
-fn behind_a_producer_that_a_kill_ended(evict: bool) -> String {
+fn behind_a_producer_that_a_kill_ended(exit: &str, second: bool, evict: bool) -> String {
     let case = Case::new();
-    a_holder_fails_behind_a_producer_that_a_kill_ended(&case, "crash");
+    a_holder_fails_behind_a_producer_that_a_kill_ended(&case, exit, second);
     let live = spool_log(&case.dir.join("world"));
     let device = case.dir.join("device");
     let mut command = Command::new(EXE);
@@ -631,7 +655,7 @@ fn behind_a_producer_that_a_kill_ended(evict: bool) -> String {
 #[test]
 fn spool_reads_every_delivery_behind_a_holder_that_closes_on_its_failed_append() {
     let case = Case::new();
-    let passed = a_holder_fails_behind_a_producer_that_a_kill_ended(&case, "");
+    let passed = a_holder_fails_behind_a_producer_that_a_kill_ended(&case, "", false);
     assert!(!passed, "the holder's append fails");
     let live = spool_log(&case.dir.join("world"));
     assert!(!live.exists(), "the holder's close removes the log");
@@ -645,11 +669,23 @@ fn spool_reads_every_delivery_behind_a_holder_that_closes_on_its_failed_append()
 
 #[test]
 fn spool_reads_every_delivery_behind_a_producer_that_a_kill_ended_beside_a_holder() {
-    reads_every_put(&behind_a_producer_that_a_kill_ended(false));
+    reads_every_put(&behind_a_producer_that_a_kill_ended("crash", false, false));
 }
 
 #[test]
 #[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of an append that a kill ended"]
 fn spool_reads_every_delivery_where_the_device_holds_the_frames_of_an_append_that_a_kill_ended() {
-    reads_every_put(&behind_a_producer_that_a_kill_ended(true));
+    reads_every_put(&behind_a_producer_that_a_kill_ended("crash", false, true));
+}
+
+#[test]
+fn spool_reads_every_delivery_behind_a_second_producer_that_kept_the_log_past_a_failed_append() {
+    reads_every_put(&behind_a_producer_that_a_kill_ended("", true, false));
+}
+
+#[test]
+#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of an append that a kill ended"]
+fn spool_reads_every_delivery_where_a_signal_ends_the_producer_that_kept_the_log_past_a_failed_append()
+ {
+    reads_every_put(&behind_a_producer_that_a_kill_ended("", true, true));
 }
