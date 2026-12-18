@@ -7716,6 +7716,7 @@ mod directory_sync {
         mod the_step_compares_the_log {
             use std::cell::RefCell;
 
+            #[cfg(target_os = "linux")]
             use super::super::super::identity;
             use super::super::log;
             use super::super::open_empties_the_log::first_read;
@@ -7930,6 +7931,143 @@ mod directory_sync {
                     big,
                     "big-endian words"
                 );
+            }
+
+            const SALTS: [u8; 8] = [9, 8, 7, 6, 5, 4, 3, 2];
+
+            /// `planted_log` returns a one-frame log, then its little-endian and big-endian running checksums. Each
+            /// checksum covers the first 24 log-header bytes, the first 8 frame-header bytes, and the 512-byte page,
+            /// in that order.
+            fn planted_log(magic: u32) -> (Vec<u8>, [u32; 2], [u32; 2]) {
+                let mut log = vec![0; 32 + 24 + 512];
+                log[..4].copy_from_slice(&magic.to_be_bytes());
+                log[4..8].copy_from_slice(&3_007_000_u32.to_be_bytes());
+                log[8..12].copy_from_slice(&512_u32.to_be_bytes());
+                log[16..24].copy_from_slice(&SALTS);
+                log[32..36].copy_from_slice(&1_u32.to_be_bytes());
+                log[36..40].copy_from_slice(&1_u32.to_be_bytes());
+                for (at, byte) in log[56..].iter_mut().enumerate() {
+                    *byte = u8::try_from(at % 251).expect("a byte");
+                }
+                let sum = |big: bool| {
+                    let sum = crate::checksum([0, 0], &log[..24], big);
+                    crate::checksum(crate::checksum(sum, &log[32..40], big), &log[56..], big)
+                };
+                let (little, big) = (sum(false), sum(true));
+                (log, little, big)
+            }
+
+            #[test]
+            fn the_log_header_s_magic_number_picks_the_word_order_of_the_running_checksum() {
+                let dir = fresh("compare-magic");
+                fs::create_dir(&dir).expect("make the store directory");
+                for (magic, big) in [(0x377f_0682, false), (0x377f_0683, true)] {
+                    let (bytes, little, sum_big) = planted_log(magic);
+                    assert_ne!(little, sum_big, "the two word orders differ over the log");
+                    fs::write(log(&dir), &bytes).expect("plant the log");
+                    let file = File::options().read(true).write(true).open(log(&dir));
+                    let file = file.expect("open the planted log");
+                    let sum = crate::rewrite_prefix(&file, 568, 536, &SALTS).map_err(|_| ());
+                    let expected = if big { sum_big } else { little };
+                    assert_eq!(
+                        sum,
+                        Ok(Some(expected)),
+                        "the running checksum; big-endian: {big}"
+                    );
+                }
+                remove(&dir);
+            }
+
+            fn header(count: u32, sum: [u32; 2], copied: u32) -> [u8; 100] {
+                let mut index = [0; 100];
+                index[..4].copy_from_slice(&3_007_000_u32.to_ne_bytes());
+                index[12] = 1;
+                index[14..16].copy_from_slice(&512_u16.to_ne_bytes());
+                index[16..20].copy_from_slice(&count.to_ne_bytes());
+                index[24..28].copy_from_slice(&sum[0].to_ne_bytes());
+                index[28..32].copy_from_slice(&sum[1].to_ne_bytes());
+                index[32..40].copy_from_slice(&SALTS);
+                index.copy_within(..48, 48);
+                index[96..].copy_from_slice(&copied.to_ne_bytes());
+                index
+            }
+
+            #[test]
+            fn the_comparison_judges_the_index_header_that_it_reads_through_the_list() {
+                let dir = fresh("compare-planted");
+                fs::create_dir(&dir).expect("make the store directory");
+                let (main, shm) = (dir.join(FILE_NAME), dir.join(format!("{FILE_NAME}-shm")));
+                fs::write(&main, [0; 512]).expect("plant the store file");
+                let (bytes, sum, _) = planted_log(0x377f_0682);
+                fs::write(log(&dir), &bytes).expect("plant the log");
+                let file = File::options().read(true).write(true).open(log(&dir));
+                let file = file.expect("open the planted log");
+                let synced = RefCell::new(0);
+                let sync = |_: &File| {
+                    *synced.borrow_mut() += 1;
+                    Ok(())
+                };
+                let share = crate::Share::take(&main);
+                let call = |index: &[u8]| {
+                    let replaced = dir.join(FILE_NAME).with_extension("planted");
+                    fs::write(&replaced, index).expect("plant the index");
+                    fs::rename(&replaced, &shm).expect("put the index at its name");
+                    let before = *synced.borrow();
+                    let answer = crate::compare(&main, &file, 536, &sync);
+                    (answer, *synced.borrow() - before)
+                };
+                assert_eq!(
+                    call(&header(1, sum, 0)),
+                    (Ok(()), 1),
+                    "the admitted log passes and is synced once"
+                );
+                let mut differ = header(1, sum, 0);
+                differ[48 + 8] ^= 1;
+                assert_eq!(
+                    call(&differ),
+                    (Err(compared()), 0),
+                    "copies that differ at a count of 1"
+                );
+                let mut differ = header(0, [0, 0], 0);
+                differ[48 + 8] ^= 1;
+                assert_eq!(
+                    call(&differ),
+                    (Err(compared()), 0),
+                    "copies that differ at a count of 0"
+                );
+                assert_eq!(
+                    call(&header(0, [0, 0], 1)),
+                    (Ok(()), 0),
+                    "a count of 0 beside a copied count of 1 requires nothing of the log"
+                );
+                assert_eq!(call(&[0; 100]), (Err(compared()), 0), "a header of zeros");
+                assert_eq!(call(&[1; 99]), (Err(compared()), 0), "an index of 99 bytes");
+                fs::remove_file(&shm).expect("remove the index's name");
+                std::os::unix::fs::symlink(log(&dir), &shm).expect("link the index's name");
+                let answer = crate::compare(&main, &file, 536, &sync);
+                assert_eq!(
+                    answer,
+                    Err(compared()),
+                    "a symbolic link at the index's name"
+                );
+                fs::remove_file(&shm).expect("remove the link");
+                fs::hard_link(&main, &shm).expect("name the store file as the index");
+                let answer = crate::compare(&main, &file, 536, &sync);
+                assert_eq!(
+                    answer,
+                    Err(compared()),
+                    "the store file at the index's name"
+                );
+                fs::remove_file(&shm).expect("remove the second name");
+                drop(share);
+                assert_eq!(
+                    call(&header(1, sum, 0)),
+                    (Err(compared()), 0),
+                    "no entry in the list for the store file"
+                );
+                assert_eq!(read_log(&dir, u64::MAX), bytes, "the log keeps its bytes");
+                drop(file);
+                remove(&dir);
             }
 
             #[test]
@@ -8161,6 +8299,13 @@ mod directory_sync {
                     fs::remove_file(&index).expect("remove the index's name");
                 });
                 refused(&dir, adopted(&dir, connection), &checkpoints, &main, &log);
+                let gone = fs::symlink_metadata(dir.join(format!("{FILE_NAME}-shm")));
+                let gone = gone.map_err(|error| error.kind()).map(drop);
+                assert_eq!(
+                    gone,
+                    Err(std::io::ErrorKind::NotFound),
+                    "the index's name was removed at the stop"
+                );
                 later(&dir, &[subject(1), subject(2)], &[]);
                 remove(&dir);
             }
@@ -8178,12 +8323,12 @@ mod directory_sync {
                     writer.commit(put(draw)).expect("commit a record");
                 }
                 assert_eq!(len(&dir), Some(8_272), "the log holds two frames");
-                set_fixed(&dir);
                 let mut connection = connect(&dir);
-                let late = Arc::clone(&writer);
+                let (late, fixed) = (Arc::clone(&writer), dir.clone());
                 let checkpoints = stopped(&mut connection, move || {
                     late.commit(put(4))
                         .expect("the peer commits record 4 at the stop");
+                    set_fixed(&fixed);
                 });
                 let (answer, syncs) = adopted(&dir, connection);
                 let store = answer.expect("the call");
@@ -8262,6 +8407,7 @@ mod directory_sync {
                         ))
                     });
                     *row.lock().expect("the peer's row") = Some(read);
+                    set_fixed(&at);
                 });
                 let (answer, syncs) = adopted(&dir, connection);
                 let row = seen.lock().expect("the peer's row").take();
@@ -8376,7 +8522,14 @@ mod directory_sync {
             fn links(index: &Path) -> usize {
                 let gone = format!("{} (deleted)", index.display());
                 let listed = fs::read_dir("/proc/self/fd").expect("read /proc/self/fd");
-                let targets = listed.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+                let targets = listed.filter_map(|entry| {
+                    let entry = entry.expect("read an entry of /proc/self/fd");
+                    match fs::read_link(entry.path()) {
+                        Ok(target) => Some(target),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => panic!("read a link of /proc/self/fd: {error}"),
+                    }
+                });
                 targets
                     .filter(|target| target == index || target.as_os_str() == gone.as_str())
                     .count()
@@ -8389,13 +8542,17 @@ mod directory_sync {
                 };
                 let table =
                     fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
-                let (pid, inode) = (std::process::id().to_string(), format!(":{}", found.ino()));
+                let dev = found.dev();
+                let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+                let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+                let pid = std::process::id().to_string();
+                let file = format!("{major:02x}:{minor:02x}:{}", found.ino());
                 table.lines().any(|line| {
                     let fields: Vec<&str> = line.split_whitespace().collect();
                     fields.len() == 8
                         && fields[1..4] == ["POSIX", "ADVISORY", "READ"]
                         && fields[4] == pid
-                        && fields[5].ends_with(&inode)
+                        && fields[5] == file
                         && fields[6..] == ["128", "128"]
                 })
             }
@@ -8442,11 +8599,22 @@ mod directory_sync {
                 let (key, index) = (identity(&main), index_of(&dir));
                 let connection = connect(&dir);
                 fs::hard_link(&main, &second).expect("give the store file a second name");
-                let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+                let sampled = RefCell::new(None);
+                let open = |path: &Path| {
+                    *sampled.borrow_mut() = Some(entry(key));
+                    File::open(path)
+                };
+                let sync = |handle: &File| handle.sync_all();
+                let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
                 assert_eq!(
-                    answer,
+                    answer.map(drop),
                     Err(OpenError::NotRegularFile),
                     "the preflight refuses"
+                );
+                assert_eq!(
+                    sampled.into_inner(),
+                    Some(Some((1, false))),
+                    "one share and no descriptor between the take and the preflight"
                 );
                 assert_eq!(
                     (entry(key), links(&index)),

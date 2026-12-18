@@ -27,7 +27,10 @@ pass. `rewrite` does these things, in this order:
    `main` stands in a write transaction, as the `293` entry has it.
 3. `compare` reads the 100 bytes at the index file's start: both copies of the engine's index header and the copied
    count behind them (the section below). It takes the count of admitted frames, the log's salts and the checksum of
-   the last admitted frame from the header. Where the two copies differ, it answers the refusal.
+   the last admitted frame from the header. Where the two copies differ, or byte 12, the engine's `isInit`, reads
+   other than 1, it answers the refusal. The engine sets that byte to 1 in every header it writes
+   (`walIndexWriteHdr`, `sqlite3.c:67851`),
+   so a header of zeros at the index's name is refused.
 4. Where the admitted count is 0, it requires nothing of the log and reads and writes none of it.
 5. Else, where the copied count stands above the admitted count, or the log's file is shorter than its header and
    that many frames, it answers the refusal and writes nothing.
@@ -45,7 +48,8 @@ pass. `rewrite` does these things, in this order:
 What the step answers:
 
 - A comparison that fails (salts that differ, a checksum that differs, a log shorter than its admitted frames, a
-  copied count above an admitted count of 1 or more, two copies of the index header that differ, or an index file
+  copied count above an admitted count of 1 or more, two copies of the index header that differ, a header whose
+  `isInit` byte reads other than 1, or an index file
   that cannot be found, opened or read): `OpenError::Failed` at a new step text, `compare the log with the engine's
   index`, with the class `Other` and the code 0. It was weighed against the step's two texts, `empty the store's
   log` (an engine error's and a busy step's answer) and `sync the store's log` (a failed read, write or sync of the
@@ -59,8 +63,9 @@ What the step answers:
   IMMEDIATE` that leaves the store file without a write transaction, and a transaction still open behind the step:
   at `empty the store's log`, as the `293` entry has them. Where more than one applies, the `BEGIN`'s answer comes
   first; then the step answers the first it meets in the order of the rule above: a refusal by the index or its two
-  copies, a failed read of the log's metadata, a refusal by the copied count or the length, a failed read or write of
-  the log's header, a refusal by the salts, a failed read or write of a piece, a refusal by the sum, a failed sync;
+  copies, a failed read of the log's metadata, a refusal by the copied count or the length, a failed read of the log's
+  header, a refusal by the salts, a failed write of the log's header, a failed read or write of a piece, a refusal by
+  the sum, a failed sync;
   the `ROLLBACK`'s answer comes last.
 
 Each returns no handle and closes the connection with the close checkpoint held, by the landed rule of the `277`
@@ -118,7 +123,11 @@ The engine is SQLite 3.54.1, the one the workspace's binding compiles in; lines 
   holds the write lock: a peer's checkpoint stores it under the checkpoint lock and a read lock (`69291`), and a full
   or truncating one that finds the write lock taken runs as a passive one (`71316` to `71322`). It rises at most to
   that peer's admitted count, which is at or under the step's, so the refusal of a copied count above the admitted
-  count stays sound.
+  count stays sound. That refusal judges the header that the step reads under its own lock, which ends at its
+  `ROLLBACK`; `truncate` then takes the write lock again for the pass. A stale copied count that stands behind the
+  `ROLLBACK`, from a writer killed inside the engine's restart of the log and a peer's commit at a number under it,
+  meets the pass with no comparison: the pass copies none of that commit and truncates the log. Limit 9 of the `291`
+  entry and the table's row on a stale copied count hold that window.
 
 **The descriptor on the index is shared, and closes with the last handle.** The engine holds its locks on the log as
 `fcntl` record locks on the index file (`unixShmSystemLock`, `45405`), and the system releases every such lock of a
@@ -139,8 +148,12 @@ entry holds a descriptor of a file that no longer stands at the index's name, th
 and the entry keeps that one; the old descriptor closes then, which releases no lock of the crate's connections,
 since each of them holds the file at the name (limit 6).
 The last share's drop removes the entry and closes its descriptor under the list's lock, since a close outside that
-lock can fall behind a new call's open of a second descriptor. A call that can take no share goes on, and a step
-refuses. The index's name is the file's path with `-shm` appended to its bytes, by the crate's function that names
+lock can fall behind a new call's open of a second descriptor. The list's lock is one for the process: the step's
+metadata reads, open and positioned read of the index and the last share's close run under it, so a file system that
+stalls at one store holds every take, step and drop of the process's other stores behind it. A call that can take no
+share goes on, and its step refuses where the list holds no entry for the file; beside an entry of another handle of
+the process the step reads through that entry, and the call's handle counts no share in it (limit 8). The index's
+name is the file's path with `-shm` appended to its bytes, by the crate's function that names
 the log; for an adopted connection the path is the file that the engine names.
 
 The cost is one open descriptor for each store file on which a step of this crate ran, from that step to the close
@@ -209,8 +222,9 @@ every acknowledged commit unreadable; a dead commit of four notes leaves 11 of 5
 the first-frame case, that branch's two cases of a `tod pause` that a kill ends behind the first frame of its commit
 beside a process that holds the record store
 (`record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended` and
-`no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended`), red on this ticket's base and
-green on its head, and the pull request's description states both counts.
+`no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill_ended`) and records whether each is
+red on this ticket's base and green on its head; the pull request's description states both counts once that run
+ends, and at this entry's writing neither case has run at this head.
 
 The same road with the holder's end, from the seat's scripts beside its report on the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-18`. Where the service's loop returns behind the failed write, its
@@ -223,6 +237,15 @@ commits nothing (`tod status`), the landed step copies a frame that the device n
 `meta` is zeros; from then on no open of the store passes its validation and every acknowledged event is unreadable
 (4 of 4 rows of the seat on a device). Under this ticket's comparison the first-use step refuses with nothing copied,
 the command answers that the stores did not open, and the service's next start opens with every event (4 of 4).
+The service's own start is such an opener where it ends between the record store's first use and its first commit
+(it returns 1 for its spool, is killed, or loses power in its start-up): on the landed step it leaves the page of the
+table `meta` as zeros for good, with no command of an operator (the store seat's finding 51). The road needs no
+command and no second process: with the service alone on a root, a kill behind its failed commit and the log's pages
+gone behind the next start's validation leave the same end, 5 of 5 rows on the default branch, and the lease of issue
+305 excludes none of it (finding 53). Under this ticket's comparison the seat's prototype refused once and the next
+start opened (3 of 3), and lost nothing at 3,629 cuts. The seat's cases whose names hold `the_service_alone`, on the
+branch `tod/tod-1/outside/explore-store-sync-faults/bet-19`, had not run at this head when this entry was written;
+the probe step runs them.
 
 ## What changes for a caller
 
@@ -232,7 +255,12 @@ the command answers that the stores did not open, and the service's next start o
 - The refusal stands while another connection holds the index, a peer handle's or another program's (limit 1); a
   further call can also fail earlier, at a read of its own that meets the dropped pages.
 - Each `open` and `from_connection` beside a log that holds admitted frames runs the engine's checksum over the bytes
-  it reads to write back. The pull request's description states the step's time on its base and its head.
+  it reads to write back. The pull request's description states timings of a whole `SqliteStore::open` of a copied
+  store with no peer, on its base and an earlier head of this change, at whose resolution the two sides are not told
+  apart; they neither isolate nor bound the checksum's cost. Where a peer commits while the step waits for the write
+  lock, the step also reads, checks and writes that peer's frames under the lock, and no figure covers that span. No
+  measure of the gate times the step: the bench of `recovery_throughput` opens its successor store in
+  `crates/tod/src/recovery/disk.rs` ahead of the span that `drain_after_stop` times.
 - The step makes one statement fewer ahead of its lock: an adopted connection's authorizer sees no compilation of the
   reading. Beside a log that holds bytes and no admitted frame, the step writes and syncs nothing ahead of its pass.
 - The process holds one open descriptor on the index of each store file on which a step of this crate ran, from that
@@ -251,7 +279,7 @@ the command answers that the stores did not open, and the service's next start o
 | The device holds a turned-back transaction's frames at an admitted commit's place (case 7) | closes it | copies them: their own chain holds | |
 | A second process that a kill ends inside a commit beside a holder, behind the commit's first frame | closes it: the call is refused and a later start recovers the device's prefix | a one-frame dead commit leaves nothing acknowledged absent; a dead commit whose first frame is another page leaves every acknowledged commit unreadable; four notes leave 11 of 51 absent | |
 | A log shorter than its admitted frames (case 13) | closes it, with no byte written | syncs the short log and runs the pass into the engine's short read | |
-| A copied count above an admitted count of 1 or more (case 12) | closes it | copies nothing and empties the log | |
+| A copied count above an admitted count of 1 or more under the step's lock (case 12) | closes it for the header that the step reads under its lock | copies nothing and empties the log | Behind the step's `ROLLBACK`, as the row on a stale copied count has it |
 | An index that admits no frame, a count of 0, under salts unlike those of a log that keeps its old header and frames, beside a connection that holds the index (case 14) | closed: the step requires nothing of the log and reads and writes none of it, and the engine admits none of its frames | closed | None. Reached on the default branch by five roads beside a holder, run outside the repository: a failed truncation inside a first-use step, or inside the pass at the log's bound; a writer that ends, or whose write fails, between the index header's restart and the log header's write; and a failed sync of the new header whose pages are dropped. No acknowledged write was absent on any, and a comparison that requires the salts at a count of 0 refused a healthy start. |
 | A stale copied count that later commits have reached or passed, beside a connection that holds the index | no | no | It reads as a count that a checkpoint left. It needs a writer killed inside the engine's restart of the log while another connection keeps the index; limit 9 of `291-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md` stands. |
 | Dropped frames beside a second connection on the file that runs a checkpoint of its own while the index counts them: another handle of this adapter at its pass or its close, the engine's automatic checkpoint, a last close with the close checkpoint on | no: a refusal protects the calling connection alone and stands until the last connection on the file has ended | no | That connection copies by the unchecked read; the `291` entry states it as its limits 1 and 3. Where it copied frames that the device does not hold before the step refused, the later start's recovery resets the copied count (`68483`) and reads a prefix whose older frames overlay the store file's later pages: the store file then holds no commit's state. No case runs a peer that copies. |
@@ -260,7 +288,14 @@ the command answers that the stores did not open, and the service's next start o
    every state of the table that can arise is closed.
 2. **Bytes 8 to 23 of a frame header.** The engine's checksum covers a frame header's first 8 bytes and its page, and
    no frame's salts or stored checksum. A frame of an earlier generation of the log with the admitted frame's page
-   number, commit mark and page passes the comparison with other bytes there, and the step syncs that log. A later
+   number, commit mark and page passes the comparison with other bytes there, and the step syncs that log. The same
+   generation gives one more source: a transaction that writes a page twice writes that frame again in place and
+   leaves the stored checksums of its later frames for its commit to write again (`sqlite3.c:71099` to `71119`), so
+   where the device holds those frames' headers as they stood ahead of that write, their pages and first 8 bytes
+   match what the engine admitted and their bytes 16 to 23 do not. The log header's own stored checksum, its bytes 24
+   to 31, stands outside the comparison too, since the running checksum starts over its first 24 bytes alone; a log
+   whose header holds the admitted salts and other bytes there passes, and a later recovery rejects that whole log
+   (`68362` to `68370`). For a frame of either source a later
    recovery ends its prefix ahead of that frame; where the log outlives the pass (a pass held back beside a reader at
    the log's end, a kill inside it, an engine error), that recovery resets the copied count and the next pass lays
    the shorter prefix's older pages over newer ones of the store file. No run showed such a log, and the ticket's
@@ -268,8 +303,8 @@ the command answers that the stores did not open, and the service's next start o
 3. **A read ahead of the step.** The call's checks read the file through the index ahead of the step. Where the pages
    left ahead of those reads, a check can answer its own error first, `Damaged` among them, with nothing copied.
 4. **What is read and not measured** stands under its own heading below.
-5. **A healthy log pays the checksum,** as the section on a caller states; the pull request's description measures
-   it.
+5. **A healthy log pays the checksum,** as the section on a caller states; the description's whole-`open` timings
+   do not isolate it.
 6. **The second write's other limits stand,** as the `293` entry states them: storage that tears a sector under the
    second write; ext4's default mount; a copy ahead of the second write's sync by the automatic checkpoint of an
    adopted connection or of a peer, which runs ahead of the comparison and by the unchecked read, with that entry's
@@ -287,9 +322,12 @@ the command answers that the stores did not open, and the service's next start o
    shared descriptor releases that connection's locks on the index. So does a later handle's close beside a handle
    whose admission could take no share. Cases 5, 6 and 14 make the first state: their peer or holder is a connection
    of the process that no handle owns, and the call's handle closes the shared descriptor beside it; no case reads
-   what the released locks change.
-9. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives the
-   step no index file, and a step beside a log that holds bytes refuses. No store opens under such a layer.
+   what the released locks change. These locks are the process's own `fcntl` locks on that index file; another
+   process's locks stay.
+9. **An index kept in the process's memory.** The step reads the file at the index's name, so under a file system
+   layer of the engine that keeps the index in the process's memory, a step beside a log that holds bytes refuses
+   where no file stands at that name, and where a leftover file stands there it reads that file's header, which the
+   connection does not use. No store of this binary opens under such a layer, and the crate reads no layer's name.
 10. **An index header under a writer's update that does not end.** The step's `BEGIN IMMEDIATE` answers the engine's
    protocol error, code 15, behind about 10 seconds of the engine's own retries, as every read of the store does
    there; the base's reading answered busy at once. A writer leaves the copies different only between its two writes
@@ -306,11 +344,16 @@ source. The unit cases write the device's copy over the log through the case's o
 from a page cache, cuts power or fails a device. The cases' reads of the kernel's lock table and of `/proc/self/fd`
 ran on one kernel and one file system, Linux on aarch64 over XFS. The device's copy cuts at a commit's boundary and
 reads zeros past it, the answer of XFS for an extent that failed writeback left unwritten; no case drops some pages of
-a commit and keeps others, and none models a file system that returns a block's stale contents. Case 5's peer is a
+a commit and keeps others, and none holds a log that the engine restarted in place, whose blocks behind the new
+frames hold an earlier generation's frames on any file system. The middle drop's case zeros a range of frames, a
+byte image that the case builds. Case 5's peer is a
 connection of the same process, which shares the engine's index node with the call (`45625` to `45628`); no case
 runs a holder in another program. The outside harness ran an earlier build of this
 form over the record store and the blob store: 0 acknowledged records absent in 56 recordings, each start answering
-the step's failure. The roads of a second process above are the seat's rows on the branches they name, and no row of
+the step's failure. Its `dropped_log_pages` cases model the drop too: under the seat's preload library
+(`SYNCFAULT_SHADOW`) a synced shadow image of the log stands beside it, and the case writes that image's bytes over
+the live log; a row that the seat names as on a device stands apart from them, and a later start's `absent=0` reads
+the recovery and names no answer of the first open. The roads of a second process above are the seat's rows on the branches they name, and no row of
 the outside harness ran at this ticket's head; no case of this repository runs a second process.
 
 ## The landed sentences this entry narrows
@@ -340,14 +383,19 @@ writing.
 
 ## The cases
 
-Seventeen unit cases in the module `the_step_compares_the_log` of `src/tests.rs`, beside the second write's cases, hold
-the rule: the fourteen of the ticket's table and three that the pre-PR reviews added. Each that calls the step hands a
-connection to `adopt` and stops at the authorizer's call for the step's `BEGIN IMMEDIATE`, the
-first `BEGIN` behind the checks' `journal_mode` pragma: there the connection has read the file and admitted the log's
-frames, and the step has read nothing of the log. The fixture is a cleanly closed store beside a log that one writer,
-with its close checkpoint held, filled in two acts; the case keeps the log's bytes as they stood between the acts and
-at the stop writes that device's copy, with zeros up to the live log's length, over the log through a descriptor of
-its own. A refused call holds five exact equalities: the answer is `Failed` at `compare the log with the engine's
+Nineteen unit cases in the module `the_step_compares_the_log` of `src/tests.rs`, beside the second write's cases, hold
+the rule: the fourteen of the ticket's table and three that the pre-PR reviews added, with two that the review lane
+added beside them. Each case that writes a state at the stop (cases 1 to 3, 5 to 7, 9 to 13, the middle drop and the
+equal copied count) hands a connection to `adopt` and stops at the authorizer's call for the step's `BEGIN
+IMMEDIATE`, the first `BEGIN` behind the checks' `journal_mode` pragma: there the connection has read the file and
+admitted the log's frames, and the step has read the log's first byte alone, in `gate` and in `empty_log`. Case 14
+and the plain opens of cases 15 and 16 reach the step with no stop. Cases 1 to 3, 5, 6, 9 and the middle drop start
+from a cleanly closed store beside a log that one writer, with its close checkpoint held, filled in two acts; cases
+1, 5 and the middle drop keep the log's bytes as they stood between the acts and at the stop write that device's
+copy, with zeros up to the live log's length, over the log through a descriptor of their own. Case 3 writes at the
+same stop a copy that differs from the log behind an offset past the first piece. Cases 7 and 11 fill their logs
+through a writer of their own, and cases 10, 12 to 14 and the equal copied count start from a store whose log holds
+one commit. A refused call holds five exact equalities: the answer is `Failed` at `compare the log with the engine's
 index` with the class `Other` and the code 0, the sync function was not called, no `wal_checkpoint` statement was
 compiled behind the stop, the store file's bytes are those of before the call, and the log's bytes are what the case
 left at the stop. Then a later `open`, with no connection left on the file, reads every record whose commit the
@@ -377,8 +425,16 @@ device's copy holds.
   checkpoint copy the one admitted frame at the stop, and the call answers `Ok`.
   `the_checksum_reads_each_word_in_the_order_the_magic_number_names` reads `checksum` over one pair of words in both
   orders, which no log of a little-endian host reaches.
-- No case holds two copies of the index header that differ under the step's lock: the engine repairs them at the
-  step's `BEGIN IMMEDIATE`, behind the crate's last stop.
+- The two cases that the review lane added call the step's functions over planted files.
+  `the_log_header_s_magic_number_picks_the_word_order_of_the_running_checksum` runs `rewrite_prefix` over a one-frame
+  log under each of the two magic numbers and reads the sum in the order that the magic number names.
+  `the_comparison_judges_the_index_header_that_it_reads_through_the_list` runs `compare` beside a share over index
+  headers that the case plants at the index's name: an admitted log passes with one sync; two copies that differ at a
+  count of 1 and at a count of 0, a header of zeros, an index of 99 bytes, a symbolic link and the store file at the
+  index's name, and a store file with no entry in the list are refused with no sync; a count of 0 beside a copied
+  count of 1 passes with no sync.
+- No case of a live store holds two copies of the index header that differ under the step's lock: the engine repairs
+  them at the step's `BEGIN IMMEDIATE`, behind the crate's last stop. The planted case holds them at `compare`.
 
 Fourteen cases of the second write move by the reading's leave, by a count of 0, or by the functions' new
 signatures, and two of them leave with the reading: `a_busy_reading_answers_busy_with_no_write_lock_taken_and_no_byte_written`

@@ -2,7 +2,7 @@
 //! `store.db` has one hard link. The process user must own `store.db` and any existing log.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
-//! If the log holds bytes, `open` and `from_connection` write it again under the write lock and check its frames against the engine's index header. A mismatch returns `Failed` at "compare the log with the engine's index". On a match, both require a successful sync of the log, one truncating checkpoint and a successful sync of the emptied log before returning a handle.
+//! If the log holds bytes, `open` and `from_connection` read the engine's index header under the write lock. At `count == 0`, `compare` returns `Ok(())` immediately. At `count > 0`, `compare` checks the copied count and the log's length before rewriting the log header and admitted frames and checking the result against the index header. A mismatch returns `Failed` at "compare the log with the engine's index"; a match requires a successful log sync. Where `compare` returns `Ok(())`, returning a handle requires one truncating checkpoint and a successful sync of the emptied log.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
@@ -313,7 +313,7 @@ impl SqliteStore {
     /// The checkpoint waits for a busy lock in steps of `PAUSE` until the connection's busy timeout, `BUSY_TIMEOUT` for `open`, has passed since `store::checkpoint` began.
     /// Before `store::checkpoint` begins, `BEGIN IMMEDIATE` in `rewrite` waits for the write lock under the connection's busy handler, which `busy_timeout(BUSY_TIMEOUT)` installs for `open`.
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
-    /// When `compare` returns `Err(REFUSED)`, `open` returns `OpenError::Failed` at `COMPARE` with class `ErrorClass::Other` and code 0.
+    /// When `compare` returns `Err(REFUSED)`, `open` returns `OpenError::Failed` at `COMPARE` with class `ErrorClass::Other` and code 0 before syncing the log or running the truncating checkpoint.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
@@ -522,6 +522,7 @@ impl SqliteStore {
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
     /// When `compare` returns `Err(REFUSED)`, `from_connection` returns `OpenError::Failed` with step `COMPARE`, class `ErrorClass::Other` and code 0.
+    /// When the store file's last `Share` drops, `list.swap_remove(at)` closes the descriptor in `entry.index`. Closing it releases all `fcntl` locks the process holds on that index file, including locks `connection` holds before handover.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
@@ -549,7 +550,7 @@ impl SqliteStore {
     /// `adopt` runs `with_steps` with the functions that open the store directory's handle and sync it as
     /// arguments, so the unit tests reach the open and the sync.
     fn adopt(
-        mut connection: Connection,
+        connection: Connection,
         clock: HostClock,
         steps: &[&str],
         open: OpenDir<'_>,
@@ -557,6 +558,8 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
         let share = Share::take(Path::new(connection.path().unwrap_or_default()));
+        // Locals drop in the reverse of their order, so `connection` closes ahead of `share` on an unwind too.
+        let mut connection = connection;
         let named = connection.path().map(Path::new);
         let held = match named.and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
@@ -1057,16 +1060,12 @@ fn rewrite(
 }
 
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
-    const REFUSED: OpenError = OpenError::Failed {
-        step: COMPARE,
-        class: ErrorClass::Other,
-        code: 0,
-    };
+    const REFUSED: OpenError = OpenError::setting(COMPARE);
     let index = index_header(main).ok_or(REFUSED)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let (count, copied) = (u64::from(word(16)), u64::from(word(96)));
-    if index[..48] != index[48..96] {
+    if index[..48] != index[48..96] || index[12] != 1 {
         return Err(REFUSED);
     }
     if count == 0 {
