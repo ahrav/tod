@@ -200,11 +200,20 @@ links differ from the values that the parent hands it and its user map is not th
 bound files and compares all five spool directories immediately before and after each refusal by `open` or
 `sound`, while the bindings are visible. It compares entry names, modes (including kinds), inode numbers,
 link counts, lengths and every regular file's bytes. The parent separately compares the underlying entries
-around the driver's run. Only the `/etc/passwd` and `/proc/version` fixtures are required for the owner case.
+around the driver's run. The `/etc/passwd` and `/proc/version` fixtures are required for the arms inside those
+namespaces; the arm of the owner judged ahead of the log's mode needs the third file to bind, and where the host
+does not bind it the case runs the other arms and fails unless `TOD_P2_WAIVED_ARMS` lists `other-owner`.
 If the host gives no such namespace, either required source cannot bind or lacks the required metadata,
 or the case runs as the host's root, the case fails with `TOD_P2_WAIVED_ARMS does not list the key other-owner: <arm>` unless
 `TOD_P2_WAIVED_ARMS` lists `other-owner`; with the key it writes `passed over: <arm>` to standard error and runs
-its controls. Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
+its controls. The driver also starts the test binary through `unshare --user` for two rows of the repair: the
+child reads the metadata of an empty file at 0400, the driver writes the child's user map, and the child reads
+the metadata again, so the first read shows the kernel's overflow user and the second this process's user, for
+one device and inode. `repair`, called with the first read's metadata, changes nothing where the first read
+alone shows another owner and where the second read alone does, and a control with the second read's metadata
+sets 0600. Where the host starts no such child or refuses the write of the map, the case fails unless
+`TOD_P2_WAIVED_ARMS` lists `other-owner`.
+Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change: nine keep the forms that ticket 311
 gives them, and `the_size_check_runs_in_no_view_of_the_spool_file` stores its view through a connection of its own
 while the handle lives, since an open now refuses a file with an extra view, and keeps every assertion. Its old
 fixture, that view stored in a closed spool's file ahead of `open`, is the first change of the schema case, which
