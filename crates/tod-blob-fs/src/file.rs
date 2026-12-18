@@ -232,7 +232,7 @@ impl FsBlobStore {
         if checked.is_err() && made {
             release(&connection);
         }
-        checked?;
+        let page = checked?;
         connection
             .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
             .map_err(OpenError::engine(GUARD))?;
@@ -241,6 +241,7 @@ impl FsBlobStore {
             Compartment {
                 connection,
                 synced: false,
+                page,
             },
         );
         Ok(())
@@ -252,7 +253,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         adopted: bool,
         made: &mut bool,
-    ) -> Result<(), OpenError> {
+    ) -> Result<u64, OpenError> {
         if !connection.is_autocommit() || connection.is_busy() {
             return Err(OpenError::InTransaction);
         }
@@ -358,7 +359,8 @@ impl FsBlobStore {
         self.bound.holds(
             held.unsigned_abs().saturating_mul(page.unsigned_abs()),
             page,
-        )
+        )?;
+        Ok(page.max(512).unsigned_abs())
     }
 }
 

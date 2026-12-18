@@ -134,8 +134,8 @@
 //! batch size. The batch holds the handle's lock through the log hook and `copy`, and
 //! the file's write lock from `BEGIN IMMEDIATE` until the transaction commits or rolls back, which ends it ahead of
 //! the log hook and `copy`. The open log grows to the frames of its largest batch and can pass them: a batch's frames join
-//! those that wait in the log under `threshold` frames, and a reader's snapshot can hold back the
-//! log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
+//! those that wait in the log under the compartment's threshold, 1,024,000 bytes counted in its file's pages, and a
+//! reader's snapshot can hold back the log's restart. The store leaves `journal_size_limit` at the engine's default and runs `TRUNCATE` only in `empty` and when `length >= bound`,
 //! so in the engine's normal reuse the log keeps its greatest length, which later commits overwrite from its start
 //! after a restart, until the compartment's last connection closes; a truncating checkpoint that any connection
 //! completes, or a `journal_size_limit` that a peer or an adopted connection sets, can cut it sooner.
@@ -157,7 +157,7 @@
 //! chunk size and set `mmap_size` to 0 on each connection they check, before the first check whose refusal
 //! turns the close checkpoint back on, so the file's length is its page count times its page size after a
 //! store checkpoint. They then set the engine's `max_page_count` to the page cap, the lower limit in whole
-//! pages of the file's page size, 2^31 - 1 at 512-byte and at the store's 1,024-byte pages, or to an
+//! pages of the file's page size, 2^31 - 1 at the store's 512-byte pages and at 1,024-byte pages, or to an
 //! adopted connection's own limit where that is lower, and read the engine's answer; an answer under the
 //! cap, or none, is `Unsupported`. They then read `max_page_count` back, which the engine raises to the
 //! file's committed page count, and refuse as `Length` a count past the same bound. A put that would grow
@@ -277,7 +277,8 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
-    /// The log's frame count at which a put's commit runs a `FULL` pass.
+    /// The log's frame count at which a put's commit runs a `FULL` pass on a file of 1,024-byte pages; a file
+    /// of other pages runs it at the same bytes counted in its own pages, as [`Compartment::frames`] gives.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,
@@ -288,6 +289,8 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    /// The file's page size, which admission reads ahead of the page cap.
+    page: u64,
 }
 
 impl std::fmt::Debug for FsBlobStore {

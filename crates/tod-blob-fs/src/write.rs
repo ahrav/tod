@@ -10,7 +10,7 @@ use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
 use crate::file::sidecar;
-use crate::{Durability, FsBlobStore, State};
+use crate::{Compartment, Durability, FsBlobStore, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
 /// `+b.hash=?1` as an index lookup constraint.
@@ -27,9 +27,14 @@ const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+/// A handle's starting threshold: 1,000 frames of 1,024-byte pages, 1,024,000 bytes counted in pages.
 pub(crate) const THRESHOLD: u64 = 1_000;
+/// The page size in whose frames a handle counts its threshold.
+const THRESHOLD_PAGE: u64 = 1_024;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
-/// Multiplying the frame-count threshold by `SMALLEST_FRAME` gives the byte threshold.
+/// Multiplying the handle's threshold by `SMALLEST_FRAME` gives the byte gate of the reading behind a commit; at the
+/// starting threshold a log that holds a compartment's `frames` is longer than the gate at every page size the engine
+/// takes, so the first put that reads the log's length after the crossing opens the gate.
 const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
@@ -184,11 +189,20 @@ impl FsBlobStore {
             sum.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
         });
         if length.saturating_add(payload) >= threshold.saturating_mul(SMALLEST_FRAME) {
+            let pass_at = entry.frames(threshold);
             let connection = &mut entry.connection;
-            let copied = copy(connection, threshold);
+            let copied = copy(connection, pass_at);
             copied.map_err(|error| failed(connection, &error, PortErrorKind::OutcomeUnknown))?;
         }
         Ok(())
+    }
+}
+
+impl Compartment {
+    /// The log's frame count at which a put's commit runs a `FULL` pass on this compartment: the bytes of
+    /// `threshold` frames of 1,024-byte pages counted in the file's own pages, rounded down.
+    pub(crate) const fn frames(&self, threshold: u64) -> u64 {
+        threshold.saturating_mul(THRESHOLD_PAGE) / self.page
     }
 }
 

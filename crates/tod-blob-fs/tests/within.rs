@@ -102,61 +102,76 @@ mod within {
 
     #[test]
     fn a_read_within_less_than_the_payload_loads_no_payload_in_the_engine() {
-        let at = compartment(1);
-        let payload = vec![0x3c_u8; 2000];
-        let hash = ContentHash::of(&payload);
-        let (dir, root) = stored("a_read_within_less_loads_no_payload", at, &[payload]);
-        repaged(&file_of(&root, at), 1024);
-        let mut header = [0_u8; 18];
-        fs::File::open(file_of(&root, at))
-            .and_then(|mut file| file.read_exact(&mut header))
-            .expect("read the compartment file's header");
-        assert_eq!(
-            page_size(&header),
-            1024,
-            "the payload of 2,000 bytes continues on overflow pages"
-        );
-        let store = limited(&root, at, 1000);
-        let refused = (OVER_THE_LIMIT.0, OVER_THE_LIMIT.1.to_owned());
-        assert_eq!(
-            store
-                .get(at, &hash)
-                .map_err(|error| (error.kind(), error.detail().to_owned())),
-            Err(refused.clone()),
-            "get loads the payload, which passes the engine's limit"
-        );
-        for bound in [1999, 1000, 0] {
-            assert_eq!(
-                answer(&store, at, &hash, bound),
-                Ok(BoundedBlob::Longer(2000)),
-                "a read within {bound} loads no payload"
+        for (page, len, limit) in [(1024, 500, 400), (512, 400, 300)] {
+            let at = compartment(1);
+            let payload = vec![0x3c_u8; 2000];
+            let hash = ContentHash::of(&payload);
+            let (dir, root) = stored(
+                &format!("a_read_within_less_loads_no_payload_{page}"),
+                at,
+                &[payload],
             );
-        }
-        for bound in [2000, u64::MAX] {
+            if page != 512 {
+                repaged(&file_of(&root, at), page);
+            }
+            let mut header = [0_u8; 18];
+            fs::File::open(file_of(&root, at))
+                .and_then(|mut file| file.read_exact(&mut header))
+                .expect("read the compartment file's header");
             assert_eq!(
-                answer(&store, at, &hash, bound),
+                page_size(&header),
+                page,
+                "the payload of 2,000 bytes continues on overflow pages"
+            );
+            let store = limited(&root, at, 1000);
+            let refused = (OVER_THE_LIMIT.0, OVER_THE_LIMIT.1.to_owned());
+            assert_eq!(
+                store
+                    .get(at, &hash)
+                    .map_err(|error| (error.kind(), error.detail().to_owned())),
                 Err(refused.clone()),
-                "a read within {bound} loads the payload, as get does"
+                "get loads the payload, which passes the engine's limit"
             );
-        }
-        assert_eq!(store.fault(), None, "no read quarantines the handle");
-        drop(store);
+            for bound in [1999, 1000, 0] {
+                assert_eq!(
+                    answer(&store, at, &hash, bound),
+                    Ok(BoundedBlob::Longer(2000)),
+                    "a read within {bound} loads no payload"
+                );
+            }
+            for bound in [2000, u64::MAX] {
+                assert_eq!(
+                    answer(&store, at, &hash, bound),
+                    Err(refused.clone()),
+                    "a read within {bound} loads the payload, as get does"
+                );
+            }
+            assert_eq!(store.fault(), None, "no read quarantines the handle");
+            drop(store);
 
-        let on_its_page = compartment(2);
-        let short = vec![0x3d_u8; 500];
-        let short_hash = ContentHash::of(&short);
-        let (page_dir, page_root) = stored("a_payload_on_its_rows_page", on_its_page, &[short]);
-        repaged(&file_of(&page_root, on_its_page), 1024);
-        let store = limited(&page_root, on_its_page, 400);
-        assert_eq!(
-            answer(&store, on_its_page, &short_hash, 499),
-            Err(refused.clone()),
-            "the engine copies a payload on its row's page to take its length"
-        );
-        assert_eq!(store.fault(), None);
-        drop(store);
-        dir.finish();
-        page_dir.finish();
+            let on_its_page = compartment(2);
+            let short = vec![0x3d_u8; len];
+            let short_hash = ContentHash::of(&short);
+            let (page_dir, page_root) = stored(
+                &format!("a_payload_on_its_rows_page_{page}"),
+                on_its_page,
+                &[short],
+            );
+            if page != 512 {
+                repaged(&file_of(&page_root, on_its_page), page);
+            }
+            let store = limited(&page_root, on_its_page, limit);
+            let below = u64::try_from(len - 1).expect("a length fits u64");
+            assert_eq!(
+                answer(&store, on_its_page, &short_hash, below),
+                Err(refused.clone()),
+                "the engine copies a payload on its row's page to take its length"
+            );
+            assert_eq!(store.fault(), None);
+            drop(store);
+            dir.finish();
+            page_dir.finish();
+        }
     }
 
     #[test]
