@@ -25,7 +25,7 @@ use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
-    finish, step_verb, windowed,
+    finish, planned, step_verb, unclassified, windowed,
 };
 use crate::slot::{Attempt, Phase, SlotContext};
 
@@ -182,6 +182,20 @@ pub(crate) fn class_after(
 ) -> Result<Option<Class>, Failure> {
     let illegal = matches!(error, KernelError::IllegalTransition);
     classify(error, illegal && moved(&ctx.world().snapshot())).map(Some)
+}
+
+/// `planned` supplies the verdict for a plan refusal with a matching window.
+pub(crate) fn class_of(
+    ctx: &mut SlotContext,
+    error: &KernelError,
+    second: bool,
+    moved: impl FnOnce(&Snapshot) -> bool,
+) -> Result<Option<Class>, Failure> {
+    match planned(ctx, error, second) {
+        Some(true) => classify(error, true).map(Some),
+        Some(false) => Err(unclassified(error)),
+        None => class_after(ctx, error, moved),
+    }
 }
 
 pub(crate) fn not_running(task: TaskId) -> impl FnOnce(&Snapshot) -> bool {
@@ -687,7 +701,9 @@ impl Run {
                     // A park is refused once its witness settled: the kernel's second plan finds no open wait.
                     let settled =
                         |view: &Snapshot| then == StepEnd::Park && !open_wait(view, task, waits);
-                    class_after(ctx, &error, |view| not_running(task)(view) || settled(view))
+                    class_of(ctx, &error, true, |view| {
+                        not_running(task)(view) || settled(view)
+                    })
                 }
                 Some(Ok(())) => Err(Failure {
                     id: FailureId::Clause("bound.step".to_owned()),
@@ -760,7 +776,7 @@ impl Run {
                     }
                     Ok(None)
                 }
-                Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+                Some(Err(error)) => class_of(ctx, &error, step.is_some(), not_running(task)),
                 None => Ok(None),
             }
         })

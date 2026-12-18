@@ -20,7 +20,7 @@ use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 use crate::ports::{Cut, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
-use crate::slot::{Attempt, SlotContext, Unproven, unproven};
+use crate::slot::{Attempt, Refusal, SlotContext, Unproven, unproven};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
@@ -387,6 +387,43 @@ pub fn windowed(
         id: FailureId::UnclassifiedError,
         detail: format!("{error:?}"),
     })
+}
+
+const PLANS: u8 = 2;
+
+/// `PLAN_REFUSED` counts `IllegalTransition`, `WrongTask`, and task or event `NotFound` errors from planning
+/// `CommitStep`, `RegisterWait`, and `RequestEffect`.
+pub const PLAN_REFUSED: &str = "plan.refused";
+pub const PLAN_STALE: &str = "plan.stale";
+pub const PLAN_UNREPEATED: &str = "plan.unrepeated";
+
+/// For a plan refusal of the slot's last step, registration or request, `planned` returns whether the
+/// refusal's ground held in the store at the call's last new read. It returns `None` for any other error and
+/// for a call with no window. For a refusal with a matching window, `second` makes the call eligible for
+/// `PLAN_UNREPEATED`; `window.fresh.repeated` records whether the read repeated.
+pub(crate) fn planned(ctx: &mut SlotContext, error: &KernelError, second: bool) -> Option<bool> {
+    let refusal = Refusal::of(error)?;
+    ctx.count(PLAN_REFUSED);
+    let window = ctx.window(refusal.stage())?;
+    let rowless = matches!(error, KernelError::NotFound(Key::Task(_)));
+    if second && !rowless && !window.fresh.repeated {
+        ctx.count(PLAN_UNREPEATED);
+    }
+    if window.refused && !window.fresh.held {
+        ctx.count(PLAN_STALE);
+    }
+    match PLANS {
+        0 => None,
+        1 => Some(window.refused),
+        _ => Some(window.fresh.held),
+    }
+}
+
+pub(crate) fn unclassified(error: &KernelError) -> Failure {
+    Failure {
+        id: FailureId::UnclassifiedError,
+        detail: format!("{error:?}"),
+    }
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is

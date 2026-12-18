@@ -16,7 +16,7 @@ use tod_kernel::{CheckStage, KernelError};
 use crate::plan_tasks::request;
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
-use crate::roles::{Class, Did, Role, attempt, classify, fenced, step_verb};
+use crate::roles::{Class, Did, Role, attempt, classify, fenced, planned, step_verb, unclassified};
 use crate::slot::{Attempt, Phase, SlotContext};
 
 pub const KIND_STRAY: u16 = 0x0701;
@@ -498,10 +498,21 @@ impl Role for Stray {
         self.made.insert(form);
         let owed = owed(form, &call);
         let task = lease.map(|lease| lease.task);
+        let plans = matches!(
+            call,
+            Call::Step(..)
+                | Call::StepNaming(..)
+                | Call::Register(_)
+                | Call::StepAs(_)
+                | Call::RegisterAs(..)
+        );
         attempt(ctx, Attempt(form.name(), at, 0), |ctx| {
             let class: Option<Class> = match make(ctx, call.clone()) {
                 None => None,
                 Some(Err(error)) if error == owed => {
+                    if plans && planned(ctx, &error, true) == Some(false) {
+                        return Err(unclassified(&error));
+                    }
                     ctx.count(form.name());
                     None
                 }
@@ -511,7 +522,12 @@ impl Role for Stray {
                     if passed(form, &error, &after, task) {
                         None
                     } else {
-                        Some(classify(&error, moved(form, &after, task))?)
+                        let judged = plans.then(|| planned(ctx, &error, true)).flatten();
+                        match judged {
+                            Some(true) => Some(classify(&error, true)?),
+                            Some(false) => return Err(unclassified(&error)),
+                            None => Some(classify(&error, moved(form, &after, task))?),
+                        }
                     }
                 }
                 Some(Ok(())) if settled(form, &call, &ctx.world().snapshot()) => {

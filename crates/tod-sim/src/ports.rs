@@ -424,6 +424,9 @@ pub enum Stage {
     Denied,
     Size,
     Step,
+    Illegal,
+    Foreign,
+    Absent,
 }
 
 /// A valid refusal requires one store state during the call that contains all rows supporting the refusal.

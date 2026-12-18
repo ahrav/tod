@@ -11,8 +11,9 @@ use tod_core::ports::record_store::{
 };
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, OperationId,
-    Origin, Scope, ScopeId, Serves, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
+    ClaimState, CompartmentId, CorrelationId, Event, EventStatus, EvidenceRef, FencingToken, Key,
+    Link, OperationId, OperationState::Intended, Origin, Scope, ScopeId, Serves, SourceId, TaskId,
+    TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -561,6 +562,138 @@ pub enum Ground {
         park: bool,
         wait: Option<CorrelationId>,
     },
+    Plan {
+        task: TaskId,
+        token: FencingToken,
+        verb: Verb,
+        refusal: Refusal,
+    },
+}
+
+/// `Refusal` classifies errors from planning `CommitStep`, `RegisterWait`, and `RequestEffect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    Illegal,
+    Foreign,
+    Absent,
+}
+
+impl Refusal {
+    pub const ALL: [Self; 3] = [Self::Illegal, Self::Foreign, Self::Absent];
+
+    #[must_use]
+    pub const fn of(error: &KernelError) -> Option<Self> {
+        match error {
+            KernelError::IllegalTransition => Some(Self::Illegal),
+            KernelError::WrongTask => Some(Self::Foreign),
+            KernelError::NotFound(Key::Task(_) | Key::Event(_)) => Some(Self::Absent),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn stage(self) -> Stage {
+        match self {
+            Self::Illegal => Stage::Illegal,
+            Self::Foreign => Stage::Foreign,
+            Self::Absent => Stage::Absent,
+        }
+    }
+}
+
+/// `planned` returns the first refusal in the kernel's check order for `verb` over `view`. A missing task
+/// returns `Absent`. A task row whose token differs from `token` returns `None`, since the fence answers that
+/// call. A step follows `commit_step`, which accepts a named wait of another task.
+#[must_use]
+pub fn planned(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Refusal> {
+    use Refusal::{Absent, Foreign, Illegal};
+    let Some(held) = view.task(task) else {
+        return Some(Absent);
+    };
+    if held.fencing_token != token {
+        return None;
+    }
+    let idle = held.state != TaskState::Running;
+    let (then, handled, waits, bare) = match verb {
+        Verb::RequestEffect(to) => {
+            let mut stored = view.operations();
+            let past = stored
+                .any(|held| held.task == task && held.destination == *to && held.state != Intended);
+            return (idle && !past).then_some(Illegal);
+        }
+        Verb::RegisterWait(id) => {
+            return match view.wait(*id) {
+                Some(stored) if stored.task != task => Some(Foreign),
+                None if idle => Some(Illegal),
+                _ => None,
+            };
+        }
+        Verb::CommitStep {
+            then,
+            handled,
+            waits,
+            destinations,
+        } => (*then, handled, waits, destinations.is_empty()),
+        _ => return None,
+    };
+    if idle {
+        return Some(Illegal);
+    }
+    let completes = |event: &&Event, id: CorrelationId| {
+        event.correlation_id == Some(id)
+            && event.status == EventStatus::Pending
+            && event.compartment == held.compartment
+            && event.task.is_none_or(|bound| bound == task)
+    };
+    let mut named = BTreeMap::new();
+    let (mut chosen, mut unlisted, mut opened) = (BTreeSet::new(), false, false);
+    for &id in waits {
+        if named.contains_key(&id) {
+            continue;
+        }
+        if let Some(stored) = view.wait(id) {
+            named.insert(id, (stored.task, stored.state, false));
+            continue;
+        }
+        let completion = view.events().find(|event| completes(event, id));
+        let state = completion.map_or(WaitState::Open, |_| WaitState::Completed);
+        if let Some(event) = completion {
+            unlisted |= !handled.contains(&event.id);
+            chosen.insert(event.id);
+        }
+        opened |= state == WaitState::Open;
+        named.insert(id, (task, state, true));
+    }
+    for id in handled {
+        if chosen.contains(id) {
+            continue;
+        }
+        let Some(event) = view.event(*id) else {
+            return Some(Absent);
+        };
+        if event.task != Some(task) {
+            return Some(Foreign);
+        }
+        if let Some(id) = event.correlation_id
+            && event.status == EventStatus::Pending
+        {
+            let state = match named.get(&id) {
+                Some(&(_, state, put)) if put || state != WaitState::Open => Some(state),
+                _ => view.wait(id).map(|stored| stored.state),
+            };
+            if state.is_none_or(|state| state == WaitState::Open) {
+                return Some(Illegal);
+            }
+        }
+    }
+    let own = named.values().any(|&(owner, _, _)| owner == task);
+    let open = |stored: &Wait| stored.task == task && stored.state == WaitState::Open;
+    let refused = match then {
+        StepEnd::Continue => !handled.is_empty() && !own && bare,
+        StepEnd::Park => unlisted || !(opened || view.waits().any(open)),
+        StepEnd::Finish => opened || view.waits().any(open),
+    };
+    refused.then_some(Illegal)
 }
 
 impl Ground {
@@ -571,6 +704,7 @@ impl Ground {
             Self::Denied(_) => Stage::Denied,
             Self::TooLarge { .. } => Stage::Size,
             Self::Step { .. } => Stage::Step,
+            Self::Plan { refusal, .. } => refusal.stage(),
         }
     }
 
@@ -603,6 +737,12 @@ impl Ground {
                     (true, false) => snapshot.waits().any(open),
                 }
             }
+            Self::Plan {
+                task,
+                token,
+                verb,
+                refusal,
+            } => planned(snapshot, *task, *token, verb) == Some(*refusal),
         }
     }
 }
@@ -692,6 +832,18 @@ pub fn grounds(
             }
         }
         _ => {}
+    }
+    let plans = matches!(
+        verb,
+        Verb::CommitStep { .. } | Verb::RegisterWait(_) | Verb::RequestEffect(_)
+    );
+    if let Some(lease) = lease.filter(|_| plans) {
+        grounds.extend(Refusal::ALL.map(|refusal| Ground::Plan {
+            task: lease.task,
+            token: lease.token,
+            verb: verb.clone(),
+            refusal,
+        }));
     }
     grounds
 }
@@ -1754,9 +1906,9 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            COMPOSED, Counted, Ground, Mark, PAST_ROOM, REREAD, UNCOUNTED, Unproven, admitted,
-            commit_step, counted, denied, finished, finished_by, grounds, registration, reread,
-            unproven,
+            COMPOSED, Counted, Ground, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED, Unproven,
+            admitted, commit_step, counted, denied, finished, finished_by, grounds, planned,
+            registration, reread, unproven,
         };
         use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -1985,7 +2137,11 @@ mod tests {
         fn the_grounds_of_a_mark_a_bind_and_a_finish_count_the_entries_beside_the_chain() {
             let held = admitting(|_| ());
             let [mark, bind] = marks();
-            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+            let of = |mark: &Mark| {
+                let mut grounds = grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+                grounds.retain(|ground| !matches!(ground, Ground::Plan { .. }));
+                grounds
+            };
             let size = |least| Ground::TooLarge {
                 scope: scope(),
                 least,
@@ -2050,7 +2206,134 @@ mod tests {
                 ..step_mark(&[])
             };
             let of = grounds(&park.verb, park.lease.as_ref(), &view(Vec::new()), false);
-            assert_eq!(of, [step(true, named)]);
+            assert_eq!(of[..1], [step(true, named)]);
+            let stages: Vec<_> = of[1..].iter().map(Ground::stage).collect();
+            assert_eq!(stages, Refusal::ALL.map(Refusal::stage));
+        }
+
+        #[test]
+        fn planned_gives_the_first_refusal_of_a_request_a_registration_and_a_step() {
+            use super::StepEnd::{Continue, Finish, Park};
+            use Refusal::{Absent, Foreign, Illegal};
+            use tod_core::records::TaskState::{Running, Waiting};
+            let row = |state| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                Record::Task(held)
+            };
+            let view = |state, rows: Vec<Record>| snapshot([vec![row(state)], rows].concat());
+            let token = FencingToken::INITIAL;
+            let of = |view: &Snapshot, verb: &Verb| planned(view, task(), token, verb);
+            let step =
+                |then, handled: &[EventId], waits: &[CorrelationId], sends| Verb::CommitStep {
+                    then,
+                    handled: handled.to_vec(),
+                    waits: waits.to_vec(),
+                    destinations: vec![to(0); sends],
+                };
+            let (request, register) = (
+                Verb::RequestEffect(to(0)),
+                Verb::RegisterWait(correlation()),
+            );
+            let bare = step(Continue, &[], &[], 0);
+            for verb in [&request, &register, &bare] {
+                assert_eq!(of(&snapshot(Vec::new()), verb), Some(Absent));
+                let next = token.successor().expect("a token");
+                let parked = view(Waiting, Vec::new());
+                assert_eq!(planned(&parked, task(), next, verb), None);
+                assert_eq!(of(&parked, verb), Some(Illegal));
+                assert_eq!(of(&view(Running, Vec::new()), verb), None);
+            }
+
+            let mut sent = operation();
+            let intended = Record::Operation(sent.clone());
+            sent.state = tod_core::records::OperationState::Dispatched;
+            assert_eq!(of(&view(Waiting, vec![intended]), &request), Some(Illegal));
+            assert_eq!(
+                of(&view(Waiting, vec![Record::Operation(sent)]), &request),
+                None
+            );
+
+            let other = TaskId::mint(START, 30).expect("a time inside the id range");
+            let mut foreign = wait(WaitState::Open);
+            foreign.task = other;
+            let foreign = Record::Wait(foreign);
+            let open = Record::Wait(wait(WaitState::Open));
+            let settled = Record::Wait(wait(WaitState::Completed));
+            assert_eq!(
+                of(&view(Waiting, vec![foreign.clone()]), &register),
+                Some(Foreign)
+            );
+            assert_eq!(of(&view(Waiting, vec![open.clone()]), &register), None);
+
+            let plain = event(4, "k1");
+            let mut stray = event(6, "k3");
+            stray.task = Some(other);
+            let mut completion = event(5, "k2");
+            completion.correlation_id = Some(correlation());
+            let (first, done) = (plain.id, completion.id);
+            let handles = |id| step(Continue, &[id], &[], 1);
+            let running = |rows: Vec<Record>| view(Running, rows);
+            assert_eq!(of(&running(Vec::new()), &handles(first)), Some(Absent));
+            assert_eq!(
+                of(
+                    &running(vec![Record::Event(stray.clone())]),
+                    &handles(stray.id)
+                ),
+                Some(Foreign)
+            );
+            let plain = Record::Event(plain);
+            assert_eq!(of(&running(vec![plain.clone()]), &handles(first)), None);
+            let marks = step(Continue, &[first], &[], 0);
+            assert_eq!(of(&running(vec![plain.clone()]), &marks), Some(Illegal));
+            let names = step(Continue, &[first], &[correlation()], 0);
+            assert_eq!(of(&running(vec![plain.clone()]), &names), None);
+            assert_eq!(
+                of(&running(vec![plain.clone(), foreign]), &names),
+                Some(Illegal)
+            );
+
+            let bound = Record::Event(completion.clone());
+            assert_eq!(
+                of(&running(vec![bound.clone()]), &handles(done)),
+                Some(Illegal)
+            );
+            assert_eq!(
+                of(&running(vec![bound.clone(), open.clone()]), &handles(done)),
+                Some(Illegal)
+            );
+            assert_eq!(
+                of(
+                    &running(vec![bound.clone(), settled.clone()]),
+                    &handles(done)
+                ),
+                None
+            );
+
+            let park = |handled: &[EventId], waits: &[CorrelationId]| step(Park, handled, waits, 0);
+            assert_eq!(of(&running(Vec::new()), &park(&[], &[])), Some(Illegal));
+            assert_eq!(
+                of(&running(vec![settled.clone()]), &park(&[], &[])),
+                Some(Illegal)
+            );
+            assert_eq!(of(&running(vec![open.clone()]), &park(&[], &[])), None);
+            assert_eq!(of(&running(Vec::new()), &park(&[], &[correlation()])), None);
+            completion.task = None;
+            let early = Record::Event(completion);
+            let beside = park(&[], &[correlation()]);
+            assert_eq!(of(&running(vec![early.clone()]), &beside), Some(Illegal));
+            let listed = park(&[done], &[correlation()]);
+            assert_eq!(of(&running(vec![early.clone()]), &listed), Some(Illegal));
+            let mut second = wait(WaitState::Open);
+            second.correlation_id = CorrelationId::mint(START, 31).expect("a time in range");
+            assert_eq!(
+                of(&running(vec![early, Record::Wait(second)]), &listed),
+                None
+            );
+
+            let finish = step(Finish, &[], &[], 0);
+            assert_eq!(of(&running(vec![open]), &finish), Some(Illegal));
+            assert_eq!(of(&running(vec![settled]), &finish), None);
         }
 
         fn finding() -> SubjectId {

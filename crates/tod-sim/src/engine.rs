@@ -2094,9 +2094,11 @@ impl Engine for Run {
                 ..
             }
         );
-        let bulk = matches!(verb, Verb::CommitStep { then, destinations, .. }
-            if *then != StepEnd::Finish && destinations.len() + 2 > TRANSACTION_BOUND);
-        let windowed = finish || bulk || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let plans = matches!(
+            verb,
+            Verb::CommitStep { .. } | Verb::RegisterWait(_) | Verb::RequestEffect(_)
+        );
+        let windowed = plans || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
         let judged = self.world.judged().is_some();
         let finish = finish && judged && self.oracle == Oracle::On;
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {

@@ -14,8 +14,10 @@ use crate::plan_tasks::{MAX_ROWS, RowPlan};
 use crate::plan_waits::{Class, WaitRow, completion};
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId, Word};
-use crate::roles::tasks::{Held, Host, class_after, event_at, not_running, step_form};
-use crate::roles::{Class as Answer, Did, attempt, classify, fenced, step_verb};
+use crate::roles::tasks::{Held, Host, class_of, event_at, not_running, step_form};
+use crate::roles::{
+    Class as Answer, Did, attempt, classify, fenced, planned, step_verb, unclassified,
+};
 use crate::slot::{Attempt, Phase, SlotContext};
 
 /// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
@@ -253,7 +255,7 @@ pub(crate) fn register(
                 }
                 Ok(None)
             }
-            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+            Some(Err(error)) => class_of(ctx, &error, true, not_running(task)),
             None => Ok(None),
         }
     })
@@ -290,7 +292,7 @@ pub(crate) fn park_beside(
                 if stands && error == KernelError::IllegalTransition {
                     ctx.count(witness::PARK_BESIDE_REFUSED);
                 }
-                class_after(ctx, &error, |view| stands || not_running(task)(view))
+                class_of(ctx, &error, true, |view| stands || not_running(task)(view))
             }
             None => Ok(None),
         }
@@ -321,9 +323,9 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
                 ctx.drop_lease();
                 Ok(None)
             }
-            Some(Err(error)) => {
-                class_after(ctx, &error, |view| not_running(task)(view) || !open(view))
-            }
+            Some(Err(error)) => class_of(ctx, &error, true, |view| {
+                not_running(task)(view) || !open(view)
+            }),
             None => Ok(None),
         }
     })
@@ -354,6 +356,9 @@ fn refused(
     let illegal = matches!(error, KernelError::IllegalTransition);
     if illegal && state == Some(TaskState::Running) {
         ctx.count(witness::PARK_NO_OPEN_WAIT);
+    }
+    if planned(ctx, &error, true) == Some(false) {
+        return Err(unclassified(&error));
     }
     classify(&error, illegal).map(Some)
 }
