@@ -36,7 +36,8 @@ including a directory in place of the candidate or a newly populated index at 07
 A failed change of mode answers `Failed` at `set the index's mode` with the system error's class and number. A
 metadata read error other than an absent name answers `Failed` at `read a store file's metadata`. The repair works
 by path: closing a descriptor of the index would drop locks held by other connections in this process. The repair
-changes no contents or names. An empty log at 0400 is refused as before. `from_connection` runs no repair, since
+changes no contents or names. The log keeps the answers of #310: `open` sets an empty log at a masked mode with no
+group or other bit to 0600 and refuses a log with bytes at 0400. `from_connection` runs no repair, since
 its caller opened the connection.
 
 The repair needs no lock. A file of no bytes is one that the engine has not written, as
@@ -112,10 +113,11 @@ empty index at 0400, read when the directory's handle opens. A separate test giv
 UID different from the index's UID and checks for `Failed` at `open the store file`, class `Other`, code 0.
 
 One landed case is edited, since it asserts the answer that this entry changes.
-`open_refuses_an_engine_file_without_the_owners_write_bit` in `tests/store_file.rs` planted an empty log at 0400, an
-empty index at 0400 and an empty log at 0600 beside a closed store, and asserted that `open` refuses the two at 0400
-with the directory's listing unchanged and passes the third. The index's arm now joins the passing arm, and that arm
-asserts that the engine file stands at 0600 while the handle is open; the log's arm at 0400 stands as it was.
+`open_refuses_an_engine_file_without_the_owners_write_bit` in `tests/store_file.rs` plants a log of one byte at 0400,
+where the byte is the edit of #310, an empty index at 0400 and an empty log at 0600 beside a closed store. It asserts
+that `open` refuses the log at 0400 with the directory's listing unchanged and passes the other two. The index's arm
+is this entry's: it joins the passing arm, and that arm asserts that the engine file stands at 0600 while the handle
+is open.
 
 ## What stays
 
@@ -133,8 +135,8 @@ asserts that the engine file stands at 0600 while the handle is open; the log's 
    directory, among them the record store's and the spool's directories and main files, that another user owns or
    that has a group or other bit, and it checked no file system's type; a deployment keeps XFS as its condition
    until that ticket lands.
-2. The log. An empty log at a masked mode keeps every landed answer; `open` refuses one without the owner's write
-   bit.
+2. The log. A log at a masked mode keeps every landed answer, which is that of #310: `open` sets an empty log with no
+   group or other bit to 0600 and refuses a log with bytes that lacks its owner's read bit or write bit.
 3. Adopted connections. `from_connection` runs no repair. Beside an empty index at 0400 it answers as on the base: a
    handle that reads and whose first write fails, or, beside a log that holds bytes, `Failed` at the step of #277;
    at 0200 and 0000 the engine's first read fails. The caller's duty for writable engine files stands.
