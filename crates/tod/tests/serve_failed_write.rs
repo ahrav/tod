@@ -32,6 +32,7 @@ const BLOCK: u64 = 512;
 const MARGIN: u64 = 64 * 1024;
 const INDEX_FILE_LEN: u64 = 32_768;
 const READS: &str = "@reads ";
+const SETTLED: &str = "@settled";
 const DISK: &str = "disk";
 const DISK_KIB: u64 = 4096;
 
@@ -180,6 +181,7 @@ fn full_disk(root: &Path, clock: &StoreClock, adapter: &str, arrivals: &[Arrival
     );
     assert!(!filler.exists(), "the stop point removed the filler");
     settled_after(root, arrivals);
+    println!("{SETTLED} {adapter}");
 }
 
 fn filled(path: &Path, cap: u64) -> u64 {
@@ -520,6 +522,11 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
         (before, issued),
         "the acknowledgement stands where it stood ahead of the first host"
     );
+    assert_eq!(
+        positions(&producer(&layout)),
+        (before, issued),
+        "a handle opened behind the close of the kept one reads the same positions"
+    );
     assert!(before < issued, "{before:?} {issued:?}");
     assert_eq!(
         (pending.arrivals(), pending.position()),
@@ -581,6 +588,19 @@ fn on_a_full_disk(test: &str, adapter: &str) {
     let ran = support::ran(shelled(&unshare, &mount, &command), &role);
     eprintln!("{}", reads_of(&ran));
     assert!(ran.status.success(), "{}", text(&ran));
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let mark = format!("{SETTLED} {adapter}");
+    let marks = out
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.ends_with(&mark));
+    let marks: Vec<usize> = marks.map(|(at, _)| at).collect();
+    let reads = out.lines().position(|line| line.contains(READS));
+    assert!(
+        matches!(marks[..], [at] if reads.is_some_and(|reads| reads < at)),
+        "one completion mark behind the line of the reads: {}",
+        text(&ran)
+    );
     case.finish_empty(DISK);
 }
 
@@ -599,11 +619,19 @@ fn a_full_disk_child_over_a_directory_that_is_no_mount_fails_ahead_of_its_first_
     let case = Case::new("serve-disk-unmounted");
     let disk = case.root().join(DISK);
     fs::create_dir(&disk).expect("the directory that stands in for the mount");
-    let ran = support::spawn("child", "full disk records", case.root(), &LINE);
+    let watched = [disk.clone(), case.root().to_path_buf()];
+    let end = case.root().join("end");
+    let (ran, made) = support::watch::during(&end, &watched, support::watch::NAMES, || {
+        support::spawn("child", "full disk records", case.root(), &LINE)
+    });
     let err = String::from_utf8_lossy(&ran.stderr);
     assert!(!ran.status.success(), "{}", text(&ran));
     let named = format!("{} is no mount of its own", disk.display());
     assert!(err.contains(&named), "{err}");
+    assert!(
+        made.is_empty(),
+        "the child made or removed a name ahead of its refusal: {made:?}"
+    );
     case.finish_empty(DISK);
 }
 
@@ -632,7 +660,7 @@ fn the_filler_stops_at_its_cap_and_removes_its_file_where_no_file_system_fills()
     let stopped = std::panic::catch_unwind(|| filled(&filler, cap));
     let stopped = stopped.expect_err("the filler meets no full file system");
     let message = stopped.downcast_ref::<String>().expect("a panic message");
-    let named = format!("the filler wrote {}", cap + 1);
+    let named = format!("the filler wrote {} ", cap + 1);
     assert!(message.starts_with(&named), "{message}");
     assert!(!filler.exists(), "the filler is removed");
     case.finish();
@@ -673,7 +701,8 @@ fn a_full_disk_leg_with_no_mount_program_fails_unless_the_variable_lists_its_key
         let waived = rerun(Some(keys));
         let err = String::from_utf8_lossy(&waived.stderr);
         assert!(waived.status.success(), "{keys:?}: {}", text(&waived));
-        assert!(err.lines().any(|line| line == passed), "{keys:?}: {err}");
+        let lines = err.lines().filter(|line| *line == passed).count();
+        assert_eq!(lines, 1, "{keys:?}: one passed-over line: {err}");
     }
     case.finish();
 }
