@@ -249,6 +249,7 @@ fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
         },
         &File::sync_all,
     );
+    let answer = adopted.map(drop);
     assert_eq!(
         seen.get(),
         Some((0o400, 0)),
@@ -260,7 +261,7 @@ fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
             class: ErrorClass::Other,
             code: 8,
         };
-        assert_eq!(adopted.map(drop), Err(refused), "beside a log with bytes");
+        assert_eq!(answer, Err(refused), "beside a log with bytes");
         assert_eq!(bytes(&dir), before, "the log keeps its bytes");
     }
     remove(&dir);
