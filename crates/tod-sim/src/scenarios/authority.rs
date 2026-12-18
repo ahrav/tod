@@ -4,7 +4,7 @@ use crate::engine::run;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::report::{Case, Oracle, Report};
 use crate::roles::operator::Operator;
-use crate::roles::reviewer::Reviewer;
+use crate::roles::reviewer::{Pair, Reviewer};
 use crate::scenarios::tasks::{I2_SHAPE, captured, run_shape, scenario};
 use crate::scenarios::waits::I6_CRASH_SHAPE;
 
@@ -66,6 +66,21 @@ pub const FILLER: usize = PAGE_BOUND - LINKS;
 pub const I4_SWING: &str = "sim::i4::a_finish_beside_two_results_disputed_in_turn";
 
 pub const SWAY: u32 = 16;
+
+pub const I4_ORIGIN: &str = "sim::i4::a_finish_beside_two_owner_links_in_turn";
+
+pub const I4_KIND: &str = "sim::i4::a_finish_beside_two_judges_links_in_turn";
+
+pub const I4_NONE_ORIGIN: &str =
+    "sim::i4::a_finish_that_counts_no_link_beside_two_owner_links_in_turn";
+
+pub const I4_NONE_KIND: &str =
+    "sim::i4::a_finish_that_counts_no_link_beside_two_judges_links_in_turn";
+
+fn swayed(case: &'static str, links: usize, pair: Pair, seed: u64, oracle: Oracle) -> Report {
+    let reviewer = Reviewer::swaying(pair, SWAY);
+    judged(case, (links, PAGE_BOUND - links), reviewer, seed, oracle)
+}
 
 fn judged(
     case: &'static str,
@@ -143,6 +158,26 @@ pub fn cases() -> Vec<Case> {
                 let reviewer = Reviewer::swinging(SWAY);
                 judged(I4_SWING, (LINKS, FILLER), reviewer, seed, oracle)
             },
+        },
+        Case {
+            name: I4_ORIGIN,
+            invariant: 4,
+            run: |seed, oracle| swayed(I4_ORIGIN, LINKS, Pair::Origin, seed, oracle),
+        },
+        Case {
+            name: I4_KIND,
+            invariant: 4,
+            run: |seed, oracle| swayed(I4_KIND, LINKS, Pair::Kind, seed, oracle),
+        },
+        Case {
+            name: I4_NONE_ORIGIN,
+            invariant: 4,
+            run: |seed, oracle| swayed(I4_NONE_ORIGIN, 0, Pair::Origin, seed, oracle),
+        },
+        Case {
+            name: I4_NONE_KIND,
+            invariant: 4,
+            run: |seed, oracle| swayed(I4_NONE_KIND, 0, Pair::Kind, seed, oracle),
         },
     ]
 }

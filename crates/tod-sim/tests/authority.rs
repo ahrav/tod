@@ -13,11 +13,11 @@ use tod_sim::roles::{
     MARK_TOO_LARGE,
 };
 use tod_sim::scenarios::authority::{
-    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_PAGE, I4_RESULTS, I4_ROOM, I4_SPAN, I4_SWING, SWAY,
-    cases,
+    I4, I4_DENIAL, I4_KIND, I4_LADDER, I4_LINKS, I4_NONE_KIND, I4_NONE_ORIGIN, I4_ORIGIN, I4_PAGE,
+    I4_RESULTS, I4_ROOM, I4_SPAN, I4_SWING, SWAY, cases,
 };
 
-const WITNESSES: [(&str, Option<&str>); 39] = [
+const WITNESSES: [(&str, Option<&str>); 45] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
@@ -57,6 +57,12 @@ const WITNESSES: [(&str, Option<&str>); 39] = [
     (FINISH_BLOBS, Some(I4_LINKS)),
     (FINISH_UNVERIFIED, Some(I4_LINKS)),
     (review::SWUNG, Some(I4_SWING)),
+    (review::PLANTED, Some(I4_ORIGIN)),
+    (review::UPROOTED, Some(I4_ORIGIN)),
+    (review::SWAYED, Some(I4_ORIGIN)),
+    (review::SWAYED, Some(I4_KIND)),
+    (review::SWAYED, Some(I4_NONE_ORIGIN)),
+    (review::SWAYED, Some(I4_NONE_KIND)),
 ];
 
 const ORACLE_SEED: u64 = 7;
@@ -275,6 +281,39 @@ fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
         assert_eq!(plain.digest(), report.digest(), "seed {seed}");
     }
     assert!(swung >= 64, "{swung}");
+}
+
+#[test]
+fn every_dev_seed_of_the_four_pair_cases_passes_and_uproots_each_pair() {
+    for name in [I4_ORIGIN, I4_KIND, I4_NONE_ORIGIN, I4_NONE_KIND] {
+        let (mut swayed, mut refused) = (0, 0);
+        for seed in SWEEP_SEEDS {
+            let report = run_case(name, seed);
+            let text = report.failure_text().unwrap_or_default();
+            assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
+            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+            let planted = count(review::PLANTED);
+            assert_eq!(planted, count(review::UPROOTED), "{name}, seed {seed}");
+            assert!(
+                count(review::SWAYED) <= planted * u64::from(SWAY),
+                "{name}, seed {seed}"
+            );
+            swayed += count(review::SWAYED);
+            refused += count(FINISH_BLOBS);
+            let cases = cases();
+            let case = cases.iter().find(|case| case.name == name);
+            let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
+            assert_eq!(
+                plain.failure, None,
+                "{name}, seed {seed} with the oracle off"
+            );
+            assert_eq!(plain.digest(), report.digest(), "{name}, seed {seed}");
+        }
+        assert!(
+            swayed >= 64 && refused >= 4,
+            "{name}: {swayed} and {refused}"
+        );
+    }
 }
 
 #[test]

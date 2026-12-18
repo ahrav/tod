@@ -1,7 +1,8 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    Claim, ClaimId, ClaimState, ContentHash, EvidenceRef, Key, Link, LinkId, ScopeId, TaskState,
+    Claim, ClaimId, ClaimState, ContentHash, EvidenceRef, Key, Link, LinkId, LinkKind, Origin,
+    ScopeId, TaskState,
 };
 
 use crate::report::Failure;
@@ -29,6 +30,18 @@ pub mod witness {
     pub const DRAWN: &str = "review.drawn";
     pub const SETTLED: &str = "review.settled";
     pub const SWUNG: &str = "review.swung";
+    pub const PLANTED: &str = "review.planted";
+    pub const SWAYED: &str = "review.swayed";
+    pub const UPROOTED: &str = "review.uprooted";
+}
+
+/// `Pair` selects how `Reviewer::swaying` removes one link from a finish's count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pair {
+    /// The link leaves `OwnerLinkTo`: its origin becomes `Origin::Agent`.
+    Origin,
+    /// The link stays in `OwnerLinkTo` as a `cites` link.
+    Kind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +67,9 @@ enum Move {
     Draw,
     Settle,
     Swing,
+    Plant,
+    Sway,
+    Uproot,
 }
 
 impl Move {
@@ -80,11 +96,17 @@ impl Move {
             Self::Draw => 13,
             Self::Settle => 14,
             Self::Swing => 15,
+            Self::Plant => 16,
+            Self::Sway => 17,
+            Self::Uproot => 18,
         }
     }
 
     const fn counter(self) -> &'static str {
         match self {
+            Self::Plant => witness::PLANTED,
+            Self::Sway => witness::SWAYED,
+            Self::Uproot => witness::UPROOTED,
             Self::Dispute => witness::DISPUTED,
             Self::Verify => witness::VERIFIED,
             Self::Narrow(row) => witness::NARROWED[row],
@@ -143,6 +165,7 @@ pub struct Reviewer {
     links: bool,
     sway: u32,
     swings: u32,
+    pair: Option<Pair>,
 }
 
 impl Default for Reviewer {
@@ -152,6 +175,7 @@ impl Default for Reviewer {
             links: false,
             sway: 0,
             swings: 0,
+            pair: None,
         }
     }
 }
@@ -178,6 +202,93 @@ impl Reviewer {
             ..Self::default()
         }
     }
+
+    /// Each trip starts with `Move::Plant`, followed by up to `sway` fault-phase `Move::Sway` commits and
+    /// then `Move::Uproot`. Each finding has two links with empty `evidence`: one sorts before the
+    /// finding's fixture links and the other after them. Between `Plant` and `Uproot` exactly one of the
+    /// two is an owner `judges` link. Each `Sway` swaps their roles in one commit; `pair` selects how the
+    /// outgoing link leaves the count.
+    #[must_use]
+    pub fn swaying(pair: Pair, sway: u32) -> Self {
+        Self {
+            sway,
+            pair: Some(pair),
+            ..Self::default()
+        }
+    }
+}
+
+const NEAR: u128 = 0x11a0;
+
+fn pairs(ctx: &SlotContext, snapshot: &Snapshot) -> Vec<[Link; 2]> {
+    let kind = LinkKind::new("judges").expect("a valid label");
+    let mut pairs = Vec::new();
+    for (at, ordinal) in (0_u128..).zip(0..ctx.world().fixture().subjects) {
+        let finding = ctx.world().subject(ordinal);
+        let mut links = snapshot
+            .records()
+            .values()
+            .filter_map(|held| match held.record() {
+                Record::Link(link) if link.to == finding => Some(link),
+                _ => None,
+            });
+        let Some(first) = links.next() else {
+            continue;
+        };
+        let ids = (
+            LinkId::mint(first.created_at, NEAR + at),
+            LinkId::mint(first.created_at, FAR - at),
+        );
+        let (Some(near), Some(far)) = ids else {
+            continue;
+        };
+        let standing = |id| Link {
+            id,
+            kind: kind.clone(),
+            origin: Origin::Owner,
+            evidence: Vec::new(),
+            ..first.clone()
+        };
+        pairs.push([standing(near), standing(far)]);
+    }
+    pairs
+}
+
+fn stands(snapshot: &Snapshot, link: &Link) -> bool {
+    let held = snapshot.records().get(&Key::Link(link.id));
+    matches!(held.map(Versioned::record),
+        Some(Record::Link(held)) if held.origin == Origin::Owner && held.kind == link.kind)
+}
+
+fn swayed(snapshot: &Snapshot, pairs: &[[Link; 2]], pair: Pair, chosen: Move) -> Vec<Record> {
+    let cites = LinkKind::new("cites").expect("a valid label");
+    let out = |link: &Link, uprooted: bool| {
+        let mut link = link.clone();
+        if uprooted || pair == Pair::Origin {
+            link.origin = Origin::Agent;
+        }
+        if uprooted || pair == Pair::Kind {
+            link.kind = cites.clone();
+        }
+        link
+    };
+    let mut rows = Vec::new();
+    for [near, far] in pairs {
+        let stood = match chosen {
+            Move::Plant => Some(0),
+            Move::Sway => Some(usize::from(stands(snapshot, near))),
+            _ => None,
+        };
+        for (at, link) in [near, far].into_iter().enumerate() {
+            let row = if stood == Some(at) {
+                link.clone()
+            } else {
+                out(link, stood.is_none())
+            };
+            rows.push(Record::Link(row));
+        }
+    }
+    rows
 }
 
 fn scopes(ctx: &SlotContext, snapshot: &Snapshot) -> Option<[ScopeId; 2]> {
@@ -451,7 +562,7 @@ impl Role for Reviewer {
             Vec::new()
         };
         let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
-        let far = if self.sway > 0 {
+        let far = if self.sway > 0 && self.pair.is_none() {
             seconds(&snapshot, &judged, |at| FAR - at)
         } else {
             Vec::new()
@@ -474,7 +585,15 @@ impl Role for Reviewer {
             .iter()
             .any(|(link, claim)| held(Key::Link(link.id)) && !held(Key::Claim(claim.id)));
         let undrawn = drawn.iter().any(|(link, _)| !held(Key::Link(link.id)));
-        let back = if malformed {
+        let pairs = if self.pair.is_some() {
+            pairs(ctx, &snapshot)
+        } else {
+            Vec::new()
+        };
+        let planted = pairs.iter().flatten().any(|link| stands(&snapshot, link));
+        let back = if planted {
+            Some(if swings { Move::Sway } else { Move::Uproot })
+        } else if malformed {
             Some(Move::Attach)
         } else if near_stands || contested(&snapshot, &far) {
             Some(if swings { Move::Swing } else { Move::Withdraw })
@@ -491,7 +610,12 @@ impl Role for Reviewer {
             let links = links.into_iter().flatten();
             let draw = undrawn.then_some(Move::Draw);
             let all = Move::FIRST.into_iter().chain(links).chain(draw);
-            for first in all.filter(|first| self.sway == 0 || *first == Move::Contest) {
+            let only = match (self.pair, self.sway) {
+                (Some(_), _) => Some(Move::Plant),
+                (None, 0) => None,
+                (None, _) => Some(Move::Contest),
+            };
+            for first in only.map_or_else(|| all.collect(), |only| vec![only]) {
                 candidates.push((first.ordinal(), first));
             }
         }
@@ -504,6 +628,10 @@ impl Role for Reviewer {
             let link = |(link, _): &(Link, Claim)| Record::Link(link.clone());
             let result = |(_, claim): &(Link, Claim)| Record::Claim(claim.clone());
             let applied = match (chosen, chosen.second()) {
+                (Move::Plant | Move::Sway | Move::Uproot, _) => {
+                    let pair = self.pair.unwrap_or(Pair::Origin);
+                    store(ctx, swayed(&snapshot, &pairs, pair, chosen))
+                }
                 (Move::Swing, _) => {
                     let out = in_state(standing, ClaimState::Claimed);
                     store(
@@ -520,8 +648,8 @@ impl Role for Reviewer {
             if applied {
                 ctx.count(chosen.counter());
                 match chosen {
-                    Move::Contest => self.swings = self.sway,
-                    Move::Swing => self.swings = self.swings.saturating_sub(1),
+                    Move::Contest | Move::Plant => self.swings = self.sway,
+                    Move::Swing | Move::Sway => self.swings = self.swings.saturating_sub(1),
                     _ => {}
                 }
                 if starts {
@@ -535,7 +663,48 @@ impl Role for Reviewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Move, next};
+    use std::sync::Arc;
+
+    use tod_core::ports::record_store::Record;
+    use tod_core::records::Origin;
+
+    use super::{Move, Pair, next, pairs, stands, swayed};
+    use crate::world::testing::{A, fixture, rig_with};
+
+    #[test]
+    fn a_sway_stands_the_other_link_of_each_pair_and_an_uproot_stands_neither() {
+        let mut filled = fixture();
+        (filled.links, filled.filler) = (2, 0);
+        let rig = rig_with(filled);
+        let world = Arc::clone(&rig.shared.world);
+        let ctx = rig.slot(A, 0);
+        let snapshot = world.snapshot();
+        let pairs = pairs(&ctx, &snapshot);
+        assert_eq!(pairs.len(), 2);
+        for pair in [Pair::Origin, Pair::Kind] {
+            let rows = swayed(&snapshot, &pairs, pair, Move::Plant);
+            let links: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    Record::Link(link) => Some(link),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(links.len(), 4);
+            for (at, link) in links.iter().enumerate() {
+                let counts = link.origin == Origin::Owner && link.kind.as_str() == "judges";
+                assert_eq!(counts, at % 2 == 0, "{pair:?}, row {at}");
+                assert!(link.evidence.is_empty());
+                let indexed = link.origin == Origin::Owner;
+                assert_eq!(indexed, pair == Pair::Kind || at % 2 == 0, "{pair:?}");
+            }
+            let uprooted = swayed(&snapshot, &pairs, pair, Move::Uproot);
+            assert!(uprooted.iter().all(|row| matches!(row,
+                Record::Link(link) if link.origin == Origin::Agent && link.kind.as_str() == "cites")));
+        }
+        assert!(pairs.iter().flatten().all(|link| !stands(&snapshot, link)));
+        rig.engine.release();
+    }
 
     fn after(state: (bool, bool, bool), chosen: Move) -> (bool, bool, bool) {
         let (mut disputed, mut source, mut root) = state;

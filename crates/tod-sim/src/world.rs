@@ -41,7 +41,7 @@ pub struct Fixture {
     pub links: usize,
     /// Each finding also has `filler` owner links of kind `cites` and `filler` `Verified` claims, each
     /// citing a blob of its own. In key order the `judges` links hold the first `links - 1` places and the
-    /// last place among the finding's links.
+    /// last place among the finding's links. With `links` at 0 every link of the finding is a `cites` link.
     pub filler: usize,
 }
 
@@ -181,7 +181,8 @@ impl World {
         host.record_store().set(start);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
-        let judges = (fixture.links > 0).then(|| CompartmentId::of(checked(scope())));
+        let judges =
+            (fixture.links + fixture.filler > 0).then(|| CompartmentId::of(checked(scope())));
         let root = scope().ok_or(CommitError::Invalid)?;
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
@@ -237,7 +238,7 @@ impl World {
                 for (place, id) in links.into_iter().enumerate() {
                     let from = checked(SubjectId::mint(start, entropy.next_u128()));
                     let owner = Origin::Owner;
-                    if place + 1 >= fixture.links && place + 1 < total {
+                    if place + 1 >= fixture.links && (place + 1 < total || fixture.links == 0) {
                         let kind = cites.clone();
                         let link =
                             Link::new(id, from, finding, kind, owner, root, compartment, start);
@@ -1149,6 +1150,38 @@ mod tests {
             let last = links[TRANSACTION_BOUND - 1].evidence.first();
             let result = claims.iter().find(|claim| claim.id == *counted);
             assert_eq!(result.and_then(|claim| claim.evidence.first()), last);
+        }
+    }
+
+    #[test]
+    fn a_finding_with_filler_alone_holds_a_page_of_cites_links_and_a_claim_for_each() {
+        use tod_core::records::{ClaimState, Origin};
+        let mut filled = fixture();
+        (filled.links, filled.filler) = (0, TRANSACTION_BOUND);
+        let world = World::new(5, START, filled);
+        let snapshot = world.snapshot();
+        let judged = world.judged().expect("a fixture with filler");
+        assert!(judged.last.is_empty());
+        for at in 0..2 {
+            let finding = world.subject(at);
+            let links = snapshot.records().values().filter_map(|held| {
+                let Record::Link(link) = held.record() else {
+                    return None;
+                };
+                (link.to == finding).then_some(link)
+            });
+            let links: Vec<_> = links.collect();
+            assert_eq!(links.len(), TRANSACTION_BOUND);
+            let cites = |link: &&tod_core::records::Link| {
+                link.kind.as_str() == "cites" && link.evidence.is_empty()
+            };
+            assert!(links.iter().all(|link| link.origin == Origin::Owner));
+            assert!(links.iter().all(cites));
+            let claims = snapshot.records().values().filter(|held| {
+                matches!(held.record(), Record::Claim(claim)
+                    if claim.subject == finding && claim.state == ClaimState::Verified)
+            });
+            assert_eq!(claims.count(), TRANSACTION_BOUND);
         }
     }
 
