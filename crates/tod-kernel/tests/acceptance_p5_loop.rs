@@ -3226,6 +3226,16 @@ mod acceptance {
             }
         }
 
+        fn row_at(store: &InMemoryRecordStore, task: TaskId) -> (Task, u64) {
+            let row = store.get(&Key::Task(task)).unwrap();
+            let row = row.expect("a stored task");
+            let version = row.version();
+            match row.into_record() {
+                Record::Task(task) => (task, version),
+                other => panic!("{other:?} under a task key"),
+            }
+        }
+
         fn claims_at_a_page_of_one_behind_a_task_at_the_bound(
             expired: u64,
             gap: u64,
@@ -3284,21 +3294,32 @@ mod acceptance {
             let clock = fx.rig.worker_store();
             let past = Timestamp::from_millis(eligible.as_millis() + 1);
             let renewals = Arc::new(Mutex::new(Vec::new()));
+            let relisting = Arc::new(Mutex::new(None));
             let mut renewal = late_renewal.then(|| {
                 let renewals = renewals.clone();
+                let relisting = relisting.clone();
                 move || {
                     let answer = holder.renew(&Lease::new(bound, token, expired));
+                    let row = row_at(&clock, bound);
                     locked(&renewals).push((answer, renewer.commit_attempts()));
                     clock.set(past);
+                    let listed = holder.next_work(PageLimit::MAX).unwrap().claimable;
+                    *locked(&relisting) = Some((row, listed));
                 }
             });
             let written = Arc::new(Mutex::new(Vec::new()));
             let log = written.clone();
             let noted = note.clone();
+            let rows = fx.rig.worker_store();
+            let first = Arc::new(Mutex::new(None));
+            let at_refusal = first.clone();
             fx.store.record_commits(move |applied| {
                 let keys = applied.puts().iter().map(Put::key);
                 locked(&log).extend(keys.filter(|key| matches!(key, Key::Task(_) | Key::Note(_))));
                 let refused = applied.puts().iter().any(|put| put.key() == noted);
+                if refused {
+                    locked(&at_refusal).get_or_insert_with(|| row_at(&rows, bound));
+                }
                 if let Some(renew) = renewal.take_if(|_| refused) {
                     renew();
                 }
@@ -3338,6 +3359,12 @@ mod acceptance {
                 past.as_millis(),
                 "{leg}: the store's clock past the pending task's claimable time"
             );
+            let refused = locked(&first).take();
+            let refused = refused.expect("a read behind the commit of the first refusal's note");
+            assert_eq!(
+                refused, stored,
+                "{leg}: the first refused claim leaves the task's row at its stored version"
+            );
 
             let mut standing = stored;
             if late_renewal {
@@ -3348,13 +3375,19 @@ mod acceptance {
                 );
                 standing.0.lease_expires_at = Some(renewed);
                 standing.1 += 1;
+                let relisting = locked(&relisting).take();
+                let (row, listed) = relisting.expect("a read and a listing behind the renewal");
+                assert_eq!(
+                    row, standing,
+                    "the renewal's commit moves the task's expiry, one version on, and nothing else"
+                );
                 assert!(
                     renewed.as_millis() < fx.now(),
                     "the store's clock has passed the renewed expiry"
                 );
                 assert_eq!(
-                    due(&fx, bound),
-                    Some(relisted),
+                    (due(&fx, bound), listed),
+                    (Some(relisted), vec![bound, pending]),
                     "the renewed task is due again, one millisecond past its expiry and ahead of the pending task"
                 );
             }
