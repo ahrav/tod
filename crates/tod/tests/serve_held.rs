@@ -1897,7 +1897,11 @@ fn full_child(layout: &Layout, clock: &StoreClock, opened: Opened, spec: &str) {
     };
     PAYLOAD_LEN.store(len, Ordering::SeqCst);
     let root = kill::dir();
-    support::append(layout, &["a"]);
+    let arrivals = std::env::var("TOD_FULL_ARRIVALS");
+    let arrivals = arrivals.map_or(1, |count| count.parse::<usize>().expect("a count"));
+    let ids: Vec<String> = (0..arrivals).map(|at| format!("a{at}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    support::append(layout, &ids);
     if offset > 0 {
         let empty = sink_line(ZEROS, "", ZEROS, 1).len();
         let fill = "0".repeat(offset - empty);
@@ -2000,7 +2004,8 @@ fn on_a_volume(case: &Case, len: usize, free: usize, offset: usize) -> Vec<Strin
 
 #[test]
 #[ignore = "a sweep for a table: TOD_FULL_SWEEP holds the payload's length, the sink's first length and \
-            the first and last count of free pages"]
+            the first and last count of free pages; TOD_FULL_ARRIVALS holds the count of arrivals, 1 \
+            where it is unset"]
 fn a_sweep_of_free_pages_on_a_full_volume() {
     let spec = std::env::var("TOD_FULL_SWEEP").expect("TOD_FULL_SWEEP is set");
     let numbers = spec.split(' ').map(str::parse::<usize>);
