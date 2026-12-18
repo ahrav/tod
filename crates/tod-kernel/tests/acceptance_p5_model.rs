@@ -121,6 +121,12 @@ impl Case {
         let observer = Observer::default();
         let scope = new_scope(&rig, &observer, cap);
         let run = RunId::mint(rig.at(), rig.draw()).unwrap();
+        let rows = rig.worker_store();
+        observer.name_turn_input(move || {
+            let input = |at| Key::TraceEntry(run_entry_id(run, TraceLabel::Input, at));
+            let vacant = (0..).find(|&at| rows.get(&input(at)).unwrap().is_none());
+            input(vacant.expect("a position with no input entry"))
+        });
         Self {
             rig,
             observer,

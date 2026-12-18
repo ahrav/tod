@@ -137,12 +137,15 @@ impl<S: RecordStore> RecordStore for Logged<S> {
 
 type Fence = (TaskId, FencingToken);
 
+type TurnInput = Box<dyn Fn() -> Key + Send>;
+
 #[derive(Default)]
 struct Seen {
     caps: BTreeMap<(ScopeId, u64), Cost>,
     last: BTreeMap<ScopeId, (Spend, Expect, Option<Fence>)>,
     notes: usize,
     runs: usize,
+    turn_input: Option<TurnInput>,
 }
 
 #[derive(Clone, Default)]
@@ -152,6 +155,14 @@ impl Observer {
     pub fn watch(&self, store: &Hooked) {
         let seen = self.0.clone();
         store.record_commits(move |transaction| judge(&mut locked(&seen), transaction));
+    }
+
+    /// From this call on, each guarded put carries one `Expect::Absent` check of the key that `input` names at
+    /// that put's commit, after its fence and scope version check. When `turn_input` is `None`, the observer
+    /// requires exactly two guards: the fence and the scope version check.
+    #[allow(dead_code, reason = "the model cases alone name a turn's input")]
+    pub fn name_turn_input(&self, input: impl Fn() -> Key + Send + 'static) {
+        locked(&self.0).turn_input = Some(Box::new(input));
     }
 
     pub fn cap(&self, scope: ScopeId, version: u64, cap: Cost) {
@@ -181,12 +192,17 @@ impl Observer {
     }
 }
 
-fn guarded(transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, u64) {
-    let guards = match transaction.guards() {
-        [rest @ .., Guard::Check(Key::TraceEntry(_), Expect::Absent)] => rest,
-        all => all,
+fn guarded(seen: &Seen, transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, u64) {
+    let named = seen.turn_input.as_ref().map(|name| name());
+    let pair = match (transaction.guards(), &named) {
+        ([pair @ .., Guard::Check(key, Expect::Absent)], Some(input)) if key == input => pair,
+        (pair, None) => pair,
+        _ => panic!(
+            "a turn's guarded put holds, behind its fence and its scope row's check, one absence check of \
+             the input entry its fixture names, {named:?}: {transaction:?}"
+        ),
     };
-    match guards {
+    match pair {
         [
             Guard::Fence(task, token),
             Guard::Check(Key::Scope(id), Expect::Version(version)),
@@ -196,8 +212,7 @@ fn guarded(transaction: &Transaction, scope: ScopeId) -> (TaskId, FencingToken, 
             Guard::Fence(task, token),
         ] if *id == scope => (*task, *token, *version),
         _ => panic!(
-            "a guarded spend put holds one fence, one check of its scope row and at most one absence check \
-             of a trace entry behind them: {transaction:?}"
+            "a guarded spend put holds one fence and one check of its scope row: {transaction:?}"
         ),
     }
 }
@@ -210,7 +225,7 @@ fn judge(seen: &mut Seen, transaction: &Transaction) {
             let rule = "a budget note commits alone under Absent";
             assert_eq!(transaction.puts().len(), 1, "{rule}: {transaction:?}");
             assert_eq!(put.expect(), Expect::Absent, "{rule}");
-            guarded(transaction, note.scope);
+            guarded(seen, transaction, note.scope);
             seen.notes += 1;
         }
         let Record::Spend(row) = put.record() else {
@@ -244,7 +259,7 @@ fn judge_reserve(
     let rule = "a hold is appended last";
     assert_eq!(row.holds[..before.holds.len()], before.holds, "{rule}");
     assert_eq!(row.settled, before.settled, "a reservation settles nothing");
-    let (task, token, version) = guarded(transaction, row.scope);
+    let (task, token, version) = guarded(seen, transaction, row.scope);
     let cap = seen.caps.get(&(row.scope, version));
     let cap = *cap.unwrap_or_else(|| panic!("the fixture stored a cap at version {version}"));
     let sum = row.sum().expect("a stored sum inside the range of Cost");
