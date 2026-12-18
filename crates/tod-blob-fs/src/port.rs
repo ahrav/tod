@@ -1,5 +1,5 @@
 use tod_core::port_error::PortError;
-use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::FsBlobStore;
@@ -25,5 +25,14 @@ impl BlobStore for FsBlobStore {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.get_bytes(compartment, hash)
+    }
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        self.get_within_bytes(compartment, hash, bound)
     }
 }

@@ -1646,6 +1646,22 @@ mod acceptance {
             }
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            let left: Vec<_> = keys
+                .iter()
+                .map(|key| fx.rig.take_in(arrival(key)))
+                .collect();
+            let took = fx.worker.take_in();
+            assert_eq!((took.stored, took.bound), (0, left.len()));
+            for &event in &left {
+                let task = fx
+                    .rig
+                    .event(event)
+                    .task
+                    .expect("the take-in bound the event");
+                assert_eq!(fx.rig.task(task).0.state, TaskState::Pending);
+            }
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let mut store = Scope::store(fx.rig.at());
             store.paused_at = Some(fx.rig.at());
             fx.rig.put(Record::Scope(store.clone()));
