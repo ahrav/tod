@@ -495,6 +495,15 @@ fn run_of(
     }
     let served = served(&case, &clock, keys.tls(), made(&clock), traced);
     let ends = ends(&case.layout(), &clock);
+    if let Some(keep) = std::env::var_os("TOD_TAKEN_READS_KEEP") {
+        let records = case.layout().data().join("records");
+        for name in ["store.db", "store.db-wal"] {
+            if records.join(name).exists() {
+                let kept = std::path::Path::new(&keep).join(name);
+                std::fs::copy(records.join(name), kept).expect("a store file is copied");
+            }
+        }
+    }
     case.finish();
     (served, ends)
 }
