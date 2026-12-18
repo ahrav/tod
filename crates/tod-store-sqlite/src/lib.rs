@@ -421,7 +421,9 @@ impl SqliteStore {
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
-            .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
+            .and_then(|filled| {
+                validate(&mut connection, layout::STEPS, &path, &share, filled, sync)
+            });
         Self::settle(
             share,
             connection,
@@ -573,7 +575,7 @@ impl SqliteStore {
                     .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
                     .map_err(OpenError::engine(CHUNK))?;
             }
-            validate(&mut connection, steps, &main, filled, sync)
+            validate(&mut connection, steps, &main, &share, filled, sync)
         });
         Self::settle(share, connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
@@ -695,6 +697,7 @@ fn validate(
     connection: &mut Connection,
     steps: &[&str],
     main: &Path,
+    share: &Share,
     filled: bool,
     sync: SyncDir<'_>,
 ) -> Result<(Meta, Vec<layout::SchemaRow>), OpenError> {
@@ -722,7 +725,7 @@ fn validate(
         (meta, schema) = migrate(connection, steps, main)?;
     }
     if filled {
-        empty_log(connection, main, sync)?;
+        empty_log(connection, main, share, sync)?;
     }
     Ok((meta, schema))
 }
@@ -1010,7 +1013,12 @@ fn shared(main: &Path, log: &fs::Metadata) -> bool {
 /// `empty_log` attempts `sync` on the descriptor from `first_byte` even when `truncate` returns an error. A failed
 /// `sync` takes precedence over the error from `truncate`. An error from `rewrite` returns before `truncate` and
 /// before that `sync`.
-fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn empty_log(
+    connection: &mut Connection,
+    main: &Path,
+    share: &Share,
+    sync: SyncDir<'_>,
+) -> Result<(), OpenError> {
     let wal = sidecar(main, "-wal");
     match fs::symlink_metadata(&wal) {
         Ok(found) if found.is_file() && !shared(main, &found) => {}
@@ -1020,7 +1028,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     }
     let (log, holds) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
     if holds {
-        rewrite(connection, main, &log, sync)?;
+        rewrite(connection, main, share, &log, sync)?;
     }
     let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
@@ -1031,6 +1039,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
 fn rewrite(
     connection: &Connection,
     main: &Path,
+    share: &Share,
     log: &File,
     sync: SyncDir<'_>,
 ) -> Result<(), OpenError> {
@@ -1049,7 +1058,7 @@ fn rewrite(
     };
     let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
     let locked = begun.and(require(state == Ok(TransactionState::Write)));
-    let written = locked.and_then(|()| compare(main, log, frame, sync));
+    let written = locked.and_then(|()| compare(main, share, log, frame, sync));
     let roll = || match connection.is_autocommit() {
         true => Ok(()),
         false => connection.execute_batch("ROLLBACK"),
@@ -1059,9 +1068,15 @@ fn rewrite(
     written.and(rolled.map_err(engine)).and(idle)
 }
 
-fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn compare(
+    main: &Path,
+    share: &Share,
+    log: &File,
+    frame: u64,
+    sync: SyncDir<'_>,
+) -> Result<(), OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
-    let index = index_header(main).ok_or(REFUSED)?;
+    let index = index_header(main, share).ok_or(REFUSED)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let (count, copied) = (u64::from(word(16)), u64::from(word(96)));
@@ -1084,13 +1099,15 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
 }
 
 /// `index_header` reads through the index descriptor retained in `SHARES`, preserving the engine's record locks.
-fn index_header(main: &Path) -> Option<[u8; 100]> {
+fn index_header(main: &Path, share: &Share) -> Option<[u8; 100]> {
     let shm = sidecar(main, "-shm");
     let (file, named) = (fs::metadata(main).ok()?, fs::symlink_metadata(&shm).ok()?);
     let key = (file.dev(), file.ino());
     let at = Some((named.dev(), named.ino())).filter(|at| named.is_file() && *at != key)?;
     let mut list = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = list.iter_mut().find(|entry| entry.key == key)?;
+    let entry = list
+        .iter_mut()
+        .find(|entry| share.0 == Some(key) && entry.key == key)?;
     let identity = |index: &File| index.metadata().map(|held| (held.dev(), held.ino()));
     match entry.index.as_ref().map(identity) {
         Some(Err(_)) => return None,

@@ -151,8 +151,8 @@ The last share's drop removes the entry and closes its descriptor under the list
 lock can fall behind a new call's open of a second descriptor. The list's lock is one for the process: the step's
 metadata reads, open and positioned read of the index and the last share's close run under it, so a file system that
 stalls at one store holds every take, step and drop of the process's other stores behind it. A call that can take no
-share goes on, and its step refuses where the list holds no entry for the file; beside an entry of another handle of
-the process the step reads through that entry, and the call's handle counts no share in it (limit 8). The index's
+share goes on, and its step refuses, beside an entry of another handle of the process too: `index_header` finds the
+entry only where the call's own share keys the file at the store file's name. The index's
 name is the file's path with `-shm` appended to its bytes, by the crate's function that names
 the log; for an adopted connection the path is the file that the engine names.
 
@@ -384,8 +384,8 @@ writing.
 
 ## The cases
 
-Nineteen unit cases in the module `the_step_compares_the_log` of `src/tests.rs`, beside the second write's cases, hold
-the rule: the fourteen of the ticket's table and three that the pre-PR reviews added, with two that the review lane
+Twenty unit cases in the module `the_step_compares_the_log` of `src/tests.rs`, beside the second write's cases, hold
+the rule: the fourteen of the ticket's table and three that the pre-PR reviews added, with three that the review lane
 added beside them. Each case that writes a state at the stop (cases 1 to 3, 5 to 7, 9 to 13, the middle drop and the
 equal copied count) hands a connection to `adopt` and stops at the authorizer's call for the step's `BEGIN
 IMMEDIATE`, the first `BEGIN` behind the checks' `journal_mode` pragma: there the connection has read the file and
@@ -426,14 +426,17 @@ device's copy holds.
   checkpoint copy the one admitted frame at the stop, and the call answers `Ok`.
   `the_checksum_reads_each_word_in_the_order_the_magic_number_names` reads `checksum` over one pair of words in both
   orders, which no log of a little-endian host reaches.
-- The two cases that the review lane added call the step's functions over planted files.
+- The three cases that the review lane added call the step's functions directly.
   `the_log_header_s_magic_number_picks_the_word_order_of_the_running_checksum` runs `rewrite_prefix` over a one-frame
   log under each of the two magic numbers and reads the sum in the order that the magic number names.
   `the_comparison_judges_the_index_header_that_it_reads_through_the_list` runs `compare` beside a share over index
   headers that the case plants at the index's name: an admitted log passes with one sync; two copies that differ at a
   count of 1 and at a count of 0, a header of zeros, an index of 99 bytes, a symbolic link and the store file at the
-  index's name, and a store file with no entry in the list are refused with no sync; a count of 0 beside a copied
-  count of 1 passes with no sync.
+  index's name, a call that holds no share or a share of another file beside the entry, and a store file with no
+  entry in the list are refused with no sync; a count of 0 beside a copied count of 1 passes with no sync.
+  `a_step_whose_call_holds_no_share_of_the_file_is_refused_beside_a_peer_s_share` runs `rewrite` on a connection that
+  admitted the log, beside a peer's share of the file: with no share, and with a share of another file, it is
+  refused with no sync and the log's bytes kept; with the peer's share it passes with one sync.
 - No case of a live store holds two copies of the index header that differ under the step's lock: the engine repairs
   them at the step's `BEGIN IMMEDIATE`, behind the crate's last stop. The planted case holds them at `compare`.
 

@@ -5638,7 +5638,7 @@ mod directory_sync {
                 assert!(found.is_file() && found.nlink() == 1, "one name; {on}");
                 let gate = crate::gate(&main, &sync).map(drop);
                 assert_eq!(gate, Err(OpenError::NotRegularFile), "the gate; {on}");
-                let step = crate::empty_log(&mut connection, &main, &sync);
+                let step = crate::empty_log(&mut connection, &main, &crate::Share(None), &sync);
                 assert_eq!(step, Err(OpenError::NotRegularFile), "the step; {on}");
                 assert_eq!(*calls.borrow(), 0, "no sync; {on}");
                 assert_eq!(
@@ -7200,7 +7200,7 @@ mod directory_sync {
             let share = crate::Share::take(&dir.join(FILE_NAME));
             let connection = connect(&dir);
             let sync = |handle: &File| handle.sync_all();
-            let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &written, &sync);
+            let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &share, &written, &sync);
             assert_eq!(
                 answer,
                 Err(compared()),
@@ -7292,7 +7292,13 @@ mod directory_sync {
                     .expect("commit behind the snapshot");
                 if step {
                     let before = bytes(&dir);
-                    let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &file, &sync);
+                    let answer = crate::rewrite(
+                        &connection,
+                        &dir.join(FILE_NAME),
+                        &crate::Share(None),
+                        &file,
+                        &sync,
+                    );
                     assert_eq!(
                         answer,
                         Err(busy()),
@@ -7556,7 +7562,8 @@ mod directory_sync {
                     }
                 };
                 let before = bytes(&dir);
-                let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &file, &sync);
+                let answer =
+                    crate::rewrite(&connection, &dir.join(FILE_NAME), &share, &file, &sync);
                 let open = !connection.is_autocommit();
                 let found = (
                     count.load(Ordering::SeqCst),
@@ -8013,7 +8020,7 @@ mod directory_sync {
                     fs::write(&replaced, index).expect("plant the index");
                     fs::rename(&replaced, &shm).expect("put the index at its name");
                     let before = *synced.borrow();
-                    let answer = crate::compare(&main, &file, 536, &sync);
+                    let answer = crate::compare(&main, &share, &file, 536, &sync);
                     (answer, *synced.borrow() - before)
                 };
                 assert_eq!(
@@ -8044,7 +8051,7 @@ mod directory_sync {
                 assert_eq!(call(&[1; 99]), (Err(compared()), 0), "an index of 99 bytes");
                 fs::remove_file(&shm).expect("remove the index's name");
                 std::os::unix::fs::symlink(log(&dir), &shm).expect("link the index's name");
-                let answer = crate::compare(&main, &file, 536, &sync);
+                let answer = crate::compare(&main, &share, &file, 536, &sync);
                 assert_eq!(
                     answer,
                     Err(compared()),
@@ -8052,21 +8059,83 @@ mod directory_sync {
                 );
                 fs::remove_file(&shm).expect("remove the link");
                 fs::hard_link(&main, &shm).expect("name the store file as the index");
-                let answer = crate::compare(&main, &file, 536, &sync);
+                let answer = crate::compare(&main, &share, &file, 536, &sync);
                 assert_eq!(
                     answer,
                     Err(compared()),
                     "the store file at the index's name"
                 );
                 fs::remove_file(&shm).expect("remove the second name");
+                for (other, name) in [
+                    (crate::Share(None), "a call that holds no share"),
+                    (
+                        crate::Share(Some((0, 0))),
+                        "a call whose share keys another file",
+                    ),
+                ] {
+                    fs::write(&shm, header(1, sum, 0)).expect("plant the index");
+                    let answer = crate::compare(&main, &other, &file, 536, &sync);
+                    assert_eq!(
+                        answer,
+                        Err(compared()),
+                        "{name}, beside the entry of a share"
+                    );
+                    fs::remove_file(&shm).expect("remove the index's name");
+                }
+                let found = fs::metadata(&main).expect("read the store file");
+                let unlisted = crate::Share(Some((found.dev(), found.ino())));
                 drop(share);
+                fs::write(&shm, header(1, sum, 0)).expect("plant the index");
+                let answer = crate::compare(&main, &unlisted, &file, 536, &sync);
                 assert_eq!(
-                    call(&header(1, sum, 0)),
-                    (Err(compared()), 0),
+                    answer,
+                    Err(compared()),
                     "no entry in the list for the store file"
                 );
+                assert_eq!(*synced.borrow(), 1, "one sync, of the admitted log");
                 assert_eq!(read_log(&dir, u64::MAX), bytes, "the log keeps its bytes");
                 drop(file);
+                remove(&dir);
+            }
+
+            #[test]
+            fn a_step_whose_call_holds_no_share_of_the_file_is_refused_beside_a_peer_s_share() {
+                let dir = logged_store("compare-no-share");
+                let main = dir.join(FILE_NAME);
+                let peer = crate::Share::take(&main);
+                let connection = connect(&dir);
+                first_read(&connection);
+                let file = File::options().read(true).write(true).open(log(&dir));
+                let file = file.expect("open the log");
+                let synced = RefCell::new(0);
+                let sync = |_: &File| {
+                    *synced.borrow_mut() += 1;
+                    Ok(())
+                };
+                let before = read_log(&dir, u64::MAX);
+                for (share, name) in [
+                    (crate::Share(None), "a call that holds no share"),
+                    (
+                        crate::Share(Some((0, 0))),
+                        "a call whose share keys another file",
+                    ),
+                ] {
+                    let answer = crate::rewrite(&connection, &main, &share, &file, &sync);
+                    assert_eq!(
+                        (answer, *synced.borrow()),
+                        (Err(compared()), 0),
+                        "{name}, beside a peer's share"
+                    );
+                }
+                assert_eq!(read_log(&dir, u64::MAX), before, "the log keeps its bytes");
+                let answer = crate::rewrite(&connection, &main, &peer, &file, &sync);
+                assert_eq!(
+                    (answer, *synced.borrow()),
+                    (Ok(()), 1),
+                    "a call that holds the file's share passes and syncs the log once"
+                );
+                drop((connection, file));
+                drop(peer);
                 remove(&dir);
             }
 
