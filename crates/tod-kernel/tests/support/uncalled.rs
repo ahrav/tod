@@ -82,6 +82,7 @@ macro_rules! fail_on_use {
 
 fail_on_use!(Uncalled, BlobStore {}
     fn put(CompartmentId, &[u8]) -> Result<ContentHash, PortError>;
+    fn put_batch(CompartmentId, &[&[u8]]) -> Result<Vec<ContentHash>, PortError>;
     fn get(CompartmentId, &ContentHash) -> Result<Option<Vec<u8>>, PortError>;
     fn get_within(CompartmentId, &ContentHash, u64) -> Result<BoundedBlob, PortError>;
 );

@@ -9,6 +9,16 @@ impl BlobStore for FsBlobStore {
         self.put_bytes(compartment, bytes)
     }
 
+    /// Of a batch's payloads that are new at the write lock, all are stored or none, and no earlier blob
+    /// changes; the crate's documentation states the rest under "A batch".
+    fn put_batch(
+        &self,
+        compartment: CompartmentId,
+        payloads: &[&[u8]],
+    ) -> Result<Vec<ContentHash>, PortError> {
+        self.put_batch_bytes(compartment, payloads)
+    }
+
     fn get(
         &self,
         compartment: CompartmentId,
