@@ -215,20 +215,17 @@ impl World {
             return Err(Missed);
         }
         let stored = cursor.position;
-        let acked = self.opened.spool.acked(&source)?;
-        let log = SourceLog::new(
-            source,
-            self.appended.clone(),
-            ordinal(stored)?,
-            ordinal(acked)?,
-        );
         if stored > last {
+            let log = SourceLog::new(source, self.appended.clone(), ordinal(stored)?, 0);
             overrun(&Snapshot::new(at, rows, [log], []));
             return Err(Missed);
         }
+        let acked = self.opened.spool.acked(&source)?;
         if acked > last {
             return Err(Missed);
         }
+        let (stored, acked) = (ordinal(stored)?, ordinal(acked)?);
+        let log = SourceLog::new(source, self.appended.clone(), stored, acked);
         let writes = held_writes(&self.sink()?)?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
         let mut sends = Vec::from_iter(self.holder_send);
@@ -846,6 +843,46 @@ mod tests {
         assert_eq!(judged.violations(), ["I1.a"]);
         assert_eq!(judged.verdict(), Verdict::Fail);
         assert!(run.world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn an_overrun_with_an_acknowledgement_that_cannot_be_read_gives_i1_a() {
+        let case = case("drill-overrun-unread");
+        let mut world = World::build(case.path(), Drill::StopIntake, 12).expect("a world");
+        let source = setup::source();
+        let base = world.base.get();
+        let acked = world.opened.spool.acked(&source).unwrap();
+        assert_eq!(acked.get(), base, "the acknowledged position");
+        world.base = Position::new(base + 1).unwrap();
+        let mut judge = Judge::default();
+        let read = world.observe(&mut judge);
+        assert_eq!(read, Err(Missed), "an acknowledgement below the base");
+        assert!(judge.tally().is_clean(), "{:?}", judge.tally());
+        let row = world.opened.records.get(&Key::SourceCursor(source.clone()));
+        let row = row.unwrap().unwrap();
+        let version = row.version();
+        let Record::SourceCursor(mut cursor) = row.into_record() else {
+            panic!("a cursor");
+        };
+        cursor.position = Position::new(base + 2).unwrap();
+        let commit = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+        world.opened.records.commit(commit).expect("a commit");
+        let last = world.opened.spool.last(&source).unwrap();
+        assert_eq!(
+            last.get(),
+            base,
+            "the stored cursor lies two past the last position"
+        );
+        assert_eq!(
+            world.observe(&mut judge),
+            Err(Missed),
+            "the snapshot is refused"
+        );
+        assert!(judge.last().is_none(), "the judge holds no snapshot");
+        let judged = judge.judged(Drill::StopIntake, Facts::default());
+        assert_eq!(judged.violations(), ["I1.a"], "the overrun's evidence");
+        assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
 

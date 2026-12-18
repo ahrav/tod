@@ -56,6 +56,11 @@ From `221-a-drill-s-directory-and-its-world.md`:
   own take-in alone, and the end condition `end_intake` reads a cursor at or past the pushes as full cover, so a
   cursor past the spool's end means the record store and spool disagree. The judge checks `i1_a` against the
   observed source and records before rejecting the snapshot. It retains the violation and its last good state. The
+  evidence is the scanned rows with the source's pushes and the stored cursor's count, with the acknowledged
+  count 0: the read hands it to the judge ahead of its read of the acknowledged position, so an acknowledgement
+  that cannot be read leaves the overrun's `I1.a` in the tally. The case
+  `an_overrun_with_an_acknowledgement_that_cannot_be_read_gives_i1_a` holds it for an acknowledged position
+  below the base. The
   case `a_stored_cursor_one_past_the_spools_last_position_fails_the_snapshot` reads 0 for a cursor at an empty
   spool's base, a failed snapshot one past it, the count 1 at the last position after one append and a failed
   snapshot one past that; `each_snapshot_goes_to_check_state_with_the_spools_ordinals` keeps the acknowledgement
