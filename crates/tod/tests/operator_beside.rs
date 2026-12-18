@@ -1002,10 +1002,19 @@ fn a_start_that_meets_tod_status_is_refused_with_stores_and_is_good_at_a_later_t
     let refused = refused.copied().unwrap_or(0);
     let whole = ends.get("started rested=true exit status: 0").copied();
     let (whole, said) = (whole.unwrap_or(0), answers.count(""));
-    let known = answers.count(" status=0 ")
-        + answers.count(&format!(" status=3 stderr=tod status: {HELD_LINE}"))
-        + answers.count("ahead-of-the-root");
-    let odd = said - known;
+    let held = format!(" status=3 stderr=tod status: {HELD_LINE}");
+    let known = |key: &&String| {
+        let absent = key.contains(" status=1 stderr=tod status: the stores did not open");
+        key.contains(" status=0 ")
+            || key.contains(&held)
+            || (absent && key.contains("ahead-of-the-root"))
+    };
+    let odd: usize = answers
+        .took
+        .iter()
+        .filter(|(key, _)| !known(key))
+        .map(|(_, took)| took.len())
+        .sum();
     println!(
         "run: case=beside-starts starts={starts} good={good} refused={refused} most_tries={most} words={said} \
          odd={odd}"
