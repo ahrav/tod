@@ -10378,13 +10378,14 @@ fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
 
 #[test]
 fn open_refuses_an_index_that_is_no_regular_file() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let mut case = case("irregular-index");
     let (dir, _) = two_commits(&mut case, true);
     let index = index_of(&dir);
     std::fs::remove_file(&index).expect("remove the index that the writer kept");
     let target = case.file(case.path().join("target"));
     File::create_new(&target).expect("make the link's target");
+    set_mode(&target, 0o400);
     let absent = case.path().join("absent");
     let log = files(&dir).1;
     let fifo = |bits: u32| {
@@ -10415,7 +10416,17 @@ fn open_refuses_an_index_that_is_no_regular_file() {
     ];
     let entry = || {
         let found = std::fs::symlink_metadata(&index).expect("read the entry");
-        (found.file_type(), found.permissions().mode() & 0o7777)
+        let link = found.is_symlink().then(|| {
+            let text = std::fs::read_link(&index).expect("read the link's text");
+            let target = match std::fs::metadata(&index) {
+                Ok(to) => Some((to.dev(), to.ino(), to.permissions().mode() & 0o7777)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("read the link's target: {error}"),
+            };
+            (text, target)
+        });
+        let mode = found.permissions().mode() & 0o7777;
+        (found.file_type(), mode, (found.dev(), found.ino()), link)
     };
     let refused = Err(OpenError::Failed {
         step: super::LOG,
@@ -10427,6 +10438,8 @@ fn open_refuses_an_index_that_is_no_regular_file() {
         assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
         assert_eq!(entry(), before, "{row}: the entry stands with its mode");
         assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
+        assert_eq!(super::owner_only(&index), Ok(()), "{row}: the repair");
+        assert_eq!(entry(), before, "{row}: the repair leaves the entry");
         drop(ends);
         if before.0.is_dir() {
             std::fs::remove_dir(&index).expect("remove the directory");
@@ -10577,8 +10590,12 @@ fn a_failed_read_of_the_repair_leaves_the_index_s_mode() {
 
 #[test]
 fn a_first_open_whose_repair_read_fails_answers_the_failure_and_keeps_the_index_s_mode() {
-    for passed in [1, 2] {
-        let row = format!("the repair's read behind {passed} passed reads of the locked check");
+    for (passed, opened, bits, read) in [
+        (1, 0, 0o400, "the repair's first read"),
+        (2, 0, 0o400, "the repair's second read"),
+        (3, 1, 0o600, "the kept connection's read of the entries"),
+    ] {
+        let row = format!("{read}, behind {passed} passed reads under the lock");
         let mut case = case("index-read-fails-in-open");
         let (dir, _) = two_commits(&mut case, true);
         emptied(&dir, 0o400);
@@ -10606,12 +10623,12 @@ fn a_first_open_whose_repair_read_fails_answers_the_failure_and_keeps_the_index_
         assert_eq!(entered.map(drop), Err(failed), "{row}");
         let fired = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
         assert!(fired, "{row}: the failure fired");
-        assert_eq!(kept.get(), 0, "{row}: no kept connection opens");
+        assert_eq!(kept.get(), opened, "{row}: the kept connections opened");
         let found = observed(&index).map(|found| (found.2, found.3));
         assert_eq!(
             found,
-            Some((0, 0o400)),
-            "{row}: the index stays empty at 0400"
+            Some((0, bits)),
+            "{row}: the index stays empty at {bits:03o}"
         );
         assert_eq!(
             files(&dir),
