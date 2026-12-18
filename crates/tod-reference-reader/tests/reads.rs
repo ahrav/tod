@@ -841,6 +841,22 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         !marker.exists(),
         "no child started in a home that is a link"
     );
+    let spellings = [
+        ("a trailing separator", linked.join(""), "/linked/"),
+        ("a trailing `.` component", linked.join("."), "/linked/."),
+    ];
+    for (row, spelled, tail) in &spellings {
+        assert!(
+            spelled.to_str().is_some_and(|text| text.ends_with(tail)) && !spelled.is_symlink(),
+            "the control: under {row} the system follows the link"
+        );
+        let through = guarded(&client, spelled);
+        fault(through.read("tls-key", Kind::Sealed), Fault::Home);
+        assert!(
+            !marker.exists(),
+            "no child started in a home that is a link, spelled with {row}"
+        );
+    }
 
     for dir in [".aws", ".aws/cli", ".aws/cli/cache"] {
         mode(&home.join(dir), 0o700);
@@ -855,6 +871,17 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         "value"
     );
     assert!(marker.exists(), "the control's child started");
+    for (tail, reference) in [("", "spelled-separator"), (".", "spelled-dot")] {
+        let spelled = guarded(&client, &home.join(tail));
+        let writer = answer(&scratch.pipe(reference), parameter(SECURE, "value"));
+        let value = spelled.read(reference, Kind::Sealed);
+        written(writer);
+        assert_eq!(
+            value.as_ref().map(|value| value.as_str()),
+            Ok("value"),
+            "the control: the home's directory under the same spelling reads ({reference})"
+        );
+    }
 }
 
 #[test]

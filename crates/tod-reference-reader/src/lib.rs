@@ -157,8 +157,13 @@ impl Reader {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
         }
+        // Collecting `components` strips a trailing `/` or `/.` from a named home path, so `is_symlink` checks the
+        // home entry itself.
+        if self.home.components().collect::<PathBuf>().is_symlink() {
+            return Err(Fault::Home);
+        }
         let resolved = (fs::canonicalize(&self.client), fs::canonicalize(&self.home));
-        if self.home.is_symlink() || resolved.1.as_ref().is_ok_and(|home| steered(home)) {
+        if resolved.1.as_ref().is_ok_and(|home| steered(home)) {
             return Err(Fault::Home);
         }
         let (Ok(client), Ok(home)) = resolved else {

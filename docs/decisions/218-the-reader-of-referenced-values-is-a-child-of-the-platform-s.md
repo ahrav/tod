@@ -50,7 +50,10 @@ The facts that LS-10 leaves open:
   home, checks the resolved home for the two entries, and gives the child the resolved program and the resolved
   home as `HOME` and as its working directory. So a link on either path, such as one through `/proc/self`, names
   in the child what it named in the reader. A path that does not resolve reads `Fault::Start`, a failed lookup of
-  the home's own name among them, and a home whose own name is a link still reads `Fault::Home`.
+  the home's own name among them, and a home whose own name is a link still reads `Fault::Home`. The reader
+  judges the home's own name ahead of that resolution, with the name's trailing separators and `.` components
+  taken off: the system follows a link to satisfy either, so a linked home spelled `<home>/` or `<home>/.` reads
+  `Fault::Home` as its bare name does. A link in a parent component stays allowed.
 - The deadline and the wait are parameters of the reader. The entry's constant `tod::serve::READ_DEADLINE` is 5
   seconds, which `main` passes from PR8 on. The wait, `tod_reference_reader::Wait`, is given the end of the
   child's output and the deadline and says whether the output ended in time; `Box::new(Ended::within)` waits on the
