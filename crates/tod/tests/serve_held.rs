@@ -50,11 +50,23 @@ const PAYLOAD: &[u8] = b"a held write";
 const TEST: &str = "child";
 const TOKEN: &str = "@tod-kill ";
 const APPENDED: &str = "at appended";
+const AT_DELIVER: &str = "at deliver";
+const DELIVERED: &str = "delivered";
 
 type Switch = Arc<dyn Fn() + Send + Sync>;
 
 fn idle() -> Switch {
     Arc::new(|| {})
+}
+
+/// The payload's length in bytes for a child process of a case; 0 selects `PAYLOAD`.
+static PAYLOAD_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn payload() -> Vec<u8> {
+    match PAYLOAD_LEN.load(Ordering::SeqCst) {
+        0 => PAYLOAD.to_vec(),
+        len => vec![b'x'; len],
+    }
 }
 
 fn destination() -> DestinationId {
@@ -63,7 +75,7 @@ fn destination() -> DestinationId {
 
 fn effect() -> EffectRequest {
     let kind = EffectKind::new("comment").expect("an effect's kind");
-    EffectRequest::new(kind, destination(), PAYLOAD.to_vec())
+    EffectRequest::new(kind, destination(), payload())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +85,7 @@ enum Bend {
     Switched,
     Killed,
     Partial,
+    Announced,
 }
 
 struct Bent {
@@ -106,6 +119,12 @@ impl Destination for Bent {
         if !self.armed.swap(false, Ordering::SeqCst) {
             return self.sink.deliver(operation, payload);
         }
+        if self.bend == Bend::Announced {
+            kill::report(AT_DELIVER);
+            let answer = self.sink.deliver(operation, payload);
+            kill::report(&format!("{DELIVERED} {}", answer.is_ok()));
+            kill::block()
+        }
         if self.bend == Bend::Partial {
             let opening = format!("{}\"destination\":\"", key_prefix(operation.id));
             let mut file = std::fs::OpenOptions::new()
@@ -128,7 +147,7 @@ impl Destination for Bent {
                 kill::report(APPENDED);
                 kill::block()
             }
-            Bend::Straight | Bend::Partial => Ok(receipt),
+            Bend::Straight | Bend::Partial | Bend::Announced => Ok(receipt),
         }
     }
 
@@ -352,6 +371,24 @@ fn looped_hooked(
     hook: Hook,
     reads: Option<Key>,
 ) -> (Vec<Stepped>, Vec<Said>) {
+    let (status, steps, said) =
+        looped_from(layout, clock, opened, plan, rounds, hook, reads, &|| ());
+    assert_eq!(status, 0, "the loop's status");
+    (steps, said)
+}
+
+/// `looped_from` calls `ready` once before the first step.
+#[expect(clippy::too_many_arguments, reason = "the loop's parts, one a name")]
+fn looped_from(
+    layout: &Layout,
+    clock: &StoreClock,
+    opened: Opened,
+    plan: &Plan,
+    rounds: usize,
+    hook: Hook,
+    reads: Option<Key>,
+    ready: &dyn Fn(),
+) -> (u8, Vec<Stepped>, Vec<Said>) {
     let fixed = Fixed::default();
     let host_clock = Arc::new(OsClock::system());
     let entropy = Arc::new(OsEntropy::system().expect("the host's entropy"));
@@ -412,9 +449,9 @@ fn looped_hooked(
             Woke::Again
         }
     });
+    ready();
     let status = run::run(stepper, &faults, wait, &stops, &mut health);
-    assert_eq!(status, 0, "the loop's status");
-    (taken(&steps), taken(&log))
+    (status, taken(&steps), taken(&log))
 }
 
 fn looped(
@@ -474,8 +511,11 @@ struct Held {
 
 impl Held {
     fn read(case: &Case, clock: &StoreClock) -> Self {
-        let layout = case.layout();
-        let records = support::open_records(&layout, clock);
+        Self::read_at(&case.layout(), clock)
+    }
+
+    fn read_at(layout: &Layout, clock: &StoreClock) -> Self {
+        let records = support::open_records(layout, clock);
         let rows = support::rows(&records, RecordKind::Operation).into_iter();
         let operations = rows.map(|row| match row {
             Record::Operation(operation) => operation,
@@ -523,8 +563,12 @@ impl Held {
 }
 
 fn status(case: &Case, clock: &StoreClock) -> Vec<String> {
-    let ports = support::operator_ports(&case.layout(), clock);
-    let root = case.root().to_path_buf();
+    status_at(&case.layout(), case.root(), clock)
+}
+
+fn status_at(layout: &Layout, root: &std::path::Path, clock: &StoreClock) -> Vec<String> {
+    let ports = support::operator_ports(layout, clock);
+    let root = root.to_path_buf();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let exit = operator::run(&Command::Status { root }, &ports, &mut out, &mut err);
     assert_eq!(exit, Exit::Ran, "{}", String::from_utf8_lossy(&err));
@@ -874,6 +918,12 @@ fn child() {
     let layout = Layout::new(&kill::dir()).expect("the case root resolves");
     let clock = StoreClock::at(START);
     let opened = opened(&layout, &clock, true);
+    if let Some(spec) = role.strip_prefix(FULL) {
+        return full_child(&layout, &clock, opened, spec);
+    }
+    if let Some(spec) = role.strip_prefix(TORN) {
+        return torn_child(&layout, &clock, opened, spec);
+    }
     if role == LIMITED {
         let plan = Plan::straight();
         let (steps, said) = looped_over(&layout, &clock, opened, &plan, LIMITED_ROUNDS);
@@ -910,7 +960,11 @@ fn sink_line(key: &str, payload: &str, hash: &str, ordinal: usize) -> String {
 }
 
 fn append_to_sink(case: &Case, bytes: &[u8]) {
-    let sink = case.layout().data().join(SINK);
+    append_to(&case.layout(), bytes);
+}
+
+fn append_to(layout: &Layout, bytes: &[u8]) {
+    let sink = layout.data().join(SINK);
     let mut file = std::fs::OpenOptions::new().append(true).open(sink);
     let file = file.as_mut().expect("the sink's file opens");
     file.write_all(bytes).expect("the bytes are appended");
@@ -1733,4 +1787,520 @@ fn a_grant_admits_no_send_of_a_task_that_read_a_row_of_another_compartment() {
         }
         case.finish();
     }
+}
+
+const FULL: &str = "full ";
+const TORN: &str = "torn ";
+const PAGE_BYTES: usize = 4096;
+const FULL_ROUNDS: usize = RESTART_BOUND as usize + 4;
+
+fn fill_volume_but(fill: &std::path::Path, free_pages: usize) {
+    let mut file = std::fs::File::create_new(fill).expect("the fill file is made");
+    let (page, mut pages) = ([0_u8; PAGE_BYTES], 0_usize);
+    while file.write_all(&page).is_ok() {
+        pages += 1;
+    }
+    let kept = pages.checked_sub(free_pages);
+    let kept = kept.expect("the volume holds the freed pages");
+    let cut = file.set_len((kept * PAGE_BYTES) as u64);
+    cut.expect("the fill file is cut");
+}
+
+fn length_lines_and_partial(sink: &[u8]) -> (usize, usize, usize) {
+    let end = sink.iter().rposition(|&byte| byte == b'\n');
+    let end = end.map_or(0, |at| at + 1);
+    let lines = sink.iter().filter(|&&byte| byte == b'\n').count();
+    (sink.len(), lines, sink.len() - end)
+}
+
+fn looked(sink: &FileDestination, operation: &Operation) -> String {
+    match sink.lookup(operation) {
+        Ok(Some(receipt)) => format!("Some({})", receipt.as_str()),
+        Ok(None) => "None".to_owned(),
+        Err(error) => format!("{:?} ({})", error.kind(), error.detail()),
+    }
+}
+
+fn observed(layout: &Layout, root: &std::path::Path, clock: &StoreClock) -> String {
+    let held = Held::read_at(layout, clock);
+    let sink = FileDestination::open(&layout.data().join(SINK)).expect("the sink opens");
+    let mut line = String::new();
+    for row in &held.operations {
+        let twice = (looked(&sink, row), looked(&sink, row));
+        assert_eq!(twice.0, twice.1, "a second lookup answers as the first");
+        let receipt = row.receipt.as_ref().map(Receipt::as_str);
+        let state = row.state;
+        line += &format!(
+            "operation {state:?}, receipt {receipt:?}, lookup {}; ",
+            twice.0
+        );
+    }
+    for task in &held.tasks {
+        let (state, grants) = (task.state, task.grants_since_step);
+        line += &format!("task {state:?} with {grants} grants; ");
+    }
+    let lines = status_at(layout, root, clock);
+    let alert = |line: &&String| line.starts_with("alert ");
+    let alerts: Vec<&String> = lines.iter().filter(alert).collect();
+    let (word, reason) = support::status(layout);
+    let (len, whole, partial) = length_lines_and_partial(&held.sink);
+    line + &format!(
+        "status alerts {alerts:?}; health {word}, reason {reason}; sink {len} bytes, {whole} lines, \
+         partial {partial}"
+    )
+}
+
+fn line_or_panic_text(read: impl FnOnce() -> String) -> String {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    caught.unwrap_or_else(|panic| {
+        let text = panic.downcast_ref::<String>().cloned();
+        let text = text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+        format!("unreadable: {}", text.unwrap_or_default())
+    })
+}
+
+fn looped_reported(
+    name: &str,
+    layout: &Layout,
+    clock: &StoreClock,
+    opened: Opened,
+    ready: &dyn Fn(),
+) {
+    let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
+    let (plan, hook): (Plan, Hook) = (Plan::straight(), Arc::new(|_| ()));
+    let (status, steps, said) =
+        looped_from(layout, clock, opened, &plan, FULL_ROUNDS, hook, None, ready);
+    let count = passes(&steps);
+    let faults = (records.fault(), blobs.fault());
+    kill::report(&format!(
+        "{name}: loop status {status} behind {} steps; claimed {}, started {}, not started {}, ended \
+         with no step {}, finished {}, idle {}, other {}; answered {said:?}; faults: records {:?}, \
+         blobs {:?}",
+        steps.len(),
+        count.claimed,
+        count.started,
+        count.not_started,
+        count.gone,
+        count.finished,
+        count.idle,
+        count.other,
+        faults.0,
+        faults.1
+    ));
+}
+
+fn full_child(layout: &Layout, clock: &StoreClock, opened: Opened, spec: &str) {
+    let numbers = spec.split(' ').map(str::parse::<usize>);
+    let numbers: Vec<usize> = numbers.map(|number| number.expect("a number")).collect();
+    let [len, free, offset] = numbers[..] else {
+        panic!("the role {spec} names three numbers");
+    };
+    PAYLOAD_LEN.store(len, Ordering::SeqCst);
+    let root = kill::dir();
+    support::append(layout, &["a"]);
+    if offset > 0 {
+        let empty = sink_line(ZEROS, "", ZEROS, 1).len();
+        let fill = "0".repeat(offset - empty);
+        append_to(layout, sink_line(ZEROS, &fill, ZEROS, 1).as_bytes());
+    }
+    let fill = root.join("fill");
+    looped_reported("full", layout, clock, opened, &|| {
+        fill_volume_but(&fill, free);
+    });
+    let words = |name: &str| {
+        let health = std::fs::read_to_string(layout.health()).expect("the health file reads");
+        let new = std::fs::metadata(layout.health_new()).map(|file| file.len());
+        let sink = std::fs::read(layout.data().join(SINK)).expect("the sink reads");
+        let (len, lines, partial) = length_lines_and_partial(&sink);
+        kill::report(&format!(
+            "{name}: the health file: {}; health.json.new: {:?}; sink {len} bytes, {lines} lines, \
+             partial {partial}; this process {}",
+            health.trim_end(),
+            new.ok(),
+            std::process::id()
+        ));
+    };
+    words("behind the loop");
+    for start in 1..=3 {
+        let (moved, mut waits) = (clock.clone(), 0);
+        let wait: Wait = Box::new(move |_| {
+            waits += 1;
+            moved.advance(TERM);
+            if waits >= FULL_ROUNDS {
+                Woke::Done
+            } else {
+                Woke::Again
+            }
+        });
+        let host = support::host(clock, wait, support::no_stops());
+        let entered = tod::serve::entry(support::line(), &root, host, support::tls());
+        words(&format!("entry {start} while full: status {entered}"));
+    }
+    let read = || observed(layout, &root, clock);
+    kill::report(&format!("while full: {}", line_or_panic_text(read)));
+    std::fs::remove_file(&fill).expect("the fill file is removed");
+    kill::report(&format!("freed: {}", line_or_panic_text(read)));
+    support::append(layout, &["b"]);
+    let again = self::opened(layout, clock, true);
+    looped_reported("restart", layout, clock, again, &|| ());
+    kill::report(&format!("restarted: {}", observed(layout, &root, clock)));
+}
+
+fn torn_child(layout: &Layout, clock: &StoreClock, opened: Opened, spec: &str) {
+    let len = spec.parse::<usize>().expect("a payload's length");
+    PAYLOAD_LEN.store(len, Ordering::SeqCst);
+    let plan = Plan::of(Bend::Announced, Then::Exit);
+    let _ = looped_over(layout, clock, opened, &plan, 4);
+    panic!("the child's loop returned before its point");
+}
+
+const VOLUME_KIB: usize = 16 * 1024;
+const NAMESPACE: &str = "a mount namespace of the case's own with a tmpfs";
+
+fn namespaces() -> bool {
+    let mut probe = Process::new("unshare");
+    let probe = probe.args(["-Urm", "true"]).stdin(Stdio::null()).output();
+    probe.is_ok_and(|ran| ran.status.success())
+}
+
+fn on_a_volume(case: &Case, len: usize, free: usize, offset: usize) -> Vec<String> {
+    let vol = case.root().join(format!("vol-{len}-{free}-{offset}"));
+    std::fs::create_dir(&vol).expect("the mount point is made");
+    let script = format!(
+        "mount -t tmpfs -o size={VOLUME_KIB}k,mode=700 tmpfs \"$1\" || exit 71; shift; exec \"$@\""
+    );
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let ran = Process::new("unshare")
+        .args(["-Urm", "sh", "-c", &script, "sh"])
+        .arg(&vol)
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", format!("{FULL}{len} {free} {offset}"))
+        .env("TOD_KILL_DIR", &vol)
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the case runs in a mount namespace");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        ran.status.success(),
+        "the child on the volume: {out}\n{err}"
+    );
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    lines.map(str::to_owned).collect()
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_FULL_SWEEP holds the payload's length, the sink's first length and \
+            the first and last count of free pages"]
+fn a_sweep_of_free_pages_on_a_full_volume() {
+    let spec = std::env::var("TOD_FULL_SWEEP").expect("TOD_FULL_SWEEP is set");
+    let numbers = spec.split(' ').map(str::parse::<usize>);
+    let numbers: Vec<usize> = numbers.map(|number| number.expect("a number")).collect();
+    let [len, offset, first, last] = numbers[..] else {
+        panic!("TOD_FULL_SWEEP names four numbers");
+    };
+    assert!(namespaces(), "{NAMESPACE}");
+    let case = Case::new("serve-held-full-sweep");
+    for free in first..=last {
+        for line in on_a_volume(&case, len, free, offset) {
+            eprintln!("held: full: payload {len}, first length {offset}, free {free}: {line}");
+        }
+    }
+    case.finish();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    Nothing,
+    Partial(usize),
+    Whole,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Aim {
+    Growth,
+    Behind(u64),
+}
+
+fn first_line_to(case: &Case, offset: usize) {
+    if offset > 0 {
+        let empty = sink_line(ZEROS, "", ZEROS, 1).len();
+        let fill = "0".repeat(offset - empty);
+        append_to_sink(case, sink_line(ZEROS, &fill, ZEROS, 1).as_bytes());
+    }
+}
+
+fn killed_inside_the_append(case: &Case, len: usize, aim: Aim) -> Left {
+    let sink = case.layout().data().join(SINK);
+    let length = || std::fs::metadata(&sink).expect("the sink reads").len();
+    let base = length();
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let role = format!("{TORN}{len}");
+    let mut command = Process::new(exe);
+    command
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", &role)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::start(command, &role);
+    let report = format!("{TOKEN}{AT_DELIVER}");
+    assert_eq!(child.line(support::OUT, TOKEN), report);
+    let start = Instant::now();
+    match aim {
+        Aim::Growth => {
+            while length() == base {
+                assert!(start.elapsed() < support::DEADLINE, "the sink grows");
+                std::hint::spin_loop();
+            }
+        }
+        Aim::Behind(micros) => {
+            while start.elapsed() < Duration::from_micros(micros) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    assert!(child.signal(9), "the signal is sent");
+    let ran = child.kill();
+    assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
+    let bytes = std::fs::read(&sink).expect("the sink reads");
+    let (now, _, partial) = length_lines_and_partial(&bytes);
+    match (now as u64 == base, partial) {
+        (true, _) => Left::Nothing,
+        (false, 0) => Left::Whole,
+        (false, partial) => Left::Partial(partial),
+    }
+}
+
+#[test]
+#[ignore = "a count for a table: TOD_TORN_SWEEP holds the payload's length, the sink's first length, the \
+            count of kills and the least and the greatest delay in microseconds, both 0 for a kill at the \
+            file's growth"]
+fn a_count_of_kills_inside_the_sinks_append() {
+    let spec = std::env::var("TOD_TORN_SWEEP").expect("TOD_TORN_SWEEP is set");
+    let numbers = spec.split(' ').map(str::parse::<usize>);
+    let numbers: Vec<usize> = numbers.map(|number| number.expect("a number")).collect();
+    let [len, offset, kills, least, most] = numbers[..] else {
+        panic!("TOD_TORN_SWEEP names five numbers");
+    };
+    let mut draws = kill::Draws::new(kill::seed());
+    let (mut nothing, mut whole, mut partials) = (0, 0, Vec::new());
+    for _ in 0..kills {
+        let (case, _) = publishing("serve-held-torn-count", &["a"]);
+        first_line_to(&case, offset);
+        let aim = match most {
+            0 => Aim::Growth,
+            most => Aim::Behind(draws.within(least as u64, most as u64)),
+        };
+        match killed_inside_the_append(&case, len, aim) {
+            Left::Nothing => nothing += 1,
+            Left::Whole => whole += 1,
+            Left::Partial(partial) => partials.push(partial),
+        }
+        case.finish();
+    }
+    eprintln!(
+        "held: torn: payload {len}, first length {offset}, {kills} kills, delay {least} to {most}: no \
+         byte {nothing}, partial {}, whole {whole}; partial lengths {partials:?}",
+        partials.len()
+    );
+}
+
+const TORN_PAYLOAD: usize = 65_536;
+const TORN_FIRST: usize = 238;
+const TORN_KILLS: usize = 8;
+const UNAVAILABLE: &str = "Unavailable (the destination file ends in a partial line)";
+const KEY_OPENS: usize = "{\"key\":\"".len();
+
+#[test]
+fn a_kill_inside_the_sinks_append_leaves_a_partial_line_that_holds_two_tasks_at_the_restart_bound()
+{
+    let mut left = Vec::new();
+    let torn = (0..TORN_KILLS).find_map(|_| {
+        let (case, clock) = publishing("serve-held-torn", &["a"]);
+        first_line_to(&case, TORN_FIRST);
+        left.push(killed_inside_the_append(&case, TORN_PAYLOAD, Aim::Growth));
+        match left.last() {
+            Some(Left::Partial(partial)) => Some((case, clock, *partial)),
+            _ => {
+                case.finish();
+                None
+            }
+        }
+    });
+    let (case, clock, partial) = torn.unwrap_or_else(|| panic!("no partial line: {left:?}"));
+    let layout = case.layout();
+    let held = Held::read(&case, &clock);
+    let operation = one(&held);
+    let open = (OperationState::Dispatched, None, false);
+    assert_eq!(held.stands(operation), open, "behind the kill");
+    let whole = TORN_FIRST + sink_line(ZEROS, "", ZEROS, 2).len() + 2 * TORN_PAYLOAD;
+    assert_eq!(held.sink.len(), TORN_FIRST + partial);
+    assert_eq!(
+        held.sink.len() % PAGE_BYTES,
+        0,
+        "the append stops at a page's end"
+    );
+    assert!(held.sink[TORN_FIRST..].starts_with(key_prefix(operation).as_bytes()));
+    let sink = FileDestination::open(&layout.data().join(SINK)).expect("the sink opens");
+    assert_eq!(looked(&sink, &held.operations[0]), UNAVAILABLE);
+    let lines = status(&case, &clock);
+    let health = support::status(&layout).0;
+    eprintln!(
+        "held: torn: a kill at the first growth of the sink's file leaves {partial} bytes of a line of \
+         {} ({left:?}); the operation Dispatched, lookup {UNAVAILABLE}; the task Running with {} \
+         grants; status alerts: restarts {}; the health file of the ended process reads {health}",
+        whole - TORN_FIRST,
+        held.tasks[0].grants_since_step,
+        alerts(&lines, "restarts")
+    );
+    assert_eq!(
+        (alerts(&lines, "restarts"), health.as_str()),
+        (0, "healthy")
+    );
+    support::append(&layout, &["b"]);
+    let (steps, said) = looped(&case, &clock, &Plan::straight(), FULL_ROUNDS);
+    let (count, held) = (passes(&steps), Held::read(&case, &clock));
+    let stood: Vec<_> = held
+        .tasks
+        .iter()
+        .map(|task| (task.state, task.grants_since_step))
+        .collect();
+    let states: Vec<_> = held.operations.iter().map(|row| row.state).collect();
+    let looks: Vec<_> = held
+        .operations
+        .iter()
+        .map(|row| looked(&sink, row))
+        .collect();
+    let refusals = said.iter().filter(|said| matches!(said, Said::Refused(_)));
+    let (lines, refusals) = (status(&case, &clock), refusals.count());
+    let health = support::status(&layout).0;
+    eprintln!(
+        "held: torn: a new start with a second arrival, {FULL_ROUNDS} lease terms: claimed {}, started \
+         {}, not started {}, ended with no step {}; refusals answered to runs: {refusals}; the tasks \
+         {stood:?}; the operations {states:?}, lookup {looks:?}; status alerts: restarts {}; the \
+         health file reads {health}; the sink holds {} bytes and {} lines",
+        count.claimed,
+        count.started,
+        count.not_started,
+        count.gone,
+        alerts(&lines, "restarts"),
+        held.sink.len(),
+        held.lines()
+    );
+    let bound = RESTART_BOUND as usize;
+    assert_eq!((count.claimed, count.started), (2 * bound - 1, bound));
+    assert_eq!((count.not_started, refusals), (bound - 1, bound));
+    assert_eq!(stood, [(TaskState::Running, RESTART_BOUND); 2]);
+    assert_eq!(states, [OperationState::Dispatched; 2]);
+    assert!(looks.iter().any(|look| look == UNAVAILABLE), "{looks:?}");
+    assert_eq!(
+        (alerts(&lines, "restarts"), health.as_str()),
+        (2, "healthy")
+    );
+    assert_eq!(held.sink.len(), TORN_FIRST + partial, "no later byte");
+    case.finish();
+}
+
+fn the_line<'a>(lines: &'a [String], name: &str) -> &'a str {
+    let line = lines.iter().find(|line| line.starts_with(name));
+    line.unwrap_or_else(|| panic!("no line of {name} in {lines:?}"))
+}
+
+fn holds(line: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(line.contains(part), "{part} stands in the line: {line}");
+    }
+}
+
+fn ends_partial_and_checked(lines: &[String], inside_key: bool) -> bool {
+    let behind = the_line(lines, "behind the loop");
+    let restarted = the_line(lines, "restarted");
+    if behind.contains("partial 0;") {
+        let done = "task Done with 0 grants; task Done with 0 grants";
+        holds(restarted, &[done, " lines, partial 0", "health healthy"]);
+        return false;
+    }
+    let full = "faults: records Some(Fault { phase: Commit, class: Full, code: 13 })";
+    holds(
+        the_line(lines, "full:"),
+        &["loop status 1", "claimed 1, started 1", full],
+    );
+    holds(
+        behind,
+        &["\"status\":\"healthy\"", "health.json.new: Some(0)"],
+    );
+    let down = "\"status\":\"unhealthy\",\"reason\":\"stores\"";
+    for start in 1..=3 {
+        let entry = the_line(lines, &format!("entry {start} while full"));
+        holds(entry, &["status 1", down]);
+    }
+    let open = format!("operation Dispatched, receipt None, lookup {UNAVAILABLE}");
+    let one = "task Running with 1 grants";
+    holds(
+        the_line(lines, "while full"),
+        &[&open, one, "status alerts []"],
+    );
+    holds(the_line(lines, "freed"), &[&open, one, "status alerts []"]);
+    let (wakes, refused) = match inside_key {
+        true => ("claimed 15, started 1, not started 14", 2),
+        false => ("claimed 15, started 8, not started 7", 1),
+    };
+    holds(the_line(lines, "restart:"), &["loop status 0", wakes]);
+    let both = "task Running with 8 grants; task Running with 8 grants";
+    holds(restarted, &[&open, both, "health healthy"]);
+    assert_eq!(
+        restarted.matches(UNAVAILABLE).count(),
+        refused,
+        "{restarted}"
+    );
+    assert_eq!(
+        restarted.matches("alert kind=restarts").count(),
+        2,
+        "{restarted}"
+    );
+    assert_eq!(
+        restarted.matches("operation Dispatched").count(),
+        2,
+        "{restarted}"
+    );
+    true
+}
+
+#[test]
+fn a_full_volume_inside_the_sinks_line_ends_the_service_and_leaves_a_partial_line() {
+    if !namespaces() {
+        return support::waived("held-full-volume", NAMESPACE);
+    }
+    let case = Case::new("serve-held-full");
+    let pages = |first: usize, last: usize, step: usize| (first..=last).step_by(step);
+    let sweeps = [
+        (12, PAGE_BYTES - FITS, pages(24, 38, 1)),
+        (12, PAGE_BYTES - KEY_OPENS, pages(24, 38, 1)),
+        (2_048, 0, pages(26, 40, 1)),
+        (65_536, 0, pages(44, 86, 6)),
+    ];
+    for (len, first, frees) in sweeps {
+        let inside_key = first == PAGE_BYTES - KEY_OPENS;
+        let (mut rows, mut torn) = (0, Vec::new());
+        for free in frees {
+            rows += 1;
+            if ends_partial_and_checked(&on_a_volume(&case, len, free, first), inside_key) {
+                torn.push(free);
+            }
+        }
+        eprintln!(
+            "held: full: a payload of {len} bytes behind a sink of {first} bytes, {rows} counts of \
+             free pages: the sink ends partial at {torn:?}"
+        );
+        assert!(
+            !torn.is_empty(),
+            "a count of free pages leaves a partial line"
+        );
+    }
+    case.finish();
 }
