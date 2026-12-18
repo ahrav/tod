@@ -14,7 +14,7 @@ use rusqlite::{
 use tod_core::records::CompartmentId;
 
 use crate::root::OWNER_FILE;
-use crate::{Compartment, FsBlobStore, OpenError, State};
+use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
 
@@ -68,7 +68,9 @@ impl FsBlobStore {
     /// shrank it again, and a read that counts a padded tail past the image's last page. The store's bound
     /// holds, since `admit` refuses with `Length` a connection whose committed page count, read back after the
     /// cap, passes the bound in whole pages. An accepted `adopt` leaves these settings
-    /// changed and gives the caller's checkpoint on close back. A refused `adopt` drops the connection with its
+    /// changed. An accepted `adopt` restores the caller's `NO_CHECKPOINT_ON_CLOSE` setting immediately unless
+    /// both conditions hold: `Durability::Full` and a nonempty WAL at admission; then the handle's first use
+    /// restores it. A refused `adopt` drops the connection with its
     /// checkpoint on close held, or interrupted and given back as `release` states, and with the settings its
     /// checks reached. The transaction and attachment checks inspect the connection. The file check reads the
     /// main database's name and the length check reads the file's metadata. All four checks preserve the
@@ -93,7 +95,8 @@ impl FsBlobStore {
     /// the device out, so a replacement on another file system whose file has the same inode number passes it.
     /// The caller hands the connection over configured and unused: a write or a checkpoint made through it
     /// before `adopt` at a lower `synchronous` level can leave rows in the compartment's file that no sync
-    /// covers, and the sync before a handle's first put covers the log alone; every other connection that
+    /// covers, and the syncs before a handle's first put cover the log, and the compartment's file only where
+    /// `empty` copies frames into it; every other connection that
     /// writes or checkpoints the file runs at the store's `synchronous` level too, as the crate's
     /// durability section states. A connection that the store did not open or adopt, another program's or a
     /// peer inside this process, that writes or checkpoints a compartment's file is outside the store's cap and
@@ -214,7 +217,8 @@ impl FsBlobStore {
     }
 
     /// `install` admits the connection, which holds its close checkpoint, and then restores `saved`, or the
-    /// engine's default for the lazy open. A refused connection closes with its close checkpoint held, so the
+    /// engine's default for the lazy open. Under `Durability::Full`, where the log holds bytes, the connection
+    /// keeps its close checkpoint held. A refused connection closes with its close checkpoint held, so the
     /// refused file keeps its bytes. `admit` refuses an attached database before its first statement, so
     /// every connection that reaches `release` holds the main file alone. `admit` clears the chunk size and
     /// the memory map and then reads whether a log, an index or a journal stands beside the file (`made`);
@@ -233,14 +237,21 @@ impl FsBlobStore {
             release(&connection);
         }
         checked?;
-        connection
-            .set_db_config(NO_CHECKPOINT_ON_CLOSE, saved.unwrap_or(false))
-            .map_err(OpenError::engine(GUARD))?;
+        let close = saved.unwrap_or(false);
+        let deferred = self.durability == Durability::Full
+            && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
+                .is_ok_and(|log| log.len() > 0);
+        if !deferred {
+            connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
+                .map_err(OpenError::engine(GUARD))?;
+        }
         state.open.insert(
             compartment,
             Compartment {
                 connection,
                 synced: false,
+                close: deferred.then_some(close),
             },
         );
         Ok(())
