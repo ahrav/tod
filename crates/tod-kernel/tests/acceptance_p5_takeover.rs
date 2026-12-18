@@ -6146,6 +6146,46 @@ mod acceptance {
             );
 
             let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let (task, job, _) = parked_call(&world, "cancelled, wait open", &input, true);
+            let (peer, store, _) = world.second();
+            probed.arm(job, move || {
+                let records = store.records();
+                records.kill_after(records.commits() + 1);
+                let _ = peer.cancel_task(task);
+            });
+            let (submits, live) = (world.submitted(), world.live());
+            let mut walker = world.plain(64);
+            walker.worker.take_in();
+            assert_eq!(
+                probed.probes(),
+                [(ResourceHandle::Job(job), Presence::Gone)]
+            );
+            assert_eq!(
+                world.rig.task(task).0.state,
+                TaskState::Cancelled,
+                "the task's cancel committed inside the probe"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "the cancel's sweep of the waits did not land"
+            );
+            let limit = world.rig.wait(job).deadline;
+            assert!(
+                matches!(&live[..], [(owner, held)] if (*owner, held.until) == (task, limit))
+                    && world.live() == live,
+                "the call's instance stands, so the rule is at its repeat"
+            );
+            assert!(
+                walker.puts.withins().is_empty() && walker.puts.gets().is_empty(),
+                "the repeat for a cancelled task ends ahead of the command's read"
+            );
+            assert!(probed.sent().is_empty(), "no submit for a cancelled task");
+            assert_eq!(world.submitted(), submits);
+
+            let mut world = World::new();
             let (task, job, kept) = parked_call(&world, "claimed", &input, false);
             world.at(kept.expires_at.as_millis() + 1);
             let (probed, _, _) = restart(&mut world);
