@@ -50,22 +50,29 @@ the landed refusals in their landed order: a group or other bit, the file's leng
 missing owner's bit, an engine file with a second hard link. A file of another owner is refused as that whatever
 its mode. The count of names stands last of the refusals, since it is the one that can remove names: every
 refusal that changes nothing answers first. Behind it stand the landed repair of a masked empty engine file and
-the engine's open. On the adopted route the order is the owner, the landed length bound and the count of names,
-each ahead of the admission's first statement on the caller's connection; no engine file's owner or mode is
-judged there, as before.
+the engine's open. On the adopted route the order is the type of the entry at the compartment's name
+(`NotRegularFile` for an entry that is no regular file), the owner, the landed length bound and the count of names,
+each ahead of the admission's first statement on the caller's connection; no engine file's owner, mode or length is
+judged there, as before. One landed check stands ahead of them: on a root whose name is no UTF-8 the check of the
+connection's file name reads `PRAGMA database_list`, which loads no schema and changes no setting, and that
+identity check stays ahead of every removal, so a connection on another file removes no name.
 
 Through the landed conversion of an open error into a call's failure, each refusal answers a `put` or a `get` as
 `Refused` with the handle usable; a failed read of this process's user and a failed removal of the sweep answer
-`Unavailable`. Each refused state leaves every name and every byte as found: the store unlinks nothing, repairs
-nothing and writes nothing for it.
+`Unavailable`. Each refusal ahead of the sweep, the count of names included, leaves every name and every byte as
+found: the store unlinks nothing, repairs nothing and writes nothing for it. A refusal or a failure behind the
+sweep (the engine's open, the lazy open's later checks of the file, `adopt`'s later checks of the connection)
+finds the file's leftover private names removed, with no published name and no byte changed; a failed removal
+leaves the removals ahead of it in place.
 
 ## The sweep
 
 Where a compartment's file counts more than one hard link, on the lazy open and on the adopted route alike, the
 admission lists the root once and counts the entries that have the private name's form and whose metadata, no
 link followed, names the same device and inode as the compartment's file. The form is `.new-`, one or more
-decimal digits, `-`, one or more decimal digits, `.db`; the private function `private` of `src/build.rs` states it
-beside the builder's naming, and the sweep calls it.
+decimal digits, `-`, one or more decimal digits, `.db`; the private functions `private_name` and `private` of
+`src/build.rs` spell it and recognize it from the same constants, the builder names its file with `private_name`,
+and the sweep calls `private`.
 
 - Where that count is the file's count of links less one, every other name is a leftover of the builder, and the
   admission removes those names, under the handle's lock, before the engine opens the file (on the adopted
@@ -92,7 +99,10 @@ cannot write.
 
 **When the sweep runs.** At the admission of the compartment whose file the leftover names, and at no other time:
 a handle's first `put` or `get` in that compartment, or an `adopt` of it. It lists the root only where the file
-counts a second name, so an admission of a file with one name gains no directory read.
+counts a second name, so an admission of a file with one name gains no directory read. While a file is refused for
+a second name, each call that names its compartment lists the root again under the handle's lock, so calls on the
+handle's other compartments wait behind a listing that grows with the root's entries; the refusal ends once the
+file has one name. No measure of the gate plants a second name or a leftover, so no reading covers the listing.
 
 **The builder passes where its private name is gone.** The builder removes its private name behind the link,
 through the same removal function as the sweep. Where that removal finds no such name, a sweep of another handle
@@ -110,8 +120,10 @@ process for a root, which the service's ticket of that rule gives the first depl
 **What a kill inside the sweep leaves.** The sweep's one kind of write is the removal of a name, so a kill inside
 it leaves the file with some of its leftovers removed and the others in place: a file whose every other name is
 still a leftover, or a file of one name. The next admission meets one of the two and admits it. The sweep syncs
-nothing of its own: the first use syncs the root before the handle's first put returns, and a removal that a
-power loss undoes brings the leftover back for the next admission to remove. Two handles of two processes that
+nothing of its own: the first use syncs the root before the handle's first put returns. A power loss ahead of that
+sync can undo the sweep's removal, and the next admission removes the leftover again; where it also undoes the
+builder's link, the file stands under its private name alone, a leftover that names no published file, which stays
+as above, and no put returned behind that link. Two handles of two processes that
 sweep one leftover both pass: the one that removes second finds no such name, and the one that lists behind the
 other's removal counts no private name and reads one link at its second read. The sweep runs before the engine
 opens the file, as the landed repair of a masked mode does, so a file that the engine then refuses has lost its
@@ -126,12 +138,18 @@ regular file (a named pipe, a directory, a symbolic link, a device) answers `Ope
 regular file with a second name answers `Unsupported` at `refuse a linked engine file`. Behind the open it
 compares the opened file's device and inode with that read, and answers `NotRegularFile` for a file that another
 entry replaced in between and for an entry that was absent at the read and stands at the open; a peer's
-connection can make the log in that span, and the handle's next put then passes. Each refusal leaves the handle
-usable, sets no fault, opens nothing (a named pipe would block an open) and changes no file; the handle's next
-put judges the entry again. A log that is absent at the read and at the open keeps its earlier answer, the
-quarantine of a failed sync. Before this entry the block opened whatever stood at the log's name: a named pipe
-blocked the open under the handle's lock, a directory was opened and synced as if it were the log, a symbolic
-link was followed, and a second name of another file was synced in the log's place.
+connection can make the log in that span, and the handle's next put then passes. It also refuses, at `refuse a
+linked engine file`, an opened file whose descriptor counts a second name. Each refusal leaves the handle usable,
+sets no fault and changes no file; a refusal of the entry by its type or its links opens nothing, and a refusal
+behind the open drops the descriptor it opened before any read or sync. The handle's next put judges the entry
+again. A log that is absent at the read and at the open keeps its earlier answer, the quarantine of a failed
+sync. A metadata read of the entry that fails for another cause answers `Unavailable` at `read a compartment
+file's metadata`, as the lazy open answers it, with the handle usable and the first use owed; before this entry the
+open by name met that cause and quarantined the handle. Before this entry the block opened whatever stood at the
+log's name, read and write: a named pipe opened at once, as such an open of a named pipe does on Linux, and the
+block's first read of it failed with code 29 and quarantined the handle; a directory failed its open with code 21
+and quarantined the handle; a symbolic link was followed, and a second name of another file was synced in the
+log's place.
 
 A replaced or newly made entry answers `NotRegularFile`, the first use answers as the lazy open does, and the
 handle stays usable: the state is one that another program made, not a fault of the handle's own write. The
@@ -146,9 +164,10 @@ log's descriptor goes (`File::sync_all`), and `remove`, through which the sweep 
 (`fs::remove_file`). The record store and the spool take their sync functions as arguments of a private
 constructor, which the blob store's first use, a call on a live handle, cannot. Through `sync_log` the cases of a
 failed log sync rest on no planted entry at the log's name, which the first use now refuses; through `remove` a
-case stops the sweep at a chosen removal and kills a child there. The function that judges and opens the log's
-entry, `entry_of_log`, takes the open as an argument, in the form of the opener of the root, so that a case
-observes that a refusal opens nothing and replaces the entry between the read and the open.
+case fails the sweep or the builder at a chosen removal, and a case kills a child at the builder's own removal. A
+kill inside the sweep is argued from the failed removals, and no case runs one. The function that judges and opens
+the log's entry, `open_log_entry`, takes the open as an argument, so that a case observes that a refusal opens
+nothing and replaces the entry between the read and the open.
 
 ## The new answers and what each was weighed against
 
@@ -173,12 +192,17 @@ of the key is `acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_i
 `unshare --user --map-root-user --mount`, and the child binds `/etc/passwd`, a regular file of the host's root with
 group and other read bits, over the compartment's file name of one store and over an empty log of another, with
 `mount --bind`; inside the namespace the case's own files read as owner 0 and the bound file as the kernel's
-overflow user. The child refuses to run outside a mapped user namespace with a mount namespace of its own. Where
-a probe run of `unshare` with the three flags cannot bind `/etc/passwd`, or `/etc/passwd` is no regular file of
-another owner than the case's directory, the host cannot run the arm, and the case fails with
+overflow user. The child refuses to run outside a mapped user namespace with a mount namespace of its own, and
+outside the scratch root. Where a probe run of `unshare` with the three flags cannot bind `/etc/passwd`,
+`/etc/passwd` is no regular file of another owner than the case's directory with the other read bit, or the
+parent's mount namespace cannot be read, the host cannot run the arm, and the case fails with
 `TOD_P1_WAIVED_ARMS does not list the key other-owner: <arm>` unless the variable lists the key; with the key it
 writes `passed over: <arm>` to standard error, runs its controls and passes. A run as the host's root takes that
 path.
+
+The unit case `tests::names::the_admission_checks_run_before_the_engine_opens_the_file` reads the landed key
+`denied-open` under its landed condition, that the process reads a file without its read bit. Its line reads under
+`cargo test -p tod-blob-fs --lib -- the_admission_checks_run_before_the_engine_opens_the_file --nocapture`.
 
 ## The sentences this entry narrows
 
@@ -197,8 +221,9 @@ Each runs while no handle is open. For a second name that is no leftover, every 
 removed and an independent copy is made from the original root alone, as the record store's entry of #183 gives
 it. For a file of another owner, the compartment stays unopened until a person who may change a file's owner has
 put it under the user that the store's processes run as. For an entry at the log's name that is no sound log, the
-entry is put right by hand. For a log past the frame bound, the engine's tools recover the compartment's file
-apart from the store, as the record store's entry gives it.
+entry is put right by hand. For a log past the frame bound, the compartment stays unopened and its main file and
+log are kept together as found, for a person to read independent copies of them with the engine's own tools,
+since no writer of the store made that log.
 
 ## What stays
 
@@ -210,7 +235,8 @@ apart from the store, as the record store's entry gives it.
    root's namespace is the store's own by the crate's text.
 4. The checks read names. A name that changes between a check and the engine's open, or between the first use's
    judgment and its open of the entry, is met unchecked but for the comparison behind that open; a named pipe put
-   at the log's name in that span can still block the open.
+   at the log's name in that span opens at once, as a read and write open of a named pipe does on Linux, and the
+   comparison behind the first use's open refuses it.
 5. A sweep can remove a private name between a live builder's link and its own removal in another process; that
    builder passes. No other state of a live builder is touched, since the sweep removes only names of the admitted
    file's inode.
@@ -219,15 +245,18 @@ apart from the store, as the record store's entry gives it.
    user namespace as a file of another owner with the source's mode; no case of this entry plants one, so no case
    isolates the owner's answer ahead of the engine's open from the mode bits' answer.
 7. The sweep removes by name, and the count trusts the metadata. A private name could come to hold another file
-   between its metadata read and its removal only if its builder removed it, that process ended and a new process
-   of the same id built with the same counter in that span; that builder's put would then fail with the handle
-   usable. A second name that the count of links does not show, such as the same file behind a second mount, is
+   between its metadata read and its removal only if the name was freed, by its builder's removal or by another
+   handle's sweep, and a process of the same id, a restart that reuses the id or a process of another PID
+   namespace on the same root, built with the same counter in that span. The sweep then removes that builder's
+   private name: its put fails with the handle usable where the removal came ahead of its link, and passes where it
+   came behind. A second name that the count of links does not show, such as the same file behind a second mount, is
    outside the check.
 8. The first use's judgment shows a regular file of one name at the log's name, and that the block syncs that very
    entry. It does not show that the entry is the log that the handle's connection holds.
 9. On the adopted route no engine file's owner or mode is judged; the caller keeps that duty.
-10. The second read of the metadata stands behind the listing, so a name removed between the two is counted by
-    neither. (a) A file with two leftovers that a peer's sweep removes one by one around this handle's listing is
+10. The second read of the metadata stands behind the listing and refreshes the file's count of links alone, so a
+    private name that the listing kept and that is removed before that read counts in the listing and not in the
+    fresh count. (a) A file with two leftovers that a peer's sweep removes one by one around this handle's listing is
     refused once at `refuse a linked compartment's file`, and the next call passes; no builder leaves two
     leftovers of one file, since a second builder's link answers that the name exists. (b) A file with a live
     builder's leftover beside another second name, whose builder removes the leftover between this handle's
