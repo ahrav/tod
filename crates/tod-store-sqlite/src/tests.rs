@@ -18,6 +18,9 @@ CREATE INDEX record_later ON record (later) WHERE later IS NOT NULL;";
 const FAILING_STEP: &str = "INSERT INTO record (kind, key, version, body, later)
 SELECT kind, key, version, body, NULL FROM record;";
 
+/// SQLite rejects `TAKEN_NAME_STEP` when the `meta` table already exists.
+const TAKEN_NAME_STEP: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY) STRICT;";
+
 const FREEZING_STEP: &str =
     "CREATE TRIGGER meta_frozen BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'frozen'); END;";
 
@@ -272,6 +275,15 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
 fn a_failing_last_step_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("failing-step");
     let before = state(&connect(&dir));
+    let steps = after_steps(&[SECOND_STEP, TAKEN_NAME_STEP]);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
+        OpenError::Failed {
+            step: PENDING_STEPS,
+            class: ErrorClass::Other,
+            code: 1,
+        }
+    );
     let steps = after_steps(&[SECOND_STEP, FAILING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
@@ -483,7 +495,12 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
         "the store file is damaged or is no database (extended code 267)"
     );
     let io = |code| OpenError::io("a step")(std::io::Error::from_raw_os_error(code));
-    for (code, class) in [(28, ErrorClass::Full), (2, ErrorClass::Io)] {
+    for (code, class) in [
+        (28, ErrorClass::Full),
+        #[cfg(target_os = "linux")]
+        (122, ErrorClass::Full),
+        (2, ErrorClass::Io),
+    ] {
         assert_eq!(
             io(code),
             OpenError::Failed {
@@ -721,7 +738,7 @@ fn raise_in_one_transaction(seen: &[String]) -> bool {
     };
     let Some(begin) = seen[..raise]
         .iter()
-        .rposition(|sql| leading_keyword(sql) == "BEGIN" && sql.contains("IMMEDIATE"))
+        .rposition(|sql| sql == "BEGIN IMMEDIATE")
     else {
         return false;
     };
@@ -993,8 +1010,29 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    assert!(admit(&connection, &mut false).is_ok());
+    let mut full = false;
+    assert!(admit(&connection, &mut full).is_ok());
+    assert!(full, "an admitted connection reads back FULL");
     drop(connection);
+    remove(&dir);
+}
+
+#[test]
+fn from_connection_refuses_a_connection_with_an_active_statement() {
+    let dir = fresh("adopted-active-statement");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = connect(&dir);
+    let mut statement = connection.prepare("SELECT id FROM meta").expect("prepare");
+    let mut stepped = statement.query([]).expect("query");
+    stepped.next().expect("step").expect("the meta row");
+    // The stepped statement keeps a read transaction active even while `is_autocommit()` returns true.
+    std::mem::forget(stepped);
+    std::mem::forget(statement);
+    assert!(connection.is_autocommit() && connection.is_busy());
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("an active statement"),
+        OpenError::InTransaction
+    );
     remove(&dir);
 }
 
@@ -2116,6 +2154,44 @@ mod adapter {
         assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
         drop(store);
         remove(&dir);
+    }
+
+    #[test]
+    fn an_ignored_begin_or_commit_returns_with_the_handle_in_autocommit() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        let begin: fn(&TransactionOperation) -> bool =
+            |operation| matches!(operation, TransactionOperation::Begin);
+        let commit: fn(&TransactionOperation) -> bool =
+            |operation| matches!(operation, TransactionOperation::Unknown);
+        for (target, phase) in [(begin, Phase::Begin), (commit, Phase::Commit)] {
+            let (dir, store) = store_with("ignored-boundary", subject(1));
+            let hook = move |context: AuthContext<'_>| match context.action {
+                AuthAction::Transaction { operation } if target(&operation) => {
+                    Authorization::Ignore
+                }
+                _ => Authorization::Allow,
+            };
+            store
+                .raw()
+                .connection
+                .as_mut()
+                .expect("a live connection")
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            assert_eq!(
+                store.commit(put(subject(2))),
+                Err(CommitError::Unavailable),
+                "{phase}"
+            );
+            assert!(
+                super::live(&store.raw()).is_autocommit(),
+                "{phase}: no transaction stays open"
+            );
+            assert_eq!(fault_of(&store), Some((phase, ErrorClass::Other, 0)));
+            drop(store);
+            remove(&dir);
+        }
     }
 
     #[test]
@@ -3436,6 +3512,10 @@ mod directory_sync {
             (opens.into_inner(), syncs.into_inner()),
             (1, usize::from(!open_fails)),
             "one open, and one sync where the open passed: a failed open or sync is not tried again"
+        );
+        assert!(
+            store.get(&subject(1).key()).expect("get").is_some(),
+            "reads answer"
         );
         let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let traced = std::sync::Arc::clone(&statements);
@@ -5465,6 +5545,7 @@ mod directory_sync {
                     .expect("the setup hook ran")
                     .expect("restrict access for the test");
                 drop(restore);
+                set(back).expect("set the mode back");
                 let (answer, store) = match answer {
                     Ok(store) => (Ok(()), Some(store)),
                     Err(error) => (Err(error), None),
@@ -6427,6 +6508,21 @@ mod one_path {
     fn main_file(store: &SqliteStore) -> Option<PathBuf> {
         let inner = store.raw();
         inner.connection.as_ref()?.path().map(PathBuf::from)
+    }
+
+    #[test]
+    fn a_store_opens_through_a_link_above_it_at_its_canonical_path() {
+        let (mut case, [checked_above, checked, ..]) = fixture("one-path-stable-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        let store = SqliteStore::open(&link.join("store"), clock()).expect("open through the link");
+        assert_eq!(main_file(&store), Some(canonical.join(FILE_NAME)));
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        case.remove();
     }
 
     #[test]
