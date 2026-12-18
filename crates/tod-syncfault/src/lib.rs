@@ -35,7 +35,9 @@
 //! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
-//! `rewrite`, it stops ahead of its next `pwrite` to a log. The stopped thread removes `hold.arm`, writes
+//! `rewrite`, it stops ahead of its next `pwrite` to a log. With `byte`, it stops ahead of its next `pread`
+//! of one byte from a log, the read by which a store's open tells a log that holds bytes. The stopped
+//! thread removes `hold.arm`, writes
 //! `hold.reached` and goes on once `hold.release` stands.
 //!
 //! While the workload's step holds the word of `SYNCFAULT_QUIET`, sync calls run and are logged with the
@@ -602,10 +604,10 @@ fn gate(fd: c_int, kind: &str) {
             let name = descriptor_name(fd);
             name.ends_with("-wal") || name.ends_with("-journal") || name.ends_with("-shm")
         };
-        // `read` stops at any tracked file, `rewrite` at a log, and `copy` at a main file.
+        // `read` stops at any tracked file, `rewrite` and `byte` at a log, and `copy` at a main file.
         let fits = || match kind {
             "read" => true,
-            "rewrite" => descriptor_name(fd).ends_with("-wal"),
+            "rewrite" | "byte" => descriptor_name(fd).ends_with("-wal"),
             _ => !log(),
         };
         if armed
@@ -655,6 +657,9 @@ pub unsafe extern "C" fn pread(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "read");
+    if count == 1 {
+        gate(fd, "byte");
+    }
     if let Some(done) = direct_read(fd, buffer, count, at) {
         return done;
     }
@@ -670,6 +675,9 @@ pub unsafe extern "C" fn pread64(
     at: off_t,
 ) -> ssize_t {
     gate(fd, "read");
+    if count == 1 {
+        gate(fd, "byte");
+    }
     if let Some(done) = direct_read(fd, buffer, count, at) {
         return done;
     }
