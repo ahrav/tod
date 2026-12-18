@@ -1,5 +1,6 @@
 //! The harness models clean WAL page eviction during store startup by restoring WAL bytes from the synced
-//! image. One case models a device that holds WAL frames from a refused transaction.
+//! image. Two cases model a device that holds WAL frames from a refused transaction: a record store commit
+//! and a blob store batch.
 
 use std::fs;
 use std::os::unix::fs::FileExt;
@@ -330,4 +331,103 @@ fn record_store_reads_every_commit_behind_a_refused_transaction_that_spilled() {
 #[ignore = "fails on main at 14644ba9: the first-use step copies a refused transaction's frames, whose chain holds"]
 fn record_store_reads_every_commit_where_the_device_holds_a_refused_transactions_frames() {
     reads_every_put(&behind_a_turned_back_transaction(true));
+}
+
+fn blob_log(case: &Case) -> PathBuf {
+    let mut found = Vec::new();
+    logs(&case.dir.join("world/blobs"), &mut found);
+    assert_eq!(found.len(), 1, "the blob store holds one compartment's log");
+    found.remove(0)
+}
+
+fn judged(log: &Path) -> String {
+    let index = log.to_string_lossy().replace("-wal", "-shm");
+    let mut command = Command::new(EXE);
+    let text = output(command.arg("frames").arg(log).arg(index));
+    text.lines().last().unwrap_or_default().to_owned()
+}
+
+/// The later start reads the compartment and stops ahead of its first put.
+fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
+    let case = Case::new();
+    let started = case.puts("blobs", "30").status().expect("start the set-up");
+    assert!(started.success(), "the set-up start puts 30 times");
+    let gate = case.dir.join("written-back");
+    let mut faulted = case.under_the_library();
+    faulted
+        .args(["pass", "batch"])
+        .arg(case.dir.join("world"))
+        .arg(case.dir.join("log"))
+        .args(["5", "3"])
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "1")
+        .env("SYNCFAULT_FAIL_FILE", ".db-wal")
+        .env("PASS_WAIT", &gate);
+    if !refused {
+        faulted.env("PASS_NO_SPILL", "1");
+    }
+    let mut faulted = faulted.spawn().expect("start the faulted process");
+    let reached = case.dir.join("written-back.reached");
+    let began = Instant::now();
+    while !reached.exists() {
+        let ended = faulted.try_wait().expect("read the faulted process");
+        assert!(
+            ended.is_none(),
+            "the faulted process ended ahead of its gate"
+        );
+        assert!(began.elapsed() < Duration::from_secs(600), "the batch ends");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = blob_log(&case);
+    let device = fs::read(&log).expect("read the log behind the batch");
+    fs::write(&gate, "").expect("release the faulted process");
+    let ended = faulted.wait().expect("wait for the faulted process");
+    assert!(!ended.success(), "a put of the faulted process fails");
+    let peek = case.dir.join("peek");
+    let mut later = case.puts("blobs", "20");
+    let mut later = later
+        .env("PASS_ON", "3")
+        .env("PASS_PEEK", &peek)
+        .spawn()
+        .expect("start the later process");
+    wait_for(&case.dir.join("peek.reached"), "the later start reads");
+    assert_eq!(
+        judged(&log),
+        "JUDGE\tchain=holds\tsum=same\tsalts=same",
+        "the page cache holds the frames the engine admitted"
+    );
+    if evict {
+        let length = fs::metadata(&log).expect("read the log's length").len();
+        let mut device = device;
+        device.resize(usize::try_from(length).expect("a log's length"), 0);
+        let live = fs::OpenOptions::new().write(true).open(&log);
+        let live = live.expect("open the live log");
+        live.write_all_at(&device, 0).expect("write the log");
+        if refused {
+            assert_eq!(
+                judged(&log),
+                "JUDGE\tchain=holds\tsum=differs\tsalts=same",
+                "the device's frames chain up to the admitted count and are other frames"
+            );
+        }
+    }
+    fs::write(&peek, "").expect("release the later start");
+    later.wait().expect("wait for the later process");
+    case.check("blobs")
+}
+
+#[test]
+fn blob_store_reads_every_payload_behind_a_failed_put_and_no_batch() {
+    reads_every_put(&behind_a_turned_back_batch(false, false));
+}
+
+#[test]
+fn blob_store_reads_every_payload_behind_a_refused_batch_that_spilled() {
+    reads_every_put(&behind_a_turned_back_batch(true, false));
+}
+
+#[test]
+#[ignore = "fails on main at ba3d7c01: the first-use step copies a refused batch's frames, whose chain holds"]
+fn blob_store_reads_every_payload_where_the_device_holds_a_refused_batchs_frames() {
+    reads_every_put(&behind_a_turned_back_batch(true, true));
 }

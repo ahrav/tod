@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tod_blob_fs::{Durability, FsBlobStore};
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
@@ -64,6 +65,43 @@ fn refused(store: &SqliteStore, from: u64) -> Result<&'static str, String> {
     match store.commit(puts.put(last, Expect::Absent)) {
         Err(CommitError::Conflict(_)) if !commit => Ok("CONFLICT"),
         Ok(()) if commit => Ok("COMMITTED"),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+const ENGINE_LENGTH_LIMIT: usize = 1_000_000_000;
+const BOUND_PAYLOAD_WHOSE_ROW_PASSES_THE_LIMIT: usize = ENGINE_LENGTH_LIMIT - 10;
+
+fn sized(seed: u64, length: usize) -> Vec<u8> {
+    let seed = usize::try_from(seed).unwrap_or(0);
+    (0..length)
+        .map(|at| ((at * 31 + seed * 7) % 251) as u8)
+        .collect()
+}
+
+fn sized_by(name: &str, default: usize) -> usize {
+    let given = std::env::var(name).ok();
+    given.and_then(|text| text.parse().ok()).unwrap_or(default)
+}
+
+fn refused_batch(store: &FsBlobStore, from: u64) -> Result<&'static str, String> {
+    let count = sized_by("PASS_LARGE", 4) as u64;
+    let size = sized_by("PASS_SIZE", 768_000);
+    let last = sized_by("PASS_LAST", BOUND_PAYLOAD_WHOSE_ROW_PASSES_THE_LIMIT);
+    let commit = std::env::var_os("PASS_COMMIT").is_some();
+    let mut payloads: Vec<Vec<u8>> = (0..count)
+        .map(|at| sized(1_000_000 + from * 100 + at, size))
+        .collect();
+    if !commit {
+        payloads.push(vec![0x5a; last]);
+    }
+    let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    match store.put_batch(CompartmentId::of(scope()), &batch) {
+        Err(error) if !commit && error.kind() == PortErrorKind::Refused => match store.fault() {
+            None => Ok("REFUSED"),
+            Some(fault) => Err(format!("{error:?}, quarantined by {fault:?}")),
+        },
+        Ok(_) if commit => Ok("COMMITTED"),
         other => Err(format!("{other:?}")),
     }
 }
@@ -283,27 +321,29 @@ pub fn run(args: &[&str]) -> ExitCode {
             wait(std::env::var_os("PASS_LINGER").map(PathBuf::from));
             std::process::exit(i32::from(!done))
         }
-        ["spill", dir, log, ahead, behind] => {
+        [verb @ ("spill" | "batch"), dir, log, ahead, behind] => {
             let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
             let ahead: u64 = ahead.parse().expect("a count");
             let behind: u64 = behind.parse().expect("a count");
             let from = next(&log);
             step("ahead");
-            let store = match held("records", &dir) {
-                Ok(Held::Records(store)) => store,
-                Ok(_) => unreachable!("held opens the record store"),
+            let name = if *verb == "spill" { "records" } else { "blobs" };
+            let store = match held(name, &dir) {
+                Ok(store) => store,
                 Err(error) => {
                     line(&log, &format!("O\tERR\t{error}"));
                     std::process::exit(1);
                 }
             };
             line(&log, "O\tOK");
-            let store = Held::Records(store);
             let mut done = puts(&store, &log, from, ahead, 0);
-            if let Held::Records(records) = &store
-                && std::env::var_os("PASS_NO_SPILL").is_none()
-            {
-                match refused(records, from) {
+            if std::env::var_os("PASS_NO_SPILL").is_none() {
+                let answer = match &store {
+                    Held::Records(records) => refused(records, from),
+                    Held::Blobs(blobs) => refused_batch(blobs, from),
+                    Held::Spool(_) => unreachable!("held opens the record store or the blob store"),
+                };
+                match answer {
                     Ok(answer) => line(&log, &format!("S\t{answer}")),
                     Err(error) => {
                         line(&log, &format!("S\tOTHER\t{error}"));
@@ -363,7 +403,7 @@ pub fn run(args: &[&str]) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs|spool DIR LOG"
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass check records|blobs|spool DIR LOG"
             );
             ExitCode::from(2)
         }
