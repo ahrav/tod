@@ -31,10 +31,7 @@ fn subject(draw: u128) -> Record {
 }
 
 fn payload(n: u64) -> Vec<u8> {
-    let seed = usize::try_from(n).unwrap_or(0);
-    (0..3_000)
-        .map(|at| ((at * 31 + seed * 7) % 251) as u8)
-        .collect()
+    sized(n, 3_000)
 }
 
 fn large(draw: u128) -> Record {
@@ -72,11 +69,16 @@ fn refused(store: &SqliteStore, from: u64) -> Result<&'static str, String> {
 const ENGINE_LENGTH_LIMIT: usize = 1_000_000_000;
 const BOUND_PAYLOAD_WHOSE_ROW_PASSES_THE_LIMIT: usize = ENGINE_LENGTH_LIMIT - 10;
 
+/// When `length >= 8`, the payload's first eight bytes hold `seed`, so distinct seeds give distinct payloads.
 fn sized(seed: u64, length: usize) -> Vec<u8> {
-    let seed = usize::try_from(seed).unwrap_or(0);
-    (0..length)
-        .map(|at| ((at * 31 + seed * 7) % 251) as u8)
-        .collect()
+    let turn = usize::try_from(seed).unwrap_or(0);
+    let mut bytes: Vec<u8> = (0..length)
+        .map(|at| ((at * 31 + turn * 7) % 251) as u8)
+        .collect();
+    for (byte, stamp) in bytes.iter_mut().zip(seed.to_le_bytes()) {
+        *byte = stamp;
+    }
+    bytes
 }
 
 fn sized_by(name: &str, default: usize) -> usize {
@@ -121,6 +123,18 @@ fn wait(gate: Option<PathBuf>) {
     std::fs::write(reached, b"").expect("write the gate's file");
     while !gate.exists() {
         std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn sync_the_logs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sync_the_logs(&path);
+        } else if path.to_string_lossy().ends_with("-wal") {
+            let log = std::fs::File::open(&path).expect("open a log");
+            log.sync_data().expect("sync a log");
+        }
     }
 }
 
@@ -352,6 +366,9 @@ pub fn run(args: &[&str]) -> ExitCode {
                 }
             }
             mark("refused");
+            if std::env::var_os("PASS_WRITTEN_OUT").is_some() {
+                sync_the_logs(&dir);
+            }
             wait(std::env::var_os("PASS_WAIT").map(PathBuf::from));
             step("behind");
             done = done && puts(&store, &log, from + ahead, behind, spare());

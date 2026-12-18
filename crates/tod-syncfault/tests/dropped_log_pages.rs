@@ -333,26 +333,36 @@ fn record_store_reads_every_commit_where_the_device_holds_a_refused_transactions
     reads_every_put(&behind_a_turned_back_transaction(true));
 }
 
-fn blob_log(case: &Case) -> PathBuf {
+fn blob_log(world: &Path) -> PathBuf {
     let mut found = Vec::new();
-    logs(&case.dir.join("world/blobs"), &mut found);
+    logs(&world.join("blobs"), &mut found);
     assert_eq!(found.len(), 1, "the blob store holds one compartment's log");
     found.remove(0)
 }
 
-fn judged(log: &Path) -> String {
-    let index = log.to_string_lossy().replace("-wal", "-shm");
+/// `ends` returns the log's frame count, the count of frames whose checksum chain holds and the number of the
+/// last frame with a commit mark.
+fn ends(log: &Path) -> (u64, u64, u64) {
     let mut command = Command::new(EXE);
-    let text = output(command.arg("frames").arg(log).arg(index));
-    text.lines().last().unwrap_or_default().to_owned()
+    let text = output(command.arg("frames").arg(log));
+    let line = text.lines().find(|line| line.starts_with("END\t"));
+    let line = line.expect("the END line of a log");
+    let count = |name: &str| {
+        let field = line.split('\t').find_map(|field| field.strip_prefix(name));
+        field
+            .and_then(|text| text.parse::<u64>().ok())
+            .expect("a count of the END line")
+    };
+    (count("frames="), count("chain="), count("commit="))
 }
 
-/// The later start reads the compartment and stops ahead of its first put.
+/// The faulted process syncs the log behind its batch, which stands for the kernel's write-out. The later
+/// start reads the compartment and stops ahead of its first put.
 fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
     let case = Case::new();
     let started = case.puts("blobs", "30").status().expect("start the set-up");
     assert!(started.success(), "the set-up start puts 30 times");
-    let gate = case.dir.join("written-back");
+    let gate = case.dir.join("written-out");
     let mut faulted = case.under_the_library();
     faulted
         .args(["pass", "batch"])
@@ -362,12 +372,13 @@ fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
         .env("SYNCFAULT_QUIET", "ahead")
         .env("SYNCFAULT_FAIL", "1")
         .env("SYNCFAULT_FAIL_FILE", ".db-wal")
+        .env("PASS_WRITTEN_OUT", "1")
         .env("PASS_WAIT", &gate);
     if !refused {
         faulted.env("PASS_NO_SPILL", "1");
     }
     let mut faulted = faulted.spawn().expect("start the faulted process");
-    let reached = case.dir.join("written-back.reached");
+    let reached = case.dir.join("written-out.reached");
     let began = Instant::now();
     while !reached.exists() {
         let ended = faulted.try_wait().expect("read the faulted process");
@@ -378,11 +389,32 @@ fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
         assert!(began.elapsed() < Duration::from_secs(600), "the batch ends");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let log = blob_log(&case);
-    let device = fs::read(&log).expect("read the log behind the batch");
     fs::write(&gate, "").expect("release the faulted process");
     let ended = faulted.wait().expect("wait for the faulted process");
     assert!(!ended.success(), "a put of the faulted process fails");
+    let device = case.dir.join("device");
+    let mut command = Command::new(EXE);
+    output(
+        command
+            .args(["image", "synced"])
+            .arg(&case.dir)
+            .arg(&device),
+    );
+    let (_, cached_chain, cached_commit) = ends(&blob_log(&case.dir.join("world")));
+    let (_, device_chain, device_commit) = ends(&blob_log(&device));
+    assert_eq!(
+        cached_chain, cached_commit,
+        "the page cache holds the failed commit's frames"
+    );
+    assert!(
+        device_commit < cached_commit,
+        "the device lacks the failed commit: {device_commit} and {cached_commit}"
+    );
+    assert_eq!(
+        device_chain >= cached_commit,
+        refused,
+        "the device's chain holds up to the failed commit's last frame behind a refused batch alone"
+    );
     let peek = case.dir.join("peek");
     let mut later = case.puts("blobs", "20");
     let mut later = later
@@ -391,25 +423,8 @@ fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
         .spawn()
         .expect("start the later process");
     wait_for(&case.dir.join("peek.reached"), "the later start reads");
-    assert_eq!(
-        judged(&log),
-        "JUDGE\tchain=holds\tsum=same\tsalts=same",
-        "the page cache holds the frames the engine admitted"
-    );
     if evict {
-        let length = fs::metadata(&log).expect("read the log's length").len();
-        let mut device = device;
-        device.resize(usize::try_from(length).expect("a log's length"), 0);
-        let live = fs::OpenOptions::new().write(true).open(&log);
-        let live = live.expect("open the live log");
-        live.write_all_at(&device, 0).expect("write the log");
-        if refused {
-            assert_eq!(
-                judged(&log),
-                "JUDGE\tchain=holds\tsum=differs\tsalts=same",
-                "the device's frames chain up to the admitted count and are other frames"
-            );
-        }
+        case.restore_the_logs_from_the_synced_image();
     }
     fs::write(&peek, "").expect("release the later start");
     later.wait().expect("wait for the later process");

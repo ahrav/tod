@@ -77,9 +77,11 @@ fn check_reads_an_append_with_another_payload_at_its_key_and_position_as_absent(
 }
 
 fn pass_payload(n: usize) -> Vec<u8> {
-    (0..3_000)
+    let mut bytes: Vec<u8> = (0..3_000)
         .map(|at| ((at * 31 + n * 7) % 251) as u8)
-        .collect()
+        .collect();
+    bytes[..8].copy_from_slice(&(n as u64).to_le_bytes());
+    bytes
 }
 
 fn spool_pass(name: &str, payload: Vec<u8>) -> String {
@@ -129,4 +131,23 @@ fn check_reads_a_record_with_the_workloads_content_as_present() {
 fn check_reads_a_record_with_another_content_at_its_key_as_absent() {
     let printed = record_check("payload-record-other", "other");
     assert!(printed.contains("first\tr5\tABSENT"), "{printed}");
+}
+
+#[test]
+fn the_blob_workload_stores_one_payload_for_each_put() {
+    let world = world("payload-blob-each");
+    let log = world.with_file_name("log");
+    harness(&["pass", "puts", "blobs", text(&world), text(&log), "260"]);
+    let files = fs::read_dir(world.join("blobs")).expect("read the blob store's root");
+    let file = files
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ending| ending == "db"))
+        .expect("the compartment's file");
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let connection = rusqlite::Connection::open_with_flags(&file, flags).expect("open the file");
+    let rows: i64 = connection
+        .query_one("SELECT count(*) FROM blob", [], |row| row.get(0))
+        .expect("count the payloads");
+    assert_eq!(rows, 260, "260 puts store 260 payloads");
 }
