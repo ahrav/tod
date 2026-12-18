@@ -40,9 +40,8 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Drill(name)) => {
-            let holder = drill::kill::image();
-            let (seed, recovery) = (drill::seed(), Recovery::Played);
-            match drill::world::run(name, seed, &parent(), recovery, &holder, &mut out) {
+            let (holder, recovery) = (drill::kill::image(), Recovery::Played);
+            match drill::world::run(name, drill::seed(), &parent(), recovery, &holder, &mut out) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {
                     let _ = writeln!(err, "tod drill: standard output failed");
