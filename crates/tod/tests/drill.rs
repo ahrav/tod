@@ -320,6 +320,14 @@ mod dr_2_verdict_is_total {
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<WaitState> = last.waits().map(|wait| wait.state).collect();
             assert_eq!(states, [WaitState::Open], "seed {seed}");
+            let judged = drill::world::judge(
+                Drill::CancelWait,
+                seed,
+                case.root(),
+                Recovery::Left,
+                holder(),
+            );
+            assert_eq!(judged.violations(), ["end_waits"], "seed {seed}");
         }
         case.finish();
     }
@@ -374,6 +382,9 @@ mod dr_2_verdict_is_total {
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<OperationState> = last.operations().map(|held| held.state).collect();
             assert_eq!(states, [OperationState::Dispatched], "seed {seed}");
+            let judged =
+                drill::world::judge(Drill::KillAfterAccept, seed, case.root(), left, holder());
+            assert_eq!(judged.violations(), ["I2.m", "I2.i"], "seed {seed}");
             let start = drill::world::START;
             let holder = WorkerId::mint(start, InMemoryEntropy::new(seed).next_u128());
             let expiry = Timestamp::from_millis(start.as_millis() + LEASE_TERM_MS);
