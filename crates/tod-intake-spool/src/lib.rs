@@ -490,10 +490,7 @@ impl IntakeSpool {
         }
     }
 
-    /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
-    /// lock exclusive until the directory's `sync` has passed and `empty_log` has returned, and the connection
-    /// closes before `live` releases the lock. `path`
-    /// identifies the main database file.
+    /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.
     fn adopt(
         connection: Connection,
         path: &Path,

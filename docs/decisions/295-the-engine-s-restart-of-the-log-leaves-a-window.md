@@ -19,7 +19,6 @@ with the engine patched to die between the two stores, a live peer process, and 
 lacked 540 of the peer's 1,111 acknowledged puts, the spool's file was malformed, and the blob store's peer could
 not read its own puts, which a new process found. With no live peer, 1 run each, none lost.
 
-The first deployment stands under the condition that each store has one process, which the service keeps, by a
-ticket under the service's specification. The intake spool has a producer in another process by design, whose
-live connection keeps the index in use while the spool's handle restarts the log, so for the spool the window
-stands in the first deployment. No ticket changes the engine.
+The first deployment requires one process per store. The listener in the service process is the spool's only
+producer. If that process dies, no peer keeps the index in use. A deployment with a separate producer that
+keeps its connection open during a restart is exposed to the window measured above. No ticket changes the engine.

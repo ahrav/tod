@@ -73,8 +73,8 @@ crate's contract that its handles alone make or replace entries in the spool's d
 
 A busy `BEGIN IMMEDIATE` is the step's busy answer, `Failed` at "empty the spool's log" with code 5, with the
 spool usable and no byte written, and so is a reading that answers busy or a negative frame count, as the engine's
-reading does where it cannot read the index's header (the row 1, -1, -1); no case of the crate makes that
-reading, and the step reads such a row as busy whether or not a lock was contended. A reading of 0 frames with no
+reading does where it cannot read the index's header (the row 1, -1, -1). The step reads such a row as busy
+whether or not a lock was contended. A reading of 0 frames with no
 busy flag means that the engine's index counts no committed frame, whatever the file's length (a header alone,
 fewer than 32 bytes, or frames with no commit); the step then writes back at most the first 32 bytes, stopping
 at the end of the file, and goes on. An engine error of the reading, of the page size, of

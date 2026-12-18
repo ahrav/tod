@@ -219,7 +219,18 @@ fn an_open_beside_a_producer_of_another_process_joins_and_runs_no_step() {
             .any(|(name, bytes)| name == "spool.db-wal" && !bytes.is_empty()),
         "the log holds the producer's frames"
     );
+    let wal = std::fs::File::open(dir.join("spool.db-wal")).expect("open the producer's log");
+    let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+    wal.set_modified(past)
+        .expect("set the log's modification time");
     let joined = IntakeSpool::open(&dir).expect("the open beside the producer");
+    assert_eq!(
+        wal.metadata()
+            .and_then(|m| m.modified())
+            .expect("read the log's modification time"),
+        past,
+        "the join must not rewrite even identical log bytes"
+    );
     let after = stored();
     assert_eq!(
         (lengths(&after), after == before),
