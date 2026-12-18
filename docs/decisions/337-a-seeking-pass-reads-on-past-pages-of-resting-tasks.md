@@ -30,6 +30,9 @@ The landed case `seeking_passes_claim_behind_a_full_page_of_refused_claims` (a f
 page; `worker_keeps_a_task_it_parked_across_a_busy_store`, which the ticket names beside it, holds a kept task's
 claim answered `Contended` or `Unavailable` ahead of the page and also failed there. Case 20 adds a full page whose
 first listed task answers `NotLeased` ahead of 63 `RestartBound` answers, and a failed read of the second page.
+The probe of this ticket found that no case held a full page with a claim answered `Paused`, `Contended` or
+`IllegalTransition`: a seek that read on past each passed every case. Case 20 now reads one such page for each of
+the three, and `seeking_passes_claim_behind_a_full_page_whose_last_task_renews_inside_its_claim` holds `LeaseHeld`.
 
 **Why four pages.** On the measurement branch's rows of the service's loop (the branch
 `tod/tod-1/outside/explore-measure-sensitivity/bet-15` at `9ab626f3`), a batch of four arrivals behind 64, 128 and

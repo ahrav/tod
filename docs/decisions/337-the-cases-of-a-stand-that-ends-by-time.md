@@ -29,7 +29,13 @@ restart alert for the task, at that lease's expiry, which lists none, and from o
 the stand's alert again; one millisecond past each of its first two rests, ahead of the grant, it lists the stand's
 alert unrecorded and then recorded. Case 18 also reads a task inside its rest under the pause, which answers `Paused`, and a
 pause that commits inside the grant's commit behind a rest, which fails it with `Paused` and a conflict on the
-store's row. Case 19 also reads a pending row at the bound with no lease, which rests at every reading and takes
+store's row. `a_takeover_behind_the_rest_names_its_worker_and_fences_the_last_holder`, beside case 18, takes the
+grant behind a rest from a second worker, whose claim on the rest's last millisecond answers `RestartBound` and
+writes the stand's note: the row names a holder other than the last one at the next token, a count of 9 and one
+lease term from the claim's store time; under that lease the last holder's claim answers `LeaseHeld` and writes
+nothing, its renewal and its step under its own token answer `LeaseLost`, the second worker's own claim answers
+`RestartBound`, and its step stores 0.
+Case 19 also reads a pending row at the bound with no lease, which rests at every reading and takes
 the stand's note, beside the same row one below the bound, which is granted.
 `a_count_at_its_greatest_value_moves_the_stand_s_token_with_a_high_token`, beside case 19, starts at a count and a
 token both at `u32::MAX`: the first refusal writes the note at token 8, the grant behind the ceiling's rest writes
@@ -41,7 +47,10 @@ bound and no eligible task, a claim answered `Unavailable` on the second page an
 pass `Idle` with the cursor dropped, so each next pass reads two pages from the first. Behind 64 tasks at the bound
 and one eligible task, a failed read of the second page ends the pass `Idle` with the cursor dropped, and a full page
 whose first listed task answers `NotLeased` ends the walk behind that page with 63 notes in all and the cursor
-kept. Case 21's runner refuses eight
+kept. A full page under the store's pause, one whose first listed task's claim answers `Contended` at each of its
+eight commits, and one whose last listed task is cancelled inside the pass and answers `IllegalTransition` each end
+the walk the same way: the pass is `Idle` with one page read, the eligible task stays `Pending`, and the next pass
+reads one page behind the kept cursor and claims it. Case 21's runner refuses eight
 submits, one in each wake, and then answers; each pass inside the rest reads one short page and looks up the stand's note
 once, and the rest leaves one note; the delivery that woke the task stays `Pending` through the rest and behind the
 recovered run's context, which names the task and that one delivery, and is `Handled` behind the finish. The
