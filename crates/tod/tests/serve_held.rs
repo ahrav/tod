@@ -2340,10 +2340,22 @@ fn a_partial_line_refuses_the_lookup_of_each_key_it_can_open_on_every_call() {
     let (held, torn) = (made_operation(2), made_operation(3));
     let first_digit = |row: &Operation| hex(row.id.as_bytes()).as_bytes()[0];
     let others = (4..).map(made_operation);
-    let other = others.take(64).find(|row| first_digit(row) != first_digit(&torn));
+    let other = others
+        .take(64)
+        .find(|row| first_digit(row) != first_digit(&torn));
     let other = other.expect("a key with another first digit");
     let (whole, line) = (line_of(&held, 1), line_of(&torn, 2));
-    for cut in [1, KEY_OPENS, KEY_OPENS + 1, 40, 72, 73, 74, 100, line.len() - 1] {
+    for cut in [
+        1,
+        KEY_OPENS,
+        KEY_OPENS + 1,
+        40,
+        72,
+        73,
+        74,
+        100,
+        line.len() - 1,
+    ] {
         let bytes = [whole.as_bytes(), &line.as_bytes()[..cut]].concat();
         std::fs::write(&path, &bytes).expect("the file is written");
         let sink = FileDestination::open(&path).expect("the file opens");
@@ -2366,7 +2378,11 @@ fn a_partial_line_refuses_the_lookup_of_each_key_it_can_open_on_every_call() {
             "held: lengths: a partial line of {cut} bytes: lookup of a held key, of the line's key and \
              of a third key {once:?}; deliver {sends:?}"
         );
-        let third = if cut <= KEY_OPENS { UNAVAILABLE } else { "None" };
+        let third = if cut <= KEY_OPENS {
+            UNAVAILABLE
+        } else {
+            "None"
+        };
         assert_eq!(once, ["Some(line-1)", UNAVAILABLE, third]);
         assert_eq!(sends, ["line-1", "Unavailable", "Unavailable"]);
     }
