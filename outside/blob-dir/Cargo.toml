@@ -1,0 +1,27 @@
+[package]
+name = "blob-dir"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A blob store adapter over one directory, one file a blob, written from the port's documents and its conformance suite; with wrong variants of it and a seeded comparison with the in-memory adapter."
+
+# A workspace of its own: the crate stands outside `crates/` and takes `tod-core` by its path.
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` compiles the wrong variants of the adapter, each with one rule of the port broken.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# `tests/shipped.rs` runs the suite and the further cases over the workspace's local blob store.
+tod-blob-fs = { path = "../../crates/tod-blob-fs" }
+
+[[test]]
+name = "mutants"
+required-features = ["mutants"]
