@@ -30,8 +30,9 @@ played:
 
 - *violated*: the joined tally of every call of `check_state`, `check_step`, `i5_e` and the drill's end condition
   holds a violation.
-- *unbuilt*: the drill's directory, its run directory, the set-up, the registration's check, the read of the
-  spool's base or the kernel's worker id failed, or the removal by name of a passing drill failed.
+- *unbuilt*: the drill's directory, its run directory, the set-up, the registration's check, the check that the
+  spool stands at its creation base or the kernel's worker id failed, or the removal by name of a passing drill
+  failed.
 - *unseen*: for `stop-intake`, the reading one millisecond past the bound is not `Stale`, `raise_alerts` did not
   answer exactly one note, or `status` did not list exactly one standing stale alert of `intake`; for
   `cancel-wait`, the completion and the timeout behind the cancel did not both answer `AlreadySettled`. Each script
@@ -47,8 +48,9 @@ played:
   onset is the bound, the stored note equals that alert's note at the raise's time and keeps its row and version
   to the end, `status` lists that alert as recorded, and the recovery's take-in answers the burst's events with no
   duplicate, each arrival stored as exactly one event of the registered compartment whose payload reads back; in
-  `cancel-wait`, the stored wait holds the registration's state and the claimed task after the registration and
-  the first settlement's state after the cancel and at the end, the task is `Running` under the lease's token
+  `cancel-wait`, the stored wait holds the registration's state, the claimed task and the drawn deadline after
+  the registration and the first settlement's state with that task and deadline after the cancel and at the end,
+  the task is `Running` under the lease's token
   before the cancel and `Cancelled` with a fencing token past it after the cancel, unchanged by the later calls,
   each `AlreadySettled` answer carries the first settlement's state, and each take-in stores its one arrival as
   exactly one event, with no duplicate, the one whose id the script uses; a take-in that misses this, or a bind
