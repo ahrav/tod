@@ -11136,6 +11136,7 @@ fn stopped(dir: &Path, peer: bool, stop: impl FnMut(&'static str) + Send + 'stat
     let held = std::cell::RefCell::new(None);
     let hooked = |at: &Path| {
         let (events, armed, stop) = (Arc::clone(&events), Arc::clone(&armed), Arc::clone(&stop));
+        let mut reached = false;
         let kept = watching(at, move |action| {
             let name = match action {
                 AuthAction::Transaction { operation } => match operation {
@@ -11148,7 +11149,8 @@ fn stopped(dir: &Path, peer: bool, stop: impl FnMut(&'static str) + Send + 'stat
                 }
                 _ => return Authorization::Allow,
             };
-            if armed.load(Ordering::Relaxed) {
+            reached |= name == "BEGIN" && armed.load(Ordering::Relaxed);
+            if reached {
                 events.lock().expect("the events' lock").push((name, 0));
                 (stop.lock().expect("the stop's lock"))(name);
             }
