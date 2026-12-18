@@ -75,6 +75,7 @@ const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
 const LOG_SYNC: &str = "sync the spool's log";
+const COMPARE: &str = "compare the log with the engine's index";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -125,6 +126,7 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
+    _share: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
 }
@@ -139,6 +141,55 @@ impl std::ops::Deref for LiveConnection {
 impl std::ops::DerefMut for LiveConnection {
     fn deref_mut(&mut self) -> &mut Connection {
         &mut self.db
+    }
+}
+
+struct Index {
+    key: (u64, u64),
+    shares: usize,
+    descriptors: Vec<File>,
+}
+
+static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+
+fn indexes() -> MutexGuard<'static, Vec<Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn identity(found: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (found.dev(), found.ino())
+}
+
+struct Share((u64, u64));
+
+impl Share {
+    fn take(path: &Path) -> Option<Self> {
+        let key = identity(&fs::symlink_metadata(path).ok()?);
+        let mut list = indexes();
+        match list.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) => entry.shares += 1,
+            None => list.push(Index {
+                key,
+                shares: 1,
+                descriptors: Vec::new(),
+            }),
+        }
+        Some(Self(key))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        let Some(at) = list.iter().position(|entry| entry.key == self.0) else {
+            return;
+        };
+        list[at].shares -= 1;
+        if list[at].shares == 0 {
+            let removed = list.swap_remove(at);
+            drop(removed);
+        }
     }
 }
 
@@ -283,6 +334,7 @@ impl IntakeSpool {
             ],
         )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
+        let _share = Share::take(&path);
         Self::lay(
             connect(&path)?,
             dir,
@@ -312,6 +364,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
+            _share: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -336,7 +389,7 @@ impl IntakeSpool {
         synced(above.as_ref(), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         synced(connection.live.as_ref(), DIR_SYNC)?;
-        let LiveConnection { db, live } = connection;
+        let LiveConnection { db, live, .. } = connection;
         Self::adopt(db, &dir.join(FILE_NAME), live, Some(base), &|_| Ok(()))
     }
 
@@ -455,6 +508,7 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
+                let _attempt = Share::take(&path);
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
                         let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
@@ -517,6 +571,7 @@ impl IntakeSpool {
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
+            _share: Share::take(path),
             db: connection,
             live,
         };
@@ -1127,7 +1182,7 @@ fn empty_log(
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        rewrite(connection, &log, sync)?;
+        rewrite(connection, path, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1147,6 +1202,7 @@ fn empty_log(
 
 fn rewrite(
     connection: &Connection,
+    path: &Path,
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
@@ -1154,44 +1210,105 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
-    let (held, frames) = connection
-        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(OpenError::engine(EMPTY))?;
-    let (0, Ok(frames)) = (held, u64::try_from(frames)) else {
-        return Err(OpenError::Failed {
-            step: EMPTY,
-            code: 5,
-        });
+    let refused = || OpenError::Failed {
+        step: COMPARE,
+        code: 0,
     };
     let page: i64 = connection
         .query_row("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(EMPTY))?;
-    let end = 32 + frames * (24 + page.unsigned_abs());
+    let frame = 24 + page.unsigned_abs();
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
     let written = (|| {
-        let mut piece = vec![0; size(end)];
-        let mut at = 0;
-        while at < end {
-            let read = log.read_at(&mut piece[..size(end - at)], at)?;
-            if read == 0 && frames > 0 {
-                return Err(ErrorKind::UnexpectedEof.into());
-            } else if read == 0 {
-                break;
-            }
-            log.write_all_at(&piece[..read], at)?;
-            at += read as u64;
+        let index = indexed(path).ok_or_else(refused)?;
+        let word = |at: usize| {
+            u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
+        };
+        if index[..48] != index[48..96] {
+            return Err(refused());
         }
-        sync(log)
+        let frames = u64::from(word(16));
+        if frames == 0 {
+            return Ok(());
+        }
+        let end = 32 + frames * frame;
+        let length = log.metadata().map_err(OpenError::io(LOG_SYNC))?.len();
+        if u64::from(word(96)) > frames || length < end {
+            return Err(refused());
+        }
+        let mut header = [0; 32];
+        log.read_exact_at(&mut header, 0)
+            .map_err(OpenError::io(LOG_SYNC))?;
+        if header[16..24] != index[32..40] {
+            return Err(refused());
+        }
+        log.write_all_at(&header, 0)
+            .map_err(OpenError::io(LOG_SYNC))?;
+        let big = header[3] & 1 == 1;
+        let mut sum = checksum((0, 0), &header[..24], big);
+        let most = frame * ((1 << 20) / frame).max(1);
+        let mut piece = vec![0; usize::try_from(most.min(end - 32)).unwrap_or(usize::MAX)];
+        let mut at = 32;
+        while at < end {
+            let piece = &mut piece[..usize::try_from(most.min(end - at)).unwrap_or(usize::MAX)];
+            log.read_exact_at(piece, at)
+                .map_err(OpenError::io(LOG_SYNC))?;
+            for one in piece.chunks(usize::try_from(frame).unwrap_or(usize::MAX)) {
+                sum = checksum(checksum(sum, &one[..8], big), &one[24..], big);
+            }
+            log.write_all_at(piece, at)
+                .map_err(OpenError::io(LOG_SYNC))?;
+            at += piece.len() as u64;
+        }
+        if sum != (word(24), word(28)) {
+            return Err(refused());
+        }
+        sync(log).map_err(OpenError::io(LOG_SYNC))
     })();
     let ended = connection.execute_batch("ROLLBACK");
-    written.map_err(OpenError::io(LOG_SYNC))?;
+    written?;
     ended.map_err(OpenError::engine(EMPTY))
+}
+
+fn checksum((mut first, mut second): (u32, u32), bytes: &[u8], big: bool) -> (u32, u32) {
+    for pair in bytes.as_chunks::<8>().0 {
+        let word = |at: usize| {
+            let bytes = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
+            if big {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            }
+        };
+        first = first.wrapping_add(word(0)).wrapping_add(second);
+        second = second.wrapping_add(word(4)).wrapping_add(first);
+    }
+    (first, second)
+}
+
+fn indexed(path: &Path) -> Option<[u8; 100]> {
+    use std::os::unix::fs::FileExt;
+    let key = identity(&fs::symlink_metadata(path).ok()?);
+    let name = sidecar(path, "-shm");
+    let named = fs::symlink_metadata(&name)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    let mut list = indexes();
+    let entry = list.iter_mut().find(|entry| entry.key == key)?;
+    let same = |held: &File| {
+        held.metadata()
+            .is_ok_and(|found| identity(&found) == identity(&named))
+    };
+    if !entry.descriptors.iter().any(same) {
+        entry.descriptors.push(File::open(&name).ok()?);
+    }
+    let held = entry.descriptors.iter().find(|held| same(held))?;
+    let mut header = [0; 100];
+    held.read_exact_at(&mut header, 0).ok()?;
+    Some(header)
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
@@ -1548,11 +1665,7 @@ fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
     };
     // The magic's low bit names the byte order of the checksum's words; the sums are stored big-endian.
     let big = word(0, true) & 1 == 1;
-    let (mut first, mut second) = (0_u32, 0_u32);
-    for at in (0..24).step_by(8) {
-        first = first.wrapping_add(word(at, big)).wrapping_add(second);
-        second = second.wrapping_add(word(at + 4, big)).wrapping_add(first);
-    }
+    let (first, second) = checksum((0, 0), &header[..24], big);
     let accepted = found.len() == log
         && word(0, true) & !1 == 0x377F_0682
         && word(4, true) == 3_007_000
