@@ -60,10 +60,7 @@ keeps a writer
 from starting the log again under the write, which would put new frames where old bytes are written back, and it
 keeps out a checkpoint that restarts or truncates the log, since those hold the write lock too. Under the
 directory's exclusive lock no other handle of the spool lives. Under the shared lock the opening lock `spool.lock`
-keeps another opener out while the step runs, and the passed check shows that no connection held a lock on the
-file when the check read it. A handle's connection that stands idle between two calls holds none, so the check
-passes beside a producer that keeps the spool open, as the probe's row under "An emptied log whose sync failed
-beside a shared holder" shows; the
+keeps another opener out while the step runs, and the passed check shows that no connection held the file; the
 write lock orders the step with any writer that reaches the file all the same. The lock is released ahead
 of the checkpoint, which takes it again. The sync goes through the open's sync function, so a unit case observes
 it with the log's length, as case 7 of issue 278 observes the step's other sync. The engine keeps its record locks
@@ -243,8 +240,13 @@ sync-fault harness's model of the page cache (the harness of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-15` at `4eb7281c`; the cases stand on no branch). In each case
 an open runs the step beside a log that holds bytes and the sync of the emptied log fails, so the open returns no
 handle; the next open then reads every acknowledged append and appends three times. In one case the holder is a
-producer in another process that keeps the spool open behind one append: the step ran beside it, since the idle
-producer held the directory's lock and one lock on the log's index and none on the spool's file. In three cases
+producer in another process that keeps the spool open behind one append: the step ran beside it because that
+harness's library read a synced file through a second descriptor and closed it, and that close ended the
+producer's record lock on the spool's file (the seat's correction of 18 December). With no library an idle
+producer of another process holds the directory's lock, one lock on the log's index and the engine's shared lock
+on the spool's file, the next open's check answers the engine's busy code 5, and the open joins and runs no step:
+the kernel's lock table and the open read so in 3 of 3 runs on this rule's head on 18 December, beside a child of
+the crate's test binary that opens the spool, appends once and stands. In three cases
 the holder is a descriptor that keeps the directory's lock shared and holds no connection, behind a log whose
 every sync passed and behind a failed sync of the log that left its pages dirty or clean. In the fifth no holder
 stands, and the next open syncs the empty entry. Beside a holder the next open synced the directory alone, which
