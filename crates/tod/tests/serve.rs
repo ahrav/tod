@@ -3826,6 +3826,21 @@ mod the_guard_of_a_test_child {
     fn a_wait_for_a_state_ends_at_the_child_s_deadline_as_a_failed_case() {
         let case = Case::new("guard-until");
         let mut child = Child::within(role(&case, "park"), "park", Duration::ZERO);
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            child.until("a state that never comes", || false);
+        }));
+        let refused = waited.expect_err("the deadline ends the wait");
+        let message = refused
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.contains("ran past its deadline")
+                && message.ends_with(" before a state that never comes"),
+            "{message}"
+        );
+        drop(child);
+        let mut child = Child::within(role(&case, "park"), "park", Duration::ZERO);
         let stopped = child
             .reached(|| false)
             .expect_err("the deadline ends the wait");
@@ -3860,6 +3875,37 @@ mod the_guard_of_a_test_child {
             "{stopped:?}"
         );
         assert_eq!(stopped.status.code(), Some(7), "{stopped:?}");
+        assert!(
+            !child.signal(0),
+            "the guard sends no signal behind the child's end"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_signal_for_a_child_that_ended_and_stands_unreaped_is_not_sent() {
+        let mut command = shell("exit 7");
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = Child::start(command, "gone");
+        child.drained().expect("both pipes end");
+        let stat = format!("/proc/{}/stat", child.id());
+        loop {
+            let read = std::fs::read_to_string(&stat).expect("the state of an unreaped child");
+            let state = read.rsplit_once(')').map(|(_, rest)| rest.trim_start());
+            if state.is_some_and(|state| state.starts_with('Z')) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            !child.signal(0),
+            "the guard sends no signal behind the child's end"
+        );
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(7), "{ran:?}");
     }
 
     #[cfg(target_os = "linux")]
