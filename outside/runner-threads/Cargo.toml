@@ -1,0 +1,31 @@
+[package]
+name = "runner-threads"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A runner that runs each run's peer on a thread behind two channels, with wrong variants of it and a seeded comparison with the in-memory runner."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` enables adapter variants that violate the `Runner` contract.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+runner-threads = { path = ".", features = ["mutants"] }
+# `tests/kernel.rs` runs the kernel's `Worker` over the adapter and its variants.
+tod-kernel = { path = "../../crates/tod-kernel" }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]
