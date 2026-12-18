@@ -97,10 +97,14 @@ the read now falls; the assertions that name a second seeking pass leave with th
   and the pending task's claimable time. New: one pass reads `Claimed` with three page reads: the task at the bound,
   refused with its note's put; the task listed again, refused at the stand's note with no put; the pending task,
   granted. The renewed row stands ungranted and the text is put once. Leaving: the assertions on a second and a
-  third seeking pass, with "no pass ahead of the last grants the pending task". Two first-pass assertions fold
-  into the case's last one, which reads the task at the bound as stored, or one version on with the renewed expiry
-  behind the late renewal, and the text put once: "the first refused claim leaves the task's row at its stored
-  version" and "the renewal's commit moves the task's expiry, one version on, and nothing else".
+  third seeking pass, with "no pass ahead of the last grants the pending task". Three assertions keep their texts,
+  each on a read that the commit hook takes inside the one pass. "the first refused claim leaves the task's row at
+  its stored version" compares, in both legs, the row and version read directly behind the applied commit of the
+  first refusal's note. "the renewal's commit moves the task's expiry, one version on, and nothing else" compares
+  the row read directly behind the renewal. "the renewed task is due again, one millisecond past its expiry and
+  ahead of the pending task" compares the listing of `next_work` behind the renewal and the clock's set, beside the
+  due read. The case's last assertion compares the whole row and its version once more at the walk's end, with the
+  text put once.
 
 Two forge rows that no verb writes, a count past the bound at the token 8, and read the alert at the row's own
 token. Each forged row becomes one the kernel can write, its token raised with its count, and each expectation is
