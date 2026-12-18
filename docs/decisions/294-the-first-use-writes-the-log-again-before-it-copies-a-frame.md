@@ -259,6 +259,29 @@ behind the pass beside a log that held bytes; and a failed write that returns wi
 write path's cleanup rolls back in the same put. The first three rest on a read of the code, as limit 6 states.
 The 45 cases also pass on a build whose second write runs no sync, since the engine syncs the log ahead of its copy.
 
+The mutation runs of the pull request ran cargo-mutants 27.1.0 with `.cargo/mutants.toml` over `write.rs`,
+`file.rs` and `lib.rs` of the crate on one host, each mutant judged by the crate's cases under nextest, two runs
+at the stage's head with the same verdict for every mutant. The tool lists 245 mutants in the three files, 224 of
+which build, and 23 on the lines this entry's code changes, all of which build. Every case passes under 20 of the
+224 with the base's cases and the landed cases' edits alone, 7 of them among the 23; under 9 with this entry's
+cases, none among the 23; and under 7 with two cases that the stage added. In `empty`, the guard
+`busy_class(&error)` read as `false` answers a busy error of the pass with the cached pages kept. The landed case
+of a shared cache's lock at the step meets that lock at the second write's reading since this entry, so no case
+reached the guard. The case
+`a_pass_that_a_shared_cache_locks_behind_the_second_write_releases_the_cached_pages` starts a sibling's read on
+the shared cache at the second write's `ROLLBACK`, through a rollback hook of the adopted connection: the pass
+answers code 6, the put answers busy with no fault, the log keeps its bytes, and the next `get` reads the changed
+frame from the log. `root_fault` read as `None` is a function of the default branch at this entry's base, which
+the crate's cases did not call; the case
+`the_root_fault_names_a_failed_open_of_the_root_and_a_root_that_opened_has_none` reads it. The seven that stay
+stand on lines this entry leaves as they were: the five of `file.rs` and the handler's `<` read as `<=` in `pass`,
+as the pull requests of the entries 263 and 292 answer them, and the same guard of `empty` read as `true`, which
+releases the cached pages ahead of a quarantining error too and gives every put the same answer. Six mutants run
+to the time limit and stand outside that count: four under which no put stores a row, as the section "Mutation
+decisions" of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` states three of them, and two of the
+handler in `pass`, as the pull request of entry 292 states them. The tool lists no mutant for a statement's text,
+the order of two calls, a call's argument or a constant's use, so the probe's planted defects stand for those.
+
 This entry corrects two sentences of `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md`,
 which keeps its bytes. Its limit 8 says that no case of that entry runs under `NoSync`; the case
 `tests::first_use::passes::under_nosync_the_lazy_open_runs_no_automatic_checkpoint_and_the_passes_run` does. Its
