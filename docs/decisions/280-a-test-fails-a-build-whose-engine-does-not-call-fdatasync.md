@@ -51,7 +51,8 @@ The entry of #225 keeps its bytes; each sentence below reads as stated.
   the blob store", and "Until that ticket lands, the first deployment keeps the condition that every process that
   opens a store runs as the owner of the store's main file, so that no engine hands a new index to another user."
   Both adapter repairs refuse a repair candidate whose UID differs from the main file's UID and leave its mode
-  unchanged, even for a root opener. The spool uses the main-file UID read before locking and returns `Failed` at
+  unchanged, even for a root opener. The spool uses the owner of the read end of a new pipe, which `open` has
+  already compared with the owner of `spool.db`, and returns `Failed` at
   `find the spool's log as a regular file`, code 1. The record store returns `Failed` at `open the store file`,
   class `Other`, code 0, if the index is still present at the recheck. Recovery of a foreign-owned index, in
   three stores, moves to a later ticket, with the repair of the log's mode and owner. The condition does not end

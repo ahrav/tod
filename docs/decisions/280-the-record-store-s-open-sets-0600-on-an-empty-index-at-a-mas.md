@@ -86,8 +86,9 @@ The landed entries keep their bytes; each sentence below reads as stated.
   killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired", and,
   of both limits, "they stand for the record store". The first limit ends for the record store's index where it
   holds no bytes and has the main file's owner: `open` sets its mode by path, as
-  `38-the-engine-files-stand-at-0600-whatever-the-umask.md` has it for the blob store. It stands for the record
-  store's log and for an index that holds bytes.
+  `38-the-engine-files-stand-at-0600-whatever-the-umask.md` has it for the blob store. Ticket 310 already ended that
+  limit for an eligible empty log in `open`; this entry ends it for an eligible empty index, and it stands for an
+  index that holds bytes.
 - The rustdoc of `SqliteStore::open` describes the owner's write-bit check for each engine file. The exception is
   an empty repair candidate: `open` skips that check and rechecks the candidate before setting its mode. The entries
   `36-four-rules-from-the-second-delta-round-on-the-store-file.md` (lines 41 to 45, "`open` reads the owner's write

@@ -129,9 +129,11 @@ check refused each wording of its doc comment, and the case stands without one.
    that has a group or other bit, and it checked no file system's type; a deployment keeps XFS as its condition
    until that ticket lands.
 2. The log. An empty log at a masked mode gets ticket 311's answer: the open of a first handle sets it to 0600
-   ahead of the kept connection, and where that open then fails while it holds the directory's lock exclusively and
-   the same log still stands empty at 0600, the open puts the found mode back. The index's mode is set once: an
-   empty index that the repair set to 0600 stays at 0600 behind a failed open.
+   ahead of the kept connection. Where that open then fails, it puts the log's mode back only where the repair
+   changed it, the open still holds the directory's descriptor with its lock, and the same regular, single-link,
+   empty log of this user still stands at 0600. A failed read of the log or a failed change of mode on that road
+   gives its own error, and a failure at or behind the hand-over of the lock puts nothing back. The adapter does
+   not put the index's old mode back.
 3. An open of the spool under the shared lock runs no repair: beside an empty index at a masked mode it answers as
    on the base, the engine's error at 0200, until an open of a first handle sets the mode.
 4. A connection inside its attach holds an index of 0 bytes between its create of the index and the truncation to 3
