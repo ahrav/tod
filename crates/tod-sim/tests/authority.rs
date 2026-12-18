@@ -16,6 +16,7 @@ use tod_sim::scenarios::authority::{
     I4, I4_DENIAL, I4_KIND, I4_LADDER, I4_LINKS, I4_NONE_KIND, I4_NONE_ORIGIN, I4_ORIGIN, I4_PAGE,
     I4_RESULTS, I4_ROOM, I4_SPAN, I4_SWING, SWAY, cases,
 };
+use tod_sim::slot::{COMPOSED, REREAD};
 
 const WITNESSES: [(&str, Option<&str>); 45] = [
     (PAUSED, Some(I4)),
@@ -331,6 +332,17 @@ fn pair_case_uproots(name: &str) {
         swayed >= 64 && refused >= 4,
         "{name}: {swayed} and {refused}"
     );
+}
+
+#[test]
+fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
+    for (name, seed) in [(I4_ORIGIN, 1891), (I4_NONE_ORIGIN, 1625), (I4_SWING, 1745)] {
+        let report = run_case(name, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
+        let accepted = [REREAD, COMPOSED].map(|rule| report.accepted.get(rule).copied());
+        assert_eq!(accepted, [Some(1), Some(1)], "{name}, seed {seed}");
+    }
 }
 
 #[test]

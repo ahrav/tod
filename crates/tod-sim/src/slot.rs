@@ -17,7 +17,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, Seen, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Probe, Reading, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -682,10 +682,10 @@ impl Walk<'_> {
 /// The whole walks of `entry` in `reads`, in call order. A walk starts at a page read with no cursor, goes on
 /// with each page read from the key of the last row before it, and ends at its first page that is not full.
 /// `walks` returns `None` when a page violates the cursor sequence or `reads` ends with a walk open.
-fn walks<'a>(reads: &'a [Seen], entry: &IndexEntry) -> Option<Vec<Walk<'a>>> {
+fn walks<'a>(reads: &'a [Reading], entry: &IndexEntry) -> Option<Vec<Walk<'a>>> {
     let (mut whole, mut open) = (Vec::new(), None::<Walk<'a>>);
     for (at, seen) in reads.iter().enumerate() {
-        let Seen::Page {
+        let Reading::Page {
             entry: read,
             after,
             full,
@@ -720,12 +720,17 @@ fn walks<'a>(reads: &'a [Seen], entry: &IndexEntry) -> Option<Vec<Walk<'a>>> {
 
 /// `reread` checks the finishing plan's reads and names the clause that fails. The plan's reads start at the
 /// last read of the task's row by key. A task that serves no finding passes.
-fn reread(after: &Snapshot, reads: &[Seen], task: TaskId, room: usize) -> Result<(), &'static str> {
+fn reread(
+    after: &Snapshot,
+    reads: &[Reading],
+    task: TaskId,
+    room: usize,
+) -> Result<(), &'static str> {
     let Some(Serves::Finding(finding)) = after.task(task).map(|held| held.serves) else {
         return Ok(());
     };
     let fence = Key::Task(task);
-    let read_fence = |seen: &Seen| matches!(seen, Seen::Row(key, _) if *key == fence);
+    let read_fence = |seen: &Reading| matches!(seen, Reading::Row(key, _) if *key == fence);
     let plan = reads.iter().rposition(read_fence).ok_or("reads.plan")?;
     let plan = &reads[plan..];
     let links = walks(plan, &IndexEntry::OwnerLinkTo(finding)).ok_or("reads.plan")?;
@@ -765,7 +770,7 @@ fn reread(after: &Snapshot, reads: &[Seen], task: TaskId, room: usize) -> Result
     let behind = &plan[last.map_or(0, |last| last + 1)..];
     let past = rows.iter().filter(|(key, _)| !matches!(key, Key::Scope(_)));
     for (key, version) in past.skip(room) {
-        let again = |seen: &Seen| *seen == Seen::Row(key.clone(), Some(*version));
+        let again = |seen: &Reading| *seen == Reading::Row(key.clone(), Some(*version));
         if !behind.iter().any(again) {
             return Err("reads.room");
         }
@@ -909,7 +914,7 @@ pub fn finished_by(
     passing: &[Counted],
     states: &[Arc<Snapshot>],
     room: usize,
-    reads: Option<&[Seen]>,
+    reads: Option<&[Reading]>,
 ) -> Tally {
     const NAME: &str = "finished";
     let finish = matches!(
@@ -937,7 +942,12 @@ pub fn finished_by(
         return tally;
     }
     if held(room) {
-        tally.accepted.insert(PAST_ROOM, 1);
+        match read() {
+            Some(Err(clause)) => fail(&mut tally, NAME, clause, Key::Task(lease.task)),
+            _ => {
+                tally.accepted.insert(PAST_ROOM, 1);
+            }
+        }
         return tally;
     }
     let composed = composed(after, states, lease.task, room);
@@ -1696,7 +1706,7 @@ mod tests {
     }
 
     mod rules {
-        use tod_core::ports::record_store::{Record, Versioned};
+        use tod_core::ports::record_store::{IndexEntry, PAGE_BOUND, Record, Versioned};
         use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
             Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
@@ -1709,10 +1719,11 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            COMPOSED, Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, Unproven, admitted, commit_step,
-            counted, denied, finished, grounds, registration, unproven,
+            COMPOSED, Counted, Ground, Mark, PAST_ROOM, REREAD, UNCOUNTED, Unproven, admitted,
+            commit_step, counted, denied, finished, finished_by, grounds, registration, reread,
+            unproven,
         };
-        use crate::ports::{SlotId, Verb};
+        use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
 
         fn scope() -> ScopeId {
@@ -2206,6 +2217,174 @@ mod tests {
             ];
             assert_eq!(judged(&swings[..1], &swings[1]), (failure, 0));
             assert_eq!(judged(&swings[..2], &swings[2]), (vec![], 1));
+        }
+
+        fn page(entry: &IndexEntry, after: Option<&Versioned>, rows: Vec<Versioned>) -> Reading {
+            Reading::Page {
+                entry: entry.clone(),
+                after: after.map(|held| held.record().key()),
+                full: rows.len() >= PAGE_BOUND,
+                rows,
+            }
+        }
+
+        /// `walked` supplies the baseline read sequence that `reread` accepts for the `judging` fixture.
+        fn walked(after: &Snapshot) -> (Versioned, Versioned, Vec<Reading>) {
+            let row = |link: bool| {
+                let mut rows = after.records().values().filter(|held| match held.record() {
+                    Record::Link(_) => link,
+                    Record::Claim(_) => !link,
+                    _ => false,
+                });
+                rows.next().expect("the fixture's row").clone()
+            };
+            let (link, claim) = (row(true), row(false));
+            let links = IndexEntry::OwnerLinkTo(finding());
+            let results = IndexEntry::ResultOf(finding());
+            let reads = vec![
+                Reading::Row(Key::Task(task()), Some(1)),
+                page(&links, None, vec![link.clone()]),
+                page(&results, None, vec![claim.clone()]),
+                page(&links, None, vec![link.clone()]),
+            ];
+            (link, claim, reads)
+        }
+
+        #[test]
+        fn reread_names_the_clause_that_the_reads_of_a_finishing_plan_fail() {
+            let after = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let (link, claim, whole) = walked(&after);
+            let links = IndexEntry::OwnerLinkTo(finding());
+            let results = IndexEntry::ResultOf(finding());
+            let moved =
+                |held: &Versioned| Versioned::new(held.record().clone(), held.version() + 1);
+            let check = |reads: &[Reading], room: usize| reread(&after, reads, task(), room);
+            let with = |at: usize, read: Reading| {
+                let mut reads = whole.clone();
+                reads[at] = read;
+                reads
+            };
+            assert_eq!(check(&whole, 64), Ok(()));
+            assert_eq!(check(&whole[1..], 64), Err("reads.plan"));
+            let stray = with(1, page(&links, Some(&link), Vec::new()));
+            assert_eq!(check(&stray, 64), Err("reads.plan"));
+            assert_eq!(check(&whole[..2], 64), Err("reads.verdict"));
+            let mut newer = with(1, page(&links, None, vec![moved(&link)]));
+            newer[3] = newer[1].clone();
+            assert_eq!(check(&newer, 64), Err("reads.verdict"));
+            assert_eq!(check(&whole[..3], 64), Err("reads.links"));
+            let differs = with(3, page(&links, None, vec![moved(&link)]));
+            assert_eq!(check(&differs, 64), Err("reads.links"));
+            let early = [&whole[..2], &whole[3..], &whole[2..3]].concat();
+            assert_eq!(check(&early, 64), Err("reads.links"));
+            let late = [&whole[..1], &whole[2..3], &whole[1..2], &whole[3..]].concat();
+            assert_eq!(check(&late, 64), Err("reads.results"));
+            assert_eq!(check(&whole, 0), Err("reads.room"));
+            let again =
+                |held: &Versioned, version| Reading::Row(held.record().key(), Some(version));
+            let by_key = [&whole[..], &[again(&link, 1), again(&claim, 1)]].concat();
+            assert_eq!(check(&by_key, 0), Ok(()));
+            let stale = [&whole[..], &[again(&link, 1), again(&claim, 2)]].concat();
+            assert_eq!(check(&stale, 0), Err("reads.room"));
+            let ahead = [
+                &whole[..1],
+                &[again(&link, 1), again(&claim, 1)],
+                &whole[1..],
+            ]
+            .concat();
+            assert_eq!(check(&ahead, 0), Err("reads.room"));
+            let filler: Vec<Versioned> = (0..PAGE_BOUND)
+                .map(|n| {
+                    let draw = 100 + u128::try_from(n).expect("a small count");
+                    let Record::Claim(first) = claim.record() else {
+                        unreachable!("the fixture's claim")
+                    };
+                    let id = ClaimId::mint(START, draw).expect("a time inside the id range");
+                    let remark = EvidenceRef::Blob(ContentHash::of(&draw.to_be_bytes()));
+                    let claim = Claim {
+                        id,
+                        evidence: vec![remark],
+                        ..first.clone()
+                    };
+                    Versioned::new(Record::Claim(claim), 1)
+                })
+                .collect();
+            let paged = [
+                page(&results, None, filler.clone()),
+                page(&results, filler.last(), vec![claim.clone()]),
+            ];
+            let once = [&whole[..2], &paged[..], &whole[3..]].concat();
+            assert_eq!(check(&once, 64), Err("reads.results"));
+            assert_eq!(check(&[&once[..], &paged[..]].concat(), 64), Ok(()));
+            assert_eq!(
+                check(&[&once[..], &paged[..1]].concat(), 64),
+                Err("reads.plan")
+            );
+            let goal = judging(Serves::Goal, Box::new(|_, _, _| ()));
+            assert_eq!(reread(&goal, &[], task(), 64), Ok(()));
+        }
+
+        #[test]
+        fn finished_by_takes_a_commit_that_no_state_admits_from_the_reads_of_its_plan() {
+            use std::sync::Arc;
+            let passing = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let (_, claim, whole) = walked(&passing);
+            let Record::Claim(first) = claim.record() else {
+                unreachable!("the fixture's claim")
+            };
+            let second = Claim {
+                id: ClaimId::mint(START, 30).expect("a time inside the id range"),
+                state: ClaimState::Disputed,
+                ..first.clone()
+            };
+            let rows = passing.records().values().cloned();
+            let rows = rows.chain([Versioned::new(Record::Claim(second), 2)]);
+            let after = Snapshot::new(START, rows, Vec::new(), Vec::new());
+            assert_eq!(unproven(&after, task()), Some(Unproven::Disputed));
+            let judged = |states: &[Arc<Snapshot>], reads: Option<&[Reading]>| {
+                let tally = finished_by(&finish_mark(), &after, &[], states, 64, reads);
+                let accepted = [REREAD, COMPOSED].map(|name| tally.accepted_count(name));
+                (concerns(&tally), accepted)
+            };
+            let failure = |clause| vec![(clause, Concern::Key(Key::Task(task())))];
+            let before = [Arc::new(passing.clone())];
+            assert_eq!(judged(&[], Some(&whole)), (vec![], [1, 0]));
+            assert_eq!(judged(&before, Some(&whole)), (vec![], [1, 1]));
+            assert_eq!(judged(&before, None), (vec![], [0, 1]));
+            let once = Some(&whole[..3]);
+            assert_eq!(judged(&before, once), (failure("reads.links"), [0, 0]));
+            assert_eq!(judged(&[], once), (failure("admitted.finish"), [0, 0]));
+            assert_eq!(judged(&[], None), (failure("admitted.finish"), [0, 0]));
+        }
+
+        #[test]
+        fn finished_by_takes_a_counted_row_past_the_room_from_its_read_by_key() {
+            let passing = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let (_, claim, whole) = walked(&passing);
+            let Record::Claim(first) = claim.record() else {
+                unreachable!("the fixture's claim")
+            };
+            let disputed = Claim {
+                state: ClaimState::Disputed,
+                ..first.clone()
+            };
+            let rows = passing.records().values().cloned();
+            let rows = rows.chain([Versioned::new(Record::Claim(disputed), 2)]);
+            let after = Snapshot::new(START, rows, Vec::new(), Vec::new());
+            assert_eq!(unproven(&after, task()), Some(Unproven::Disputed));
+            let passed = [counted(&passing, task()).expect("a passing state")];
+            let judged = |reads: Option<&[Reading]>| {
+                let tally = finished_by(&finish_mark(), &after, &passed, &[], 1, reads);
+                (concerns(&tally), tally.accepted_count(PAST_ROOM))
+            };
+            let key = claim.record().key();
+            let again =
+                |version| [&whole[..], &[Reading::Row(key.clone(), Some(version))]].concat();
+            assert_eq!(judged(None), (vec![], 1));
+            assert_eq!(judged(Some(&again(1))), (vec![], 1));
+            let failure = vec![("reads.room", Concern::Key(Key::Task(task())))];
+            assert_eq!(judged(Some(&again(2))), (failure.clone(), 0));
+            assert_eq!(judged(Some(&whole)), (failure, 0));
         }
 
         #[test]

@@ -369,15 +369,15 @@ pub trait Engine: Send + Sync {
         None
     }
 
-    /// For a live slot, the wrapper calls `seen` once after each qualifying read that returns `Ok`, including
+    /// For a live slot, the wrapper calls `reading` once after each qualifying read that returns `Ok`, including
     /// empty pages and key misses. A qualifying read is a page of the entry `OwnerLinkTo` or `ResultOf`, or a
     /// read of a task, a link or a claim by its key. An engine that keeps the read calls `read` for it.
-    fn seen(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Seen) {}
+    fn reading(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Reading) {}
 }
 
-/// `Seen` captures the result of a live slot's wrapped record-store read.
+/// `Reading` captures the result of a live slot's wrapped record-store read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Seen {
+pub enum Reading {
     /// `after` holds the request cursor. `full` means the page contains at least `limit.get()` rows.
     Page {
         entry: IndexEntry,
@@ -472,9 +472,9 @@ impl Gate {
         }
     }
 
-    fn seen(&self, mut read: impl FnMut() -> Seen) {
+    fn reading(&self, mut read: impl FnMut() -> Reading) {
         if !self.is_dead() {
-            self.engine.seen(self.slot, &mut read);
+            self.engine.reading(self.slot, &mut read);
         }
     }
 
@@ -541,7 +541,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let held = self.gate.pass(&Call::get(key), |_| self.inner.get(key))?;
         if matches!(key, Key::Task(_) | Key::Link(_) | Key::Claim(_)) {
             let version = held.as_ref().map(Versioned::version);
-            self.gate.seen(|| Seen::Row(key.clone(), version));
+            self.gate.reading(|| Reading::Row(key.clone(), version));
         }
         Ok(held)
     }
@@ -598,7 +598,7 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let read = |_| self.inner.records_with(entry, after, limit);
         let rows = self.gate.pass(&call, read)?;
         if matches!(entry, IndexEntry::OwnerLinkTo(_) | IndexEntry::ResultOf(_)) {
-            self.gate.seen(|| Seen::Page {
+            self.gate.reading(|| Reading::Page {
                 entry: entry.clone(),
                 after: after.cloned(),
                 full: rows.len() >= limit.get(),

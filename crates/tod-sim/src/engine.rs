@@ -34,8 +34,8 @@ use crate::faults::{
     Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, Seen,
-    SlotId, Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
+    Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -81,9 +81,9 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
-    /// For a finishing step judged with the oracle on, each read that `Engine::seen` reports for the slot
+    /// For a finishing step judged with the oracle on, each read that `Engine::reading` reports for the slot
     /// since the start mark, in call order.
-    reads: Option<Vec<Seen>>,
+    reads: Option<Vec<Reading>>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -1492,7 +1492,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
-    finished: Option<(Mark, usize, Option<Vec<Seen>>)>,
+    finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
 }
 
 /// One ground of the slot's last verb, judged at the verb's start mark and after each applied commit since.
@@ -2119,7 +2119,7 @@ impl Engine for Run {
         core.flights.insert(slot, flight);
     }
 
-    fn seen(&self, slot: SlotId, read: &mut dyn FnMut() -> Seen) {
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
         let mut core = self.core();
         let flight = core.flights.get_mut(&slot);
         if let Some(reads) = flight.and_then(|flight| flight.reads.as_mut()) {

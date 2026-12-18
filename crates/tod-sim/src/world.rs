@@ -20,7 +20,7 @@ use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
 use crate::ports::{
-    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Seen, SlotId, Verb, hold, wired,
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,8 +120,8 @@ impl Engine for Watch {
         self.engine.local(slot)
     }
 
-    fn seen(&self, slot: SlotId, read: &mut dyn FnMut() -> Seen) {
-        self.engine.seen(slot, read);
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+        self.engine.reading(slot, read);
     }
 }
 
