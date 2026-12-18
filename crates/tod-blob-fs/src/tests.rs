@@ -7367,6 +7367,10 @@ mod first_use {
                     32 + count * (page + 24) > THRESHOLD * SMALLEST_FRAME,
                     "a log of {count} frames of {page} bytes is longer than the byte gate"
                 );
+                assert!(
+                    32 + count * (page + 24) > crate::write::THRESHOLD * 536,
+                    "a log of {count} frames of {page} bytes is longer than the byte gate"
+                );
             }
         }
 
