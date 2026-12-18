@@ -268,7 +268,15 @@ test code alone, on the branch `tod/tod-1/outside/explore-store-sync-faults/bet-
 `dropped_log_pages`). For this store it read, behind the drop, every later append failing at a read with an engine
 error of the corrupt class, and its controls that drop no page passing. The builder of this paragraph ran none of
 those cases and read neither their code nor a count of their runs, and states them as the lead's ruling gives
-them. This rule states the window as a limit, limit 4 below, and leaves it open. A ticket of its own closes it
+them. The lane's probe then ran that binary at `8d55504c`: its six cases are the record store's and the blob
+store's, read 3 passed and 3 failed on the base and on the head, and none drives the spool. The probe made two
+rows of its own for this store under the harness of `bet-15` at `4eb7281c`, in the harness's model, 4 runs each
+on the base and on the head; beside each stands a control that stops at the same place and drops no page, which
+passed in every run. Where the log's pages leave between the index's rebuild and the write's read, the later
+start's appends fail and the spool does not open at the next start, `Failed` at its first read with code 26, on
+the base and on the head alike: that is this window. Where they leave ahead of the copy's first write to the
+file, the base loses every acknowledged append, 39 of 39, and the head reads all 58, since the second write had
+put the log on the device. This rule states the window as a limit, limit 4 below, and leaves it open. A ticket of its own closes it
 for this store ahead of the first deployment, in the form that the decision panel ruled on 17 December. In that
 form the step, under the write lock, reads the header of the engine's index: the count of admitted frames, the
 log's salts and the checksum of the last admitted frame. It goes on only where the header of the log, as it read
@@ -349,8 +357,10 @@ owed ahead of the first deployment's ticket and is no part of this one.
 4. **Clean pages dropped beside an open handle.** On a spool before issue 278's step a handle that the next process
    opened behind a failed sync read zeros once the kernel dropped the log's clean pages, and its checkpoint copied
    them. With issue 278's step that handle's open empties the log first, and the harness's author read every
-   delivery (XFS, 1 run). No run of this ticket's lane dropped the pages inside the step, and none ended a process
-   inside a copy and then dropped them: the loss with no power loss is read from the mechanism of those rows. The bytes the step
+   delivery (XFS, 1 run). The lane's probe dropped the log's pages inside the step in the harness's model alone, as
+   the section "Clean pages dropped ahead of the write's read" states; no run dropped a page that a device held,
+   and none ended a process inside a copy and then dropped them: the loss with no power loss on a device is read
+   from the mechanism of those rows. The bytes the step
    writes again come from the cache alone, and the step checks none of them: where the kernel drops a frame's
    clean page between the kept connection's rebuild of the index and the write's read of that piece, the write
    brings back the device's bytes, the checkpoint copies them unchecked, and the truncation removes the log, so
