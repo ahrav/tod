@@ -988,7 +988,11 @@ fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
     let at = compartment(75);
     let short = [0x3e_u8; 500];
     let (dir, root) = stored("a_read_within_less_projects_no_byte", at, &short);
-    let connection = open_file(&open(&root).path(at)).expect("open the compartment's file");
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the compartment's file");
+    store.adopt(at, connection).expect("adopt the connection");
+    let state = store.lock();
+    let connection = &state.open[&at].connection;
     let page: i64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
         .expect("read the page size");
@@ -1017,7 +1021,8 @@ fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
         (500, Some(short.to_vec())),
         "a read within 500 projects the payload"
     );
-    drop(connection);
+    drop(state);
+    drop(store);
     dir.finish();
 }
 
