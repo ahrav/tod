@@ -22,6 +22,7 @@ use tod::serve::Host;
 use tod::serve::host::HostFns;
 use tod::serve::layout::SPOOL;
 use tod::serve::run::{ALERTS_MS, IDLE, Stepped, Wait, Woke};
+use tod::serve::setup::STALE_AFTER_MS;
 use tod::serve::stop::Stop;
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
@@ -61,6 +62,8 @@ const BURST: (&str, usize) = ("TOD_FIGURES_BURST", 200);
 const DRAIN: (&str, usize) = ("TOD_FIGURES_DRAIN", 300);
 
 const KILLS: (&str, usize) = ("TOD_FIGURES_KILLS", 4);
+
+const PAUSE_AFTER_MS: (&str, usize) = ("TOD_FIGURES_PAUSE_AFTER_MS", 0);
 
 fn knob((name, default): (&str, usize)) -> usize {
     let set = std::env::var(name).ok();
@@ -345,19 +348,25 @@ fn arrival(id: &str) -> Arrival {
 }
 
 struct Producer {
-    spool: IntakeSpool,
+    dir: PathBuf,
+    spool: Option<IntakeSpool>,
     ids: Vec<String>,
 }
 
 impl Producer {
-    fn open(data: &Path) -> Self {
-        let spool = IntakeSpool::open(&data.join(SPOOL)).expect("the case's spool handle");
-        let ids = Vec::new();
-        Self { spool, ids }
+    fn over(data: &Path) -> Self {
+        Self {
+            dir: data.join(SPOOL),
+            spool: None,
+            ids: Vec::new(),
+        }
     }
 
-    fn send(&self, id: &str) -> u64 {
-        let appended = self.spool.append(&support::source(), &arrival(id));
+    fn send(&mut self, id: &str) -> u64 {
+        let dir = &self.dir;
+        let open = || IntakeSpool::open(dir).expect("the case's spool handle");
+        let spool = self.spool.get_or_insert_with(open);
+        let appended = spool.append(&support::source(), &arrival(id));
         appended.expect("the append returns");
         now_ms()
     }
@@ -366,6 +375,10 @@ impl Producer {
         let at = self.send(id);
         self.ids.push(id.to_owned());
         at
+    }
+
+    fn close(&mut self) {
+        self.spool = None;
     }
 }
 
@@ -484,7 +497,7 @@ fn an_arrival_into_an_idle_service_waits_at_most_one_idle_period() {
     let case = Case::new("figures-single");
     let (root, data) = made(&case);
     let mut live = begin(&root, &case.root().join("steps-1.log"));
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     let bound = idle_ms() + MARGIN_MS;
     let mut waited = Vec::new();
     for nth in 0..knob(SINGLES) {
@@ -492,6 +505,7 @@ fn an_arrival_into_an_idle_service_waits_at_most_one_idle_period() {
         let offset = (nth as u64 * 1_300) % idle_ms();
         sleep_until(rested + offset);
         let appended = producer.append(&format!("single-{nth:03}"));
+        producer.close();
         let limit = Duration::from_millis(bound * 3);
         let end = live.until(limit, "the end of one arrival", |steps| {
             ends(steps).get(nth).copied()
@@ -500,8 +514,14 @@ fn an_arrival_into_an_idle_service_waits_at_most_one_idle_period() {
         let phase = last_wait_before(&steps, appended).map(|at| appended - at);
         let wait = end.saturating_sub(appended);
         let waits = waits_between(&steps, appended, end);
+        let claim = |step: &&Step| step.name == "claimed" && step.at >= appended;
+        let event = steps
+            .iter()
+            .find(claim)
+            .map_or(wait, |step| step.at - appended);
         println!(
-            "single: nth={nth} phase_ms={phase:?} wait_ms={wait} waits_inside={waits} bound_ms={bound}"
+            "single: nth={nth} phase_ms={phase:?} event_ms={event} wait_ms={wait} waits_inside={waits} \
+             bound_ms={bound}"
         );
         assert!(waits <= 1, "{name} {nth}: the loop waited {waits} times");
         within(&format!("{name} {nth}: the arrival's wait"), wait, bound);
@@ -525,7 +545,7 @@ fn a_burst_drains_with_no_idle_wait_inside() {
     let case = Case::new("figures-burst");
     let (root, data) = made(&case);
     let mut live = begin(&root, &case.root().join("steps-1.log"));
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     let count = knob(BURST);
     live.rest();
     let first = now_ms();
@@ -533,6 +553,7 @@ fn a_burst_drains_with_no_idle_wait_inside() {
     for nth in 0..count {
         last = producer.append(&format!("burst-{nth:04}"));
     }
+    producer.close();
     let limit = Duration::from_secs(300);
     let ended = live.until(limit, "the burst's last end", |steps| {
         let ended = ends(steps);
@@ -594,10 +615,11 @@ fn a_new_arrival_behind_repeats_waits_one_idle_period_a_page() {
     let case = Case::new("figures-repeats");
     let (root, data) = made(&case);
     let mut live = begin(&root, &case.root().join("steps-1.log"));
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     for nth in 0..BASE {
         producer.append(&format!("base-{nth:03}"));
     }
+    producer.close();
     let limit = Duration::from_millis(idle_ms() * 3);
     live.until(limit, "the base's ends", |steps| {
         (ends(steps).len() >= BASE).then_some(())
@@ -608,6 +630,7 @@ fn a_new_arrival_behind_repeats_waits_one_idle_period_a_page() {
             producer.send(&format!("base-{:03}", nth % BASE));
         }
         let appended = producer.append(&format!("fresh-{repeats:03}"));
+        producer.close();
         let pages = (repeats / PAGE) as u64;
         let mut said = Vec::new();
         if pages >= 2 {
@@ -684,10 +707,11 @@ fn a_stop_in_the_idle_wait_ends_at_once_and_the_next_start_takes_what_arrived() 
     let case = Case::new("figures-stop-idle");
     let (root, data) = made(&case);
     let mut live = begin(&root, &case.root().join("steps-1.log"));
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     for nth in 0..3 {
         producer.append(&format!("up-{nth:03}"));
     }
+    producer.close();
     let limit = Duration::from_millis(idle_ms() * 3);
     live.until(limit, "the first ends", |steps| {
         (ends(steps).len() >= 3).then_some(())
@@ -698,6 +722,7 @@ fn a_stop_in_the_idle_wait_ends_at_once_and_the_next_start_takes_what_arrived() 
     for nth in 0..2 {
         producer.append(&format!("down-{nth:03}"));
     }
+    producer.close();
     let mut live = begin(&root, &case.root().join("steps-2.log"));
     let ended = live.until(limit, "the ends behind the start", |steps| {
         let ended = ends(steps);
@@ -726,7 +751,7 @@ fn a_stop_in_a_drain_leaves_work_that_the_next_start_handles_within_the_lease_te
     let (root, data) = made(&case);
     let mut files = vec![case.root().join("steps-0.log")];
     let mut live = begin(&root, &files[0]);
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     let count = knob(DRAIN);
     let bound = LEASE_TERM_MS + idle_ms() + 2 * MARGIN_MS;
     for round in 0..knob(KILLS) {
@@ -735,6 +760,7 @@ fn a_stop_in_a_drain_leaves_work_that_the_next_start_handles_within_the_lease_te
         for nth in 0..count {
             producer.append(&format!("drain-{round}-{nth:04}"));
         }
+        producer.close();
         let limit = Duration::from_millis(idle_ms() * 3);
         live.until(limit, "the drain's first claim", |steps| {
             let claim = |step: &&Step| step.at >= first && step.name == "claimed";
@@ -806,20 +832,24 @@ fn the_service_alone_records_old_work_under_a_pause_within_one_alerts_period() {
     let case = Case::new("figures-alerts");
     let (root, data) = made(&case);
     let mut live = begin(&root, &case.root().join("steps-1.log"));
-    let mut producer = Producer::open(&data);
+    let mut producer = Producer::over(&data);
     for nth in 0..2 {
         producer.append(&format!("base-{nth:03}"));
     }
+    producer.close();
     let limit = Duration::from_millis(idle_ms() * 3);
     live.until(limit, "the base's ends", |steps| {
         (ends(steps).len() >= 2).then_some(())
     });
     live.rest();
-    assert_eq!(say(name, "pause", &data).code, 0, "{name}: the pause");
+    std::thread::sleep(Duration::from_millis(knob(PAUSE_AFTER_MS) as u64));
+    let paused = say(name, "pause", &data);
+    assert_eq!(paused.code, 0, "{name}: the pause");
     let mut appended = 0;
     for nth in 0..3 {
         appended = producer.append(&format!("held-{nth:03}"));
     }
+    producer.close();
     let taken = live.until(limit, "the take-in under the pause", |steps| {
         let stored = |step: &&Step| step.name == "paused-stored";
         steps.iter().find(stored).map(|step| step.at)
@@ -828,7 +858,10 @@ fn the_service_alone_records_old_work_under_a_pause_within_one_alerts_period() {
     sleep_until(taken + PENDING_AFTER_MS + bound + MARGIN_MS);
     live.rest();
     println!("steps: case={name} start=1 {}", kinds(&live.steps()));
-    stopped(name, "paused", &root, live);
+    let down = stopped(name, "paused", &root, live);
+    let claims = claims_behind(&down.steps, paused.at);
+    println!("pause: case={name} place=idle claims_behind_the_word={claims}");
+    assert_eq!(claims, 0, "{name}: a claim under the pause");
     let (notes, oldest) = notes(&data);
     let oldest = oldest.expect("a pending event under the pause");
     let onset = oldest + PENDING_AFTER_MS;
@@ -890,5 +923,165 @@ fn the_service_alone_records_old_work_under_a_pause_within_one_alerts_period() {
         "{name}: an arrival is no handled event"
     );
     say(name, "status", &data);
+    case.finish();
+}
+
+fn claims_behind(steps: &[Step], at: u64) -> usize {
+    let claim = |step: &&Step| step.name == "claimed" && step.at > at;
+    steps.iter().filter(claim).count()
+}
+
+fn source_line(said: &Said) -> &str {
+    let source = said.out.lines().find(|line| line.starts_with("source="));
+    source.unwrap_or("-")
+}
+
+#[test]
+fn a_pause_in_a_drain_stops_new_claims_and_a_resume_restarts_them_within_one_idle_period() {
+    let name = "pause-drain";
+    let case = Case::new("figures-pause-drain");
+    let (root, data) = made(&case);
+    let mut live = begin(&root, &case.root().join("steps-1.log"));
+    let mut producer = Producer::over(&data);
+    let count = knob(DRAIN);
+    live.rest();
+    let first = now_ms();
+    for nth in 0..count {
+        producer.append(&format!("held-{nth:04}"));
+    }
+    producer.close();
+    let limit = Duration::from_millis(idle_ms() * 3);
+    live.until(limit, "the drain's first claim", |steps| {
+        let claim = |step: &&Step| step.at >= first && step.name == "claimed";
+        steps.iter().find(claim).map(|step| step.at)
+    });
+    std::thread::sleep(Duration::from_millis(700));
+    let paused = say(name, "pause", &data);
+    assert_eq!(paused.code, 0, "{name}: the pause");
+    let stored = Duration::from_secs(120);
+    live.until(stored, "a wait under the pause", |steps| {
+        let wait = |step: &&Step| is_wait(step) && step.at >= paused.at;
+        steps.iter().find(wait).map(|step| step.at)
+    });
+    let steps = live.steps();
+    let claims = claims_behind(&steps, paused.at);
+    let behind = |step: &&Step| is_end(step) && step.at > paused.at;
+    let (ended, later) = (ends(&steps).len(), steps.iter().filter(behind).count());
+    println!(
+        "pause: case={name} place=drain claims_behind_the_word={claims} ends_behind_the_word={later} \
+         ended={ended} of={count}"
+    );
+    assert!(
+        claims == 0 && later <= 1,
+        "{name}: the drain went on under the pause"
+    );
+    sleep_until(paused.at + 10_000);
+    let said = say(name, "status", &data);
+    let source = source_line(&said);
+    let read = (field(source, "state="), field(source, "pending="));
+    let left = (count - ended).to_string();
+    assert_eq!(read, ("paused", left.as_str()), "{name}: {source}");
+    assert_eq!(
+        claims_behind(&live.steps(), paused.at),
+        0,
+        "{name}: a claim"
+    );
+    sleep_until(said.at + 12_500);
+    let resumed = say(name, "resume", &data);
+    assert_eq!(resumed.code, 0, "{name}: the resume");
+    let claimed = live.until(limit, "the first claim behind the resume", |steps| {
+        let claim = |step: &&Step| step.name == "claimed" && step.at > resumed.at;
+        steps.iter().find(claim).map(|step| step.at)
+    });
+    let wait = claimed.saturating_sub(resumed.at);
+    let waits = waits_between(&live.steps(), resumed.at, claimed);
+    let most = idle_ms() + MARGIN_MS;
+    println!("resume: case={name} wait_ms={wait} waits_inside={waits} bound_ms={most}");
+    assert!(
+        waits <= 1,
+        "{name}: the loop waited {waits} times behind the resume"
+    );
+    within(
+        &format!("{name}: the first claim behind the resume"),
+        wait,
+        most,
+    );
+    let limit = Duration::from_secs(300);
+    live.until(limit, "the drain's last end", |steps| {
+        (ends(steps).len() >= count).then_some(())
+    });
+    println!("steps: case={name} {}", kinds(&live.steps()));
+    finish(case, name, &root, &data, live, &producer.ids);
+}
+
+#[test]
+fn a_stopped_service_reads_stale_one_staleness_bound_behind_its_last_check() {
+    let name = "stale";
+    let case = Case::new("figures-stale");
+    let (root, data) = made(&case);
+    let mut live = begin(&root, &case.root().join("steps-1.log"));
+    let mut producer = Producer::over(&data);
+    for nth in 0..2 {
+        producer.append(&format!("up-{nth:03}"));
+    }
+    producer.close();
+    let limit = Duration::from_millis(idle_ms() * 3);
+    live.until(limit, "the first ends", |steps| {
+        (ends(steps).len() >= 2).then_some(())
+    });
+    let rested = live.rest();
+    sleep_until(rested + 1_000);
+    stopped(name, "idle-wait", &root, live);
+    let stopped_at = now_ms();
+    let mut first = None;
+    let mut earlier = (String::new(), 0);
+    for nth in 0..9 {
+        sleep_until(rested + STALE_AFTER_MS - 2_000 + nth * 500);
+        let said = say(name, "status", &data);
+        let source = source_line(&said);
+        let state = field(source, "state=").to_owned();
+        let age: u64 = field(source, "last_good_check_age_ms=")
+            .parse()
+            .expect("an age");
+        let alert = said
+            .out
+            .lines()
+            .find(|line| line.starts_with("alert kind=stale"));
+        let recorded = alert.map_or("-", |line| field(line, "recorded="));
+        println!(
+            "stale: nth={nth} behind_stop_ms={} state={state} last_good_check_age_ms={age} alert_recorded={recorded}",
+            said.at.saturating_sub(stopped_at),
+        );
+        if state == "stale" && first.is_none() {
+            assert!(
+                age > STALE_AFTER_MS && earlier.1 <= STALE_AFTER_MS && earlier.0 == "quiet",
+                "{name}: stale at an age of {age} ms behind {earlier:?}"
+            );
+            first = Some(said.at.saturating_sub(stopped_at));
+        }
+        earlier = (state, age);
+    }
+    let first = first.expect("a word that reads stale");
+    println!(
+        "stale: case={name} first_stale_behind_stop_ms={first} last_check_ahead_of_stop_ms=1000"
+    );
+    within(
+        &format!("{name}: the first stale word"),
+        first,
+        STALE_AFTER_MS,
+    );
+    let mut live = begin(&root, &case.root().join("steps-2.log"));
+    live.rest();
+    stopped(name, "end", &root, live);
+    assert!(
+        whole(name, &data, &producer.ids),
+        "{name}: an arrival is no handled event"
+    );
+    let said = say(name, "status", &data);
+    assert_eq!(
+        field(source_line(&said), "state="),
+        "quiet",
+        "{name}: the state behind a start"
+    );
     case.finish();
 }
