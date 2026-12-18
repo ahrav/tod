@@ -3236,6 +3236,37 @@ mod acceptance {
             let noted = rig.observer().get(&note).unwrap().map(|row| row.version());
             assert_eq!((answer, noted), (denied, Some(1)), "{rule}");
             assert!(taken.stand_in().calls().is_empty(), "no turn sent");
+            {
+                set_cap(rig, &taken.observer, taken.scope, ROOMY);
+                let dying = taken.handle();
+                let records = dying.records();
+                records.kill_after(records.commits() + 1);
+                let answer = dying.call(&taken, &lease, &first_append);
+                let rule = "a first turn died behind its reservation";
+                assert!(records.killed(), "{rule}: {answer:?}");
+                let row = spend_of(rig, taken.scope).unwrap();
+                let held = row.0.sum().unwrap().billionths();
+                let version = set_cap(rig, &taken.observer, taken.scope, held);
+                let note = budget_note(rig, taken.scope, version);
+                let (input, lands) = landing(2);
+                store.before_commit(lands);
+                let (puts, tried) = (handle.blobs.puts().len(), store.commit_attempts().len());
+                let minted = handle.draws.drawn();
+                let answer = handle.call(&taken, &lease, &second_append);
+                let rule =
+                    "an input that lands at the alert note's commit under a minted id refuses it";
+                assert_eq!(answer, Err(KernelError::Contended), "{rule}");
+                let refused = [Err(CommitError::Conflict(input))];
+                assert_eq!(store.commit_attempts()[tried..], refused, "{rule}");
+                assert_eq!(rig.observer().get(&note), Ok(None), "{rule}");
+                let rule = "the turn minted one id, behind the dead turn's hold under its first";
+                assert_eq!(handle.draws.drawn(), minted + 1, "{rule}");
+                let rule =
+                    "the alert's text is the one blob put, and the dead turn's hold stands alone";
+                assert_eq!(handle.blobs.puts()[puts..], alert, "{rule}");
+                assert_eq!(spend_of(rig, taken.scope).unwrap(), row, "{rule}");
+                assert!(taken.stand_in().calls().is_empty(), "no turn sent");
+            }
         }
 
         #[test]
