@@ -320,7 +320,12 @@ impl Fx {
 
     /// The restart alert of `task` at the token its row holds.
     fn alert(&self, task: TaskId) -> Alert {
-        self.alert_at(task, self.row(task).0.fencing_token.get())
+        let (row, _) = self.row(task);
+        Alert::RestartBound {
+            task,
+            onset: row.created_at,
+            token: row.fencing_token,
+        }
     }
 
     fn alert_at(&self, task: TaskId, token: u64) -> Alert {
