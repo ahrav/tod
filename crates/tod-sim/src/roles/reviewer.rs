@@ -418,9 +418,17 @@ impl Role for Reviewer {
             .tasks()
             .any(|task| task.state == TaskState::Running);
         let mut candidates = Vec::new();
-        let copies = copies(&snapshot, &judged);
+        let copies = if self.links {
+            copies(&snapshot, &judged)
+        } else {
+            Vec::new()
+        };
         let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
-        let seconds = seconds(&snapshot, &judged);
+        let seconds = if self.links {
+            seconds(&snapshot, &judged)
+        } else {
+            Vec::new()
+        };
         let drawn = drawn(&snapshot, &judged, &copies);
         let held = |key: Key| snapshot.records().contains_key(&key);
         let unsettled = drawn
@@ -442,7 +450,7 @@ impl Role for Reviewer {
         {
             let links = self.links.then_some(Move::LINKS);
             let links = links.into_iter().flatten();
-            let draw = (self.links && undrawn).then_some(Move::Draw);
+            let draw = undrawn.then_some(Move::Draw);
             for first in Move::FIRST.into_iter().chain(links).chain(draw) {
                 candidates.push((first.ordinal(), first));
             }
