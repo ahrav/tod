@@ -16,10 +16,12 @@ use crate::records::{
 pub const MANIFEST_FORMAT: u64 = 1;
 
 /// The longest manifest, its format number included, that `Manifest::to_bytes` writes and
-/// `Manifest::from_bytes` reads: 1 MiB, room for about 30,000 parts. The bound limits the decoder's input and the
-/// writer's output; it bounds neither the blob read before the decode nor the rebuilt prompt. It never falls, so
+/// `Manifest::from_bytes` reads: 1 MiB, room for about 30,000 parts. The bound limits the decoder's input, the
+/// writer's output and the kernel's read of a stored manifest's blob. It never falls, so
 /// every manifest written under it stays readable. A raise changes the manifests a format accepts, so it raises
-/// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests as newer.
+/// [`MANIFEST_FORMAT`] in the same commit, and a reader of the earlier format refuses the new manifests:
+/// `Manifest::from_bytes` returns `ManifestError::NewerFormat`, and the kernel returns
+/// `TraceError::MalformedManifest(ManifestError::TooLong)` for a stored blob longer than `MAX_MANIFEST_LEN`.
 pub const MAX_MANIFEST_LEN: usize = 1 << 20;
 
 /// Each label has a stable string representation in the digest computed by [`run_entry_id`].
@@ -459,7 +461,8 @@ pub enum ManifestError {
     Malformed,
     /// `Manifest::from_blob`: the bytes the blob port returned do not match the hash that names them.
     NotItsHash,
-    /// `Manifest::to_bytes` or a decode: the bytes are longer than [`MAX_MANIFEST_LEN`].
+    /// `Manifest::to_bytes`, a decode or the kernel's read of a stored manifest: the bytes are longer than
+    /// [`MAX_MANIFEST_LEN`].
     TooLong,
 }
 
@@ -496,6 +499,8 @@ pub enum TraceError {
     NotARequest,
     /// Recording: `Manifest::to_bytes` refuses the supplied manifest as `TooLong`. A rebuild: the stored bytes
     /// do not match their hash, are at a newer format, are longer than the bound or do not decode.
+    /// The kernel returns `TooLong` for a stored blob longer than `MAX_MANIFEST_LEN` before `Manifest::from_blob`
+    /// runs.
     MalformedManifest(ManifestError),
     /// A rebuild: the entry's compartment holds no blob of the manifest's hash.
     MissingManifest,
@@ -520,6 +525,7 @@ pub enum TraceError {
     /// `PortError` the kernel builds, its detail the commit's result: `Conflict`, `Fenced` and `Invalid`, which
     /// commit nothing, are `Refused`; `Unavailable` and any later result, which may have applied, are
     /// `OutcomeUnknown`.
+    /// When a read returns `BoundedBlob::Longer(len)` with `len <= bound`, the kernel builds an `OutcomeUnknown`.
     Port(PortError),
     /// A rebuild: every part read and the summed length and the whole hash matched, but reserving room for the
     /// prompt's bytes or its breakpoint offsets failed, so no prompt is held. Recording holds one part at a time,

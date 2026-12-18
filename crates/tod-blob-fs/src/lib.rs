@@ -8,10 +8,10 @@
 //!   .new-<pid>-<counter>.db     0600  a compartment's file being built
 //! ```
 //!
-//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root. A compartment's
-//! file opens at the first `put`, `get` or `put_batch` of a payload that names it, through the same checks as
-//! [`FsBlobStore::adopt`], and the first `put` or `put_batch` of a payload into a compartment with no file builds
-//! the file; an empty batch opens and builds nothing. A row holds a payload and its hash,
+//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root.
+//! The first `put`, `get`, `get_within` or nonempty `put_batch` that names a compartment opens its file.
+//! Opening checks the file as [`FsBlobStore::adopt`] does. The first nonempty write builds a missing file;
+//! an empty `put_batch` leaves compartment files untouched. A row holds a payload and its hash,
 //! so SQLite commits both atomically: a process kill leaves the payload whole or absent.
 //!
 //! # Order for callers
@@ -126,7 +126,9 @@
 //! after a put's. An error that an adopted connection's log hook returns behind the commit also answers
 //! `OutcomeUnknown` and quarantines the handle; the batch then stands committed, a read that starts afterwards sees
 //! it, and the rollback has no transaction left to end. A row that another
-//! connection removes between a batch's probe and its write lock stays absent behind the batch's `Ok`, as behind a
+//! connection removes after a batch probes it can be missing behind the last `UPSERT`; a row of `rows` that `PROBE`
+//! finds missing or unequal there fails the batch at `CHECK` and quarantines the handle. An all-hit batch returns
+//! `Ok` before acquiring a write lock and can leave such a row absent at return, as can `put_bytes` in a
 //! put's repeat. For a batch that holds a payload, the order for callers, the first-use syncs and the repeat stated
 //! above, and the errors and the quarantine stated below, apply to the batch as a whole. The caller determines the
 //! batch size. The batch holds the handle's lock through the log hook and `copy`, and
