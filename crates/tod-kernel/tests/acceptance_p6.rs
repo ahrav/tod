@@ -1474,10 +1474,25 @@ mod acceptance {
                 at,
             );
             rig.put(Record::Link(linked));
+            let home_note = world.note_in(rig.scope, world.home(), vec![subject.clone()]);
+            let Record::Note(mut home_row) = rig.row(&home_note).into_record() else {
+                unreachable!("a note key")
+            };
+            let closed = CompartmentId::of(world.scope_id());
+            let (Key::Subject(far), Key::Subject(fenced)) = (
+                world.subject_in(rig.scope, world.far()),
+                world.subject_in(rig.scope, closed),
+            ) else {
+                unreachable!("subject keys")
+            };
+            let absent = SubjectId::mint(rig.at(), rig.draw()).unwrap();
+            let outside_closure = vec![far, fenced, absent];
+            home_row.subjects = outside_closure;
+            rig.put(Record::Note(home_row));
             let mut rows = vec![
-                subject.clone(),
+                subject,
                 Key::Scope(rig.scope),
-                world.note_in(rig.scope, world.home(), vec![subject]),
+                home_note,
                 world.claim_in(rig.scope, world.home(), false, ClaimState::Claimed),
                 Key::Task(home),
                 Key::Wait(wait),
@@ -1529,8 +1544,14 @@ mod acceptance {
             );
 
             let cited = world.note_in(rig.scope, world.home(), vec![Key::Event(event)]);
+            let Record::Note(mut event_note) = rig.row(&cited).into_record() else {
+                unreachable!("a note key")
+            };
+            event_note.subjects.push(far);
+            rig.put(Record::Note(event_note));
             let second = world.event_in(&rig.source, EventStatus::Pending, None);
             let plain = world.subject_in(rig.scope, world.home());
+            let beside_goal = second.clone();
             let mut untrusted = vec![
                 cited,
                 world.note_in(rig.scope, world.home(), vec![Key::Event(event), plain]),
@@ -1544,6 +1565,7 @@ mod acceptance {
                     }
                 }
             }
+            let mut reread = untrusted.clone();
             world.stream.borrow_mut().shuffle(&mut untrusted);
             for key in untrusted {
                 let task = world.clean_task();
@@ -1563,6 +1585,42 @@ mod acceptance {
                     all_but(after, &moved),
                     all_but(before, &moved),
                     "the read puts its task row alone"
+                );
+            }
+            let mut events = reread.iter().filter(|key| matches!(key, Key::Event(_)));
+            let last = events.next_back().expect("the matrix's events");
+            for key in events.chain([&beside_goal]) {
+                let Record::Event(mut event_row) = rig.row(key).into_record() else {
+                    unreachable!("an event key")
+                };
+                event_row.subjects.push(far);
+                rig.put(Record::Event(event_row));
+            }
+            let Record::Event(mut event_row) = rig.row(last).into_record() else {
+                unreachable!("an event key")
+            };
+            event_row.subjects.extend([fenced, absent]);
+            rig.put(Record::Event(event_row));
+            world.stream.borrow_mut().shuffle(&mut reread);
+            for key in reread {
+                let task = world.clean_task();
+                let before = snapshot(world.observer());
+                assert_eq!(
+                    world.kernel().read(task, &key),
+                    Ok(rig.row(&key).into_record()),
+                    "{key:?} is served as stored once the events hold subjects"
+                );
+                assert_eq!(
+                    world.facts(task),
+                    (true, false),
+                    "{key:?} exposes its reader once the events hold subjects"
+                );
+                let moved = Key::Task(task);
+                let after = snapshot(world.observer());
+                assert_eq!(
+                    all_but(after, &moved),
+                    all_but(before, &moved),
+                    "the read once the events hold subjects puts its task row alone"
                 );
             }
 
@@ -1857,11 +1915,21 @@ mod acceptance {
             for (trigger, put, asked, want) in [
                 (&requested, moved(&requested, unread), &requested, Err(READ)),
                 (&lifted, moved(&lifted, unread), &lifted, Err(READ)),
-                (&quoted, moved(&quoted, world.far()), &quoting, Ok(())),
-                (&nested, moved(&nested, world.far()), &outer, Ok(())),
+                (
+                    &quoted,
+                    moved(&quoted, world.far()),
+                    &quoting,
+                    Ok(Some(stored(&quoting))),
+                ),
+                (
+                    &nested,
+                    moved(&nested, world.far()),
+                    &outer,
+                    Ok(Some(stored(&outer))),
+                ),
                 (&far_leaf, moved(&far_leaf, unread), &far_outer, Err(READ)),
-                (&rewired, cites(&rewired, &private), &rewired, Ok(())),
-                (&relinked, cites(&relinked, &private), &above, Ok(())),
+                (&rewired, cites(&rewired, &private), &rewired, Ok(None)),
+                (&relinked, cites(&relinked, &private), &above, Ok(None)),
                 (&leaf, cites(&far_note, &outside), &top, Err(READ)),
                 (&held_leaf, moved(&held_leaf, unread), &held_note, Err(READ)),
                 (&tail, moved(&head, unread), &paired, Err(READ)),
@@ -1884,7 +1952,12 @@ mod acceptance {
                     assert_refused_after_hook(observer, caller, to, &handoff, refusal, call);
                 } else {
                     let why = "the read answers the row as the store holds it behind the put of";
-                    assert_eq!(call(), Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
+                    let served = call();
+                    assert_eq!(served, Ok(stored(asked)), "{asked:?}: {why} {moving:?}");
+                    if let Ok(Some(earlier)) = want {
+                        let why_before = "the read answers the note as it stood before the put of";
+                        assert_eq!(served, Ok(earlier), "{asked:?}: {why_before} {moving:?}");
+                    }
                 }
                 assert_eq!(
                     world.store.ran().after_get - ran,

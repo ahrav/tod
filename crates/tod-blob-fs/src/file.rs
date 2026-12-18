@@ -40,6 +40,7 @@ const ORPHANS: &str = "refuse engine files beside no file";
 const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
+const AUTOMATIC: &str = "turn the automatic checkpoint off";
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -54,7 +55,10 @@ impl FsBlobStore {
     /// connection inside its transaction after one more `ROLLBACK` closes it, hooks and settings with it, and
     /// the next call on the compartment opens the file through the lazy open.
     ///
-    /// While installed, the connection keeps its busy timeout, hooks, limits, cache size and checkpoint
+    /// A busy handler the caller set lasts until the handle's first `pass`, which installs its own and then restores the busy timeout.
+    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` holds the handle's lock.
+    /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
+    /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
@@ -107,10 +111,9 @@ impl FsBlobStore {
     /// `SELECT` or an ignored read of `blob.hash`, `get` answers none for a stored payload. Under an ignored
     /// read of `blob.hash` the engine refuses the upsert, whose conflict target names that column, so a `put`
     /// fails at the step "write the payload" inside its transaction and quarantines the handle. The
-    /// connection's hooks run
-    /// while the handle's lock is held, during the checks and during each later `put` and `get`; a hook that
-    /// calls or waits on any method of the same handle, `fault` included and in any compartment, deadlocks,
-    /// and hooks on two handles that call each other can form a lock cycle.
+    /// handle holds its lock during the checks and throughout `put`, `put_batch`, `get`, and `get_within`.
+    /// A connection hook that calls or waits on this handle deadlocks, even for `fault` or another compartment.
+    /// Hooks on two handles that call each other can form a lock cycle.
     ///
     /// # Errors
     ///
@@ -280,6 +283,9 @@ impl FsBlobStore {
             self.durability.synchronous(),
             "set the synchronous level",
         )?;
+        if !adopted {
+            set(connection, "wal_autocheckpoint", 0, AUTOMATIC)?;
+        }
         set(
             connection,
             "read_uncommitted",
@@ -309,6 +315,20 @@ impl FsBlobStore {
             return Err(OpenError::unsupported(CHECKS));
         }
         check(&guard, compartment)?;
+        if adopted {
+            const CHECK: &str = "check the payload byte count";
+            let mut stmt = guard
+                .prepare("SELECT narg FROM pragma_function_list WHERE name='octet_length' AND NOT builtin")
+                .map_err(OpenError::engine(CHECK))?;
+            let arities = stmt
+                .query_map([], |row| row.get::<_, i32>(0))
+                .map_err(OpenError::engine(CHECK))?;
+            for arity in arities {
+                if matches!(arity.map_err(OpenError::engine(CHECK))?, -1 | 1) {
+                    return Err(OpenError::unsupported(CHECK));
+                }
+            }
+        }
         drop(guard);
         if !connection.is_autocommit() {
             return Err(OpenError::unsupported("end the checks"));

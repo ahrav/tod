@@ -155,7 +155,7 @@ fn shadow_child() {
         root.parent(),
         "the control is a sibling of the service root"
     );
-    fs::create_dir_all(root.join("var")).expect("var");
+    support::private_dirs(&root.join("var"));
     assert_eq!(std::env::current_dir().expect("the fixture cwd"), root);
     let planted = [root.join("planted"), root.join("var").join("planted")];
     for path in &planted {
@@ -186,9 +186,15 @@ fn shadow_child() {
     let mut wired = |start| {
         stand_in.serve(&keys);
         let reads = support::reads(&stand_in);
-        let wiring =
-            tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops(), reads)
-                .expect("the service root wires");
+        let wiring = tod::serve::wire::wire(
+            &args,
+            &root,
+            &clock.host(),
+            &support::no_stops(),
+            reads,
+            support::fns(),
+        )
+        .expect("the service root wires");
         assert_eq!(stand_in.order(), order.repeat(start), "wire start {start}");
         wiring
     };

@@ -1,5 +1,6 @@
 pub mod args;
 pub mod health;
+pub mod host;
 pub mod layout;
 pub mod peer;
 pub mod run;
@@ -25,23 +26,23 @@ use tod_listener_https::{Answer, Code, Handler};
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
-#[cfg(feature = "host-os")]
-use self::run::Wait;
 use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
     health::{HealthFile, Reason, Status},
     run::{Faults, Stepper},
 };
+#[cfg(feature = "host-os")]
+use self::{host::HostFns, run::Wait};
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
-/// `Host` lets the caller supply the store clock, the loop's wait, and the stop callback.
 #[cfg(feature = "host-os")]
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
     pub stops: Stops,
+    pub fns: HostFns,
     #[cfg(feature = "listener-https")]
     pub read_deadline: std::time::Duration,
     #[cfg(feature = "listener-https")]
@@ -147,7 +148,8 @@ pub fn entry(
         deadline: host.read_deadline,
         wait: host.read_wait,
     };
-    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads) else {
+    let Some(wired) = wire::wire(&args, root, &host.store_clock, &host.stops, reads, host.fns)
+    else {
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
