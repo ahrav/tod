@@ -180,11 +180,65 @@ pub fn entry(
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn unavailable() -> Handler {
-    Box::new(|_, body| {
-        let _ = std::io::copy(body, &mut std::io::sink());
-        Answer {
-            code: Code::Unavailable,
-            body: Vec::new(),
+    Box::new(|_, body| drained(body))
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn drained(body: &mut dyn std::io::Read) -> Answer {
+    let _ = std::io::copy(body, &mut std::io::sink());
+    Answer {
+        code: Code::Unavailable,
+        body: Vec::new(),
+    }
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read};
+
+    use super::*;
+
+    struct Upload {
+        left: usize,
+        fails_at: Option<usize>,
+        ended: bool,
+    }
+
+    impl Read for Upload {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.fails_at == Some(self.left) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let taken = buf.len().min(self.left).min(4096);
+            self.left -= taken;
+            self.ended = taken == 0;
+            Ok(taken)
         }
-    })
+    }
+
+    #[test]
+    fn the_placeholder_reads_an_upload_to_its_end_and_then_answers_the_empty_503() {
+        let mut upload = Upload {
+            left: 1_048_576,
+            fails_at: None,
+            ended: false,
+        };
+        let answer = drained(&mut upload);
+        assert!(
+            upload.left == 0 && upload.ended,
+            "the handler read the upload's every byte and its end: {} left",
+            upload.left
+        );
+        assert_eq!((answer.code, answer.body), (Code::Unavailable, Vec::new()));
+
+        let mut failing = Upload {
+            left: 8192,
+            fails_at: Some(4096),
+            ended: false,
+        };
+        let answer = drained(&mut failing);
+        assert_eq!(failing.left, 4096, "a read that fails ends the reading");
+        assert_eq!((answer.code, answer.body), (Code::Unavailable, Vec::new()));
+    }
 }
