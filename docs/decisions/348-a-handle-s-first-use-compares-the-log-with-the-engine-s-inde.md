@@ -12,6 +12,15 @@ put, so for a handle that reads first that span lasted as long as it read. The s
 `tod/tod-1/outside/explore-store-sync-faults/bet-15` at `4eb7281c`) read 16 of 30 acknowledged payloads absent with
 the drop inside the step and 30 of 30 with the drop behind a handle's reads, and none with no drop.
 
+The same window reaches the service alone, with no second process. The store seat showed on the default branch
+that a kill inside the failed sync of a compartment's log, where the log's pages leave inside the next start, can
+leave that compartment's file malformed: each start then ends `unhealthy` with `stores` at its open or at its first
+delivery, and a delivery that the spool acknowledged stays without its event (8 of 8 rows). The comparison closes
+that road too: under it the seat's prototype refused once and the next start opened (5 of 5). The seat's model
+cases of that road (the binary `dropped_log_pages` on its branch `tod/tod-1/outside/explore-store-sync-faults/bet-19`)
+build over this entry's head and pass there; on the builder's host they passed on the seat's own head without this
+change too, so they did not tell the two apart there, and the probe step holds that row.
+
 The form. The step runs at a handle's first use of a compartment, a `get` or a `put`, and compares what it reads with
 what the engine admitted. `rewrite` reads the page size with `PRAGMA main.page_size`, runs `BEGIN IMMEDIATE` on the
 compartment's connection and reads that the connection left autocommit, and then, in `compare`: it reads both copies
@@ -153,9 +162,10 @@ those bytes copied into the compartment's file. A handle's first `get` of a comp
 under `Full`: it can answer what a first put can answer ahead of its statement, and beside a log that holds bytes it
 writes where a `get` wrote nothing. On a handle that the block quarantined, a `get` of a compartment whose block has
 not passed there answers the quarantine, and a `get` of a compartment with no file answers the quarantine where it
-answered `Ok(None)`. A healthy log pays the checksum, and a first `get` pays the step: in a release build of the
-trial over the second write's earlier head (medians of 7 runs a side, loaded host), 2.25 ms against the base's 1.19
-beside an empty log and 20.3 ms against 8.4 beside 1,001 frames. A log at its bound, all admitted and none copied
+answered `Ok(None)`. A healthy log pays the checksum, and a first `get` pays the step: by a release build on the
+builder's host at a load average of 11 to 15 on 32 cores (medians of 7 runs a side), a first `get` took 1.27 ms
+against the base's 0.26 beside an empty log and 9.64 ms against 0.98 beside 1,005 frames, and a first put 1.29 ms
+against 1.23 and 9.65 ms against 9.62. A log at its bound, all admitted and none copied
 behind a peer that reads for long, is unmeasured for this store. Beside a log that holds bytes and no admitted frame,
 the step writes and syncs nothing ahead of its pass. From a step's read of an index to the close of the last handle
 on its file, the process holds one open descriptor on that index.
