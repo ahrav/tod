@@ -798,10 +798,24 @@ fn put_rows(smalls: usize) -> Vec<(&'static str, u64, u64)> {
 fn a_run_of_puts_writes_at_most_a_tenth_more_pages_into_the_log_behind_ten_times_the_rows() {
     let counts = |smalls| -> Vec<u64> { put_rows(smalls).iter().map(|row| row.1).collect() };
     let (few, many) = (counts(1_000), counts(10_000));
-    assert_eq!(few, [81, 122, 96, 191, 168, 160, 736, 530], "behind 1,000 rows");
-    assert_eq!(many, [85, 122, 96, 191, 171, 160, 745, 540], "behind 10,000 rows");
-    let within = few.iter().zip(&many).all(|(few, many)| many * 10 <= few * 11);
-    assert!(within, "each run writes at most a tenth more pages behind ten times the rows");
+    assert_eq!(
+        few,
+        [81, 122, 96, 191, 168, 160, 736, 530],
+        "behind 1,000 rows"
+    );
+    assert_eq!(
+        many,
+        [85, 122, 96, 191, 171, 160, 745, 540],
+        "behind 10,000 rows"
+    );
+    let within = few
+        .iter()
+        .zip(&many)
+        .all(|(few, many)| many * 10 <= few * 11);
+    assert!(
+        within,
+        "each run writes at most a tenth more pages behind ten times the rows"
+    );
 }
 
 #[test]
@@ -816,4 +830,113 @@ fn a_table_of_the_pages_one_put_writes() {
             "put rows={smalls} file={file} commits={RUN} frames={frames} log_bytes={bytes} commit={name}"
         );
     }
+}
+
+const NARROW_STEP: &str = "\
+ALTER TABLE record ADD COLUMN pending_compartment BLOB;
+DROP INDEX record_pending_source;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since)
+  WHERE pending_source IS NOT NULL;
+";
+
+const NARROW_ROWID_STEP: &str = "\
+CREATE TABLE record_moved (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB,
+  wait_task BLOB, claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT;
+INSERT INTO record_moved (kind, key, version, delivery, pending_source, pending_since, pending_correlation,
+  open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task,
+  claimable_from, open_wait_deadline, body)
+SELECT kind, key, version, delivery, pending_source, pending_since, pending_correlation, open_wait_task,
+  operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
+  open_wait_deadline, body FROM record ORDER BY kind, key;
+DROP TABLE record;
+ALTER TABLE record_moved RENAME TO record;
+CREATE INDEX record_delivery ON record (delivery, kind, key) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since)
+  WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation, kind, key)
+  WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task, kind, key) WHERE open_wait_task IS NOT NULL;
+CREATE INDEX record_operation_task ON record (operation_task, kind, key) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to, kind, key) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of, kind, key) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of, kind, key) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task, kind, key)
+  WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task, kind, key) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key, kind) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
+  WHERE open_wait_deadline IS NOT NULL;
+";
+
+const LISTING: &str = "SELECT key, pending_event_task, pending_correlation, pending_compartment \
+    FROM main.record INDEXED BY record_pending_source WHERE pending_source = ?1 AND kind = ?2 \
+    ORDER BY key LIMIT ?3";
+
+const LISTED: usize = 64;
+
+/// Fills a store with `LISTED` pending events of one source, each bound to a task and with `subjects`
+/// subjects, moves it by `later`, and runs one page of `LISTING` on a connection of its own. Returns the rows
+/// that hold a task and the bytes the calling thread read from files inside the statement.
+fn listing_reads(name: &str, later: &[&'static str], subjects: usize) -> (usize, u64) {
+    let dir = fresh(name);
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let mut mint = Mint::new();
+    let [source, _] = sources();
+    for _ in 0..LISTED {
+        let task = mint.task(None, TaskState::Pending);
+        let event = mint.event(&source, Some(task.id), subjects);
+        put_all(&store, vec![Record::Task(task), Record::Event(event)]);
+    }
+    drop(store);
+    let steps = after_steps(later);
+    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("open again");
+    drop(store);
+    let connection = connect(&dir);
+    let limit = i64::try_from(LISTED).expect("a page's length");
+    let bound = (
+        source.as_str().as_bytes().to_vec(),
+        RecordKind::Event.code(),
+        limit,
+    );
+    let (sample, start) = (read_bytes(), read_bytes());
+    let mut statement = connection.prepare(LISTING).expect("prepare the listing");
+    let mut rows = statement.query(bound).expect("run the listing");
+    let mut bound_rows = 0;
+    while let Some(row) = rows.next().expect("read a row of the listing") {
+        let task = row.get_ref(1).expect("the task's cell");
+        bound_rows += usize::from(matches!(task, ValueRef::Blob(_)));
+    }
+    drop(rows);
+    drop(statement);
+    let read = (read_bytes() - start).saturating_sub(start - sample);
+    drop(connection);
+    remove(&dir);
+    (bound_rows, read)
+}
+
+#[test]
+fn a_page_of_the_listing_through_the_row_reads_no_body_under_a_rowid_table() {
+    let body = 65_280 * 16;
+    let (rows, small) = listing_reads("standing-listing-rowid-0", &[NARROW_ROWID_STEP], 0);
+    assert_eq!(rows, LISTED, "a page of bound events with no subject");
+    let (rows, large) = listing_reads("standing-listing-rowid-65280", &[NARROW_ROWID_STEP], 65_280);
+    assert_eq!(rows, LISTED, "a page of bound events of 65,280 subjects");
+    println!("listing: the rowid table: {small} bytes with no subject, {large} with 65,280");
+    let page_an_event = u64::try_from(LISTED).expect("a page's length") * 4_096;
+    assert!(
+        large <= small + page_an_event,
+        "at most one page an event more than over events with no subject"
+    );
+    assert!(large < body, "the page reads less than one event's body");
+    let (rows, whole) = listing_reads("standing-listing-key-65280", &[NARROW_STEP], 65_280);
+    assert_eq!(rows, LISTED, "a page of bound events of 65,280 subjects");
+    println!("listing: the key's table: {whole} bytes with 65,280 subjects");
+    assert!(whole >= 64 * body, "the page reads each event whole");
 }
