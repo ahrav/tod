@@ -459,7 +459,8 @@ fn parse_stat(stat: io::Result<Vec<u8>>) -> io::Result<Option<(char, u32, u32)>>
     if state == 'X' || group == -1 {
         return Ok(None);
     }
-    let group = u32::try_from(group).expect("a stat line holds a process group");
+    let group = u32::try_from(group)
+        .unwrap_or_else(|_| panic!("a stat line holds a process group: {group}"));
     Ok(Some((state, parent, group)))
 }
 

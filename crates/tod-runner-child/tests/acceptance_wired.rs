@@ -1061,6 +1061,7 @@ mod acceptance {
             let acked = "the peer acknowledges all three clean reply frames";
             canary_leg(seed, CANARY_ROLE, 3, EndCause::TurnCap, acked);
             let exits = "the peer exits behind its report";
+            // The canary exit role asks three requests, under the turn cap of 4, so the peer's exit ends the run.
             canary_leg(seed, CANARY_EXIT_ROLE, 4, EndCause::PeerGone, exits);
         }
 
