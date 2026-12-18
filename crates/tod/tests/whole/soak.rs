@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,6 +35,8 @@ const RESTART_MS: &str = "TOD_WHOLE_SOAK_RESTART_MS";
 const WINDOW_MS: &str = "TOD_WHOLE_SOAK_WINDOW_MS";
 const PAUSED_MS: &str = "TOD_WHOLE_SOAK_PAUSED_MS";
 const STOPS: &str = "TOD_WHOLE_SOAK_STOPS";
+const GOALS: &str = "TOD_WHOLE_SOAK_GOALS";
+const ROOT_DIR: &str = "TOD_WHOLE_SOAK_ROOT";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
 const FINISHED: &str = "soak-finished";
@@ -273,9 +275,10 @@ pub fn feed(root: &Path) {
     let mut log = append_to(&root.join("soak-feed.log"));
     let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
     let mut noted = Instant::now();
+    let most = number(GOALS).map_or(u64::MAX, |goals| goals as u64);
     loop {
         let at = began.elapsed();
-        if at >= steady + ceil {
+        if at >= steady + ceil || appended >= most {
             break;
         }
         let phase = if at < steady { "steady" } else { "ceiling" };
@@ -435,8 +438,14 @@ fn nap(span: Duration, child: &mut Child, until: impl Fn() -> bool) -> bool {
 
 pub fn soak() {
     let shape = Shape::of_env();
-    let root = new_run().join("soak");
+    let root = match std::env::var_os(ROOT_DIR) {
+        Some(kept) => PathBuf::from(kept),
+        None => new_run().join("soak"),
+    };
     fs::create_dir_all(&root).expect("the root's directory is made");
+    for mark in [FED, HOLD, STOP] {
+        let _ = fs::remove_file(root.join(mark));
+    }
     let (steady, ceil) = (millis(STEADY_MS, 60_000), millis(CEIL_MS, 20_000));
     let restart = millis(RESTART_MS, 30_000);
     let paused = number(PAUSED_MS).map(|millis| Duration::from_millis(millis as u64));
