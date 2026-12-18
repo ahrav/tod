@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::Tls;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -94,13 +95,24 @@ impl Case {
     }
 
     pub fn finish(self) {
+        self.unreplaced();
+        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
+    }
+
+    pub fn finish_empty(self, child: &str) {
+        self.unreplaced();
+        let inner = self.dir.join(child);
+        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
+        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
+    }
+
+    fn unreplaced(&self) {
         let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
         assert!(
             found.is_dir() && (found.dev(), found.ino()) == self.made,
             "{} is another directory than the one the case made",
             self.dir.display()
         );
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
     }
 }
 
@@ -184,7 +196,23 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: fns(),
     }
+}
+
+pub fn fns() -> HostFns {
+    HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: fs::File::sync_all,
+    }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -319,12 +347,24 @@ pub fn ended(records: &dyn RecordStore, count: usize) {
 }
 
 pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
+    let arrivals: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let item = arrival(id);
+            assert_eq!(item.key().as_str(), id, "the fixture's delivery key");
+            item
+        })
+        .collect();
+    delivered_arrivals(layout, clock, &arrivals);
+}
+
+pub fn delivered_arrivals(layout: &Layout, clock: &StoreClock, arrivals: &[Arrival]) -> Vec<Event> {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    ended(&opened.records, ids.len());
+    ended(&opened.records, arrivals.len());
     let (events, tasks) = (events(&opened.records), tasks(&opened.records));
-    for id in ids {
-        let expected = arrival(id);
-        let key = DeliveryKey::new(id).expect("a delivery key");
+    for expected in arrivals {
+        let id = expected.key().as_str();
+        let key = expected.key().clone();
         let delivery = DeliveryId::new(SourceId::new("intake").expect("a source"), key);
         let found: Vec<&Event> = events
             .iter()
@@ -348,6 +388,7 @@ pub fn delivered(layout: &Layout, clock: &StoreClock, ids: &[&str]) {
             "{id}: the payload's bytes"
         );
     }
+    events
 }
 
 pub fn health(layout: &Layout) -> serde_json::Value {
@@ -412,8 +453,12 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
 }
 
 pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
+    wired_at(case.root(), clock)
+}
+
+pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, case.root(), &clock.host(), &no_stops(), tls());
+    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), tls(), fns());
     wired.expect("the root wires")
 }
 

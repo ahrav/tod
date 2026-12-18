@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tod::serve::Stops;
 use tod::serve::args::{self, Usage};
 use tod::serve::health::{HealthFile, Reason, Status};
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::Layout;
 use tod::serve::setup::{self, Opened};
 use tod::serve::stop::Stop;
@@ -57,8 +58,9 @@ struct Case {
 
 impl Case {
     fn new(name: &str) -> Self {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let scratch = Scratch::new(root, &format!("parts-{name}")).expect("a new case directory");
+        let root =
+            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch base resolves");
+        let scratch = Scratch::new(&root, &format!("parts-{name}")).expect("a new case directory");
         Self { scratch }
     }
 
@@ -142,17 +144,16 @@ fn no_stops() -> Stops {
     Arc::new(|_| {})
 }
 
+fn fns() -> HostFns {
+    HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: fs::File::sync_all,
+    }
+}
+
 fn set_up_at(case: &Case, store: u64, stops: &Stops) -> Result<Opened, Reason> {
-    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
-    let entropy = case.entropy();
-    let publish = BTreeSet::new();
-    setup::set_up(
-        &case.layout(),
-        &store_clock(store),
-        &publish,
-        (&clock, &entropy),
-        stops,
-    )
+    set_up_with(case, store, fns(), stops)
 }
 
 fn seeded(seed: u64) -> (u128, u128) {
@@ -161,15 +162,35 @@ fn seeded(seed: u64) -> (u128, u128) {
 }
 
 fn set_up_seeded(case: &Case, seed: u64, stops: &Stops) -> Result<Opened, Reason> {
-    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
-    let entropy = InMemoryEntropy::new(seed);
-    let publish = BTreeSet::new();
-    let store = store_clock(START);
-    setup::set_up(&case.layout(), &store, &publish, (&clock, &entropy), stops)
+    set_up_from(case, START, seed, fns(), stops)
 }
 
 fn set_up(case: &Case, stops: &Stops) -> Result<Opened, Reason> {
     set_up_at(case, START, stops)
+}
+
+fn set_up_with(case: &Case, store: u64, fns: HostFns, stops: &Stops) -> Result<Opened, Reason> {
+    set_up_from(case, store, SEED, fns, stops)
+}
+
+fn set_up_from(
+    case: &Case,
+    store: u64,
+    seed: u64,
+    fns: HostFns,
+    stops: &Stops,
+) -> Result<Opened, Reason> {
+    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+    let entropy = InMemoryEntropy::new(seed);
+    let publish = BTreeSet::new();
+    setup::set_up(
+        &case.layout(),
+        &store_clock(store),
+        &publish,
+        (&clock, &entropy),
+        stops,
+        fns,
+    )
 }
 
 fn listing(dir: &Path) -> Vec<(String, u64)> {
@@ -810,7 +831,8 @@ mod sv_05_setup_acts_by_what_it_finds {
                 let (store, entropy) = (store_clock(START), case.entropy());
                 let ids: (&dyn tod_core::ports::clock::Clock, &dyn Entropy) = (&clock, &entropy);
                 for _ in 0..2 {
-                    let opened = setup::set_up(&layout, &store, &BTreeSet::new(), ids, &no_stops());
+                    let opened =
+                        setup::set_up(&layout, &store, &BTreeSet::new(), ids, &no_stops(), fns());
                     drop(opened.expect("the set-up builds, then opens"));
                 }
                 let region = args::parse(words(&LINE))
@@ -1138,12 +1160,12 @@ mod sv_05_setup_acts_by_what_it_finds {
         a_second_name_of_a_main_file_is_refused("setup-spool-name", SPOOL_MAIN, RECORDS_MAIN);
     }
 
-    fn spool_index(case: &Case) -> PathBuf {
+    pub(super) fn spool_index(case: &Case) -> PathBuf {
         let name = format!("{}-shm", tod_intake_spool::FILE_NAME);
         case.data().join("spool").join(name)
     }
 
-    fn make_pipe(path: &Path) {
+    pub(super) fn make_pipe(path: &Path) {
         let programs = ["/usr/bin/mkfifo", "/bin/mkfifo"].map(Path::new);
         let program = programs.into_iter().find(|program| program.is_file());
         let program = program.expect("mkfifo stands at a fixed system path");
@@ -1308,18 +1330,6 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
     }
 
-    #[test]
-    fn a_var_or_var_tod_with_every_owner_bit_keeps_its_mode() {
-        for (at, kept) in [("var", 0o755), ("var/tod", 0o750)] {
-            let case = Case::new("setup-kept");
-            make_tod(&case);
-            fs::set_permissions(case.dir().join(at), Permissions::from_mode(kept)).expect("a mode");
-            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-            assert_eq!(mode(&case.dir().join(at)), kept, "{at}");
-            case.finish(&[], &[]);
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_data_whose_path_the_system_refuses_answers_stores_and_draws_no_staging_name() {
@@ -1341,7 +1351,14 @@ mod sv_05_setup_acts_by_what_it_finds {
         let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
         let (entropy, publish) = (case.entropy(), BTreeSet::new());
         let ids: (&dyn tod_core::ports::clock::Clock, &dyn Entropy) = (&clock, &entropy);
-        let refused = setup::set_up(&layout, &store_clock(START), &publish, ids, &no_stops());
+        let refused = setup::set_up(
+            &layout,
+            &store_clock(START),
+            &publish,
+            ids,
+            &no_stops(),
+            fns(),
+        );
         assert_eq!(refused.err(), Some(Reason::Stores));
         assert_eq!(
             fs::symlink_metadata(layout.data())
@@ -2015,6 +2032,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
             &publish,
             (&clock, &entropy),
             &no_stops(),
+            fns(),
         );
         drop(opened.expect("the set-up builds"));
         let scopes = scan(&records(&case), RecordKind::Scope);
@@ -2048,6 +2066,7 @@ mod sv_10_one_scope_one_cursor_one_commit {
                 &BTreeSet::new(),
                 (&clock, &entropy),
                 &no_stops(),
+                fns(),
             );
             let staging = case.tod().join(format!("setup-{:032x}", 7));
             let scope = ScopeId::mint(Timestamp::from_millis(last), draw).expect("an id");
@@ -2720,5 +2739,688 @@ mod cq_17_one_lock_a_directory_at_a_time {
             Some(Unlocked::Failed(ErrorKind::NotADirectory))
         );
         case.finish(&[file, alias], &[moved]);
+    }
+}
+
+mod the_host_reads {
+    #[cfg(target_os = "linux")]
+    use super::*;
+    use tod::serve::host::{mask, mount_type};
+
+    fn dev(major: u64, minor: u64) -> u64 {
+        ((major & 0xffff_f000) << 32)
+            | ((major & 0xfff) << 8)
+            | ((minor & 0xffff_ff00) << 12)
+            | (minor & 0xff)
+    }
+
+    fn line(device: &str, behind: &str) -> String {
+        format!("29 1 {device} / /srv/tod rw,noatime shared:1{behind}")
+    }
+
+    #[test]
+    fn the_lines_of_the_device_of_the_directory_alone_give_its_type() {
+        let ours = |behind: &str| line("259:1", behind);
+        let xfs = ours(" - xfs /dev/nvme0n1p1 rw,attr2");
+        let bind = line("259:1", " master:3 - xfs /dev/nvme0n1p1 rw");
+        let odd = line("8:1", " no separator");
+        let rows = [
+            (xfs.clone(), Some("xfs"), "a line of the device"),
+            (
+                ours(" - ext4 /dev/nvme0n1p1 rw"),
+                Some("ext4"),
+                "another type",
+            ),
+            (
+                line("259:10", " - xfs /dev/nvme0n1p2 rw"),
+                None,
+                "no line of the device",
+            ),
+            (format!("{xfs}\n{}", ours(" xfs rw")), None, "no separator"),
+            (
+                format!("{xfs}\n{}", ours(" - ")),
+                None,
+                "no type behind the separator",
+            ),
+            (format!("{xfs}\n{bind}"), Some("xfs"), "two lines, one type"),
+            (
+                format!("{xfs}\n{}", ours(" - ext4 x rw")),
+                None,
+                "two types",
+            ),
+            (
+                format!("odd\n{odd}\n{xfs}"),
+                Some("xfs"),
+                "odd lines of another device",
+            ),
+            (
+                ours(" - xfs - rw"),
+                Some("xfs"),
+                "a source that reads as a second separator",
+            ),
+            (String::new(), None, "an empty table"),
+        ];
+        for (table, kind, row) in &rows {
+            let answer = mount_type(table.as_bytes(), dev(259, 1));
+            assert_eq!(answer.as_deref(), *kind, "{row}");
+        }
+        let mut raw = b"30 1 8:1 /media/\xff\xfe /media rw - vfat /dev/sdb1 rw\n".to_vec();
+        raw.extend_from_slice(xfs.as_bytes());
+        let answer = mount_type(&raw, dev(259, 1));
+        assert_eq!(answer.as_deref(), Some("xfs"), "no UTF-8 on another line");
+        let damaged = b"29 1 259:1 / /srv/tod rw - x\xfffs /dev/x rw";
+        let answer = mount_type(damaged, dev(259, 1));
+        assert_eq!(answer, None, "a type of no UTF-8");
+        let mut two = damaged.to_vec();
+        two.extend_from_slice(b"\n29 1 259:1 / /srv/tod rw - x\xfefs /dev/x rw");
+        assert_eq!(mount_type(&two, dev(259, 1)), None, "two types of no UTF-8");
+        let named = b"29 1 259:1 / /srv/\xff rw - xfs /dev/\xfe rw";
+        let answer = mount_type(named, dev(259, 1));
+        assert_eq!(answer.as_deref(), Some("xfs"), "a path of no UTF-8");
+        let bare = line("259:1", " - ");
+        assert_eq!(
+            mount_type(bare.as_bytes(), dev(259, 1)),
+            None,
+            "no type alone"
+        );
+        let lone = ours(" xfs /dev/nvme0n1p1 rw");
+        assert_eq!(
+            mount_type(lone.as_bytes(), dev(259, 1)),
+            None,
+            "no separator alone"
+        );
+        let wide = line("4100:70000", " - xfs /dev/wide rw");
+        assert_eq!(
+            mount_type(wide.as_bytes(), dev(4100, 70_000)).as_deref(),
+            Some("xfs"),
+            "wide numbers"
+        );
+        assert_eq!(
+            mount_type(wide.as_bytes(), dev(4, 112)),
+            None,
+            "the low bits alone"
+        );
+    }
+
+    #[test]
+    fn the_status_files_umask_line_gives_the_mask() {
+        let status = |value: &str| format!("Name:\ttod\nUmask:\t{value}\nState:\tR (running)\n");
+        let read = [
+            ("0022", 0o022),
+            ("0077", 0o077),
+            ("0277", 0o277),
+            ("0477", 0o477),
+            ("0100", 0o100),
+        ];
+        for (value, answer) in read {
+            assert_eq!(mask(status(value).as_bytes()), Some(answer), "{value}");
+        }
+        let unread = [
+            "",
+            "0x22",
+            "0089",
+            "22 7",
+            "-022",
+            "+022",
+            "40000000000",
+            "40000000022",
+        ];
+        for value in unread {
+            assert_eq!(mask(status(value).as_bytes()), None, "{value:?}");
+        }
+        assert_eq!(
+            mask(b"Name:\ttod\nState:\tR (running)\n"),
+            None,
+            "no Umask line"
+        );
+        let twice = b"Umask:\t0277\nUmask:\t0022\n";
+        assert_eq!(mask(twice), Some(0o277), "the first Umask line");
+        let held = b"Name:\tUmask:\t0000\nUmask:\t0277\n";
+        assert_eq!(mask(held), Some(0o277), "a name that holds Umask:");
+        let named = b"Name:\t\xff\xfe\nUmask:\t0022\nState:\tR (running)\n";
+        assert_eq!(mask(named), Some(0o022), "a name of no UTF-8");
+        assert_eq!(mask(b"Umask:\t0\xff22\n"), None, "a value of no UTF-8");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_own_reads_answer_for_the_scratch_directory_and_for_proc() {
+        let case = Case::new("host-reads");
+        let system = HostFns::system();
+        let (kind, mask) = ((system.file_system)(case.dir()), (system.umask)());
+        println!("the scratch directory's file system: {kind:?}");
+        println!("the process's mask: {mask:?}");
+        assert!(mask.is_some(), "the mask reads");
+        let proc = Path::new("/proc");
+        assert_eq!((system.file_system)(proc).as_deref(), Some("proc"));
+        let spelled = (system.file_system)(Path::new("/proc/"));
+        assert_eq!(spelled.as_deref(), Some("proc"), "a trailing separator");
+        for other in ["/proc/self", "/proc/self/status"] {
+            assert_eq!((system.file_system)(Path::new(other)), None, "{other}");
+        }
+        let link = case.dir().join("link");
+        symlink(proc, &link).expect("a link to a directory");
+        for spelled in [link.clone(), link.join(""), link.join(".")] {
+            let answer = (system.file_system)(&spelled);
+            assert_eq!(answer, None, "{}", spelled.display());
+        }
+        fs::remove_file(&link).expect("the link is removed");
+        let dir = fs::File::open(case.dir()).expect("the scratch directory opens");
+        (system.sync)(&dir).expect("a directory syncs");
+        let (read, _write) = std::io::pipe().expect("a pipe");
+        let pipe = fs::File::from(std::os::fd::OwnedFd::from(read));
+        assert!((system.sync)(&pipe).is_err(), "a pipe refuses a sync");
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    const MASKED: &str = "serve-parts-host-mask-child";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_own_mask_read_answers_the_mask_that_a_shell_sets() {
+        const CASE: &str =
+            "the_host_reads::the_hosts_own_mask_read_answers_the_mask_that_a_shell_sets";
+        if std::env::args().any(|arg| arg == MASKED) {
+            println!("{MASKED} {:?}", (HostFns::system().umask)());
+            return;
+        }
+        for mask in [0o022, 0o277] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .arg(format!("{mask:04o}"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{mask:o}: {out} {err}");
+            let line = format!("{MASKED} Some({mask})\n");
+            assert!(out.contains(&line), "{mask:o}: {out}");
+        }
+    }
+}
+
+mod the_mask_at_the_set_up {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static MASK: Cell<Option<u32>> = const { Cell::new(None) };
+    }
+
+    fn answered() -> Option<u32> {
+        MASK.get()
+    }
+
+    fn set_up_under(case: &Case, mask: Option<u32>) -> Result<Opened, Reason> {
+        MASK.set(mask);
+        let fns = HostFns {
+            umask: answered,
+            ..fns()
+        };
+        set_up_with(case, START, fns, &no_stops())
+    }
+
+    #[test]
+    fn a_mask_that_takes_a_bit_from_the_owner_or_does_not_read_is_refused_ahead_of_every_open() {
+        for mask in [Some(0o277), Some(0o477), Some(0o100), None] {
+            let case = Case::new("setup-mask");
+            let refused = set_up_under(&case, mask).err();
+            assert_eq!(
+                refused,
+                Some(Reason::Stores),
+                "{mask:?} on a root with no data"
+            );
+            assert_eq!(listing(case.dir()), Vec::new(), "{mask:?}: no var");
+            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+            let data = case.data();
+            let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
+            let watched = [&[case.tod(), data.clone()][..], &parts[..]].concat();
+            let (refused, used) = uses(&case, &watched, || set_up_under(&case, mask).err());
+            assert_eq!(refused, Some(Reason::Stores), "{mask:?} on a built root");
+            assert_eq!(used, Vec::new(), "{mask:?}: no adapter opens");
+            case.finish(&[], &[]);
+        }
+        for mask in [0o022, 0o077] {
+            let case = Case::new("setup-mask-kept");
+            drop(set_up_under(&case, Some(mask)).expect("the set-up builds"));
+            drop(set_up_under(&case, Some(mask)).expect("the parts open again"));
+            case.finish(&[], &[]);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod the_file_system_at_the_set_up {
+    use super::*;
+    use std::cell::RefCell;
+
+    type Asked = Vec<(PathBuf, Vec<PathBuf>)>;
+
+    thread_local! {
+        static ASKS: RefCell<Asked> = const { RefCell::new(Vec::new()) };
+        static ANSWER: RefCell<Option<(PathBuf, Option<&'static str>)>> =
+            const { RefCell::new(None) };
+    }
+
+    fn asked(dir: &Path) -> Option<String> {
+        let tod = dir.ancestors().find(|above| above.ends_with("var/tod"));
+        let held = watch::descriptors_under(tod.expect("a directory under var/tod"));
+        ASKS.with_borrow_mut(|asks| asks.push((dir.to_path_buf(), held)));
+        ANSWER.with_borrow(|answer| match answer {
+            Some((at, answer)) if at == dir => answer.map(str::to_owned),
+            _ => Some(XFS.to_owned()),
+        })
+    }
+
+    fn answering(case: &Case, at: &Path, answer: Option<&'static str>) -> (Option<Reason>, Asked) {
+        ANSWER.set(Some((at.to_path_buf(), answer)));
+        let (refused, asks) = set_up_asked(case);
+        (refused.err(), asks)
+    }
+
+    fn set_up_asked(case: &Case) -> (Result<Opened, Reason>, Asked) {
+        ASKS.with_borrow_mut(Vec::clear);
+        let fns = HostFns {
+            file_system: asked,
+            ..fns()
+        };
+        let set_up = set_up_with(case, START, fns, &no_stops());
+        ANSWER.set(None);
+        (set_up, ASKS.take())
+    }
+
+    pub(super) fn dirs(case: &Case) -> [PathBuf; 4] {
+        let data = case.data();
+        [
+            data.clone(),
+            data.join("records"),
+            data.join("blobs"),
+            data.join("spool"),
+        ]
+    }
+
+    fn unheld(dirs: &[PathBuf]) -> Asked {
+        dirs.iter().map(|dir| (dir.clone(), Vec::new())).collect()
+    }
+
+    fn leased(case: &Case, dirs: &[PathBuf]) -> Asked {
+        let lease = vec![case.data()];
+        dirs.iter()
+            .map(|dir| (dir.clone(), lease.clone()))
+            .collect()
+    }
+
+    fn parts_hold(case: &Case) -> bool {
+        let data = case.data();
+        let held = watch::descriptors_under(&case.tod());
+        held.iter()
+            .any(|path| path.starts_with(&data) && *path != data)
+    }
+
+    #[test]
+    fn on_a_root_with_no_data_another_type_or_none_for_var_tod_builds_nothing() {
+        for answer in [Some("ext4"), Some("xfsx"), Some("xf"), Some("XFS"), None] {
+            let case = Case::new("setup-fs-first");
+            let (refused, asks) = answering(&case, &case.tod(), answer);
+            assert_eq!(refused, Some(Reason::Stores), "{answer:?}");
+            assert_eq!(asks, unheld(&[case.tod()]), "{answer:?}");
+            let left = listing(&case.tod());
+            assert_eq!(
+                left,
+                Vec::new(),
+                "{answer:?}: no data and no staging directory"
+            );
+            let (built, asks) = set_up_asked(&case);
+            let opened = built.expect("the control builds");
+            let first = [unheld(&[case.tod()]), leased(&case, &dirs(&case))].concat();
+            assert_eq!(asks, first, "a first start asks five times");
+            assert!(parts_hold(&case), "the opened parts hold descriptors");
+            drop(opened);
+            case.finish(&[], &[]);
+        }
+    }
+
+    #[test]
+    fn on_a_built_root_another_type_for_data_or_a_store_directory_opens_no_adapter() {
+        let case = Case::new("setup-fs-built");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let dirs = dirs(&case);
+        let reasons = [
+            Reason::Stores,
+            Reason::Stores,
+            Reason::Stores,
+            Reason::Spool,
+        ];
+        for (at, (dir, reason)) in dirs.iter().zip(reasons).enumerate() {
+            let watched = || answering(&case, dir, Some("ext4"));
+            let ((refused, asks), used) = uses(&case, &dirs, watched);
+            assert_eq!(refused, Some(reason), "{}", dir.display());
+            assert_eq!(asks, leased(&case, &dirs[..=at]), "{}", dir.display());
+            assert_eq!(
+                used,
+                watch::looked(&case.data()),
+                "{}: no adapter opens",
+                dir.display()
+            );
+            let ((opened, asks), used) = uses(&case, &dirs, || set_up_asked(&case));
+            let opened = opened.expect("the control opens");
+            assert!(!used.is_empty(), "the control: the watch sees the opens");
+            assert!(parts_hold(&case), "the opened parts hold descriptors");
+            drop(opened);
+            assert_eq!(asks, leased(&case, &dirs), "a later start asks four times");
+        }
+        let watched = || answering(&case, &case.data(), None);
+        let ((refused, asks), used) = uses(&case, &dirs, watched);
+        assert_eq!(refused, Some(Reason::Stores), "an unreadable type for data");
+        assert_eq!(
+            asks,
+            leased(&case, &dirs[..1]),
+            "an unreadable type for data"
+        );
+        assert_eq!(
+            used,
+            watch::looked(&case.data()),
+            "an unreadable type: no adapter opens"
+        );
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn on_a_built_root_the_file_system_is_judged_ahead_of_the_checks_of_the_parts() {
+        let case = Case::new("setup-fs-parts");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let dirs = dirs(&case);
+        let sink = case.data().join("sink.jsonl");
+        fs::set_permissions(&sink, Permissions::from_mode(0o640)).expect("a mode");
+        let (refused, asks) = set_up_asked(&case);
+        assert_eq!(
+            refused.err(),
+            Some(Reason::Sink),
+            "the control: the sink's own refusal"
+        );
+        assert_eq!(asks, leased(&case, &dirs), "the control asks four times");
+        let (refused, asks) = answering(&case, &dirs[3], Some("ext4"));
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "the last ask refuses ahead of the sink's check"
+        );
+        assert_eq!(
+            asks,
+            leased(&case, &dirs),
+            "four asks ahead of the sink's check"
+        );
+        fs::set_permissions(&sink, Permissions::from_mode(0o600)).expect("a mode");
+        let main = dirs[1].join(tod_store_sqlite::FILE_NAME);
+        let away = case.dir().join("records-main");
+        fs::rename(&main, &away).expect("the records main file moves away");
+        let (refused, asks) = answering(&case, &dirs[3], Some("ext4"));
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "the last ask refuses ahead of the check of a records main file that is absent"
+        );
+        assert_eq!(
+            asks,
+            leased(&case, &dirs),
+            "four asks ahead of the records main file's check"
+        );
+        let (refused, asks) = set_up_asked(&case);
+        assert_eq!(
+            refused.err(),
+            Some(Reason::Stores),
+            "the control: the records main file's own refusal"
+        );
+        assert_eq!(asks, leased(&case, &dirs), "the control asks four times");
+        fs::rename(&away, &main).expect("the records main file moves back");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+}
+
+mod the_compartment_files_at_the_reopen {
+    use super::*;
+
+    fn file_of(case: &Case, scope: ScopeId) -> PathBuf {
+        let name = format!("{scope}.db");
+        case.data().join("blobs").join(name)
+    }
+
+    fn refused_ahead_of_every_open(case: &Case, row: &str) {
+        let data = case.data();
+        let adapters = ["records", "spool", "blobs/LAYOUT", "sink.jsonl"];
+        let watched = adapters.map(|part| data.join(part));
+        let (refused, used) = uses(case, &watched, || set_up(case, &no_stops()).err());
+        assert_eq!(refused, Some(Reason::Stores), "{row}");
+        assert_eq!(used, Vec::new(), "{row}: no adapter opens");
+    }
+
+    #[test]
+    fn a_link_or_a_directory_at_a_compartments_name_is_refused_ahead_of_every_open() {
+        let case = Case::new("setup-compartments");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let registered = file_of(&case, case.scope());
+        let found = fs::symlink_metadata(&registered).expect("the registered compartment's file");
+        assert!(found.is_file(), "a regular file");
+        let away = case.dir().join("away.db");
+        fs::rename(&registered, &away).expect("the file moves");
+        symlink(&away, &registered).expect("a link at the compartment's name");
+        refused_ahead_of_every_open(&case, "a link to a regular file");
+        let index = sv_05_setup_acts_by_what_it_finds::spool_index(&case);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&index)
+            .expect("a directory at the spool's index");
+        let blobs = [case.data().join("blobs")];
+        let (refused, used) = uses(&case, &blobs, || set_up(&case, &no_stops()).err());
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "an index of another kind beside the link"
+        );
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the spool's checks stand ahead of the listing"
+        );
+        fs::remove_dir(&index).expect("the index's directory is removed");
+        let main = case.data().join("spool").join(tod_intake_spool::FILE_NAME);
+        fs::set_permissions(&main, Permissions::from_mode(0o400)).expect("a mode");
+        let (refused, used) = uses(&case, &blobs, || set_up(&case, &no_stops()).err());
+        assert_eq!(
+            refused,
+            Some(Reason::Spool),
+            "a spool main file without its owner's write bit beside the link"
+        );
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the check of the spool's main file stands ahead of the listing"
+        );
+        fs::set_permissions(&main, Permissions::from_mode(0o600)).expect("a mode");
+        refused_ahead_of_every_open(&case, "the control: the link alone behind the spool's rows");
+        fs::remove_file(&registered).expect("the link is removed");
+        fs::rename(&away, &registered).expect("the file moves back");
+        let scope = ScopeId::mint(Timestamp::from_millis(IDS), 9).expect("an id");
+        let second = file_of(&case, scope);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&second)
+            .expect("a directory at a second compartment's name");
+        refused_ahead_of_every_open(&case, "a directory");
+        fs::remove_dir(&second).expect("the directory is removed");
+        sv_05_setup_acts_by_what_it_finds::make_pipe(&second);
+        refused_ahead_of_every_open(&case, "a named pipe");
+        fs::remove_file(&second).expect("the named pipe is removed");
+        drop(set_up(&case, &no_stops()).expect("the untouched root opens"));
+        let private = case.data().join("blobs").join(".new-1-0.db");
+        fs::hard_link(&registered, &private).expect("a builder's private name");
+        let named = (identity(&registered), identity(&private));
+        assert_eq!(named.0, named.1, "one file under two names");
+        let opened = set_up(&case, &no_stops()).expect("a second name is not read");
+        let compartment = CompartmentId::of(case.scope());
+        let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
+        assert_eq!(
+            empty.ok().flatten(),
+            Some(Vec::new()),
+            "the compartment reads"
+        );
+        drop(opened);
+        assert_eq!(
+            (identity(&registered), identity(&private)),
+            named,
+            "both names stay"
+        );
+        fs::remove_file(&private).expect("the private name is removed");
+        case.finish(&[], &[]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod the_set_ups_syncs {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Synced((u64, u64), Vec<PathBuf>),
+        Asked(PathBuf),
+        Stop(&'static str),
+    }
+
+    thread_local! {
+        static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
+        static DATA: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+    }
+
+    fn logged(file: &fs::File) -> std::io::Result<()> {
+        let found = file.metadata()?;
+        let held = DATA.with_borrow(|data| watch::descriptors_under(data));
+        let seen = Seen::Synced((found.dev(), found.ino()), held);
+        SEEN.with_borrow_mut(|log| log.push(seen));
+        file.sync_all()
+    }
+
+    fn asked(dir: &Path) -> Option<String> {
+        SEEN.with_borrow_mut(|log| log.push(Seen::Asked(dir.to_path_buf())));
+        Some(XFS.to_owned())
+    }
+
+    const fn named(stop: Stop<'_>) -> &'static str {
+        match stop {
+            Stop::Staging(_) => "staging",
+            Stop::Sink => "sink",
+            Stop::Stores => "stores",
+            Stop::Spool => "spool",
+            Stop::BlobPut => "blob put",
+            Stop::Registered => "registered",
+            Stop::Dropped(_) => "dropped",
+            Stop::Renamed => "renamed",
+            _ => "another",
+        }
+    }
+
+    fn logged_set_up(case: &Case) -> (Opened, Vec<Seen>) {
+        DATA.set(case.data());
+        SEEN.with_borrow_mut(Vec::clear);
+        let stops: Stops =
+            Arc::new(|stop| SEEN.with_borrow_mut(|log| log.push(Seen::Stop(named(stop)))));
+        let fns = HostFns {
+            sync: logged,
+            file_system: asked,
+            ..fns()
+        };
+        let opened = set_up_with(case, START, fns, &stops).expect("the set-up builds or opens");
+        (opened, SEEN.take())
+    }
+
+    #[test]
+    fn a_first_start_syncs_the_sink_and_the_staging_directory_ahead_of_the_rename_and_var_tod_behind_it()
+     {
+        let case = Case::new("setup-syncs");
+        let (opened, seen) = logged_set_up(&case);
+        let data = case.data();
+        let stop = Seen::Stop;
+        let asks = the_file_system_at_the_set_up::dirs(&case).map(Seen::Asked);
+        let expected = [
+            Seen::Asked(case.tod()),
+            stop("staging"),
+            Seen::Synced(identity(&data.join("sink.jsonl")), Vec::new()),
+            Seen::Synced(identity(&data), Vec::new()),
+            stop("sink"),
+            stop("stores"),
+            stop("spool"),
+            stop("blob put"),
+            stop("registered"),
+            stop("dropped"),
+            stop("renamed"),
+            Seen::Synced(identity(&case.tod()), vec![data.clone()]),
+        ];
+        assert_eq!(seen, [&expected[..], &asks[..]].concat());
+        assert!(
+            watch::descriptors_under(&data)
+                .iter()
+                .any(|held| *held != data),
+            "the control: the opened parts hold descriptors under data"
+        );
+        drop(opened);
+        let (opened, seen) = logged_set_up(&case);
+        let synced = [Seen::Synced(identity(&case.tod()), vec![data.clone()])];
+        assert_eq!(seen, [&synced[..], &asks[..]].concat(), "a later start");
+        drop(opened);
+        case.finish(&[], &[]);
+    }
+
+    type Handed = ((u64, u64), u32);
+
+    thread_local! {
+        static HANDED: RefCell<Vec<Handed>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn handed(file: &fs::File) -> std::io::Result<()> {
+        let found = file.metadata()?;
+        let handed = ((found.dev(), found.ino()), found.mode() & 0o7777);
+        HANDED.with_borrow_mut(|log| log.push(handed));
+        file.sync_all()
+    }
+
+    const MASKED: &str = "serve-parts-sync-mode-child";
+
+    #[test]
+    fn under_a_mask_that_takes_a_bit_from_the_owner_the_sink_is_synced_at_its_final_mode() {
+        const CASE: &str = "the_set_ups_syncs::under_a_mask_that_takes_a_bit_from_the_owner_the_sink_is_synced_at_its_final_mode";
+        if std::env::args().any(|arg| arg == MASKED) {
+            let case = Case::new("setup-sync-mode");
+            let fns = HostFns {
+                sync: handed,
+                ..fns()
+            };
+            drop(set_up_with(&case, START, fns, &no_stops()).expect("the set-up builds"));
+            let data = case.data();
+            let synced = [data.join("sink.jsonl"), data, case.tod()].map(|path| identity(&path));
+            let (at, modes): (Vec<_>, Vec<_>) = HANDED.take().into_iter().unzip();
+            assert_eq!(at, synced, "the sink, the staging directory and var/tod");
+            let modes = modes.iter().map(|mode| format!("{mode:o}"));
+            println!("{MASKED} {}", modes.collect::<Vec<_>>().join(" "));
+            case.finish(&[], &[]);
+            return;
+        }
+        for mask in [0o277, 0o477] {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "umask \"$1\" && shift && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .arg(format!("{mask:04o}"))
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", MASKED])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{mask:o}: {out} {err}");
+            let line = format!("{MASKED} 600 700 700\n");
+            assert!(out.contains(&line), "{mask:o}: {out}");
+        }
     }
 }

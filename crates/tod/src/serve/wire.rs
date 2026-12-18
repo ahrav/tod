@@ -29,6 +29,7 @@ use super::{
     Stops, Tls,
     args::Args,
     health::{HealthFile, Reason, Status},
+    host::HostFns,
     layout::{Layout, SPOOL},
     setup,
 };
@@ -95,6 +96,7 @@ pub fn wire(
     store_clock: &HostClock,
     stops: &Stops,
     tls: Tls,
+    fns: HostFns,
 ) -> Option<Wired> {
     let root = if root.as_os_str().is_empty() {
         Path::new(".")
@@ -117,7 +119,7 @@ pub fn wire(
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
-    let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
+    let started = open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy)| {
         let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
             .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
             .map_err(|_| Reason::Listener)?;
@@ -147,10 +149,11 @@ fn open(
     store_clock: &HostClock,
     clock: &Arc<OsClock>,
     stops: &Stops,
+    fns: HostFns,
 ) -> Result<(Opened, Arc<OsEntropy>), Reason> {
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops)?;
+    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
     let producer_directory =
         std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
     producer_directory

@@ -682,14 +682,14 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     fn leftovers(case: &Case, count: usize) -> Vec<(String, u64)> {
         let tod = case.layout().tod().to_path_buf();
-        std::fs::create_dir_all(&tod).expect("var/tod is made");
+        support::private_dirs(&tod);
         for at in 0..count {
             std::fs::create_dir(tod.join(format!("setup-cut-{at}"))).expect("a leftover");
         }
         support::listing(&tod)
     }
 
-    fn names(listing: &[(String, u64)]) -> Vec<&str> {
+    pub(super) fn names(listing: &[(String, u64)]) -> Vec<&str> {
         listing.iter().map(|(name, _)| name.as_str()).collect()
     }
 
@@ -1240,6 +1240,7 @@ mod sv_16_the_peer_asks_twice {
             store_clock: _,
             wait: _,
             stops: _,
+            fns: _,
         } = support::host(
             &StoreClock::at(START),
             support::done_at_first_wait(),
@@ -1938,6 +1939,34 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         BlobsAtWait,
         BlobsAtDone,
         Intake(Arc<AtomicUsize>),
+        Spool,
+        SpoolAtWait,
+        SpoolAtDone,
+    }
+
+    /// When `spool.last` meets a delivery with no source row, it returns an error and leaves the spool handle dead.
+    fn killed(layout: &tod::serve::layout::Layout, spool: &tod_intake_spool::IntakeSpool) {
+        let file = layout
+            .data()
+            .join(tod::serve::layout::SPOOL)
+            .join(tod_intake_spool::FILE_NAME);
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection =
+            Connection::open_with_flags(file, flags).expect("a connection of the case");
+        connection
+            .execute(
+                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+                 VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+                [support::source().as_str().as_bytes()],
+            )
+            .expect("a delivery with no source row");
+        drop(connection);
+        assert!(
+            spool.last(&support::source()).is_err(),
+            "the read meets the damage"
+        );
+        assert!(spool.is_dead(), "the damage leaves the handle dead");
     }
 
     fn quarantine(store: &SqliteStore, armed: &AtomicBool) {
@@ -2013,6 +2042,9 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         if let (Plant::Blobs, Some(fault)) = (&plant, &blob_fault) {
             fault();
         }
+        if matches!(plant, Plant::Spool) {
+            killed(&layout, &opened.spool);
+        }
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         if let Plant::Intake(reads) = &plant {
             ports.intake = Arc::new(Down(Arc::clone(reads)));
@@ -2034,14 +2066,20 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             matches!(plant, Plant::BlobsAtWait),
             matches!(plant, Plant::BlobsAtDone),
         );
+        let spool_at_done = matches!(plant, Plant::SpoolAtDone);
+        let dying = matches!(plant, Plant::SpoolAtWait | Plant::SpoolAtDone)
+            .then(|| (layout.clone(), opened.spool.clone()));
         let wait = Box::new(move |_| {
             if at_wait || at_done {
                 quarantine(&store, &armed);
             }
+            if let Some((layout, spool)) = &dying {
+                killed(layout, spool);
+            }
             if blobs_at_wait || blobs_at_done {
                 blob_fault.as_ref().expect("the blob plant")();
             }
-            let done = at_done || blobs_at_done;
+            let done = at_done || blobs_at_done || spool_at_done;
             if counted.fetch_add(1, Ordering::SeqCst) < 3 && !done {
                 Woke::Again
             } else {
@@ -2142,6 +2180,42 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn a_dead_spool_handle_ends_the_loop_unhealthy_with_stores_behind_its_first_step() {
+        let case = Case::new("serve-fault-spool");
+        assert_eq!(looped(&case, Plant::Spool), (1, 0, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_spool_handle_that_dies_inside_the_wait_ends_the_loop_before_another_step() {
+        let case = Case::new("serve-fault-spool-at-wait");
+        assert_eq!(looped(&case, Plant::SpoolAtWait), (1, 1, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_spool_handle_that_dies_inside_a_wait_that_answers_done_ends_the_loop_unhealthy() {
+        let case = Case::new("serve-fault-spool-at-done");
+        assert_eq!(looped(&case, Plant::SpoolAtDone), (1, 1, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
     fn an_unavailable_intake_keeps_the_loop_stepping() {
         let case = Case::new("serve-fault-intake");
         let reads = Arc::new(AtomicUsize::new(0));
@@ -2165,6 +2239,134 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         assert_eq!(support::events(&records).len(), 0);
         drop(records);
         case.finish();
+    }
+
+    enum Held {
+        WriteLock,
+        Snapshot,
+    }
+
+    const FRAMES_PAST_THE_LOG_BOUND: u64 = 1 << 28;
+
+    fn refused_at_the_first_step(name: &str, held: &Held) {
+        let case = Case::new(name);
+        let clock = StoreClock::at(START);
+        let Wired {
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            listener: _,
+            lock: _lock,
+        } = support::wired(&case, &clock);
+        let settled = Status::Unhealthy(tod::serve::health::Reason::Gate);
+        health.write(settled).expect("the settled line");
+        let line = support::inode(layout.health());
+        let dir = layout.data().join(tod::serve::layout::SPOOL);
+        let file = dir.join(tod_intake_spool::FILE_NAME);
+        let source = support::source();
+        let producer = tod_intake_spool::IntakeSpool::open(&dir).expect("a producer's handle");
+        let producer = Arc::new(producer);
+        let before = producer.acked(&source).expect("acked");
+        let first = producer.append(&source, &support::arrival("a"));
+        let first = first.expect("the append returns");
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let other = Connection::open_with_flags(&file, flags).expect("a connection of the case");
+        match held {
+            Held::WriteLock => other
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("the write lock"),
+            Held::Snapshot => {
+                other.execute_batch("BEGIN").expect("a read transaction");
+                let rows = other.query_row("SELECT count(*) FROM delivery", [], |row| row.get(0));
+                assert_eq!(rows, Ok(1_i64), "the snapshot holds the delivery");
+                let page = other.query_row("PRAGMA page_size", [], |row| row.get::<_, u32>(0));
+                let page = u64::from(page.expect("the page size"));
+                let log = dir.join(format!("{}-wal", tod_intake_spool::FILE_NAME));
+                let found = std::fs::symlink_metadata(&log).expect("the spool's log stands");
+                assert!(found.is_file(), "the spool's log is a regular file");
+                let log = std::fs::OpenOptions::new().write(true).open(log);
+                let length = 32 + FRAMES_PAST_THE_LOG_BOUND * (page + 24);
+                log.expect("the spool's log opens")
+                    .set_len(length)
+                    .expect("the log's length with no byte written");
+            }
+        }
+        let other = Arc::new(Mutex::new(Some(other)));
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (records, spool) = (opened.records.clone(), opened.spool.clone());
+        let (noted, feed) = (Arc::clone(&seen), Arc::clone(&producer));
+        let (at, named) = (layout.clone(), source.clone());
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let stored = support::events(&*records).len();
+                let acked = feed.acked(&named).expect("acked");
+                let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+                noted.push((stored, acked));
+                if noted.len() == 1 {
+                    assert!(!spool.is_dead(), "the answer leaves the handle alive");
+                    assert_eq!(support::status(&at), support::gate(), "the line");
+                    let held = other.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let held = held.expect("the second connection");
+                    held.execute_batch("ROLLBACK").expect("the release");
+                    drop(held);
+                    let next = feed.append(&named, &support::arrival("b"));
+                    next.expect("the append behind the release");
+                }
+            }
+        });
+        let wait = Box::new(|_| Woke::Done);
+        let (wait, stops) = support::guarded(wait, stops);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health);
+        let last = producer.last(&source).expect("last");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(status, 0, "the loop goes on to its wait: {seen:?}");
+        assert!(
+            before < first && first < last,
+            "{before:?} {first:?} {last:?}"
+        );
+        assert_eq!(
+            (seen.first(), seen.last()),
+            (Some(&(1, before)), Some(&(2, last))),
+            "the held step stores its arrival unacknowledged, and the loop ends behind both"
+        );
+        assert!(
+            seen.iter()
+                .all(|step| *step == (1, before) || *step == (2, last)),
+            "the acknowledgement moves in the step that takes the next arrival in: {seen:?}"
+        );
+        assert_eq!(support::status(&layout), support::gate());
+        assert_eq!(
+            support::inode(layout.health()),
+            line,
+            "the health file keeps its line"
+        );
+        drop((health, opened, faults, producer, stops));
+        let fresh = tod_intake_spool::IntakeSpool::open(&dir).expect("a fresh handle");
+        assert_eq!(
+            (fresh.acked(&source), fresh.last(&source)),
+            (Ok(last), Ok(last)),
+            "the spool stands acknowledged through its last position"
+        );
+        drop(fresh);
+        support::delivered(&layout, &clock, &["a", "b"]);
+        case.finish();
+    }
+
+    #[test]
+    fn a_live_spool_that_answers_busy_at_a_step_keeps_the_loop_stepping() {
+        refused_at_the_first_step("serve-busy-spool", &Held::WriteLock);
+    }
+
+    #[test]
+    fn a_live_spool_that_answers_full_at_a_step_keeps_the_loop_stepping() {
+        refused_at_the_first_step("serve-full-spool", &Held::Snapshot);
     }
 
     #[test]
@@ -2429,7 +2631,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     fn over_a_stale_temporary_file_the_start_settles() {
         let case = Case::new("serve-health-stale");
         let tod = case.layout().tod().to_path_buf();
-        std::fs::create_dir_all(&tod).expect("var/tod");
+        support::private_dirs(&tod);
         std::fs::write(tod.join(HEALTH_NEW), "a stale line\nand another\n").expect("a stale file");
         let open = std::fs::Permissions::from_mode(0o644);
         std::fs::set_permissions(tod.join(HEALTH_NEW), open).expect("a wider mode");
@@ -5331,5 +5533,219 @@ mod cq_17_a_root_has_one_owning_process {
                     .any(|(path, mask, _)| parts.contains(path) && mask & closes != 0),
             "the sink and the stores close, then the lease, then the service's lock: {events:?}"
         );
+    }
+}
+
+mod the_state_directories_at_the_entry {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &Path) -> u32 {
+        let found = std::fs::symlink_metadata(path).expect("the directory reads");
+        found.permissions().mode() & 0o7777
+    }
+
+    fn set(dir: &Path, mode: u32) {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("a mode");
+    }
+
+    #[test]
+    fn a_var_or_var_tod_with_a_bit_for_a_group_or_others_ends_the_start_with_nothing_written() {
+        for (at, opened) in [("var", 0o750), ("var/tod", 0o705)] {
+            let case = Case::new("serve-state-dirs");
+            let dir = case.root().join(at);
+            support::private_dirs(&dir);
+            set(&dir, opened);
+            let (stops, written) = support::written();
+            let clock = StoreClock::at(START);
+            let host = support::host(&clock, support::done_at_first_wait(), stops);
+            assert_eq!(
+                tod::serve::entry(support::line(), case.root(), host, support::tls()),
+                1,
+                "{at}"
+            );
+            assert_eq!(
+                support::words_of(&written),
+                Vec::<&str>::new(),
+                "{at}: no write"
+            );
+            assert!(!case.layout().health().exists(), "{at}: no health file");
+            assert_eq!(mode(&dir), opened, "{at}: the mode stands");
+            assert_eq!(
+                support::listing(&dir),
+                Vec::new(),
+                "{at}: nothing is made in it"
+            );
+            set(&dir, 0o700);
+            assert_eq!(start(&case), 0, "{at}: the control starts");
+            assert_eq!(support::status(&case.layout()), support::gate(), "{at}");
+            case.finish();
+        }
+    }
+}
+
+mod the_set_ups_syncs_at_the_entry {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+    use tod::serve::layout::{HEALTH, SINK, SPOOL};
+
+    type Identity = (u64, u64);
+
+    thread_local! {
+        static CALLS: RefCell<Vec<Identity>> = const { RefCell::new(Vec::new()) };
+        static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+        static ASKS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    fn asked(dir: &Path) -> Option<String> {
+        ASKS.with_borrow_mut(|asks| asks.push(dir.to_path_buf()));
+        Some(tod::serve::host::XFS.to_owned())
+    }
+
+    fn failing(file: &std::fs::File) -> std::io::Result<()> {
+        let found = file.metadata()?;
+        let calls = CALLS.with_borrow_mut(|calls| {
+            calls.push((found.dev(), found.ino()));
+            calls.len()
+        });
+        if calls == FAIL_AT.get() {
+            return Err(std::io::Error::other("a planted failed sync"));
+        }
+        file.sync_all()
+    }
+
+    fn start_failing(case: &Case, at: usize) -> (u8, Vec<Identity>) {
+        FAIL_AT.set(at);
+        CALLS.with_borrow_mut(Vec::clear);
+        ASKS.with_borrow_mut(Vec::clear);
+        let clock = StoreClock::at(START);
+        let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+        host.fns.sync = failing;
+        host.fns.file_system = asked;
+        let status = tod::serve::entry(support::line(), case.root(), host, support::tls());
+        (status, CALLS.take())
+    }
+
+    fn identity(path: &Path) -> Identity {
+        let found = std::fs::symlink_metadata(path).expect("the name reads");
+        (found.dev(), found.ino())
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let listing = support::listing(dir);
+        sv_05_setup_acts_by_what_it_finds::names(&listing)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn tree(dir: &Path) -> Vec<(PathBuf, Identity)> {
+        let mut tree = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(path) = pending.pop() {
+            let found = std::fs::symlink_metadata(&path).expect("the name reads");
+            if found.is_dir() {
+                for entry in std::fs::read_dir(&path).expect("a listing") {
+                    pending.push(entry.expect("an entry").path());
+                }
+            }
+            tree.push((path, (found.dev(), found.ino())));
+        }
+        tree.sort();
+        tree
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_sink_or_of_the_staging_directory_ends_the_start_with_sink() {
+        for at in [1, 2] {
+            let case = Case::new("serve-sync-sink");
+            let (status, calls) = start_failing(&case, at);
+            assert_eq!(status, 1, "sync {at}");
+            assert_eq!(
+                support::status(&case.layout()),
+                support::unhealthy("sink"),
+                "sync {at}"
+            );
+            let tod = case.layout().tod().to_path_buf();
+            let left = names(&tod);
+            let staging = left.iter().find(|name| name.starts_with("setup-"));
+            let staging = tod.join(staging.expect("one staging directory"));
+            assert_eq!(left.len(), 2, "{left:?}: the health file and one leftover");
+            assert!(left.contains(&HEALTH.to_owned()), "{left:?}");
+            assert_eq!(names(&staging), [SINK], "sync {at}: the sink's file alone");
+            let handed = [identity(&staging.join(SINK)), identity(&staging)];
+            assert_eq!(
+                calls,
+                handed[..at],
+                "sync {at}: the failed call is the last"
+            );
+            assert_eq!(start(&case), 0, "sync {at}: the next start");
+            assert_eq!(
+                support::status(&case.layout()),
+                support::gate(),
+                "sync {at}"
+            );
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn a_failed_sync_of_var_tod_ends_the_start_with_stores_and_leaves_data_as_it_stands() {
+        let case = Case::new("serve-sync-tod");
+        let layout = case.layout();
+        let (status, calls) = start_failing(&case, 3);
+        assert_eq!(status, 1, "a first start");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores"),
+            "a first start"
+        );
+        assert_eq!(
+            names(layout.data()),
+            ["blobs", "records", SINK, SPOOL],
+            "data stands whole"
+        );
+        let handed = [
+            layout.data().join(SINK),
+            layout.data().to_path_buf(),
+            layout.tod().to_path_buf(),
+        ];
+        assert_eq!(
+            calls,
+            handed.map(|path| identity(&path)),
+            "the failed call is the last"
+        );
+        let asked = ASKS.take();
+        assert_eq!(asked, [layout.tod()], "no ask behind the failed sync");
+        assert_eq!(start(&case), 0, "the next start");
+        assert_eq!(support::status(&layout), support::gate());
+        let before = tree(layout.data());
+        let (status, calls) = start_failing(&case, 1);
+        assert_eq!(status, 1, "a standing root");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores"),
+            "a standing root"
+        );
+        assert_eq!(
+            calls,
+            [identity(layout.tod())],
+            "the failed call is the last"
+        );
+        assert_eq!(
+            ASKS.take(),
+            Vec::<PathBuf>::new(),
+            "no ask on a standing root"
+        );
+        assert_eq!(
+            tree(layout.data()),
+            before,
+            "no name or inode under data changes"
+        );
+        assert_eq!(start(&case), 0, "the next start on the standing root");
+        assert_eq!(support::status(&layout), support::gate());
+        case.finish();
     }
 }

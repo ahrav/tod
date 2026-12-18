@@ -227,3 +227,8 @@ every landed entry keep their bytes.
   Both "every start syncs `var/tod` itself, which holds the entry `data`." and "Every start then syncs `var/tod` and
   opens `data`." apply to starts that reach `setup::open` with the data lease. That function syncs `var/tod` before
   it checks and opens the stores. A start refused at either lock returns before that sync.
+- `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`, "then on a root with no `data` the file
+  system of `var/tod`": behind `Layout::make` the set-up reads the kind of `data`, so a directory takes the lease
+  there and a missing name goes on to the file system of `var/tod`. The sync of `var/tod` "ahead of every check
+  and every open of the data directory on every start" stands behind one open of that directory, the lease's, which
+  `set_up` takes on `data` or `build` on its staging directory, and ahead of every other.

@@ -7,15 +7,18 @@ file that the ticket's diff touches, each mutant judged by the tests of the pack
 pull request's text. This entry records the cases the runs added, the mutant this ticket reads as equivalent, the
 two passes of a run, one mutant that reads caught or timed out, and what the tool generates no mutant for.
 
-**The cases the runs added.** Both stand in `sv_05_setup_acts_by_what_it_finds` of
-`crates/tod/tests/serve_parts.rs`, and each fails under its mutants.
+**The cases the runs added.** The runs added two cases to `sv_05_setup_acts_by_what_it_finds` of
+`crates/tod/tests/serve_parts.rs`, and each failed under its mutants. The merge of the default branch at `9eeb3c66`
+removes the first, and the second stands.
 
-- `a_var_or_var_tod_with_every_owner_bit_keeps_its_mode`. In `make_owned_dir` of `stores.rs`, a line this ticket
-  leaves as it was, `found.mode() & 0o700` read with `|` or with `^` in the place of `&` sends every standing
-  directory through the restore of mode 0700, since a directory's mode holds the bits of its kind. The case
-  builds under a `var` at mode 0755 and under a `var/tod` at mode 0750 and reads each mode back, as "The layout
-  under var/tod and a set-up that one rename completes" states for a directory with every owner bit.
-  `Layout::make` runs ahead of the service's lock on every start, so the case stands with this ticket.
+- `a_var_or_var_tod_with_every_owner_bit_keeps_its_mode`, removed by that merge. In `make_owned_dir` of
+  `stores.rs`, a line this ticket leaves as it was, `found.mode() & 0o700` read with `|` or with `^` in the place
+  of `&` sends every standing directory through the restore of mode 0700, since a directory's mode holds the bits
+  of its kind. The case built under a `var` at mode 0755 and under a `var/tod` at mode 0750 and read each mode
+  back. `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md` refuses both modes, and on that
+  base `make_owned_dir` refuses every bit of `0o077` ahead of that line and `restore_private` returns a directory
+  whose mode reads `0o700` as it stands, so the two mutants leave every mode as it was. This entry reads them as
+  equivalent on that base, from the code, with no run behind the reading.
 - `a_data_whose_path_the_system_refuses_answers_stores_and_draws_no_staging_name`. In `set_up`, the guard
   `error.kind() == io::ErrorKind::NotFound` read as `true` starts a build wherever the read of the kind of `data`
   fails. The case nests directories under its own until `var/tod` of the root is 4,095 bytes long, so the system
