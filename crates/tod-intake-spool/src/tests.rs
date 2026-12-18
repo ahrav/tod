@@ -11316,6 +11316,13 @@ fn dropped_ahead_of_the_read(long_fixture: bool, drop_pages: bool, peer: bool, l
     let mut case = case("dropped-pages");
     let (dir, saved) = two_commits(&mut case, false);
     let saved = if long_fixture { long(&dir) } else { saved };
+    if long_fixture {
+        let third = 32 + 2 * 254 * 4_120..32 + 3 * 254 * 4_120;
+        assert!(
+            third.contains(&saved),
+            "{leg}: the copy ends inside the third piece"
+        );
+    }
     let before = files(&dir);
     let copy = if drop_pages {
         device(&before.1, saved)
@@ -11327,14 +11334,14 @@ fn dropped_ahead_of_the_read(long_fixture: bool, drop_pages: bool, peer: bool, l
     let mut stop = stopped(&dir, peer, at_begin(move || overwrite(&log, &written)));
     let calls = positioned();
     let mut named = deliveries(long_fixture);
+    if long_fixture {
+        assert_eq!(
+            calls,
+            pieces(4_096, 786),
+            "{leg}: the header's read and write, then one read and one write of each piece of whole frames"
+        );
+    }
     if !drop_pages {
-        if long_fixture {
-            assert_eq!(
-                calls,
-                pieces(4_096, 786),
-                "{leg}: the header's read and write, then one read and one write of each piece of whole frames"
-            );
-        }
         let peer = stop.peer.take();
         drop((passed(stop, &dir, &before.1, &named, leg), peer));
         case.remove();
@@ -11347,8 +11354,16 @@ fn dropped_ahead_of_the_read(long_fixture: bool, drop_pages: bool, peer: bool, l
             step: super::CHECK,
             code: 5,
         };
+        let next = IntakeSpool::enter_then(
+            &dir,
+            connect,
+            |at: &Path| File::open(at),
+            &File::sync_all,
+            std::time::Instant::now,
+            |_, _| false,
+        );
         assert_eq!(
-            IntakeSpool::open(&dir).map(drop),
+            next.map(drop),
             Err(busy),
             "{leg}: while the peer stands the next open stops at its check"
         );
