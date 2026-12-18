@@ -1163,6 +1163,17 @@ fn waits_of(data: &Path, task: &str) -> (Option<TaskState>, usize, usize) {
     (state.map(|held| held.state), open, cancelled)
 }
 
+/// The count of the waits of `task` that read `TimedOut`.
+fn timed_out_waits(data: &Path, task: &str) -> usize {
+    let opened = stores::open_on(data, tod::load::host_clock()).expect("the stores open");
+    let waits = support::rows(&opened.records, RecordKind::Wait);
+    let timed_out = |row: &&Record| match row {
+        Record::Wait(wait) => wait.task.to_string() == task && wait.state == WaitState::TimedOut,
+        _ => false,
+    };
+    waits.iter().filter(timed_out).count()
+}
+
 /// A task that waits holds its waits, and `tod cancel` commits the task's cancel and then the cancel of its
 /// waits. Each round ends the command on one waiting task. A round that finds the task `Cancelled` with an open
 /// wait starts and stops the service over it, says the command again and requires every wait cancelled.
@@ -1244,7 +1255,12 @@ fn tod_cancel_ended_by_a_signal_on_a_task_that_waits_is_finished_by_the_command_
         run.stop(0);
         for task in &kept {
             let found = waits_of(&run.data, task);
-            println!("kept: case=ended-parked task_and_open_and_cancelled_waits={found:?}");
+            let timed_out = timed_out_waits(&run.data, task);
+            println!(
+                "kept: case=ended-parked task_and_open_and_cancelled_waits={found:?} \
+                 timed_out_waits={timed_out}"
+            );
+            assert_eq!(timed_out, waits, "a kept part's waits");
             assert_eq!(found, (Some(TaskState::Cancelled), 0, 0), "a kept part");
         }
         let root = root_rows(&run.data);
