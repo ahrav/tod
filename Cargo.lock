@@ -711,6 +711,7 @@ name = "tod-syncfault"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rcgen",
  "rusqlite",
  "tod",
  "tod-blob-fs",

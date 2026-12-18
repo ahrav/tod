@@ -994,3 +994,216 @@ fn no_pause_stands_where_the_device_holds_the_first_frame_of_a_pause_that_a_kill
     reads_every_put(&sum);
     assert!(said.contains(" paused=no "), "tod status: {said}");
 }
+
+/// What the root holds behind the starts of `behind_a_service_whose_commit_failed`.
+struct Root {
+    /// The later start opened the stores, or the start behind it did.
+    opened: bool,
+    /// `tod status` ended with status 0.
+    answered: bool,
+    said: String,
+    /// The lines of the harness's dump that hold an error or a failed integrity check.
+    damage: Vec<String>,
+}
+
+fn held(notes: &Path, word: &str) -> usize {
+    let text = fs::read_to_string(notes).unwrap_or_default();
+    text.lines().filter(|line| line.contains(word)).count()
+}
+
+/// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
+/// in 12 deliveries and a kill ends it, so the holder's own open empties a log. The holder takes in 2 and
+/// stands in a wait of its loop. The library ends `tod pause` behind the first frame of its commit. The
+/// holder's next step commits its cursor, and the sync of that commit fails with its pages left clean.
+/// With `killed` the holder's process ends inside the failed call; otherwise its loop returns and its
+/// handles close. A later start stops behind its connection's recovery, and with `evict` the logs' pages
+/// leave there.
+fn behind_a_service_whose_commit_failed(killed: bool, evict: bool) -> Root {
+    let case = Case::new();
+    let world = case.dir.join("world");
+    let data = world.join("var/tod/data");
+    let wal = data.join("records/store.db-wal");
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]);
+    let made = made.expect("a key and its certificate");
+    let (key, chain) = (case.dir.join("key.pem"), case.dir.join("chain.pem"));
+    fs::write(&key, made.signing_key.serialize_pem()).expect("write the key");
+    fs::write(&chain, made.cert.pem()).expect("write the certificate");
+    let notes = |label: &str| case.dir.join(format!("notes-{label}"));
+    let serve = |label: &str| {
+        let mut command = case.under_the_library();
+        command.arg("serve").arg(&world).arg(&key).arg(&chain);
+        command
+            .arg(case.dir.join(format!("stop-{label}")))
+            .arg(notes(label))
+            .arg("fixed")
+            .env("SYNCFAULT_STEP", case.dir.join(format!("step-{label}")))
+            .stdout(std::process::Stdio::null());
+        command
+    };
+    let until = |what: &str, met: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !met() {
+            assert!(began.elapsed() < Duration::from_secs(120), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let feed = |ids: &[String]| {
+        let mut command = case.under_the_library();
+        command.arg("feed").arg(&world).args(ids);
+        command.env("SYNCFAULT_STEP", case.dir.join("step-feed"));
+        output(&mut command);
+    };
+    let ids = |prefix: &str, count: usize| -> Vec<String> {
+        (1..=count).map(|at| format!("{prefix}{at}")).collect()
+    };
+    let stand = |label: &str| {
+        fs::write(notes(label).with_extension("hold"), "").expect("hold the loop");
+        wait_for(
+            &notes(label).with_extension("held"),
+            "the loop stands in a wait",
+        );
+    };
+    let started = "Written(Unhealthy(Gate))";
+
+    let mut first = serve("first").spawn().expect("start the first service");
+    until("the first start opens", &|| {
+        held(&notes("first"), started) == 1
+    });
+    feed(&ids("a", 12));
+    until("the first start runs 12 tasks", &|| {
+        held(&notes("first"), "Ended(Finished)") == 12
+    });
+    stand("first");
+    first.kill().expect("end the first start");
+    first.wait().expect("wait for the first start");
+
+    fs::write(case.dir.join("step-holder"), "ahead").expect("write the holder's step");
+    let mut holder = serve("holder");
+    holder
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL_FILE", "store.db-wal");
+    if killed {
+        holder.env("SYNCFAULT_EXIT", "crash");
+    }
+    let mut holder = holder.spawn().expect("start the holder");
+    until("the holder opens", &|| held(&notes("holder"), started) == 1);
+    feed(&ids("b", 2));
+    until("the holder runs 2 tasks", &|| {
+        held(&notes("holder"), "Ended(Finished)") == 2
+    });
+    stand("holder");
+
+    let mut pause = Command::new(TOD);
+    pause.arg("pause").arg(&data);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("SYNCFAULT_") {
+            pause.env_remove(name);
+        }
+    }
+    let ended = pause
+        .env("LD_PRELOAD", library())
+        .env("SYNCFAULT_SHADOW", case.dir.join("shadow"))
+        .env("SYNCFAULT_STEP", case.dir.join("step-of-the-command"))
+        .env("SYNCFAULT_KERNEL", "skip")
+        .env("SYNCFAULT_NAMES", "journal")
+        .env("SYNCFAULT_DATA", "drop")
+        .env("SYNCFAULT_FAIL", "0")
+        .env("SYNCFAULT_CUT_LOG_WRITES", "2")
+        .env("SYNCFAULT_CUT_LOG", "store.db-wal")
+        .status()
+        .expect("start the command");
+    assert!(ended.success(), "the command ends at its cut");
+    let (left, left_chain, last_commit) = ends(&wal);
+    assert!(
+        left == 1 && left_chain == 1 && last_commit == 0,
+        "the log holds the command's first frame and no commit mark: {left}, {left_chain}, {last_commit}"
+    );
+
+    fs::write(case.dir.join("step-holder"), "behind").expect("write the holder's step");
+    fs::remove_file(notes("holder").with_extension("hold")).expect("release the holder");
+    let ended = holder.wait().expect("wait for the holder");
+    if killed {
+        assert!(wal.exists(), "the holder's process ended and its log stays");
+        let (cached, _, commit) = ends(&wal);
+        assert!(
+            cached == 2 && commit == 2,
+            "the page cache holds the holder's commit of two frames: {cached}, {commit}"
+        );
+    } else {
+        assert_eq!(ended.code(), Some(1), "the holder's loop returns 1");
+        assert!(!wal.exists(), "the holder's close removed the log");
+    }
+
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+    let mut start = serve("later").spawn().expect("start the later service");
+    stand_behind_recovery(&shadow, "store.db", 1);
+    if evict {
+        case.restore_the_logs_from_the_synced_image();
+    }
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    let mut opened = false;
+    for label in ["later", "further"] {
+        until("the start opens or ends", &|| {
+            held(&notes(label), started) == 1 || held(&notes(label), "end\t") == 1
+        });
+        opened = held(&notes(label), started) == 1;
+        if opened {
+            fs::write(case.dir.join(format!("stop-{label}")), "").expect("stop the start");
+        }
+        start.wait().expect("wait for the start");
+        if opened || label == "further" {
+            break;
+        }
+        start = serve("further").spawn().expect("start a further service");
+    }
+
+    let status = Command::new(TOD).arg("status").arg(&data).output();
+    let status = status.expect("start tod status");
+    let said = String::from_utf8_lossy(&status.stdout).into_owned();
+    let mut dump = Command::new(EXE);
+    let dump = dump
+        .arg("dump")
+        .arg(&data)
+        .output()
+        .expect("start the dump");
+    let dump = String::from_utf8_lossy(&dump.stdout).into_owned();
+    let damaged = |line: &&str| {
+        line.contains("\tERR") || (line.starts_with("integrity\t") && !line.ends_with("\tok"))
+    };
+    Root {
+        opened,
+        answered: status.status.success(),
+        said: said.lines().next().unwrap_or_default().to_owned(),
+        damage: dump.lines().filter(damaged).map(str::to_owned).collect(),
+    }
+}
+
+fn opens_whole_with_no_pause(root: &Root) {
+    assert!(root.opened, "no start of the service opened the stores");
+    assert!(root.answered, "tod status failed: {}", root.said);
+    assert!(
+        root.said.contains(" paused=no "),
+        "tod status: {}",
+        root.said
+    );
+    assert!(root.damage.is_empty(), "the root's dump: {:?}", root.damage);
+}
+
+#[test]
+fn the_service_opens_behind_its_return_on_a_failed_commit_beside_a_pause_that_a_kill_ended() {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(false, true));
+}
+
+#[test]
+fn the_service_opens_behind_a_kill_inside_its_failed_commit_beside_a_pause_that_a_kill_ended() {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(true, false));
+}
+
+#[test]
+#[ignore = "fails on main at 364b0c92: the first-use step copies the first frame of a command that a kill ended and a frame the device never held"]
+fn the_service_opens_where_the_device_holds_the_first_frame_of_a_pause_behind_a_kill_inside_its_failed_commit()
+ {
+    opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(true, true));
+}

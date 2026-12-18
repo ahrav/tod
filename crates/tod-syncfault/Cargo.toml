@@ -37,3 +37,7 @@ tod-destination-file = { path = "../tod-destination-file" }
 tod-intake-spool = { path = "../tod-intake-spool" }
 tod-kernel = { path = "../tod-kernel" }
 tod-store-sqlite = { path = "../tod-store-sqlite" }
+
+[dev-dependencies]
+# `tests/dropped_log_pages.rs` makes the key and the certificate that `tod-syncfault serve` hands to the listener.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

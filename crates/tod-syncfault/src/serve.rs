@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tod::serve::host::HostFns;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::Woke;
 use tod::serve::setup::source;
@@ -43,10 +43,22 @@ fn note(path: &Path, line: &str) {
 /// `serve` returns the status from `tod::serve::entry` as its `ExitCode`. Each step that is not idle adds
 /// a line to `NOTES`, each wait of the loop rewrites `NOTES.waits` with the count of waits, a wait stays
 /// while the file `NOTES.hold` exists and rewrites `NOTES.held` there, and a wait
-/// returns `Woke::Done` once the file `STOP` exists.
+/// returns `Woke::Done` once `STOP` exists. A trailing `fixed` argument makes `HostFns` report XFS as
+/// the file system and 0o022 as the mask.
 pub fn serve(args: &[&str]) -> ExitCode {
+    let (args, fns) = match args {
+        [rest @ .., "fixed"] => (
+            rest,
+            HostFns {
+                file_system: |_| Some(XFS.to_owned()),
+                umask: || Some(0o022),
+                sync: fs::File::sync_all,
+            },
+        ),
+        all => (all, HostFns::system()),
+    };
     let [root, key, chain, stop, notes] = args else {
-        eprintln!("usage: tod-syncfault serve ROOT KEY_PEM CHAIN_PEM STOP NOTES");
+        eprintln!("usage: tod-syncfault serve ROOT KEY_PEM CHAIN_PEM STOP NOTES [fixed]");
         return ExitCode::from(2);
     };
     let read = |path: &str| fs::read_to_string(path).expect("a PEM file");
@@ -82,7 +94,7 @@ pub fn serve(args: &[&str]) -> ExitCode {
         store_clock: Arc::new(tod_store_sqlite::system_clock),
         wait,
         stops,
-        fns: HostFns::system(),
+        fns,
     };
     let words: Vec<OsString> = LINE.iter().map(OsString::from).collect();
     let status = entry(words, &PathBuf::from(root), host, tls);
