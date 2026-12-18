@@ -308,7 +308,9 @@ impl Worker {
             for &(task, _) in &listed {
                 match self.kernel.claim(task) {
                     Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
-                    Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return (Phase::Seeking, PassKind::Idle);
+                    }
                     Err(KernelError::RestartBound) => {}
                     Err(_) => all_bound = false,
                 }
@@ -340,7 +342,9 @@ impl Worker {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
-                    Err(KernelError::Unavailable) => return Some((Phase::Seeking, PassKind::Idle)),
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return Some((Phase::Seeking, PassKind::Idle));
+                    }
                     Err(_) => at += 1,
                 },
                 None | Some(TaskState::Running | TaskState::Done | TaskState::Cancelled) => {

@@ -6442,5 +6442,70 @@ mod acceptance {
             assert_eq!(stepped(&mut fx, step), PassKind::Idle);
             assert_eq!(fx.store.reads(&key), reads, "the expired entry left");
         }
+
+        fn store_paused(fx: &Fixture, paused: bool) {
+            let at = fx.rig.observer().now().unwrap();
+            let held = fx.rig.kernel.store_scope_row().unwrap();
+            let mut store = held.map_or_else(|| Scope::store(at), |(scope, _)| scope);
+            store.paused_at = paused.then_some(at);
+            fx.rig.put(Record::Scope(store));
+        }
+
+        #[test]
+        fn seeking_pass_ends_at_the_first_paused_claim() {
+            let seed = tod_seed();
+            let mut stream = Stream::new(seed, "seeking_pass_ends_at_the_first_paused_claim");
+            let page = stream.between(4, 8);
+            let step = stream.between(50, 500);
+            let store = Key::Scope(ScopeId::STORE);
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            for n in 0..=page {
+                fx.task(&format!("listed-{n}"));
+            }
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(listed.len(), usize::try_from(page + 1).unwrap());
+            store_paused(&fx, true);
+            let (reads, read) = (fx.store.reads(&store), pages(&fx));
+            let did = stepped(&mut fx, step);
+            assert_eq!(did, PassKind::Idle, "a paused pass over a full page");
+            let claims = fx.store.reads(&store) - reads;
+            assert_eq!(claims, 1, "the paused pass ends at its first claim");
+            assert_eq!(pages(&fx), read + 1, "the paused pass reads one page");
+            for &task in &listed {
+                let state = fx.rig.task(task).0.state;
+                assert_eq!(state, TaskState::Pending, "a listed task under the pause");
+            }
+            store_paused(&fx, false);
+            let did = stepped(&mut fx, step);
+            assert_eq!(did, PassKind::Claimed, "the pass behind the resume");
+            let first = fx.rig.task(listed[0]).0.state;
+            assert_eq!(first, TaskState::Running, "the first task listed");
+
+            let (mut fx, kept, wait) = parked(seed, page, step);
+            arrive(&fx, "done", wait);
+            assert_eq!(fx.worker.take_in().settled, 1, "the caller's take-in");
+            assert_eq!(fx.rig.task(kept).0.state, TaskState::Pending);
+            let second = fx.task("second");
+            store_paused(&fx, true);
+            let (reads, read) = (fx.store.reads(&store), pages(&fx));
+            let did = stepped(&mut fx, step);
+            assert_eq!(did, PassKind::Idle, "a paused claim of the kept task");
+            assert!(fx.now() <= fx.expiry(kept), "under the kept lease");
+            let claims = fx.store.reads(&store) - reads;
+            assert_eq!(claims, 1, "the paused claim of the kept task ends the pass");
+            assert_eq!(pages(&fx), read, "the paused pass reads no page");
+            store_paused(&fx, false);
+            let did = stepped(&mut fx, step);
+            assert_eq!(did, PassKind::Claimed, "the pass behind the resume");
+            let state = fx.rig.task(kept).0.state;
+            assert_eq!(
+                state,
+                TaskState::Running,
+                "the kept task, ahead of the page"
+            );
+            let state = fx.rig.task(second).0.state;
+            assert_eq!(state, TaskState::Pending, "the second task");
+        }
     }
 }
