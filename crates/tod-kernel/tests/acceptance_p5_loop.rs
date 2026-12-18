@@ -6689,7 +6689,7 @@ mod acceptance {
                 .all(|(row, _)| row.state == TaskState::Pending);
             assert!(pending, "two kept tasks stand Pending: {before:?}");
             let taken = take_in_reads(&mut fx, &store_row);
-            let row_reads = fx.store.reads(&store_row);
+            let (row_reads, page_reads) = (fx.store.reads(&store_row), claimable_pages(&fx));
             let did = stepped(&mut fx, step);
             assert_eq!(did, PassKind::Idle, "a paused claim of two kept tasks");
             let live = parks.iter().all(|&(task, _)| fx.now() <= fx.expiry(task));
@@ -6698,6 +6698,11 @@ mod acceptance {
             assert_eq!(
                 claims, 1,
                 "the paused claim of the first kept task ends the walk"
+            );
+            assert_eq!(
+                claimable_pages(&fx),
+                page_reads,
+                "the paused pass over two kept tasks reads no page"
             );
             assert_eq!(rows(&fx), before, "both kept rows stand as they stood");
         }
