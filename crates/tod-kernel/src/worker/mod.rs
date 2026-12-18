@@ -402,8 +402,8 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        let wake = self.repeated(|| self.kernel.wake_context(lease.task))?;
-        let _ = self.kernel.settle_left_holds(lease, &wake.task);
+        let task = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
+        let _ = self.kernel.settle_left_holds(lease, &task);
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let jobs = self.kernel.jobs(lease.task)?;
