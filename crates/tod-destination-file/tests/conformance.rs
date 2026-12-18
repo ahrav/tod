@@ -929,23 +929,60 @@ mod hooked {
         scratch.finish();
     }
 
-    /// When `operation.id == gated`, the hook signals `inside` and blocks until the case sends on `release`.
-    fn gated(
-        path: &Path,
-        gated: OperationId,
-    ) -> (Arc<HookedDestination>, Receiver<()>, Sender<()>) {
-        let (entered, inside) = mpsc::channel();
+    /// What a gated write tells the case, in the order it happens: its closure runs, then its `deliver` answers.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Step {
+        Inside,
+        Answered(Result<Receipt, PortErrorKind>),
+    }
+
+    /// A hooked handle whose closure, for the operation `gated`, tells `Step::Inside` and then waits for the
+    /// case's release. A closure that runs again once the case dropped its release panics in the writer's thread.
+    struct Gated {
+        hooked: Arc<HookedDestination>,
+        tells: Sender<Step>,
+        told: Receiver<Step>,
+        release: Sender<()>,
+    }
+
+    fn gated(path: &Path, gated: OperationId) -> Gated {
+        let (tells, told) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let released = Mutex::new(released);
+        let entered = tells.clone();
         let accepted: Accepted = Box::new(move |operation, _, _| {
             if operation.id == gated {
-                entered.send(()).expect("the case waits");
+                entered.send(Step::Inside).expect("the case waits");
                 let released = released.lock().unwrap_or_else(PoisonError::into_inner);
                 released.recv().expect("the case releases the closure");
             }
         });
         let hooked = HookedDestination::open(path, accepted).expect("the hooked form");
-        (Arc::new(hooked), inside, release)
+        Gated {
+            hooked: Arc::new(hooked),
+            tells,
+            told,
+            release,
+        }
+    }
+
+    impl Gated {
+        /// The thread tells the write's answer, so a write that answers with no closure run shows as
+        /// `Step::Answered` where the case reads `Step::Inside`.
+        fn write(&self, operation: Operation) -> std::thread::JoinHandle<()> {
+            let (writer, tells) = (self.hooked.clone(), self.tells.clone());
+            std::thread::spawn(move || {
+                let answer = kind(writer.deliver(&operation, PAYLOADS[0]));
+                tells.send(Step::Answered(answer)).expect("the case waits");
+            })
+        }
+
+        /// The try does not block: it fails where the running closure holds the file's lock, and a `deliver`
+        /// in its place would wait on that lock.
+        fn lock_is_free(path: &Path) -> bool {
+            let probe = File::open(path).expect("an open of the case's own");
+            probe.try_lock().is_ok() && probe.unlock().is_ok()
+        }
     }
 
     fn kind(
@@ -958,11 +995,12 @@ mod hooked {
     fn the_armed_answer_goes_to_the_append_made_while_armed_whichever_closure_ends_first() {
         let scratch = Scratch::new("hooked-armed-order");
         let (first, second) = (operation("first"), operation("second"));
-        let (hooked, inside, release) = gated(&scratch.file, first.id);
+        let gate = gated(&scratch.file, first.id);
+        let hooked = gate.hooked.clone();
         hooked.arm();
-        let writer = hooked.clone();
-        let held_open = std::thread::spawn(move || kind(writer.deliver(&first, PAYLOADS[0])));
-        inside.recv().expect("the first closure runs");
+        let held_open = gate.write(first.clone());
+        assert_eq!(gate.told.recv(), Ok(Step::Inside), "the first closure runs");
+        assert!(Gated::lock_is_free(&scratch.file), "the lock is released");
         let line_2 = Receipt::new("line-2").expect("a receipt");
         let answered = kind(hooked.deliver(&second, PAYLOADS[0]));
         assert_eq!(
@@ -970,10 +1008,11 @@ mod hooked {
             Ok(line_2.clone()),
             "the write after the armed one"
         );
-        release.send(()).expect("the first closure waits");
-        let lost = held_open.join().expect("the first write answers");
-        assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the armed write");
-        let first = operation("first");
+        gate.release.send(()).expect("the first closure waits");
+        drop(gate.release);
+        let lost = Step::Answered(Err(PortErrorKind::OutcomeUnknown));
+        assert_eq!(gate.told.recv(), Ok(lost), "the armed write");
+        held_open.join().expect("the first write's thread ends");
         let line_1 = Receipt::new("line-1").expect("a receipt");
         assert_eq!(hooked.lookup(&first), Ok(Some(line_1)));
         assert_eq!(hooked.lookup(&second), Ok(Some(line_2)));
@@ -984,17 +1023,16 @@ mod hooked {
     fn an_arm_made_while_a_closure_runs_goes_to_the_next_append() {
         let scratch = Scratch::new("hooked-armed-inside");
         let (first, second) = (operation("first"), operation("second"));
-        let (hooked, inside, release) = gated(&scratch.file, first.id);
-        let writer = hooked.clone();
-        let held_open = std::thread::spawn(move || kind(writer.deliver(&first, PAYLOADS[0])));
-        inside.recv().expect("the first closure runs");
+        let gate = gated(&scratch.file, first.id);
+        let hooked = gate.hooked.clone();
+        let held_open = gate.write(first);
+        assert_eq!(gate.told.recv(), Ok(Step::Inside), "the first closure runs");
         hooked.arm();
-        release.send(()).expect("the first closure waits");
+        gate.release.send(()).expect("the first closure waits");
+        drop(gate.release);
         let line_1 = Receipt::new("line-1").expect("a receipt");
-        assert_eq!(
-            held_open.join().expect("the first write answers"),
-            Ok(line_1)
-        );
+        assert_eq!(gate.told.recv(), Ok(Step::Answered(Ok(line_1))));
+        held_open.join().expect("the first write's thread ends");
         let lost = kind(hooked.deliver(&second, PAYLOADS[0]));
         assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the next append");
         let line_2 = Receipt::new("line-2").expect("a receipt");
