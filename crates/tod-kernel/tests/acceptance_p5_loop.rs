@@ -2615,8 +2615,10 @@ mod acceptance {
                 let row = format!("behind {resting} tasks at the bound");
                 let (mut fx, bound, eligible) = fixture(resting, 4);
                 let before: Vec<_> = bound.iter().map(|&id| fx.rig.task(id)).collect();
+                let stands: Vec<Key> = bound.iter().map(|&id| Key::Task(id)).collect();
                 for (n, &pending) in eligible.iter().enumerate() {
                     let what = format!("{row}, eligible task {n}");
+                    let from = fx.store.gets().len();
                     if idle {
                         let start = claimable_pages(&fx);
                         let did = fx.did();
@@ -2632,6 +2634,15 @@ mod acceptance {
                     assert_eq!(fx.did(), PassKind::Claimed, "{what}: the pass claims");
                     let read = claimable_pages(&fx) - start;
                     assert_eq!(read, pages, "{what}: the claiming pass's page reads");
+                    let gets = fx.store.gets();
+                    let task = |key: &&Key| matches!(key, Key::Task(_));
+                    let tried: Vec<&Key> = gets[from..].iter().filter(task).collect();
+                    let granted = Key::Task(pending);
+                    let sweep: Vec<&Key> = stands.iter().chain([&granted]).collect();
+                    assert_eq!(
+                        tried, sweep,
+                        "{what}: one claim of each resting task of each page, in the listing's order, ahead of the claimed task's"
+                    );
                     let claimed = fx.rig.task(pending).0;
                     let held = (claimed.state, claimed.grants_since_step);
                     assert_eq!(held, (TaskState::Running, 1), "{what}: the claimed task");
