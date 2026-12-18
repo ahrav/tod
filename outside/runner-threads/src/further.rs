@@ -309,9 +309,13 @@ impl Harness<'_> {
             request: request.clone(),
         };
         let found = self.awaited(run, &format!("request {seq}"));
+        let brief = match &found {
+            RunPoll::Asked { seq, .. } => format!("a request under number {seq}"),
+            other => format!("{other:?}"),
+        };
         assert!(
             found == expected,
-            "{why}: request {seq} differs or is absent"
+            "{why}: request {seq} differs or is absent; the poll read {brief}"
         );
     }
 
