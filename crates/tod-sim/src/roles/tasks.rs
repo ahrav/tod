@@ -68,6 +68,7 @@ pub mod witness {
     pub const STEP_TOO_LARGE: &str = "bound.step_too_large";
     /// A step over the transaction bound answered an error of the roles' classes.
     pub const STEP_OTHER: &str = "bound.step_other";
+    pub const FAILED_AGAIN: &str = "refusal.dispatched_again";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -519,6 +520,8 @@ pub struct Run {
     bulk_park: bool,
     /// The wait rows, by plan ordinal and row, whose park beside a pending completion this slot tried.
     parked_beside: BTreeSet<(usize, usize)>,
+    /// Each slot selects a given operation for at most one `dispatch` retry after reading it as `Failed`.
+    settled: BTreeSet<OperationId>,
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -544,6 +547,7 @@ impl Run {
             bulk: true,
             bulk_park: true,
             parked_beside: BTreeSet::new(),
+            settled: BTreeSet::new(),
         }
     }
 
@@ -746,20 +750,25 @@ impl Run {
                 continue;
             };
             let open = matches!(operation.state, Intended | Dispatched);
+            let failed =
+                operation.state == OperationState::Failed && !self.settled.contains(&operation.id);
             let written = receipt_of(&held.view, operation).is_some();
             let in_flight = || hold(&self.sending, SENDING).contains(&operation.id);
             let key = Attempt("dispatch", held.at, row);
-            if open
+            if (open || failed)
                 && Self::handled(&held, row)
                 && !(planned.cancelled && (written || in_flight()))
                 && !ctx.tried(key)
             {
-                candidates.push((row, (key, operation.id)));
+                candidates.push((row, (key, operation.id, failed)));
             }
         }
-        let Some((key, operation)) = ctx.pick(KIND_DISPATCH, candidates) else {
+        let Some((key, operation, failed)) = ctx.pick(KIND_DISPATCH, candidates) else {
             return Ok(Did::Idle);
         };
+        if failed {
+            self.settled.insert(operation);
+        }
         attempt(ctx, key, |ctx| {
             if planned.cancelled {
                 hold(&self.sending, SENDING).insert(operation);
@@ -768,6 +777,9 @@ impl Run {
                 kernel.dispatch(lease, operation)
             });
             hold(&self.sending, SENDING).remove(&operation);
+            if failed && sent == Some(Ok(OperationState::Failed)) {
+                ctx.count(witness::FAILED_AGAIN);
+            }
             let error = sent.and_then(Result::err);
             if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
                 ctx.count(witness::SEND_DENIED);
