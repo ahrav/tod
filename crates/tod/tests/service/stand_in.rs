@@ -21,6 +21,9 @@ use super::Keys;
 /// waits in its open, that open returns too.
 const NONBLOCK: i32 = 0o4000;
 
+/// With the read end open, an empty Linux pipe can accept `PAGE` bytes before the reader consumes any data.
+const PAGE: usize = 4096;
+
 /// `PIN` encodes Linux `O_PATH | O_NOFOLLOW` on aarch64, arm, x86_64, x86, and riscv64.
 const PIN: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
     0o10000000 | 0o100000
@@ -226,6 +229,12 @@ impl StandIn {
         let mut input = writer.stdin.take().expect("the writer's input");
         let text = text.as_bytes().to_vec();
         self.writers.push(writer);
+        if text.len() <= PAGE {
+            input
+                .write_all(&text)
+                .expect("the answer reaches the writer");
+            return Ok(());
+        }
         self.feeders.push(std::thread::spawn(move || {
             let _ = input.write_all(&text);
         }));
