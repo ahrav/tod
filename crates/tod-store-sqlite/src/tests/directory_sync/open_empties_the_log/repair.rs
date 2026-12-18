@@ -129,6 +129,36 @@ fn open_sets_0600_on_an_empty_index_at_a_masked_mode_and_every_record_reads() {
         drop(pin);
         remove(&dir);
     }
+    for bits in [0o400, 0o200, 0o000, 0o700] {
+        let row = format!("{bits:03o}, through the public open");
+        let dir = planted("masked-index-public-open", 0o600);
+        let pin = File::open(index(&dir)).expect("hold the index's file");
+        set_mode(&index(&dir), bits);
+        let found = pin.metadata().expect("read the planted index");
+        let store = SqliteStore::open(&dir, clock()).expect("open beside the masked index");
+        for draw in [1, 2] {
+            let record = subject(draw);
+            let read = store.get(&record.key());
+            assert_eq!(
+                read,
+                Ok(Some(Versioned::new(record, 1))),
+                "{row}: record {draw}"
+            );
+        }
+        assert!(store.fault().is_none(), "{row}: no fault stands");
+        let after = fs::symlink_metadata(index(&dir)).expect("read the index");
+        let held = (file_of(&after), after.permissions().mode() & 0o777);
+        assert_eq!(
+            held,
+            (file_of(&found), 0o600),
+            "{row}: the same index at 0600"
+        );
+        store.commit(put(3)).expect("one more commit");
+        assert!(holds(&store, 3), "{row}: the new record reads");
+        drop(store);
+        drop(pin);
+        remove(&dir);
+    }
 }
 
 #[test]
@@ -219,6 +249,42 @@ fn open_sets_0600_on_an_empty_index_beside_no_log_or_an_empty_log_and_the_handle
             remove(&dir);
         }
     }
+    for log_stands in [false, true] {
+        for bits in [0o400, 0o200, 0o000] {
+            let row = format!("{bits:03o}, a log standing: {log_stands}, through the public open");
+            let dir = closed_store("masked-index-no-log-public-open");
+            if log_stands {
+                File::create_new(log(&dir)).expect("make an empty log");
+                set_mode(&log(&dir), 0o600);
+            }
+            let pin = File::create_new(index(&dir)).expect("make an empty index");
+            set_mode(&index(&dir), bits);
+            let found = pin.metadata().expect("read the planted index");
+            let length = (!absent(&log(&dir))).then(|| mode_and_len(&log(&dir)).1);
+            assert_eq!(
+                length,
+                log_stands.then_some(0),
+                "{row}: the log ahead of the open"
+            );
+            let store = SqliteStore::open(&dir, clock()).expect("open beside the masked index");
+            let after = fs::symlink_metadata(index(&dir)).expect("read the index");
+            let held = (file_of(&after), after.permissions().mode() & 0o777);
+            assert_eq!(
+                held,
+                (file_of(&found), 0o600),
+                "{row}: the same index at 0600"
+            );
+            store.commit(put(2)).expect("a commit through the handle");
+            assert!(
+                holds(&store, 1) && holds(&store, 2),
+                "{row}: every record reads"
+            );
+            assert!(store.fault().is_none(), "{row}: no fault stands");
+            drop(store);
+            drop(pin);
+            remove(&dir);
+        }
+    }
 }
 
 fn mode_and_len(path: &Path) -> (u32, u64) {
@@ -245,6 +311,50 @@ fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_a_log_with_
     drop(held);
     let store = SqliteStore::open(&dir, clock()).expect("open once the reader closed");
     assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    store.commit(put(3)).expect("one more commit");
+    drop(store);
+    remove(&dir);
+
+    let dir = planted("same-process-plain-reader", 0o400);
+    if !mode_binds(&index(&dir)) {
+        println!("a plain attach: write access passed over the index's mode 0400");
+        remove(&dir);
+        return;
+    }
+    let held = connect(&dir);
+    let read: i64 = held
+        .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
+        .expect("read through the log");
+    assert_eq!(read, 2, "the plain reader reads both records");
+    set_mode(&index(&dir), 0o400);
+    let before = bytes(&dir);
+    let opened = SqliteStore::open(&dir, clock()).map(drop);
+    let refused = OpenError::Failed {
+        step: "empty the store's log",
+        class: ErrorClass::Other,
+        code: 8,
+    };
+    assert_eq!(
+        opened,
+        Err(refused),
+        "beside the plain reader's read-only index"
+    );
+    assert_eq!(
+        mode(&index(&dir)),
+        0o600,
+        "beside the plain reader the repair set the index's mode"
+    );
+    assert_eq!(
+        bytes(&dir),
+        before,
+        "beside the plain reader the log keeps its bytes"
+    );
+    drop(held);
+    let store = SqliteStore::open(&dir, clock()).expect("open once the plain reader closed");
+    assert!(
+        holds(&store, 1) && holds(&store, 2),
+        "behind the plain reader every record reads"
+    );
     store.commit(put(3)).expect("one more commit");
     drop(store);
     remove(&dir);
@@ -360,6 +470,8 @@ fn left_to_the_engine(
         "{row}: adoption emptied the existing log"
     );
     drop(adopted);
+    let left = bytes(dir).1.len();
+    assert_eq!(left, 0, "{row}: the log's bytes behind the handle's drop");
     let store = SqliteStore::open(dir, clock()).expect("open behind the adoption");
     let read = holds(&store, 1) && holds(&store, 2);
     assert!(read, "{row}: the store file holds every record");
@@ -507,6 +619,24 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
         assert_eq!(mode(&at), bits, "bytes at {bits:03o}: the mode stays");
         let held = fs::read(&at).expect("read the index");
         assert_eq!(held, b"i", "bytes at {bits:03o}: the byte stays");
+    }
+
+    fs::remove_file(&at).expect("remove the index of one byte");
+    let mut grown = File::create_new(&at).expect("make an empty index");
+    set_mode(&at, 0o400);
+    let found = fs::symlink_metadata(&at).expect("the first read");
+    grown.write_all(b"index").expect("give the index bytes");
+    drop(grown);
+    for (bits, answer) in [
+        (0o600, Ok(())),
+        (0o400, Err(REFUSED)),
+        (0o700, Err(REFUSED)),
+    ] {
+        set_mode(&at, bits);
+        assert_eq!(owner_only(&at, &found), answer, "five bytes at {bits:03o}");
+        assert_eq!(mode(&at), bits, "five bytes at {bits:03o}: the mode stays");
+        let held = fs::read(&at).expect("read the index");
+        assert_eq!(held, b"index", "five bytes at {bits:03o}: the bytes stay");
     }
 
     let other = dir.with_file_name("other");
