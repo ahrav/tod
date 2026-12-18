@@ -6668,6 +6668,38 @@ mod acceptance {
             );
             let state = fx.rig.task(second).0.state;
             assert_eq!(state, TaskState::Pending, "the second task");
+
+            let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+            parks_first(&fx, seed, 1);
+            fx.task("kept-0");
+            fx.task("kept-1");
+            let parks = park_each(&mut fx, step, 2);
+            for (n, &(_, wait)) in parks.iter().enumerate() {
+                arrive(&fx, &format!("done-{n}"), wait);
+            }
+            assert_eq!(fx.worker.take_in().settled, 2, "the caller's take-in");
+            let rows = |fx: &Fixture| -> Vec<_> {
+                let kept = parks.iter().map(|&(task, _)| fx.rig.task(task));
+                kept.collect()
+            };
+            set_store_pause(&fx, true);
+            let before = rows(&fx);
+            let pending = before
+                .iter()
+                .all(|(row, _)| row.state == TaskState::Pending);
+            assert!(pending, "two kept tasks stand Pending: {before:?}");
+            let taken = take_in_reads(&mut fx, &store_row);
+            let row_reads = fx.store.reads(&store_row);
+            let did = stepped(&mut fx, step);
+            assert_eq!(did, PassKind::Idle, "a paused claim of two kept tasks");
+            let live = parks.iter().all(|&(task, _)| fx.now() <= fx.expiry(task));
+            assert!(live, "under both kept leases");
+            let claims = fx.store.reads(&store_row) - row_reads - taken;
+            assert_eq!(
+                claims, 1,
+                "the paused claim of the first kept task ends the walk"
+            );
+            assert_eq!(rows(&fx), before, "both kept rows stand as they stood");
         }
     }
 }

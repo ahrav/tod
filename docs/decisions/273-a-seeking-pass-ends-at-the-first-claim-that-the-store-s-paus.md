@@ -153,10 +153,11 @@ the pause one pass is `Idle`, makes one claim, reads one page, and leaves every 
 stood; behind the resume the next pass answers `Claimed`, and the first task that the work queue listed is `Running`.
 In leg (b) a kept task stands `Pending` under the worker's live lease beside a second claimable task: under the pause
 one pass is `Idle`, makes one claim, reads no page, and leaves both rows as they stood; behind the resume the next
-pass answers `Claimed` with no page read, the kept task is `Running` and the second task stays `Pending`. On the seek
-before this change leg (a) reads one claim for each task of the page and leg (b) two claims, one of the kept task and
-one of the page's task. What this case does not observe: a cursor that stood when the pause began, whose drop limit 1
-states; a pause that commits inside a pass's claim, which #215's cases hold for `claim`; several kept tasks under a
-pause; a held run under a pause, which the service's case
-`a_run_held_when_the_pause_lands_ends_by_its_own_finishing_step` of `crates/tod/tests/serve.rs` holds for a pause
-stored behind the step that answers `Claimed`, ahead of the run's start; and the state of limit 4.
+pass answers `Claimed` with no page read, the kept task is `Running` and the second task stays `Pending`. In leg (c)
+two kept tasks stand `Pending` under the worker's live leases: under the pause one pass is `Idle`, makes one claim,
+and leaves both rows as they stood. On the seek before this change leg (a) reads one claim for each task of the
+page, leg (b) two claims, one of the kept task and one of the page's task, and leg (c) two claims, one of each kept
+task. What this case does not observe: a cursor that stood when the pause began, whose drop limit 1 states; a pause
+that commits inside a pass's claim, which #215's cases hold for `claim`; a held run under a pause, which the
+service's case `a_run_held_when_the_pause_lands_ends_by_its_own_finishing_step` of `crates/tod/tests/serve.rs` holds
+for a pause stored behind the step that answers `Claimed`, ahead of the run's start; and the state of limit 4.
