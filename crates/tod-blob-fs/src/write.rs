@@ -245,9 +245,7 @@ fn quarantined(fault: Fault) -> PortError {
 
 fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark))
-            if u64::try_from(frames).is_ok_and(|count| count >= threshold) && frames > mark =>
-        {
+        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
             pass(connection, FULL, false).map(drop)
         }
         reading => reading.map(drop),
@@ -326,6 +324,13 @@ fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i6
 /// `u32::MAX`.
 pub(crate) fn counted((status, frames, _): (i64, i64, i64)) -> Option<u64> {
     (status == 0 && frames != -1).then_some(frames.cast_unsigned() & u64::from(u32::MAX))
+}
+
+/// A `-1` in `frames` or `mark` denotes a missing count and suppresses the pass; masking it would yield
+/// `u32::MAX`.
+pub(crate) fn due(frames: i64, mark: i64, threshold: u64) -> bool {
+    let counts = counted((0, frames, 0)).zip(counted((0, mark, 0)));
+    counts.is_some_and(|(log, copied)| log >= threshold && log > copied)
 }
 
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {

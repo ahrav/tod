@@ -8334,6 +8334,27 @@ mod first_use {
             }
         }
 
+        #[test]
+        fn a_pass_is_due_by_the_engines_32_bit_counts() {
+            let high = i64::from(i32::MIN);
+            for (frames, mark, threshold, due) in [
+                (high, 3, 1_000, true),
+                (high, i64::from(i32::MAX), 1_000, true),
+                (-1, -1, 5, false),
+                (7, 7, 5, false),
+                (7, 3, 8, false),
+                (7, 3, 5, true),
+                (7, 3, 7, true),
+                (7, high, 5, false),
+            ] {
+                assert_eq!(
+                    crate::write::due(frames, mark, threshold),
+                    due,
+                    "frames {frames}, mark {mark}, threshold {threshold}"
+                );
+            }
+        }
+
         #[cfg(target_os = "linux")]
         fn io_count(field: &str) -> u64 {
             let io = fs::read_to_string("/proc/thread-self/io")
