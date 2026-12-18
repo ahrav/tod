@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ use crate::stores::Scratch;
 pub const START: Timestamp = Timestamp::from_millis(1_767_225_600_000);
 pub(super) const KIND: &str = "drill";
 pub(super) const TAKE: usize = 64;
+/// `World::sink` accepts a sink up to this length in bytes.
+pub(super) const SINK_BOUND: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missed;
@@ -45,6 +48,7 @@ pub struct World {
     layout: Layout,
     pub(super) clock: Arc<InMemoryClock>,
     opened: Opened,
+    sink: File,
     pub(super) kernel: Kernel,
     base: Position,
     appended: Vec<DeliveryKey>,
@@ -63,6 +67,7 @@ impl World {
         let layout = Layout::new(run.path()).ok()?;
         let ids: (&dyn Clock, &dyn Entropy) = (&*clock, &*entropy);
         let opened = setup::set_up(&layout, &store_clock, &publish, ids, &stops).ok()?;
+        let sink = File::open(layout.data().join(SINK)).ok()?;
         let worker = WorkerId::mint(START, entropy.next_u128())?;
         let compartment = wire::registered(&opened, &publish).ok()?;
         let base = fresh_base(&opened)?;
@@ -72,6 +77,7 @@ impl World {
             layout,
             clock,
             opened,
+            sink,
             kernel: Kernel::new(ports, worker),
             base,
             appended: Vec::new(),
@@ -100,6 +106,23 @@ impl World {
         let bytes = blobs.get(self.compartment, &event.payload_hash)?;
         let placed = event.compartment == self.compartment;
         Ok((placed && bytes.as_deref() == Some(sent.payload())).then_some(event.id))
+    }
+
+    /// `sink` returns text from the descriptor that `build` opened only when the sink path identifies the same
+    /// regular file.
+    fn sink(&self) -> Result<String, Missed> {
+        let (mut file, mut bytes) = (&self.sink, Vec::new());
+        let held = file.metadata()?;
+        let named = fs::symlink_metadata(self.layout.data().join(SINK))?;
+        if !held.is_file() || (named.dev(), named.ino()) != (held.dev(), held.ino()) {
+            return Err(Missed);
+        }
+        file.seek(SeekFrom::Start(0))?;
+        file.take(SINK_BOUND + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > SINK_BOUND {
+            return Err(Missed);
+        }
+        Ok(String::from_utf8(bytes)?)
     }
 
     /// A stable record store, spool and sink let `snapshot` observe one consistent state across sequential reads.
@@ -131,7 +154,7 @@ impl World {
         let stored = ordinal(self.cursor()?.position)?;
         let acked = ordinal(self.opened.spool.acked(&source)?)?;
         let log = SourceLog::new(source, self.appended.clone(), stored, acked);
-        let writes = held_writes(&self.layout.data().join(SINK))?;
+        let writes = held_writes(&self.sink()?)?;
         let destination = DestinationId::new(DESTINATION).map_err(|_| Missed)?;
         let sink = DestinationLog::new(destination, writes, Vec::new());
         Ok(Snapshot::new(at, rows, [log], [sink]))
@@ -143,13 +166,12 @@ impl World {
     }
 
     pub fn remove(self) -> bool {
-        drop((self.kernel, self.opened));
+        drop((self.kernel, self.opened, self.sink));
         load::removed(&self.run, self.compartment).is_ok()
     }
 }
 
-fn held_writes(sink: &Path) -> Result<Vec<HeldWrite>, Missed> {
-    let text = fs::read_to_string(sink).map_err(|_| Missed)?;
+fn held_writes(text: &str) -> Result<Vec<HeldWrite>, Missed> {
     let lines = text
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'));
@@ -295,8 +317,8 @@ mod tests {
     use tod_store_sqlite::HostClock;
 
     use super::{
-        DESTINATION, Missed, START, World, arrival, fresh_base, held_write, held_writes, hex,
-        judge, judged, played,
+        DESTINATION, Missed, SINK_BOUND, START, World, arrival, fresh_base, held_write,
+        held_writes, hex, judge, judged, played,
     };
     use crate::drill::verdict::{Facts, Judge, Judged, Verdict};
     use crate::drill::{Drill, Recovery, cancel_wait, stop_intake};
@@ -389,12 +411,10 @@ mod tests {
             assert_ne!(line, first);
             assert_eq!(held_write(1, line), None, "{line}");
         }
-        let repeated = case.path().join("repeated.jsonl");
         let again = first.replacen("line-1", "line-2", 1);
         assert!(held_write(2, &again).is_some(), "{again}");
-        fs::write(&repeated, format!("{first}{again}")).unwrap();
-        assert_eq!(held_writes(&repeated), Err(Missed), "a repeated key");
-        fs::remove_file(&repeated).unwrap();
+        let repeated = held_writes(&format!("{first}{again}"));
+        assert_eq!(repeated, Err(Missed), "a repeated key");
         let second = text.split_inclusive('\n').nth(1).unwrap();
         let upper = format!(
             "{}{}{}",
@@ -415,6 +435,45 @@ mod tests {
             assert_eq!(world.snapshot().err(), Some(Missed), "{line}");
         }
         fs::write(&sink, &text).unwrap();
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_sink_whose_path_names_another_file_fails_the_snapshot() {
+        let case = case("drill-swapped");
+        let world = World::build(case.path(), Drill::CancelWait, 7).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let moved = sink.with_extension("moved");
+        assert!(world.snapshot().is_ok(), "the sink under its own name");
+        fs::rename(&sink, &moved).unwrap();
+        fs::write(&sink, b"").unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "another file");
+        fs::remove_file(&sink).unwrap();
+        std::os::unix::fs::symlink(&moved, &sink).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "a link to the file");
+        fs::remove_file(&sink).unwrap();
+        fs::rename(&moved, &sink).unwrap();
+        assert!(world.snapshot().is_ok(), "the sink is back under its name");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_sink_longer_than_the_bound_fails_the_snapshot() {
+        let case = case("drill-long");
+        let world = World::build(case.path(), Drill::CancelWait, 8).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let file = OpenOptions::new().write(true).open(&sink).unwrap();
+        assert_eq!(SINK_BOUND, 1 << 20, "1 MiB");
+        file.set_len(SINK_BOUND).unwrap();
+        let snapshot = world.snapshot().expect("a sink at the bound reads");
+        let test = DestinationId::new("test").unwrap();
+        assert!(snapshot.destinations()[&test].writes.is_empty());
+        file.set_len(SINK_BOUND + 1).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "a byte past it");
+        file.set_len(0).unwrap();
+        assert!(world.snapshot().is_ok(), "the empty sink reads");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }

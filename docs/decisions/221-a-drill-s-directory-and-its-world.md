@@ -79,3 +79,16 @@ destination `test`, its payload, the payload's hash and the receipt `line-<n>` o
 lines; a line that differs, or a second line of one key, fails the snapshot, and a torn last line is left out.
 The drill `kill-after-accept` of PR7b calls the same function and takes its sends from the hooked destination's
 record.
+
+The snapshot reads the sink it pinned, within a bound. `World::build` opens the sink once `set_up` has returned,
+when the set-up has the sink under its final name, and the world keeps that descriptor beside the one the file
+destination writes through. Each read of a snapshot takes the sink's bytes through the kept descriptor from the
+file's start, at most `SINK_BOUND`, 1 MiB. A sink longer than the bound fails the snapshot as a step's error, and
+so does a descriptor of anything but a regular file and a sink path that, read without following a link, names
+another device and inode than the descriptor's, so a file or a link placed under the sink's name is never read
+as the drill's sink. The cases `a_sink_whose_path_names_another_file_fails_the_snapshot` and
+`a_sink_longer_than_the_bound_fails_the_snapshot` hold the two rules. Between the set-up's own check of the sink
+and the world's open, the name is replaceable by the run's user and user 0 alone, the boundary of
+`220-a-load-s-directory-under-tmpdir-or-var-tmp.md`; a name replaced there fails every snapshot, since its
+identity is compared at each read. The drill `kill-after-accept` of PR7b reads the sink through the hooked
+destination's own descriptor in the place of the world's, with the same bound and the same comparison.
