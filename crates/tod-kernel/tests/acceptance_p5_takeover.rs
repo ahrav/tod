@@ -4097,7 +4097,7 @@ mod acceptance {
         }
 
         use tod_core::ports::record_store::InMemoryRecordStore;
-        use tod_core::records::{TraceEntry, TraceId};
+        use tod_core::records::{Locator, TraceEntry, TraceId};
 
         type Plant = (TraceLabel, TraceLabel, bool);
 
@@ -4277,6 +4277,48 @@ mod acceptance {
             assert_eq!(row, want, "{name}: the row behind the fresh run's finish");
         }
 
+        /// The excess cost distinguishes charging the fault's cost from charging the hold amount.
+        fn costly_fault_leg(seed: u64, name: &str, pointer: bool) {
+            let label = format!("a_killed_turns_hold_is_settled_at_its_tasks_next_wake/{name}");
+            let mut draws = Stream::new(seed, &label);
+            let policy = priced(&mut draws);
+            let calls = [drawn_bytes(&mut draws, 1, 40)];
+            let above = draws.between(1, 1 << 20);
+            let world = World::new();
+            world.set_cap(ROOMY);
+            let task = world.task("costly");
+            let (observer, scope) = (world.rig.observer(), world.rig.scope);
+            let mut first = calling_hand(&world, seed, &policy, &calls);
+            first.start();
+            assert_eq!(turn(first.did(), RequestKind::WakeContext).refused, None);
+            killed_call(&mut first, REQUEST_COMMIT);
+            let (holds, _) = spend_row(observer, scope);
+            let [hold] = holds[..] else {
+                panic!("{name}: the dead turn left one hold: {holds:?}");
+            };
+            let run = entries_of(&world, task, TraceLabel::Checkpoint)[0].run;
+            let request = entry_at(&world, run_entry_id(run, TraceLabel::Request, 0));
+            let mut entry = request.expect("the dead turn's request entry");
+            let PayloadRef::Stored(hash) = entry.payload_ref else {
+                panic!("{name}: a stored request: {:?}", entry.payload_ref);
+            };
+            if pointer {
+                let locator = Locator::new("mail:42").unwrap();
+                entry.payload_ref = PayloadRef::Fetchable { locator, hash };
+            }
+            entry.id = run_entry_id(run, TraceLabel::Fault, 0);
+            entry.kind = TraceLabel::Fault.kind();
+            entry.cost = Cost::from_billionths(hold + above);
+            world.rig.put(Record::TraceEntry(entry));
+            world.at(world.expiry(task) + 1);
+            let mut fresh = calling_hand(&world, seed, &policy, &[]);
+            fresh.start();
+            let charge = if pointer { hold } else { hold + above };
+            let rule = "a stored fault is charged its cost, and a pointer fault the hold's amount";
+            let row = spend_row(observer, scope);
+            assert_eq!(row, (vec![], charge), "{name}: {rule}");
+        }
+
         fn two_left_holds_leg(seed: u64) {
             let label = "a_killed_turns_hold_is_settled_at_its_tasks_next_wake/two left holds";
             let mut draws = Stream::new(seed, label);
@@ -4325,6 +4367,8 @@ mod acceptance {
             for leg in legs {
                 killed_turn_leg(seed, leg);
             }
+            costly_fault_leg(seed, "kill 3, a stored fault above the hold", false);
+            costly_fault_leg(seed, "kill 3, a pointer fault above the hold", true);
             two_left_holds_leg(seed);
             use TraceLabel::{Fault, LateOutput, Request};
             let standing: [(&str, u64, &[Plant], bool); 9] = [

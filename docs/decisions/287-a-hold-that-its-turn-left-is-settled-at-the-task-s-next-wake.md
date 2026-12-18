@@ -62,7 +62,8 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   |---|---|
   | no request entry and no output, fault or late-output entry | nothing: the turn sent nothing |
   | a request entry of another scope, beside an input entry of the same scope and compartment | nothing: no call was sent under this row's hold |
-  | a request entry of the row's scope and one output, fault or late-output entry of its scope and compartment | the `cost` that entry stores: the answer's cost, or the fault's charge |
+  | a request entry of the row's scope and one output, fault or late-output entry of its scope and compartment whose payload is stored | the `cost` that entry stores: the answer's cost, or the fault's charge |
+  | a request entry of the row's scope and one such entry whose payload is a pointer | the hold's amount: the model path stores the payload of each outcome entry it writes, so the pass takes no charge from that entry's `cost` |
   | a request entry of the row's scope and none of the three | the hold's amount: the call may have been billed |
 
   A turn's entries carry the scope whose row took its hold: the turn reserves in the scope of its task snapshot,

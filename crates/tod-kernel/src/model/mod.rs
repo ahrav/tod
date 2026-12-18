@@ -328,7 +328,8 @@ impl Kernel {
         for label in OUTCOMES {
             if let Some(entry) = turn_entry(label)? {
                 conflict |= outcome.is_some() || !placed(&entry);
-                outcome = Some(entry.cost);
+                let stored = matches!(entry.payload_ref, PayloadRef::Stored(_));
+                outcome = Some(if stored { entry.cost } else { hold });
             }
         }
         if conflict {
