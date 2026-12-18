@@ -13,8 +13,9 @@ interval, reads `intake_health`, which must answer `Quiet`, and calls `intake` o
 the cursor's good check. Then the intake stops: the drill reads its own clock, the time of the last good check, and
 the cursor's stored good check must equal it; the burst is appended to the spool, the clock moves to that reading
 plus `STALE_AFTER_MS`, 60,000 ms, where the reading must answer `Quiet` and `raise_alerts` must answer
-no note, and to one millisecond past it, where the reading must answer `Stale`, `raise_alerts` must answer the one
-note of the stale alert of `intake` whose onset is the bound and `status` must list that alert, recorded, as the
+no note, and to one millisecond past it, where the reading must answer `Stale`, `status` must list the stale
+alert of `intake` whose onset is the bound as unrecorded, `raise_alerts` must answer the one
+note of that alert and `status` must then list it, recorded, as the
 one standing stale alert of `intake`. One millisecond later, still stopped, `raise_alerts`
 must answer no note again. The recovery is one `intake` call, which must store the whole burst, each arrival as
 exactly one event whose payload reads back from the blob store as the bytes appended; a further

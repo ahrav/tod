@@ -46,7 +46,8 @@ played:
   answers: in `stop-intake`, the cursor's good check equals the drill's own clock after each quiet check, the
   note that `raise_alerts` answers and the one note the store ends with stand at the id of the stale alert whose
   onset is the bound, the stored note equals that alert's note at the raise's time and keeps its row and version
-  to the end, `status` lists that alert as recorded, and the recovery's take-in answers the burst's events with no
+  to the end, `status` lists that alert as unrecorded before the raise and as recorded after it, and the recovery's
+  take-in answers the burst's events with no
   duplicate, each arrival stored as exactly one event of the registered compartment whose payload reads back; in
   `cancel-wait`, the stored wait holds the registration's state, the claimed task and the drawn deadline after
   the registration and the first settlement's state with that task and deadline after the cancel and at the end,

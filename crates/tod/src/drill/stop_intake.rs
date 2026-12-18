@@ -61,6 +61,9 @@ pub(super) fn script(
     let id = expected.id().ok_or(Missed)?;
     let at = Timestamp::from_millis(bound + 1);
     let note = expected.note(cursor.scope, cursor.compartment, at);
+    let unrecorded = StandingAlert::new(expected.clone(), false);
+    facts.missed |= !world.kernel.status()?.alerts.contains(&unrecorded);
+    world.observe(judge)?;
     let raised = raise(world, judge)?;
     let rows = judge.last().ok_or(Missed)?.records();
     let row = rows.get(&Key::Note(id)).cloned();
