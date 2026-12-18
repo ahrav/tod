@@ -1628,15 +1628,20 @@ fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_between_them() {
 /// The runner returns `Unavailable` on submit for `RESTART_BOUND` rounds, leaving all `stood` tasks at the
 /// restart bound.
 fn stood_tasks(name: &str, stood: usize) -> (Case, StoreClock) {
+    let (case, clock) = set_up(name, &[]);
+    stand(&case, &clock, stood);
+    (case, clock)
+}
+
+fn stand(case: &Case, clock: &StoreClock, stood: usize) {
     let ids: Vec<String> = (0..stood).map(|n| format!("t{n}")).collect();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let (case, clock) = set_up(name, &ids);
+    support::append(&case.layout(), &ids);
     let mut course = Course::of(Shape::Submit(Answer::Unavailable), RESTART_BOUND as usize);
     course.calm = 1;
-    assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
-    let held = Held::read(&case.layout(), &clock);
+    assert_eq!(coursed(case, clock, course).0, 0, "the loop's status");
+    let held = Held::read(&case.layout(), clock);
     assert_eq!(held.at_bound(), stood, "each task stands at the bound");
-    (case, clock)
 }
 
 fn by_wait(claims: &[usize]) -> BTreeMap<usize, usize> {
@@ -1967,6 +1972,42 @@ fn one_arrival_behind_parked_tasks_with_pending_events_waits_up_to_a_page_count_
         lone_arrivals_behind_parked_tasks(2 * page, &LANDS, 78),
         [3, 2, 3, 2, 3, 2]
     );
+}
+
+fn arrivals_behind_parked_and_stood_tasks(parked: usize, stood: usize) -> BTreeMap<usize, usize> {
+    let (case, clock) = parked_tasks("serve-park-stand", parked);
+    stand(&case, &clock, stood);
+    support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
+    let mut course = Course::quiet(4, Box::new(|_| {}));
+    course.peers = Some(parkers(false));
+    let row = measured(&case, &clock, course);
+    let by_wait = by_wait(&row.claims());
+    eprintln!(
+        "stand: {parked} tasks parked with their event pending and {stood} tasks at the bound, then four \
+         arrivals and 4 rounds: claims by wait {by_wait:?}; waiting {}, at the bound {}, done {}",
+        waiting(&row.held),
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    assert_eq!(
+        (waiting(&row.held), row.held.at_bound(), row.held.done()),
+        (parked, stood, 4)
+    );
+    case.finish();
+    by_wait
+}
+
+#[test]
+fn half_a_page_of_parked_tasks_and_half_a_page_at_the_bound_hold_a_batch_one_idle_wait() {
+    let half = tod::serve::run::PAGE.get() / 2;
+    let claims = arrivals_behind_parked_and_stood_tasks(half, half - 1);
+    assert_eq!(
+        claims,
+        BTreeMap::from([(0, 4)]),
+        "one pending event less than a page"
+    );
+    let claims = arrivals_behind_parked_and_stood_tasks(half, half);
+    assert_eq!(claims, BTreeMap::from([(1, 4)]), "a page of pending events");
 }
 
 #[test]
