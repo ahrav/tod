@@ -2064,19 +2064,7 @@ fn completions_behind_stood_tasks(stood: usize, first: bool, lands: &[usize]) ->
     }
     let (layout, at) = (case.layout(), lands.to_vec());
     let waits = lands.last().map_or(0, |last| last + 4 * pages + 4);
-    let mut course = Course::quiet(
-        waits,
-        Box::new(move |waited| {
-            if let Some(nth) = at.iter().position(|land| *land == waited) {
-                let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("a spool handle");
-                let completion = support::arrival(format!("c{nth}").as_str())
-                    .with_correlation_id(awaited((SALT + nth) as u128));
-                spool
-                    .append(&support::source(), &completion)
-                    .expect("the append returns");
-            }
-        }),
-    );
+    let mut course = Course::quiet(waits, completing(layout, at));
     course.peers = Some(parkers(Parks::Never));
     let row = measured(&case, &clock, course);
     let claims = row.claims();
@@ -2099,6 +2087,67 @@ fn completions_behind_stood_tasks(stood: usize, first: bool, lands: &[usize]) ->
     );
     case.finish();
     idle
+}
+
+fn completing(layout: Layout, lands: Vec<usize>) -> Each {
+    Box::new(move |waited| {
+        if let Some(nth) = lands.iter().position(|land| *land == waited) {
+            let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("a spool handle");
+            let completion = support::arrival(format!("c{nth}").as_str())
+                .with_correlation_id(awaited((SALT + nth) as u128));
+            spool
+                .append(&support::source(), &completion)
+                .expect("the append returns");
+        }
+    })
+}
+
+fn completions_behind_parked_tasks(parked: usize, lands: &[usize]) -> Vec<usize> {
+    let (case, clock) = parked_tasks("serve-park-wake", parked);
+    let pages = parked / tod::serve::run::PAGE.get();
+    let waits = lands.last().map_or(0, |last| last + 4 * pages + 4);
+    let mut course = Course::quiet(waits, completing(case.layout(), lands.to_vec()));
+    course.peers = Some(parkers(Parks::Never));
+    let row = measured(&case, &clock, course);
+    let claims = row.claims();
+    let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(claims.iter().copied()).collect();
+    let idle = idle_waits(&pairs);
+    eprintln!(
+        "stand: {parked} tasks parked with their event pending, one completion inside each of the waits \
+         {lands:?}: the woken task claimed behind the waits {claims:?}, idle waits to each claim {idle:?}; \
+         waiting {}, done {}",
+        waiting(&row.held),
+        row.held.done(),
+    );
+    assert_eq!(claims.len(), lands.len(), "one claim a completion");
+    assert_eq!(
+        (waiting(&row.held), row.held.done()),
+        (parked - lands.len(), lands.len())
+    );
+    case.finish();
+    idle
+}
+
+#[test]
+fn a_completion_behind_a_page_of_parked_tasks_with_pending_events_waits_up_to_one_idle_wait() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_parked_tasks(page, &LATER),
+        [1, 0, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        completions_behind_parked_tasks(page + 6, &LATER),
+        [0, 0, 1, 1, 0, 0]
+    );
+}
+
+#[test]
+fn a_completion_behind_two_pages_of_parked_tasks_waits_up_to_two_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    assert_eq!(
+        completions_behind_parked_tasks(2 * page + 6, &LANDS),
+        [1, 2, 0, 1, 2, 0]
+    );
 }
 
 #[test]
