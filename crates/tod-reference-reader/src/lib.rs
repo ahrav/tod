@@ -5,6 +5,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::marker::PhantomData;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -103,14 +104,13 @@ pub struct Ended {
 
 impl Ended {
     /// `within` waits for a read result and counts time elapsed since `self.begun` toward `deadline`. A result,
-    /// including a fault, makes this and later calls
-    /// return `true`.
+    /// including a fault, makes this and later calls return `true`.
     #[must_use]
     pub fn within(&self, deadline: Duration) -> bool {
         let left = deadline.saturating_sub(self.begun.elapsed());
         if self.got.get().is_none()
-            && !left.is_zero()
             && let Ok(output) = self.output.recv_timeout(left)
+            && self.begun.elapsed() < deadline
         {
             let _ = self.got.set(output);
         }
@@ -235,8 +235,9 @@ fn ended(stdout: impl Read, child: &Mutex<Child>) -> Output {
 }
 
 fn answer(output: &[u8], kind: Kind) -> Result<Zeroizing<String>, Fault> {
+    let text = std::str::from_utf8(output).map_err(|_| Fault::Answer)?;
     let Answer(Parameter { held, value }) =
-        serde_json::from_slice(output).map_err(|_| Fault::Answer)?;
+        serde_json::from_str(text).map_err(|_| Fault::Answer)?;
     if kind == Kind::Sealed && held != SEALED {
         return Err(Fault::Clear);
     }
@@ -255,13 +256,13 @@ struct Parameter {
 
 impl<'de> Deserialize<'de> for Answer {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(Members::<Self>(PhantomData))
+        deserializer.deserialize_any(Members::<Self>(PhantomData))
     }
 }
 
 impl<'de> Deserialize<'de> for Parameter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(Members::<Self>(PhantomData))
+        deserializer.deserialize_any(Members::<Self>(PhantomData))
     }
 }
 
@@ -272,6 +273,10 @@ impl<'de> Visitor<'de> for Members<Answer> {
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an object")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Err(E::custom("a string in the place of an object"))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Answer, A::Error> {
@@ -294,6 +299,10 @@ impl<'de> Visitor<'de> for Members<Parameter> {
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an object")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Err(E::custom("a string in the place of an object"))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Parameter, A::Error> {
@@ -332,6 +341,11 @@ fn exited(child: &Mutex<Child>) -> io::Result<Option<ExitStatus>> {
 /// `steered` returns `true` if an entry exists at any [`OVERRIDES`] path under `home`, a symlink occupies an
 /// intermediate component below `home`, or a lookup fails for a cause other than an absent entry.
 fn steered(home: &Path) -> bool {
+    let owner = match fs::symlink_metadata(home) {
+        Err(error) => return error.kind() != io::ErrorKind::NotFound,
+        Ok(held) if held.is_symlink() => return true,
+        Ok(held) => held.uid(),
+    };
     OVERRIDES.iter().any(|tail| {
         let mut path = home.to_path_buf();
         let mut parts = Path::new(tail).components().peekable();
@@ -340,8 +354,8 @@ fn steered(home: &Path) -> bool {
             match fs::symlink_metadata(&path) {
                 Err(error) => return error.kind() != io::ErrorKind::NotFound,
                 Ok(_) if parts.peek().is_none() => return true,
-                Ok(held) if held.is_symlink() => return true,
-                Ok(held) if !held.is_dir() => return false,
+                Ok(held) if !held.is_dir() || held.uid() != owner => return true,
+                Ok(held) if held.mode() & 0o022 != 0 => return true,
                 Ok(_) => {}
             }
         }
@@ -406,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_result_queued_after_the_budget_is_spent_reads_as_late() {
-        let ended = |begun| {
+        let queued = |begun| {
             let (sender, output) = mpsc::channel();
             sender
                 .send(Ok(Zeroizing::new(b"value".to_vec())))
@@ -420,7 +434,22 @@ mod tests {
         let spent = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("an instant ten seconds back");
-        assert!(!ended(spent).within(Duration::from_secs(5)));
-        assert!(ended(Instant::now()).within(Duration::from_secs(5)));
+        assert!(!queued(spent).within(Duration::from_secs(5)));
+        assert!(queued(Instant::now()).within(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_string_in_the_place_of_an_object_stands_in_no_error_text() {
+        let marker = "case-marker-text";
+        for output in [
+            format!("\"{marker}\""),
+            format!("{{\"Parameter\":\"{marker}\"}}"),
+        ] {
+            let error = serde_json::from_str::<Answer>(&output).err();
+            let error = error.expect("a string is no answer").to_string();
+            assert!(!error.contains(marker), "{error}");
+        }
+        let control = serde_json::from_str::<Parameter>(&format!("[\"{marker}\"]"));
+        assert!(control.is_err(), "the control: an array is no parameter");
     }
 }

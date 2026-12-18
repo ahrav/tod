@@ -18,9 +18,16 @@ The gate's causes of refusal gain `Cause::Direct`, `Cause::Principal` and `Cause
 with no wildcard arm, so every cause gives the same bytes on both kinds of connection.
 
 A handler reads its body through a reader that answers `TimedOut` once the worker's clock has reached the body's
-deadline, before a read and after one, so plaintext that the TLS library already holds reaches no handler past
-that deadline. A worker drops a caught panic's payload inside a second catch and leaks a payload that the drop
-raises, so a handler's panic ends no worker whatever its payload.
+deadline, before a read and after the TLS library's fill and ahead of any copy, whether the fill gave bytes, an
+end or an error; a fill that the transport's own timeout ends keeps its kind. So plaintext that the TLS library
+already holds, or that a fill brings at the deadline, reaches no handler past that deadline. A worker drops a
+caught panic's payload where it is text, a `String` or a `&'static str`, and leaks a payload of any other type
+without running its destructor, so an unwinding handler's panic that a worker catches ends no worker; a direct
+call of `Listener::connection` passes the handler's unwind to its caller.
+
+This entry ends, on the point it names, a sentence of the same file's list: "`Bound::serve(handler)` starts the
+eight workers in a second and answers a `Serving`, so the entry settles its start between the two". From this
+change the entry settles its start behind `Bound::serve` and the start of the writer of the start line.
 
 This entry also ends, on the point it names, a sentence of the same file: "the entry settles the health file,
 starts the workers with one handler that answers 503 with 0 bytes, and prints

@@ -371,10 +371,11 @@ fn work(shared: &Shared) {
     }
 }
 
-/// `discard` leaks the secondary payload because its destructor could also panic.
 fn discard(payload: Box<dyn Any + Send>) {
-    if let Err(again) = panic::catch_unwind(AssertUnwindSafe(move || drop(payload))) {
-        mem::forget(again);
+    if payload.is::<String>() || payload.is::<&'static str>() {
+        drop(payload);
+    } else {
+        mem::forget(payload);
     }
 }
 
@@ -458,35 +459,36 @@ struct Body<'s, 'a, T: Transport> {
     late: bool,
 }
 
-impl<T: Transport> Body<'_, '_, T> {
-    fn passed(&self) -> bool {
-        let timed = &self.take.get_ref().sock;
-        (timed.now)() >= timed.deadline
-    }
-}
-
 impl<T: Transport> Read for Body<'_, '_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let wanted = !buf.is_empty() && self.take.limit() > 0;
         if !wanted {
             return Ok(0);
         }
-        if self.passed() {
-            self.late = true;
-            return Err(io::ErrorKind::TimedOut.into());
-        }
         let (now, deadline) = {
             let timed = &self.take.get_ref().sock;
             (timed.now, timed.deadline)
         };
-        let filled = self.take.fill_buf();
-        let held = filled.inspect_err(|error| self.late |= late(error.kind()))?;
-        if held.is_empty() {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
         if now() >= deadline {
             self.late = true;
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        let filled = self.take.fill_buf();
+        let passed = now() >= deadline;
+        let held = match filled {
+            Err(error) if late(error.kind()) => {
+                self.late = true;
+                return Err(error);
+            }
+            Ok(_) | Err(_) if passed => {
+                self.late = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(error) => return Err(error),
+            Ok(held) => held,
+        };
+        if held.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let taken = held.len().min(buf.len());
         buf[..taken].copy_from_slice(&held[..taken]);

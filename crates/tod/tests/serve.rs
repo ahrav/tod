@@ -3974,25 +3974,20 @@ mod sv_27_the_listeners_rows {
             let case = Case::new("serve-row-absent");
             let stand_in = StandIn::serving(&keys);
             let mut references = support::references();
-            let started: &[&str] = match absent {
-                "key" => {
-                    references.key = None;
-                    &[]
-                }
-                _ => {
-                    references.chain = None;
-                    &[]
-                }
-            };
+            match absent {
+                "key" => references.key = None,
+                _ => references.chain = None,
+            }
             let wait = support::guarded_read();
             settled(
                 &case,
                 through(&case, &LINE, &stand_in, references, wait),
                 "listener",
             );
+            let started = stand_in.order();
             assert_eq!(
-                stand_in.order(),
                 started,
+                Vec::<String>::new(),
                 "an absent {absent} starts no child"
             );
             case.finish();
@@ -4047,6 +4042,7 @@ mod sv_27_the_listeners_rows {
         stand_in.answer(support::CHAIN, &support::answer("String", &keys.chain_pem));
         stand_in.answer(support::ANCHOR, &support::answer("String", &keys.front_pem));
         settled(&case, written_by(&case, &LINE, &stand_in), "listener");
+        assert_eq!(stand_in.order(), [support::KEY], "the key's read alone");
         case.finish();
     }
 
@@ -4067,6 +4063,8 @@ mod sv_27_the_listeners_rows {
                 stand_in.answer(support::ANCHOR, &support::answer("String", anchor));
             }
             settled(&case, written_by(&case, &LINE, &stand_in), "gate");
+            let order = [support::KEY, support::CHAIN, support::ANCHOR];
+            assert_eq!(stand_in.order(), order, "the anchor's read is the third");
             case.finish();
         }
         let case = Case::new("serve-row-anchor-late");
@@ -4267,6 +4265,8 @@ mod sv_27_the_listeners_rows {
         let outcome = through(&case, &words, &stand_in, support::unwired(), wait);
         assert_eq!(outcome, (0, vec!["starting", "unhealthy"]));
         assert_eq!(support::status(&case.layout()), support::gate());
+        let order = [support::KEY, support::CHAIN];
+        assert_eq!(stand_in.order(), order, "no read of an anchor");
         case.finish();
     }
 

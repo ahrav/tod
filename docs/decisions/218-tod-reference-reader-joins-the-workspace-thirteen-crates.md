@@ -12,6 +12,6 @@ release, and returns the value that the answer names". It forbids unsafe code an
 The workspace's member pattern `crates/*` takes it in, and `tod` takes it as an optional dependency behind the new
 default feature `reference-reader`, which the feature `listener-https` takes in.
 
-Its direct dependencies are `serde_json` with default features off and `alloc` on, as the workspace declares
-it, and `zeroize` with default features off and `alloc` on. The lock file gains the crate's own entry and the
-dependency lists of the crates that name it; `serde_json` and `zeroize` stand in it already. Every other line of the replaced entry stands.
+Its direct dependencies are `serde` and `serde_json` with default features off and `alloc` on, as the workspace
+declares them, and `zeroize` with default features off and `alloc` on. The lock file gains the crate's own entry
+and the dependency lists of the crates that name it; `serde`, `serde_json` and `zeroize` stand in it already. Every other line of the replaced entry stands.

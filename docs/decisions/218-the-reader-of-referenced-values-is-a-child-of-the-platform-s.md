@@ -10,7 +10,7 @@ entry takes them as `tod::serve::References` from its caller. No key stands in a
 The reader is one type, `Reader`, with one function, `Reader::read`. It starts the platform's command-line client
 as a child at a path that the entry takes as an argument and reads the child's output through a pipe into a buffer
 of one allocation, `Zeroizing<Vec<u8>>`, which is zeroed on release; the value comes back as `Zeroizing<String>`.
-The five facts that LS-10 leaves open:
+The facts that LS-10 leaves open:
 
 - The reference's grammar: ASCII letters, digits, `_`, `.`, `/` and `-`, not empty and with no leading `-`, so a
   reference is never read as an option. A reference outside it starts no child and reads `Fault::Reference`.
@@ -38,18 +38,21 @@ The five facts that LS-10 leaves open:
   child holds both descriptors, so no file that it opens later takes their numbers.
 - The client's home: the client reads command aliases from `.aws/cli/alias` and service models from `.aws/models`
   under its home (`awscli/alias.py` and `awscli/botocore/loaders.py` of 2.38.0), which `AWS_CONFIG_FILE` does
-  not cover. Before each start of a child the reader refuses a home where an entry stands at either path, where
-  a link stands on the way to one, or where a lookup fails for a cause other than an absent entry, with
-  `Fault::Home`, and starts no child. The check reads names before the spawn: it holds against files that stand
-  when the read begins, and a process of the run's user that changes the home while a child runs stands outside
-  it. The reader also refuses a client's path or a home that is not absolute with `Fault::Start`, and the entry
+  not cover. Before each start of a child the reader refuses, with `Fault::Home` and no child started, a home
+  that is itself a link, a home where an entry stands at either path, a component on the way to one that is not
+  a directory of the home's owner with no write bit for a group or others, and a lookup that fails for a cause
+  other than an absent entry. The check reads names before the spawn: it holds against entries that stand when
+  the read begins and against other accounts that cannot write the checked directories; a process of the run's
+  user that changes the home while a child runs stands outside it. The reader also refuses a client's path or a
+  home that is not absolute with `Fault::Start`, and the entry
   makes the client's path absolute against its caller's working directory before its first write.
 - The deadline and the wait are parameters of the reader. The entry's constant `tod::serve::READ_DEADLINE` is 5
   seconds, which `main` passes from PR8 on. The wait, `tod_reference_reader::Wait`, is given the end of the
   child's output and the deadline and says whether the output ended in time; `Box::new(Ended::within)` waits on the
   system's clock, and a case passes one that reports the deadline as passed at once, so a hung child is played
   with no real time. The deadline is counted from the instant before the spawn: `Ended::within` waits for the
-  time left of it, and a result that arrives once it is spent reads `Fault::Late`. It covers the end of the output
+  time left of it, and a result that it observes once the deadline is spent reads `Fault::Late`, its buffer
+  zeroed. It covers the end of the output
   and the child's exit: the thread that reads the output then checks the child every millisecond
   (`tod_reference_reader::EXIT_POLL`) until it has exited, and reports both together. The spawn itself runs on
   the calling thread, and no timer interrupts it. A passed deadline, a fault and a panic of the wait each kill a
@@ -63,20 +66,24 @@ is a bare word, `Fault::word`, that holds no byte of the output. The deadline of
 are working figures. The reader parses the answer from the buffer through `serde`'s visitors: an object that
 holds `Parameter` once, itself an object that holds the strings `Type` and `Value` once each. An array in the
 place of either object, a repeated member or a missing one reads `Fault::Answer`, and other members are skipped
-unread. The `Value` string moves into a `Zeroizing<String>` as soon as it is parsed.
+unread; the whole output must be UTF-8 before the parse starts, so a byte of a skipped member is judged as well.
+A string in the place of either object reads `Fault::Answer` through a fixed error, so the parser's error holds
+no byte of the output. The `Value` string moves into a `Zeroizing<String>` as soon as it is parsed.
 
 What the zeroing covers: the reader's buffer, the `Value` string from the moment it is parsed, and the value it
-returns. Copies of the key stand outside them and are released unzeroed: a PEM value always holds escaped line
-ends in JSON, so every key passes through `serde_json`'s own scratch buffer; the PEM parser of
-`rustls-pki-types` collects the key's base64 text in a buffer of its own; and for a SEC1 key the TLS library's
-`ring` provider builds two conversion buffers that it releases unzeroed, while it zeroes the decoded key it is
-given. None of them reaches a file, a log, an error value or a command line. A
-grandchild of the client that keeps the output's pipe open keeps the thread that reads it, with its buffer, until
-it closes the pipe; the read itself ends at its deadline, and a late read ends the start.
+returns. Copies of the key stand outside them and are released unzeroed, among them: a PEM value always holds
+escaped line ends in JSON, so every key passes through `serde_json`'s own scratch buffer, which may also leave
+earlier allocations behind as it grows; the PEM parser of `rustls-pki-types` collects the key's base64 text and
+its decoded bytes in buffers of its own, a partial or skipped block's among them; and for a SEC1 key the TLS
+library's `ring` provider builds two conversion buffers for each curve it tries, while it zeroes the decoded key
+it is given. The signing key that the provider builds stays in memory for the listener's life. None of them
+reaches a file, a log, an error value or a command line. A grandchild of the client that keeps the output's pipe
+open keeps the thread that reads it, with its buffer, until it closes the pipe; the wait for the read ends at the
+deadline, the spawn aside, and a late read ends the start.
 
-The client's home, `var/tod/client`, is made with mode 0700 behind the open of `data` and judged as `var/tod` is: a home that a group or
-others can write is refused, one that lacks an owner bit is given 0700, and one that keeps the owner's bits with
-no write bit for a group or others, such as 0755, keeps its mode.
+The client's home, `var/tod/client`, is made with mode 0700 behind the open of `data` and judged as `var/tod`
+is: a home that a group or others can write is refused, one that lacks an owner bit is given 0700, and one that
+keeps the owner's bits with no write bit for a group or others, such as 0755, keeps its mode.
 
 The client's path is one constant of the binary, `tod::serve::CLIENT_PROGRAM`, `/usr/bin/aws`, the path of the
 package that the host image's public page describes (https://docs.aws.amazon.com/linux/al2023/ug/awscli2.html),

@@ -1098,6 +1098,10 @@ impl Drop for StandIn {
             .flatten()
         {
             let Ok(pipe) = pipe else { continue };
+            let held = pipe.file_type();
+            if !held.is_ok_and(|kind| std::os::unix::fs::FileTypeExt::is_fifo(&kind)) {
+                continue;
+            }
             let mut release = fs::OpenOptions::new();
             std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
             drop(release.open(pipe.path()));

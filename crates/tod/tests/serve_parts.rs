@@ -2316,15 +2316,22 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     fn a_client_home_that_the_layout_would_refuse_leaves_each_write_of_the_health_file() {
         let case = Case::new("health-client");
         let (mut file, _) = health(&case, no_stops());
-        file.write(Status::Starting).expect("a first write");
         let client = case.tod().join("client");
         fs::write(&client, "a file at the client's home").expect("a file");
-        file.write(Status::Healthy)
-            .expect("a write beside the file");
-        file.write(Status::Unhealthy(Reason::Stores))
-            .expect("a store's fault is written beside the file");
-        assert_eq!(read(&case)["status"], "unhealthy");
-        assert_eq!(read(&case)["reason"], "stores");
+        let rows = [
+            (Status::Starting, "starting", serde_json::Value::Null),
+            (Status::Healthy, "healthy", serde_json::Value::Null),
+            (
+                Status::Unhealthy(Reason::Stores),
+                "unhealthy",
+                "stores".into(),
+            ),
+        ];
+        for (status, word, reason) in rows {
+            file.write(status).expect("a write beside the file");
+            assert_eq!(read(&case)["status"], word);
+            assert_eq!(read(&case)["reason"], reason, "{word}");
+        }
         fs::remove_file(&client).expect("the file is removed");
         case.finish(&[], &[]);
     }

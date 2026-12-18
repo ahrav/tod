@@ -67,6 +67,7 @@ impl Layout {
     }
 
     pub fn make_client(&self) -> io::Result<()> {
+        self.make()?;
         stores::make_owned_dir(&self.client, stores::run_user()?)
     }
 

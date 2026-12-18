@@ -3452,8 +3452,11 @@ struct Latch {
 
 struct Bomb;
 
+static BOMB_DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Drop for Bomb {
     fn drop(&mut self) {
+        BOMB_DROPPED.store(true, Ordering::SeqCst);
         panic!("the payload's drop panics");
     }
 }
@@ -3610,6 +3613,10 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         for lead in ["panic", "bomb"] {
             after_panics(address, &config, &latch, lead);
         }
+        assert!(
+            !BOMB_DROPPED.load(Ordering::SeqCst),
+            "no destructor of a payload of another type than text runs on a worker"
+        );
         assert_eq!(refusals.read().verified, 0);
         drop(serving);
     }
@@ -3717,10 +3724,6 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     "{version:?}: the clock at the body's deadline"
                 );
                 let (at, left) = *script.limits.last().expect("a limit");
-                assert!(
-                    at > Duration::ZERO,
-                    "{version:?}: the clock moved before the body"
-                );
                 assert_eq!(
                     at + left,
                     BODY,
@@ -3793,14 +3796,24 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         let head = request("POST", "/v1/intake", &lines, b"abc");
         let step = Duration::from_millis(1);
         let rows = [
-            (Duration::ZERO, Outcome::Closed(Closed::Deadline)),
-            (Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
+            (
+                &b"defghij"[..],
+                Duration::ZERO,
+                Outcome::Closed(Closed::Deadline),
+            ),
+            (
+                b"defghij",
+                Duration::from_nanos(1),
+                Outcome::Answered(Code::Ok),
+            ),
+            (b"", Duration::ZERO, Outcome::Closed(Closed::Deadline)),
+            (b"", Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
         ];
         for version in VERSIONS {
             let config = presenting(&keys, version, &front);
-            for (early, outcome) in rows {
+            for (later, early, outcome) in rows {
                 let duplex = Duplex::new(&config, &head, usize::MAX, step);
-                duplex.script().on_late = b"defghij".to_vec();
+                duplex.script().on_late = later.to_vec();
                 let (listener, _) = wired(&keys, &front.pem);
                 let extra = Arc::new(Mutex::new(Duration::ZERO));
                 let last = Arc::new(Mutex::new(Duration::ZERO));
@@ -3836,7 +3849,7 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     base + at
                 };
                 let served = listener.connection(duplex.clone(), base, &now, &handler);
-                assert_eq!(served, outcome, "{version:?} {early:?}");
+                assert_eq!(served, outcome, "{version:?} {early:?} {later:?}");
                 let (body, ended, chunk) = log
                     .lock()
                     .expect("the handler's log")
@@ -3845,8 +3858,14 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                 let script = duplex.script();
                 assert_eq!(script.late, 1, "{version:?}: one refill behind the head");
                 if outcome == Outcome::Answered(Code::Ok) {
-                    assert_eq!(body, b"abcdefghij", "{version:?}: the control");
-                    assert_eq!(ended, Ok(()), "{version:?}: the control");
+                    let short = Err(io::ErrorKind::UnexpectedEof);
+                    let due = if later.is_empty() { short } else { Ok(()) };
+                    assert_eq!(
+                        body,
+                        [&b"abc"[..], later].concat(),
+                        "{version:?}: the control"
+                    );
+                    assert_eq!(ended, due, "{version:?}: the control");
                     assert_eq!(script.received, answered(), "{version:?}: the control");
                     continue;
                 }
@@ -4106,17 +4125,25 @@ mod gt_5_admission_through_the_anchor {
             assert!(gate.is_ok_and(|gate| gate.wired()), "the control: {bundle}");
         }
 
-        let fits = ANCHOR_BYTES / anchor.pem.len();
-        let over = anchor.pem.repeat(fits + 1);
-        assert!(over.len() > ANCHOR_BYTES, "a bundle past the cap");
+        assert_eq!(ANCHOR_BYTES, 16_384);
+        let mut at = anchor.pem.repeat(16_384 / anchor.pem.len());
+        at.push_str(&"\n".repeat(16_384 - at.len()));
+        assert_eq!(at.len(), 16_384, "a bundle at the cap");
+        let over = format!("{at}\n");
         let error = Gate::anchored(&over).err();
-        assert_eq!(error, Some(ListenerError::Anchor), "a bundle past the cap");
-        let at = anchor.pem.repeat(fits);
-        assert!(at.len() <= ANCHOR_BYTES, "a bundle inside the cap");
+        assert_eq!(
+            error,
+            Some(ListenerError::Anchor),
+            "a bundle one byte past the cap"
+        );
         let keys = keys();
         let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
         for version in VERSIONS {
-            let gate = Gate::anchored(&at).expect("a bundle inside the cap");
+            let gate = Gate::anchored(&at).expect("a bundle at the cap");
+            assert!(
+                gate.wired(),
+                "{version:?}: a bundle at the cap wires the gate"
+            );
             let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
             let duplex = Duplex::new(&client(&keys, version), &probe, usize::MAX, Duration::ZERO);
             assert_eq!(

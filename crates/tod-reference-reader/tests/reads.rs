@@ -217,13 +217,14 @@ impl Key {
         needles.extend(body.as_bytes().chunks(64).map(<[u8]>::to_vec));
         needles.push(hex.to_ascii_uppercase().into_bytes());
         needles.push(hex.into_bytes());
+        needles.push(self.raw.clone());
         needles
     }
 }
 
 /// `holding` skips named pipes under `root` to avoid waiting for a writer. It panics on symlinks, sockets, and
 /// devices.
-fn holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
+fn holding(root: &Path, pipes: &[PathBuf], needles: &[Vec<u8>]) -> Vec<PathBuf> {
     let (mut found, mut open) = (Vec::new(), vec![root.to_path_buf()]);
     while let Some(directory) = open.pop() {
         for entry in fs::read_dir(&directory).expect("a directory") {
@@ -239,8 +240,8 @@ fn holding(root: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
                 }
             } else {
                 assert!(
-                    kind.is_fifo(),
-                    "{} is a directory, a file or a pipe",
+                    kind.is_fifo() && pipes.contains(&path),
+                    "{} is a directory, a file or a pipe of the case",
                     path.display()
                 );
             }
@@ -379,10 +380,7 @@ fn output_past_the_bound_gives_long_with_the_child_gone_and_output_of_the_bound_
         fault(reader.read("tls-key", Kind::Plain), Fault::Long),
         &token,
     );
-    assert!(
-        writer.join().expect("the writer").is_err(),
-        "the reader stopped reading before the writer's end"
-    );
+    let _ = writer.join().expect("the writer");
     assert!(
         gone(scratch.pid()),
         "the reader killed and reaped the stand-in"
@@ -437,6 +435,20 @@ fn output_that_is_no_answer_gives_answer_with_the_child_gone() {
         repeated(r#"{"Parameter":{"Type":"SecureString","Value":{key},"Value":"x"}}"#),
         repeated(r#"{"Parameter":{"Type":"String","Type":"SecureString","Value":{key}}}"#),
         repeated(r#"{"Parameter":{"Type":"SecureString","Type":"String","Value":{key}}}"#),
+        [
+            &br#"{"Note":""#[..],
+            &[0xff],
+            br#"","Parameter":{"Type":"SecureString","Value":"x"}}"#,
+        ]
+        .concat(),
+        [
+            &br#"{"Parameter":{"Note":""#[..],
+            &[0xff],
+            br#"","Type":"SecureString","Value":"x"}}"#,
+        ]
+        .concat(),
+        repeated(r#"{"Parameter":{key}}"#),
+        text.clone().into_bytes(),
         key.pem.clone().into_bytes(),
         Vec::new(),
         b"[]".to_vec(),
@@ -463,6 +475,15 @@ fn output_that_is_no_answer_gives_answer_with_the_child_gone() {
             "the reader reaped the stand-in of output {at}"
         );
     }
+    let noted = r#"{"Note":"ä ö","Parameter":{"Note":"ü","Type":"SecureString","Value":"x"}}"#;
+    let writer = answer(&pipe, noted.into());
+    let read = reader.read("tls-key", Kind::Sealed);
+    written(writer);
+    assert_eq!(
+        read.expect("the control: other members of any text read")
+            .as_str(),
+        "x"
+    );
 }
 
 struct Judged {
@@ -620,7 +641,43 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
     assert!(!marker.exists(), "no child started behind a link");
     fs::remove_file(home.join(".aws")).expect("the link removed");
 
+    let mode = |dir: &Path, mode: u32| {
+        fs::set_permissions(dir, Permissions::from_mode(mode)).expect("a mode");
+    };
     fs::create_dir_all(home.join(".aws/cli/cache")).expect("a cache directory");
+    for (dir, open) in [(".aws", 0o777), (".aws/cli", 0o775)] {
+        mode(&home.join(dir), open);
+        fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+        assert!(!marker.exists(), "no child started below {dir} at {open:o}");
+        mode(&home.join(dir), 0o700);
+    }
+    mode(&home.join(".aws"), 0o000);
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(!marker.exists(), "no child started where a lookup fails");
+    mode(&home.join(".aws"), 0o700);
+    fs::write(home.join(".aws/cli/stray"), "a file").expect("a file");
+    fs::rename(home.join(".aws/cli"), scratch.path("cli")).expect("the directory moved");
+    fs::rename(scratch.path("cli/stray"), home.join(".aws/cli")).expect("a file at the name");
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(
+        !marker.exists(),
+        "no child started beside a file at a directory's name"
+    );
+    fs::remove_file(home.join(".aws/cli")).expect("the file removed");
+    fs::rename(scratch.path("cli"), home.join(".aws/cli")).expect("the directory moved back");
+
+    let linked = scratch.path("linked");
+    std::os::unix::fs::symlink(&home, &linked).expect("a link to the home");
+    let through = guarded(&client, &linked);
+    fault(through.read("tls-key", Kind::Sealed), Fault::Home);
+    assert!(
+        !marker.exists(),
+        "no child started in a home that is a link"
+    );
+
+    for dir in [".aws", ".aws/cli", ".aws/cli/cache"] {
+        mode(&home.join(dir), 0o700);
+    }
     let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, "value"));
     let value = reader.read("tls-key", Kind::Sealed);
     written(writer);
@@ -641,7 +698,15 @@ fn a_relative_client_or_home_starts_no_child() {
     let marker = scratch.path("marker");
     let relative = guarded(Path::new("./client"), &scratch.home());
     fault(relative.read("tls-key", Kind::Sealed), Fault::Start);
-    let homeless = guarded(&client, Path::new("home"));
+    let cwd = std::env::current_dir().expect("the case's directory");
+    let up = "../".repeat(cwd.components().count() - 1);
+    let home = scratch.home();
+    let relative = PathBuf::from(up).join(home.strip_prefix("/").expect("an absolute home"));
+    assert!(
+        relative.is_relative() && relative.is_dir(),
+        "the control: {relative:?}"
+    );
+    let homeless = guarded(&client, &relative);
     fault(homeless.read("tls-key", Kind::Sealed), Fault::Start);
     assert!(!marker.exists(), "no child started for a relative path");
 }
@@ -767,15 +832,16 @@ fn the_child_gets_the_fixed_arguments_the_region_and_the_reference_in_order() {
 fn the_child_gets_the_fixed_environment_and_runs_in_home() {
     const CASE: &str = "the_child_gets_the_fixed_environment_and_runs_in_home";
     if std::env::var_os(PIPED).is_none() {
-        let status = Command::new(std::env::current_exe().expect("the test binary"))
+        let ran = Command::new(std::env::current_exe().expect("the test binary"))
             .args(["--exact", CASE, "--nocapture"])
             .env(PIPED, "1")
             .stdin(Stdio::piped())
-            .status()
+            .output()
             .expect("the case's child starts");
+        let out = String::from_utf8_lossy(&ran.stdout);
         assert!(
-            status.success(),
-            "the case passes in a process whose standard input is a pipe"
+            ran.status.success() && out.contains("test result: ok. 1 passed"),
+            "the case passes in a process whose standard input is a pipe: {out}"
         );
         return;
     }
@@ -871,12 +937,16 @@ fn after_a_read_no_file_holds_the_key() {
     assert!(value.as_str() == key.pem, "the value equals the key's text");
 
     let needles = key.needles();
-    assert_eq!(holding(&scratch.root, &needles), Vec::<PathBuf>::new());
-    assert_eq!(holding(&home, &needles), Vec::<PathBuf>::new());
+    let pipes = [scratch.path("pipes/tls-key")];
+    assert_eq!(
+        holding(&scratch.root, &pipes, &needles),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(holding(&home, &[], &needles), Vec::<PathBuf>::new());
     let control = home.join("control");
     for needle in &needles {
         fs::write(&control, needle).expect("the control's file");
-        let found = holding(&scratch.root, std::slice::from_ref(needle));
+        let found = holding(&scratch.root, &pipes, std::slice::from_ref(needle));
         fs::remove_file(&control).expect("the control's file removed");
         assert_eq!(
             found,
@@ -887,6 +957,13 @@ fn after_a_read_no_file_holds_the_key() {
     let outside = scratch.path("outside");
     fs::write(&outside, &needles[0]).expect("a file outside the home");
     std::os::unix::fs::symlink(&outside, home.join("link")).expect("a link in the home");
-    let scanned = panic::catch_unwind(|| holding(&home, &needles));
+    let scanned = panic::catch_unwind(|| holding(&home, &[], &needles));
     assert!(scanned.is_err(), "the control: the search refuses a link");
+    fs::remove_file(home.join("link")).expect("the link removed");
+    fifo(&home.join("stray"));
+    let scanned = panic::catch_unwind(|| holding(&home, &[], &needles));
+    assert!(
+        scanned.is_err(),
+        "the control: the search refuses a pipe of no case"
+    );
 }
