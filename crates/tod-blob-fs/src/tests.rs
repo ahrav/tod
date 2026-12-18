@@ -2924,6 +2924,14 @@ fn repaged(path: &Path, page: i64) {
         (page, "wal"),
         "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
     );
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode back");
+    assert_eq!(
+        (found, mode.as_str()),
+        (page, "wal"),
+        "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
+    );
     plain.close().expect("close the plain connection");
 }
 
