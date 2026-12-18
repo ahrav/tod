@@ -50,6 +50,7 @@ pub enum Closing {
 /// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
 /// of one. With `probe` the scenario holds one slot beside the plan's slots, which probes the source's intake
 /// health; the plan draws the same tasks with it and without it.
+/// Enabling `operator` adds one `Operator` slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
@@ -57,6 +58,7 @@ pub struct Shape {
     pub goal_pair: bool,
     pub cancel: bool,
     pub probe: bool,
+    pub operator: bool,
     pub waits: Waits,
     pub profile: Profile,
 }
@@ -69,6 +71,10 @@ pub struct TaskPlan {
     pub findings: usize,
     pub expected: ExpectedWork,
     pub ahead: bool,
+    /// Each slot's run step tries in the fault phase, once each, a step and a park over the transaction
+    /// bound, which name `BULK` intents.
+    pub bulk: bool,
+    pub park_early: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -184,6 +190,8 @@ impl TaskPlan {
             tasks,
             closing,
             ahead: shape.waits.ahead,
+            bulk: false,
+            park_early: false,
         }
     }
 
@@ -217,6 +225,58 @@ impl TaskPlan {
         }
         pushes
     }
+
+    /// Repeats of the plan's arrivals, each under its original's delivery key. A first row gets two: one
+    /// becomes ready when the store holds the row's event, the other when it also holds the task that event
+    /// starts. A later row gets one, which becomes ready when the store holds both the row's event and the
+    /// task.
+    #[must_use]
+    pub fn repeats(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
+        for (task, planned) in self.tasks.iter().enumerate() {
+            let finding = planned.finding;
+            for bound in [false, true] {
+                pushes.push(Push {
+                    source: 0,
+                    ready: Box::new(move |view| {
+                        let stored = view.world.unique_event(&delivery(task, 0)).is_some();
+                        stored && (!bound || stored_task(view, task).is_some())
+                    }),
+                    content: Box::new(move |view| {
+                        let subjects = finding.map(|at| view.world.subject(at)).into_iter();
+                        arrival(task, 0, subjects.collect())
+                    }),
+                });
+            }
+            for row in 1..planned.rows.len() {
+                pushes.push(Push {
+                    source: 0,
+                    ready: Box::new(move |view| {
+                        view.world.unique_event(&delivery(task, row)).is_some()
+                            && stored_task(view, task).is_some()
+                    }),
+                    content: Box::new(move |view| {
+                        let id = stored_task(view, task).expect("the task is stored");
+                        arrival(task, row, Vec::new()).with_task(id)
+                    }),
+                });
+            }
+        }
+        pushes
+    }
+}
+
+/// The count of intents in a step over the bound. With the step's fence, its task and one more entry (a
+/// handled event, or a park's check of its witness wait) they are 66 entries, two more than a transaction
+/// holds.
+pub const BULK: usize = 63;
+
+/// The `n`-th intent of a step over the bound at the destination of fixture ordinal `to`. Each has a kind
+/// of its own, so each names an operation of its own.
+#[must_use]
+pub fn bulk_request(to: usize, n: usize) -> EffectRequest {
+    let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
+    EffectRequest::new(kind, destination(to), b"bulk".to_vec())
 }
 
 /// An intent of `kind` `send` at the destination of fixture ordinal `to`, with `payload`.
