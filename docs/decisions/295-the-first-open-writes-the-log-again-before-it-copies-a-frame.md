@@ -153,7 +153,7 @@ this entry states what they do.
 The lane's probe, a session that built none of the change, planted 73 defects in `rewrite`, `empty_log` and
 `admit`, one at a time in a scratch copy, and ran the crate's cases over each. The cases as the review lane left
 them turned red on 66 of the 73, and the cases as the probe leaves them on 71, with the unplanted tree green in
-8 of 8 runs beside each pass. The probe's cases: a log cut short of its one counted frame refuses a direct call of
+28 of 28 runs beside them. The probe's cases: a log cut short of its one counted frame refuses a direct call of
 `rewrite`; a reading taken beside a writer and an index header whose two copies differ answers busy with the
 frame count -1 and refuses the call with code 5 and nothing read, written or synced; the second-write case's log
 holds the 1,308 frames above; an entry that left the log's name behind the step's check refuses the open at "sync
@@ -242,8 +242,8 @@ sync-fault harness's model of the page cache (the harness of the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-15` at `4eb7281c`; the cases stand on no branch). In each case
 an open runs the step beside a log that holds bytes and the sync of the emptied log fails, so the open returns no
 handle; the next open then reads every acknowledged append and appends three times. In one case the holder is a
-producer in another process that keeps the spool open behind one append: the step ran beside it, since its idle
-connection held a lock on the directory and one on the log's index and none on the spool's file. In three cases
+producer in another process that keeps the spool open behind one append: the step ran beside it, since the idle
+producer held the directory's lock and one lock on the log's index and none on the spool's file. In three cases
 the holder is a descriptor that keeps the directory's lock shared and holds no connection, behind a log whose
 every sync passed and behind a failed sync of the log that left its pages dirty or clean. In the fifth no holder
 stands, and the next open syncs the empty entry. Beside a holder the next open synced the directory alone, which
