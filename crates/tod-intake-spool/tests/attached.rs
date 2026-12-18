@@ -20,6 +20,7 @@ use scratch::Scratch;
 const NOW: u64 = 1_790_000_000_000;
 const IDLE: &str = "an_idle_connection_leaves_the_first_handle_on_the_shared_index";
 const READER: &str = "a_first_open_beside_another_process_reader_answers_within_its_bound";
+const PRODUCER: &str = "an_open_beside_a_producer_of_another_process_joins_and_runs_no_step";
 
 fn source() -> SourceId {
     SourceId::new("producer").expect("a source")
@@ -179,5 +180,70 @@ fn a_first_open_beside_another_process_reader_answers_within_its_bound() {
     let handle = IntakeSpool::open(&dir).expect("open once the reader has left");
     assert_eq!(keys(&handle), "a", "the delivery stands");
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn an_open_beside_a_producer_of_another_process_joins_and_runs_no_step() {
+    if kill::role().is_some() {
+        child();
+    }
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "attached-producer");
+    let dir = case.spool("spool");
+    let created = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+    created.append(&source(), &arrival("a")).expect("append");
+    drop(created);
+    let producer = Child::spawn(PRODUCER, "peer", kill::seed(), &dir);
+    assert_eq!(
+        producer.line("the producer's first read"),
+        "a",
+        "the producer opens the spool"
+    );
+    assert_eq!(
+        producer.line("the producer's append"),
+        "a,c",
+        "the producer appends once and stands"
+    );
+    let stored = || {
+        let named = |(name, _): &(String, Vec<u8>)| name == "spool.db" || name == "spool.db-wal";
+        snapshot(&dir).into_iter().filter(named).collect::<Vec<_>>()
+    };
+    let lengths = |files: &[(String, Vec<u8>)]| {
+        let each = |(name, bytes): &(String, Vec<u8>)| (name.clone(), bytes.len());
+        files.iter().map(each).collect::<Vec<_>>()
+    };
+    let before = stored();
+    assert!(
+        before
+            .iter()
+            .any(|(name, bytes)| name == "spool.db-wal" && !bytes.is_empty()),
+        "the log holds the producer's frames"
+    );
+    let wal = std::fs::File::open(dir.join("spool.db-wal")).expect("open the producer's log");
+    let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
+    wal.set_modified(past)
+        .expect("set the log's modification time");
+    let joined = IntakeSpool::open(&dir).expect("the open beside the producer");
+    assert_eq!(
+        wal.metadata()
+            .and_then(|m| m.modified())
+            .expect("read the log's modification time"),
+        past,
+        "the join must not rewrite even identical log bytes"
+    );
+    let after = stored();
+    assert_eq!(
+        (lengths(&after), after == before),
+        (lengths(&before), true),
+        "beside a producer of another process that keeps the spool open behind one append, the open joins and \
+         runs no step: the spool's file and its log keep their lengths and their bytes"
+    );
+    assert_eq!(
+        keys(&joined),
+        "a,c",
+        "the joining handle reads the producer's append"
+    );
+    producer.finish("the producer's end");
+    drop(joined);
     case.remove();
 }
