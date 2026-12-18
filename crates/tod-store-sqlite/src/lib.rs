@@ -977,8 +977,9 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
         return Err(HELD);
     };
     let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
-    let end = u64::try_from(frames.saturating_mul(24 + page).saturating_add(32)).unwrap_or(0);
-    let held = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
+    let end =
+        u64::try_from(frames.saturating_mul(24 + page).saturating_add(32)).unwrap_or(u64::MAX);
+    let require = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
     let begun = match connection.execute_batch("BEGIN IMMEDIATE") {
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(HELD),
         begun => begun.map_err(OpenError::engine(EMPTY_LOG)),
@@ -993,15 +994,15 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
         }
         sync(log)
     };
-    let written = begun.and(held(state == Ok(TransactionState::Write)));
-    let written = written.and_then(|()| write().map_err(OpenError::io(SYNC_LOG)));
+    let locked = begun.and(require(state == Ok(TransactionState::Write)));
+    let written = locked.and_then(|()| write().map_err(OpenError::io(SYNC_LOG)));
     let roll = || match connection.is_autocommit() {
         true => Ok(()),
         false => connection.execute_batch("ROLLBACK"),
     };
-    let rolled = roll().or_else(|error| roll().and(Err(error)));
+    let rolled = roll().or_else(|error| roll().or(Ok(())).and(Err(error)));
     let rolled = rolled.map_err(OpenError::engine(EMPTY_LOG));
-    written.and(rolled).and(held(connection.is_autocommit()))
+    written.and(rolled).and(require(connection.is_autocommit()))
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
