@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use tod_core::message::is_owner_bound;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::record_store::{
-    PAGE_BOUND, Record, RecordStore, TRANSACTION_BOUND, Versioned,
+    IndexEntry, PAGE_BOUND, Record, RecordStore, TRANSACTION_BOUND, Versioned,
 };
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
@@ -17,7 +17,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
+use crate::ports::{Engine, Probe, Seen, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -661,6 +661,118 @@ pub const UNCOUNTED: &str = "finish.uncounted";
 
 pub const COMPOSED: &str = "finish.composed";
 
+pub const REREAD: &str = "finish.reread";
+
+const ALONE: bool = false;
+
+/// One whole walk of an index entry: the positions of its first and last page in the reads, and its rows.
+struct Walk<'a> {
+    first: usize,
+    last: usize,
+    rows: Vec<&'a Versioned>,
+}
+
+impl Walk<'_> {
+    fn pairs(&self) -> Vec<(Key, u64)> {
+        let pair = |held: &&Versioned| (held.record().key(), held.version());
+        self.rows.iter().map(pair).collect()
+    }
+}
+
+/// The whole walks of `entry` in `reads`, in call order. A walk starts at a page read with no cursor, goes on
+/// with each page read from the key of the last row before it, and ends at its first page that is not full.
+/// `walks` returns `None` when a page violates the cursor sequence or `reads` ends with a walk open.
+fn walks<'a>(reads: &'a [Seen], entry: &IndexEntry) -> Option<Vec<Walk<'a>>> {
+    let (mut whole, mut open) = (Vec::new(), None::<Walk<'a>>);
+    for (at, seen) in reads.iter().enumerate() {
+        let Seen::Page {
+            entry: read,
+            after,
+            full,
+            rows,
+        } = seen
+        else {
+            continue;
+        };
+        if read != entry {
+            continue;
+        }
+        let cursor = |walk: &Walk<'a>| walk.rows.last().map(|held| held.record().key());
+        let mut walk = match (after, open.take()) {
+            (None, None) => Walk {
+                first: at,
+                last: at,
+                rows: Vec::new(),
+            },
+            (Some(key), Some(walk)) if cursor(&walk).as_ref() == Some(key) => walk,
+            _ => return None,
+        };
+        walk.last = at;
+        walk.rows.extend(rows);
+        if *full {
+            open = Some(walk);
+        } else {
+            whole.push(walk);
+        }
+    }
+    open.is_none().then_some(whole)
+}
+
+/// `reread` checks the finishing plan's reads and names the clause that fails. The plan's reads start at the
+/// last read of the task's row by key. A task that serves no finding passes.
+fn reread(after: &Snapshot, reads: &[Seen], task: TaskId, room: usize) -> Result<(), &'static str> {
+    let Some(Serves::Finding(finding)) = after.task(task).map(|held| held.serves) else {
+        return Ok(());
+    };
+    let fence = Key::Task(task);
+    let read_fence = |seen: &Seen| matches!(seen, Seen::Row(key, _) if *key == fence);
+    let plan = reads.iter().rposition(read_fence).ok_or("reads.plan")?;
+    let plan = &reads[plan..];
+    let links = walks(plan, &IndexEntry::OwnerLinkTo(finding)).ok_or("reads.plan")?;
+    let results = walks(plan, &IndexEntry::ResultOf(finding)).ok_or("reads.plan")?;
+    let first = links.first().ok_or("reads.plan")?;
+    let judges = |record: &Record| match record {
+        Record::Link(link) => link.to == finding,
+        Record::Claim(claim) => claim.subject == finding,
+        _ => false,
+    };
+    let kept = after.records().values();
+    let kept = kept.filter(|held| !judges(held.record())).cloned();
+    let claims = results.first().into_iter().flat_map(|walk| &walk.rows);
+    let walked = first.rows.iter().chain(claims);
+    let records = kept.chain(walked.map(|held| (*held).clone()));
+    let sources = after.sources().values().cloned();
+    let destinations = after.destinations().values().cloned();
+    let view = Snapshot::new(after.at(), records, sources, destinations);
+    let rows = counted(&view, task).filter(|rows| stands(rows, after, room));
+    let rows = rows.ok_or("reads.verdict")?;
+    let counts = rows.iter().any(|(key, _)| matches!(key, Key::Link(_)));
+    let same = |walks: &[Walk<'_>]| walks.len() >= 2 && walks[1].pairs() == walks[0].pairs();
+    if (counts || first.rows.len() >= PAGE_BOUND) && !same(&links) {
+        return Err("reads.links");
+    }
+    if counts {
+        let result = results.first().filter(|walk| walk.first > first.last);
+        let result = result.ok_or("reads.results")?;
+        if links[1].first < result.last {
+            return Err("reads.links");
+        }
+        if result.rows.len() >= PAGE_BOUND && !same(&results) {
+            return Err("reads.results");
+        }
+    }
+    let last = links.iter().chain(&results).map(|walk| walk.last).max();
+    let behind = &plan[last.map_or(0, |last| last + 1)..];
+    let past = rows.iter().filter(|(key, _)| !matches!(key, Key::Scope(_)));
+    for (key, version) in past.skip(room) {
+        let again = |seen: &Seen| *seen == Seen::Row(key.clone(), Some(*version));
+        if !behind.iter().any(again) {
+            return Err("reads.room");
+        }
+    }
+    Ok(())
+}
+
 /// `composed` treats a row outside its index as absent when comparing snapshots.
 fn indexed<'a>(view: &'a Snapshot, key: &Key) -> Option<&'a Versioned> {
     view.records().get(key).filter(|held| match held.record() {
@@ -788,6 +900,17 @@ pub fn finished(
     states: &[Arc<Snapshot>],
     room: usize,
 ) -> Tally {
+    finished_by(mark, after, passing, states, room, None)
+}
+
+pub fn finished_by(
+    mark: &Mark,
+    after: &Snapshot,
+    passing: &[Counted],
+    states: &[Arc<Snapshot>],
+    room: usize,
+    reads: Option<&[Seen]>,
+) -> Tally {
     const NAME: &str = "finished";
     let finish = matches!(
         mark.verb,
@@ -800,18 +923,35 @@ pub fn finished(
         return rule(NAME, false);
     };
     let mut tally = rule(NAME, true);
+    let read = || reads.map(|reads| reread(after, reads, lease.task, room));
+    if ALONE && let Some(Err(clause)) = read() {
+        fail(&mut tally, NAME, clause, Key::Task(lease.task));
+        return tally;
+    }
     if protected(after, lease.task) {
         return tally;
     }
     let held = |room| passing.iter().any(|rows| stands(rows, after, room));
     if held(usize::MAX) {
         tally.accepted.insert(UNCOUNTED, 1);
-    } else if held(room) {
+        return tally;
+    }
+    if held(room) {
         tally.accepted.insert(PAST_ROOM, 1);
-    } else if composed(after, states, lease.task, room) {
+        return tally;
+    }
+    let composed = composed(after, states, lease.task, room);
+    let read = read();
+    if composed && read.is_none_or(|read| read.is_ok()) {
         tally.accepted.insert(COMPOSED, 1);
-    } else {
-        fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
+    }
+    match read {
+        Some(Ok(())) => {
+            tally.accepted.insert(REREAD, 1);
+        }
+        Some(Err(clause)) if composed => fail(&mut tally, NAME, clause, Key::Task(lease.task)),
+        None if composed => {}
+        _ => fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task)),
     }
     tally
 }

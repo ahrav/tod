@@ -34,8 +34,8 @@ use crate::faults::{
     Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Stage, Verb, Window, hold,
+    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, Seen,
+    SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -44,7 +44,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step,
-    counted, finished, grounds, registration,
+    counted, finished_by, grounds, registration,
 };
 use crate::world::World;
 
@@ -81,6 +81,9 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
+    /// For a finishing step judged with the oracle on, each read that `Engine::seen` reports for the slot
+    /// since the start mark, in call order.
+    reads: Option<Vec<Seen>>,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -1297,7 +1300,7 @@ impl Run {
             for held in core.windows.values_mut().flatten() {
                 held.take(&after);
             }
-            let passing = rules.finished.as_ref().and_then(|(mark, _)| {
+            let passing = rules.finished.as_ref().and_then(|(mark, ..)| {
                 let held = core.windows.get(&mark.slot)?;
                 let held = held
                     .iter()
@@ -1332,9 +1335,9 @@ impl Run {
         if let Some(mark) = &rules.admitted {
             fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
         }
-        if let Some((mark, room)) = &rules.finished {
+        if let Some((mark, room, reads)) = &rules.finished {
             let (passing, states) = passing.unwrap_or_default();
-            let tally = finished(mark, &after, &passing, &states, *room);
+            let tally = finished_by(mark, &after, &passing, &states, *room, reads.as_deref());
             fold(&mut scratch, ordinal, &after, tally, None);
         }
         #[cfg(test)]
@@ -1489,7 +1492,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
-    finished: Option<(Mark, usize)>,
+    finished: Option<(Mark, usize, Option<Vec<Seen>>)>,
 }
 
 /// One ground of the slot's last verb, judged at the verb's start mark and after each applied commit since.
@@ -2038,7 +2041,9 @@ impl Engine for Run {
                             |(key, _): &&(Key, _)| matches!(key, Key::Link(_) | Key::Claim(_));
                         let fixed = entries - call.checks.iter().filter(counted).count();
                         let room = TRANSACTION_BOUND.saturating_sub(fixed);
-                        rules.finished = Some((mark.clone(), room));
+                        let flight = core.flights.get_mut(&slot);
+                        let reads = flight.and_then(|flight| flight.reads.take());
+                        rules.finished = Some((mark.clone(), room, reads));
                     }
                 }
                 _ => {}
@@ -2077,9 +2082,10 @@ impl Engine for Run {
             }
         );
         let windowed = finish || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let judged = self.world.judged().is_some();
+        let reads = (finish && judged && self.oracle == Oracle::On).then(Vec::new);
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
             let state = Arc::new(self.world.snapshot());
-            let judged = self.world.judged().is_some();
             let grounds = grounds(verb, lease, &state, judged);
             let open = |ground| Held::open(ground, &state);
             grounds.into_iter().map(open).collect()
@@ -2108,8 +2114,17 @@ impl Engine for Run {
             backlog: 0,
             marked: None,
             completion_pending,
+            reads,
         };
         core.flights.insert(slot, flight);
+    }
+
+    fn seen(&self, slot: SlotId, read: &mut dyn FnMut() -> Seen) {
+        let mut core = self.core();
+        let flight = core.flights.get_mut(&slot);
+        if let Some(reads) = flight.and_then(|flight| flight.reads.as_mut()) {
+            reads.push(read());
+        }
     }
 
     fn local(&self, _slot: SlotId) -> bool {

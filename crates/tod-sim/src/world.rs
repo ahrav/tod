@@ -19,7 +19,9 @@ use tod_core::records::{
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use crate::ports::{Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, wired};
+use crate::ports::{
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Seen, SlotId, Verb, hold, wired,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureSource {
@@ -116,6 +118,10 @@ impl Engine for Watch {
 
     fn local(&self, slot: SlotId) -> bool {
         self.engine.local(slot)
+    }
+
+    fn seen(&self, slot: SlotId, read: &mut dyn FnMut() -> Seen) {
+        self.engine.seen(slot, read);
     }
 }
 

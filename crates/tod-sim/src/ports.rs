@@ -368,6 +368,24 @@ pub trait Engine: Send + Sync {
     fn window(&self, _slot: SlotId, _stage: Stage) -> Option<Window> {
         None
     }
+
+    /// For a live slot, the wrapper calls `seen` once after each qualifying read that returns `Ok`, including
+    /// empty pages and key misses. A qualifying read is a page of the entry `OwnerLinkTo` or `ResultOf`, or a
+    /// read of a task, a link or a claim by its key. An engine that keeps the read calls `read` for it.
+    fn seen(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Seen) {}
+}
+
+/// `Seen` captures the result of a live slot's wrapped record-store read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Seen {
+    /// `after` holds the request cursor. `full` means the page contains at least `limit.get()` rows.
+    Page {
+        entry: IndexEntry,
+        after: Option<Key>,
+        full: bool,
+        rows: Vec<Versioned>,
+    },
+    Row(Key, Option<u64>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,6 +472,12 @@ impl Gate {
         }
     }
 
+    fn seen(&self, mut read: impl FnMut() -> Seen) {
+        if !self.is_dead() {
+            self.engine.seen(self.slot, &mut read);
+        }
+    }
+
     fn pass<T>(
         &self,
         call: &Call,
@@ -514,7 +538,12 @@ impl RecordStore for Wrapper<dyn RecordStore> {
     }
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
-        self.gate.pass(&Call::get(key), |_| self.inner.get(key))
+        let held = self.gate.pass(&Call::get(key), |_| self.inner.get(key))?;
+        if matches!(key, Key::Task(_) | Key::Link(_) | Key::Claim(_)) {
+            let version = held.as_ref().map(Versioned::version);
+            self.gate.seen(|| Seen::Row(key.clone(), version));
+        }
+        Ok(held)
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -566,8 +595,17 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let call = Call::plain(Method::RecordsWith);
-        self.gate
-            .pass(&call, |_| self.inner.records_with(entry, after, limit))
+        let read = |_| self.inner.records_with(entry, after, limit);
+        let rows = self.gate.pass(&call, read)?;
+        if matches!(entry, IndexEntry::OwnerLinkTo(_) | IndexEntry::ResultOf(_)) {
+            self.gate.seen(|| Seen::Page {
+                entry: entry.clone(),
+                after: after.cloned(),
+                full: rows.len() >= limit.get(),
+                rows: rows.clone(),
+            });
+        }
+        Ok(rows)
     }
 
     fn records_due(
