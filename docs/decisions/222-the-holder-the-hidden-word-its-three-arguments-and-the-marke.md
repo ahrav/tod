@@ -24,7 +24,12 @@ private layout. Before it opens a store or the sink, `drill::kill::hold` reads b
 at the last component, that `<directory>/drill`, the record store's file and the sink are regular files of the
 run's user with one link and no group or other bits, that the data, records and blobs directories are private
 directories of the run's user, and that each directory from `<directory>` down to the data directory is a
-directory of the run's user that no group or other user can write (`stores::refused`). Behind its first read of
+directory of the run's user that no group or other user can write (`stores::refused`). The check holds the record
+store's log, `store.db-wal`, to the rule of the store's file, a regular file of the run's user with one link and no
+group or other bits, since the byte check behind it reads the log's length through its name and follows a link
+there; the case `the_hidden_word_refuses_a_marked_directory_whose_record_log_is_a_link` reads exit 1 from a marked
+wired root with its own log, and status 2 with the usage line and no open under the root once a link stands at
+the log's name. Behind its first read of
 the marker the holder resolves `<directory>` once to an absolute path and uses that one root for the layout and
 for this check, so a directory inside the root is judged as inside it however the caller spelled the root: the
 exceptions of `stores::refused` for a directory of the system's first user or one with the sticky bit hold above

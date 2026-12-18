@@ -1606,6 +1606,48 @@ mod dr_1_the_hidden_word {
     }
 
     #[test]
+    fn the_hidden_word_refuses_a_marked_directory_whose_record_log_is_a_link() {
+        let (live, elsewhere) = (
+            Case::new("drill-hidden-log"),
+            Case::new("drill-hidden-log-tmp"),
+        );
+        let held = wired(&live);
+        let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
+        let end = elsewhere.root().join("watch-end");
+        let marker = marked(live.root());
+        let at = drill::world::START.as_millis().to_string();
+        let mut passing = Command::new(env!("CARGO_BIN_EXE_tod"));
+        passing
+            .arg(HOLDER)
+            .arg(live.root())
+            .args([at.as_str(), "0"])
+            .env("TMPDIR", &tmp)
+            .current_dir(&cwd)
+            .stdin(Stdio::null());
+        let passed = passing.output().expect("the binary runs");
+        let silent = (Some(1), Vec::new(), Vec::new());
+        let read = (passed.status.code(), passed.stdout, passed.stderr);
+        assert_eq!(read, silent, "the layout passes with the store's own log");
+        let records = live.layout().data().join(tod::stores::RECORDS);
+        let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let aside = elsewhere.root().join("log-aside");
+        fs::rename(&log, &aside).expect("the log is moved aside");
+        std::os::unix::fs::symlink(&aside, &log).expect("a link named as the log");
+        let before = tree(live.root());
+        unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));
+        assert_eq!(tree(live.root()), before, "the root whose log is a link");
+        fs::remove_file(&log).expect("the link is removed");
+        fs::rename(&aside, &log).expect("the log is moved back");
+        drop(held);
+        fs::remove_file(&marker).expect("the marker is removed");
+        assert_eq!(support::listing(&tmp), Vec::new());
+        assert_eq!(support::listing(&cwd), Vec::new());
+        for case in [live, elsewhere] {
+            case.finish();
+        }
+    }
+
+    #[test]
     fn the_hidden_word_refuses_a_relative_marked_root_whose_chain_holds_a_sticky_writable_directory()
      {
         let live = Case::new("drill-hidden-relative");

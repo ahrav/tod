@@ -370,10 +370,12 @@ fn holder(
 fn confined(dir: &Path, layout: &Layout, uid: u32) -> bool {
     let data = layout.data();
     let (records, sink) = (data.join(RECORDS), data.join(SINK));
+    let log = records.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
     let parts = [
         (dir.join(MARKER), false),
         (data.to_path_buf(), true),
         (records.join(tod_store_sqlite::FILE_NAME), false),
+        (log, false),
         (records, true),
         (data.join(BLOBS), true),
         (sink.clone(), false),
