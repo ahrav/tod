@@ -28,8 +28,9 @@ pub const HOST: &str = "TOD_WHOLE_HOST";
 /// After an idle step, the host waits `TOD_WHOLE_SERVE_WAIT_MS` milliseconds. Where the variable is unset, the
 /// host waits the period that `run::run` passes in.
 pub const WAIT_MS: &str = "TOD_WHOLE_SERVE_WAIT_MS";
-/// With `TOD_WHOLE_SERVE_WAKE` set, the host polls the spool during an idle wait and returns when the last
-/// position differs from the acknowledged position.
+/// With `TOD_WHOLE_SERVE_WAKE=level`, the host ends an idle wait when a poll finds that the last spool
+/// position differs from the acknowledged position. For any other set value, the host compares the last
+/// position with `seen` (initially `None`). On a difference, the host updates `seen` and ends the wait.
 pub const WAKE: &str = "TOD_WHOLE_SERVE_WAKE";
 pub const NO_STEPPER: i32 = 25;
 pub const NO_HEALTH: i32 = 26;
@@ -123,16 +124,24 @@ pub fn run(
     let period = number(WAIT_MS).map(Duration::from_millis);
     let stay = number(STAY_MS).map(Duration::from_millis);
     let wakes = std::env::var_os(WAKE).is_some();
+    let level = std::env::var(WAKE).is_ok_and(|kind| kind == "level");
+    let gap = crate::feed::settled_gap();
     let wait: Wait = {
         let (root, flag) = (root.to_path_buf(), Arc::clone(&timed_out));
         let mut settled_at = None;
         let mut waits = 0_u64;
+        let mut checked: Option<Instant> = None;
+        let mut seen = None;
         Box::new(move |given: Duration| {
             waits += 1;
-            if settled_at.is_none() && crate::host::settled(&root, records.as_ref(), &watch) {
-                let at = started.elapsed();
-                eprintln!("host: settled at {} ms behind {waits} waits", at.as_millis());
-                settled_at = Some(at);
+            let due = gap.is_none_or(|gap| checked.is_none_or(|at| at.elapsed() >= gap));
+            if settled_at.is_none() && due {
+                checked = Some(Instant::now());
+                if crate::host::settled(&root, records.as_ref(), &watch) {
+                    let at = started.elapsed();
+                    eprintln!("host: settled at {} ms behind {waits} waits", at.as_millis());
+                    settled_at = Some(at);
+                }
             }
             if settled_at.is_some() && stay.is_none_or(|stay| started.elapsed() >= stay) {
                 return Woke::Done;
@@ -148,7 +157,12 @@ pub fn run(
                 let until = Instant::now() + rest;
                 while let Some(left) = until.checked_duration_since(Instant::now()) {
                     std::thread::sleep(left.min(Duration::from_millis(5)));
-                    if watch.last(&source).ok() != watch.acked(&source).ok() {
+                    let last = watch.last(&source).ok();
+                    if level && last != watch.acked(&source).ok() {
+                        break;
+                    }
+                    if !level && last != seen {
+                        seen = last;
                         break;
                     }
                 }

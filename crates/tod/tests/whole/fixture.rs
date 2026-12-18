@@ -39,6 +39,9 @@ pub fn feed(root: &Path) {
     if crate::replace::after().is_some() {
         return crate::replace::feed(root);
     }
+    if let Some(gap) = crate::number(crate::feed::GAP_MS) {
+        return crate::feed::paced(root, gap);
+    }
     let open = || IntakeSpool::open(&root.join(SPOOL)).expect("the feeder's spool handle opens");
     let mut spool = open();
     for goal in goals() - fed() + 1..=goals() {

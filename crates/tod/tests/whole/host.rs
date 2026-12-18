@@ -242,6 +242,10 @@ pub fn run(root: &Path) -> i32 {
             std::env::var(crate::WAIT_MS).unwrap_or_default(),
         )
         .env(RETOOL, std::env::var(RETOOL).unwrap_or_default())
+        .env(
+            crate::feed::TIMES,
+            std::env::var(crate::feed::TIMES).unwrap_or_default(),
+        )
         .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,
@@ -452,6 +456,8 @@ fn step(
         .is_ok_and(|rule| rule == "always" || rule == "carry" || rule == "refuse");
     let tidies_any = std::env::var_os(TIDY_ANY).is_some();
     let mut settled_at = None;
+    let gap = crate::feed::settled_gap();
+    let mut checked: Option<Instant> = None;
     loop {
         let began = Instant::now();
         let pass = worker.pass();
@@ -549,9 +555,13 @@ fn step(
         // The host checks `rested` after the carry so an unread copy appended during the pass keeps the
         // host stepping.
         let rested = !moved && steps.as_deref().is_none_or(|steps| steps.at_rest(records));
-        if settled_at.is_none() && seeking && rested && settled(root, records, spool) {
-            eprintln!("host: settled at {} ms", started.elapsed().as_millis());
-            settled_at = Some(started.elapsed());
+        let due = gap.is_none_or(|gap| checked.is_none_or(|at| at.elapsed() >= gap));
+        if settled_at.is_none() && seeking && rested && due {
+            checked = Some(Instant::now());
+            if settled(root, records, spool) {
+                eprintln!("host: settled at {} ms", started.elapsed().as_millis());
+                settled_at = Some(started.elapsed());
+            }
         }
         if settled_at.is_some()
             && retire_rests

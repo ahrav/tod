@@ -2,6 +2,8 @@
 mod crowd;
 #[path = "entry.rs"]
 mod entry;
+#[path = "feed.rs"]
+mod feed;
 #[path = "fixture.rs"]
 mod fixture;
 #[path = "halt.rs"]
@@ -1439,7 +1441,8 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 27] = [
+const CASES: [Case; 28] = [
+    ("fed_root_settles", true, feed::fed_root_settles),
     (
         "lookup_cost_of_unacknowledged_deliveries",
         true,
@@ -1578,6 +1581,9 @@ fn main() {
                 .for_each(|line| println!("{line}")),
             Some("create") => fixture::create(&root),
             Some("feed") => fixture::feed(&root),
+            Some("feed-times") => feed::times(&root)
+                .iter()
+                .for_each(|line| println!("{line}")),
             Some("pin") => halt::pin(&root),
             Some("spin") => many::spin(&root),
             Some("probe") => pace::probe(&root),

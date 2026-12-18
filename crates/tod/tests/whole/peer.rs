@@ -19,7 +19,12 @@ fn note(root: &Path, line: &str) {
         .append(true)
         .open(root.join(PEER_LOG));
     if let Ok(mut log) = log {
-        let whole = format!("{} {line}\n", std::process::id());
+        let stamp = if crate::feed::timed() {
+            format!(" at_ms={}", crate::feed::unix_ms())
+        } else {
+            String::new()
+        };
+        let whole = format!("{} {line}{stamp}\n", std::process::id());
         let _ = log.write_all(whole.as_bytes());
     }
 }
@@ -75,10 +80,15 @@ pub fn play(root: &Path) -> ! {
     };
     let stored = context.operations.first().map(|operation| operation.state);
     let wait = context.waits.first().map(|wait| wait.state);
+    let named = if crate::feed::timed() {
+        format!(" task={}", context.task.id)
+    } else {
+        String::new()
+    };
     note(
         root,
         &format!(
-            "wake operation={stored:?} wait={wait:?} pending={}",
+            "wake operation={stored:?} wait={wait:?} pending={}{named}",
             context.pending_events.len()
         ),
     );
