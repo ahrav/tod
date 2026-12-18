@@ -197,4 +197,6 @@ its controls. Ten landed cases of `crates/tod-intake-spool/src/tests.rs` change:
 gives them, and `the_size_check_runs_in_no_view_of_the_spool_file` stores its view through a connection of its own
 while the handle lives, since an open now refuses a file with an extra view, and keeps every assertion. Its old
 fixture, that view stored in a closed spool's file ahead of `open`, is the first change of the schema case, which
-expects `OpenError::Schema` for it.
+expects `OpenError::Schema` for it. The schema case's change that makes `delivery` again with a `position` that may
+be NULL keeps the obligation of the landed `a_delivery_without_a_position_is_damage_in_every_call`: under the
+layout's `NOT NULL` text a row without a position stands in no file that the comparison admits.

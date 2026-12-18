@@ -578,8 +578,9 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
 
 const VIEW: &str = "an extra view that calls the size check";
 const LONG: &str = "an extra table with a cell of 2,000 bytes";
+const NULLABLE: &str = "delivery made again with a position that may be NULL";
 
-fn changes() -> [(&'static str, String); 12] {
+fn changes() -> Vec<(&'static str, String)> {
     let long = format!(
         "CREATE TABLE extra (x TEXT DEFAULT '{}')",
         "a".repeat(1_962)
@@ -624,7 +625,22 @@ fn changes() -> [(&'static str, String); 12] {
             "DROP TABLE delivery; DROP TABLE source; DROP TABLE base",
         ),
     ];
-    rows.map(|(what, sql)| (what, sql.to_owned()))
+    let delivery = crate::layout::STEP_1
+        .split_inclusive(';')
+        .find(|statement| statement.trim_start().starts_with("CREATE TABLE delivery"))
+        .expect("the layout's delivery table")
+        .replacen("position INTEGER NOT NULL", "position INTEGER", 1);
+    let nullable = format!(
+        "CREATE TABLE kept AS SELECT * FROM delivery; DROP TABLE delivery; {delivery}
+         INSERT INTO delivery SELECT * FROM kept; DROP TABLE kept;
+         CREATE UNIQUE INDEX delivery_position ON delivery (source, position)"
+    );
+    let mut all: Vec<_> = rows
+        .into_iter()
+        .map(|(what, sql)| (what, sql.to_owned()))
+        .collect();
+    all.push((NULLABLE, nullable));
+    all
 }
 
 #[test]
@@ -649,6 +665,16 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
                     )
                     .expect("read the cell's length");
                 assert_eq!(length, 2_000, "the extra table's text holds 2,000 bytes");
+            }
+            if what == NULLABLE {
+                let required: i64 = edit
+                    .query_row(
+                        "SELECT \"notnull\" FROM pragma_table_info('delivery') WHERE name = 'position'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("read the column's constraint");
+                assert_eq!(required, 0, "the position column takes NULL");
             }
             drop(edit);
             let log = fs::symlink_metadata(sidecar(&dir.join(FILE_NAME), "-wal"));
