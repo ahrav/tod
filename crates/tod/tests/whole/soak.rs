@@ -18,10 +18,10 @@ use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState};
+use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState, Timestamp};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
-use tod_store_sqlite::system_clock;
+use tod_store_sqlite::{HostClock, system_clock};
 
 use crate::feed::unix_ms;
 use crate::fixture::{goal_arrival, goal_key};
@@ -45,6 +45,7 @@ const SLOW_MS: &str = "TOD_WHOLE_SOAK_SLOW_MS";
 const SETTLE_MS: &str = "TOD_WHOLE_SOAK_SETTLE_MS";
 const RESPAWN_MS: &str = "TOD_WHOLE_SOAK_RESPAWN_MS";
 const UNREAD: &str = "TOD_WHOLE_SOAK_UNREAD";
+const CLOCK_PLAN: &str = "TOD_WHOLE_SOAK_CLOCK_PLAN";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
 const SLOW: &str = "soak-slow.log";
@@ -159,6 +160,37 @@ fn site_of(stop: &Stop<'_>) -> String {
     text[..cut].trim().to_owned()
 }
 
+fn windows(plan: &Path) -> Vec<(u64, u64, i64)> {
+    let text = fs::read_to_string(plan).unwrap_or_default();
+    let window = |line: &str| {
+        let mut words = line.split_whitespace();
+        let from = words.next()?.parse().ok()?;
+        let until = words.next()?.parse().ok()?;
+        Some((from, until, words.next()?.parse().ok()?))
+    };
+    text.lines().filter_map(window).collect()
+}
+
+/// With `CLOCK_PLAN` set, the returned `HostClock` applies the plan's offset to the system's time using
+/// saturating addition. Each plan line holds `<from_ms> <until_ms> <offset_ms>`. The first line matching
+/// `from_ms <= system_ms < until_ms` supplies the offset. The clock reloads the plan on the first call at least
+/// 50 ms after its last read.
+fn store_clock() -> HostClock {
+    let Some(plan) = std::env::var_os(CLOCK_PLAN).map(PathBuf::from) else {
+        return Arc::new(system_clock);
+    };
+    let kept = Mutex::new((None::<Instant>, Vec::new()));
+    Arc::new(move || {
+        let at = system_clock().as_millis();
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.0.is_none_or(|read| read.elapsed() >= Duration::from_millis(50)) {
+            *kept = (Some(Instant::now()), windows(&plan));
+        }
+        let held = kept.1.iter().find(|(from, until, _)| (*from..*until).contains(&at));
+        Timestamp::from_millis(at.saturating_add_signed(held.map_or(0, |window| window.2)))
+    })
+}
+
 pub fn serve(root: &Path) -> i32 {
     let started = Instant::now();
     let window = millis(WINDOW_MS, 10_000);
@@ -255,7 +287,7 @@ pub fn serve(root: &Path) -> i32 {
         })
     };
     let host = Host {
-        store_clock: Arc::new(system_clock),
+        store_clock: store_clock(),
         wait,
         stops,
         fns: HostFns::system(),
