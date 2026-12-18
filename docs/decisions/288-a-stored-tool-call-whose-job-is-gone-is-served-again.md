@@ -40,6 +40,9 @@ its job there.
 | a read of the instances, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
 | the command's read answers bytes whose `ContentHash::of` differs from the call note's hash | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
 
+- The third row reads no command: a call whose task holds no instance of the wait's limit is cancelled whatever the
+  blob store holds, and the second row's clause on a blob store that holds no command is for a call whose instance
+  still stands.
 - Behind `New` the job runs and its result settles the wait. Behind `Duplicate` a submit of an earlier holder was
   accepted first. Behind `Refused`, `Unavailable`, an unknown outcome or a kind the kernel does not know, a later
   pass serves the call again where its job still reads `Gone`.
