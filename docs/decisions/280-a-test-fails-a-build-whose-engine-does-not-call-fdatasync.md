@@ -50,7 +50,10 @@ The entry of #225 keeps its bytes; each sentence below reads as stated.
 - Its lines 152 to 157: "that ticket widens to the index's mode and its owner, in the record store, the spool and
   the blob store", and "Until that ticket lands, the first deployment keeps the condition that every process that
   opens a store runs as the owner of the store's main file, so that no engine hands a new index to another user."
-  This ticket is the repair of the index's mode in the record store and the spool. The index under another owner, in
+  Both adapter repairs refuse a repair candidate whose UID differs from the main file's UID and leave its mode
+  unchanged, even for a root opener. The spool uses the main-file UID read before locking and returns `Failed` at
+  `find the spool's log as a regular file`, code 1. The record store returns `Failed` at `open the store file`,
+  class `Other`, code 0, if the index is still present at the recheck. Recovery of a foreign-owned index, in
   three stores, moves to a later ticket, with the repair of the log's mode and owner. The condition does not end
   with this ticket: it stands until that later ticket lands, for the log and for an index under another owner, and
   the ticket that limit 1 of the two stores' entries names makes the service's set-up keep it; the note under that

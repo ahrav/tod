@@ -1,14 +1,16 @@
 use std::cell::Cell;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
-use tod_core::ports::record_store::RecordStore;
+use tod_core::ports::record_store::{RecordStore, Versioned};
 
 use super::super::super::{clock, connect, layout, remove};
-use super::{bytes, closed_store, holds, log, logged_store, plant, put};
+use super::{bytes, closed_store, holds, len, log, logged_store, plant, put, subject};
 use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, owner_only};
 
 const REFUSED: OpenError = OpenError::Failed {
@@ -70,7 +72,15 @@ fn entered(dir: &Path) -> (Result<SqliteStore, OpenError>, Option<(u64, u32)>) {
 }
 
 fn reader(dir: &Path, rows: i64) -> Connection {
-    let uri = format!("file:{}?readonly_shm=1", dir.join(FILE_NAME).display());
+    let mut uri = String::from("file:");
+    for &byte in dir.join(FILE_NAME).as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("write to a string");
+        }
+    }
+    uri.push_str("?readonly_shm=1");
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -96,10 +106,15 @@ fn open_sets_0600_on_an_empty_index_at_a_masked_mode_and_every_record_reads() {
             Some((0, 0o600)),
             "{bits:03o}: the index ahead of the engine"
         );
-        assert!(
-            holds(&store, 1) && holds(&store, 2),
-            "{bits:03o}: every record reads"
-        );
+        for draw in [1, 2] {
+            let record = subject(draw);
+            let read = store.get(&record.key());
+            assert_eq!(
+                read,
+                Ok(Some(Versioned::new(record, 1))),
+                "{bits:03o}: record {draw}"
+            );
+        }
         assert!(store.fault().is_none(), "{bits:03o}: no fault stands");
         let after = fs::symlink_metadata(index(&dir)).expect("read the index");
         let held = (file_of(&after), after.permissions().mode() & 0o777);
@@ -121,6 +136,7 @@ fn open_changes_nothing_of_an_empty_index_at_0600_ahead_of_the_engine() {
     let dir = planted("empty-index-at-0600", 0o600);
     let at = index(&dir);
     let planted = fs::symlink_metadata(&at).expect("read the planted index");
+    let calls = crate::tests::INDEX_REPAIR_CALLS.get();
     let seen = Cell::new(None);
     let opened = SqliteStore::enter(
         &dir,
@@ -138,6 +154,11 @@ fn open_changes_nothing_of_an_empty_index_at_0600_ahead_of_the_engine() {
         &File::sync_all,
     );
     let store = opened.expect("open beside an empty index at 0600");
+    assert_eq!(
+        crate::tests::INDEX_REPAIR_CALLS.get(),
+        calls,
+        "open skips the repair"
+    );
     assert_eq!(
         seen.get(),
         Some((
@@ -208,7 +229,7 @@ fn mode_and_len(path: &Path) -> (u32, u64) {
 #[test]
 fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_a_log_with_bytes_fails_until_it_closes()
  {
-    let dir = planted("same-process-reader", 0o400);
+    let dir = planted("same-process-reader?#%20", 0o400);
     let held = reader(&dir, 2);
     set_mode(&index(&dir), 0o400);
     let before = bytes(&dir);
@@ -287,18 +308,17 @@ fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
         },
         &File::sync_all,
     );
-    let answer = adopted.map(drop);
     assert_eq!(
         seen.get(),
         Some((0o400, 0)),
         "the index when the directory's handle opens"
     );
-    left_to_the_engine(&dir, binds, answer, &before, "adopt");
+    left_to_the_engine(&dir, binds, adopted, &before, "adopt");
     remove(&dir);
 
     let dir = planted("adopted-masked-index", 0o400);
     let (binds, before) = (mode_binds(&index(&dir)), bytes(&dir));
-    let answer = SqliteStore::from_connection(connect(&dir), clock()).map(drop);
+    let answer = SqliteStore::from_connection(connect(&dir), clock());
     left_to_the_engine(&dir, binds, answer, &before, "from_connection");
     remove(&dir);
 }
@@ -314,24 +334,32 @@ fn mode_binds(index: &Path) -> bool {
 fn left_to_the_engine(
     dir: &Path,
     binds: bool,
-    answer: Result<(), OpenError>,
+    answer: Result<SqliteStore, OpenError>,
     before: &(Vec<u8>, Vec<u8>),
     row: &str,
 ) {
-    let after = bytes(dir);
     if binds {
         let refused = OpenError::Failed {
             step: "empty the store's log",
             class: ErrorClass::Other,
             code: 8,
         };
-        assert_eq!(answer, Err(refused), "{row}: beside a log with bytes");
-        assert_eq!(&after, before, "{row}: the log keeps its bytes");
+        assert_eq!(
+            answer.unwrap_err(),
+            refused,
+            "{row}: beside a log with bytes"
+        );
+        assert_eq!(&bytes(dir), before, "{row}: the log keeps its bytes");
         return;
     }
     println!("{row}: write access passed over the index's mode 0400");
-    assert_eq!(answer, Ok(()), "{row}: the engine writes the index");
-    assert!(after.1.is_empty(), "{row}: the adoption emptied the log");
+    let adopted = answer.expect("the engine writes the index");
+    assert_eq!(
+        len(dir),
+        Some(0),
+        "{row}: adoption emptied the existing log"
+    );
+    drop(adopted);
     let store = SqliteStore::open(dir, clock()).expect("open behind the adoption");
     let read = holds(&store, 1) && holds(&store, 2);
     assert!(read, "{row}: the store file holds every record");
@@ -430,9 +458,24 @@ fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_inde
 }
 
 #[test]
+fn repair_refuses_an_index_with_a_different_owner_from_the_database() {
+    let dir = planted("repair-owner", 0o400);
+    let found = fs::symlink_metadata(index(&dir)).expect("read the index");
+    assert_eq!(
+        crate::repair_mode(&found, &found, found.uid() ^ 1),
+        Err(REFUSED)
+    );
+    remove(&dir);
+}
+
+#[test]
 fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another_file() {
     let dir = planted("second-read", 0o400);
     let at = index(&dir);
+    let owner = fs::metadata(dir.join(FILE_NAME))
+        .expect("read the database")
+        .uid();
+    let owner_only = |at: &Path, found: &fs::Metadata| owner_only(at, found, owner);
     let pinned = File::open(&at).expect("hold the index's file");
     set_mode(&at, 0o000);
     let found = fs::symlink_metadata(&at).expect("the first read");
@@ -509,7 +552,7 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     fs::create_dir(&at).expect("make a directory at the index's name");
     assert_eq!(
         owner_only(&at, &found),
-        Err(OpenError::NotRegularFile),
+        Err(REFUSED),
         "a directory at the name"
     );
     fs::remove_dir(&at).expect("remove the directory");

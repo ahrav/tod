@@ -53,6 +53,9 @@ impl Layout {
     pub fn make(&self) -> io::Result<()> {
         let var = self.tod.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let uid = stores::run_user()?;
+        if let Some((_, kind)) = stores::refused(var, var, uid) {
+            return Err(kind.into());
+        }
         stores::make_owned_dir(var, uid)?;
         stores::make_owned_dir(&self.tod, uid)
     }

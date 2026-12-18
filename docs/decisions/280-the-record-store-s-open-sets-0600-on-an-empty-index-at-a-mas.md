@@ -22,23 +22,22 @@ first statement, `Failed` at `set synchronous to FULL` with the engine's code 14
 
 ## The rule
 
-In `open`'s checks by name, an index that is a regular file, holds 0 bytes and stands at a masked mode does not
-count for the check of the owner's write bit. The check of a second link stands ahead of it in the loop, and the
-check of group and other bits still reads its bits, so a linked empty index answers `NotRegularFile` and one with a
-group or other bit `ModeBits`, as before. Behind the last check by name and mode, the comparison of the store
-directory with its canonical path, and ahead of the store directory's handle and of the engine's open of the store
-file, `open` reads the index's metadata by name a second time. Where that read finds the same device and inode, one
-link and no bytes, `open` sets 0600 by the index's path. A name that vanished between the two reads passes, since
-the engine creates the index again. Another file at the name, or the same file holding bytes at a mode other than
-0600, answers `Failed` at the landed step `open the store file` with the class `Other` and code 0, the landed answer
-for an engine file without the owner's write bit; an entry of another kind answers `NotRegularFile`, as the checks
-by name answer it. A failed change of mode answers `Failed` at a new step, `set the index's mode`, with the system
-error's class and number, and an error of the second read other than an absent name answers as the checks by name
-answer one, `Failed` at `read a store file's metadata`. The repair works on the index's path alone: a close of any
-descriptor of the index would drop the locks that this process's connections hold on it. It changes no length and
-removes no name. An index that holds bytes at the first or the second read keeps the answer it has on the base,
-whatever its mode. The log keeps every landed answer: an empty log at 0400 is refused as on the base.
-`from_connection` runs no repair, since its caller opened the connection.
+In `open`'s checks by name, an empty regular index at a masked mode skips the owner's write-bit check and becomes
+a repair candidate. An irregular entry or a second link answers `NotRegularFile`. A group or other permission bit
+answers `ModeBits`. An index that already holds bytes goes through ordinary admission: 0700 passes the mode checks.
+
+After the checks by name and before opening the store directory's handle or the database, `open` reads the
+candidate's metadata again. A missing name passes because SQLite can create the index. A present entry must be
+the same regular inode (device and inode number), have one link, and have the main file's UID at both reads.
+If it is still empty, `open` sets 0600 by path. If it has gained bytes, it passes only at 0600. Any mismatch,
+including a directory in place of the candidate or a newly populated index at 0700, answers `Failed` at
+`open the store file`, class `Other`, code 0.
+
+A failed change of mode answers `Failed` at `set the index's mode` with the system error's class and number. A
+metadata read error other than an absent name answers `Failed` at `read a store file's metadata`. The repair works
+by path: closing a descriptor of the index would drop locks held by other connections in this process. The repair
+changes no contents or names. An empty log at 0400 is refused as before. `from_connection` runs no repair, since
+its caller opened the connection.
 
 The repair needs no lock. A file of no bytes is one that the engine has not written, as
 `38-the-engine-files-stand-at-0600-whatever-the-umask.md` gives the ground for the blob store, and a connection that
@@ -57,7 +56,7 @@ Each row is an index beside a log that holds committed rows; the base holds #277
 holds bytes inside an `open` that answers `Ok`. Beside no log or an empty log, an empty index at a masked mode
 answers as in the first row.
 
-- An empty index at 0400, 0200 or 0000: on the base refused at the write bit, and at 0200 the engine's open of the
+- An empty index of the main file's owner at 0400, 0200 or 0000: on the base refused at the write bit, and at 0200 the engine's open of the
   index fails; now `open` answers `Ok`, every record reads, and the index stands at 0600 beside a main file at 0600,
   the mode that `create` sets. Beside a main file at another mode that `open` admits, such as 0700, the engine's
   attach sets the empty index to the main file's mode. Item 5 of "What stays" gives the answer beside a connection
@@ -67,11 +66,9 @@ answers as in the first row.
   0700, the open passes and the index keeps its file and its mode.
 - An empty index at a masked mode with a second link, or with a group bit: as on the base, `NotRegularFile` or
   `ModeBits`.
-- An index under another owner, with bytes or empty at 0600: as on the base, the checks pass and the engine's open
-  fails for the owner. Empty at a masked mode: for an opener without the right to change another user's file, the
-  change of mode fails, and `open` answers `Failed` at `set the index's mode` with the system's class and code,
-  where the base answered as in the first row; the index keeps its mode. A root opener changes the mode, as the
-  engine's own attach would.
+- An empty repair candidate whose UID differs from the main file's UID at either read: if the name still exists at
+  the recheck, `Failed` at `open the store file`, class `Other`, code 0. The repair leaves its mode alone even for
+  a root opener. An index outside the repair goes through ordinary admission.
 - A sound index: as on the base, with no system call more, since the mode comes from the metadata that the checks by
   name already read.
 
@@ -87,16 +84,15 @@ The landed entries keep their bytes; each sentence below reads as stated.
 - `38-two-named-limits-of-the-owner-only-modes.md` (lines 9 to 12 and 16 to 17): "a log or index that a process
   killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired", and,
   of both limits, "they stand for the record store". The first limit ends for the record store's index where it
-  holds no bytes: `open` sets its mode by path, as `38-the-engine-files-stand-at-0600-whatever-the-umask.md` has it
-  for the blob store. It stands for the record store's log and for an index that holds bytes.
-- The rustdoc of `SqliteStore::open`: "`open` reads the owner's write bit of the main file and of each engine file".
-  An empty index at a masked mode does not count for the write bit, and `open` sets its mode. The entries
+  holds no bytes and has the main file's owner: `open` sets its mode by path, as
+  `38-the-engine-files-stand-at-0600-whatever-the-umask.md` has it for the blob store. It stands for the record
+  store's log and for an index that holds bytes.
+- The rustdoc of `SqliteStore::open` describes the owner's write-bit check for each engine file. The exception is
+  an empty repair candidate: `open` skips that check and rechecks the candidate before setting its mode. The entries
   `36-four-rules-from-the-second-delta-round-on-the-store-file.md` (lines 41 to 45, "`open` reads the owner's write
   bit of each engine file and the main file's access") and
   `36-create-apart-from-open-the-check-order-one-reason-for-a-dama.md` (lines 15 to 17, "an engine file without the
-  owner's write bit") state the same refusal and are read the same way. The rustdoc keeps its landed sentence, since
-  the builders' comment check refused each rewording of it; a line comment at the repair's call states the
-  exception.
+  owner's write bit") state the same refusal and are read the same way.
 - Of the specification, C7 ("A store directory has mode 0700 and each file in it 0600, whatever the process's
   umask"), which the repair serves behind a power loss as well as a kill, and B3.1 ("runs no statement that writes
   on what it refuses"): the repair runs no statement and changes one mode, on a store that the checks by name have
@@ -112,7 +108,8 @@ or an empty log, and the case beside a reader of the same process and an empty l
 closed cleanly with no log, with a new empty index; the second read's case calls the repair's function directly with
 a first read of its own. The probe step's rows and its one case stand on the same fixtures: an empty index at 0700,
 an index of one byte at 0700, a directory at the index's name at the second read, and `from_connection` beside an
-empty index at 0400, read when the directory's handle opens.
+empty index at 0400, read when the directory's handle opens. A separate test gives the repair decision a main-file
+UID different from the index's UID and checks for `Failed` at `open the store file`, class `Other`, code 0.
 
 One landed case is edited, since it asserts the answer that this entry changes.
 `open_refuses_an_engine_file_without_the_owners_write_bit` in `tests/store_file.rs` planted an empty log at 0400, an
@@ -126,8 +123,7 @@ asserts that the engine file stands at 0600 while the handle is open; the log's 
    main file's owner only in a process whose effective user is root. While every process that opens a store runs as
    the owner of its main file, no engine leaves a file under another owner. Where a root process opened a store
    against that condition and power was lost between the engine's create and its change of owner, the store is shut
-   to its owner until the index, or an empty log, is removed by hand: the engine's open of the file fails in each
-   store, or this ticket's change of mode does, and no committed byte is lost. This ticket repairs none of it, so a
+   to its owner if admission or the engine's own open fails. The repair leaves the foreign-owned file alone, so a
    deployment keeps the condition, and the service's set-up keeps it by a program: a ticket under the service's
    specification, ahead of #223, refuses, ahead of the first open of the data directory, a store whose main file
    another user owns and a store directory on a file system other than XFS. A later ticket repairs an index under
@@ -153,13 +149,16 @@ asserts that the engine file stands at 0600 while the handle is open; the log's 
    opens shares its read-only handle: beside a log that holds bytes `open` answers `Failed` at the step of #277 with
    the engine's code 8, and beside an empty log the handle's first commit fails. A store with a pending layout step
    or form-level raise fails earlier, where the engine refuses that write.
-6. Three acts by name. The two reads follow no link; the change of mode follows one, and resolves the store
-   directory's ancestors again: a link at the name, or a replaced ancestor, between the second read and the change
-   would have its target's mode set, where the process may change it (under root, any file). The landed
-   preconditions of `SqliteStore::open` rule both out: processes of this binary alone create or replace entries in
-   the store directory, and the caller keeps the directory and its ancestors in place, writable by the owner alone.
-   A change of mode that follows no link needs a descriptor of the index or a call that the standard library lacks,
-   and the repair holds no descriptor. No case reaches a failed change of mode.
+6. Caller admission. Both metadata reads inspect the named entry without following its final link. The change of
+   mode resolves the path again. Before allowing repair, the caller must establish that the store directory has
+   the intended owner and that the path to it is trusted. Tod's `stores::open_on` checks the root and its ancestors
+   before opening either store. The root and both existing store directories must belong to the run user and have
+   no group or other write bit. Higher directories may also belong to root; a group- or other-writable higher directory must have
+   its sticky bit set. Each component must be a directory when inspected without following its final link.
+   These checks apply at admission; the caller must keep
+   the directory and its ancestors stable and allow only processes of this binary to create or replace entries
+   while the store is in use. Direct users of `SqliteStore::open` have the same obligation. The repair holds no
+   descriptor of the index.
 7. The change of mode reaches storage with a later write of the file system's log. Where power is lost first, the
    index can stand at its masked mode again, and the next `open` repairs it again: the engine's truncation of the
    index to 3 bytes is a later change of the same inode, which the order of item 8 keeps behind the change of mode.

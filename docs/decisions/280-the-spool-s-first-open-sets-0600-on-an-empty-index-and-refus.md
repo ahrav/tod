@@ -25,16 +25,18 @@ ahead of the directory's handle and of every lock, refuses an entry at the index
 `Failed` at the landed step `find the spool's log as a regular file` and code 0, as it refuses such a log; no step
 text is added. By the ticket's build outside the repository, on the base a named pipe at the index's name that the
 owner cannot open for writing blocked `open` without a bound, under the directory's lock, and the other kinds
-answered an engine error or gave a handle that could not write. The diff changes the one condition of the index in
-`sound` and moves no line of it.
+answered an engine error or gave a handle that could not write. `enter_then` takes the main file's UID from its
+initial metadata read, before `sound` and before locking. The caller keeps that path stable (item 6 below).
 
 The open of a first handle repairs an empty index. Behind a passed check under the directory's exclusive lock and
-ahead of the kept connection, the open reads the index's metadata by name; where that read finds a regular file of
-one link that holds no bytes at a masked mode, it reads the metadata by name a second time, and where the second
-read finds the same device and inode, one link and no bytes, it sets 0600 by the index's path. Where the second read
-differs from the first, nothing is changed and the open goes on: the kept connection's own run of the entries' read
-judges what stands at the name, so the repair adds no answer. A failed change of mode answers `Failed` at the landed
-step of the log's entry with the system's error number, and an error of either read other than an absent name
+ahead of the kept connection, the open reads the index's metadata by name. An empty, singly linked regular file at
+a masked mode is a repair candidate. If its UID differs from the saved main-file UID, `open` returns `Failed` at
+`find the spool's log as a regular file` (`LOG`), code 1 (`EPERM`). Otherwise the repair reads the name again. A
+missing name passes. A present entry with a different UID returns the same error, before any change of mode or
+opening the kept connection. For a matching UID, the repair sets 0600 by path only if the same regular inode
+(device and inode number) is still empty and singly linked. The kept connection repeats the entry checks after
+the repair passes. A failed change of mode answers `Failed`
+at the landed step of the log's entry with the system's error number, and an error of either read other than an absent name
 answers `Failed` at the landed step `read the spool's metadata` with the system's error number, with the mode
 unchanged. The repair works on the index's path alone, since a close of any descriptor of the index would drop the
 locks that this process's connections hold on it; it changes no length and removes no name. An index that holds
@@ -53,17 +55,15 @@ repair is safe beside the two states in which an empty index has a live connecti
 Each row is an index beside a log that holds committed deliveries; the base holds #278, whose step empties a log
 that holds bytes inside an open that answers `Ok`.
 
-- An empty index at 0400, 0200 or 0000: on the base `Failed` at `empty the spool's log` with the engine's code 8 at
+- An empty index of the main file's owner at 0400, 0200 or 0000: on the base `Failed` at `empty the spool's log` with the engine's code 8 at
   0400, and an engine error at 0200 and 0000; now the first handle opens, every delivery reads, an append passes,
   and the index stands at 0600 beside a main file at 0600, the mode that `create` sets. Beside a main file at
   another mode that `open` admits, such as 0700, the engine's attach sets the empty index to the main file's mode.
 - An index with bytes at a masked mode: as on the base; the index keeps its file and its mode.
 - An empty index at a masked mode with a second link: as on the base, refused as a linked index.
-- An index under another owner, empty at a masked mode: for an opener without the right to change another user's
-  file, `Failed` at the landed step of the log's entry with the system's error number, from the failed change of
-  mode; a root opener changes the mode, as the engine's own attach would. Every other index under another owner
-  answers as on the base.
-- A sound index: as on the base, with one metadata read more.
+- A repair candidate with a UID mismatch at either index read: `Failed` at `LOG`, code 1, even for a root opener.
+  The repair leaves the mode unchanged and the first handle does not open.
+- A sound index stays at its mode.
 - An entry at the index's name that is no regular file: `Failed` at `find the spool's log as a regular file` with
   code 0, where the base passed the entry to the engine.
 
@@ -93,11 +93,14 @@ the landed helper `settled`, until no lock of the fixture's handle stands on the
 another case forks can hold that lock for a moment after the handle's close. The case beside no log or an empty log
 stands on a spool that `create` made and closed, with a new empty index; the case of a refused check stands on
 `hot_foreign`, a log whose frame holds another application id; and the second read's cases call the repair's
-function directly on an empty file, through the unit tests' metadata seam. Two of the probe step's three cases stand
+function directly on an empty file, through the unit tests' metadata seam. Two of the probe cases stand
 on a spool that `create` made and closed: one beside a new empty log at 0400, read when the kept connection opens,
 and one beside a new empty index and a stored base below the first, whose check fails under a shared lock. The third
 stands on `two_commits` beside a connection that holds the file's lock in the engine's exclusive locking mode, so the
-check answers busy under a shared lock.
+check answers busy under a shared lock. A fourth case calls the repair directly on a named pipe at 0400 and checks
+that the same pipe keeps its mode. The public `open` refuses such a pipe in `sound`, before the repair runs. The
+ownership case supplies a different main-file UID to the repair and checks both `Failed` at `LOG`, code 1, and the
+unchanged mode.
 
 One landed case is edited, since it pinned the clause that this entry replaces.
 `sound_passes_an_index_of_another_kind_with_two_names` in `src/tests.rs` asserted that the entries' read passes a
@@ -111,8 +114,7 @@ check refused each wording of its doc comment, and the case stands without one.
    main file's owner only in a process whose effective user is root. While every process that opens a store runs as
    the owner of its main file, no engine leaves a file under another owner. Where a root process opened a store
    against that condition and power was lost between the engine's create and its change of owner, the store is shut
-   to its owner until the index, or an empty log, is removed by hand: the engine's open of the file fails in each
-   store, or this ticket's change of mode does, and no committed byte is lost. This ticket repairs none of it, so a
+   to its owner if the repair refuses the index or the engine cannot open the file. Neither case repairs ownership, so a
    deployment keeps the condition, and the service's set-up keeps it by a program: a ticket under the service's
    specification, ahead of #223, refuses, ahead of the first open of the data directory, a store whose main file
    another user owns and a store directory on a file system other than XFS. A later ticket repairs an index under
@@ -133,13 +135,14 @@ check refused each wording of its doc comment, and the case stands without one.
    the connections of a process, so a connection of another process can write the index behind the repair, and a
    connection of the same process can once every connection of that process on the file has closed. The rustdoc of
    `create` asks the caller to close other SQLite clients before opening the first handle.
-6. Three acts by name. The two reads follow no link; the change of mode follows one, and resolves the spool
-   directory's ancestors again: a link at the name, or a replaced ancestor, between the second read and the change
-   would have its target's mode set, where the process may change it (under root, any file). The landed contract of
-   `IntakeSpool::create` rules both out: the caller keeps the directory and its ancestors in place and writable by
-   the owner alone, and only this crate's handles make or replace entries in it. A change of mode that follows no
-   link needs a descriptor of the index or a call that the standard library lacks, and the repair holds no
-   descriptor. No case reaches a failed change of mode.
+6. Caller admission. Both metadata reads inspect the named entry without following its final link. The change of
+   mode resolves the path again. Before allowing repair, the caller must establish that the spool directory has
+   the intended owner and that the path to it is trusted. Service setup checks the directories above `var` before
+   making `var/tod`. Each must be a directory owned by root or the run user, with the sticky bit set if a group or
+   other user can write it. Setup also checks that the existing spool directory belongs to the run user and has
+   all three owner permissions and no group or other permissions. The caller must keep that path stable and allow only
+   the spool's handles to make or replace entries in its directory. The exclusive spool lock coordinates those
+   handles. The adapter holds no descriptor of the index during repair.
 7. The change of mode reaches storage with a later write of the file system's log. Where power is lost first, the
    index can stand at its masked mode again, and the next open of a first handle repairs it again: the engine's
    truncation of the index to 3 bytes is a later change of the same inode, which the order of item 8 keeps behind

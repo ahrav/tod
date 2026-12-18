@@ -401,6 +401,7 @@ impl IntakeSpool {
         now: impl Fn() -> std::time::Instant,
         mut retry: impl FnMut(&dyn Fn() -> Duration, &OpenError) -> bool,
     ) -> Result<Self, OpenError> {
+        use std::os::unix::fs::MetadataExt;
         let dir = &resolve(dir).map_err(|error| match error.kind() {
             ErrorKind::NotFound | ErrorKind::NotADirectory => OpenError::NoSpoolFile,
             _ => OpenError::io(RESOLVE)(error),
@@ -442,7 +443,7 @@ impl IntakeSpool {
                 }
                 match check_quiescent(&path) {
                     Ok((base, _)) if exclusive => {
-                        owner_only(&sidecar(&path, "-shm"))?;
+                        owner_only(&sidecar(&path, "-shm"), file.uid())?;
                         let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
                         let owed = if stood { Owed::Stood } else { Owed::Made };
                         let kept = kept(&connect, &path)?;
@@ -1315,7 +1316,7 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
-fn owner_only(index: &Path) -> Result<(), OpenError> {
+fn owner_only(index: &Path, owner: u32) -> Result<(), OpenError> {
     use std::os::unix::fs::MetadataExt;
     let empty = |found: &fs::Metadata| found.is_file() && found.nlink() == 1 && found.len() == 0;
     let Some(first) = optional_metadata(index)?
@@ -1323,9 +1324,19 @@ fn owner_only(index: &Path) -> Result<(), OpenError> {
     else {
         return Ok(());
     };
-    let same =
-        |held: fs::Metadata| empty(&held) && (held.dev(), held.ino()) == (first.dev(), first.ino());
-    if optional_metadata(index)?.is_some_and(same) {
+    let require_owner = |found: &fs::Metadata| {
+        if found.uid() == owner {
+            Ok(())
+        } else {
+            Err(OpenError::Failed { step: LOG, code: 1 })
+        }
+    };
+    require_owner(&first)?;
+    let Some(held) = optional_metadata(index)? else {
+        return Ok(());
+    };
+    require_owner(&held)?;
+    if empty(&held) && (held.dev(), held.ino()) == (first.dev(), first.ino()) {
         fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io(LOG))?;
     }

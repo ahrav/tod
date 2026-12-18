@@ -78,7 +78,7 @@ fn drained_in(
     drain: impl FnOnce(&Path) -> (Option<Held>, Result<Drained, String>),
 ) -> Result<Drained, String> {
     let root = stores::resolve(scratch)
-        .and_then(|root| stores::check_private_root(&root).map(|_| root))
+        .and_then(|root| stores::check_store_root(&root, stores::run_user()?).map(|()| root))
         .map_err(|error| format!("the scratch root {scratch:?}: {error}"))?;
     let run = Scratch::new(&root, super::MEASURE)
         .map_err(|error| format!("make a run directory under {root:?}: {error}"))?;

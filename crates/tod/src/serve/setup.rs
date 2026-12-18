@@ -217,6 +217,28 @@ mod tests {
     use crate::stores::{self, Scratch};
 
     #[test]
+    fn setup_refuses_a_group_writable_ancestor_before_making_var() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let case = Scratch::new(binary.parent().unwrap(), "setup-chain").expect("fixture");
+        let root = case.path().join("root");
+        DirBuilder::new().mode(0o700).create(&root).expect("root");
+        let layout = super::Layout::new(&root).expect("layout");
+        fs::set_permissions(case.path(), Permissions::from_mode(0o770)).expect("set fixture mode");
+        let made = layout.make().map_err(|error| error.kind());
+        let var = root.join("var");
+        let created = var.exists();
+        fs::set_permissions(case.path(), Permissions::from_mode(0o700))
+            .expect("restore fixture mode");
+        case.remove(
+            &[],
+            &[layout.tod().to_owned(), var, root, case.path().to_owned()],
+        )
+        .expect("remove fixture");
+        assert_eq!(made, Err(std::io::ErrorKind::PermissionDenied));
+        assert!(!created);
+    }
+
+    #[test]
     fn a_part_of_another_owner_or_mode_is_not_private() {
         let binary = std::env::current_exe().expect("the test binary");
         let root = binary.parent().expect("the test binary's directory");

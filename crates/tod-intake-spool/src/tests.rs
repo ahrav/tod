@@ -10126,6 +10126,32 @@ fn index_of(dir: &Path) -> PathBuf {
     super::sidecar(&dir.join(FILE_NAME), "-shm")
 }
 
+fn owner_of(path: &Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .expect("read the owner")
+        .uid()
+}
+
+#[test]
+fn the_repair_refuses_an_index_with_a_different_owner() {
+    let mut case = case("index-owner");
+    let index = case.file(case.path().join("index"));
+    File::create_new(&index).expect("create index");
+    set_mode(&index, 0o400);
+    let planted = observed(&index).expect("the planted index");
+    let other_owner = owner_of(&index) ^ 1;
+    assert_eq!(
+        super::owner_only(&index, other_owner),
+        Err(OpenError::Failed {
+            step: super::LOG,
+            code: 1
+        })
+    );
+    assert_eq!(observed(&index), Some(planted));
+    case.remove();
+}
+
 fn set_mode(path: &Path, bits: u32) {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::Permissions::from_mode(bits);
@@ -10157,15 +10183,28 @@ fn emptied(dir: &Path, bits: u32) {
 
 fn reopened(dir: &Path, row: &str) -> Observed {
     let handle = IntakeSpool::open(dir).unwrap_or_else(|error| panic!("{row}: open: {error}"));
+    let name = source("producer");
+    let recovered = handle.read(&name, Position::START, 8).expect("read");
+    let position = recovered.position();
+    assert_eq!(position, at(BASE + 2), "{row}: recovered read position");
     assert_eq!(
-        account(&handle),
+        (
+            handle.last(&name).expect("last"),
+            handle.acked(&name).expect("acked"),
+            recovered.arrivals().to_vec()
+        ),
         second_commit(true),
         "{row}: every delivery reads"
     );
-    let name = source("producer");
     assert_eq!(
         handle.append(&name, &arrival("c")),
         Ok(at(BASE + 3)),
+        "{row}"
+    );
+    let next = handle.read(&name, position, 8).expect("resume read");
+    assert_eq!(
+        (next.arrivals(), next.position()),
+        (&[arrival("c")][..], at(BASE + 3)),
         "{row}"
     );
     let found = observed(&index_of(dir)).expect("the index stands behind the open");
@@ -10197,10 +10236,13 @@ fn with_modes_bound(test: &str, body: impl FnOnce()) {
     if rerun {
         println!("{STARTED}");
     }
-    let image = std::fs::metadata("/proc/self/exe").expect("read the running image");
-    let held = format!("{MODES_HELD} {test} {}:{}\n", image.dev(), image.ino());
+    let marker = || {
+        let image = std::fs::metadata("/proc/self/exe").expect("read the running image");
+        format!("{MODES_HELD} {test} {}:{}\n", image.dev(), image.ino())
+    };
     if modes_bypassed() {
         assert!(!rerun, "the rerun of {test} opens a file at mode 0000");
+        let held = marker();
         let output = unprivileged(test);
         let passed = output.as_ref().is_some_and(|output| {
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&held)
@@ -10213,7 +10255,7 @@ fn with_modes_bound(test: &str, body: impl FnOnce()) {
     }
     body();
     if rerun {
-        print!("{held}");
+        print!("{}", marker());
     }
 }
 
@@ -10378,6 +10420,28 @@ fn an_open_under_the_shared_lock_leaves_an_empty_index_at_a_masked_mode() {
 
 #[test]
 fn open_refuses_an_index_that_is_no_regular_file() {
+    irregular_indices(|dir| {
+        assert_eq!(
+            IntakeSpool::open(dir).map(drop),
+            Err(OpenError::Failed {
+                step: super::LOG,
+                code: 0,
+            })
+        );
+    });
+}
+
+#[test]
+fn the_repair_preserves_irregular_index_entries() {
+    irregular_indices(|dir| {
+        assert_eq!(
+            super::owner_only(&index_of(dir), owner_of(&dir.join(FILE_NAME))),
+            Ok(())
+        );
+    });
+}
+
+fn irregular_indices(check: impl Fn(&Path)) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     let mut case = case("irregular-index");
     let (dir, _) = two_commits(&mut case, true);
@@ -10428,18 +10492,12 @@ fn open_refuses_an_index_that_is_no_regular_file() {
         let mode = found.permissions().mode() & 0o7777;
         (found.file_type(), mode, (found.dev(), found.ino()), link)
     };
-    let refused = Err(OpenError::Failed {
-        step: super::LOG,
-        code: 0,
-    });
     for (row, plant) in rows {
         let ends = plant();
         let before = entry();
-        assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
+        check(&dir);
         assert_eq!(entry(), before, "{row}: the entry stands with its mode");
         assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
-        assert_eq!(super::owner_only(&index), Ok(()), "{row}: the repair");
-        assert_eq!(entry(), before, "{row}: the repair leaves the entry");
         drop(ends);
         if before.0.is_dir() {
             std::fs::remove_dir(&index).expect("remove the directory");
@@ -10490,21 +10548,24 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
     let other = case.file(case.path().join("other"));
     let second = case.file(case.path().join("second"));
     for (change, expected) in [
-        (Change::Same, Some((true, 1, 0, 0o600))),
-        (Change::Another, Some((false, 1, 0, 0o400))),
-        (Change::Bytes, Some((true, 1, 1, 0o400))),
-        (Change::Link, Some((true, 2, 0, 0o400))),
+        (Change::Same, Some((1, 0, 0o600))),
+        (Change::Another, Some((1, 0, 0o400))),
+        (Change::Bytes, Some((1, 1, 0o400))),
+        (Change::Link, Some((2, 0, 0o400))),
         (Change::Vanish, None),
     ] {
         let mut made = File::create_new(&index).expect("make an empty index");
         set_mode(&index, 0o400);
         let first = observed(&index).expect("the first read");
+        let replacement = matches!(change, Change::Another).then(|| {
+            let pin = File::create_new(&other).expect("make another file");
+            set_mode(&other, 0o400);
+            (pin, observed(&other).expect("the replacement").0)
+        });
         let (at, aside, link) = (index.clone(), other.clone(), second.clone());
         let made_change: Box<dyn FnOnce()> = match change {
             Change::Same => Box::new(|| {}),
             Change::Another => Box::new(move || {
-                File::create_new(&aside).expect("make another file");
-                set_mode(&aside, 0o400);
                 std::fs::rename(&aside, &at).expect("replace the index");
             }),
             Change::Bytes => Box::new(move || made.write_all(b"i").expect("give it one byte")),
@@ -10512,11 +10573,23 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
             Change::Vanish => Box::new(move || std::fs::remove_file(&at).expect("remove")),
         };
         BEFORE_READ.set(Some((index.clone(), 1, made_change)));
-        assert_eq!(super::owner_only(&index), Ok(()), "{change:?}");
+        assert_eq!(
+            super::owner_only(&index, owner_of(case.path())),
+            Ok(()),
+            "{change:?}"
+        );
         let ran = BEFORE_READ.with_borrow(Option::is_none);
         assert!(ran, "{change:?}: the change ran ahead of the second read");
-        let found = observed(&index).map(|found| (found.0 == first.0, found.1, found.2, found.3));
-        assert_eq!(found, expected, "{change:?}: the entry at the index's name");
+        let id = replacement.as_ref().map_or(first.0, |(_, id)| *id);
+        let expected = expected.map(|(links, len, mode)| (id, links, len, mode));
+        assert_eq!(
+            observed(&index),
+            expected,
+            "{change:?}: the entry at the index's name"
+        );
+        if matches!(change, Change::Bytes) {
+            assert_eq!(std::fs::read(&index).expect("read the grown index"), b"i");
+        }
         for name in [&index, &second] {
             if observed(name).is_some() {
                 std::fs::remove_file(name).expect("remove the row's file");
@@ -10533,7 +10606,11 @@ fn the_repair_leaves_a_named_pipe_at_a_masked_mode() {
     mkfifo(&index);
     set_mode(&index, 0o400);
     let planted = observed(&index).expect("the planted pipe");
-    assert_eq!(super::owner_only(&index), Ok(()), "a named pipe at 0400");
+    assert_eq!(
+        super::owner_only(&index, owner_of(case.path())),
+        Ok(()),
+        "a named pipe at 0400"
+    );
     assert_eq!(observed(&index), Some(planted), "the same pipe at 0400");
     case.remove();
 }
@@ -10553,7 +10630,11 @@ fn the_repair_makes_one_read_of_an_index_at_0600_or_with_bytes_and_changes_nothi
         assert_eq!((planted.2, planted.3), (length, bits), "{row}");
         PASS_METADATA.set(1);
         FAIL_METADATA.set(Some(index.clone()));
-        assert_eq!(super::owner_only(&index), Ok(()), "{row}");
+        assert_eq!(
+            super::owner_only(&index, owner_of(case.path())),
+            Ok(()),
+            "{row}"
+        );
         let unfired = FAIL_METADATA.take();
         assert_eq!(
             (PASS_METADATA.get(), unfired.as_deref()),
@@ -10579,7 +10660,11 @@ fn a_failed_read_of_the_repair_leaves_the_index_s_mode() {
             code: 5,
         };
         let row = format!("the read behind {passed} passed reads fails");
-        assert_eq!(super::owner_only(&index), Err(failed), "{row}");
+        assert_eq!(
+            super::owner_only(&index, owner_of(case.path())),
+            Err(failed),
+            "{row}"
+        );
         let fired = FAIL_METADATA.with_borrow(Option::is_none) && PASS_METADATA.get() == 0;
         assert!(fired, "{row}: the failure fired");
         let found = observed(&index).map(|found| (found.2, found.3));

@@ -113,6 +113,10 @@ fn identity(path: &std::path::Path) -> (u64, u64) {
     (found.dev(), found.ino())
 }
 
+thread_local! {
+    pub(super) static INDEX_REPAIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
     MADE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -385,7 +385,7 @@ impl SqliteStore {
         compared?;
         // An empty index at a mode other than 0600 skips the owner-write check above and gets 0600 by path here.
         if let Some(found) = masked {
-            owner_only(&sidecar(&path, "-shm"), &found)?;
+            owner_only(&sidecar(&path, "-shm"), &found, file.uid())?;
         }
         let stood = stands(&path);
         let held = open(dir);
@@ -1149,18 +1149,32 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
-fn owner_only(index: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
-    let Some(held) = regular(index)? else {
-        return Ok(());
+fn owner_only(index: &Path, found: &fs::Metadata, owner: u32) -> Result<(), OpenError> {
+    #[cfg(test)]
+    tests::INDEX_REPAIR_CALLS.set(tests::INDEX_REPAIR_CALLS.get() + 1);
+    let held = match fs::symlink_metadata(index) {
+        Ok(held) => held,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(OpenError::io("read a store file's metadata")(error)),
     };
-    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
-    if same && held.len() == 0 {
+    if repair_mode(found, &held, owner)? {
         fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the index's mode"))?;
-    } else if !same || held.permissions().mode() & 0o777 != OWNER_FILE {
-        return Err(OpenError::setting(OPEN_FILE));
     }
     Ok(())
+}
+
+fn repair_mode(found: &fs::Metadata, held: &fs::Metadata, owner: u32) -> Result<bool, OpenError> {
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if !same || !held.is_file() || held.uid() != owner || found.uid() != owner {
+        Err(OpenError::setting(OPEN_FILE))
+    } else if held.len() == 0 {
+        Ok(true)
+    } else if held.permissions().mode() & 0o777 == OWNER_FILE {
+        Ok(false)
+    } else {
+        Err(OpenError::setting(OPEN_FILE))
+    }
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no
