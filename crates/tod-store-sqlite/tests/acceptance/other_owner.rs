@@ -15,9 +15,12 @@ const TEST: &str =
 const CHILD: &str = "TOD_OTHER_OWNER_CHILD";
 const PARENT: &str = "TOD_OTHER_OWNER_PARENT";
 const LAUNCHER: &str = "TOD_OTHER_OWNER_LAUNCHER";
+const LONG: &str = "TOD_OTHER_OWNER_LONG";
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OTHER: &str = "/etc/passwd";
-const STORES: [&str; 4] = ["main", "adopted", "log", "sound"];
+const LONG_OTHER: &str = "/proc/kcore";
+const PAST_THE_BOUND: u64 = 32 + 268_402_655 * 536;
+const STORES: [&str; 5] = ["main", "adopted", "log", "long", "sound"];
 
 type Listing = Vec<(OsString, u64, u32, u64, Option<Vec<u8>>)>;
 
@@ -55,15 +58,19 @@ fn mount_namespace() -> Option<OsString> {
         .map(PathBuf::into_os_string)
 }
 
-fn host_runs_the_arm(case: &Path, target: &Path) -> bool {
-    let probe = Command::new("unshare")
+fn binds(source: &str, target: &Path) -> bool {
+    Command::new("unshare")
         .args(NAMESPACE)
-        .args(["mount", "--bind", OTHER])
+        .args(["mount", "--bind", source])
         .arg(target)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
+        .is_ok_and(|status| status.success())
+}
+
+fn host_runs_the_arm(case: &Path, target: &Path) -> bool {
+    let probe = binds(OTHER, target);
     let other = fs::symlink_metadata(OTHER).ok();
     let own = fs::symlink_metadata(case).ok();
     let another = other
@@ -72,11 +79,24 @@ fn host_runs_the_arm(case: &Path, target: &Path) -> bool {
     probe && another && mount_namespace().is_some()
 }
 
+fn host_gives_a_long_log(case: &Path, target: &Path) -> bool {
+    let other = fs::symlink_metadata(LONG_OTHER).ok();
+    let own = fs::symlink_metadata(case).ok();
+    let long = other
+        .zip(own)
+        .is_some_and(|(other, own)| long_foreign(&other, own.uid()));
+    long && binds(LONG_OTHER, target)
+}
+
 fn foreign(found: &fs::Metadata, own: u32) -> bool {
     found.is_file()
         && found.nlink() == 1
         && found.uid() != own
         && found.permissions().mode() & 0o077 != 0
+}
+
+fn long_foreign(found: &fs::Metadata, own: u32) -> bool {
+    found.is_file() && found.nlink() == 1 && found.uid() != own && found.len() >= PAST_THE_BOUND
 }
 
 /// The initial user namespace uses the identity UID map `0 0 4294967295`.
@@ -106,18 +126,18 @@ fn handed(named: &std::ffi::OsStr) -> PathBuf {
     }
 }
 
-fn bind(target: &Path) {
+fn bind(source: &str, target: &Path) {
     let bound = Command::new("mount")
         .arg("--bind")
-        .arg(OTHER)
+        .arg(source)
         .arg(target)
         .status()
         .expect("run mount");
-    assert!(bound.success(), "bind {OTHER} over {}", target.display());
+    assert!(bound.success(), "bind {source} over {}", target.display());
 }
 
 fn child(case: &Path) {
-    let [main, adopted, log, sound] = STORES.map(|name| case.join(name));
+    let [main, adopted, log, long, sound] = STORES.map(|name| case.join(name));
     let caller = Connection::open(adopted.join(FILE_NAME)).expect("open the caller's connection");
     let targets = [
         main.join(FILE_NAME),
@@ -128,7 +148,7 @@ fn child(case: &Path) {
         .expect("read the case directory")
         .uid();
     for target in &targets {
-        bind(target);
+        bind(OTHER, target);
         let found = fs::symlink_metadata(target).expect("read the bound file");
         assert!(
             foreign(&found, own),
@@ -153,6 +173,29 @@ fn child(case: &Path) {
         mounted() == bound,
         "each refused store as found inside the namespace"
     );
+    if std::env::var_os(LONG).is_some() {
+        let target = long.join(format!("{FILE_NAME}-wal"));
+        bind(LONG_OTHER, &target);
+        let found = || {
+            let found = fs::symlink_metadata(&target).expect("read the bound log");
+            assert!(
+                long_foreign(&found, own),
+                "{}: a regular file of one name and another owner, past the frame bound",
+                target.display()
+            );
+            (found.ino(), found.mode(), found.nlink(), found.len())
+        };
+        let bound = found();
+        assert_eq!(
+            SqliteStore::open(&long, fixed(1)).map(drop),
+            Err(refused()),
+            "the owner answers ahead of the length of another owner's log past the frame bound"
+        );
+        assert!(
+            found() == bound,
+            "the log past the frame bound as found inside the namespace"
+        );
+    }
     let store =
         SqliteStore::open(&sound, fixed(1)).expect("a sound store opens inside the namespace");
     check_record(&store);
@@ -187,65 +230,97 @@ pub fn case() {
             .expect("commit the record");
         dir
     });
-    owner_file(&stores[2].join(format!("{FILE_NAME}-wal")), &[]);
+    let [main, adopted, log, long, sound] = &stores;
+    for dir in [log, long] {
+        owner_file(&dir.join(format!("{FILE_NAME}-wal")), &[]);
+    }
     let listings = || stores.each_ref().map(|dir| listing(dir));
     let before = listings();
     let binary = std::env::current_exe().expect("the test binary's path");
-    let launch = |mut command: Command, named: &Path, parent: Option<OsString>, launcher: u32| {
+    let launch = |mut command: Command,
+                  named: &Path,
+                  parent: Option<OsString>,
+                  launcher: u32,
+                  past: bool| {
         command
             .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
             .env(CHILD, named)
             .env(LAUNCHER, launcher.to_string())
             .env_remove(PARENT)
+            .env_remove(LONG)
             .stdin(Stdio::null());
         if let Some(parent) = parent {
             command.env(PARENT, parent);
         }
+        if past {
+            command.env(LONG, LONG_OTHER);
+        }
         command.output().expect("run the child")
     };
-    let refused_handoff = |run: std::process::Output, named: &Path| {
+    let refused_handoff = |run: std::process::Output, row: &dyn std::fmt::Debug| {
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(
             !run.status.success() && stderr.contains("refused handoff"),
-            "{named:?}: {stderr}"
+            "{row:?}: {stderr}"
         );
     };
     let mut handoffs = vec![
         (case.path(), mount_namespace()),
         (Path::new(env!("CARGO_TARGET_TMPDIR")), None),
     ];
-    if !mapped() {
+    if mapped() {
+        eprintln!(
+            "passed over: refuses_another_owner: the handoff outside a mapped user namespace that \
+             names another mount namespace: this process runs in a mapped user namespace"
+        );
+    } else {
         handoffs.push((case.path(), Some("mnt:[0]".into())));
     }
     for (named, parent) in handoffs {
         refused_handoff(
-            launch(Command::new(&binary), named, parent, std::process::id()),
-            named,
+            launch(
+                Command::new(&binary),
+                named,
+                parent,
+                std::process::id(),
+                false,
+            ),
+            &named,
         );
     }
     assert!(
         listings() == before,
         "every store as found behind the refused handoffs"
     );
-    if host_runs_the_arm(case.path(), &stores[3].join(FILE_NAME)) {
+    if host_runs_the_arm(case.path(), &sound.join(FILE_NAME)) {
         let unshared = || {
             let mut command = Command::new("unshare");
             command.args(NAMESPACE).arg(&binary);
             command
         };
-        refused_handoff(
-            launch(unshared(), case.path(), mount_namespace(), 0),
-            case.path(),
-        );
+        for launcher in [0, std::process::id() + 1] {
+            refused_handoff(
+                launch(unshared(), case.path(), mount_namespace(), launcher, false),
+                &format_args!("launched by {launcher}"),
+            );
+        }
         assert!(
             listings() == before,
-            "every store as found behind the handoff of another launcher"
+            "every store as found behind the handoffs of another launcher"
         );
+        let past = host_gives_a_long_log(case.path(), &sound.join(FILE_NAME));
+        if !past {
+            eprintln!(
+                "passed over: refuses_another_owner: a log of another owner past the frame bound: the \
+                 host gives no file of another owner past the frame bound to bind"
+            );
+        }
         let run = launch(
             unshared(),
             case.path(),
             mount_namespace(),
             std::process::id(),
+            past,
         );
         let out = String::from_utf8_lossy(&run.stdout);
         assert!(
@@ -255,7 +330,7 @@ pub fn case() {
         );
         let after = listings();
         assert!(
-            after[..3] == before[..3],
+            after[..4] == before[..4],
             "each refused store as found around the child"
         );
     } else {
@@ -265,8 +340,7 @@ pub fn case() {
              namespace with a mount or no file of another owner to bind"
         );
     }
-    let [main, adopted, log, sound] = &stores;
-    for dir in [main, log, sound] {
+    for dir in [main, log, long, sound] {
         check_record(&SqliteStore::open(dir, fixed(1)).expect("the store opens in the parent"));
     }
     let caller = Connection::open(adopted.join(FILE_NAME)).expect("open the caller's connection");
