@@ -723,6 +723,8 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     }
     drop(listener);
     SqliteStore::open(&base_dir, clock()).expect("the base store opens");
+    fs::remove_dir(index_directory.join(format!("{FILE_NAME}-shm")))
+        .expect("remove the empty directory at the index");
     remove(&parent);
 }
 
