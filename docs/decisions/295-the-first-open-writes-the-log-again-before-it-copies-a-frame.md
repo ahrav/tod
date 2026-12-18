@@ -41,7 +41,8 @@ process ends inside the copy and the kernel then drops the log's clean pages, un
 remount. The lost deliveries are earlier accepted ones, not the failed append's.
 
 A write of the same bytes marks the log's pages dirty, so a passing sync behind it writes them, whatever an earlier
-failed sync left of them, where the file system writes the rewritten blocks; the runs on XFS below read every
+failed sync left of them, where those pages still stand in the cache at the write's read and the file system
+writes the rewritten blocks; the runs on XFS below read every
 acknowledged item after a remount on a failing device, with no power cut. The
 checkpoint behind that sync then copies frames that the device holds as the write read them from the cache. Limits
 2 and 4 below state where that fails: ext4's default mount, and a clean page that the kernel dropped before the
@@ -205,6 +206,26 @@ power loss leave behind the shared join, and the barrier's cost on the bench hos
 on both measures, or the limit kept with that reading as its ground, is the answer they settle, and until then the
 limit stands.
 
+## Clean pages dropped ahead of the write's read
+
+The second write makes durable what the page cache holds of the log when `rewrite` reads it. Behind a failed sync
+of the log that left its pages clean, on a host that stays up, the next start's kept connection rebuilds the index
+and admits the log's frames from the cache. Where the kernel drops those clean pages between that rebuild and
+`rewrite`'s read of them, `rewrite` reads the device's bytes and writes them back, and the checkpoint behind its
+sync copies, at the offsets of frames that the index admitted and the device never held, what the device held
+there. The spool then lacks acknowledged appends at every later start, with no power loss and with one process on
+the spool's directory. An outside seat on the stores' syncs showed that window on 17 December (its finding 33:
+test code alone, on the branch `tod/tod-1/outside/explore-store-sync-faults/bet-12`, the test binary
+`dropped_log_pages`). For this store it read, behind the drop, every later append failing at a read with an engine
+error of the corrupt class, and its controls that drop no page passing. The builder of this paragraph ran none of
+those cases and read neither their code nor a count of their runs, and states them as the lead's ruling gives
+them. This rule states the window as a limit, limit 4 below, and leaves it open. A ticket of its own closes it
+for this store ahead of the first deployment, in the form that the decision panel ruled on 17 December. In that
+form the step, under the write lock, reads the header of the engine's index: the count of admitted frames, the
+log's salts and the checksum of the last admitted frame. It goes on only where the header of the log, as it read
+it, holds those salts and the running checksum over the frames it reads, at that count, equals that checksum;
+where either differs it refuses the first use and copies nothing.
+
 ## The sentences this narrows
 
 The landed sentences keep their bytes and read as follows. Where entry 278 words a sentence otherwise than issue
@@ -217,7 +238,7 @@ The landed sentences keep their bytes and read as follows. Where entry 278 words
   frames again under the write lock, syncs the log, and then runs that checkpoint.
 - Entry 278, lines 27 to 28: "and where that function answers complete it syncs the log through the same
   descriptor, which makes the truncation durable, and closes it." It holds, for the second of two syncs through
-  that descriptor; the first writes the frames ahead of the copy.
+  that descriptor; the first, ahead of the copy, writes the bytes that the step's write read.
 - Entry 278, lines 117 to 118: "The open pays that copy and up to three syncs beyond the landed ones: the
   engine's of the log and of the file where the recovered log holds a committed frame, and the step's of the
   emptied log." Up to four syncs: the step's sync of the log at its full length comes ahead of those three.
@@ -279,12 +300,13 @@ owed ahead of the first deployment's ticket and is no part of this one.
 4. **Clean pages dropped beside an open handle.** On a spool before issue 278's step a handle that the next process
    opened behind a failed sync read zeros once the kernel dropped the log's clean pages, and its checkpoint copied
    them. With issue 278's step that handle's open empties the log first, and the harness's author read every
-   delivery (XFS, 1 run). No run dropped the pages inside the step, and none ended a process inside a copy and
-   then dropped them: the loss with no power loss is read from the mechanism of those rows. The bytes the step
+   delivery (XFS, 1 run). No run of this ticket's lane dropped the pages inside the step, and none ended a process
+   inside a copy and then dropped them: the loss with no power loss is read from the mechanism of those rows. The bytes the step
    writes again come from the cache alone, and the step checks none of them: where the kernel drops a frame's
    clean page between the kept connection's rebuild of the index and the write's read of that piece, the write
    brings back the device's bytes, the checkpoint copies them unchecked, and the truncation removes the log, so
-   the spool can hold damaged pages behind an open that answered no error.
+   the spool can hold damaged pages behind an open that answered no error. The section "Clean pages dropped
+   ahead of the write's read" states that window as an outside seat showed it, and the ticket that closes it.
 5. **The evidence.** The edited case shows the write by the log's modification time, and the new case the order,
    the write lock at the log's sync and the positioned calls that the test build records; neither can show what
    the device holds. The proof cases and the sweep model the page
