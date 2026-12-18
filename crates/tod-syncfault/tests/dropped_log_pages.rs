@@ -689,3 +689,92 @@ fn spool_reads_every_delivery_where_a_signal_ends_the_producer_that_kept_the_log
  {
     reads_every_put(&behind_a_producer_that_a_kill_ended("", true, true));
 }
+
+/// The holder commits once and waits. A second process uses its own handle to attempt a commit of four
+/// notes of 768,000 bytes each. The harness terminates the second process mid-commit, leaving 345
+/// uncommitted frames in the log. The holder's next commit syncs the log's header.
+fn behind_a_transaction_that_a_kill_ended(evict: bool) -> String {
+    let case = Case::new();
+    let started = case
+        .puts("records", "30")
+        .status()
+        .expect("start the set-up");
+    assert!(started.success(), "the set-up start puts 30 times");
+    let (step, gate) = (case.dir.join("step"), case.dir.join("holder"));
+    fs::write(&step, "ahead").expect("write the holder's step");
+    let mut holder = case.puts("records", "4");
+    let mut holder = holder
+        .env("SYNCFAULT_QUIET", "ahead")
+        .env("SYNCFAULT_FAIL", "2")
+        .env("SYNCFAULT_FAIL_FILE", "store.db-wal")
+        .env("PASS_WAIT", &gate)
+        .spawn()
+        .expect("start the holder");
+    wait_for(&case.dir.join("holder.reached"), "the holder commits once");
+    let mut large = case.under_the_library();
+    let ended = large
+        .args(["pass", "spill"])
+        .arg(case.dir.join("world"))
+        .arg(case.dir.join("log"))
+        .args(["0", "0"])
+        .env("PASS_COMMIT", "1")
+        .env("SYNCFAULT_STEP", case.dir.join("step-of-the-transaction"))
+        .env("SYNCFAULT_EVENTS", "1")
+        .env("SYNCFAULT_CUT_EVENT", "700")
+        .status()
+        .expect("start the second process");
+    assert!(ended.success(), "the second process ends at its cut");
+    let (left, left_chain, no_commit) = ends(&case.log());
+    assert!(
+        left > 1 && left_chain == left && no_commit == 0,
+        "the log holds the transaction's frames and no commit: {left}, {left_chain}, {no_commit}"
+    );
+    fs::write(&step, "behind").expect("write the holder's step");
+    fs::write(&gate, "").expect("release the holder");
+    let ended = holder.wait().expect("wait for the holder");
+    assert!(!ended.success(), "the holder's commit fails");
+    let device = case.dir.join("device");
+    let mut command = Command::new(EXE);
+    output(
+        command
+            .args(["image", "synced"])
+            .arg(&case.dir)
+            .arg(&device),
+    );
+    let (_, cached_chain, cached_commit) = ends(&case.log());
+    let (_, device_chain, device_commit) = ends(&device.join("records/store.db-wal"));
+    assert_eq!(
+        cached_chain, cached_commit,
+        "the page cache holds the failed commit's frames"
+    );
+    assert!(
+        device_commit < cached_commit && device_chain >= cached_commit,
+        "the device holds the transaction's frames under the failed commit: {device_chain}, {device_commit}"
+    );
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
+    let mut later = case.puts("records", "20");
+    let mut later = later
+        .env("PASS_ON", "3")
+        .spawn()
+        .expect("start the later process");
+    stand_behind_recovery(&shadow, "store.db", 1);
+    if evict {
+        case.restore_the_logs_from_the_synced_image();
+    }
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
+    later.wait().expect("wait for the later process");
+    case.check("records")
+}
+
+#[test]
+fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_beside_a_holder() {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(false));
+}
+
+#[test]
+#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of a transaction that a kill ended"]
+fn record_store_reads_every_commit_where_the_device_holds_the_frames_of_a_transaction_that_a_kill_ended()
+ {
+    reads_every_put(&behind_a_transaction_that_a_kill_ended(true));
+}
