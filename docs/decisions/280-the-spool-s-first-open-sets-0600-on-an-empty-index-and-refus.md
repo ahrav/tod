@@ -25,12 +25,14 @@ ahead of the directory's handle and of every lock, refuses an entry at the index
 `Failed` at the landed step `find the spool's log as a regular file` and code 0, as it refuses such a log; no step
 text is added. By the ticket's build outside the repository, on the base a named pipe at the index's name that the
 owner cannot open for writing blocked `open` without a bound, under the directory's lock, and the other kinds
-answered an engine error or gave a handle that could not write. `enter_then` takes the main file's UID from its
-initial metadata read, before `sound` and before locking. The caller keeps that path stable (item 6 below).
+answered an engine error or gave a handle that could not write. `enter_then` reads the process's user as the owner
+UID of a new pipe and, by ticket 311's admission, refuses a main file of another owner before `sound` and before
+locking; the repair compares the index's owner with that user. The caller keeps that path stable (item 6 below).
 
 The open of a first handle repairs an empty index. Behind a passed check under the directory's exclusive lock and
 ahead of the kept connection, the open reads the index's metadata by name. An empty, singly linked regular file at
-a masked mode is a repair candidate. If its UID differs from the saved main-file UID, `open` returns `Failed` at
+a masked mode is a repair candidate. If its UID differs from the user that admission compared with the main file's
+owner, `open` returns `Failed` at
 `find the spool's log as a regular file` (`LOG`), code 1 (`EPERM`). Otherwise the repair reads the name again. A
 missing name passes. A present entry with a different UID returns the same error, before any change of mode or
 opening the kept connection. For a matching UID, the repair sets 0600 by path only if the same regular inode
@@ -94,7 +96,9 @@ another case forks can hold that lock for a moment after the handle's close. The
 stands on a spool that `create` made and closed, with a new empty index; the case of a refused check stands on
 `hot_foreign`, a log whose frame holds another application id; and the second read's cases call the repair's
 function directly on an empty file, through the unit tests' metadata seam. Two of the probe cases stand
-on a spool that `create` made and closed: one beside a new empty log at 0400, read when the kept connection opens,
+on a spool that `create` made and closed: one beside a new empty log at 0400 and a new empty index at 0200, which
+the kept connection's open reads as the same two files, each empty at 0600, the log by ticket 311's `repair` and
+the index by this entry's,
 and one beside a new empty index and a stored base below the first, whose check fails under a shared lock. The third
 stands on `two_commits` beside a connection that holds the file's lock in the engine's exclusive locking mode, so the
 check answers busy under a shared lock. A fourth case calls the repair directly on a named pipe at 0400 and checks
@@ -124,7 +128,10 @@ check refused each wording of its doc comment, and the case stands without one.
    directory, among them the record store's and the spool's directories and main files, that another user owns or
    that has a group or other bit, and it checked no file system's type; a deployment keeps XFS as its condition
    until that ticket lands.
-2. The log. An empty log at a masked mode keeps every landed answer.
+2. The log. An empty log at a masked mode gets ticket 311's answer: the open of a first handle sets it to 0600
+   ahead of the kept connection, and where that open then fails while it holds the directory's lock exclusively and
+   the same log still stands empty at 0600, the open puts the found mode back. The index's mode is set once: an
+   empty index that the repair set to 0600 stays at 0600 behind a failed open.
 3. An open of the spool under the shared lock runs no repair: beside an empty index at a masked mode it answers as
    on the base, the engine's error at 0200, until an open of a first handle sets the mode.
 4. A connection inside its attach holds an index of 0 bytes between its create of the index and the truncation to 3
