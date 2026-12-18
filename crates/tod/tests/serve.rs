@@ -3490,45 +3490,47 @@ mod sv_27_the_start_line_follows_the_settled_start {
     }
 
     #[test]
-    fn the_start_line_and_first_step_follow_the_settled_write() {
+    fn the_start_line_follows_the_settled_write_and_precedes_the_first_step() {
         let case = Case::new("serve-start-line");
         assert_eq!(tod::serve::STARTED, "tod serve: started on");
         let output = support::spawn("child", "ready", case.root(), &LINE);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("UTF-8");
-        check_ready(&out);
-        case.finish();
-    }
-
-    #[test]
-    fn the_ready_transcript_accepts_either_announcer_schedule() {
-        let announcement = format!("{} 127.0.0.1:12345", tod::serve::STARTED);
-        for (first, second) in [
-            (&*announcement, "@stepped healthy"),
-            ("@stepped healthy", &*announcement),
-        ] {
-            check_ready(&format!(
-                "@written starting\n@written healthy\n{first}\n{second}\n"
-            ));
-        }
-    }
-
-    fn check_ready(out: &str) {
+        let marks: Vec<String> = out
+            .lines()
+            .filter_map(|line| match line.split_once('@') {
+                Some((_, mark)) => Some(format!("@{mark}")),
+                None => line.contains(tod::serve::STARTED).then(|| {
+                    let address = support::started(line).map(|address| address.to_string());
+                    let whole = format!("{} {}", tod::serve::STARTED, address.unwrap_or_default());
+                    if line == whole {
+                        tod::serve::STARTED.to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                }),
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                "@written starting",
+                "@written healthy",
+                tod::serve::STARTED,
+                "@stepped healthy"
+            ],
+            "{out}"
+        );
         let (ahead, behind) = out.split_once('@').expect("a first mark");
         assert!(!ahead.contains("serve"), "ahead of the first mark: {out}");
-        let after = behind
-            .strip_prefix("written starting\n@written healthy\n")
-            .expect("both writes precede the announcement and first step");
-        let address = after
-            .lines()
-            .find_map(support::started)
-            .expect("the start line's address");
-        let line = format!("{} {address}\n", tod::serve::STARTED);
-        assert!(
-            after == format!("{line}@stepped healthy\n")
-                || after == format!("@stepped healthy\n{line}"),
-            "the four exact lines and no other: {out}"
+        let address = out.lines().find_map(support::started);
+        let address = address.expect("the start line's address");
+        let whole = format!(
+            "written starting\n@written healthy\n{} {address}\n@stepped healthy\n",
+            tod::serve::STARTED
         );
+        assert_eq!(behind, whole, "the four lines and no other: {out}");
+        case.finish();
     }
 
     #[test]
