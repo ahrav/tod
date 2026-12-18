@@ -3327,7 +3327,11 @@ mod directory_sync {
                 "the failed create closed with its log kept"
             );
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
-            assert_eq!(reopened, Ok(()), "the layout committed ahead of the syncs");
+            assert_eq!(
+                reopened,
+                Err(OpenError::ApplicationId { found: 0 }),
+                "the failed sync stopped create ahead of the layout"
+            );
             remove(&dir);
         }
         let dir = fresh("socket-create-sync");
@@ -3380,9 +3384,63 @@ mod directory_sync {
                 "the failed create closed with its log kept"
             );
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
-            assert_eq!(reopened, Ok(()), "the layout committed ahead of the answer");
+            assert_eq!(
+                reopened,
+                Err(OpenError::ApplicationId { found: 0 }),
+                "the failed open of a handle stopped create ahead of the layout"
+            );
             remove(&dir);
         }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .expect("read the store directory")
+            .map(|entry| entry.expect("read an entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// `read_layout` uses a separate connection to observe the committed application ID and schema row count.
+    fn read_layout(dir: &Path) -> (i64, i64) {
+        let reader = connect(dir);
+        let read = |sql| reader.query_one(sql, [], |row| row.get::<_, i64>(0));
+        let id = read("PRAGMA main.application_id").expect("read the application id");
+        let count = read("SELECT count(*) FROM main.sqlite_schema").expect("count the schema rows");
+        (id, count)
+    }
+
+    #[test]
+    fn create_syncs_its_names_before_the_layout_commits() {
+        let dir = fresh("create-names-first");
+        let three = vec![
+            FILE_NAME.to_owned(),
+            format!("{FILE_NAME}-shm"),
+            format!("{FILE_NAME}-wal"),
+        ];
+        let seen = RefCell::new(Vec::new());
+        let sync = |handle: &File| {
+            seen.borrow_mut().push((names(&dir), read_layout(&dir)));
+            handle.sync_all()
+        };
+        let open = |path: &Path| File::open(path);
+        let store = SqliteStore::make(&dir, clock(), &open, &sync).expect("create");
+        assert_eq!(
+            seen.into_inner(),
+            [(three.clone(), (0, 0)), (three.clone(), (0, 0))],
+            "each directory sync sees the three names and a store file with no layout"
+        );
+        let (id, count) = read_layout(&dir);
+        assert_eq!(
+            (names(&dir), id),
+            (three, layout::APPLICATION_ID),
+            "the layout stands behind the call, and the directory holds the same three names"
+        );
+        assert!(count > 0, "the layout's schema rows stand behind the call");
+        drop(store);
+        remove(&dir);
     }
 
     /// A store at the current layout with one committed record, closed cleanly, so that no log stands.

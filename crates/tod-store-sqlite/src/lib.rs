@@ -143,8 +143,7 @@ impl SqliteStore {
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
-    /// `user_version`, and syncs `dir`, then its
-    /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
+    /// `user_version`. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
     /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
@@ -228,17 +227,23 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
+        // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
+        connection
+            .query_one("SELECT count(*) FROM main.sqlite_schema", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .map_err(OpenError::engine(WAL))?;
+        held.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        held.and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory"))?;
-        above
-            .and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
