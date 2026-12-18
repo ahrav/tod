@@ -268,8 +268,9 @@ impl Kernel {
         if task.state == TaskState::Cancelled || task.compartment != wait.compartment {
             return Ok(());
         }
-        let mut grants = vec![(Key::Task(task.id), Some(version))];
+        let mut grants = Vec::new();
         let chain = self.scope_chain(task.scope, &mut grants)?;
+        grants.push((Key::Task(task.id), Some(version)));
         if !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment)) {
             return Err(KernelError::Denied(DenialKind::Read));
         }

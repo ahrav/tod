@@ -5560,6 +5560,64 @@ mod acceptance {
             world.sandbox = Some(probed.clone());
             let stored = dead_call(&world, &input, None);
             let (task, job) = (stored.task, stored.job);
+            let (peer, store, _) = world.second();
+            let mut fresh = world.plain(64);
+            fresh.play_with(reader(vec![]));
+            let seen = Arc::new(Mutex::new(None));
+            let (at_cancel, reads) = (seen.clone(), fresh.store.clone());
+            let cancel = move || {
+                *locked(&at_cancel) = Some(reads.gets().len());
+                let records = store.records();
+                records.kill_after(records.commits() + 1);
+                let _ = peer.cancel_task(task);
+            };
+            let (puts, rows) = (fresh.puts.clone(), fresh.store.clone());
+            let scope = Key::Scope(world.rig.scope);
+            let chain = scope.clone();
+            probed.arm(job, move || {
+                *locked(&puts.before_get) = Some(Box::new(move || rows.after_get(chain, cancel)));
+            });
+            assert_eq!(fresh.did(), PassKind::Claimed);
+            let ended = fresh.did();
+            assert!(
+                matches!(ended, PassKind::Ended(_)),
+                "a task cancelled behind the scope rows' reads starts no run: {ended:?}"
+            );
+            assert_eq!(
+                world.rig.task(task).0.state,
+                TaskState::Cancelled,
+                "the task's cancel committed between the scope rows' reads and the task's read"
+            );
+            assert_eq!(
+                world.rig.wait(job).state,
+                WaitState::Open,
+                "the cancel's sweep of the waits did not land"
+            );
+            assert_eq!(
+                fresh.puts.withins().len(),
+                1,
+                "the command was read ahead of the cancel"
+            );
+            assert!(
+                probed.sent().is_empty(),
+                "a task cancelled behind the scope rows' reads and ahead of the task's read gets no job"
+            );
+            assert_eq!(world.submitted().len(), 1);
+            let at = locked(&seen).take();
+            let at = at.expect("the cancel ran behind a read of the scope row");
+            let gets = fresh.store.gets();
+            assert_eq!(
+                (gets.get(at - 1), gets.get(at)),
+                (Some(&scope), Some(&Key::Task(task))),
+                "the cancel fell behind the last read of the chain's scope rows, and the next read is \
+                 the task's row"
+            );
+
+            let mut world = World::new();
+            let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
+            world.sandbox = Some(probed.clone());
+            let stored = dead_call(&world, &input, None);
+            let (task, job) = (stored.task, stored.job);
             let other = world.task("foreign");
             let (holder, _, _) = world.second();
             let lease = holder.claim(other).unwrap();
