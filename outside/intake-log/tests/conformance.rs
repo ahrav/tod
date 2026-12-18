@@ -1,5 +1,6 @@
 use intake_log::reopening::Reopening;
 use intake_log::scratch::Scratch;
+use intake_log::turns::Turns;
 use intake_log::{Durability, IntakeLog};
 use tod_core::ports::intake::{Arrival, conformance};
 use tod_core::records::SourceId;
@@ -54,4 +55,14 @@ fn a_new_open_for_each_call() {
     };
     conformance(&intake, &push, 1);
     conformance(&intake, &push, 2);
+}
+
+#[test]
+fn two_readers_in_turn_and_a_producer() {
+    let scratch = Scratch::new("turns");
+    let producer = IntakeLog::create(&scratch.log(), 0, Durability::Unsynced).expect("a new log");
+    let handle = || producer.handle().expect("a further handle");
+    let readers = Turns::new(vec![handle(), handle()]);
+    conformance(&readers, &push_through(&producer), 1);
+    conformance(&readers, &push_through(&producer), 2);
 }
