@@ -358,8 +358,7 @@ impl Worker {
         None
     }
 
-    /// `seek` takes its cursor from the `ClaimableFrom` time listed here, so a renewal of the page's last task
-    /// that commits inside the pass leaves the cursor at the page's end.
+    /// When `seek` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,
