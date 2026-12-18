@@ -54,9 +54,11 @@ pub struct World {
     layout: Layout,
     pub(super) clock: Arc<InMemoryClock>,
     pub(super) kernel: Kernel,
+    /// Field order releases `hook`'s `Arc` before `opened` drops its handles and lease. Any remaining strong
+    /// reference keeps the `HookedDestination` alive.
+    pub(super) hook: Arc<HookedDestination>,
     opened: Opened,
     pub(super) worker: WorkerId,
-    pub(super) hook: Arc<HookedDestination>,
     pub(super) holder_send: Option<OperationId>,
     marked: bool,
     base: Position,
