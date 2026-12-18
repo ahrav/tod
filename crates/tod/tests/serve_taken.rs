@@ -31,7 +31,9 @@ use tod::serve::wire;
 use tod::serve::{Host, Stops, Tls};
 use tod_core::port_error::PortError;
 use tod_core::ports::intake::{Arrival, Intake};
-use tod_core::records::{DeliveryKey, EventKind, EventStatus, Task, TaskState};
+use tod_core::records::{
+    DeliveryKey, EventKind, EventStatus, SubjectId, Task, TaskState, Timestamp,
+};
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
 use tod_intake_spool::{FILE_NAME, IntakeSpool};
 use tod_kernel::{EndCause, PassKind};
@@ -65,12 +67,22 @@ fn spool_dir(layout: &Layout) -> PathBuf {
     layout.data().join(SPOOL)
 }
 
+fn subjects() -> Vec<SubjectId> {
+    let count = std::env::var("TOD_TAKEN_SUBJECTS");
+    let count = count.map_or(0, |count| {
+        count.parse::<u128>().expect("a count of subjects")
+    });
+    let at = Timestamp::from_millis(START);
+    let minted = (0..count).map(|nth| SubjectId::mint(at, nth).expect("an id inside the range"));
+    minted.collect()
+}
+
 fn arrival(key: &str, len: usize) -> Arrival {
     let name = DeliveryKey::new(key).expect("a delivery key");
     let kind = EventKind::new("feed.mail").expect("an event kind");
     let mut payload = key.as_bytes().to_vec();
     payload.resize(payload.len().max(len), b'.');
-    Arrival::new(name, kind, Vec::new(), payload)
+    Arrival::new(name, kind, subjects(), payload)
 }
 
 #[derive(Debug, Clone)]
@@ -1806,6 +1818,18 @@ fn under_unit(case: &Case, bytes: usize, at: u64) -> (String, Vec<String>) {
 const ENTRY_CLOCK: &str = "TOD_TAKEN_ENTRY_CLOCK";
 const ENTRY_ROUNDS: &str = "TOD_TAKEN_ROUNDS";
 const ENTRY_FNS: &str = "TOD_TAKEN_ENTRY_FNS";
+const ENTRY_SECONDS: &str = "TOD_TAKEN_ENTRY_SECONDS";
+const ENTRY_LOG: &str = "TOD_TAKEN_ENTRY_LOG";
+
+/// A unit passes its standard output to its first process alone, so a restarted process reaches the parent
+/// through the file that `ENTRY_LOG` names.
+fn said(line: &str) {
+    kill::report(line);
+    if let Some(log) = std::env::var_os(ENTRY_LOG) {
+        let file = std::fs::OpenOptions::new().append(true).open(log);
+        let _ = file.and_then(|mut file| writeln!(file, "{TOKEN}{line}"));
+    }
+}
 const ENTRY_READ: &str = "TOD_TAKEN_ENTRY_READ";
 
 fn entry_read_child(spec: &str) {
@@ -1959,9 +1983,15 @@ fn unit_root() -> PathBuf {
 
 fn entry_child(spec: &str) {
     let root = unit_root();
-    let clock = StoreClock::at(millis(spec));
+    let seconds = std::env::var(ENTRY_SECONDS).ok();
+    let seconds = seconds.map(|seconds| seconds.parse::<u64>().expect("a count of seconds"));
+    let clock = StoreClock::at(seconds.map_or_else(|| millis(spec), |_| system_ms()));
+    let wait = match seconds {
+        Some(seconds) => timed(&clock, Duration::from_secs(seconds)),
+        None => made(&clock),
+    };
     let [descriptors, threads, _] = held_now();
-    kill::report(&format!(
+    said(&format!(
         "ahead: descriptors {}, threads {}",
         shown(descriptors),
         shown(threads)
@@ -1979,7 +2009,7 @@ fn entry_child(spec: &str) {
     };
     let host = Host {
         store_clock: clock.host(),
-        wait: made(&clock),
+        wait,
         stops,
         fns,
     };
@@ -1997,7 +2027,7 @@ fn entry_child(spec: &str) {
     };
     let causes = tally.causes.lock().unwrap_or_else(PoisonError::into_inner);
     let [_, _, resident] = held_now();
-    kill::report(&format!(
+    said(&format!(
         "entry: {ended}; steps {}, finished {}, ended otherwise {} {:?}; peak descriptors {}, threads {}; \
          resident {} kB at most; clock {}",
         tally.steps.load(Ordering::SeqCst),
@@ -2026,15 +2056,26 @@ fn entry_under(case: &Case, launch: &Launch, at: u64) -> (String, String) {
         (ENTRY_CLOCK, at.to_string()),
         (UNIT_ROOT, case.root().display().to_string()),
     ];
-    for name in [ENTRY_ROUNDS, ENTRY_FNS] {
+    for name in [ENTRY_ROUNDS, ENTRY_FNS, ENTRY_SECONDS] {
         if let Ok(value) = std::env::var(name) {
             envs.push((name, value));
         }
+    }
+    let log = case.root().join(ENTRY_LOG);
+    let restarts = std::env::var_os(ENTRY_SECONDS).is_some();
+    if restarts {
+        std::fs::write(&log, "").expect("the unit's log is emptied");
+        envs.push((ENTRY_LOG, log.display().to_string()));
     }
     let words = [TEST, "--exact", "--nocapture", "--test-threads=1"];
     let mut line = vec![exe.as_os_str()];
     line.extend(words.iter().map(std::ffi::OsStr::new));
     let [ended, out, err] = launched(launch, &envs, &line);
+    let out = if restarts {
+        std::fs::read_to_string(&log).unwrap_or_default()
+    } else {
+        out
+    };
     let told: Vec<&str> = out
         .lines()
         .filter_map(|line| line.strip_prefix(TOKEN))
@@ -2075,15 +2116,21 @@ fn held_run(launch: &Launch, sizes: [usize; 3], starts: usize, flow: usize) -> V
             sent.extend(produce(&layout, &prefix, flow, threads.min(flow), len));
         }
         clock.advance(TERM);
+        let began = Instant::now();
         let (ended, told) = entry_under(&case, launch, clock.now());
+        let took = began.elapsed().as_millis();
         let at = told.split_once("; clock ").and_then(|(_, rest)| {
             let digits = rest.split(' ').next()?;
             digits.parse::<u64>().ok()
         });
         let unread = rounds() as u64 * TERM;
         clock.advance(at.map_or(unread, |at| at.saturating_sub(clock.now())));
+        if std::env::var_os(ENTRY_SECONDS).is_some() {
+            clock.advance((system_ms() + TERM).saturating_sub(clock.now()));
+        }
+        let starts = told.matches("ahead: descriptors ").count();
         lines.push(format!(
-            "start {start} under the limit: {ended}; {told}; health {}; {}",
+            "start {start} under the limit: {ended}; {told}; processes {starts} in {took} ms; health {}; {}",
             health_line(&layout),
             lengths(&layout)
         ));
@@ -2107,7 +2154,8 @@ fn held_run(launch: &Launch, sizes: [usize; 3], starts: usize, flow: usize) -> V
             count of arrivals, the count of sender threads, the payload's length, the count of starts under \
             the limit and the count of arrivals ahead of each later start; TOD_TAKEN_HELD_MORE holds further \
             properties or words, TOD_TAKEN_ROUNDS the waits of a start, TOD_TAKEN_ENTRY_FNS selects the \
-            suite's host functions"]
+            suite's host functions, TOD_TAKEN_ENTRY_SECONDS the seconds that each process serves on the \
+            system's clock, for a unit that restarts its process"]
 fn a_sweep_of_a_limit_held_across_restarts() {
     let spec = std::env::var("TOD_TAKEN_HELD").expect("TOD_TAKEN_HELD is set");
     let (name, rest) = spec.split_once(' ').expect("a name and eight numbers");
@@ -2135,72 +2183,58 @@ struct Walked {
     health: String,
 }
 
-fn walked(case: &Case, clock: &StoreClock, first: usize, last: usize) -> Vec<Walked> {
-    let (layout, mut rows) = (case.layout(), Vec::new());
-    for limit in first..=last {
-        clock.advance(TERM);
-        let launch = Launch::of("nofile", limit, &[]);
-        let (ended, told) = entry_under(case, &launch, clock.now());
-        clock.advance(rounds() as u64 * TERM);
-        let served = ended == "exit Some(0)";
-        rows.push(Walked {
-            limit,
-            ended,
-            told,
-            health: health_word(&layout),
-        });
-        if served {
-            break;
-        }
+fn one(case: &Case, clock: &StoreClock, limit: usize) -> Walked {
+    clock.advance(TERM);
+    let launch = Launch::of("nofile", limit, &[]);
+    let (ended, told) = entry_under(case, &launch, clock.now());
+    clock.advance(rounds() as u64 * TERM);
+    let health = health_word(&case.layout());
+    eprintln!("taken: descriptors: {limit} {ended}; {told}; health {health}");
+    Walked {
+        limit,
+        ended,
+        told,
+        health,
     }
-    rows
 }
 
 const WALK: (usize, usize) = (12, 64);
 const SIZED: &str = "--fsize=115001";
+const STARTING: &str = "starting/-";
+const SERVED: &str = "exit Some(0)";
+const FAILED: &str = "exit Some(1)";
 
 #[test]
 fn a_descriptor_limit_under_the_listeners_waits_ends_a_start_with_no_unhealthy_line_and_heals_once_lifted()
  {
     let [count, threads, len] = LIMITED_SENDERS;
+    let workers = tod_listener_https::WORKERS;
     let case = Case::new("serve-taken-descriptors");
     let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
     let first = restarted(case.root(), &clock, &keys, 1);
     assert!(first[0].starts_with("status 0;"), "{first:?}");
     let sent = produce(&layout, "a", count, threads, len);
-    let rows = walked(&case, &clock, WALK.0, WALK.1);
-    for row in &rows {
-        eprintln!(
-            "taken: descriptors: {} {}; {}; health {}",
-            row.limit, row.ended, row.told, row.health
-        );
-    }
-    let [.., below, floor] = rows.as_slice() else {
-        panic!("the walk holds a start below the first that serves");
-    };
+    let mut walk = (WALK.0..=WALK.1).map(|limit| one(&case, &clock, limit));
+    let held = walk.find(|row| row.health == STARTING);
+    let held = held.expect("a start that leaves its starting line");
+    assert_eq!(held.ended, FAILED, "{}", held.told);
+    let next = one(&case, &clock, held.limit + 1);
     assert_eq!(
-        floor.ended, "exit Some(0)",
-        "no start served up to {}",
-        WALK.1
-    );
-    assert!(
-        floor.told.contains(&format!("finished {count},")),
-        "{}",
-        floor.told
-    );
-    assert_eq!(below.ended, "exit Some(1)");
-    assert!(below.told.contains("entry: status 1; "), "{}", below.told);
-    assert!(!below.told.contains("; steps 0,"), "{}", below.told);
-    assert_eq!(
-        below.health, floor.health,
-        "the line of a start that serves"
+        (next.ended.as_str(), next.health.as_str()),
+        (FAILED, STARTING)
     );
     let named = ["unhealthy/stores", "unhealthy/spool", "unhealthy/listener"];
-    let unnamed =
-        |row: &&Walked| row.ended == "exit Some(1)" && !named.contains(&row.health.as_str());
-    let unnamed: Vec<usize> = rows.iter().filter(unnamed).map(|row| row.limit).collect();
-    assert!(unnamed.len() >= 2, "{unnamed:?}");
-    assert!(rows.iter().any(|row| row.health == "starting/-"));
+    let floor = held.limit + workers + 1;
+    let below: Vec<Walked> = (held.limit + 2..floor)
+        .map(|limit| one(&case, &clock, limit))
+        .collect();
+    let floor = one(&case, &clock, floor);
+    assert_eq!(floor.ended, SERVED, "{}", floor.told);
+    assert!(!named.contains(&floor.health.as_str()), "{}", floor.health);
+    for below in &below {
+        let unwritten = below.ended == FAILED && below.health == floor.health;
+        assert!(below.ended == SERVED || unwritten, "{}", below.told);
+    }
     let end = lifted(&case, &clock, &keys, &sent, "lifted");
     whole_end(&end, "lifted", count);
     case.finish();
@@ -2243,4 +2277,152 @@ fn a_task_limit_ends_each_start_at_status_1_with_the_listeners_line_and_heals_on
         assert!(start.contains("health unhealthy/listener "), "{start}");
     }
     whole_end(&lines, "lifted", count);
+}
+
+fn left(layout: &Layout) -> String {
+    let count = layout
+        .leftovers()
+        .map_or_else(|error| error.kind().to_string(), |count| count.to_string());
+    let data = if layout.data().exists() {
+        "stands"
+    } else {
+        "absent"
+    };
+    format!("leftovers {count}, data {data}")
+}
+
+fn remove_leftovers(layout: &Layout) -> usize {
+    let entries = std::fs::read_dir(layout.tod()).expect("var/tod lists");
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry.expect("an entry of var/tod");
+        if entry.file_name().to_string_lossy().starts_with("setup-") {
+            std::fs::remove_dir_all(entry.path()).expect("a leftover is removed");
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// `fresh_run` exercises the service's set-up under the limit on a fresh case root. When the root stays shut
+/// with the limit lifted, it removes the set-up's leftovers and starts the service again.
+fn fresh_run(launch: &Launch, starts: usize, count: usize) -> Vec<String> {
+    let case = Case::new("serve-taken-fresh");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let mut lines = Vec::new();
+    for start in 0..starts {
+        clock.advance(TERM);
+        let (ended, told) = entry_under(&case, launch, clock.now());
+        clock.advance(rounds() as u64 * TERM);
+        lines.push(format!(
+            "start {start} under the limit: {ended}; {told}; health {}; {}",
+            health_line(&layout),
+            left(&layout)
+        ));
+    }
+    let lifted = restarted(case.root(), &clock, &keys, STARTS);
+    let opened = lifted.iter().any(|start| start.starts_with("status 0;"));
+    lines.push(format!(
+        "lifted: new starts {lifted:?}; health {}; {}",
+        health_line(&layout),
+        left(&layout)
+    ));
+    if !opened {
+        let removed = remove_leftovers(&layout);
+        let again = restarted(case.root(), &clock, &keys, STARTS);
+        lines.push(format!(
+            "mended: {removed} leftovers removed; new starts {again:?}; health {}; {}",
+            health_line(&layout),
+            left(&layout)
+        ));
+    }
+    let sent = produce(&layout, "a", count, 2, 0);
+    lines.push(format!("answers: {}", answers(&sent)));
+    let served = restarted(case.root(), &clock, &keys, 1);
+    lines.push(format!(
+        "served: new starts {served:?}; at the end: {}; {}",
+        seen(&layout, &clock, &sent),
+        status_read(&layout, case.root(), &clock)
+    ));
+    case.finish();
+    lines
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_TAKEN_FRESH holds the limit's name as TOD_TAKEN_HELD does, its first \
+            value, its last value and the step, and the count of starts under the limit on a fresh root; \
+            TOD_TAKEN_HELD_MORE holds further properties or words"]
+fn a_sweep_of_a_limit_on_a_fresh_root() {
+    let spec = std::env::var("TOD_TAKEN_FRESH").expect("TOD_TAKEN_FRESH is set");
+    let (name, rest) = spec.split_once(' ').expect("a name and four numbers");
+    let [first, last, step, starts] = numbers(rest);
+    let more = std::env::var("TOD_TAKEN_HELD_MORE").unwrap_or_default();
+    let more: Vec<String> = more.split_whitespace().map(str::to_owned).collect();
+    for value in (first..=last).step_by(step) {
+        let launch = Launch::of(name, value, &more);
+        for line in fresh_run(&launch, starts, 8) {
+            eprintln!("taken: fresh: {name} {value}: {line}");
+        }
+    }
+}
+
+fn leaves_a_leftover(limit: usize) -> bool {
+    let case = Case::new("serve-taken-fresh-walk");
+    let clock = StoreClock::at(START);
+    let _ = entry_under(&case, &Launch::of("nofile", limit, &[]), clock.now());
+    let left = left(&case.layout());
+    case.finish();
+    left == "leftovers 1, data absent"
+}
+
+#[test]
+fn eight_set_ups_that_a_descriptor_limit_fails_strand_a_fresh_root_until_the_leftovers_are_removed()
+{
+    let (count, bound) = (8, tod::serve::layout::LEFTOVERS);
+    let limit = (4..=24).find(|limit| leaves_a_leftover(*limit));
+    let limit = limit
+        .expect("a descriptor limit under which the set-up fails behind its staging directory");
+    let lines = fresh_run(&Launch::of("nofile", limit, &[]), bound + 1, count);
+    eprintln!("taken: fresh: nofile {limit}: {lines:#?}");
+    let starts = starts_under(&lines);
+    assert_eq!(starts.len(), bound + 1);
+    for (nth, start) in starts.iter().enumerate() {
+        let left = (nth + 1).min(bound);
+        assert!(start.contains("exit Some(1); "), "{start}");
+        assert!(start.contains("entry: status 1; steps 0,"), "{start}");
+        assert!(
+            start.ends_with(&format!("leftovers {left}, data absent")),
+            "{start}"
+        );
+    }
+    let last = starts[bound];
+    assert!(last.contains("health unhealthy/stores "), "{last}");
+    let lifted = found(&lines, "lifted: new starts ");
+    assert_eq!(
+        lifted.matches("status 1; unwired; ").count(),
+        STARTS,
+        "{lifted}"
+    );
+    assert!(!lifted.contains("status 0;"), "{lifted}");
+    assert!(lifted.contains("health unhealthy/stores "), "{lifted}");
+    assert!(
+        lifted.ends_with(&format!("leftovers {bound}, data absent")),
+        "{lifted}"
+    );
+    let mended = found(&lines, "mended: ");
+    let opened = format!("mended: {bound} leftovers removed; new starts [\"status 0;");
+    assert!(mended.starts_with(&opened), "{mended}");
+    assert!(mended.ends_with("leftovers 0, data stands"), "{mended}");
+    let served = found(&lines, "served: new starts ");
+    let holds = [
+        "new starts [\"status 0;".to_owned(),
+        "absent 0, ".to_owned(),
+        "doubled 0, ".to_owned(),
+        format!("ended {count} of {count}; "),
+        format!("{count} tasks, {count} done, 0 at the bound, "),
+        "status ran: ".to_owned(),
+    ];
+    for held in holds {
+        assert!(served.contains(&held), "{held}: {served}");
+    }
 }
