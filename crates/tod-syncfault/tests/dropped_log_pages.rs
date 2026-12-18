@@ -255,13 +255,13 @@ impl Case {
 }
 
 /// `stand_behind_recovery` returns just before the first store-file read that follows a WAL read.
-fn stand_behind_recovery(shadow: &Path) {
+fn stand_behind_recovery(shadow: &Path, main: &str) {
     let (arm, reached) = (shadow.join("hold.arm"), shadow.join("hold.reached"));
     let mut log_read = false;
     loop {
         wait_for(&reached, "the later start reaches a read of a store file");
         let name = fs::read_to_string(&reached).expect("read the gate's mark");
-        if log_read && name.ends_with("store.db") {
+        if log_read && name.ends_with(main) {
             return;
         }
         log_read |= name.ends_with("-wal");
@@ -301,7 +301,7 @@ fn behind_a_turned_back_transaction(evict: bool) -> String {
         .env("PASS_ON", "3")
         .spawn()
         .expect("start the later process");
-    stand_behind_recovery(&shadow);
+    stand_behind_recovery(&shadow, "store.db");
     let judged = case.judged();
     assert_eq!(
         judged, "JUDGE\tchain=holds\tsum=same\tsalts=same",
@@ -357,7 +357,7 @@ fn ends(log: &Path) -> (u64, u64, u64) {
 }
 
 /// The faulted process syncs the log behind its batch, which stands for the kernel's write-out. The later
-/// start reads the compartment and stops ahead of its first put.
+/// start stops behind the engine's recovery of the log, ahead of its first-use step.
 fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
     let case = Case::new();
     let started = case.puts("blobs", "30").status().expect("start the set-up");
@@ -415,18 +415,18 @@ fn behind_a_turned_back_batch(refused: bool, evict: bool) -> String {
         refused,
         "the device's chain holds up to the failed commit's last frame behind a refused batch alone"
     );
-    let peek = case.dir.join("peek");
+    let shadow = case.dir.join("shadow");
+    fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
     let mut later = case.puts("blobs", "20");
     let mut later = later
         .env("PASS_ON", "3")
-        .env("PASS_PEEK", &peek)
         .spawn()
         .expect("start the later process");
-    wait_for(&case.dir.join("peek.reached"), "the later start reads");
+    stand_behind_recovery(&shadow, ".db");
     if evict {
         case.restore_the_logs_from_the_synced_image();
     }
-    fs::write(&peek, "").expect("release the later start");
+    fs::write(shadow.join("hold.release"), "").expect("release the later start");
     later.wait().expect("wait for the later process");
     case.check("blobs")
 }
