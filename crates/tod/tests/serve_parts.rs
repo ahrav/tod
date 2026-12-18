@@ -1,3 +1,6 @@
+#[path = "service/parent_arms.rs"]
+mod parent_arms;
+
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -619,10 +622,12 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] = [(
-        "src/main.rs",
-        "load::run(name, &load::parent(std::env::var_os(\"TMPDIR\")))",
-    )];
+    const READS: [(&str, &str); 1] =
+        [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
+
+    fn two_arms(text: &str) -> bool {
+        crate::parent_arms::two_arms(&outside_tests(text))
+    }
 
     /// `judged` reports non-test lines where a monitored pattern remains after removing file-specific `READS`
     /// matches, and the count of each entry's matches in its file.
@@ -670,6 +675,38 @@ mod sv_02_args_refused_line {
         assert_eq!(counts, [1], "each read of the list stands once in its file");
         let read = READS[0].1;
         let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
+        let main = found.iter().find(|(path, _)| *path == at("src/main.rs"));
+        let main = &main.expect("src/main.rs is read").1;
+        assert!(
+            two_arms(main),
+            "parent() serves the load and drill arms alone"
+        );
+        let third = format!("{main}\nfn other() {{\n    let _ = status(&parent());\n}}\n");
+        assert!(!two_arms(&third), "a third caller of parent() is refused");
+        let swapped = main.replace("drill::world::run(", "operator::run(");
+        crate::parent_arms::check_relocations(main, two_arms);
+        assert!(
+            !two_arms(&swapped),
+            "a caller outside the drill arm is refused"
+        );
+        let reflowed = main.replace(
+            "&parent(), Recovery",
+            "&parent(),\n                Recovery",
+        );
+        assert!(
+            two_arms(&reflowed),
+            "a reflowed call still stands in its arm"
+        );
+        let entry = "fn main() -> ExitCode {";
+        let refused = [
+            main.replace(entry, &format!("{entry}\n    let early = parent();")),
+            format!("{main}\nfn other() {{\n    let _ = parent;\n}}\n"),
+            main.replace("&parent());", "&parent()).max(parent());"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, main);
+            assert!(!two_arms(planted), "{planted}");
+        }
         let planted = [
             (
                 at("src/main.rs"),
@@ -1023,6 +1060,55 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
     }
 
+    fn linked_data() -> (Case, PathBuf) {
+        let case = Case::new("setup-data-link");
+        make_tod(&case);
+        let target = case.dir().join("target");
+        fs::create_dir(&target).expect("a directory outside var/tod");
+        symlink(&target, case.data()).expect("a link at data");
+        (case, target)
+    }
+
+    #[test]
+    fn a_data_that_links_to_a_directory_is_refused_with_the_listing_unchanged() {
+        let (case, target) = linked_data();
+        let listed = listing(&case.tod());
+        let refused = set_up(&case, &no_stops()).err();
+        assert_eq!(refused, Some(Reason::Stores));
+        assert_eq!(
+            listing(&case.tod()),
+            listed,
+            "the set-up builds nothing beside the link"
+        );
+        let data = case.data();
+        case.finish(&[data], &[target]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_data_that_links_to_a_directory_is_refused_and_its_target_never_opens() {
+        let (case, target) = linked_data();
+        let (tod, end) = ([case.tod()], case.dir().join("watch-end"));
+        let ((refused, used), named) = watch::during(&end, &tod, watch::NAMES, || {
+            uses(&case, std::slice::from_ref(&target), || {
+                set_up(&case, &no_stops()).err()
+            })
+        });
+        assert_eq!(refused, Some(Reason::Stores));
+        assert_eq!(
+            named,
+            Vec::new(),
+            "the set-up makes and removes no entry of var/tod"
+        );
+        assert_eq!(
+            used,
+            Vec::new(),
+            "the set-up leaves the link's target unopened"
+        );
+        let data = case.data();
+        case.finish(&[data], &[target]);
+    }
+
     #[test]
     fn a_sink_that_is_a_link_has_a_second_name_or_another_mode_is_refused() {
         let case = Case::new("setup-sink");
@@ -1071,11 +1157,11 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn refusal(case: &Case, leg: &str) -> Option<Reason> {
         let data = case.data();
         let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
-        let watched = [&[data][..], &parts[..]].concat();
+        let watched = [&[data.clone()][..], &parts[..]].concat();
         let (refused, used) = uses(case, &watched, || set_up(case, &no_stops()).err());
         assert_eq!(
             used,
-            Vec::new(),
+            watch::looked(&data),
             "{leg}: the refusal opens no entry of data"
         );
         refused
@@ -1244,11 +1330,12 @@ mod sv_05_setup_acts_by_what_it_finds {
             };
             fs::set_permissions(&at, Permissions::from_mode(0o750)).expect("a mode");
             let before = listing(&case.data());
-            assert_eq!(
-                set_up(&case, &no_stops()).err(),
-                Some(reason),
-                "{part}: 0750"
-            );
+            let refused = if part.is_empty() {
+                refusal(&case, "data: 0750")
+            } else {
+                set_up(&case, &no_stops()).err()
+            };
+            assert_eq!(refused, Some(reason), "{part}: 0750");
             assert_eq!(listing(&case.data()), before, "{part}: nothing changes");
             fs::set_permissions(&at, Permissions::from_mode(0o700)).expect("a mode");
             case.finish(&[], &[]);
@@ -1278,6 +1365,54 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(dirs.map(|dir| mode(&dir)), [0o700; 3], "{at}");
             case.finish(&[], &[]);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_data_whose_path_the_system_refuses_answers_stores_and_draws_no_staging_name() {
+        const LONGEST: usize = 4095;
+        let case = Case::new("setup-long");
+        let room = LONGEST - "/var/tod".len();
+        let mut root = case.dir().to_path_buf();
+        let mut made = Vec::new();
+        while root.as_os_str().len() < room {
+            let left = room - root.as_os_str().len() - 1;
+            let take = left.min(255);
+            let take = take - usize::from(left - take == 1);
+            root.push("d".repeat(take));
+            fs::create_dir(&root).expect("a nested directory");
+            made.push(root.clone());
+        }
+        let layout = Layout::new(&root).expect("the long root resolves");
+        assert_eq!(layout.tod().as_os_str().len(), LONGEST);
+        let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+        let (entropy, publish) = (case.entropy(), BTreeSet::new());
+        let ids: (&dyn tod_core::ports::clock::Clock, &dyn Entropy) = (&clock, &entropy);
+        let refused = setup::set_up(
+            &layout,
+            &store_clock(START),
+            &publish,
+            ids,
+            &no_stops(),
+            fns(),
+        );
+        assert_eq!(refused.err(), Some(Reason::Stores));
+        assert_eq!(
+            fs::symlink_metadata(layout.data())
+                .map_err(|error| error.kind())
+                .err(),
+            Some(std::io::ErrorKind::InvalidFilename),
+            "the control: the system refuses the path of data and takes the path of var/tod"
+        );
+        assert_eq!(
+            entropy.next_u128(),
+            case.draws().0,
+            "the refused set-up draws no staging name"
+        );
+        assert_eq!(listing(layout.tod()), Vec::new(), "nothing is built");
+        made.reverse();
+        let dirs = [vec![layout.tod().to_path_buf(), root.join("var")], made].concat();
+        case.finish(&[], &dirs);
     }
 
     #[test]
@@ -1331,28 +1466,35 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
     }
 
+    /// `shared` duplicates the first descriptor it finds for `target`; the duplicate shares that descriptor's open
+    /// file description, and with it the description's lock.
+    ///
+    /// # Safety
+    ///
+    /// The caller keeps the descriptor of `target` open from the call to its return.
     #[cfg(target_os = "linux")]
-    pub(super) fn under(dir: &Path) -> usize {
-        let gone = |kind: std::io::ErrorKind| kind == std::io::ErrorKind::NotFound;
+    unsafe fn shared(target: &Path) -> std::os::fd::OwnedFd {
+        use std::os::fd::BorrowedFd;
         let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
-        let mut count = 0;
-        for entry in table {
-            let entry = entry.expect("an entry");
-            match fs::read_link(entry.path()) {
-                Ok(target) => count += usize::from(target.starts_with(dir)),
-                Err(error) => {
-                    let again = fs::symlink_metadata(entry.path()).map_err(|error| error.kind());
-                    let closed = gone(error.kind()) && again.is_err_and(gone);
-                    assert!(closed, "a descriptor's target reads: {error}");
-                }
-            }
-        }
-        count
+        let entry = table
+            .map(|entry| entry.expect("an entry"))
+            .find(|entry| fs::read_link(entry.path()).is_ok_and(|named| named == target))
+            .expect("a descriptor of the target");
+        let number = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok());
+        let number = number.expect("a descriptor's number");
+        // SAFETY: The descriptor owner must keep `number` open from the `target` match through
+        // `try_clone_to_owned`.
+        let held = unsafe { BorrowedFd::borrow_raw(number) };
+        held.try_clone_to_owned()
+            .expect("a duplicate of the descriptor")
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn before_the_rename_the_process_holds_no_descriptor_under_var_tod_and_the_staging_directory_becomes_data()
+    fn before_the_rename_the_process_holds_under_var_tod_the_lease_s_descriptor_alone_and_the_staging_directory_becomes_data()
      {
         let case = Case::new("setup-descriptors");
         let (tod, data) = (case.tod(), case.data());
@@ -1362,11 +1504,12 @@ mod sv_05_setup_acts_by_what_it_finds {
         let stops: Stops = Arc::new(move |stop| {
             let mut log = locked(&log);
             let real = fs::canonicalize(&tod).expect("var/tod resolves");
+            let under = watch::descriptors_under;
             match stop {
-                Stop::Spool => log.push(("spool", under(&real), data.exists())),
+                Stop::Spool => log.push(("spool", under(&real), None, data.exists())),
                 Stop::Dropped(path) => {
                     *locked(&at) = Some((path.to_path_buf(), identity(path)));
-                    log.push(("dropped", under(&real), data.exists()));
+                    log.push(("dropped", under(&real), None, data.exists()));
                 }
                 Stop::Renamed => {
                     let records = listing(&data.join("records"));
@@ -1374,7 +1517,7 @@ mod sv_05_setup_acts_by_what_it_finds {
                         .iter()
                         .filter(|(name, _)| name.contains('-'))
                         .count();
-                    log.push(("renamed", engine + under(&real), data.exists()));
+                    log.push(("renamed", under(&real), Some(engine), data.exists()));
                 }
                 _ => {}
             }
@@ -1382,12 +1525,24 @@ mod sv_05_setup_acts_by_what_it_finds {
         drop(set_up(&case, &stops).expect("the set-up builds"));
         let seen = locked(&seen).clone();
         assert_eq!(seen.len(), 3, "{seen:?}");
-        assert!(
-            seen[0].1 > 0 && !seen[0].2,
-            "the control: the open parts hold descriptors: {seen:?}"
-        );
-        assert_eq!(&seen[1..], [("dropped", 0, false), ("renamed", 0, true)]);
         let (path, staging) = locked(&staged).clone().expect("the staging directory");
+        let real = fs::canonicalize(case.tod()).expect("var/tod resolves");
+        let staged = real.join(path.file_name().expect("the staging directory's name"));
+        let (_, at_spool, _, data_stood) = &seen[0];
+        assert!(
+            at_spool
+                .iter()
+                .any(|held| held.starts_with(&staged) && *held != staged)
+                && !data_stood,
+            "the control: the open parts hold descriptors under the staging directory: {seen:?}"
+        );
+        assert_eq!(
+            &seen[1..],
+            [
+                ("dropped", vec![staged], None, false),
+                ("renamed", vec![real.join("data")], Some(0), true)
+            ]
+        );
         assert_eq!(
             identity(&case.data()),
             staging,
@@ -1395,6 +1550,42 @@ mod sv_05_setup_acts_by_what_it_finds {
         );
         assert!(!path.exists(), "the staging name is gone");
         case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_set_up_keeps_its_one_open_of_the_staging_directory_through_the_rename_and_the_open() {
+        for duplicate_first in [true, false] {
+            let case = Case::new("setup-one-lease");
+            let copy = Arc::new(Mutex::new(None));
+            let kept = Arc::clone(&copy);
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Staging(path) = stop {
+                    let real = fs::canonicalize(path).expect("the staging directory resolves");
+                    // SAFETY: The set-up keeps the lease descriptor open throughout `shared(&real)`.
+                    *locked(&kept) = Some(unsafe { shared(&real) });
+                }
+            });
+            let opened = set_up(&case, &stops);
+            let duplicate = locked(&copy)
+                .take()
+                .expect("a duplicate of the lease's descriptor");
+            let opened =
+                opened.expect("the set-up keeps the lease's open through the rename and the open");
+            let contention = || tod::stores::lock(&case.data()).err();
+            let held = Some(tod::stores::Unlocked::Held);
+            if duplicate_first {
+                drop(duplicate);
+                assert_eq!(contention(), held, "the opened value holds the lease");
+                drop(opened);
+            } else {
+                drop(opened);
+                assert_eq!(contention(), held, "the staging duplicate holds the lease");
+                drop(duplicate);
+            }
+            drop(tod::stores::lock(&case.data()).expect("the lease once both references drop"));
+            case.finish(&[], &[]);
+        }
     }
 
     #[test]
@@ -2528,6 +2719,66 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     }
 }
 
+mod cq_17_one_lock_a_directory_at_a_time {
+    use super::*;
+    use std::io::ErrorKind;
+    use tod::stores::{self, Unlocked};
+
+    #[test]
+    fn a_lock_is_exclusive_until_it_drops_follows_its_directory_across_a_rename_and_answers_the_open_s_error()
+     {
+        let case = Case::new("lock-rules");
+        let (dir, moved) = (case.dir().join("held"), case.dir().join("moved"));
+        fs::create_dir(&dir).expect("a directory");
+        let first = stores::lock(&dir).expect("the first lock");
+        assert_eq!(
+            stores::lock(&dir).err(),
+            Some(Unlocked::Held),
+            "a second ask"
+        );
+        drop(first);
+        let again = stores::lock(&dir).expect("the lock is given once the first dropped");
+        fs::rename(&dir, &moved).expect("the directory moves");
+        assert_eq!(
+            stores::lock(&moved).err(),
+            Some(Unlocked::Held),
+            "the lock stands across the rename"
+        );
+        let alias = case.dir().join("alias");
+        symlink(&moved, &alias).expect("a link to the moved directory");
+        assert_eq!(
+            stores::lock(&alias).err(),
+            Some(Unlocked::Held),
+            "a link's lock is its target's"
+        );
+        drop(again);
+        let through = stores::lock(&alias).expect("a free directory's lock through a link");
+        assert_eq!(
+            stores::lock(&moved).err(),
+            Some(Unlocked::Held),
+            "the lock through the link holds the directory"
+        );
+        drop(through);
+        drop(stores::lock(&moved).expect("the moved directory's lock once the holder dropped"));
+        let (absent, file) = (case.dir().join("absent"), case.dir().join("file"));
+        fs::write(&file, "x").expect("a regular file");
+        assert_eq!(
+            stores::lock(Path::new("")).err(),
+            Some(Unlocked::Failed(ErrorKind::InvalidInput)),
+            "the empty path does not resolve"
+        );
+        assert_eq!(
+            stores::lock(&absent).err(),
+            Some(Unlocked::Failed(ErrorKind::NotFound))
+        );
+        assert_eq!(
+            stores::lock(&file).err(),
+            Some(Unlocked::Failed(ErrorKind::NotADirectory))
+        );
+        case.finish(&[file, alias], &[moved]);
+    }
+}
+
 mod the_host_reads {
     #[cfg(target_os = "linux")]
     use super::*;
@@ -2783,7 +3034,7 @@ mod the_file_system_at_the_set_up {
     use super::*;
     use std::cell::RefCell;
 
-    type Asked = Vec<(PathBuf, usize)>;
+    type Asked = Vec<(PathBuf, Vec<PathBuf>)>;
 
     thread_local! {
         static ASKS: RefCell<Asked> = const { RefCell::new(Vec::new()) };
@@ -2793,8 +3044,7 @@ mod the_file_system_at_the_set_up {
 
     fn asked(dir: &Path) -> Option<String> {
         let tod = dir.ancestors().find(|above| above.ends_with("var/tod"));
-        let held =
-            sv_05_setup_acts_by_what_it_finds::under(tod.expect("a directory under var/tod"));
+        let held = watch::descriptors_under(tod.expect("a directory under var/tod"));
         ASKS.with_borrow_mut(|asks| asks.push((dir.to_path_buf(), held)));
         ANSWER.with_borrow(|answer| match answer {
             Some((at, answer)) if at == dir => answer.map(str::to_owned),
@@ -2830,7 +3080,21 @@ mod the_file_system_at_the_set_up {
     }
 
     fn unheld(dirs: &[PathBuf]) -> Asked {
-        dirs.iter().map(|dir| (dir.clone(), 0)).collect()
+        dirs.iter().map(|dir| (dir.clone(), Vec::new())).collect()
+    }
+
+    fn leased(case: &Case, dirs: &[PathBuf]) -> Asked {
+        let lease = vec![case.data()];
+        dirs.iter()
+            .map(|dir| (dir.clone(), lease.clone()))
+            .collect()
+    }
+
+    fn parts_hold(case: &Case) -> bool {
+        let data = case.data();
+        let held = watch::descriptors_under(&case.tod());
+        held.iter()
+            .any(|path| path.starts_with(&data) && *path != data)
     }
 
     #[test]
@@ -2848,12 +3112,9 @@ mod the_file_system_at_the_set_up {
             );
             let (built, asks) = set_up_asked(&case);
             let opened = built.expect("the control builds");
-            let first = [&[case.tod()][..], &dirs(&case)[..]].concat();
-            assert_eq!(asks, unheld(&first), "a first start asks five times");
-            assert!(
-                sv_05_setup_acts_by_what_it_finds::under(&case.tod()) > 0,
-                "the opened parts hold descriptors"
-            );
+            let first = [unheld(&[case.tod()]), leased(&case, &dirs(&case))].concat();
+            assert_eq!(asks, first, "a first start asks five times");
+            assert!(parts_hold(&case), "the opened parts hold descriptors");
             drop(opened);
             case.finish(&[], &[]);
         }
@@ -2874,23 +3135,38 @@ mod the_file_system_at_the_set_up {
             let watched = || answering(&case, dir, Some("ext4"));
             let ((refused, asks), used) = uses(&case, &dirs, watched);
             assert_eq!(refused, Some(reason), "{}", dir.display());
-            assert_eq!(asks, unheld(&dirs[..=at]), "{}", dir.display());
-            assert_eq!(used, Vec::new(), "{}: no adapter opens", dir.display());
+            assert_eq!(asks, leased(&case, &dirs[..=at]), "{}", dir.display());
+            assert_eq!(
+                used,
+                watch::looked(&case.data()),
+                "{}: no adapter opens",
+                dir.display()
+            );
             let ((opened, asks), used) = uses(&case, &dirs, || set_up_asked(&case));
             let opened = opened.expect("the control opens");
-            assert!(!used.is_empty(), "the control: the watch sees the opens");
             assert!(
-                sv_05_setup_acts_by_what_it_finds::under(&case.tod()) > 0,
-                "the opened parts hold descriptors"
+                used.iter().any(|(path, mask, name)| *path == dirs[1]
+                    && mask & watch::OPEN != 0
+                    && name == tod_store_sqlite::FILE_NAME),
+                "the control: the watch sees the open of the record store's file: {used:?}"
             );
+            assert!(parts_hold(&case), "the opened parts hold descriptors");
             drop(opened);
-            assert_eq!(asks, unheld(&dirs), "a later start asks four times");
+            assert_eq!(asks, leased(&case, &dirs), "a later start asks four times");
         }
         let watched = || answering(&case, &case.data(), None);
         let ((refused, asks), used) = uses(&case, &dirs, watched);
         assert_eq!(refused, Some(Reason::Stores), "an unreadable type for data");
-        assert_eq!(asks, unheld(&dirs[..1]), "an unreadable type for data");
-        assert_eq!(used, Vec::new(), "an unreadable type: no adapter opens");
+        assert_eq!(
+            asks,
+            leased(&case, &dirs[..1]),
+            "an unreadable type for data"
+        );
+        assert_eq!(
+            used,
+            watch::looked(&case.data()),
+            "an unreadable type: no adapter opens"
+        );
         case.finish(&[], &[]);
     }
 
@@ -2907,14 +3183,18 @@ mod the_file_system_at_the_set_up {
             Some(Reason::Sink),
             "the control: the sink's own refusal"
         );
-        assert_eq!(asks, unheld(&dirs), "the control asks four times");
+        assert_eq!(asks, leased(&case, &dirs), "the control asks four times");
         let (refused, asks) = answering(&case, &dirs[3], Some("ext4"));
         assert_eq!(
             refused,
             Some(Reason::Spool),
             "the last ask refuses ahead of the sink's check"
         );
-        assert_eq!(asks, unheld(&dirs), "four asks ahead of the sink's check");
+        assert_eq!(
+            asks,
+            leased(&case, &dirs),
+            "four asks ahead of the sink's check"
+        );
         fs::set_permissions(&sink, Permissions::from_mode(0o600)).expect("a mode");
         let main = dirs[1].join(tod_store_sqlite::FILE_NAME);
         let away = case.dir().join("records-main");
@@ -2927,7 +3207,7 @@ mod the_file_system_at_the_set_up {
         );
         assert_eq!(
             asks,
-            unheld(&dirs),
+            leased(&case, &dirs),
             "four asks ahead of the records main file's check"
         );
         let (refused, asks) = set_up_asked(&case);
@@ -2936,7 +3216,7 @@ mod the_file_system_at_the_set_up {
             Some(Reason::Stores),
             "the control: the records main file's own refusal"
         );
-        assert_eq!(asks, unheld(&dirs), "the control asks four times");
+        assert_eq!(asks, leased(&case, &dirs), "the control asks four times");
         fs::rename(&away, &main).expect("the records main file moves back");
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
@@ -3048,7 +3328,7 @@ mod the_set_ups_syncs {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Seen {
-        Synced((u64, u64), usize),
+        Synced((u64, u64), Vec<PathBuf>),
         Asked(PathBuf),
         Stop(&'static str),
     }
@@ -3060,7 +3340,7 @@ mod the_set_ups_syncs {
 
     fn logged(file: &fs::File) -> std::io::Result<()> {
         let found = file.metadata()?;
-        let held = DATA.with_borrow(|data| sv_05_setup_acts_by_what_it_finds::under(data));
+        let held = DATA.with_borrow(|data| watch::descriptors_under(data));
         let seen = Seen::Synced((found.dev(), found.ino()), held);
         SEEN.with_borrow_mut(|log| log.push(seen));
         file.sync_all()
@@ -3110,8 +3390,8 @@ mod the_set_ups_syncs {
         let expected = [
             Seen::Asked(case.tod()),
             stop("staging"),
-            Seen::Synced(identity(&data.join("sink.jsonl")), 0),
-            Seen::Synced(identity(&data), 0),
+            Seen::Synced(identity(&data.join("sink.jsonl")), Vec::new()),
+            Seen::Synced(identity(&data), Vec::new()),
             stop("sink"),
             stop("stores"),
             stop("spool"),
@@ -3119,16 +3399,18 @@ mod the_set_ups_syncs {
             stop("registered"),
             stop("dropped"),
             stop("renamed"),
-            Seen::Synced(identity(&case.tod()), 0),
+            Seen::Synced(identity(&case.tod()), vec![data.clone()]),
         ];
         assert_eq!(seen, [&expected[..], &asks[..]].concat());
         assert!(
-            sv_05_setup_acts_by_what_it_finds::under(&data) > 0,
+            watch::descriptors_under(&data)
+                .iter()
+                .any(|held| *held != data),
             "the control: the opened parts hold descriptors under data"
         );
         drop(opened);
         let (opened, seen) = logged_set_up(&case);
-        let synced = [Seen::Synced(identity(&case.tod()), 0)];
+        let synced = [Seen::Synced(identity(&case.tod()), vec![data.clone()])];
         assert_eq!(seen, [&synced[..], &asks[..]].concat(), "a later start");
         drop(opened);
         case.finish(&[], &[]);

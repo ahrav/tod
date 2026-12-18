@@ -17,6 +17,8 @@ pub enum Exit {
     Ran = 0,
     Failed = 1,
     Usage = 2,
+    /// Another open handle holds the lock on the command's root.
+    Held = 3,
 }
 
 /// `Failure` messages use fixed text, plus the task id where `cancel` fails at its task: an absent or `Done`

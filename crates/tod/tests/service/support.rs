@@ -6,7 +6,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, ErrorKind, Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,11 +15,9 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::Tls;
-use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
-use tod::serve::wire::{self, Wired};
 use tod::serve::{Host, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
@@ -38,23 +35,11 @@ use tod_core::records::{
     Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::SqliteStore;
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::pki_types::CertificateDer;
-
-pub const LINE: [&str; 10] = [
-    "--mode",
-    "shadow",
-    "--bind",
-    "127.0.0.1",
-    "--port",
-    "0",
-    "--destination",
-    "private",
-    "--region",
-    "test-1",
-];
+#[path = "case.rs"]
+mod case;
+pub use case::*;
 
 pub const START: u64 = 1_750_000_000_000;
 
@@ -66,76 +51,6 @@ pub fn words(line: &[&str]) -> Vec<OsString> {
 
 pub fn line() -> Vec<OsString> {
     words(&LINE)
-}
-
-pub struct Case {
-    dir: PathBuf,
-    made: (u64, u64),
-}
-
-impl Case {
-    pub fn new(name: &str) -> Self {
-        let root =
-            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
-        let scratch = stores::Scratch::new(&root, name).expect("a new case directory");
-        let dir = scratch.path().to_path_buf();
-        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
-        Self {
-            dir,
-            made: (made.dev(), made.ino()),
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir).expect("the case root resolves")
-    }
-
-    pub fn finish(self) {
-        self.unreplaced();
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
-    }
-
-    pub fn finish_empty(self, child: &str) {
-        self.unreplaced();
-        let inner = self.dir.join(child);
-        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
-        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
-    }
-
-    fn unreplaced(&self) {
-        let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
-        assert!(
-            found.is_dir() && (found.dev(), found.ino()) == self.made,
-            "{} is another directory than the one the case made",
-            self.dir.display()
-        );
-    }
-}
-
-#[derive(Clone)]
-pub struct StoreClock(Arc<AtomicU64>);
-
-impl StoreClock {
-    pub fn at(millis: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(millis)))
-    }
-
-    pub fn host(&self) -> HostClock {
-        let reading = Arc::clone(&self.0);
-        Arc::new(move || Timestamp::from_millis(reading.load(Ordering::SeqCst)))
-    }
-
-    pub fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    pub fn advance(&self, millis: u64) {
-        self.0.fetch_add(millis, Ordering::SeqCst);
-    }
 }
 
 pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
@@ -197,14 +112,6 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         wait,
         stops,
         fns: fns(),
-    }
-}
-
-pub fn fns() -> HostFns {
-    HostFns {
-        file_system: |_| Some(XFS.to_owned()),
-        umask: || Some(0o022),
-        sync: fs::File::sync_all,
     }
 }
 
@@ -407,23 +314,6 @@ pub fn status(layout: &Layout) -> (String, serde_json::Value) {
     (status, file["reason"].clone())
 }
 
-pub fn inode(path: &Path) -> u64 {
-    fs::symlink_metadata(path).expect("the name reads").ino()
-}
-
-pub fn listing(dir: &Path) -> Vec<(String, u64)> {
-    let mut names: Vec<(String, u64)> = fs::read_dir(dir)
-        .expect("a listing")
-        .map(|entry| {
-            let entry = entry.expect("an entry");
-            let name = entry.file_name().into_string().expect("a UTF-8 name");
-            (name, inode(&entry.path()))
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 pub fn source() -> SourceId {
     SourceId::new("intake").expect("the source's name")
 }
@@ -450,16 +340,6 @@ pub fn pause(layout: &Layout, clock: &StoreClock) {
 
 pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
-}
-
-pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    wired_at(case.root(), clock)
-}
-
-pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
-    let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), tls(), fns());
-    wired.expect("the root wires")
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -736,12 +616,66 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
+    /// `reached` returns `Ok(())` when `done()` returns true within the child's deadline, including on the final
+    /// call after `try_wait()` reports exit. It answers `Err` once the deadline has passed, or once the child has
+    /// ended and `done()` still returns false. Each poll calls `done()` before `try_wait()` can reap the child and
+    /// release its PID for reuse.
+    pub fn reached(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(true, done)
+    }
+
+    /// `reached_alive` uses the same deadline as `reached` and calls `done()` only while the child retains its
+    /// PID, so PID-based checks precede PID reuse.
+    pub fn reached_alive(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(false, done)
+    }
+
+    fn polled(&mut self, behind: bool, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            if done() {
+                return self.remaining().map(drop);
+            }
+            if self
+                .process
+                .try_wait()
+                .expect("the child status reads")
+                .is_some()
+            {
+                if behind && done() {
+                    return self.remaining().map(drop);
+                }
+                self.drained()?;
+                return Err(self.stop("ended"));
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn until(&mut self, what: &str, done: impl FnMut() -> bool) {
+        if let Err(stopped) = self.reached(done) {
+            panic!("{} before {what}", stopped.why);
+        }
+    }
+
     pub fn id(&self) -> u32 {
         self.process.id()
     }
 
-    pub fn signal(&self, number: i32) -> bool {
-        signal(self.process.id(), number)
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_zombie(&mut self) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            if process_state(self.id()) == 'Z' {
+                return self.remaining().map(drop);
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn signal(&mut self, number: i32) -> bool {
+        let ended = self.process.try_wait().expect("the child status reads");
+        ended.is_none() && signal(self.process.id(), number)
     }
 
     pub fn close_input(&mut self) {
@@ -829,28 +763,55 @@ impl Drop for Child {
     }
 }
 
-/// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
+/// The separate non-blocking handle preserves the blocking mode of `pipe`. `NONBLOCK` is the target's
+/// `O_NONBLOCK`.
 #[cfg(target_os = "linux")]
-pub fn fill_standard_output() -> usize {
+pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
+    fill_within(pipe.as_fd(), 1 << 24)
+}
+
+/// `fill_within` returns the number of newline bytes written before `WouldBlock`. It panics if the first write
+/// would block or all `budget` writes succeed.
+#[cfg(target_os = "linux")]
+pub fn fill_within(pipe: std::os::fd::BorrowedFd<'_>, budget: usize) -> usize {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    const NONBLOCK: i32 = 0o4000;
-    let mut pipe = fs::OpenOptions::new()
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
+        [b'm', b'i', b'p', b's', ..] => 0x0080,
+        b"sparc" | b"sparc64" => 0x4000,
+        _ => 0o4000,
+    };
+    let path = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+    let kind = fs::metadata(&path).expect("the descriptor's metadata");
+    assert!(kind.file_type().is_fifo(), "{path} names a pipe");
+    let mut writer = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
-        .open("/proc/self/fd/1")
-        .expect("standard output opens again");
-    let mut filled = 0;
-    loop {
-        match pipe.write(b"\n") {
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
-            Err(error) => panic!("standard output fills: {error}"),
+        .open(&path)
+        .expect("the pipe opens again");
+    for filled in 0..budget {
+        match writer.write(b"\n") {
+            Ok(1) => {}
+            Ok(count) => panic!("{path} answers {count} to a one-byte write"),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(filled > 0, "{path} takes a byte");
+                return filled;
+            }
+            Err(error) => panic!("the pipe fills: {error}"),
         }
     }
+    panic!("{path} fills within {budget} bytes");
 }
 
 pub const SIGTERM: i32 = 15;
+
+#[cfg(target_os = "linux")]
+pub fn process_state(pid: u32) -> char {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("the child's process state");
+    let (_, fields) = stat.rsplit_once(')').expect("the child's command name");
+    fields.trim_start().chars().next().expect("the state field")
+}
 
 unsafe extern "C" {
     /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
@@ -924,59 +885,6 @@ pub fn idle(stepped: &Stepped) -> bool {
             }
         },
     }
-}
-
-/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
-/// signs it, and `authority` is the root that signs the intermediate.
-pub struct Keys {
-    pub key_pem: String,
-    pub chain_pem: String,
-    pub authority: CertificateDer<'static>,
-}
-
-impl Keys {
-    pub fn tls(&self) -> Tls {
-        Tls {
-            key_pem: self.key_pem.clone(),
-            chain_pem: self.chain_pem.clone(),
-        }
-    }
-
-    /// `text` adds a newline after each PEM to form the empty-line delimiters for `read_tls`.
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n", self.key_pem, self.chain_pem)
-    }
-}
-
-pub fn keys() -> Keys {
-    let authority = |name: &str| {
-        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        (params, KeyPair::generate().expect("a key"))
-    };
-    let (root, root_key) = authority("case root");
-    let root_cert = root.self_signed(&root_key).expect("the root");
-    let (middle, middle_key) = authority("case intermediate");
-    let middle_cert = middle
-        .signed_by(&middle_key, &Issuer::new(root, root_key))
-        .expect("the intermediate");
-    let leaf_key = KeyPair::generate().expect("a key");
-    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
-    let leaf = leaf
-        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
-        .expect("the leaf");
-    Keys {
-        key_pem: leaf_key.serialize_pem(),
-        chain_pem: leaf.pem() + &middle_cert.pem(),
-        authority: root_cert.der().clone(),
-    }
-}
-
-pub fn tls() -> Tls {
-    keys().tls()
 }
 
 /// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.
