@@ -1,7 +1,6 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 #[cfg(feature = "listener-https")]
-use std::{net::IpAddr, path::Path};
+use std::{collections::BTreeSet, net::IpAddr, path::Path};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -13,7 +12,7 @@ use tod_core::ports::wiring::Ports;
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
-    records::{Authority, CompartmentId, ContentHash, DestinationId, Key, ScopeId},
+    records::{CompartmentId, ContentHash, Key, ScopeId},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
@@ -22,15 +21,15 @@ use tod_listener_https::{Bound, Gate, Listener};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
-use super::health::Reason;
 use super::peer;
-use super::setup::{self, Opened};
+use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
     Stops, Tls,
     args::Args,
-    health::{HealthFile, Status},
+    health::{HealthFile, Reason, Status},
     layout::{Layout, SPOOL},
+    setup,
 };
 
 pub struct Fixed {
@@ -146,9 +145,11 @@ fn open(
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
-type Publish = BTreeSet<DestinationId>;
+type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
+type Registered = Result<CompartmentId, super::health::Reason>;
 
-pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Result<CompartmentId, Reason> {
+pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
+    use {super::health::Reason, super::setup, tod_core::records::Authority};
     let sources = opened
         .records
         .records_with(&IndexEntry::Source, None, SOURCES);
@@ -176,6 +177,8 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Result<Compartme
         && scope.authority.can_read(compartment)
         && scope.authority == granted;
     let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
-    let found = placed && matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
-    found.then_some(compartment).ok_or(Reason::Stores)
+    let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
+    (placed && stored)
+        .then_some(compartment)
+        .ok_or(Reason::Stores)
 }

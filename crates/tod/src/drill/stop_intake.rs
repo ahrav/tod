@@ -19,9 +19,8 @@ pub struct Schedule {
 impl Schedule {
     pub fn draw(draws: &dyn Entropy) -> Self {
         let checks = 2 + draw(draws, 3);
-        let intervals = (0..checks)
-            .map(|_| 1 + draw(draws, STALE_AFTER_MS))
-            .collect();
+        let interval = |_| 1 + draw(draws, STALE_AFTER_MS);
+        let intervals = (0..checks).map(interval).collect();
         let burst = 1 + draw(draws, 8) as usize;
         Self { intervals, burst }
     }

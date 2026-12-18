@@ -225,14 +225,8 @@ pub fn judge(drill: Drill, seed: u64, dir: &Path, recovery: Recovery) -> Judged 
 
 fn judged(drill: Drill, played: Played) -> Judged {
     let judged = played.judge.judged(drill, played.facts);
-    if judged.verdict() != Verdict::Pass {
-        return judged;
-    }
-    if played.world.remove() {
-        judged
-    } else {
-        Judged::unbuilt()
-    }
+    let stands = judged.verdict() != Verdict::Pass || played.world.remove();
+    if stands { judged } else { Judged::unbuilt() }
 }
 
 pub fn run(
