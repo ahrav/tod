@@ -35,7 +35,7 @@ use crate::sites::{Sited, Sites};
 use crate::standins::{FileCompute, FileSandbox, ModelStandIn};
 use crate::{
     ADAPTERS, CLAIM_WOKEN, DESTINATION_FILE, GOALS, JOB_MS, KILL_AT, KILL_NAME, LIMIT_MS, NAP_MS,
-    PLAN, REFUSE_SPEND, RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, SUBMIT_AGAIN, goals, plan,
+    PLAN, REFUSE_SPEND, RETOOL, ROLE, ROOT, SITE_LOG, SPOOL, STORES, goals, plan,
     source, waits,
 };
 
@@ -362,11 +362,6 @@ pub fn run(root: &Path) -> i32 {
         let built = Worker::new(ports, Arc::clone(&runner), taken, limits);
         let worker = built.map_err(|error| error.to_string())?;
         let worker = worker.with_model(policy.clone(), Cost::from_billionths(0));
-        let worker = if std::env::var_os(SUBMIT_AGAIN).is_some() {
-            worker.submitting_again()
-        } else {
-            worker
-        };
         Ok(if std::env::var_os(CLAIM_WOKEN).is_some() {
             worker.claiming_woken()
         } else {

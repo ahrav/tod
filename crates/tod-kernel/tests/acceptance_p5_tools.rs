@@ -26,6 +26,7 @@ use tod_core::records::{
     SubjectId, SubjectKind, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
     encode,
 };
+use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
     CallKind, EffectRequest, JobReport, LEASE_TERM_MS, Lease, QUESTION_TERM_MS, Question,
     SANDBOX_TERM_MS, SettleOutcome, Settlement, Step, StepEnd, ToolRequest, call_note_id,
@@ -3514,6 +3515,67 @@ mod acceptance {
         #[test]
         fn job_log_fails_closed_if_the_task_cannot_be_revalidated() {
             revalidation_legs("job_log_fails_closed_if_the_task_cannot_be_revalidated");
+        }
+
+        #[test]
+        fn tool_command_past_the_frame_bound_is_refused_at_admission() {
+            let label = "tool_command_past_the_frame_bound_is_refused_at_admission";
+            let sized = |world: &World, len: usize| {
+                let mut command = world.input(8).input;
+                command.resize(len, world.bytes(1)[0]);
+                ToolRequest::new(command)
+            };
+
+            let world = World::new(label);
+            let lease = world.leased();
+            let full = sized(&world, MAX_FRAME_BODY_LEN);
+            let hash = ContentHash::of(&full.input);
+            let job = world.call(&lease, &full);
+            assert_eq!(
+                world.answers_of(job),
+                [Ok(Submitted::New)],
+                "a command of exactly the frame's body bound is admitted and submitted once"
+            );
+            let sent = world.sandbox.commands_of(job);
+            let [(_, command)] = &sent[..] else {
+                panic!("the call made {} submits", sent.len());
+            };
+            assert_eq!(ContentHash::of(command), hash, "with the request's bytes");
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            let note = world.note(CallKind::Tool, job).expect("the call's note");
+            assert_eq!(note.body, hash, "the call note names the command");
+            let blob = world.rig.ports.ports().blob_store;
+            let stored = blob.get(world.home(), &hash).unwrap();
+            assert_eq!(
+                stored.map(|bytes| bytes.len()),
+                Some(MAX_FRAME_BODY_LEN),
+                "the blob store holds the command"
+            );
+
+            let world = World::new(label);
+            let lease = world.leased();
+            let long = sized(&world, MAX_FRAME_BODY_LEN + 1);
+            let hash = ContentHash::of(&long.input);
+            world.refused(KernelError::Refused, || world.kernel.run_tool(&lease, long));
+            let rows = |kind: RecordKind| world.observer().scan(kind).unwrap().len();
+            assert_eq!(
+                (rows(RecordKind::Wait), rows(RecordKind::Note)),
+                (0, 0),
+                "a command one byte past the bound leaves no wait and no note"
+            );
+            assert_eq!(
+                world.blobs.puts(),
+                0,
+                "and reaches no put of the blob store"
+            );
+            let blob = world.rig.ports.ports().blob_store;
+            assert_eq!(
+                blob.get(world.home(), &hash),
+                Ok(None),
+                "no blob stands behind the call"
+            );
+            assert!(world.live().is_empty(), "no instance is provisioned");
+            assert!(world.submitted().is_empty(), "nothing is submitted");
         }
     }
 }

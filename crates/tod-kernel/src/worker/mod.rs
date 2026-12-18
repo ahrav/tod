@@ -29,6 +29,8 @@ const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
 
+const WALK_PERIOD_MS: u64 = LEASE_TERM_MS;
+
 /// `turns` caps the requests relayed to one run. `deadline_ms` counts store time from the pass that started
 /// the run. `page` sets the row limit of each source's pending page, and the `max` of `intake_into`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +159,9 @@ pub struct Worker {
     claim_after: Option<(Timestamp, Key)>,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
+    walk_after: Option<(Timestamp, Key)>,
+    walk_through: Timestamp,
+    walk_ended: Option<Timestamp>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -165,8 +170,6 @@ pub struct Worker {
     /// oldest first, at most `limits.page` of them. A seeking pass claims the first of them that a settlement
     /// stored `Pending`.
     parked: Option<Vec<TaskId>>,
-    /// True once `submitting_again` is called.
-    resubmits: bool,
 }
 
 impl fmt::Debug for Worker {
@@ -211,12 +214,14 @@ impl Worker {
             completion_after: None,
             claim_after: None,
             kept: VecDeque::new(),
+            walk_after: None,
+            walk_through: Timestamp::from_millis(0),
+            walk_ended: None,
             limits,
             model: None,
             phase: Phase::Seeking,
             held: Cell::new(None),
             parked: None,
-            resubmits: false,
         })
     }
 
@@ -235,16 +240,6 @@ impl Worker {
     #[must_use]
     pub fn claiming_woken(mut self) -> Self {
         self.parked = Some(Vec::new());
-        self
-    }
-
-    /// A prototype for a measured comparison. From this call on, a waking pass submits again, under its own
-    /// id, each tool call of the task whose wait is `Open` and whose job the sandbox reads `Gone`, through
-    /// `Kernel::submit_again`. By default, a waking pass records each job's presence in the run's checkpoint
-    /// and submits nothing.
-    #[must_use]
-    pub fn submitting_again(mut self) -> Self {
-        self.resubmits = true;
         self
     }
 
@@ -486,11 +481,11 @@ impl Worker {
     /// worker's model policy and wait budget.
     fn prepare(&self, lease: &Lease) -> Result<(CorrelationId, relay::Rule), KernelError> {
         self.kernel.reconcile_task(lease.task)?;
-        self.repeated(|| self.kernel.wake_context(lease.task))?;
+        let owner = self.repeated(|| self.kernel.wake_context(lease.task))?.task;
         let run = self.kernel.mint(CorrelationId::mint)?;
         let run_id = self.kernel.mint(RunId::mint)?;
         let mut jobs = self.kernel.jobs(lease.task)?;
-        if self.resubmits && self.kernel.submit_again(lease, &jobs)? > 0 {
+        if self.kernel.serve_gone(lease, &owner, &jobs)? {
             jobs = self.kernel.jobs(lease.task)?;
         }
         let pairs: Vec<_> = jobs.iter().map(|job| (job.job, job.presence)).collect();
