@@ -18,8 +18,9 @@ The start asks the verifier about each certificate of the anchor with no interme
 certificate out as a client's leaf where its answer rests on the certificate's own fields: an authority's
 certificate presented as an end entity (the library's `CaUsedAsEndEntity`, which it wraps in
 `CertificateError::Other` and which the gate reads by that name), an extended key usage that holds no client
-authentication (`InvalidPurpose`, `InvalidPurposeContext`), or a validity period that the start's clock reading
-stands outside (`Expired`, `ExpiredContext`, `NotValidYet`, `NotValidYetContext`). `Listener::new` answers
+authentication (`InvalidPurpose`, `InvalidPurposeContext`, or `EmptyEkuExtension` for an empty extension), or a
+validity period that the start's clock reading stands outside (`Expired`, `ExpiredContext`, `NotValidYet`,
+`NotValidYetContext`). `Listener::new` answers
 `ListenerError::Anchor` where every certificate of the anchor is ruled out so. Every other answer of the library
 admits the start, an unknown issuer, a bad signature, a name constraint and the other answers of the path's
 building among them, since an intermediate that a client sends can give the certificate another path: a pinned
@@ -33,16 +34,15 @@ clock that its caller passes, as `Bound::serve_on` does for the workers. A readi
 `ListenerError::Anchor`: the library takes its time as a count of seconds from 1970, and the start converts the
 reading with that refusal in the place of the panic of the library's own clock call.
 
-The library is `rustls` 0.23.49 over `rustls-webpki` 0.103.17. It folds `CaUsedAsEndEntity` into
-`CertificateError::Other` beside the path's `NameConstraintViolation` and exports no name for the wrapped
-value's type, so the gate reads that answer by its text. The two authority rows of the listener's case
+The library is `rustls` 0.23.49 over `rustls-webpki` 0.103.17. It wraps `CaUsedAsEndEntity`,
+`EmptyEkuExtension` and the path's `NameConstraintViolation` in `CertificateError::Other`. The gate matches
+the first two by text because rustls does not expose the wrapped type. The authority and empty-usage rows of
 `a_bundle_with_no_certificate_that_can_be_a_clients_leaf_wires_no_listener` are the guard: a change of the
 library's text turns them red. Two more values fold an answer of the certificate's own fields with an answer of
 the path, and each admits the start: `CertificateError::BadEncoding`, which holds a DER fault of the
 certificate's validity, basic constraints or extended key usage beside a DER fault of an anchor's name
-constraints, and `Other` with any other text, which holds an empty extended key usage extension and the
-parser's refusals of the certificate beside the faults of a name constraint. The handshake's verifier refuses
-such a certificate at each handshake as before.
+constraints, and `Other` with any other text, which holds the parser's refusals of the certificate beside the
+faults of a name constraint. The handshake's verifier judges the chain the client supplies.
 
 The TLS library's PEM reader replaces the label of an open block at a second `-----BEGIN ` line and keeps the
 base64 text it has collected, so it can return a certificate that no block of the text encodes. One check of the

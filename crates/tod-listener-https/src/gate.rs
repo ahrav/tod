@@ -13,6 +13,7 @@ const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnecti
 /// The TLS library reports `CaUsedAsEndEntity` as the text of a `CertificateError::Other` when a CA certificate
 /// serves as a leaf.
 const AUTHORITY: &str = "CaUsedAsEndEntity";
+const EMPTY_EKU: &str = "EmptyEkuExtension";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -288,7 +289,9 @@ impl Gate {
             Err(Error::InvalidCertificate(Expired | ExpiredContext { .. })) => false,
             Err(Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })) => false,
             Err(Error::InvalidCertificate(InvalidPurpose | InvalidPurposeContext { .. })) => false,
-            Err(Error::InvalidCertificate(Other(other))) => other.to_string() != AUTHORITY,
+            Err(Error::InvalidCertificate(Other(other))) => {
+                !matches!(other.to_string().as_str(), AUTHORITY | EMPTY_EKU)
+            }
             _ => true,
         };
         self.anchor.iter().any(leaf)

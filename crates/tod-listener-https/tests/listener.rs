@@ -4487,6 +4487,14 @@ mod gt_5_admission_through_the_anchor {
         let mut serving = named("case server");
         serving.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let serving = serving.self_signed(&own_key).expect("a certificate");
+        let mut empty = named("case empty usage");
+        empty
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 37],
+                vec![0x30, 0],
+            ));
+        let empty = empty.self_signed(&own_key).expect("a certificate");
         let mut expired = named("case expired");
         expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
         let expired = expired.self_signed(&own_key).expect("a certificate");
@@ -4497,6 +4505,10 @@ mod gt_5_admission_through_the_anchor {
                 format!("{root_pem}{}", middle_cert.pem()),
             ),
             ("a certificate for server authentication", serving.pem()),
+            (
+                "a certificate with an empty extended key usage",
+                empty.pem(),
+            ),
             ("a certificate past its last day", expired.pem()),
         ];
         for (row, bundle) in ruled_out {
