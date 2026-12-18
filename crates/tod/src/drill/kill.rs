@@ -56,7 +56,7 @@ impl Schedule {
 /// past the lease. `confirmed` is the answer of the successor's `dispatch` of the killed write. `first`, `retried`
 /// and `reconciled` are the answers of the lost write's first `dispatch`, its second and its `reconcile`, and
 /// `resend` holds the destination calls of the second. `written` and `sent` are the last snapshot's lines and
-/// sends by operation.
+/// sends.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     pub reported: bool,
@@ -421,7 +421,7 @@ mod tests {
     }
 
     /// `recovered` plays the script from the holder's end, with `seen` as the outside observer's reading of
-    /// that end, and closes the judge as `drill::world::played` does.
+    /// that end.
     fn recovered(stage: &mut Stage, schedule: &Schedule, mut seen: Seen) -> (Facts, Seen) {
         let mut facts = Facts {
             unseen: true,
@@ -453,8 +453,6 @@ mod tests {
         (stage.case, stage.world, stage.judge, facts, seen)
     }
 
-    /// The reading of an outside observer that saw the report and signal 9. A holder that unwinds inside its
-    /// closure leaves the stores and the sink as a holder killed there does.
     fn killed() -> (Accepted, Seen) {
         let ends = Box::new(|_: &_, _: &_, _: &_| panic!("the holder ends inside its closure"));
         let seen = Seen {
@@ -523,8 +521,6 @@ mod tests {
         removed(stage.case, stage.world);
     }
 
-    /// One millisecond past the holder's expiry the early claim is granted, as it is for a rival that the
-    /// kernel lets in while the lease is live.
     #[test]
     fn a_successor_whose_early_claim_is_granted_reads_fail_and_takes_no_later_step() {
         let (ends, observed) = killed();

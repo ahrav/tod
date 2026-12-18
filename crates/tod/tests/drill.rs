@@ -964,8 +964,6 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
-    /// Each planted program ends by itself, so the drill's read ends at the program's line or at the end of its
-    /// output.
     #[test]
     fn a_holder_that_starts_and_prints_another_line_or_none_reads_unreported_and_invalid() {
         let case = Case::new("drill-kill-silent");
@@ -1272,8 +1270,6 @@ mod dr_1_the_hidden_word {
         }
     }
 
-    /// The drill's module alone names the hooked form, and the service names no item of the drill's module, so
-    /// a second name for the hooked form in this crate stands where one of the two searches reads it.
     #[test]
     fn no_file_of_the_service_names_the_hooked_form() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -929,15 +929,16 @@ mod hooked {
         scratch.finish();
     }
 
-    /// What a gated write tells the case, in the order it happens: its closure runs, then its `deliver` answers.
+    /// `Step::Inside` signals that the gated operation has entered the closure. `Step::Answered` carries the
+    /// answer from `deliver` for that operation.
     #[derive(Debug, PartialEq, Eq)]
     enum Step {
         Inside,
         Answered(Result<Receipt, PortErrorKind>),
     }
 
-    /// A hooked handle whose closure, for the operation `gated`, tells `Step::Inside` and then waits for the
-    /// case's release. A closure that runs again once the case dropped its release panics in the writer's thread.
+    /// For the operation `gated`, the closure of `hooked` sends `Step::Inside` on `tells` and then waits for
+    /// `release`.
     struct Gated {
         hooked: Arc<HookedDestination>,
         tells: Sender<Step>,
@@ -967,8 +968,7 @@ mod hooked {
     }
 
     impl Gated {
-        /// The thread tells the write's answer, so a write that answers with no closure run shows as
-        /// `Step::Answered` where the case reads `Step::Inside`.
+        /// `write` delivers `operation` on a thread that sends the answer as `Step::Answered`.
         fn write(&self, operation: Operation) -> std::thread::JoinHandle<()> {
             let (writer, tells) = (self.hooked.clone(), self.tells.clone());
             std::thread::spawn(move || {
@@ -977,8 +977,8 @@ mod hooked {
             })
         }
 
-        /// The try does not block: it fails where the running closure holds the file's lock, and a `deliver`
-        /// in its place would wait on that lock.
+        /// `lock_is_free` tries the exclusive lock on a separately opened file handle and releases the lock on
+        /// success.
         fn lock_is_free(path: &Path) -> bool {
             let probe = File::open(path).expect("an open of the case's own");
             probe.try_lock().is_ok() && probe.unlock().is_ok()
