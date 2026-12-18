@@ -68,10 +68,7 @@
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
 //! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
-//! the kernel can have marked the log's pages clean. On the first put beside a nonempty log,
-//! `rewrite` writes the bytes it reads and syncs the log before `empty` copies a frame. If the kernel evicts
-//! a clean page after SQLite indexes its frames but before `rewrite` reads it, `empty` can copy older bytes
-//! from the device into the database and lose previously acknowledged payloads without a power loss.
+//! the kernel can have marked the log's pages clean.
 //! A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
 //! the compartment's file. Where writeback of that pass's pages then failed, as a later failed sync of the
@@ -190,8 +187,7 @@
 //! automatic checkpoint reports no result, so its failure quarantines nothing; the log keeps the committed
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
-//! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
+//! every compartment, returns `Unavailable` before any engine or filesystem call, and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
 //! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
@@ -218,7 +214,7 @@
 //! The engine creates a log or index under the umask and the access list, and right after sets 0600 through
 //! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty
 //! log or index of one link at another mode without a group or other bit, which a process killed between
-//! those two steps leaves, 0000 included. The adapter opens the log alone beside the engine: the repair
+//! those two steps leaves, 0000 included. The repair
 //! compares a second metadata read with the first and changes the mode by path, since closing any
 //! descriptor of the index would release the locks this process's connections hold on it. Two effects
 //! remain. Between the engine's create and its mode change, another connection's open of the compartment
@@ -295,7 +291,7 @@ struct Compartment {
     /// since it opened the compartment.
     synced: bool,
     /// Under `Durability::Full`, `close` holds the deferred checkpoint-on-close setting when admission finds a
-    /// nonempty WAL. The first put restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
+    /// nonempty WAL. `first_use` restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
     used: bool,

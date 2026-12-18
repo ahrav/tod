@@ -358,11 +358,8 @@ const fn busy(step: &'static str) -> Fault {
     }
 }
 
-/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
-/// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
-/// write. `end` covers the log's 32-byte header and `frames` frames of a 24-byte header and one page each.
-/// A peer's truncating checkpoint can shorten the log after `rewrite` reads `frames` and before it acquires
-/// the write lock, so the write clamps `end` to `found.len()`, the log's length under the lock.
+/// `rewrite` runs `compare` between `BEGIN IMMEDIATE` and `ROLLBACK`, so the write lock keeps a writer or a peer's
+/// checkpoint from restarting the log while `compare` reads and rewrites the log pages.
 fn rewrite(
     connection: &Connection,
     log: &File,
@@ -399,7 +396,8 @@ fn compare(
 ) -> Result<(), Failure> {
     let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
     let index = share.and_then(Share::header).ok_or_else(refused)?;
-    let word = |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let (frames, copied) = (word(16), word(96));
     if index[..48] != index[48..96] {
         return Err(refused());
@@ -441,7 +439,11 @@ fn compare(
 fn summed(big: bool, bytes: &[u8], (mut first, mut second): (u32, u32)) -> (u32, u32) {
     let word = |bytes: &[u8]| {
         let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
-        if big { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) }
+        if big {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        }
     };
     for pair in bytes.as_chunks::<8>().0 {
         first = first.wrapping_add(word(&pair[..4])).wrapping_add(second);
