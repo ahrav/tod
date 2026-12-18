@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -574,7 +575,8 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
     };
     let dir = fresh("standing-rows");
     let before = if let Some(from) = std::env::var_os("TOD_STANDING_FROM") {
-        fs::create_dir(&dir).expect("make the store directory");
+        let made = fs::DirBuilder::new().mode(0o700).create(&dir);
+        made.expect("make the store directory");
         copy_store(Path::new(&from), &dir);
         None
     } else {
