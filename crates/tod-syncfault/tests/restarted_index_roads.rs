@@ -244,24 +244,27 @@ fn faulted(world: &World, road: Road) -> Command {
 
 fn fault(probe: &World, road: Road) -> (&'static str, String) {
     let events = probe.events();
-    let on_the_log = |kind: &str, count: &str| -> Vec<String> {
+    let on_the_log = |kind: &str, count: &str| {
         let found = events.iter().filter(|event| {
             event[2] == kind && event[3].ends_with("-wal") && event[4] == "0" && event[5] == count
         });
-        found.map(|event| event[1].clone()).collect()
+        found.count()
     };
-    let header = || {
-        let writes = on_the_log("pwrite", "32");
-        writes.last().expect("a write of the log's header").clone()
-    };
+    let headers = on_the_log("pwrite", "32");
     match road {
         Road::Truncation => {
-            let truncations = on_the_log("ftruncate", "0");
-            let first = truncations.first().expect("a truncation of the log");
-            ("SYNCFAULT_FAIL_EVENT", first.clone())
+            assert!(on_the_log("ftruncate", "0") > 0, "a truncation of the log");
+            ("SYNCFAULT_FAIL_TRUNCATION", "1".to_owned())
         }
-        Road::Cut => ("SYNCFAULT_CUT_EVENT", header()),
-        Road::Write => ("SYNCFAULT_FAIL_EVENT", header()),
+        Road::Cut | Road::Write => {
+            assert!(headers > 0, "a write of the log's header");
+            let key = if road == Road::Cut {
+                "SYNCFAULT_CUT_HEADER"
+            } else {
+                "SYNCFAULT_FAIL_HEADER"
+            };
+            (key, headers.to_string())
+        }
         Road::SyncAndDrop => ("SYNCFAULT_FAIL", probe.last_main_sync()),
     }
 }

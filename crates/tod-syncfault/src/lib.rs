@@ -53,6 +53,11 @@
 //! tracked logs that reach `refused_truncation`. The truncation numbered `SYNCFAULT_FAIL_TRUNCATION` sets
 //! `errno` to `EIO` and returns -1 ahead of the underlying call, and `sync.log` holds one line for it.
 //!
+//! When `SYNCFAULT_FAIL_HEADER` or `SYNCFAULT_CUT_HEADER` is nonzero, each process counts from 1 the 32-byte
+//! `pwrite` calls at offset 0 of tracked logs that reach `refused_header`. The process ends ahead of the call
+//! numbered `SYNCFAULT_CUT_HEADER`. Otherwise, on the call numbered `SYNCFAULT_FAIL_HEADER`, `refused_header`
+//! sets `errno` to `EIO` and returns `true`.
+//!
 //! With `SYNCFAULT_KERNEL` set to `skip`, the library models a read that bypasses the page cache. An open
 //! of a tracked file with `O_DIRECT` drops the flag, and each `pread` through that descriptor first writes
 //! the file's dirty pages into the durable copy, as the kernel writes a range back ahead of a direct read,
@@ -124,6 +129,12 @@ struct Config {
     /// `fail_truncation` selects the 1-based zero-length truncation of a tracked log that fails with `EIO`;
     /// 0 disables this failure injection.
     fail_truncation: usize,
+    /// `fail_header` selects the 1-based 32-byte `pwrite` at offset 0 of a tracked log for `EIO` injection. A
+    /// matching `cut_header` takes precedence; 0 disables the injection.
+    fail_header: usize,
+    /// `cut_header` selects the 1-based 32-byte `pwrite` at offset 0 of a tracked log ahead of which the
+    /// process exits; 0 disables this exit.
+    cut_header: usize,
     /// While the workload's step holds this word, sync calls take no number and no fault.
     quiet: Option<String>,
     /// When `cached` is true, a read through a descriptor opened with `O_DIRECT` answers from the live file.
@@ -154,6 +165,7 @@ static AIMED: AtomicUsize = AtomicUsize::new(0);
 static DIRECT: Mutex<Vec<(c_int, u64, u64)>> = Mutex::new(Vec::new());
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 static TRUNCATIONS: AtomicUsize = AtomicUsize::new(0);
+static HEADERS: AtomicUsize = AtomicUsize::new(0);
 static ROOM: AtomicUsize = AtomicUsize::new(0);
 static NAMES: AtomicUsize = AtomicUsize::new(0);
 const BLOCK: u64 = 4096;
@@ -185,6 +197,8 @@ fn load() -> Option<Config> {
         cut_event: text("SYNCFAULT_CUT_EVENT").parse().unwrap_or(0),
         fail_event: text("SYNCFAULT_FAIL_EVENT").parse().unwrap_or(0),
         fail_truncation: text("SYNCFAULT_FAIL_TRUNCATION").parse().unwrap_or(0),
+        fail_header: text("SYNCFAULT_FAIL_HEADER").parse().unwrap_or(0),
+        cut_header: text("SYNCFAULT_CUT_HEADER").parse().unwrap_or(0),
         full: text("SYNCFAULT_FULL").parse().unwrap_or(0),
         full_name: text("SYNCFAULT_FULL_NAME").parse().unwrap_or(0),
         full_rest: matches!(text("SYNCFAULT_FULL_SHAPE").as_str(), "rest" | "fit"),
@@ -888,7 +902,7 @@ pub unsafe extern "C" fn pwrite(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
-    if event(fd, "pwrite", at, count as u64) {
+    if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }
     let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
@@ -916,7 +930,7 @@ pub unsafe extern "C" fn pwrite64(
 ) -> ssize_t {
     gate(fd, "copy");
     gate(fd, "rewrite");
-    if event(fd, "pwrite", at, count as u64) {
+    if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }
     let count = match taken(fd, "pwrite", u64::try_from(at).ok(), count) {
@@ -976,6 +990,36 @@ fn bracketed(fd: c_int, call: impl FnOnce() -> c_int) -> c_int {
     });
     unsafe { *libc::__errno_location() = errno };
     done
+}
+
+fn refused_header(fd: c_int, at: off_t, count: size_t) -> bool {
+    let refused = track(|config| {
+        let name = descriptor_name(fd);
+        let log = name.ends_with("-wal") && matches!(config.fid_of_fd(fd), Some((_, false)));
+        let numbered = config.fail_header != 0 || config.cut_header != 0;
+        if !numbered || at != 0 || count != 32 || !log {
+            return false;
+        }
+        let number = HEADERS.fetch_add(1, Ordering::SeqCst) + 1;
+        let cut = number == config.cut_header;
+        if !cut && number != config.fail_header {
+            return false;
+        }
+        let (step, result) = (config.step(), if cut { "CUT ahead" } else { "FAIL" });
+        config.append(
+            "sync.log",
+            &format!("-\tpwrite\tfile\t{name}\t{step}\t{result}\n"),
+        );
+        if cut {
+            unsafe { libc::_exit(0) };
+        }
+        true
+    });
+    let refused = refused.unwrap_or(false);
+    if refused {
+        unsafe { *libc::__errno_location() = libc::EIO };
+    }
+    refused
 }
 
 fn refused_truncation(fd: c_int, length: off_t) -> bool {
