@@ -367,6 +367,21 @@ fn quiet(fault: Fault, answer: &str) {
 
 fn zeroed<T: zeroize::ZeroizeOnDrop>(_: &T) {}
 
+/// The default capacity of a Linux pipe, in pages.
+const PIPE_PAGES: usize = 16;
+
+fn page_size() -> usize {
+    const AT_PAGESZ: usize = 6;
+    let vector = fs::read("/proc/self/auxv").expect("the auxiliary vector");
+    let (entries, _) = vector.as_chunks::<{ 2 * size_of::<usize>() }>();
+    let word = |bytes: &[u8]| usize::from_ne_bytes(bytes.try_into().expect("a word"));
+    let mut entries = entries
+        .iter()
+        .map(|entry| entry.split_at(size_of::<usize>()));
+    let size = entries.find(|(kind, _)| word(kind) == AT_PAGESZ);
+    word(size.expect("the page size's entry").1)
+}
+
 #[test]
 fn a_sealed_answer_reads_as_the_key_and_a_plain_answer_as_its_value() {
     let scratch = Scratch::new("good");
@@ -451,12 +466,19 @@ fn output_past_the_bound_gives_long_with_the_child_gone_and_output_of_the_bound_
     let _ = writer.join().expect("the writer");
     assert!(gone(scratch.pid()), "the reader reaped the stand-in");
 
-    let writer = answer(&pipe, token.repeat(64 * BOUND / token.len()).into_bytes());
+    let past_the_pipes = 16 * PIPE_PAGES * page_size();
+    let writer = answer(
+        &pipe,
+        token.repeat(past_the_pipes / token.len()).into_bytes(),
+    );
     quiet(
         fault(reader.read("tls-key", Kind::Plain), Fault::Long),
         &token,
     );
-    let _ = writer.join().expect("the writer");
+    assert!(
+        writer.join().expect("the writer").is_err(),
+        "the reader stopped reading before the writer's end"
+    );
     assert!(
         gone(scratch.pid()),
         "the reader killed and reaped the stand-in"
