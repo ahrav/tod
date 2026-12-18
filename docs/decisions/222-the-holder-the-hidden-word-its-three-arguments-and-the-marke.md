@@ -28,7 +28,14 @@ returns at once and opens nothing, so the binary prints the existing usage line,
 and exits 2, as it does for an unknown word. These reads are by name: they hold for a layout whose names stay in
 place from the check through the opens, and a rename by the run's user between the two stands outside them.
 Every malformed form of the hidden word (a missing or extra argument,
-a number with a sign or another character, a number past `u64`) reads the same. No usage line names the hidden
+a number with a sign or another character, a number past `u64`) reads the same. The holder asks for the marker in
+two places. Its first step reads `<directory>/drill` as a regular file, ahead of the read of the run's user and
+of the resolution of the directory's path, so an unmarked directory reads status 2 with the usage line also where
+one of those two steps fails; a failure of either behind a marker exits 1. The layout check then requires the
+marker again, as a private file of the run's user. The case
+`the_hidden_word_given_an_unmarked_directory_whose_path_does_not_resolve_reads_status_2` holds the first place: a
+relative directory given from a working directory that was removed reads status 2 and the usage line, where the
+layout check alone would exit 1 with no line. No usage line names the hidden
 word. The case `the_hidden_word_given_a_directory_with_no_marker_reads_status_2_and_opens_nothing` gives it a root
 that the service's wiring set up and that root's data directory, neither of which holds a marker, and reads each
 name, size and inode of the root unchanged. The case

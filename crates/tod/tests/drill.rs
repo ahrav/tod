@@ -1383,6 +1383,31 @@ mod dr_1_the_hidden_word {
         elsewhere.finish();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hidden_word_given_an_unmarked_directory_whose_path_does_not_resolve_reads_status_2() {
+        let case = Case::new("drill-hidden-gone");
+        let gone = dir(&case, "gone", 0o700);
+        let script = r#"cd "$1" && rmdir "$1" && exec "$2" "$3" unmarked 0 0"#;
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script, "sh"])
+            .arg(&gone)
+            .args([env!("CARGO_BIN_EXE_tod"), HOLDER])
+            .env("TMPDIR", case.root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = capture(&mut command, Stream::Err);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, b"", "{output:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(err, format!("{USAGE}\n"), "the usage line alone");
+        let left = support::listing(case.root());
+        assert_eq!(left, Vec::new(), "the working directory was removed");
+        case.finish();
+    }
+
     fn marked(root: &Path) -> PathBuf {
         let marker = root.join(kill::MARKER);
         fs::write(&marker, b"").expect("a marker file");
