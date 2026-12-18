@@ -119,6 +119,10 @@ impl Live {
         }
     }
 
+    fn running(&mut self) -> bool {
+        self.0.running()
+    }
+
     fn id(&self) -> u32 {
         self.0.id()
     }
@@ -138,6 +142,16 @@ fn live_id(nth: usize) -> String {
     format!("live-{nth:06}")
 }
 
+fn arrival(id: &str, body: usize) -> Arrival {
+    let text = "b".repeat(body);
+    let envelope = format!(
+        r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"{text}"}}"#
+    );
+    let key = DeliveryKey::new(id).expect("a delivery key");
+    let kind = EventKind::new("feed.mail").expect("an event kind");
+    Arrival::new(key, kind, Vec::new(), envelope.into_bytes())
+}
+
 struct Producer {
     sent: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -145,7 +159,7 @@ struct Producer {
 }
 
 impl Producer {
-    fn start(layout: &Layout, pace: Duration) -> Self {
+    fn start(layout: &Layout, pace: Duration, body: usize) -> Self {
         let dir = layout.data().join(SPOOL);
         let sent = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -154,7 +168,7 @@ impl Producer {
             let spool = IntakeSpool::open(&dir).expect("the producer's handle");
             while !halt.load(Ordering::SeqCst) {
                 let nth = count.load(Ordering::SeqCst) + 1;
-                let arrival = support::arrival(&live_id(nth));
+                let arrival = arrival(&live_id(nth), body);
                 if let Err(refused) = spool.append(&support::source(), &arrival) {
                     println!(
                         "producer: the append of {} answered {refused:?}",
@@ -449,6 +463,7 @@ struct Ledger {
     unhandled: usize,
     unfinished: usize,
     no_payload: usize,
+    unread_payload: usize,
     tasks: usize,
 }
 
@@ -468,8 +483,13 @@ impl Ledger {
     fn whole(&self, ids: &[String]) -> bool {
         let once = ids.iter().all(|id| self.keys.get(id) == Some(&1));
         let counts = (self.events(), self.tasks, self.bound.len());
-        let rest = (self.unhandled, self.unfinished, self.no_payload);
-        once && counts == (ids.len(), ids.len(), ids.len()) && rest == (0, 0, 0)
+        let rest = (
+            self.unhandled,
+            self.unfinished,
+            self.no_payload,
+            self.unread_payload,
+        );
+        once && counts == (ids.len(), ids.len(), ids.len()) && rest == (0, 0, 0, 0)
     }
 }
 
@@ -491,17 +511,25 @@ fn ledger(data: &Path) -> Ledger {
         ledger.unfinished += usize::from(!task.as_ref().is_some_and(|id| done.contains(id)));
         ledger.bound.extend(task);
         let stored = opened.blobs.get(event.compartment, &event.payload_hash);
-        let stored = stored.expect("the blob store reads");
-        ledger.no_payload += usize::from(stored.is_none());
+        match stored {
+            Ok(stored) => ledger.no_payload += usize::from(stored.is_none()),
+            Err(failed) => {
+                if ledger.unread_payload == 0 {
+                    println!("rows: a payload's read failed: {failed:?}");
+                }
+                ledger.unread_payload += 1;
+            }
+        }
     }
     println!(
-        "rows: events={} tasks={} bound={} unhandled={} unfinished={} no_payload={} doubled={}",
+        "rows: events={} tasks={} bound={} unhandled={} unfinished={} no_payload={} unread_payload={} doubled={}",
         ledger.events(),
         ledger.tasks,
         ledger.bound.len(),
         ledger.unhandled,
         ledger.unfinished,
         ledger.no_payload,
+        ledger.unread_payload,
         ledger.doubled()
     );
     ledger
@@ -713,6 +741,8 @@ struct Sum {
     no_payload: usize,
     unfinished: usize,
     later_lost: usize,
+    unread_payload: usize,
+    ended_unhealthy: usize,
     broke: usize,
 }
 
@@ -767,7 +797,7 @@ fn examine(nth: usize, copied: &Copied, preload: &[String], sum: &mut Sum) {
     sum.copies += 1;
     let behind = read_through_a_second_copy(root, sum);
     note("a service starts over the copy");
-    let live = match Live::start(root) {
+    let mut live = match Live::start(root) {
         Ok(live) => live,
         Err(stopped) => {
             println!("start: {}: {}", stopped.why, stopped.status);
@@ -779,19 +809,30 @@ fn examine(nth: usize, copied: &Copied, preload: &[String], sum: &mut Sum) {
     };
     sum.started += 1;
     health(&layout);
-    let rest = rests_within(&data, COPY_REST);
+    std::thread::sleep(Duration::from_millis(500));
+    let rest = live.running() && rests_within(&data, COPY_REST);
     if !rest {
-        note("the copy is not at rest; what the status reads then");
+        note("the copy is not at rest; what the status and the health file read then");
         status(&data);
+        health(&layout);
+        println!("service: running={}", live.running());
     }
     let later = ids(&format!("later-{nth}"), 3);
     let taken = accepted(&layout, &later);
-    let rest = rests_within(&data, COPY_REST) && rest;
+    let again = if rest {
+        COPY_REST
+    } else {
+        Duration::from_secs(5)
+    };
+    let rest = live.running() && rests_within(&data, again) && rest;
     let (code, said) = status(&data);
     let quiet = code == 0 && said.contains("state=quiet") && said.contains("last_failure_kind=-");
     sum.silent += usize::from(behind && rest && quiet);
     let ran = live.stop();
     println!("child: {}", ran.status);
+    note("the health file behind the service's end");
+    health(&layout);
+    sum.ended_unhealthy += usize::from(ran.status.code() != Some(0));
     let rows = ledger(&data);
     let present = |nth: &usize| rows.keys.contains_key(&live_id(*nth));
     let top = (1..=after + 2).rev().find(present).unwrap_or(0);
@@ -815,6 +856,7 @@ fn examine(nth: usize, copied: &Copied, preload: &[String], sum: &mut Sum) {
     sum.lost += lost.len();
     sum.doubled += rows.doubled();
     sum.no_payload += rows.no_payload;
+    sum.unread_payload += rows.unread_payload;
     sum.unfinished += rows.unfinished;
     sum.later_lost += later_lost;
 }
@@ -826,24 +868,42 @@ fn count() -> usize {
 
 fn preload(layout: &Layout, ids: &[String], body: usize) {
     let spool = IntakeSpool::open(&layout.data().join(SPOOL)).expect("a handle on the spool");
-    let kind = EventKind::new("feed.mail").expect("an event kind");
-    let text = "b".repeat(body);
     for id in ids {
-        let envelope = format!(
-            r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"{text}"}}"#
-        );
-        let key = DeliveryKey::new(id).expect("a delivery key");
-        let arrival = Arrival::new(key, kind.clone(), Vec::new(), envelope.into_bytes());
-        let appended = spool.append(&support::source(), &arrival);
+        let appended = spool.append(&support::source(), &arrival(id, body));
         appended.expect("the append returns");
     }
 }
 
-fn copies_of_a_live_root(form: Form, first: usize, body: usize) -> Sum {
+struct Load {
+    first: usize,
+    body: usize,
+    live_body: usize,
+}
+
+const SMALL: Load = Load {
+    first: 200,
+    body: 1,
+    live_body: 1,
+};
+
+const LARGE_ROOT: Load = Load {
+    first: 400,
+    body: 65_536,
+    live_body: 1,
+};
+
+const LARGE_ARRIVALS: Load = Load {
+    first: 400,
+    body: 65_536,
+    live_body: 65_536,
+};
+
+fn copies_of_a_live_root(form: Form, load: &Load) -> Sum {
     let name = form.name();
     let src = Case::new(&format!("live-{name}-root"));
     let layout = src.layout();
     let data = layout.data().to_path_buf();
+    let (first, body, live_body) = (load.first, load.body, load.live_body);
     note(&format!(
         "a service starts over <root> in a process of its own and takes {first} arrivals, each with a body of {body} bytes"
     ));
@@ -851,8 +911,10 @@ fn copies_of_a_live_root(form: Form, first: usize, body: usize) -> Sum {
     let first = ids("first", first);
     preload(&layout, &first, body);
     assert!(rests(&data), "the root comes to rest");
-    note("a producer appends one arrival every 10 ms while the copies run");
-    let producer = Producer::start(&layout, Duration::from_millis(10));
+    note(&format!(
+        "a producer appends one arrival with a body of {live_body} bytes every 10 ms while the copies run"
+    ));
+    let producer = Producer::start(&layout, Duration::from_millis(10), live_body);
     let mut copies = Vec::new();
     for _ in 0..count() {
         std::thread::sleep(Duration::from_millis(250));
@@ -888,7 +950,7 @@ fn copies_of_a_live_root(form: Form, first: usize, body: usize) -> Sum {
         copied.dst.finish();
     }
     println!(
-        "summary: form={name} first={} body={body} sent={sent} {sum:?}",
+        "summary: form={name} first={} body={body} live_body={live_body} sent={sent} {sum:?}",
         first.len()
     );
     sum
@@ -900,40 +962,48 @@ const SPOOL_FIRST: Form = Form::Named(
     ["spool", "blobs", "sink.jsonl", "records"],
 );
 
-const LARGE: usize = 65_536;
-
 #[test]
 fn copies_of_a_live_root_by_one_command_over_the_tree() {
-    copies_of_a_live_root(TREE, 200, 1);
+    copies_of_a_live_root(TREE, &SMALL);
 }
 
 #[test]
 fn copies_of_a_live_root_with_the_stores_named_in_the_order_of_their_names() {
-    copies_of_a_live_root(GLOB, 200, 1);
+    copies_of_a_live_root(GLOB, &SMALL);
 }
 
 #[test]
 fn copies_of_a_live_root_with_the_stores_named_in_the_reverse_order() {
-    copies_of_a_live_root(REVERSE, 200, 1);
+    copies_of_a_live_root(REVERSE, &SMALL);
 }
 
 #[test]
 fn a_copy_of_a_live_root_through_an_archive_starts_with_arrivals_gone_and_no_word_shows_it() {
-    let sum = copies_of_a_live_root(Form::Archive, 200, 1);
+    let sum = copies_of_a_live_root(Form::Archive, &SMALL);
     assert!(sum.silent > 0, "{sum:?}");
 }
 
 #[test]
 fn copies_of_a_live_root_of_large_payloads_by_one_command_over_the_tree() {
-    copies_of_a_live_root(TREE, 400, LARGE);
+    copies_of_a_live_root(TREE, &LARGE_ROOT);
 }
 
 #[test]
 fn copies_of_a_live_root_of_large_payloads_by_one_command_that_shares_no_block() {
-    copies_of_a_live_root(BYTES, 400, LARGE);
+    copies_of_a_live_root(BYTES, &LARGE_ROOT);
 }
 
 #[test]
 fn copies_of_a_live_root_of_large_payloads_with_the_spool_named_first() {
-    copies_of_a_live_root(SPOOL_FIRST, 400, LARGE);
+    copies_of_a_live_root(SPOOL_FIRST, &LARGE_ROOT);
+}
+
+#[test]
+fn copies_of_a_live_root_that_takes_large_payloads_through_an_archive() {
+    copies_of_a_live_root(Form::Archive, &LARGE_ARRIVALS);
+}
+
+#[test]
+fn copies_of_a_live_root_that_takes_large_payloads_by_one_command_that_shares_no_block() {
+    copies_of_a_live_root(BYTES, &LARGE_ARRIVALS);
 }
