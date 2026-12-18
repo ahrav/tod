@@ -53,7 +53,10 @@ impl Schedule {
 }
 
 /// `probed_at` and `taken_at` are the store's readings after the successor's refused claim and after its claim
-/// past the lease; `retried` is the answer of the lost write's second `dispatch`.
+/// past the lease. `confirmed` is the answer of the successor's `dispatch` of the killed write. `first`, `retried`
+/// and `reconciled` are the answers of the lost write's first `dispatch`, its second and its `reconcile`, and
+/// `resend` holds the destination calls of the second. `written` and `sent` are the last snapshot's lines and
+/// sends by operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Seen {
     pub reported: bool,
@@ -62,9 +65,15 @@ pub struct Seen {
     pub lease_held: bool,
     pub probed_at: Option<Timestamp>,
     pub taken_at: Option<Timestamp>,
+    pub confirmed: Option<OperationState>,
     pub successor: Vec<Call>,
+    pub first: Option<OperationState>,
     pub retried: Option<Result<OperationState, KernelError>>,
+    pub resend: Vec<Call>,
+    pub reconciled: Option<OperationState>,
     pub lost: Vec<Call>,
+    pub written: Vec<OperationId>,
+    pub sent: Vec<OperationId>,
 }
 
 pub(super) struct Run<'a> {
@@ -89,6 +98,23 @@ pub fn unseen(seen: &Seen, operation: &Operation, lines: usize) -> bool {
 #[must_use]
 pub fn resent(successor: &[Call], id: OperationId) -> bool {
     successor.is_empty() || successor.iter().any(|call| *call != Call::Lookup(id))
+}
+
+/// `false` confirms each answer behind the kill: the successor confirmed `killed` by lookups alone; the write
+/// `lost` read `Unknown`, then the error `OutcomeUnknown` with no destination call, then `Confirmed` by one
+/// lookup; and the sink holds one line and the log one send of each, the killed write first.
+#[must_use]
+pub fn missed(seen: &Seen, killed: OperationId, lost: OperationId) -> bool {
+    use OperationState::{Confirmed, Unknown};
+    let answers = (seen.confirmed, seen.first, seen.reconciled);
+    let record = [Call::Deliver(lost), Call::Synced(lost), Call::Lookup(lost)];
+    answers != (Some(Confirmed), Some(Unknown), Some(Confirmed))
+        || resent(&seen.successor, killed)
+        || seen.retried != Some(Err(KernelError::OutcomeUnknown))
+        || !seen.resend.is_empty()
+        || seen.lost != record
+        || seen.written != [killed, lost]
+        || seen.sent != [killed, lost]
 }
 
 /// On Linux, `/proc/self/exe` refers to the running process's executable file even after its original path is
@@ -177,18 +203,15 @@ fn recover(
     let lease = claimed?;
     let dispatched = world.kernel.dispatch(&lease, id);
     world.observe(judge)?;
-    facts.missed |= dispatched? != OperationState::Confirmed;
+    seen.confirmed = Some(dispatched?);
     seen.successor = world.hook.calls().split_off(from);
-    facts.missed |= resent(&seen.successor, id);
-    let lost = lost(world, judge, &lease, facts, seen)?;
+    let lost = lost(world, judge, &lease, seen)?;
     let last = judge.last().ok_or(Missed)?;
     let logs = || last.destinations().values();
-    let written: Vec<OperationId> = logs()
-        .flat_map(|log| &log.writes)
-        .map(|write| write.operation)
-        .collect();
-    let sent: Vec<OperationId> = logs().flat_map(|log| &log.sends).copied().collect();
-    facts.missed |= written != [id, lost] || sent != [id, lost];
+    let writes = logs().flat_map(|log| &log.writes);
+    seen.written = writes.map(|write| write.operation).collect();
+    seen.sent = logs().flat_map(|log| &log.sends).copied().collect();
+    facts.missed |= missed(seen, id, lost);
     Ok(())
 }
 
@@ -196,7 +219,6 @@ fn lost(
     world: &mut World,
     judge: &mut Judge,
     lease: &Lease,
-    facts: &mut Facts,
     seen: &mut Seen,
 ) -> Result<OperationId, Missed> {
     let requested = world.kernel.request_effect(lease, request(LOST)?);
@@ -206,20 +228,18 @@ fn lost(
     world.hook.arm();
     let first = world.kernel.dispatch(lease, id);
     world.observe(judge)?;
-    facts.missed |= first? != OperationState::Unknown;
+    seen.first = Some(first?);
     if world.hook.calls()[from..] != [Call::Deliver(id), Call::Synced(id)] {
         return Err(Missed);
     }
     let retried = world.kernel.dispatch(lease, id);
     world.observe(judge)?;
-    facts.missed |= retried != Err(KernelError::OutcomeUnknown);
-    facts.missed |= world.hook.calls().len() != from + 2;
     seen.retried = Some(retried);
+    seen.resend = world.hook.calls().split_off(from + 2);
     let reconciled = world.kernel.reconcile(id);
     world.observe(judge)?;
-    facts.missed |= reconciled? != OperationState::Confirmed;
+    seen.reconciled = Some(reconciled?);
     seen.lost = world.hook.calls().split_off(from);
-    facts.missed |= seen.lost != [Call::Deliver(id), Call::Synced(id), Call::Lookup(id)];
     Ok(id)
 }
 
@@ -349,58 +369,100 @@ mod tests {
     use std::path::Path;
 
     use tod_core::ports::clock::Clock;
+    use tod_core::ports::destination::Destination;
     use tod_core::ports::entropy::InMemoryEntropy;
-    use tod_core::records::OperationState;
+    use tod_core::records::{OperationState, Receipt, Timestamp};
+    use tod_core::verbs::LEASE_TERM_MS;
+    use tod_destination_file::{Accepted, Call};
 
-    use super::{Cut, KILLED, Run, Schedule, Seen, holder, recover, request};
+    use super::{Cut, KILLED, Run, SIGKILL, Schedule, Seen, holder, recover, request};
     use crate::drill::verdict::{Facts, Judge, Verdict};
-    use crate::drill::world::{World, ended, taken};
+    use crate::drill::world::{Missed, World, ended, taken};
     use crate::drill::{Drill, Recovery};
     use crate::stores::Scratch;
 
-    /// `played` runs the holder in the test process so `accepted` can control whether dispatch returns or panics.
-    fn played(
-        name: &str,
-        accepted: tod_destination_file::Accepted,
-    ) -> (Scratch, World, Judge, Facts, Seen) {
+    const SEED: u64 = 4;
+
+    struct Stage {
+        case: Scratch,
+        world: World,
+        judge: Judge,
+        cut: Cut,
+        confirmed: bool,
+    }
+
+    /// `held` runs the holder in the test process so `accepted` can control whether dispatch returns or panics.
+    fn held(name: &str, accepted: Accepted) -> Stage {
         let binary = std::env::current_exe().expect("the test binary");
         let case = Scratch::new(binary.parent().unwrap(), name).expect("a case");
-        let seed = 4;
         let drill = Drill::KillAfterAccept;
-        let mut world = World::build(case.path(), drill, !seed).expect("a world");
+        let mut world = World::build(case.path(), drill, !SEED).expect("a world");
         let mut judge = Judge::default();
         let event = taken(&mut world, &mut judge, "trigger", None).expect("an event");
         let task = world.kernel.bind(event).expect("a bind").expect("a task");
         world.mark().expect("the marker");
         let at = Clock::now(&*world.clock);
-        let (kernel, held) = holder(world.root(), at, seed, accepted).expect("the holder");
+        let (kernel, held) = holder(world.root(), at, SEED, accepted).expect("the holder");
         assert_eq!(held, task);
         let lease = kernel.claim(task).expect("the holder's lease");
         let effect = request(KILLED).expect("a request");
         let id = kernel.request_effect(&lease, effect).expect("an effect");
         let dispatched = std::panic::catch_unwind(AssertUnwindSafe(|| kernel.dispatch(&lease, id)));
         drop(kernel);
+        let confirmed = matches!(dispatched, Ok(Ok(OperationState::Confirmed)));
+        let cut = Cut { task, at };
+        Stage {
+            case,
+            world,
+            judge,
+            cut,
+            confirmed,
+        }
+    }
+
+    /// `recovered` plays the script from the holder's end, with `seen` as the outside observer's reading of
+    /// that end, and closes the judge as `drill::world::played` does.
+    fn recovered(stage: &mut Stage, schedule: &Schedule, mut seen: Seen) -> (Facts, Seen) {
         let mut facts = Facts {
             unseen: true,
             ..Facts::default()
         };
-        let mut seen = Seen::default();
         let run = Run {
             recovery: Recovery::Played,
             holder: Path::new(""),
-            seed,
+            seed: SEED,
         };
-        let schedule = Schedule::draw(&InMemoryEntropy::new(seed));
-        let cut = Cut { task, at };
-        let script = recover(
-            &mut world, &mut judge, &schedule, &run, &cut, &mut facts, &mut seen,
+        let (world, judge) = (&mut stage.world, &mut stage.judge);
+        let script: Result<(), Missed> = recover(
+            world, judge, schedule, &run, &stage.cut, &mut facts, &mut seen,
         );
-        script.expect("the script ends");
-        ended(drill, &mut judge, &facts);
-        let confirmed = matches!(dispatched, Ok(Ok(OperationState::Confirmed)));
+        match script {
+            Ok(()) => ended(Drill::KillAfterAccept, judge, &facts),
+            Err(Missed) => facts.missed = true,
+        }
+        (facts, seen)
+    }
+
+    fn played(name: &str, accepted: Accepted) -> (Scratch, World, Judge, Facts, Seen) {
+        let mut stage = held(name, accepted);
+        let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
+        let (facts, seen) = recovered(&mut stage, &schedule, Seen::default());
+        assert!(!facts.missed, "the script ends");
         let state = seen.killed.as_ref().map(|operation| operation.state);
-        assert_eq!(state == Some(OperationState::Confirmed), confirmed);
-        (case, world, judge, facts, seen)
+        assert_eq!(state == Some(OperationState::Confirmed), stage.confirmed);
+        (stage.case, stage.world, stage.judge, facts, seen)
+    }
+
+    /// The reading of an outside observer that saw the report and signal 9. A holder that unwinds inside its
+    /// closure leaves the stores and the sink as a holder killed there does.
+    fn killed() -> (Accepted, Seen) {
+        let ends = Box::new(|_: &_, _: &_, _: &_| panic!("the holder ends inside its closure"));
+        let seen = Seen {
+            reported: true,
+            signal: Some(SIGKILL),
+            ..Seen::default()
+        };
+        (ends, seen)
     }
 
     fn removed(case: Scratch, world: World) {
@@ -437,5 +499,84 @@ mod tests {
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
         assert!(judged.violations().is_empty(), "no end check: {judged:?}");
         removed(case, world);
+    }
+
+    #[test]
+    fn the_successor_reads_lease_held_at_the_expiry_and_takes_the_lease_one_millisecond_past_it() {
+        let (ends, observed) = killed();
+        let mut stage = held("drill-edges", ends);
+        assert!(!stage.confirmed, "the holder stored no outcome");
+        let edges = Schedule {
+            held_ms: LEASE_TERM_MS,
+            past_ms: 1,
+        };
+        let (facts, seen) = recovered(&mut stage, &edges, observed);
+        let expiry = stage.cut.at.as_millis() + LEASE_TERM_MS;
+        assert!(seen.lease_held, "LeaseHeld at the expiry: {seen:?}");
+        let readings = [expiry, expiry + 1].map(|at| Some(Timestamp::from_millis(at)));
+        assert_eq!([seen.probed_at, seen.taken_at], readings);
+        assert_eq!(facts, Facts::default(), "{seen:?}");
+        let killed = seen.killed.as_ref().expect("the holder's operation").id;
+        assert_eq!(seen.successor, [Call::Lookup(killed)]);
+        let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
+        assert_eq!(judged.verdict(), Verdict::Pass, "{judged:?}");
+        removed(stage.case, stage.world);
+    }
+
+    /// One millisecond past the holder's expiry the early claim is granted, as it is for a rival that the
+    /// kernel lets in while the lease is live.
+    #[test]
+    fn a_successor_whose_early_claim_is_granted_reads_fail_and_takes_no_later_step() {
+        let (ends, observed) = killed();
+        let mut stage = held("drill-early-grant", ends);
+        let late = Schedule {
+            held_ms: LEASE_TERM_MS + 1,
+            past_ms: 1,
+        };
+        let (facts, seen) = recovered(&mut stage, &late, observed);
+        assert!(!seen.lease_held, "the early claim was granted: {seen:?}");
+        let expiry = stage.cut.at.as_millis() + LEASE_TERM_MS;
+        assert_eq!(seen.probed_at, Some(Timestamp::from_millis(expiry + 1)));
+        assert_eq!(
+            (seen.taken_at, seen.confirmed),
+            (None, None),
+            "no later step"
+        );
+        assert!(stage.world.hook.calls().is_empty(), "no destination call");
+        let missed = Facts {
+            missed: true,
+            ..Facts::default()
+        };
+        assert_eq!(facts, missed, "{seen:?}");
+        let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
+        assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        removed(stage.case, stage.world);
+    }
+
+    #[test]
+    fn a_second_send_of_the_killed_write_reads_fail_by_the_call_log_alone() {
+        let (ends, observed) = killed();
+        let mut stage = held("drill-second-send", ends);
+        let after = stage.world.snapshot().expect("a snapshot");
+        let operation = after.operations().next().expect("the holder's operation");
+        let again = stage.world.hook.deliver(operation, KILLED.as_bytes());
+        assert_eq!(again, Ok(Receipt::new("line-1").unwrap()), "the held line");
+        let schedule = Schedule::draw(&InMemoryEntropy::new(SEED));
+        let (facts, seen) = recovered(&mut stage, &schedule, observed);
+        let missed = Facts {
+            missed: true,
+            ..Facts::default()
+        };
+        assert_eq!(facts, missed, "{seen:?}");
+        let Some(Call::Deliver(lost)) = seen.lost.first().copied() else {
+            panic!("the lost write's first call: {seen:?}");
+        };
+        assert_eq!(seen.sent, [operation.id, operation.id, lost], "two sends");
+        assert_eq!(seen.written, [operation.id, lost], "one line of each");
+        assert_eq!(seen.successor, [Call::Lookup(operation.id)]);
+        let judged = stage.judge.judged(Drill::KillAfterAccept, facts);
+        assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert!(judged.violations().is_empty(), "no clause: {judged:?}");
+        removed(stage.case, stage.world);
     }
 }

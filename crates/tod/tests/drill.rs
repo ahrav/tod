@@ -12,10 +12,12 @@ use tod::cli::{DRILL_USAGE, HOLDER, LOAD_USAGE, USAGE};
 use tod::drill::verdict::{Facts, Judge, Judged, Verdict, line, verdict};
 use tod::drill::world::World;
 use tod::drill::{self, Drill, Recovery, cancel_wait, kill, stop_intake};
-use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::entropy::{Entropy, InMemoryEntropy};
 use tod_core::ports::record_store::{Record, Versioned};
 use tod_core::predicates::{Snapshot, SourceLog};
-use tod_core::records::{Alert, DeliveryKey, Key, OperationState, Position, Timestamp, WaitState};
+use tod_core::records::{
+    Alert, DeliveryKey, Key, OperationState, Position, Timestamp, WaitState, WorkerId,
+};
 use tod_core::verbs::{HealthState, IntakeHealth, LEASE_TERM_MS};
 use tod_destination_file::Call;
 use tod_kernel::KernelError;
@@ -360,6 +362,18 @@ mod dr_2_verdict_is_total {
             let last = played.judge.last().expect("a snapshot");
             let states: Vec<OperationState> = last.operations().map(|held| held.state).collect();
             assert_eq!(states, [OperationState::Dispatched], "seed {seed}");
+            let start = drill::world::START;
+            let holder = WorkerId::mint(start, InMemoryEntropy::new(seed).next_u128());
+            let expiry = Timestamp::from_millis(start.as_millis() + LEASE_TERM_MS);
+            let leases: Vec<_> = last
+                .tasks()
+                .map(|task| (task.lease_holder, task.lease_expires_at))
+                .collect();
+            assert_eq!(
+                leases,
+                [(holder, Some(expiry))],
+                "seed {seed}: the holder's id from the run's seed, its lease from the given reading"
+            );
         }
         case.finish();
     }
@@ -950,6 +964,112 @@ mod dr_7_kill_after_accept_one_write {
         case.finish();
     }
 
+    /// Each planted program ends by itself, so the drill's read ends at the program's line or at the end of its
+    /// output.
+    #[test]
+    fn a_holder_that_starts_and_prints_another_line_or_none_reads_unreported_and_invalid() {
+        let case = Case::new("drill-kill-silent");
+        let rows = [
+            ("", false),
+            ("printf accepted", false),
+            ("echo accepted.", false),
+            ("echo Accepted", false),
+            ("echo accepted", true),
+        ];
+        for (n, (words, reported)) in rows.into_iter().enumerate() {
+            let program = case.root().join(format!("holder-{n}"));
+            fs::write(&program, format!("#!/bin/sh\n{words}\n")).expect("a planted holder");
+            fs::set_permissions(&program, Permissions::from_mode(0o700)).expect("the mode is set");
+            let played = drill::world::play(
+                Drill::KillAfterAccept,
+                0,
+                case.root(),
+                Recovery::Played,
+                &program,
+            );
+            let played = played.expect("the world builds");
+            assert_eq!(played.seen.reported, reported, "{words:?}");
+            assert!(played.facts.unseen, "{words:?}");
+            assert_eq!(played.seen.killed, None, "{words:?}: no operation");
+            assert!(played.seen.successor.is_empty(), "{words:?}");
+            let judged = played.judge.judged(Drill::KillAfterAccept, played.facts);
+            assert_eq!(judged.verdict(), Verdict::Invalid, "{words:?}: {judged:?}");
+            assert!(played.world.remove(), "the run's names are removed");
+            fs::remove_file(&program).expect("the planted holder is removed");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn the_script_misses_where_one_answer_behind_the_kill_differs_from_the_expected_one() {
+        use OperationState::{Confirmed, Dispatched, Failed, Unknown};
+        let case = Case::new("drill-kill-missed");
+        let (played, judged) = played(Drill::KillAfterAccept, 2, case.root(), Recovery::Played);
+        assert_eq!(judged.verdict(), Verdict::Pass, "{judged:?}");
+        let seen = played.seen.clone();
+        let killed = seen.killed.as_ref().expect("the holder's operation").id;
+        let Some(Call::Deliver(lost)) = seen.lost.first().copied() else {
+            panic!("the lost write's first call: {seen:?}");
+        };
+        assert!(!kill::missed(&seen, killed, lost), "the drill's own run");
+        let answers = (seen.confirmed, seen.first, seen.reconciled);
+        assert_eq!(answers, (Some(Confirmed), Some(Unknown), Some(Confirmed)));
+        assert_eq!(seen.resend, [], "the second dispatch called nothing");
+        assert_eq!(
+            (&seen.written, &seen.sent),
+            (&vec![killed, lost], &vec![killed, lost])
+        );
+        let with = |change: &dyn Fn(&mut kill::Seen)| {
+            let mut one = seen.clone();
+            change(&mut one);
+            one
+        };
+        let (deliver, synced, lookup) =
+            (Call::Deliver(lost), Call::Synced(lost), Call::Lookup(lost));
+        let unavailable = Err(KernelError::Unavailable);
+        let rows = [
+            with(&|one| one.confirmed = None),
+            with(&|one| one.confirmed = Some(Dispatched)),
+            with(&|one| one.confirmed = Some(Unknown)),
+            with(&|one| one.confirmed = Some(Failed)),
+            with(&|one| one.successor = vec![]),
+            with(&|one| one.successor.push(Call::Deliver(killed))),
+            with(&|one| one.successor = vec![lookup]),
+            with(&|one| one.first = None),
+            with(&|one| one.first = Some(Confirmed)),
+            with(&|one| one.first = Some(Dispatched)),
+            with(&|one| one.first = Some(Failed)),
+            with(&|one| one.retried = None),
+            with(&|one| one.retried = Some(Ok(Unknown))),
+            with(&|one| one.retried = Some(Ok(Confirmed))),
+            with(&|one| one.retried = Some(unavailable.clone())),
+            with(&|one| one.resend = vec![lookup]),
+            with(&|one| one.resend = vec![deliver]),
+            with(&|one| one.reconciled = None),
+            with(&|one| one.reconciled = Some(Unknown)),
+            with(&|one| one.reconciled = Some(Dispatched)),
+            with(&|one| one.lost = vec![deliver, synced]),
+            with(&|one| one.lost.push(lookup)),
+            with(&|one| one.lost = vec![deliver, synced, deliver]),
+            with(&|one| one.lost = vec![deliver, lookup, synced]),
+            with(&|one| one.lost = vec![Call::Deliver(killed), Call::Synced(killed), lookup]),
+            with(&|one| one.written = vec![killed]),
+            with(&|one| one.written = vec![lost, killed]),
+            with(&|one| one.written.push(lost)),
+            with(&|one| one.sent = vec![killed]),
+            with(&|one| one.sent = vec![lost, killed]),
+            with(&|one| one.sent.insert(0, killed)),
+            with(&|one| one.sent.push(lost)),
+        ];
+        for (n, row) in rows.iter().enumerate() {
+            assert_ne!(row, &seen, "row {n} changes the reading");
+            assert!(kill::missed(row, killed, lost), "row {n}: {row:?}");
+        }
+        assert!(kill::missed(&seen, lost, killed), "the two ids exchanged");
+        assert!(played.world.remove(), "the run's names are removed");
+        case.finish();
+    }
+
     #[test]
     fn the_fault_is_seen_only_for_a_reported_write_ended_by_signal_9_and_held_unanswered() {
         let case = Case::new("drill-kill-unseen");
@@ -1152,18 +1272,37 @@ mod dr_1_the_hidden_word {
         }
     }
 
+    /// The drill's module alone names the hooked form, and the service names no item of the drill's module, so
+    /// a second name for the hooked form in this crate stands where one of the two searches reads it.
     #[test]
     fn no_file_of_the_service_names_the_hooked_form() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut files = vec![src.join("serve.rs")];
-        support::files_under(&src.join("serve"), &mut files);
-        assert!(files.len() > 5, "{files:?}");
-        for file in files {
-            let kind = fs::symlink_metadata(&file).expect("the name reads");
+        let mut service = vec![src.join("serve.rs")];
+        support::files_under(&src.join("serve"), &mut service);
+        assert!(service.len() > 5, "{service:?}");
+        let mut files = Vec::new();
+        support::files_under(&src, &mut files);
+        assert!(files.len() > service.len() + 5, "{files:?}");
+        let (mut named, mut read) = (Vec::new(), 0);
+        for file in &files {
+            let kind = fs::symlink_metadata(file).expect("the name reads");
             assert!(kind.is_file(), "{}", file.display());
-            let text = fs::read_to_string(&file).expect("a source file");
-            assert!(!text.contains("Hooked"), "{}", file.display());
+            let text = fs::read_to_string(file).expect("a source file");
+            if text.contains("Hooked") {
+                named.push(file.strip_prefix(&src).expect("a file of src"));
+            }
+            if service.contains(file) {
+                assert!(!text.contains("Hooked"), "{}", file.display());
+                assert!(!text.contains("drill::"), "{}", file.display());
+                read += 1;
+            }
         }
+        assert_eq!(read, service.len(), "each file of the service was read");
+        named.sort();
+        assert_eq!(
+            named,
+            [Path::new("drill/kill.rs"), Path::new("drill/world.rs")]
+        );
         let world = fs::read_to_string(src.join("drill/world.rs")).expect("a source file");
         assert!(
             world.contains("HookedDestination"),
