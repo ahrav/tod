@@ -126,7 +126,7 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
-    _share: Option<Share>,
+    share: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
 }
@@ -189,8 +189,7 @@ impl Drop for Share {
         };
         list[at].shares -= 1;
         if list[at].shares == 0 {
-            let removed = list.swap_remove(at);
-            drop(removed);
+            list.swap_remove(at);
         }
     }
 }
@@ -366,7 +365,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
-            _share: None,
+            share: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -579,7 +578,7 @@ impl IntakeSpool {
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
-            _share: Share::take(path),
+            share: Share::take(path),
             db: connection,
             live,
         };
@@ -625,7 +624,13 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            empty_log(&mut connection.db, path, owed, sync)?;
+            empty_log(
+                &mut connection.db,
+                connection.share.as_ref(),
+                path,
+                owed,
+                sync,
+            )?;
             if share {
                 let started = std::time::Instant::now();
                 until(|| started.elapsed(), || live.try_lock_shared())?;
@@ -1163,6 +1168,7 @@ fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
 
 fn empty_log(
     connection: &mut Connection,
+    share: Option<&Share>,
     path: &Path,
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1190,7 +1196,7 @@ fn empty_log(
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        rewrite(connection, path, &log, sync)?;
+        rewrite(connection, share, path, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1210,6 +1216,7 @@ fn empty_log(
 
 fn rewrite(
     connection: &Connection,
+    share: Option<&Share>,
     path: &Path,
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1231,7 +1238,9 @@ fn rewrite(
         return Err(OpenError::Failed { step: EMPTY, code });
     }
     let written = (|| {
-        let index = indexed(path).ok_or_else(refused)?;
+        let index = share
+            .and_then(|share| indexed(share, path))
+            .ok_or_else(refused)?;
         let word = |at: usize| {
             u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
         };
@@ -1243,8 +1252,9 @@ fn rewrite(
             return Ok(());
         }
         let end = 32 + frames * frame;
-        let length = log.metadata().map_err(OpenError::io(LOG_SYNC))?.len();
-        if u64::from(word(96)) > frames || length < end {
+        if u64::from(word(96)) > frames
+            || log.metadata().map_err(OpenError::io(LOG_SYNC))?.len() < end
+        {
             return Err(refused());
         }
         let mut header = [0; 32];
@@ -1258,13 +1268,14 @@ fn rewrite(
         let big = header[3] & 1 == 1;
         let mut sum = checksum((0, 0), &header[..24], big);
         let most = frame * ((1 << 20) / frame).max(1);
-        let mut piece = vec![0; usize::try_from(most.min(end - 32)).unwrap_or(usize::MAX)];
+        let size = |left: u64| usize::try_from(most.min(left)).unwrap_or(usize::MAX);
+        let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
         let mut at = 32;
         while at < end {
-            let piece = &mut piece[..usize::try_from(most.min(end - at)).unwrap_or(usize::MAX)];
+            let piece = &mut piece[..size(end - at)];
             log.read_exact_at(piece, at)
                 .map_err(OpenError::io(LOG_SYNC))?;
-            for one in piece.chunks(usize::try_from(frame).unwrap_or(usize::MAX)) {
+            for one in piece.chunks(each) {
                 sum = checksum(checksum(sum, &one[..8], big), &one[24..], big);
             }
             log.write_all_at(piece, at)
@@ -1297,9 +1308,9 @@ fn checksum((mut first, mut second): (u32, u32), bytes: &[u8], big: bool) -> (u3
     (first, second)
 }
 
-fn indexed(path: &Path) -> Option<[u8; 100]> {
+fn indexed(share: &Share, path: &Path) -> Option<[u8; 100]> {
     use std::os::unix::fs::FileExt;
-    let key = identity(&fs::symlink_metadata(path).ok()?);
+    let key = share.0;
     let name = sidecar(path, "-shm");
     let named = fs::symlink_metadata(&name)
         .ok()
