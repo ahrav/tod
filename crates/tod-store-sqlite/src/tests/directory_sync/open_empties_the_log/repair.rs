@@ -69,7 +69,7 @@ fn entered(dir: &Path) -> (Result<SqliteStore, OpenError>, Option<(u64, u32)>) {
     (opened, seen.get())
 }
 
-fn reader(dir: &Path) -> Connection {
+fn reader(dir: &Path, rows: i64) -> Connection {
     let uri = format!("file:{}?readonly_shm=1", dir.join(FILE_NAME).display());
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_URI
@@ -78,7 +78,7 @@ fn reader(dir: &Path) -> Connection {
     let read: i64 = reader
         .query_row("SELECT count(*) FROM record", [], |row| row.get(0))
         .expect("read through the reader");
-    assert!(read > 0, "the reader reads the records");
+    assert_eq!(read, rows, "the reader reads every record");
     reader
 }
 
@@ -209,7 +209,7 @@ fn mode_and_len(path: &Path) -> (u32, u64) {
 fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_a_log_with_bytes_fails_until_it_closes()
  {
     let dir = planted("same-process-reader", 0o400);
-    let held = reader(&dir);
+    let held = reader(&dir, 2);
     set_mode(&index(&dir), 0o400);
     let before = bytes(&dir);
     let opened = SqliteStore::open(&dir, clock()).map(drop);
@@ -235,7 +235,7 @@ fn open_beside_a_reader_of_the_same_process_on_a_read_only_index_and_an_empty_lo
     let dir = closed_store("same-process-reader-empty-log");
     File::create_new(index(&dir)).expect("make an empty index");
     set_mode(&index(&dir), 0o400);
-    let held = reader(&dir);
+    let held = reader(&dir, 1);
     assert_eq!(mode_and_len(&log(&dir)).1, 0, "the reader's log is empty");
     set_mode(&index(&dir), 0o400);
     let store = SqliteStore::open(&dir, clock()).expect("open beside the reader");
@@ -274,7 +274,7 @@ fn open_beside_a_main_file_at_0700_repairs_an_empty_index_and_the_engine_sets_th
 #[test]
 fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
     let dir = planted("adopted-masked-index", 0o400);
-    let binds = OpenOptions::new().write(true).open(index(&dir)).is_err();
+    let binds = mode_binds(&index(&dir));
     let before = bytes(&dir);
     let (at, seen) = (index(&dir), Cell::new(None));
     let adopted = SqliteStore::adopt(
@@ -293,16 +293,48 @@ fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
         Some((0o400, 0)),
         "the index when the directory's handle opens"
     );
+    left_to_the_engine(&dir, binds, answer, &before, "adopt");
+    remove(&dir);
+
+    let dir = planted("adopted-masked-index", 0o400);
+    let (binds, before) = (mode_binds(&index(&dir)), bytes(&dir));
+    let answer = SqliteStore::from_connection(connect(&dir), clock()).map(drop);
+    left_to_the_engine(&dir, binds, answer, &before, "from_connection");
+    remove(&dir);
+}
+
+fn mode_binds(index: &Path) -> bool {
+    match OpenOptions::new().write(true).open(index) {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => true,
+        Err(error) => panic!("a write open of the index at 0400: {error}"),
+        Ok(_) => false,
+    }
+}
+
+fn left_to_the_engine(
+    dir: &Path,
+    binds: bool,
+    answer: Result<(), OpenError>,
+    before: &(Vec<u8>, Vec<u8>),
+    row: &str,
+) {
+    let after = bytes(dir);
     if binds {
         let refused = OpenError::Failed {
             step: "empty the store's log",
             class: ErrorClass::Other,
             code: 8,
         };
-        assert_eq!(answer, Err(refused), "beside a log with bytes");
-        assert_eq!(bytes(&dir), before, "the log keeps its bytes");
+        assert_eq!(answer, Err(refused), "{row}: beside a log with bytes");
+        assert_eq!(&after, before, "{row}: the log keeps its bytes");
+        return;
     }
-    remove(&dir);
+    println!("{row}: write access passed over the index's mode 0400");
+    assert_eq!(answer, Ok(()), "{row}: the engine writes the index");
+    assert!(after.1.is_empty(), "{row}: the adoption emptied the log");
+    let store = SqliteStore::open(dir, clock()).expect("open behind the adoption");
+    let read = holds(&store, 1) && holds(&store, 2);
+    assert!(read, "{row}: the store file holds every record");
 }
 
 #[test]
