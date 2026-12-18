@@ -10427,6 +10427,8 @@ fn open_refuses_an_index_that_is_no_regular_file() {
         assert_eq!(IntakeSpool::open(&dir).map(drop), refused, "{row}");
         assert_eq!(entry(), before, "{row}: the entry stands with its mode");
         assert_eq!(files(&dir).1, log, "{row}: the log keeps its bytes");
+        assert_eq!(super::owner_only(&index), Ok(()), "{row}: the repair");
+        assert_eq!(entry(), before, "{row}: the repair leaves the entry");
         drop(ends);
         if before.0.is_dir() {
             std::fs::remove_dir(&index).expect("remove the directory");
@@ -10479,7 +10481,7 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
     for (change, expected) in [
         (Change::Same, Some((true, 1, 0, 0o600))),
         (Change::Another, Some((false, 1, 0, 0o400))),
-        (Change::Bytes, Some((true, 1, 5, 0o400))),
+        (Change::Bytes, Some((true, 1, 1, 0o400))),
         (Change::Link, Some((true, 2, 0, 0o400))),
         (Change::Vanish, None),
     ] {
@@ -10494,7 +10496,7 @@ fn the_repair_s_second_read_sets_the_mode_of_the_same_empty_file_alone() {
                 set_mode(&aside, 0o400);
                 std::fs::rename(&aside, &at).expect("replace the index");
             }),
-            Change::Bytes => Box::new(move || made.write_all(b"index").expect("give it bytes")),
+            Change::Bytes => Box::new(move || made.write_all(b"i").expect("give it one byte")),
             Change::Link => Box::new(move || std::fs::hard_link(&at, &link).expect("link")),
             Change::Vanish => Box::new(move || std::fs::remove_file(&at).expect("remove")),
         };
@@ -10585,36 +10587,164 @@ fn a_first_open_whose_repair_read_fails_answers_the_failure_and_keeps_the_index_
 
 #[test]
 fn a_first_open_sets_the_index_s_mode_ahead_of_the_kept_connection() {
-    let mut case = case("index-ahead-of-kept");
-    let (dir, _) = two_commits(&mut case, true);
-    let pin = File::open(index_of(&dir)).expect("hold the index's file");
-    emptied(&dir, 0o400);
-    let planted = observed(&index_of(&dir)).expect("the planted index");
+    for bits in [0o400, 0o700] {
+        let mut case = case("index-ahead-of-kept");
+        let (dir, _) = two_commits(&mut case, true);
+        let pin = File::open(index_of(&dir)).expect("hold the index's file");
+        emptied(&dir, bits);
+        let planted = observed(&index_of(&dir)).expect("the planted index");
+        settled(&dir);
+        let index = index_of(&dir);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let entered = IntakeSpool::enter(
+            &dir,
+            |at: &Path| {
+                seen.borrow_mut().push(observed(&index));
+                connect(at)
+            },
+            |at: &Path| File::open(at),
+            &File::sync_all,
+        );
+        let handle = entered.expect("open beside the masked index");
+        assert_eq!(
+            account(&handle),
+            second_commit(true),
+            "{bits:03o}: every delivery reads"
+        );
+        drop(handle);
+        drop(pin);
+        assert_eq!(
+            seen.into_inner(),
+            [Some((planted.0, 1, 0, 0o600))],
+            "{bits:03o}: the kept connection opens beside the same index empty at 0600"
+        );
+        case.remove();
+    }
+}
+
+#[test]
+fn a_first_open_leaves_an_empty_log_at_a_masked_mode_to_the_engine() {
+    let mut case = case("masked-log");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    File::create_new(&log).expect("make an empty log");
+    set_mode(&log, 0o400);
+    let planted = observed(&log).expect("the planted log");
     settled(&dir);
-    let index = index_of(&dir);
     let seen = std::cell::RefCell::new(Vec::new());
     let entered = IntakeSpool::enter(
         &dir,
         |at: &Path| {
-            seen.borrow_mut().push(observed(&index));
+            seen.borrow_mut().push(observed(&log));
             connect(at)
         },
         |at: &Path| File::open(at),
         &File::sync_all,
     );
-    let handle = entered.expect("open beside the masked index");
-    assert_eq!(
-        account(&handle),
-        second_commit(true),
-        "every delivery reads"
-    );
-    drop(handle);
-    drop(pin);
+    drop(entered.expect("open beside an empty log at 0400"));
     assert_eq!(
         seen.into_inner(),
-        [Some((planted.0, 1, 0, 0o600))],
-        "the kept connection opens beside the same index empty at 0600"
+        [Some(planted)],
+        "the kept connection opens beside the same log empty at 0400"
     );
+    case.remove();
+}
+
+#[test]
+fn an_open_whose_check_fails_under_the_shared_lock_leaves_an_empty_index_at_its_mode() {
+    let mut case = case("index-behind-a-failed-check");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let edit = other(&dir, Duration::ZERO);
+    edit.execute("UPDATE base SET position = 1", [])
+        .expect("store a base below the first");
+    drop(edit);
+    let pin = File::create_new(index_of(&dir)).expect("make an empty index");
+    set_index_mode(&dir, 0o400);
+    let planted = observed(&index_of(&dir)).expect("the planted index");
+    settled(&dir);
+    let held = File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the directory's lock shared");
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        connect,
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        std::time::Instant::now,
+        |_, _| false,
+    );
+    let failed = OpenError::Failed {
+        step: super::CHECK,
+        code: 0,
+    };
+    assert_eq!(
+        refused.map(drop),
+        Err(failed),
+        "the check's answer under the shared lock"
+    );
+    assert_eq!(
+        observed(&index_of(&dir)),
+        Some(planted),
+        "the same index stays empty at 0400"
+    );
+    drop(held);
+    drop(pin);
+    case.remove();
+}
+
+#[test]
+fn an_open_whose_check_answers_busy_under_the_shared_lock_leaves_an_empty_index_at_its_mode() {
+    let mut case = case("index-behind-a-busy-check");
+    let (dir, _) = two_commits(&mut case, true);
+    let pin = File::open(index_of(&dir)).expect("hold the index's file");
+    emptied(&dir, 0o400);
+    let planted = observed(&index_of(&dir)).expect("the planted index");
+    settled(&dir);
+    let holder = other(&dir, Duration::ZERO);
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE")
+        .expect("hold the file's lock beside no index");
+    assert_eq!(
+        observed(&index_of(&dir)),
+        Some(planted),
+        "the holder leaves the index"
+    );
+    let held = File::open(&dir).expect("open the spool directory");
+    held.lock_shared()
+        .expect("hold the directory's lock shared");
+    let refused = IntakeSpool::enter_then(
+        &dir,
+        |at: &Path| {
+            let connection = connect(at)?;
+            connection
+                .busy_timeout(Duration::ZERO)
+                .expect("wait for no lock");
+            Ok(connection)
+        },
+        |at: &Path| File::open(at),
+        &File::sync_all,
+        std::time::Instant::now,
+        |_, _| false,
+    );
+    let busy = OpenError::Failed {
+        step: super::CHECK,
+        code: rusqlite::ffi::SQLITE_BUSY,
+    };
+    assert_eq!(
+        refused.map(drop),
+        Err(busy),
+        "the join's answer beside the holder"
+    );
+    assert_eq!(
+        observed(&index_of(&dir)),
+        Some(planted),
+        "the same index stays empty at 0400"
+    );
+    drop(held);
+    drop(holder);
+    drop(pin);
     case.remove();
 }
 

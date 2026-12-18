@@ -93,7 +93,11 @@ the landed helper `settled`, until no lock of the fixture's handle stands on the
 another case forks can hold that lock for a moment after the handle's close. The case beside no log or an empty log
 stands on a spool that `create` made and closed, with a new empty index; the case of a refused check stands on
 `hot_foreign`, a log whose frame holds another application id; and the second read's cases call the repair's
-function directly on an empty file, through the unit tests' metadata seam.
+function directly on an empty file, through the unit tests' metadata seam. Two of the probe step's three cases stand
+on a spool that `create` made and closed: one beside a new empty log at 0400, read when the kept connection opens,
+and one beside a new empty index and a stored base below the first, whose check fails under a shared lock. The third
+stands on `two_commits` beside a connection that holds the file's lock in the engine's exclusive locking mode, so the
+check answers busy under a shared lock.
 
 One landed case is edited, since it pinned the clause that this entry replaces.
 `sound_passes_an_index_of_another_kind_with_two_names` in `src/tests.rs` asserted that the entries' read passes a

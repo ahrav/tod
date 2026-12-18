@@ -110,7 +110,9 @@ the index: the index that the writer left, emptied and set to a mode. Their modu
 `src/tests/directory_sync/open_empties_the_log/repair.rs`, a child of the fixture's module. The cases beside no log
 or an empty log, and the case beside a reader of the same process and an empty log, stand on `closed_store`, a store
 closed cleanly with no log, with a new empty index; the second read's case calls the repair's function directly with
-a first read of its own.
+a first read of its own. The probe step's rows and its one case stand on the same fixtures: an empty index at 0700,
+an index of one byte at 0700, a directory at the index's name at the second read, and `from_connection` beside an
+empty index at 0400, read when the directory's handle opens.
 
 One landed case is edited, since it asserts the answer that this entry changes.
 `open_refuses_an_engine_file_without_the_owners_write_bit` in `tests/store_file.rs` planted an empty log at 0400, an

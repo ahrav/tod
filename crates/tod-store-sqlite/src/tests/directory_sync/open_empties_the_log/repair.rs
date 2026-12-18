@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use tod_core::ports::record_store::RecordStore;
 
-use super::super::super::{clock, remove};
+use super::super::super::{clock, connect, layout, remove};
 use super::{bytes, closed_store, holds, log, logged_store, plant, put};
 use crate::{ErrorClass, FILE_NAME, OpenError, SqliteStore, owner_only};
 
@@ -84,7 +84,7 @@ fn reader(dir: &Path) -> Connection {
 
 #[test]
 fn open_sets_0600_on_an_empty_index_at_a_masked_mode_and_every_record_reads() {
-    for bits in [0o400, 0o200, 0o000] {
+    for bits in [0o400, 0o200, 0o000, 0o700] {
         let dir = planted("masked-index", 0o600);
         let pin = File::open(index(&dir)).expect("hold the index's file");
         set_mode(&index(&dir), bits);
@@ -234,6 +234,39 @@ fn open_beside_a_main_file_at_0700_repairs_an_empty_index_and_the_engine_sets_th
 }
 
 #[test]
+fn from_connection_leaves_an_empty_index_at_a_masked_mode_to_the_engine() {
+    let dir = planted("adopted-masked-index", 0o400);
+    let binds = OpenOptions::new().write(true).open(index(&dir)).is_err();
+    let before = bytes(&dir);
+    let (at, seen) = (index(&dir), Cell::new(None));
+    let adopted = SqliteStore::adopt(
+        connect(&dir),
+        clock(),
+        layout::STEPS,
+        &|path: &Path| {
+            seen.set(Some(mode_and_len(&at)));
+            File::open(path)
+        },
+        &File::sync_all,
+    );
+    assert_eq!(
+        seen.get(),
+        Some((0o400, 0)),
+        "the index when the directory's handle opens"
+    );
+    if binds {
+        let refused = OpenError::Failed {
+            step: "empty the store's log",
+            class: ErrorClass::Other,
+            code: 8,
+        };
+        assert_eq!(adopted.map(drop), Err(refused), "beside a log with bytes");
+        assert_eq!(bytes(&dir), before, "the log keeps its bytes");
+    }
+    remove(&dir);
+}
+
+#[test]
 fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_index() {
     let dir = logged_store("index-with-bytes");
     let at = index(&dir);
@@ -264,6 +297,27 @@ fn open_keeps_the_landed_answers_for_an_index_with_bytes_and_a_linked_empty_inde
         (file_of(&after), mode(&at)),
         (file_of(&found), 0o700),
         "an index with bytes at 0700 keeps its file and its mode"
+    );
+    drop(store);
+    remove(&dir);
+
+    let dir = logged_store("index-of-one-byte");
+    let at = index(&dir);
+    let cut = OpenOptions::new().write(true).open(&at);
+    cut.and_then(|file| file.set_len(1))
+        .expect("cut the writer's index to one byte");
+    set_mode(&at, 0o700);
+    let found = fs::symlink_metadata(&at).expect("read the index of one byte");
+    let store = SqliteStore::open(&dir, clock()).expect("open beside an index of one byte at 0700");
+    assert!(
+        holds(&store, 1) && holds(&store, 2),
+        "an index of one byte at 0700: every record reads"
+    );
+    let after = fs::symlink_metadata(&at).expect("read the index behind the open");
+    assert_eq!(
+        (file_of(&after), mode(&at)),
+        (file_of(&found), 0o700),
+        "an index of one byte at 0700 keeps its file and its mode"
     );
     drop(store);
     remove(&dir);
@@ -327,14 +381,18 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     let mut grown = File::create_new(&at).expect("make an empty index");
     set_mode(&at, 0o400);
     let found = fs::symlink_metadata(&at).expect("the first read");
-    grown.write_all(b"index").expect("give the index bytes");
+    grown.write_all(b"i").expect("give the index one byte");
     drop(grown);
-    for (bits, answer) in [(0o600, Ok(())), (0o400, Err(REFUSED))] {
+    for (bits, answer) in [
+        (0o600, Ok(())),
+        (0o400, Err(REFUSED)),
+        (0o700, Err(REFUSED)),
+    ] {
         set_mode(&at, bits);
         assert_eq!(owner_only(&at, &found), answer, "bytes at {bits:03o}");
         assert_eq!(mode(&at), bits, "bytes at {bits:03o}: the mode stays");
         let held = fs::read(&at).expect("read the index");
-        assert_eq!(held, b"index", "bytes at {bits:03o}: the bytes stay");
+        assert_eq!(held, b"i", "bytes at {bits:03o}: the byte stays");
     }
 
     let other = dir.with_file_name("other");
@@ -371,5 +429,18 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
         );
         assert_eq!(mode(&at), bits, "the linked index keeps its mode");
     }
+
+    fs::remove_file(&at).expect("remove the last row's index");
+    File::create_new(&at).expect("make an empty index");
+    set_mode(&at, 0o400);
+    let found = fs::symlink_metadata(&at).expect("the first read");
+    fs::remove_file(&at).expect("remove the index");
+    fs::create_dir(&at).expect("make a directory at the index's name");
+    assert_eq!(
+        owner_only(&at, &found),
+        Err(OpenError::NotRegularFile),
+        "a directory at the name"
+    );
+    fs::remove_dir(&at).expect("remove the directory");
     remove(&dir);
 }
