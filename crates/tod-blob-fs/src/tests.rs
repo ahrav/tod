@@ -7356,6 +7356,13 @@ mod first_use {
                 (65_536, 15),
             ] {
                 assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
+                let entry = crate::Compartment {
+                    connection: Connection::open_in_memory().expect("open a connection"),
+                    synced: false,
+                    page,
+                    close: None,
+                };
+                assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
                 assert!(
                     32 + count * (page + 24) > THRESHOLD * SMALLEST_FRAME,
                     "a log of {count} frames of {page} bytes is longer than the byte gate"
