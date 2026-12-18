@@ -828,6 +828,24 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(support::status(&case.layout()), support::healthy());
             case.finish();
         }
+        for count in [1, 7] {
+            let case = Case::new("serve-setup-leftovers-home");
+            let before = leftovers(&case, count);
+            support::private_dirs(case.layout().client());
+            std::fs::write(case.layout().health_new(), "a stale line\n")
+                .expect("a stale temporary file");
+            assert_eq!(start(&case), 0, "{count} leftovers beside a standing home");
+            let after = support::listing(case.layout().tod());
+            let kept: Vec<_> = after
+                .iter()
+                .filter(|(name, _)| name.starts_with("setup-cut-"))
+                .cloned()
+                .collect();
+            assert_eq!(kept, before, "each leftover keeps its inode");
+            assert_eq!(after.len(), count + 3, "{after:?}");
+            assert_eq!(support::status(&case.layout()), support::healthy());
+            case.finish();
+        }
     }
 
     #[test]
@@ -846,6 +864,31 @@ mod sv_05_setup_acts_by_what_it_finds {
             .expect("the health file");
         let mut rest = after.clone();
         rest.remove(health);
+        assert_eq!(rest, before, "no data and no new leftover");
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+
+        let case = Case::new("serve-setup-eight-home");
+        let before = leftovers(&case, 8);
+        support::private_dirs(case.layout().client());
+        let (stops, written) = support::written();
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
+        let after = support::listing(case.layout().tod());
+        let health = after
+            .iter()
+            .position(|(name, _)| name == HEALTH)
+            .expect("the health file");
+        let mut rest = after.clone();
+        rest.remove(health);
+        let client = rest.iter().position(|(name, _)| name == "client");
+        rest.remove(client.expect("the client's home"));
         assert_eq!(rest, before, "no data and no new leftover");
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
@@ -3454,6 +3497,39 @@ mod sv_27_the_start_line_follows_the_settled_start {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("UTF-8");
         check_ready(&out);
+        let marks: Vec<String> = out
+            .lines()
+            .filter_map(|line| match line.split_once('@') {
+                Some((_, mark)) => Some(format!("@{mark}")),
+                None => line.contains(tod::serve::STARTED).then(|| {
+                    let address = support::started(line).map(|address| address.to_string());
+                    let whole = format!("{} {}", tod::serve::STARTED, address.unwrap_or_default());
+                    if line == whole {
+                        tod::serve::STARTED.to_owned()
+                    } else {
+                        line.to_owned()
+                    }
+                }),
+            })
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                "@written starting",
+                "@written healthy",
+                tod::serve::STARTED,
+                "@stepped healthy"
+            ],
+            "{out}"
+        );
+        let (_, behind) = out.split_once('@').expect("a first mark");
+        let address = out.lines().find_map(support::started);
+        let address = address.expect("the start line's address");
+        let whole = format!(
+            "written starting\n@written healthy\n{} {address}\n@stepped healthy\n",
+            tod::serve::STARTED
+        );
+        assert_eq!(behind, whole, "the four lines and no other: {out}");
         case.finish();
     }
 
@@ -5188,7 +5264,104 @@ mod sv_27_the_listeners_rows {
             (support::UNAVAILABLE, None),
             "the upload is written whole, and the answer ends with the listener's close alert"
         );
+
+        use std::io::{ErrorKind, Read, Write};
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+        let tls = rustls::ClientConnection::new(certified.clone(), name).expect("a client");
+        let socket = std::net::TcpStream::connect(address).expect("a connection");
+        socket
+            .set_write_timeout(Some(support::DEADLINE))
+            .expect("the case's hang guard");
+        let mut stream = rustls::StreamOwned::new(tls, socket);
+        stream.write_all(head.as_bytes()).expect("the head");
+        let written = stream.write_all(&vec![b'a'; size - 1]);
+        written
+            .and_then(|()| stream.flush())
+            .expect("the upload less its last byte");
+        let beside = support::exchange(address, &certified, &support::admitted());
+        assert_eq!(
+            beside,
+            support::UNAVAILABLE,
+            "a second request's whole exchange beside the unfinished upload"
+        );
+        stream
+            .sock
+            .set_nonblocking(true)
+            .expect("a read that waits for nothing");
+        let mut answer = Vec::new();
+        let early = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        assert_eq!(
+            (answer.as_slice(), early),
+            (&b""[..], Err(ErrorKind::WouldBlock)),
+            "no answer and no close ahead of the upload's last byte"
+        );
+        stream
+            .sock
+            .set_nonblocking(false)
+            .expect("a blocking socket");
+        stream
+            .sock
+            .set_read_timeout(Some(support::DEADLINE))
+            .expect("the case's hang guard");
+        let written = stream.write_all(b"a");
+        written
+            .and_then(|()| stream.flush())
+            .expect("the last byte");
+        let ended = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        assert_eq!(
+            (answer.as_slice(), ended.map(|_| ())),
+            (support::UNAVAILABLE, Ok(())),
+            "the placeholder's answer and the listener's close alert"
+        );
         assert!(up.running(), "the process stays up");
+        assert_eq!(up.finish().status.code(), Some(0));
+        case.finish();
+    }
+
+    fn outside_the_range_of_port_zero() -> std::net::TcpListener {
+        let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .expect("the range of ports that the system gives a bind at port 0");
+        let ends: Vec<u16> = range
+            .split_whitespace()
+            .map(|end| end.parse().expect("a port"))
+            .collect();
+        let [low, high] = ends[..] else {
+            panic!("the range's two ends: {range}");
+        };
+        let outside: Vec<u16> = (1024..=u16::MAX)
+            .filter(|port| !(low..=high).contains(port))
+            .collect();
+        assert!(!outside.is_empty(), "a port outside {low} to {high}");
+        let first = usize::try_from(std::process::id()).expect("a process id") % outside.len();
+        let free = (0..outside.len())
+            .map(|at| outside[(first + at) % outside.len()])
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok());
+        free.expect("a free port outside the range of a bind at port 0")
+    }
+
+    #[test]
+    fn an_explicit_nonzero_port_serves_at_the_requested_address() {
+        let case = Case::new("serve-explicit-port");
+        let keys = support::keys();
+        let stand_in = StandIn::serving(&keys);
+        let reserved = outside_the_range_of_port_zero();
+        let requested = reserved.local_addr().expect("the reserved address");
+        assert_ne!(requested.port(), 0);
+        let port = requested.port().to_string();
+        let words = line_with("--port", &port);
+        drop(reserved);
+        let mut up = support::Up::start(CHILD, case.root(), &words, &stand_in);
+        assert_eq!(up.address().expect("the start line"), requested);
+        let answer = support::exchange(
+            requested,
+            &support::client(&keys, true),
+            &support::admitted(),
+        );
+        assert_eq!(answer, support::UNAVAILABLE);
         assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
     }
