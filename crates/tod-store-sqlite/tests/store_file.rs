@@ -615,6 +615,8 @@ fn the_earlier_reason_wins_when_two_hold() {
 
 #[test]
 fn open_refuses_other_bits_engine_files_and_irregular_paths() {
+    use std::os::fd::AsRawFd;
+
     let parent = fresh("paths");
     let base_dir = parent.join("base");
     drop(SqliteStore::create(&base_dir, clock()).expect("create"));
@@ -674,14 +676,24 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     let log_directory = parent.join("log_directory");
     owner_store(&log_directory, &base);
     fs::create_dir(log_directory.join(format!("{FILE_NAME}-wal"))).expect("a directory at the log");
+    let index_directory = parent.join("index_directory");
+    owner_store(&index_directory, &base);
+    fs::create_dir(index_directory.join(format!("{FILE_NAME}-shm")))
+        .expect("a directory at the shared-memory file");
     let index_socket = parent.join("index_socket");
     owner_store(&index_socket, &base);
     let index = index_socket.join(format!("{FILE_NAME}-shm"));
-    let listener = std::os::unix::net::UnixListener::bind(&index).ok();
-    if listener.is_none() {
-        eprintln!("the socket path is too long to bind; the test puts a directory at the index");
-        fs::create_dir(&index).expect("a directory at the shared-memory file");
-    }
+    // Linux limits a Unix socket's pathname to 107 bytes. The bind names the index through `/proc/self/fd`
+    // and the descriptor of `held`, so the length of `index_socket` stays out of the bind's pathname.
+    let held = File::open(&index_socket).expect("hold the store directory");
+    let through = format!("/proc/self/fd/{}/{FILE_NAME}-shm", held.as_raw_fd());
+    let listener = std::os::unix::net::UnixListener::bind(through)
+        .expect("a socket at the shared-memory file");
+    assert_eq!(
+        entry(&index),
+        Entry::Other(0o140_000),
+        "a socket at the index"
+    );
     let journal_link = parent.join("journal_link");
     owner_store(&journal_link, &base);
     std::os::unix::fs::symlink(
@@ -697,6 +709,7 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
         &linked_directory,
         &linked_directory.join(""),
         &log_directory,
+        &index_directory,
         &index_socket,
         &journal_link,
     ] {
@@ -710,6 +723,8 @@ fn open_refuses_other_bits_engine_files_and_irregular_paths() {
     }
     drop(listener);
     SqliteStore::open(&base_dir, clock()).expect("the base store opens");
+    fs::remove_dir(index_directory.join(format!("{FILE_NAME}-shm")))
+        .expect("remove the empty directory at the index");
     remove(&parent);
 }
 
@@ -836,14 +851,24 @@ fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
 }
 
 #[test]
-fn open_admits_a_store_file_with_a_second_link() {
+fn open_refuses_a_store_file_with_a_second_link() {
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, ScopeId, Spend};
+
+    let at = Timestamp::from_millis(1);
+    let scope = ScopeId::mint(at, 1).expect("a scope id");
+    let expected = Record::Spend(Spend::new(scope, CompartmentId::of(scope), at));
     let mut case = scratch::Scratch::new(
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         "store-file-second-link-main",
     );
     fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
     let dir = case.store("store");
-    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    store
+        .commit(Transaction::new().put(expected.clone(), Expect::Absent))
+        .expect("commit the record");
+    drop(store);
     let file = dir.join(FILE_NAME);
     let outside = case.store("outside");
     fs::create_dir(&outside).expect("make the second name's directory");
@@ -851,7 +876,70 @@ fn open_admits_a_store_file_with_a_second_link() {
     fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
     let links = fs::metadata(&file).expect("read the store file").nlink();
     assert_eq!(links, 2, "the fixture's count of links");
-    drop(SqliteStore::open(&dir, clock()).expect("open"));
+    let before = [&dir, &outside].map(|at| identities(at));
+    assert_eq!(
+        SqliteStore::open(&dir, clock()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "a store file with a second name"
+    );
+    assert_eq!([&dir, &outside].map(|at| identities(at)), before);
+    assert_eq!(
+        OpenError::NotRegularFile.to_string(),
+        "no regular store, or the store file or an engine file is irregular or hard-linked",
+        "the refusal's text names the store file"
+    );
+    fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
+    let store = SqliteStore::open(&dir, clock()).expect("with one name the store opens");
+    assert_eq!(
+        store
+            .get(&expected.key())
+            .expect("read the record")
+            .as_ref()
+            .map(|row| row.record()),
+        Some(&expected)
+    );
+    drop(store);
+    case.remove();
+}
+
+#[test]
+fn from_connection_refuses_a_store_file_with_a_second_link_and_keeps_the_log() {
+    let mut case = scratch::Scratch::new(
+        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        "store-file-second-link-adopted",
+    );
+    fs::set_permissions(case.path(), fs::Permissions::from_mode(0o700)).expect("set 0700");
+    case.store("source");
+    let log = committed_log(case.path());
+    let main = fs::read(case.path().join("source").join(FILE_NAME)).expect("read the store");
+    let dir = case.store("store");
+    store_beside_log(&dir, &main, 0, &log);
+    let file = dir.join(FILE_NAME);
+    let outside = case.store("outside");
+    fs::create_dir(&outside).expect("make the second name's directory");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).expect("set 0700");
+    fs::hard_link(&file, outside.join(FILE_NAME)).expect("a second name");
+    let before = [&dir, &outside].map(|at| identities(at));
+    let connection = Connection::open(&file).expect("open the caller's connection");
+    assert_eq!(
+        SqliteStore::from_connection(connection, lagging()).map(drop),
+        Err(OpenError::NotRegularFile),
+        "a store file with a second name"
+    );
+    assert_eq!(
+        [&dir, &outside].map(|at| identities(at)),
+        before,
+        "both directories as found: the log keeps its bytes and no index stands"
+    );
+    fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
+    let connection = Connection::open(&file).expect("open the caller's connection");
+    let adopted = SqliteStore::from_connection(connection, lagging()).expect("the store adopts");
+    assert_eq!(
+        adopted.now().expect("a reading").as_millis(),
+        7,
+        "the frame's mark reads"
+    );
+    drop(adopted);
     case.remove();
 }
 
@@ -1269,11 +1357,15 @@ fn open_refuses_a_rollback_journal_beside_the_store_file() {
 fn open_refuses_an_engine_file_without_the_owners_write_bit() {
     let parent = fresh("protected-engine-file");
     let base = base_store(&parent);
-    for (suffix, mode) in [("-wal", 0o400), ("-shm", 0o400), ("-wal", 0o600)] {
+    for (suffix, mode, bytes) in [
+        ("-wal", 0o400, &[0][..]),
+        ("-shm", 0o400, &[]),
+        ("-wal", 0o600, &[]),
+    ] {
         let dir = parent.join(format!("{suffix}-{mode:o}"));
         owner_store(&dir, &base);
         let engine_file = dir.join(format!("{FILE_NAME}{suffix}"));
-        fs::write(&engine_file, []).expect("write an engine file");
+        fs::write(&engine_file, bytes).expect("write an engine file");
         fs::set_permissions(&engine_file, fs::Permissions::from_mode(mode)).expect("set the mode");
         if mode == 0o600 {
             SqliteStore::open(&dir, clock()).expect("an owner-writable log");

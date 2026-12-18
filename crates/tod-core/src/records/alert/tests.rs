@@ -241,6 +241,10 @@ fn the_store_s_scope_is_the_last_id_and_holds_nothing() {
     );
     assert_eq!(store.created_at, created);
     assert!(store.is_well_formed());
+    for millis in [0, 1, LAST_MILLI] {
+        let minted = ScopeId::mint(at(millis), u128::MAX).unwrap();
+        assert!(minted <= ScopeId::STORE);
+    }
 }
 
 /// The low 80 bits of the draw that `frame`, written byte by byte, hashes to: bytes 6 to 15 of the digest.
