@@ -60,7 +60,10 @@ that the service's wiring set up and that root's data directory, neither of whic
 name, size and inode of the root unchanged. The case
 `the_hidden_word_refuses_a_marked_directory_whose_stores_or_sink_stand_behind_a_link` gives it a marked directory
 whose `var` is a link to a wired root, and a marked wired root whose sink is a link to another file, and reads
-status 2 with the wired root's names, sizes and inodes and the other file's bytes unchanged.
+status 2 with the wired root's names, sizes and inodes and the other file's bytes unchanged. The case holds the
+wired root's stores open through both rows, as a drill's world holds its own: a record store that no process
+holds open has no log file, which the byte check refuses by itself, and the rows would then pass with the layout
+check taken out.
 
 With the marker in place the holder opens the stores of the drill's world under the directory alone, at
 `var/tod/data`: the record store and the blob store through `stores::open_on`, with the record store on a clock

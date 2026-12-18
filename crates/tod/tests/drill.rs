@@ -1415,13 +1415,13 @@ mod dr_7_kill_after_accept_one_write {
 mod dr_1_the_hidden_word {
     use super::*;
 
-    fn wired(case: &Case) {
+    fn wired(case: &Case) -> tod::serve::setup::Opened {
         let clock = support::StoreClock::at(drill::world::START.as_millis());
         let opened = support::service_root(case, &clock);
         tod::load::cursor(&*opened.records).expect("the service stores");
-        drop(opened);
         let health = fs::read_to_string(case.layout().health()).expect("the service health file");
         assert!(health.contains(r#""status":"starting""#), "{health}");
+        opened
     }
 
     fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -1458,7 +1458,7 @@ mod dr_1_the_hidden_word {
     #[test]
     fn the_hidden_word_given_a_directory_with_no_marker_reads_status_2_and_opens_nothing() {
         let (case, elsewhere) = (Case::new("drill-hidden"), Case::new("drill-hidden-tmp"));
-        wired(&case);
+        drop(wired(&case));
         let before = tree(case.root());
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
         let end = elsewhere.root().join("watch-end");
@@ -1574,7 +1574,7 @@ mod dr_1_the_hidden_word {
             Case::new("drill-hidden-linked"),
         );
         let elsewhere = Case::new("drill-hidden-link-tmp");
-        wired(&live);
+        let held = wired(&live);
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
         let end = elsewhere.root().join("watch-end");
         marked(linked.root());
@@ -1594,6 +1594,7 @@ mod dr_1_the_hidden_word {
         unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));
         assert_eq!(tree(live.root()), before, "the root whose sink is a link");
         assert_eq!(fs::read(&outside).expect("the outside file"), b"");
+        drop(held);
         for made in [marker, sink, outside] {
             fs::remove_file(&made).expect("the case's file is removed");
         }
