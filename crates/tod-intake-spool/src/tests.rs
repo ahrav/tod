@@ -11756,31 +11756,52 @@ fn a_first_open_sets_the_index_s_mode_ahead_of_the_kept_connection() {
 }
 
 #[test]
-fn a_first_open_leaves_an_empty_log_at_a_masked_mode_to_the_engine() {
-    let mut case = case("masked-log");
+fn a_first_open_sets_0600_on_an_empty_log_and_an_empty_index_ahead_of_the_kept_connection() {
+    let mut case = case("masked-log-and-index");
     let (dir, created) = spool(&mut case);
     drop(created);
     let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
-    File::create_new(&log).expect("make an empty log");
-    set_mode(&log, 0o400);
-    let planted = observed(&log).expect("the planted log");
+    let index = index_of(&dir);
+    let pins = [(&log, 0o400), (&index, 0o200)].map(|(name, bits)| {
+        let pin = File::create_new(name).expect("make an empty file");
+        set_mode(name, bits);
+        pin
+    });
+    let planted = [&log, &index].map(|name| observed(name).expect("a planted file"));
+    assert_eq!(
+        planted.map(|file| (file.1, file.2, file.3)),
+        [(1, 0, 0o400), (1, 0, 0o200)],
+        "an empty log at 0400 and an empty index at 0200"
+    );
     settled(&dir);
     let seen = std::cell::RefCell::new(Vec::new());
     let entered = IntakeSpool::enter(
         &dir,
         |at: &Path| {
-            seen.borrow_mut().push(observed(&log));
+            seen.borrow_mut().push([observed(&log), observed(&index)]);
             connect(at)
         },
         |at: &Path| File::open(at),
         &File::sync_all,
     );
-    drop(entered.expect("open beside an empty log at 0400"));
+    let handle = entered.expect("open beside an empty log and an empty index at masked modes");
     assert_eq!(
         seen.into_inner(),
-        [Some(planted)],
-        "the kept connection opens beside the same log empty at 0400"
+        [planted.map(|file| Some((file.0, 1, 0, 0o600)))],
+        "the kept connection opens beside the same log and the same index, each empty at 0600"
     );
+    let name = source("producer");
+    assert_eq!(handle.append(&name, &arrival("a")), Ok(at(BASE + 1)));
+    let read = handle.read(&name, Position::START, 8).expect("read");
+    assert_eq!(read.arrivals(), &[arrival("a")][..], "the delivery reads");
+    let stand = [&log, &index].map(|name| observed(name).map(|file| (file.0, file.3)));
+    assert_eq!(
+        stand,
+        planted.map(|file| Some((file.0, 0o600))),
+        "the same two files stand at 0600 behind the append"
+    );
+    drop(handle);
+    drop(pins);
     case.remove();
 }
 
