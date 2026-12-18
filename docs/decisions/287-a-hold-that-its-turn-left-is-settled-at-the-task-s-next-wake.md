@@ -110,12 +110,15 @@ reads as this entry says.
 - From `79-reserve-spend-and-settle-spend-hold-a-request-s-spend-and-se.md`: "a correlation id is single use
   within a scope, and once its hold is settled no reservation of that scope uses it again". A turn's id is
   reserved again only by a later turn at the same position of the same run, after the earlier hold was released
-  at nothing. No call was made under the earlier reservation, and none of its settles is outstanding, since a
-  run's turns are made one after another and the stores of this repository apply or refuse a commit before they
-  answer. Beside that premise stands a second one: a caller of the public `reserve_spend` that holds under the 16
-  bytes of the checkpoint entry or of an input entry of its own task is, to the settling pass, a turn of that
-  task, and its hold is settled by that turn's entries. No caller in the repository does so, and a minted id
-  meets such bytes by chance alone.
+  at nothing. No call was made under the earlier reservation: `call` follows the input entry's commit and the
+  request entry's, and an input entry put under `Expect::Absent` would have moved the position. None of the
+  earlier hold's settles is outstanding either: every reservation and every settle puts the whole spend row under
+  `Expect::Version` or `Expect::Absent`, and `Spend::admit` refuses an id that stands, so the id is reserved
+  again only after the settle that removed it landed, and a late copy of a commit planned on an older version of
+  the row is refused. Beside that premise stands a second one: a caller of the public `reserve_spend` that holds
+  under the 16 bytes of the checkpoint entry or of an input entry of any task of the scope is, to the settling
+  pass, a turn of that task, and its hold is settled by that turn's entries under the fence of that task's
+  newest lease. No caller in the repository does so, and a minted id meets such bytes by chance alone.
 - From the same entry: "`settle_spend` takes no lease, and its one put of the settled row under `Version(v)`
   carries no fence and no guard". The verb stands so, and a turn's settle with it; the settling pass settles
   through the same plan with the fence of its caller's lease added.
@@ -152,7 +155,10 @@ reads as this entry says.
 2. A turn whose worker lost the lease between its request entry and its outcome entry, and whose task the next
    holder woke before the answer came, is charged its hold's amount and not its cost: the settling pass comes
    first, and the turn's own settle then finds no hold. A call that outlasts the rest of its lease beside a second
-   worker is enough; it needs no kill. Before this entry that turn's settle posted its cost. The late turn's
+   worker is enough; it needs no kill. A worker renews only at the top of a pass, at the latest 20,000 ms before
+   its lease's expiry (`RENEW_AHEAD_MS` of `crates/tod-kernel/src/worker/mod.rs`), so a call that takes longer
+   than about 20 s can reach it wherever another worker seeks work. Before this entry that turn's settle posted
+   its cost. The late turn's
    output entry stores the answer's cost, so the amount posted above the bill is the hold's amount less that
    entry's cost and can be read from the trace.
 3. A hold of a task whose settling pass does not run again stays: a task cancelled with a hold left, and a task
@@ -162,7 +168,10 @@ reads as this entry says.
    `reserve_spend`, and one of a second reservation at one position.
 5. Where a second turn ran at a position under a minted id, the settling pass sorts the first try's hold by that
    turn's entries: it posts that turn's cost a second time, or the hold's amount. It never posts less than a turn
-   was billed. Before this entry that hold stayed whole.
+   was billed. Before this entry that hold stayed whole. One unknown outcome is enough to reach it: a reservation
+   whose commit applied and whose reply was lost leaves its hold under the turn's id, the run's next model call
+   is a turn at the same position under a minted id, and the finishing step's settling pass then posts that
+   turn's cost once more for the first hold.
 6. The settling pass reads the spend row of the scope that the task row names at the pass. A hold in the row of
    another scope, where a store write moved the task between the reservation and the pass, stays.
 7. A task that parked keeps its left holds until its next wake.

@@ -42,18 +42,16 @@ fn grown(len: u64, more: usize) -> Result<u64, KernelError> {
 
 /// `recast` keeps all 16 id bytes by using the first six as the minting timestamp.
 fn recast<T>(bytes: [u8; 16], mint: fn(Timestamp, u128) -> Option<T>) -> T {
-    let mut millis = [0; 8];
-    millis[2..].copy_from_slice(&bytes[..6]);
-    let at = Timestamp::from_millis(u64::from_be_bytes(millis));
-    mint(at, u128::from_be_bytes(bytes)).expect("six bytes of time lie inside the id range")
+    let bits = u128::from_be_bytes(bytes);
+    let at = Timestamp::from_millis((bits >> 80) as u64);
+    mint(at, bits).expect("six bytes of time lie inside the id range")
 }
 
-fn hold_id(run: RunId, position: u64) -> CorrelationId {
-    let behind = match position.checked_sub(1) {
-        None => run_entry_id(run, TraceLabel::Checkpoint, 0),
-        Some(before) => run_entry_id(run, TraceLabel::Input, before),
-    };
-    recast(behind.to_bytes(), CorrelationId::mint)
+fn behind(run: RunId, position: u64) -> TraceId {
+    match position {
+        0 => run_entry_id(run, TraceLabel::Checkpoint, 0),
+        after => run_entry_id(run, TraceLabel::Input, after - 1),
+    }
 }
 
 impl Kernel {
@@ -276,35 +274,43 @@ impl Kernel {
             return Ok(());
         };
         for hold in row.holds {
-            let behind = Key::TraceEntry(recast(hold.correlation.to_bytes(), TraceId::mint));
-            let run = match self.load::<TraceEntry>(&behind)? {
+            let id = recast(hold.correlation.to_bytes(), TraceId::mint);
+            let run = match self.load::<TraceEntry>(&Key::TraceEntry(id))? {
                 Some((entry, _)) if entry.task == task.id => entry.run,
                 _ => continue,
             };
-            let fits = (0..=MOST_PARTS as u64).find(|&at| hold_id(run, at) == hold.correlation);
-            let Some(position) = fits else {
+            let Some(position) = (0..=MOST_PARTS as u64).find(|&at| behind(run, at) == id) else {
                 continue;
             };
-            let entry =
-                |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
-            let mut charge = NOTHING;
-            if entry(TraceLabel::Request)?.is_some() {
-                charge = hold.amount;
-                let outcomes = [
-                    TraceLabel::Output,
-                    TraceLabel::Fault,
-                    TraceLabel::LateOutput,
-                ];
-                for label in outcomes {
-                    if let Some(outcome) = entry(label)? {
-                        charge = outcome.cost;
-                        break;
-                    }
-                }
-            }
+            let charge = self.left_charge(task, run, position, hold.amount)?;
             self.settle_applied(task.scope, hold.correlation, charge, Some(lease))?;
         }
         Ok(())
+    }
+
+    fn left_charge(
+        &self,
+        task: &Task,
+        run: RunId,
+        position: u64,
+        hold: Cost,
+    ) -> Result<Cost, KernelError> {
+        let turn_entry =
+            |label| self.run_entry(run_entry_id(run, label, position), task, run, label);
+        if turn_entry(TraceLabel::Request)?.is_none() {
+            return Ok(NOTHING);
+        }
+        let outcomes = [
+            TraceLabel::Output,
+            TraceLabel::Fault,
+            TraceLabel::LateOutput,
+        ];
+        for label in outcomes {
+            if let Some(outcome) = turn_entry(label)? {
+                return Ok(outcome.cost);
+            }
+        }
+        Ok(hold)
     }
 
     fn turn(
@@ -351,13 +357,14 @@ impl Kernel {
         }
         let hash = hasher.finish();
         let placed = Some((task.scope, task.compartment));
-        let mut correlation = hold_id(run, history.position);
-        let scope = match self.reserve_placed(lease, correlation, hold, placed) {
+        let ahead = behind(run, history.position);
+        let first = recast(ahead.to_bytes(), CorrelationId::mint);
+        let (correlation, scope) = match self.reserve_placed(lease, first, hold, placed) {
             Err(KernelError::IllegalTransition) => {
-                correlation = self.mint(CorrelationId::mint)?;
-                self.reserve_placed(lease, correlation, hold, placed)?
+                let minted = self.mint(CorrelationId::mint)?;
+                (minted, self.reserve_placed(lease, minted, hold, placed)?)
             }
-            reserved => reserved?,
+            reserved => (first, reserved?),
         };
         let turn = Turn {
             kernel: self,
