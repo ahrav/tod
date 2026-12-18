@@ -7222,6 +7222,26 @@ mod first_use {
 
         #[test]
         fn a_file_keeps_its_page_size_and_counts_its_threshold_in_its_pages() {
+            // On a new handle, the first admission counts the 1,024,000-byte threshold in the file's own pages.
+            for (draw, page, count) in [(124, 512, 2_000), (125, 1024, 1_000), (126, 4096, 250)] {
+                let at = compartment(draw);
+                let dir = fresh(&format!("a_file_keeps_its_page_size_{draw}"));
+                let root = dir.join("root");
+                made_store(&dir, &root, &[at]);
+                drop(created(&dir, &root, Durability::Full));
+                let path = root.join(crate::hex(at) + ".db");
+                if page != 512 {
+                    plain_file(&path, at, page)
+                        .close()
+                        .expect("close the plain connection");
+                    owner_only_files(&path);
+                }
+                let store = open(&root);
+                admits(&store, at, Durability::Full, page, 0, count);
+                crosses(&store, at, page, count);
+                drop(store);
+                dir.finish();
+            }
             let full = [
                 (compartment(124), 512, 2_000, None),
                 (compartment(125), 1024, 1_000, None),
