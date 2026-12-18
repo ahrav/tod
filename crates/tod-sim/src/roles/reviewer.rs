@@ -28,6 +28,7 @@ pub mod witness {
     pub const WITHDRAWN: &str = "review.withdrawn";
     pub const DRAWN: &str = "review.drawn";
     pub const SETTLED: &str = "review.settled";
+    pub const SWUNG: &str = "review.swung";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +53,7 @@ enum Move {
     Withdraw,
     Draw,
     Settle,
+    Swing,
 }
 
 impl Move {
@@ -77,6 +79,7 @@ impl Move {
             Self::Withdraw => 12,
             Self::Draw => 13,
             Self::Settle => 14,
+            Self::Swing => 15,
         }
     }
 
@@ -95,6 +98,7 @@ impl Move {
             Self::Withdraw => witness::WITHDRAWN,
             Self::Draw => witness::DRAWN,
             Self::Settle => witness::SETTLED,
+            Self::Swing => witness::SWUNG,
         }
     }
 
@@ -137,6 +141,8 @@ impl Move {
 pub struct Reviewer {
     left: u32,
     links: bool,
+    sway: u32,
+    swings: u32,
 }
 
 impl Default for Reviewer {
@@ -144,6 +150,8 @@ impl Default for Reviewer {
         Self {
             left: TRIPS,
             links: false,
+            sway: 0,
+            swings: 0,
         }
     }
 }
@@ -153,8 +161,21 @@ impl Reviewer {
     #[must_use]
     pub fn on_links() -> Self {
         Self {
-            left: TRIPS,
             links: true,
+            ..Self::default()
+        }
+    }
+
+    /// When `sway > 0`, each trip starts with `Move::Contest`, followed by up to `sway` fault-phase
+    /// `Move::Swing` commits and then `Move::Withdraw`. A swing is one commit that returns the `Disputed`
+    /// second result of each finding's last link to `Claimed` and puts that link's other second result at
+    /// `Disputed`. One second result sorts ahead of the finding's results and the other behind them.
+    #[must_use]
+    pub fn swinging(sway: u32) -> Self {
+        Self {
+            links: true,
+            sway,
+            ..Self::default()
         }
     }
 }
@@ -276,14 +297,17 @@ fn put(ctx: &mut SlotContext, keys: &[Key], change: impl Fn(Record) -> Option<Re
 /// Finding `n` (zero-based) uses draw `SECOND + n` for its second result's id.
 const SECOND: u128 = 0x5ec0;
 
-fn seconds(snapshot: &Snapshot, judged: &Judged) -> Vec<Claim> {
+/// Finding `n` (zero-based) uses draw `FAR - n` for the id of its second result behind the others.
+const FAR: u128 = (1 << 80) - 1;
+
+fn seconds(snapshot: &Snapshot, judged: &Judged, draw: impl Fn(u128) -> u128) -> Vec<Claim> {
     let mut seconds = Vec::new();
     for (at, &result) in (0_u128..).zip(&judged.last) {
         let held = snapshot.records().get(&Key::Claim(result));
         let Some(Record::Claim(first)) = held.map(Versioned::record) else {
             continue;
         };
-        if let Some(id) = ClaimId::mint(first.created_at, SECOND + at) {
+        if let Some(id) = ClaimId::mint(first.created_at, draw(at)) {
             seconds.push(Claim {
                 id,
                 ..first.clone()
@@ -317,13 +341,16 @@ fn store(ctx: &mut SlotContext, records: Vec<Record>) -> bool {
 }
 
 fn contest(ctx: &mut SlotContext, seconds: &[Claim], state: ClaimState) -> bool {
-    let second = |second: &Claim| {
+    store(ctx, in_state(seconds, state).collect())
+}
+
+fn in_state(seconds: &[Claim], state: ClaimState) -> impl Iterator<Item = Record> {
+    seconds.iter().map(move |second| {
         Record::Claim(Claim {
             state,
             ..second.clone()
         })
-    };
-    store(ctx, seconds.iter().map(second).collect())
+    })
 }
 
 /// Finding `n` (zero-based) uses draw `DRAWN + n` for the ids of its drawn link and that link's result.
@@ -424,11 +451,23 @@ impl Role for Reviewer {
             Vec::new()
         };
         let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
-        let seconds = if self.links {
-            seconds(&snapshot, &judged)
+        let far = if self.sway > 0 {
+            seconds(&snapshot, &judged, |at| FAR - at)
         } else {
             Vec::new()
         };
+        let seconds = if self.links {
+            seconds(&snapshot, &judged, |at| SECOND + at)
+        } else {
+            Vec::new()
+        };
+        let near_stands = contested(&snapshot, &seconds);
+        let (standing, other) = if near_stands {
+            (&seconds, &far)
+        } else {
+            (&far, &seconds)
+        };
+        let swings = self.swings > 0 && ctx.phase() == Phase::Fault;
         let drawn = drawn(&snapshot, &judged, &copies);
         let held = |key: Key| snapshot.records().contains_key(&key);
         let unsettled = drawn
@@ -437,8 +476,8 @@ impl Role for Reviewer {
         let undrawn = drawn.iter().any(|(link, _)| !held(Key::Link(link.id)));
         let back = if malformed {
             Some(Move::Attach)
-        } else if contested(&snapshot, &seconds) {
-            Some(Move::Withdraw)
+        } else if near_stands || contested(&snapshot, &far) {
+            Some(if swings { Move::Swing } else { Move::Withdraw })
         } else if unsettled {
             Some(Move::Settle)
         } else {
@@ -451,7 +490,8 @@ impl Role for Reviewer {
             let links = self.links.then_some(Move::LINKS);
             let links = links.into_iter().flatten();
             let draw = undrawn.then_some(Move::Draw);
-            for first in Move::FIRST.into_iter().chain(links).chain(draw) {
+            let all = Move::FIRST.into_iter().chain(links).chain(draw);
+            for first in all.filter(|first| self.sway == 0 || *first == Move::Contest) {
                 candidates.push((first.ordinal(), first));
             }
         }
@@ -464,6 +504,14 @@ impl Role for Reviewer {
             let link = |(link, _): &(Link, Claim)| Record::Link(link.clone());
             let result = |(_, claim): &(Link, Claim)| Record::Claim(claim.clone());
             let applied = match (chosen, chosen.second()) {
+                (Move::Swing, _) => {
+                    let out = in_state(standing, ClaimState::Claimed);
+                    store(
+                        ctx,
+                        out.chain(in_state(other, ClaimState::Disputed)).collect(),
+                    )
+                }
+                (Move::Withdraw, Some(state)) => contest(ctx, standing, state),
                 (_, Some(state)) => contest(ctx, &seconds, state),
                 (Move::Draw, _) => store(ctx, drawn.iter().map(link).collect()),
                 (Move::Settle, _) => store(ctx, drawn.iter().map(result).collect()),
@@ -471,6 +519,11 @@ impl Role for Reviewer {
             };
             if applied {
                 ctx.count(chosen.counter());
+                match chosen {
+                    Move::Contest => self.swings = self.sway,
+                    Move::Swing => self.swings = self.swings.saturating_sub(1),
+                    _ => {}
+                }
                 if starts {
                     self.left = self.left.saturating_sub(1);
                 }

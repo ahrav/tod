@@ -63,6 +63,10 @@ pub const I4_PAGE: &str = "sim::i4::a_finish_walks_a_page_of_links_and_of_result
 /// `I4_PAGE` pairs `FILLER` with `LINKS` to exercise full-page reads of links and results.
 pub const FILLER: usize = PAGE_BOUND - LINKS;
 
+pub const I4_SWING: &str = "sim::i4::a_finish_beside_two_results_disputed_in_turn";
+
+pub const SWAY: u32 = 16;
+
 fn judged(
     case: &'static str,
     links: (usize, usize),
@@ -130,6 +134,14 @@ pub fn cases() -> Vec<Case> {
             invariant: 4,
             run: |seed, oracle| {
                 judged(I4_PAGE, (LINKS, FILLER), Reviewer::on_links(), seed, oracle)
+            },
+        },
+        Case {
+            name: I4_SWING,
+            invariant: 4,
+            run: |seed, oracle| {
+                let reviewer = Reviewer::swinging(SWAY);
+                judged(I4_SWING, (LINKS, FILLER), reviewer, seed, oracle)
             },
         },
     ]

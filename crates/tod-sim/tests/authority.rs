@@ -13,10 +13,11 @@ use tod_sim::roles::{
     MARK_TOO_LARGE,
 };
 use tod_sim::scenarios::authority::{
-    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_PAGE, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
+    I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_PAGE, I4_RESULTS, I4_ROOM, I4_SPAN, I4_SWING, SWAY,
+    cases,
 };
 
-const WITNESSES: [(&str, Option<&str>); 38] = [
+const WITNESSES: [(&str, Option<&str>); 39] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
@@ -55,6 +56,7 @@ const WITNESSES: [(&str, Option<&str>); 38] = [
     (review::SETTLED, Some(I4_LINKS)),
     (FINISH_BLOBS, Some(I4_LINKS)),
     (FINISH_UNVERIFIED, Some(I4_LINKS)),
+    (review::SWUNG, Some(I4_SWING)),
 ];
 
 const ORACLE_SEED: u64 = 7;
@@ -249,6 +251,30 @@ fn links_case_puts_back(name: &str) {
         blobs >= 4 && unverified >= 2,
         "{name}: {blobs} and {unverified}"
     );
+}
+
+#[test]
+fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
+    let mut swung = 0;
+    for seed in SWEEP_SEEDS {
+        let report = run_case(I4_SWING, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let contested = count(review::CONTESTED);
+        assert_eq!(contested, count(review::WITHDRAWN), "seed {seed}");
+        assert!(
+            count(review::SWUNG) <= contested * u64::from(SWAY),
+            "seed {seed}"
+        );
+        swung += count(review::SWUNG);
+        let cases = cases();
+        let case = cases.iter().find(|case| case.name == I4_SWING);
+        let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
+        assert_eq!(plain.failure, None, "seed {seed} with the oracle off");
+        assert_eq!(plain.digest(), report.digest(), "seed {seed}");
+    }
+    assert!(swung >= 64, "{swung}");
 }
 
 #[test]

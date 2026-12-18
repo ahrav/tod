@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::message::is_owner_bound;
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND};
+use tod_core::ports::record_store::{
+    PAGE_BOUND, Record, RecordStore, TRANSACTION_BOUND, Versioned,
+};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, OperationId,
@@ -657,6 +659,115 @@ pub const PAST_ROOM: &str = "finish.past_room";
 
 pub const UNCOUNTED: &str = "finish.uncounted";
 
+pub const COMPOSED: &str = "finish.composed";
+
+/// `composed` treats a row outside its index as absent when comparing snapshots.
+fn indexed<'a>(view: &'a Snapshot, key: &Key) -> Option<&'a Versioned> {
+    view.records().get(key).filter(|held| match held.record() {
+        Record::Link(link) => link.origin == Origin::Owner,
+        Record::Claim(claim) => {
+            matches!(claim.state, ClaimState::Verified | ClaimState::Disputed)
+        }
+        _ => false,
+    })
+}
+
+/// `composed` tests whether a view of the finding's links and claims passes the protected check with its
+/// first `room` counted rows matching their versions in `after`. The view takes the task, the scopes and
+/// every other row from `after`, and each link to the finding and each claim on it from one snapshot of
+/// `states` or from `after`. A finish walks an index twice once its rows fill a page. Where every
+/// snapshot holds at least `PAGE_BOUND` rows of an index, each row of that index takes a value that one
+/// snapshot up to a split point and one snapshot from that point on both hold. Among a row's values a
+/// link that the chain of `after` leaves uncounted ranks first, then a counted link with one blob. A
+/// `Verified` claim ranks first, then a claim outside the index. Among equal ranks the latest value wins.
+fn composed(after: &Snapshot, states: &[Arc<Snapshot>], task: TaskId, room: usize) -> bool {
+    let Some(held) = after.task(task) else {
+        return false;
+    };
+    let Serves::Finding(finding) = held.serves else {
+        return false;
+    };
+    let Some(chain) = chain(after, held.scope) else {
+        return false;
+    };
+    let judges = |record: &Record| match record {
+        Record::Link(link) => link.to == finding,
+        Record::Claim(claim) => claim.subject == finding,
+        _ => false,
+    };
+    let rank = |key: &Key, value: Option<&Versioned>| match (key, value.map(Versioned::record)) {
+        (Key::Link(_), None) => 0,
+        (_, Some(Record::Link(link))) => {
+            let counts = link.kind.as_str() == "judges"
+                && chain
+                    .iter()
+                    .all(|scope| scope.authority.can_read(link.compartment));
+            let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+            match (counts, link.evidence.iter().filter(blob).count()) {
+                (false, _) => 0,
+                (true, 1) => 1,
+                (true, _) => 2,
+            }
+        }
+        (_, Some(Record::Claim(claim))) if claim.state == ClaimState::Verified => 0,
+        (_, Some(Record::Claim(_))) => 2,
+        _ => 1,
+    };
+    let views: Vec<&Snapshot> = states.iter().map(|state| &**state).chain([after]).collect();
+    let mut keys = BTreeSet::new();
+    for (key, held) in views.iter().flat_map(|view| view.records()) {
+        if judges(held.record()) {
+            keys.insert(key.clone());
+        }
+    }
+    let is_link = |key: &&Key| matches!(key, Key::Link(_));
+    let paged = |links: bool| {
+        views.iter().all(|view| {
+            let rows = keys.iter().filter(|key| is_link(key) == links);
+            rows.filter(|key| indexed(view, key).is_some()).count() >= PAGE_BOUND
+        })
+    };
+    let splits = |twice: bool| if twice { views.len() } else { 1 };
+    let (links, results) = (paged(true), paged(false));
+    let version = |held: Option<&Versioned>| held.map(Versioned::version);
+    'splits: for at in 0..splits(links) * splits(results) {
+        let at = (at % splits(links), at / splits(links));
+        let mut records = after.records().clone();
+        for key in &keys {
+            let (twice, split) = if is_link(&key) {
+                (links, at.0)
+            } else {
+                (results, at.1)
+            };
+            let values = views.iter().map(|view| indexed(view, key));
+            let values: Vec<Option<&Versioned>> = if twice {
+                let behind = views[split..].iter().map(|view| indexed(view, key));
+                let behind: Vec<Option<u64>> = behind.map(version).collect();
+                let ahead = values.take(split + 1);
+                ahead
+                    .filter(|held| behind.contains(&version(*held)))
+                    .collect()
+            } else {
+                values.collect()
+            };
+            let Some(best) = values.iter().rev().min_by_key(|held| rank(key, **held)) else {
+                continue 'splits;
+            };
+            match best {
+                Some(held) => records.insert(key.clone(), (*held).clone()),
+                None => records.remove(key),
+            };
+        }
+        let sources = after.sources().values().cloned();
+        let destinations = after.destinations().values().cloned();
+        let view = Snapshot::new(after.at(), records.into_values(), sources, destinations);
+        if counted(&view, task).is_some_and(|rows| stands(&rows, after, room)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn stands(rows: &[(Key, u64)], after: &Snapshot, room: usize) -> bool {
     let same = |(key, version): &&(Key, u64)| {
         let held = after.records().get(key);
@@ -667,7 +778,16 @@ fn stands(rows: &[(Key, u64)], after: &Snapshot, room: usize) -> bool {
     scopes.iter().all(same) && results.iter().take(room).all(same)
 }
 
-pub fn finished(mark: &Mark, after: &Snapshot, passing: &[Counted], room: usize) -> Tally {
+/// `UNCOUNTED` applies when all counted rows of a view in `passing` stand in `after`. `PAST_ROOM` applies
+/// when the first `room` counted rows of such a view stand. `COMPOSED` applies when the first `room`
+/// counted rows of the view that `composed` builds from `states` stand.
+pub fn finished(
+    mark: &Mark,
+    after: &Snapshot,
+    passing: &[Counted],
+    states: &[Arc<Snapshot>],
+    room: usize,
+) -> Tally {
     const NAME: &str = "finished";
     let finish = matches!(
         mark.verb,
@@ -688,6 +808,8 @@ pub fn finished(mark: &Mark, after: &Snapshot, passing: &[Counted], room: usize)
         tally.accepted.insert(UNCOUNTED, 1);
     } else if held(room) {
         tally.accepted.insert(PAST_ROOM, 1);
+    } else if composed(after, states, lease.task, room) {
+        tally.accepted.insert(COMPOSED, 1);
     } else {
         fail(&mut tally, NAME, "admitted.finish", Key::Task(lease.task));
     }
@@ -1447,8 +1569,8 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, Unproven, admitted, commit_step, counted,
-            denied, finished, grounds, registration, unproven,
+            COMPOSED, Counted, Ground, Mark, PAST_ROOM, UNCOUNTED, Unproven, admitted, commit_step,
+            counted, denied, finished, grounds, registration, unproven,
         };
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -1778,12 +1900,12 @@ mod tests {
             ];
             for edit in passing {
                 let held = judging(Serves::Finding(finding()), edit);
-                let tally = finished(&finish_mark(), &held, &[], 64);
+                let tally = finished(&finish_mark(), &held, &[], &[], 64);
                 assert_eq!((concerns(&tally), tally.premises["finished"]), (vec![], 1));
             }
             let disputed: Judged = Box::new(|_, _, claim| claim.state = ClaimState::Disputed);
             let goal = judging(Serves::Goal, disputed);
-            assert_eq!(concerns(&finished(&finish_mark(), &goal, &[], 64)), []);
+            assert_eq!(concerns(&finished(&finish_mark(), &goal, &[], &[], 64)), []);
         }
 
         #[test]
@@ -1822,7 +1944,7 @@ mod tests {
                 let held = judging(Serves::Finding(finding()), edit);
                 assert_eq!(unproven(&held, task()), Some(reasons[at]), "edit {at}");
                 let judged = |passing: &[Counted], room| {
-                    let tally = finished(&finish_mark(), &held, passing, room);
+                    let tally = finished(&finish_mark(), &held, passing, &[], room);
                     let accepted = [UNCOUNTED, PAST_ROOM].map(|state| tally.accepted_count(state));
                     (concerns(&tally), tally.premises["finished"], accepted)
                 };
@@ -1856,9 +1978,94 @@ mod tests {
                     (failure.to_vec(), 1, [0, 0]),
                     "edit {at}"
                 );
-                let other = finished(&step_mark(&[]), &held, &[], 64);
+                let other = finished(&step_mark(&[]), &held, &[], &[], 64);
                 assert_eq!((concerns(&other), other.premises["finished"]), (vec![], 0));
             }
+        }
+
+        #[test]
+        fn finished_accepts_a_view_composed_of_two_states_and_fails_a_row_no_state_clears() {
+            use std::sync::Arc;
+            let passing = judging(Serves::Finding(finding()), Box::new(|_, _, _| ()));
+            let claims = passing.records().values();
+            let mut claims = claims.filter_map(|held| match held.record() {
+                Record::Claim(claim) => Some(claim.clone()),
+                _ => None,
+            });
+            let first = claims.next().expect("the link's result");
+            let second = |draw: u128, state: ClaimState, version: u64| {
+                let id = ClaimId::mint(START, draw).expect("a time inside the id range");
+                let claim = Claim {
+                    id,
+                    state,
+                    ..first.clone()
+                };
+                Versioned::new(Record::Claim(claim), version)
+            };
+            let with = |rows: Vec<Versioned>| {
+                let kept = passing.records().values().cloned();
+                Arc::new(Snapshot::new(
+                    START,
+                    kept.chain(rows),
+                    Vec::new(),
+                    Vec::new(),
+                ))
+            };
+            let (disputed, claimed) = (ClaimState::Disputed, ClaimState::Claimed);
+            let seconds = |near: (ClaimState, u64), far: (ClaimState, u64)| {
+                vec![second(30, near.0, near.1), second(31, far.0, far.1)]
+            };
+            let one = with(seconds((disputed, 2), (claimed, 2)));
+            let other = with(seconds((claimed, 3), (disputed, 3)));
+            for state in [&one, &other] {
+                assert_eq!(unproven(state, task()), Some(Unproven::Disputed));
+            }
+            let judged = |states: &[Arc<Snapshot>], after: &Snapshot| {
+                let tally = finished(&finish_mark(), after, &[], states, 64);
+                (concerns(&tally), tally.accepted_count(COMPOSED))
+            };
+            let failure = vec![("admitted.finish", Concern::Key(Key::Task(task())))];
+            assert_eq!(judged(std::slice::from_ref(&one), &other), (vec![], 1));
+            assert_eq!(judged(&[], &other), (failure.clone(), 0));
+            assert_eq!(
+                judged(std::slice::from_ref(&other), &other),
+                (failure.clone(), 0)
+            );
+            let moved = Claim {
+                state: claimed,
+                ..first.clone()
+            };
+            let unsettled = with(vec![
+                second(30, claimed, 3),
+                second(31, claimed, 3),
+                Versioned::new(Record::Claim(moved), 4),
+            ]);
+            assert_eq!(unproven(&unsettled, task()), Some(Unproven::Unverified));
+            assert_eq!(
+                judged(std::slice::from_ref(&one), &unsettled),
+                (failure.clone(), 0)
+            );
+            let page = |mut rows: Vec<Versioned>| {
+                for n in 0..tod_core::ports::record_store::PAGE_BOUND {
+                    let draw = 100 + u128::try_from(n).expect("a small count");
+                    let id = ClaimId::mint(START, draw).expect("a time inside the id range");
+                    let remark = EvidenceRef::Blob(ContentHash::of(&draw.to_be_bytes()));
+                    let claim = Claim {
+                        id,
+                        evidence: vec![remark],
+                        ..first.clone()
+                    };
+                    rows.push(Versioned::new(Record::Claim(claim), 1));
+                }
+                with(rows)
+            };
+            let swings = [
+                page(seconds((disputed, 2), (claimed, 2))),
+                page(seconds((claimed, 3), (disputed, 3))),
+                page(seconds((disputed, 4), (claimed, 4))),
+            ];
+            assert_eq!(judged(&swings[..1], &swings[1]), (failure, 0));
+            assert_eq!(judged(&swings[..2], &swings[2]), (vec![], 1));
         }
 
         #[test]

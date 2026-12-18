@@ -1111,7 +1111,7 @@ mod tests {
         let world = World::new(5, START, filled);
         let snapshot = world.snapshot();
         let judged = world.judged().expect("a fixture with links");
-        for at in 0..world.fixture().subjects {
+        for (at, counted) in judged.last.iter().enumerate() {
             let finding = world.subject(at);
             let links = snapshot.records().values().filter_map(|held| {
                 let Record::Link(link) = held.record() else {
@@ -1147,7 +1147,7 @@ mod tests {
             let cited = claims.iter().filter_map(|claim| claim.evidence.first());
             assert_eq!(cited.filter(|first| copies.contains(first)).count(), 2);
             let last = links[TRANSACTION_BOUND - 1].evidence.first();
-            let result = claims.iter().find(|claim| claim.id == judged.last[at]);
+            let result = claims.iter().find(|claim| claim.id == *counted);
             assert_eq!(result.and_then(|claim| claim.evidence.first()), last);
         }
     }

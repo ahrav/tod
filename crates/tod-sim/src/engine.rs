@@ -1302,7 +1302,7 @@ impl Run {
                 let held = held
                     .iter()
                     .find(|held| held.ground.stage() == Stage::Protected)?;
-                Some(held.passing.clone())
+                Some((held.passing.clone(), held.states.clone()))
             });
             (before, core.snapshots, core.paths.clone(), passing)
         };
@@ -1333,8 +1333,8 @@ impl Run {
             fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
         }
         if let Some((mark, room)) = &rules.finished {
-            let passing = passing.unwrap_or_default();
-            let tally = finished(mark, &after, &passing, *room);
+            let (passing, states) = passing.unwrap_or_default();
+            let tally = finished(mark, &after, &passing, &states, *room);
             fold(&mut scratch, ordinal, &after, tally, None);
         }
         #[cfg(test)]
@@ -1498,30 +1498,36 @@ struct Held {
     window: Window,
     /// `passing` retains distinct `Counted` values from snapshots that passed the protected check.
     passing: Vec<Counted>,
+    /// `states` retains each snapshot that a `Ground::Unproven` window took.
+    states: Vec<Arc<Snapshot>>,
 }
 
 impl Held {
-    fn open(ground: Ground, state: &Snapshot) -> Self {
+    fn open(ground: Ground, state: &Arc<Snapshot>) -> Self {
         let mut held = Self {
             ground,
             window: Window::default(),
             passing: Vec::new(),
+            states: Vec::new(),
         };
         held.take(state);
         held
     }
 
-    fn take(&mut self, state: &Snapshot) {
+    fn take(&mut self, state: &Arc<Snapshot>) {
         let refused = match &self.ground {
-            Ground::Unproven(task) => match counted(state, *task) {
-                Some(rows) => {
-                    if !self.passing.contains(&rows) {
-                        self.passing.push(rows);
+            Ground::Unproven(task) => {
+                self.states.push(Arc::clone(state));
+                match counted(state, *task) {
+                    Some(rows) => {
+                        if !self.passing.contains(&rows) {
+                            self.passing.push(rows);
+                        }
+                        false
                     }
-                    false
+                    None => true,
                 }
-                None => true,
-            },
+            }
             ground => ground.holds(state),
         };
         self.window.refused |= refused;
@@ -2072,7 +2078,7 @@ impl Engine for Run {
         );
         let windowed = finish || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
-            let state = self.world.snapshot();
+            let state = Arc::new(self.world.snapshot());
             let judged = self.world.judged().is_some();
             let grounds = grounds(verb, lease, &state, judged);
             let open = |ground| Held::open(ground, &state);
