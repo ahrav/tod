@@ -28,14 +28,14 @@ use tod_core::ports::record_store::{
     CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
     RecordStore, Transaction, Versioned,
 };
-use tod_core::ports::runner::{RunPoll, Runner, Submitted};
+use tod_core::ports::runner::{PeerMove, RunPoll, Runner, ScriptedPeer, Submitted};
 use tod_core::records::{
-    CompartmentId, ContentHash, CorrelationId, DeliveryId, Event, EventId, EventStatus, Key,
-    PayloadRef, SourceId, Task, TaskId, TaskState, Timestamp,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, Event, EventId, EventStatus,
+    Key, PayloadRef, SourceId, Task, TaskId, TaskState, Timestamp, Trigger,
 };
-use tod_core::run::RunReply;
+use tod_core::run::{RunReply, RunRequest};
 use tod_core::trace::TraceLabel;
-use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
+use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND, Step, StepEnd, WaitRequest};
 use tod_kernel::{EndCause, PassKind};
 use tod_store_sqlite::SqliteStore;
 
@@ -145,9 +145,11 @@ fn taken(steps: &Steps) -> Vec<Stepped> {
     steps.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-const SPIN: usize = 512;
+const SPIN: usize = 4_096;
 
 type Each = Box<dyn FnMut(usize) + Send>;
+
+type Peers = Box<dyn Fn(TaskId) -> Box<dyn ScriptedPeer> + Send + Sync>;
 
 struct Course {
     shape: Shape,
@@ -155,6 +157,7 @@ struct Course {
     rounds: usize,
     calm: usize,
     each: Each,
+    peers: Option<Peers>,
 }
 
 impl Course {
@@ -165,6 +168,7 @@ impl Course {
             rounds,
             calm: CALM,
             each: Box::new(|_| {}),
+            peers: None,
         }
     }
 
@@ -175,6 +179,7 @@ impl Course {
             rounds: 0,
             calm: waits,
             each,
+            peers: None,
         }
     }
 }
@@ -262,6 +267,7 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
         rounds,
         calm,
         mut each,
+        peers,
     } = course;
     let Wired {
         layout,
@@ -273,6 +279,9 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
         ..
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
+    if let Some(make) = peers {
+        fixed.runner.on_submit(make);
+    }
     let mut runner: Arc<dyn Runner> = fixed.runner.clone();
     let mut lossy = None;
     let (begin, end) = match shape {
@@ -1616,24 +1625,35 @@ fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_between_them() {
     assert_eq!(held.tasks[0].fencing_token.get(), u64::from(RESTART_BOUND));
 }
 
-/// `stood` tasks at the restart bound behind a runner that answers `Unavailable` through eight rounds, then
-/// four arrivals and `waits` rounds with no fault. The answer counts the claims of that second loop by the wait
-/// they follow.
-fn arrivals_behind_stood_tasks(stood: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+/// The runner returns `Unavailable` on submit for `RESTART_BOUND` rounds, leaving all `stood` tasks at the
+/// restart bound.
+fn stood_tasks(name: &str, stood: usize) -> (Case, StoreClock) {
     let ids: Vec<String> = (0..stood).map(|n| format!("t{n}")).collect();
     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let (case, clock) = set_up("serve-stand-behind", &ids);
+    let (case, clock) = set_up(name, &ids);
     let mut course = Course::of(Shape::Submit(Answer::Unavailable), RESTART_BOUND as usize);
     course.calm = 1;
     assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
     let held = Held::read(&case.layout(), &clock);
     assert_eq!(held.at_bound(), stood, "each task stands at the bound");
+    (case, clock)
+}
+
+fn by_wait(claims: &[usize]) -> BTreeMap<usize, usize> {
+    let mut counted: BTreeMap<usize, usize> = BTreeMap::new();
+    for wait in claims {
+        *counted.entry(*wait).or_default() += 1;
+    }
+    counted
+}
+
+/// Four tasks arrive after all `stood` tasks reach the restart bound. The measured loop runs for `waits`
+/// waits. The returned map counts claims by the wait they follow.
+fn arrivals_behind_stood_tasks(stood: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+    let (case, clock) = stood_tasks("serve-stand-behind", stood);
     support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
     let row = measured(&case, &clock, Course::quiet(waits, Box::new(|_| {})));
-    let mut by_wait: BTreeMap<usize, usize> = BTreeMap::new();
-    for wait in row.claims() {
-        *by_wait.entry(wait).or_default() += 1;
-    }
+    let by_wait = by_wait(&row.claims());
     let count = passes(&row.steps);
     eprintln!(
         "stand: {stood} tasks at the bound, then four arrivals and {waits} rounds: claims by wait \
@@ -1664,4 +1684,288 @@ fn a_page_of_tasks_at_the_bound_holds_each_later_claim_one_idle_wait_a_page() {
     let expected = BTreeMap::from([(2, 1), (4, 1), (6, 1), (8, 1)]);
     assert_eq!(claims, expected, "two pages, one claim in two waits");
     assert_eq!((row.held.at_bound(), row.held.done()), (2 * page, 4));
+}
+
+#[test]
+fn four_and_eight_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_one_idle_wait_a_page() {
+    let page = tod::serve::run::PAGE.get();
+    for pages in [4, 8] {
+        let (claims, row) = arrivals_behind_stood_tasks(pages * page, 4 * pages + 4);
+        let expected: BTreeMap<usize, usize> = (1..=4).map(|nth| (nth * pages, 1)).collect();
+        assert_eq!(claims, expected, "{pages} pages");
+        assert_eq!((row.held.at_bound(), row.held.done()), (pages * page, 4));
+    }
+}
+
+/// One task arrives inside each wait of `lands`, after all `stood` tasks reach the restart bound. Each returned
+/// pair holds a landing wait and the wait that the arrival's claim follows.
+fn lone_arrivals_behind_stood_tasks(
+    stood: usize,
+    lands: &[usize],
+    waits: usize,
+) -> Vec<(usize, usize)> {
+    let (case, clock) = stood_tasks("serve-stand-lone", stood);
+    let (layout, at) = (case.layout(), lands.to_vec());
+    let each: Each = Box::new(move |waited| {
+        if let Some(nth) = at.iter().position(|land| *land == waited) {
+            support::append(&layout, &[format!("n{nth}").as_str()]);
+        }
+    });
+    let row = measured(&case, &clock, Course::quiet(waits, each));
+    let claims = row.claims();
+    let pairs: Vec<(usize, usize)> = lands.iter().copied().zip(claims.iter().copied()).collect();
+    eprintln!(
+        "stand: {stood} tasks at the bound, one arrival inside each of the waits {lands:?}: claimed behind \
+         the waits {claims:?}, idle waits to each claim {:?}; at the bound {}, done {}",
+        idle_waits(&pairs),
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    assert_eq!(claims.len(), lands.len(), "one claim an arrival");
+    assert_eq!(
+        (row.held.at_bound(), row.held.done()),
+        (stood, lands.len())
+    );
+    case.finish();
+    pairs
+}
+
+fn idle_waits(pairs: &[(usize, usize)]) -> Vec<usize> {
+    pairs.iter().map(|(land, claim)| claim - land).collect()
+}
+
+const LANDS: [usize; 6] = [1, 14, 27, 40, 53, 66];
+const LATER: [usize; 6] = [1, 14, 28, 41, 55, 68];
+
+#[test]
+fn one_arrival_behind_a_page_of_tasks_at_the_bound_waits_one_or_two_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    let pairs = lone_arrivals_behind_stood_tasks(page, &LATER, 74);
+    assert_eq!(idle_waits(&pairs), [2, 2, 1, 1, 2, 2]);
+}
+
+#[test]
+fn one_arrival_behind_a_page_and_a_half_of_tasks_at_the_bound_waits_one_idle_wait_or_none() {
+    let page = tod::serve::run::PAGE.get();
+    let pairs = lone_arrivals_behind_stood_tasks(page + page / 2, &LATER, 74);
+    assert_eq!(idle_waits(&pairs), [0, 0, 1, 1, 0, 0]);
+}
+
+#[test]
+fn one_arrival_behind_two_pages_of_tasks_at_the_bound_waits_two_to_five_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    let pairs = lone_arrivals_behind_stood_tasks(2 * page, &LANDS, 78);
+    assert_eq!(idle_waits(&pairs), [4, 5, 3, 4, 2, 3]);
+}
+
+#[test]
+fn one_arrival_behind_two_pages_and_two_tasks_at_the_bound_waits_up_to_two_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    let pairs = lone_arrivals_behind_stood_tasks(2 * page + 2, &LANDS, 78);
+    assert_eq!(idle_waits(&pairs), [1, 2, 0, 1, 2, 0]);
+}
+
+/// `arrivals` tasks arrive after all `stood` tasks reach the restart bound. Two workers of distinct ids then
+/// step over the root, each to its first idle step in every round, and the worker that steps first alternates.
+/// Each vector records the rounds in which its worker claims a task.
+fn two_workers_behind_stood_tasks(
+    stood: usize,
+    arrivals: usize,
+    rounds: usize,
+) -> ([Vec<usize>; 2], Held) {
+    let (case, clock) = stood_tasks("serve-stand-pair", stood);
+    let ids: Vec<String> = (0..arrivals).map(|n| format!("n{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    support::append(&case.layout(), &ids);
+    let Wired {
+        opened,
+        fixed,
+        clock: host_clock,
+        entropy,
+        ..
+    } = support::wired(&case, &clock);
+    let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    let mut workers = [
+        Stepper::new(ports.clone(), fixed.runner.clone()).expect("a worker"),
+        Stepper::new(ports, fixed.runner.clone()).expect("a second worker"),
+    ];
+    let mut seen = [Vec::new(), Vec::new()];
+    for round in 0..rounds {
+        for turn in 0..2 {
+            let at = (round + turn) % 2;
+            for spun in 0.. {
+                assert!(spun < SPIN, "a worker took {SPIN} steps with no idle step");
+                let stepped = workers[at].step();
+                let idle = stepped.idle();
+                seen[at].push(stepped);
+                if idle {
+                    break;
+                }
+            }
+        }
+        clock.advance(TERM);
+    }
+    drop(workers);
+    let claims = [
+        waits_before(&seen[0], PassKind::Claimed),
+        waits_before(&seen[1], PassKind::Claimed),
+    ];
+    let held = Held::read(&case.layout(), &clock);
+    eprintln!(
+        "stand: two workers, {stood} tasks at the bound, {arrivals} arrivals and {rounds} rounds: the first \
+         worker claims in its rounds {:?}, the second in its rounds {:?}; at the bound {}, done {}",
+        claims[0],
+        claims[1],
+        held.at_bound(),
+        held.done(),
+    );
+    case.finish();
+    (claims, held)
+}
+
+#[test]
+fn two_workers_behind_two_pages_of_tasks_at_the_bound_take_two_claims_in_two_idle_rounds() {
+    let page = tod::serve::run::PAGE.get();
+    let (claims, held) = two_workers_behind_stood_tasks(2 * page, 8, 12);
+    assert_eq!(claims, [vec![2, 4, 6, 8], vec![2, 4, 6, 8]]);
+    assert_eq!((held.at_bound(), held.done()), (2 * page, 8));
+}
+
+const FAR: u64 = 100_000;
+
+struct Parker {
+    parks: bool,
+    salt: u128,
+}
+
+impl ScriptedPeer for Parker {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        match reply {
+            None => PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::WakeContext(_)) if self.parks => {
+                let at = Timestamp::from_millis(START);
+                let id = CorrelationId::mint(at, self.salt).expect("a wait's id");
+                let deadline = Timestamp::from_millis(START + FAR * TERM);
+                let rule = CancelRule::WithTask;
+                let wait = WaitRequest::new(id, Trigger::CompletionEvent, deadline, rule);
+                let step = Step::new(Vec::new(), vec![wait], Vec::new(), StepEnd::Park);
+                PeerMove::Ask(RunRequest::CommitStep(step))
+            }
+            Some(RunReply::WakeContext(context)) => {
+                let handled = context.pending_events.clone();
+                let step = Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish);
+                PeerMove::Ask(RunRequest::CommitStep(step))
+            }
+            Some(_) => PeerMove::Exit,
+        }
+    }
+}
+
+fn parkers(parks: bool) -> Peers {
+    let salt = AtomicUsize::new(1_000);
+    Box::new(move |_| {
+        let salt = salt.fetch_add(1, Ordering::SeqCst) as u128;
+        Box::new(Parker { parks, salt })
+    })
+}
+
+fn arrivals_behind_parked_tasks(parked: usize, waits: usize) -> (BTreeMap<usize, usize>, Row) {
+    let ids: Vec<String> = (0..parked).map(|n| format!("p{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let (case, clock) = set_up("serve-park-behind", &ids);
+    let mut course = Course::quiet(1, Box::new(|_| {}));
+    course.peers = Some(parkers(true));
+    assert_eq!(coursed(&case, &clock, course).0, 0, "the loop's status");
+    let held = Held::read(&case.layout(), &clock);
+    let waiting = |task: &&Task| task.state == TaskState::Waiting;
+    let pending = |event: &&Event| event.status == EventStatus::Pending;
+    assert_eq!(held.tasks.iter().filter(waiting).count(), parked);
+    assert_eq!(held.events.iter().filter(pending).count(), parked);
+    support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
+    let mut course = Course::quiet(waits, Box::new(|_| {}));
+    course.peers = Some(parkers(false));
+    let row = measured(&case, &clock, course);
+    let by_wait = by_wait(&row.claims());
+    let count = passes(&row.steps);
+    eprintln!(
+        "stand: {parked} tasks parked with their event pending, then four arrivals and {waits} rounds: \
+         claims by wait {by_wait:?}; started {}, finished {}, idle {}; waiting {}, at the bound {}, done {}",
+        count.started,
+        count.finished,
+        count.idle,
+        row.held.tasks.iter().filter(waiting).count(),
+        row.held.at_bound(),
+        row.held.done(),
+    );
+    case.finish();
+    (by_wait, row)
+}
+
+#[test]
+fn a_page_of_parked_tasks_with_pending_events_holds_the_first_claim_of_a_batch_one_idle_wait_a_page() {
+    let page = tod::serve::run::PAGE.get();
+    let (claims, row) = arrivals_behind_parked_tasks(page - 1, 4);
+    assert_eq!(claims, BTreeMap::from([(0, 4)]), "below a page");
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 4));
+
+    let (claims, row) = arrivals_behind_parked_tasks(page, 4);
+    assert_eq!(claims, BTreeMap::from([(1, 4)]), "one page");
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 4));
+
+    let (claims, row) = arrivals_behind_parked_tasks(4 * page, 8);
+    assert_eq!(claims, BTreeMap::from([(4, 4)]), "four pages");
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 4));
+}
+
+#[test]
+#[ignore = "runs 50 seconds on the system clock"]
+fn in_real_time_two_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_ten_seconds() {
+    let page = tod::serve::run::PAGE.get();
+    let (case, _) = stood_tasks("serve-stand-real", 2 * page);
+    support::append(&case.layout(), &["n0", "n1", "n2", "n3"]);
+    let started = Instant::now();
+    let seen: Arc<Mutex<Vec<u128>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let stops = support::stops(move |stop| {
+        if let Stop::Stepped(Stepped::Passed(pass)) = stop
+            && pass.did == PassKind::Claimed
+        {
+            log.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(started.elapsed().as_millis());
+        }
+    });
+    let wait: Wait = Box::new(move |period| {
+        std::thread::sleep(period);
+        if started.elapsed() >= Duration::from_secs(45) {
+            Woke::Done
+        } else {
+            Woke::Again
+        }
+    });
+    let host = Host {
+        store_clock: Arc::new(|| Timestamp::from_millis(wall())),
+        wait,
+        stops,
+    };
+    assert_eq!(
+        tod::serve::entry(support::line(), case.root(), host, support::tls()),
+        0
+    );
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let held = Held::read(&case.layout(), &StoreClock::at(wall()));
+    eprintln!(
+        "stand: real time: {} tasks at the bound and four arrivals: claims {seen:?} ms behind the start; \
+         at the bound {}, done {}",
+        2 * page,
+        held.at_bound(),
+        held.done(),
+    );
+    assert_eq!((held.at_bound(), held.done()), (2 * page, 4));
+    assert_eq!(seen.len(), 4, "{seen:?}");
+    for (nth, at) in seen.iter().enumerate() {
+        let due = 10_000 * (nth as u128 + 1);
+        assert!((due..due + 3_000).contains(at), "claim {nth} at {at} ms");
+    }
+    case.finish();
 }
