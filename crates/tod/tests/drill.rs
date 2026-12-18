@@ -1414,24 +1414,14 @@ mod dr_7_kill_after_accept_one_write {
 
 mod dr_1_the_hidden_word {
     use super::*;
-    use std::sync::Arc;
-    use tod::serve::health::{HealthFile, Status};
-    use tod_core::ports::clock::InMemoryClock;
 
     fn wired(case: &Case) {
-        let clock = Arc::new(InMemoryClock::new(drill::world::START));
-        let args =
-            tod::serve::args::parse(support::LINE.map(Into::into)).expect("service arguments");
-        let mut health = HealthFile::new(
-            &case.layout(),
-            args.region().clone(),
-            clock,
-            Arc::new(|_| {}),
-        );
-        health
-            .write(Status::Starting)
-            .expect("the service health file");
-        drop(tod::load::set_up(case.root(), &tod::load::host_clock()).expect("the service stores"));
+        let clock = support::StoreClock::at(drill::world::START.as_millis());
+        let opened = support::service_root(case, &clock);
+        tod::load::cursor(&*opened.records).expect("the service stores");
+        drop(opened);
+        let health = fs::read_to_string(case.layout().health()).expect("the service health file");
+        assert!(health.contains(r#""status":"starting""#), "{health}");
     }
 
     fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
