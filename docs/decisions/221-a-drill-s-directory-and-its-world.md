@@ -92,3 +92,14 @@ and the world's open, the name is replaceable by the run's user and user 0 alone
 `220-a-load-s-directory-under-tmpdir-or-var-tmp.md`; a name replaced there fails every snapshot, since its
 identity is compared at each read. The drill `kill-after-accept` of PR7b reads the sink through the hooked
 destination's own descriptor in the place of the world's, with the same bound and the same comparison.
+
+A byte budget stands ahead of the snapshot's scan. Before a read of a snapshot calls the record store, it reads
+by name the lengths of the store's file and of its log, `store.db` and `store.db-wal` under
+`var/tod/data/records`, and fails as a step's error where their sum stands above `STORE_BUDGET` or where a length
+cannot be read. The budget refuses a store and cuts none: a snapshot that reads holds every row of every kind, as
+before, and the record store's adapter is unchanged. `STORE_BUDGET` is 8 MiB, about 43 times the 193,312 bytes
+that the two files held behind the largest of the played runs of the two drills at the seeds 0 to 11. The case
+`a_store_past_the_byte_budget_fails_the_snapshot_ahead_of_any_scan` lengthens the log until the sum stands at the
+budget, where the snapshot reads every row, and one byte past it, where both reads of the snapshot end ahead of
+the hook that follows their scans. The lengths are read by name while the scan reads through the adapter's own
+descriptors; beneath the drill's directory the run's user and user 0 alone can put another file under either name.

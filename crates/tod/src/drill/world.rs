@@ -26,13 +26,15 @@ use crate::serve::layout::{Layout, SINK};
 use crate::serve::setup::{self, Opened};
 use crate::serve::stop::Stop;
 use crate::serve::wire::{self, Fixed};
-use crate::stores::Scratch;
+use crate::stores::{RECORDS, Scratch};
 
 pub const START: Timestamp = Timestamp::from_millis(1_767_225_600_000);
 pub(super) const KIND: &str = "drill";
 pub(super) const TAKE: usize = 64;
 /// `World::sink` accepts a sink up to this length in bytes.
 pub(super) const SINK_BOUND: u64 = 1 << 20;
+/// `World::read` scans a record store whose file and log together hold at most this many bytes.
+pub(super) const STORE_BUDGET: u64 = 8 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Missed;
@@ -138,6 +140,12 @@ impl World {
     }
 
     fn read(&self, scanned: &dyn Fn()) -> Result<Snapshot, Missed> {
+        let store = self.layout.data().join(RECORDS);
+        let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let store = store.join(tod_store_sqlite::FILE_NAME);
+        if fs::metadata(store)?.len() + fs::metadata(log)?.len() > STORE_BUDGET {
+            return Err(Missed);
+        }
         let records = &*self.opened.records;
         let at = records.now()?;
         let mut rows = Vec::new();
@@ -317,8 +325,8 @@ mod tests {
     use tod_store_sqlite::HostClock;
 
     use super::{
-        DESTINATION, Missed, SINK_BOUND, START, World, arrival, fresh_base, held_write,
-        held_writes, hex, judge, judged, played,
+        DESTINATION, Missed, SINK_BOUND, START, STORE_BUDGET, World, arrival, fresh_base,
+        held_write, held_writes, hex, judge, judged, played,
     };
     use crate::drill::verdict::{Facts, Judge, Judged, Verdict};
     use crate::drill::{Drill, Recovery, cancel_wait, stop_intake};
@@ -328,7 +336,7 @@ mod tests {
     use crate::serve::setup;
     use crate::serve::stop::Stop;
     use crate::serve::wire;
-    use crate::stores::Scratch;
+    use crate::stores::{RECORDS, Scratch};
 
     fn case(name: &str) -> Scratch {
         let binary = std::env::current_exe().expect("the test binary");
@@ -474,6 +482,30 @@ mod tests {
         assert_eq!(world.snapshot().err(), Some(Missed), "a byte past it");
         file.set_len(0).unwrap();
         assert!(world.snapshot().is_ok(), "the empty sink reads");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_store_past_the_byte_budget_fails_the_snapshot_ahead_of_any_scan() {
+        let case = case("drill-budget");
+        let world = World::build(case.path(), Drill::StopIntake, 11).expect("a world");
+        let store = world.layout.data().join(RECORDS);
+        let log = store.join(format!("{}-wal", tod_store_sqlite::FILE_NAME));
+        let held = |name: &Path| fs::metadata(name).unwrap().len();
+        let (main, logged) = (held(&store.join(tod_store_sqlite::FILE_NAME)), held(&log));
+        assert!(main + logged <= STORE_BUDGET / 16, "{main} and {logged}");
+        let first = world.snapshot().expect("a new store within the budget");
+        let file = OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_len(STORE_BUDGET - main).unwrap();
+        assert_eq!(world.snapshot().as_ref(), Ok(&first), "at the budget");
+        file.set_len(STORE_BUDGET - main + 1).unwrap();
+        let scans = Cell::new(0);
+        let read = world.settled(&|| scans.set(scans.get() + 1));
+        assert_eq!(read.err(), Some(Missed), "a byte past the budget");
+        assert_eq!(scans.get(), 0, "the read ended ahead of its scans");
+        file.set_len(logged).unwrap();
+        assert_eq!(world.snapshot(), Ok(first), "every row again");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }
