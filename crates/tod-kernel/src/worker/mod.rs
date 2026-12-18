@@ -284,15 +284,20 @@ impl Worker {
             Phase::Running {
                 ref lease,
                 run,
+                deadline,
                 ref mut rule,
-                ..
             } => {
                 let since = now.as_millis().saturating_sub(self.taken_at.as_millis());
-                if since >= TAKE_IN_MS && !renewal_due(now, lease) {
+                let took = since >= TAKE_IN_MS && !renewal_due(now, lease);
+                if took {
                     self.taken_at = now;
                     self.take_in();
                 }
-                let did = self.run(lease, run, rule);
+                let did = match took.then(|| self.kernel.now()) {
+                    Some(Ok(later)) if later >= deadline => Err(EndCause::Deadline),
+                    Some(Err(_)) => Ok(PassKind::Quiet),
+                    _ => self.run(lease, run, rule),
+                };
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
                 }
