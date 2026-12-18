@@ -741,6 +741,11 @@ mod ld_3_one_line_and_status {
         let spool = case.keep(&case.keep(run, true).join("spool"), true);
         case.engine(&spool.join(tod_intake_spool::FILE_NAME));
         case.keep(&spool.join(tod_intake_spool::LOCK_FILE), false);
+        let mask = (tod::serve::host::HostFns::system().umask)();
+        assert!(
+            mask.is_some_and(|mask| mask & 0o700 == 0),
+            "the case needs a process mask that reads and keeps the owner's bits: {mask:?}"
+        );
         let failed = load::within(&sticky, |dir| {
             let var = case.keep(&case.keep(dir, true).join("var"), true);
             support::private_dirs(&var);
@@ -1957,6 +1962,20 @@ mod the_set_up_of_a_load_on_the_hosts_own_reads {
 
     const MASKED: &str = "load-mask-child";
 
+    fn named_by_stat(dir: &Path) -> String {
+        let programs = ["/usr/bin/stat", "/bin/stat"].map(Path::new);
+        let program = programs.into_iter().find(|program| program.is_file());
+        let program = program.expect("stat stands at a fixed system path");
+        let read = Command::new(program)
+            .args(["-f", "-c", "%T"])
+            .arg(dir)
+            .output()
+            .expect("stat runs");
+        assert!(read.status.success(), "{}: {read:?}", dir.display());
+        let named = String::from_utf8(read.stdout).expect("UTF-8");
+        named.trim_end().to_owned()
+    }
+
     #[test]
     fn under_a_mask_that_takes_a_bit_from_the_owner_the_set_up_of_a_load_makes_nothing() {
         const CASE: &str = "the_set_up_of_a_load_on_the_hosts_own_reads::under_a_mask_that_takes_a_bit_from_the_owner_the_set_up_of_a_load_makes_nothing";
@@ -2005,6 +2024,14 @@ mod the_set_up_of_a_load_on_the_hosts_own_reads {
             "the case needs {} on a file system other than XFS: {kind:?}",
             off.display()
         );
+        let named = named_by_stat(off);
+        assert_ne!(named, XFS, "{} by the system's stat", off.display());
+        assert_eq!(
+            kind.as_deref(),
+            Some(named.as_str()),
+            "the host's read names {} as the system's stat does",
+            off.display()
+        );
         let mut seen = None;
         let made = load::within(off, |dir| {
             let refused = load::set_up(dir, &load::host_clock()).err();
@@ -2018,6 +2045,13 @@ mod the_set_up_of_a_load_on_the_hosts_own_reads {
         assert_eq!(left, [], "no data and no staging directory");
         made.expect("the load removes its directory");
         let case = Fixture::new("load-on-xfs");
+        let named = named_by_stat(case.root());
+        assert_eq!(named, XFS, "the control's directory by the system's stat");
+        assert_eq!(
+            (HostFns::system().file_system)(case.root()),
+            Some(named),
+            "the host's read names the control's directory as the system's stat does"
+        );
         let opened = load::set_up(case.root(), &load::host_clock());
         let opened = opened.expect("the control builds on the case's own directory");
         case.stores(case.root(), &*opened.records);
