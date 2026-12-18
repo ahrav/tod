@@ -9929,10 +9929,11 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
     let one_frame = File::options().read(true).write(true).open(&single_log);
     let main = dir.join(FILE_NAME);
     let shares = (super::Share::take(&main), super::Share::take(&single));
-    for (on, path, descriptor, answer, synced, after, leg) in [
+    for (on, path, share, descriptor, answer, synced, after, leg) in [
         (
             &connection,
             &main,
+            shares.0.as_ref(),
             opened(true, true),
             Ok(()),
             vec![pieces(8_192, (extent - 32) / 8_216)],
@@ -9942,6 +9943,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         (
             &connection,
             &main,
+            shares.0.as_ref(),
             opened(true, false),
             Err(failed.clone()),
             vec![],
@@ -9951,6 +9953,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         (
             &connection,
             &main,
+            shares.0.as_ref(),
             opened(false, true),
             Err(failed),
             vec![],
@@ -9960,6 +9963,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         (
             &one,
             &single,
+            shares.1.as_ref(),
             one_frame.expect("open the one-frame log"),
             Err(short),
             vec![],
@@ -9970,7 +9974,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         drop(positioned());
         assert_eq!(
             (
-                super::rewrite(on, path, &descriptor, &sync),
+                super::rewrite(on, share, path, &descriptor, &sync),
                 calls.take(),
                 positioned()
             ),
@@ -11243,12 +11247,10 @@ fn left(dir: &Path, main: &[u8], copy: &[u8], named: &[Arrival], leg: &str) {
         "{leg}: the spool's file keeps its bytes and the log holds the device's copy"
     );
     let handle = IntakeSpool::open(dir).expect("the later open");
-    let name = source("producer");
-    let read = handle.read(&name, Position::START, 8).expect("read");
     let last = u64::try_from(named.len()).expect("a count");
     assert_eq!(
-        (handle.last(&name), read.arrivals()),
-        (Ok(at(BASE + last)), named),
+        account(&handle),
+        (at(BASE + last), at(BASE), named.to_vec()),
         "{leg}: the later open reads exactly the named deliveries"
     );
 }
@@ -11271,11 +11273,9 @@ fn passed(stop: Stop, dir: &Path, log: &[u8], named: &[Arrival], leg: &str) -> I
         "{leg}: the write lock, the log's sync with its bytes, the lock's release, the checkpoint and the \
          emptied log's sync"
     );
-    let name = source("producer");
-    let read = handle.read(&name, Position::START, 8).expect("read");
     assert_eq!(
-        (read.arrivals(), log_length(dir)),
-        (named, 0),
+        (account(&handle).2, log_length(dir)),
+        (named.to_vec(), 0),
         "{leg}: every delivery reads and the checkpoint emptied the log"
     );
     handle
@@ -11305,7 +11305,7 @@ fn long(dir: &Path) -> u64 {
 }
 
 fn deliveries(long: bool) -> Vec<Arrival> {
-    let mut named = vec![arrival("first"), arrival("a"), arrival("b")];
+    let mut named = second_commit(false).2;
     if long {
         named.extend([large("one"), large("two"), large("three")]);
     }
@@ -11619,7 +11619,7 @@ fn the_comparison_reads_both_copies_of_a_made_index_header() {
         drop(positioned());
         assert_eq!(
             (
-                super::rewrite(&connection, &main, &descriptor, &sync),
+                super::rewrite(&connection, share.as_ref(), &main, &descriptor, &sync),
                 positioned(),
                 syncs.replace(0),
                 std::fs::read(&log).expect("read the log")
