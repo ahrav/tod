@@ -96,14 +96,15 @@ Lines of the engine are given as `sqlite3.c:line` of the binding the workspace c
 - The engine writes both copies under the write lock (`67846` to `67858`), and a reader that finds them unequal
   runs recovery under that lock (`69573`, `69668` to `69684`). Two copies that differ under the step's lock are
   no state the engine leaves, so the step refuses them, at a count of 0 too.
-- The engine's reader takes a header only where its copies are equal, its `isInit` byte 12 is 1 and the
+- The engine's reader takes a header only where its copies are equal, its `isInit` byte 12 is not 0 and the
   checksum over its first 40 bytes, with the words in the host's byte order, equals its `aCksum` words at bytes
   40 and 44 (`69573` to `69582`); every write of the header sets `isInit` to 1 and the version word at byte 0
-  to 3007000 (`67851` to `67853`). The step requires the same of the bytes it reads, so a header of zeros or of
-  other malformed bytes refuses where it would read as a count of 0. These checks refuse malformed bytes alone:
-  they do not bind the file the step reads to the engine's mapping of it, and a stale header that is valid in
-  itself passes them. The step's positioned read meets the engine's stores through that mapping because the
-  system keeps one page cache for a file's mapping and its reads.
+  to 3007000 (`67851` to `67853`). The step requires equal copies, the checksum and the two values that every
+  write stores, byte 12 at 1 and the version at 3007000, which is stricter than the reader's test of byte 12,
+  so a header of zeros or of other malformed bytes refuses where it would read as a count of 0. These checks
+  refuse malformed bytes alone: they do not bind the file the step reads to the engine's mapping of it, and a
+  stale header that is valid in itself passes them. The step's positioned read meets the engine's stores
+  through that mapping because the system keeps one page cache for a file's mapping and its reads.
 - A connection whose locking mode was exclusive at its first read of the log keeps the index in its own memory
   (`68626`, `67684`) and cannot leave that mode (`66370`). The kept connection is opened with no locking mode
   set, so it holds an index file. The connection of the open's check beside a log that holds bytes is in the
@@ -137,9 +138,12 @@ new call's open of a second descriptor. A call that can take no share goes on, a
 the index keeps one inode while an entry lives, the entry holds one descriptor. Where the engine removes the
 index's name at its last connection's clean close (`sqlite3.c:46193`) and a later connection makes a new index
 while a share stands, the next step opens a descriptor on the new inode and the entry keeps the old one beside
-it, since a close of it would release the record locks that a connection of the crate can still hold through
-it. The cost is those open descriptors on the index from a step's read of each to the drop of the last share,
-an open's attempt share among them, which comes behind the close of the last handle on the spool.
+it. In the engine's own removal no connection holds the old inode, and a close of it would release no lock; the
+step cannot tell that state from an index name that another actor removed or replaced under a live connection,
+where the close would release that connection's record locks, so it closes neither. The cost is those open
+descriptors on the index, and the blocks of a removed index that a kept descriptor holds allocated, from a step's
+read of each to the drop of the last share, an open's attempt share among them, which comes behind the close of
+the last handle on the spool.
 
 Weighed and not taken:
 
@@ -183,8 +187,10 @@ turned-back transaction. Every append that the device holds whole, with every fr
 prefix. An append whose own sync passed is such an append, unless an earlier append's failed sync left frames
 ahead of it off the device. An append whose sync failed can be absent; that append answered its error.
 
-While another connection of the engine holds the file, a further open stops at its check ahead of the step with
-the code 5, as entry 161 has it, and the next open that reaches the step runs behind the last connection's end.
+While another connection of the engine holds the file, a first handle's open stops at its check ahead of the step
+with the code 5 behind its retries to the busy timeout, as
+`67-the-spool-directory-s-own-lock-admits-a-handle.md` has it, and the next open that reaches the step runs
+behind the last connection's end.
 
 Beside the drop the comparison refuses two states that the step met before it:
 
@@ -241,8 +247,12 @@ Beside the drop the comparison refuses two states that the step met before it:
    recovery reads the synced log: a frame whose salts or stored checksum do not chain ends the admitted prefix
    ahead of that frame and drops the commits behind it (`67918`, `67940` to `67946`), and a stored header
    checksum that differs drops every frame of the log (`68363` to `68370`), beside a spool's file into which the
-   interrupted checkpoint can have copied pages of later frames. Where its checkpoint completes, the stored
-   fields leave with the truncated log. No run showed such a log, and no case holds these states.
+   interrupted checkpoint can have copied pages of later frames. A completed checkpoint does not end that
+   window: a stop ahead of the truncation, a failed truncation, or a power loss ahead of a passing sync of the
+   emptied log can leave the synced log in place beside the copied file, and the next recovery then reads it as
+   above. Where the emptied log's sync passes on storage that honors it, the stored fields leave with the
+   truncated log. These outcomes are read in the engine's code; no run showed such a log, and no case holds
+   these states.
 3. **A read ahead of the step.** The open's checks read the file through the index ahead of the step. Where the
    pages left ahead of those reads, a check can answer its own error first, with nothing copied.
 4. **A healthy log pays the checksum.** Each open that runs the step beside a log that holds admitted frames runs
@@ -274,7 +284,10 @@ on one kernel and one file system. The outside harness ran an earlier build of t
 the blob store, with 0 acknowledged records absent in 56 recordings; none of those rows ran the spool.
 
 `Share`, `indexed` and two sentences of the ordering contract of `admit` carry no doc comment: the builders'
-comment check refused three wordings of each, and this entry states their rules. The same check refused three
-wordings of a sentence in the rustdoc of `create` on the close of the last share, whose rule limit 7 states,
-and of one in the rustdoc of `open` on a later open behind a refusal, which the section on what a refusal
-leaves states.
+comment check refused three wordings of each. This entry states the rules of `Share` and `indexed`, and the two
+sentences of `admit` read: `admit` sets the close checkpoint's hold on the kept connection before it runs
+`check` on it, and a first handle's open holds the directory's lock exclusively through its directory sync and
+`empty_log`. `indexes` and `identity` carry no doc comment either: the check
+judged a wording of `indexes` to restate its code. The same check refused three wordings of a sentence in the
+rustdoc of `create` on the close of the last share, whose rule limit 7 states, and of one in the rustdoc of
+`open` on a later open behind a refusal, which the section on what a refusal leaves states.
