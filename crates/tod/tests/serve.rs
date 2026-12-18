@@ -1872,6 +1872,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         BlobsAtDone,
         Intake(Arc<AtomicUsize>),
         Spool,
+        Producer,
         SpoolAtWait,
         SpoolAtDone,
     }
@@ -1899,6 +1900,20 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             "the read meets the damage"
         );
         assert!(spool.is_dead(), "the damage leaves the handle dead");
+    }
+
+    fn repaired(layout: &tod::serve::layout::Layout) {
+        let file = layout
+            .data()
+            .join(tod::serve::layout::SPOOL)
+            .join(tod_intake_spool::FILE_NAME);
+        let flags =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let connection =
+            Connection::open_with_flags(file, flags).expect("a connection of the case");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
     }
 
     fn quarantine(store: &SqliteStore, armed: &AtomicBool) {
@@ -1976,6 +1991,15 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         }
         if matches!(plant, Plant::Spool) {
             killed(&layout, &opened.spool);
+        }
+        if matches!(plant, Plant::Producer) {
+            killed(&layout, &producer);
+            repaired(&layout);
+            let source = support::source();
+            assert!(
+                opened.spool.last(&source).is_ok(),
+                "the loop's handle reads"
+            );
         }
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         if let Plant::Intake(reads) = &plant {
@@ -2116,6 +2140,18 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     fn a_dead_spool_handle_ends_the_loop_unhealthy_with_stores_behind_its_first_step() {
         let case = Case::new("serve-fault-spool");
         assert_eq!(looped(&case, Plant::Spool), (1, 0, 1));
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_dead_producer_handle_ends_the_loop_unhealthy_with_stores_as_a_dead_reader_handle_does() {
+        let case = Case::new("serve-fault-producer");
+        assert_eq!(looped(&case, Plant::Producer), (1, 0, 1));
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),

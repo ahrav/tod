@@ -10282,3 +10282,69 @@ fn a_commit_whose_threshold_checkpoint_cannot_read_the_busy_timeout_leaves_the_h
         case.remove();
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
+    use std::sync::mpsc;
+
+    let mut case = case("dead-behind-call-in-flight");
+    let (_, handle) = spool(&mut case);
+    let handle = Arc::new(handle);
+    let name = source("producer");
+    let (inside, held) = mpsc::channel();
+    let (release, go) = mpsc::channel::<()>();
+    let go = std::sync::Mutex::new(go);
+    handle
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .commit_hook(Some(move || {
+            inside.send(()).expect("the case waits for the call");
+            go.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv()
+                .expect("the case releases the call");
+            true
+        }))
+        .expect("install the commit hook");
+    let (calling, refused) = (Arc::clone(&handle), name.clone());
+    let call = std::thread::spawn(move || calling.append(&refused, &arrival("in flight")));
+    held.recv()
+        .expect("the call holds the handle inside its commit");
+    let (named, tid) = mpsc::channel();
+    let reading = Arc::clone(&handle);
+    let read = std::thread::spawn(move || {
+        let task = std::fs::read_link("/proc/thread-self").expect("the thread's own entry");
+        named.send(task).expect("the case reads the thread's state");
+        reading.is_dead()
+    });
+    let task = tid.recv().expect("the reading thread's entry");
+    let stat = Path::new("/proc").join(task).join("stat");
+    loop {
+        if read.is_finished() {
+            break;
+        }
+        let text = std::fs::read_to_string(&stat).unwrap_or_default();
+        let state = text.rsplit_once(") ").map(|(_, rest)| rest.as_bytes()[0]);
+        if state == Some(b'S') {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    let ahead = read.is_finished();
+    release.send(()).expect("the call goes on");
+    let answer = call.join().expect("the call returns");
+    assert_eq!(
+        answer.map_err(|error| error.kind()),
+        Err(PortErrorKind::OutcomeUnknown),
+        "the refused commit closes the handle"
+    );
+    assert!(!ahead, "is_dead answered while the call held the handle");
+    assert!(
+        read.join().expect("the read returns"),
+        "is_dead reads the call's end"
+    );
+    drop(handle);
+    case.remove();
+}
