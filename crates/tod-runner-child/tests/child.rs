@@ -643,6 +643,36 @@ fn the_tracing_wait_paces_on_through_a_dead_line_and_a_failed_read_while_the_ent
         reads.is_empty(),
         "the wait paces on through an X line, two failed reads and a Z line of process group -1 while the entry stands, and returns at t"
     );
+    let bad_group = "/proc/7/stat reads: a stat line holds a process group: -2";
+    let gone = "7 exited ahead of a tracing stop";
+    for (line, stands, held) in [
+        ("7 (sh) S 5 -2 7 0", true, bad_group),
+        ("7 (sh) X 5 -2 7 0", false, gone),
+    ] {
+        let mut reads = vec![b"7 (sh) t 5 7 7 0".to_vec(), line.as_bytes().to_vec()];
+        let wait = std::panic::AssertUnwindSafe(|| {
+            peer::tracing_stop(
+                7,
+                || reads.pop().map(Ok).expect("the wait reads a t line"),
+                || stands,
+            );
+        });
+        let Err(refused) = std::panic::catch_unwind(wait) else {
+            panic!("the wait fails at the stat line {line}");
+        };
+        let message = refused
+            .downcast_ref::<String>()
+            .expect("the wait's failure holds its message");
+        assert!(
+            message.contains(held),
+            "the failure at the stat line {line} names {held}: {message}"
+        );
+        assert_eq!(
+            reads.len(),
+            1,
+            "the wait fails at {line}, its first read, and leaves the t line unread"
+        );
+    }
 
     for (stands, due) in [(false, 1), (true, ZOMBIE_PACES + 1)] {
         let mut reads = 0;
