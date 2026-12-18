@@ -24,6 +24,10 @@ the leaf's public key are one key pair.
 is the same 16 KiB, so a direct caller of the listener has the bound that the entry has. The figure is a working
 figure of the listener, as `ANCHOR_BYTES` is.
 
+A `Serving` is not `Send`. A private marker field keeps the handle that joins the workers on the thread that
+made it: a handler is `Send` and `Sync`, so it can hold no `Serving`, and no worker joins itself by dropping one.
+The entry keeps the value on its own thread and joins every worker at shutdown, as before.
+
 "A handler is called with the gate's `Admission`, which shows the action and the declared length": from this
 change the admission also shows the principal's one value, `Admission::principal`, which no handler reads in this
 increment.

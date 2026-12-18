@@ -310,6 +310,7 @@ impl Bound {
         let mut serving = Serving {
             shared,
             workers: Vec::with_capacity(WORKERS),
+            owner: std::marker::PhantomData,
         };
         let mut stop = serving.shared.stop();
         for _ in 0..WORKERS {
@@ -328,10 +329,23 @@ impl Bound {
 /// `accept` ends at the socket's receive timeout of `PAUSE`. A worker inside `Listener::connection` returns
 /// when that call returns, under the connection's own deadlines. The listening socket closes when the last
 /// worker has returned and the `Serving` is dropped.
+///
+/// Only the thread that creates a `Serving` can drop it to stop its workers.
+///
+/// ```compile_fail
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Serving>();
+/// ```
+///
+/// ```
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Bound>();
+/// ```
 #[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    owner: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Drop for Serving {
