@@ -840,9 +840,17 @@ mod tests {
     #[test]
     fn fresh_takes_the_first_free_name_of_its_prefix_and_leaves_each_occupied_one() {
         let parent = scratch("fresh-parent");
+        fs::set_permissions(parent.path(), Permissions::from_mode(0o2700))
+            .expect("the parent's mode is set");
+        let inherited = mode(parent.path()) & 0o2000;
         let first = super::FRESH.load(super::Ordering::Relaxed);
         let case = Scratch::fresh(parent.path(), "stores-fresh").expect("a new scratch directory");
         let next = super::FRESH.load(super::Ordering::Relaxed);
+        assert_eq!(
+            mode(case.path()) & !inherited,
+            0o700,
+            "the root is owner-only beside the set-group-id bit of its parent"
+        );
         let prefix = format!("stores-fresh-{}-", std::process::id());
         let name = case.path().file_name().unwrap().to_str().unwrap();
         let suffix = name.strip_prefix(&prefix).unwrap();
@@ -855,6 +863,18 @@ mod tests {
             .mode(0o750)
             .create(&held)
             .expect("a directory at the first name");
+        let file = held.join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a file in the directory");
+        let names = |dir: &Path| {
+            let listed = fs::read_dir(dir).expect("the directory lists");
+            let mut names: Vec<_> = listed
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
         let link = case.path().join("held-1");
         symlink(&held, &link).expect("a link at the second name");
         let identity = |path: &Path| {
@@ -867,6 +887,13 @@ mod tests {
         let after = [identity(&held), identity(&link)];
         assert_eq!(after, before, "each occupied name keeps its inode and mode");
         assert_eq!(fs::read_link(&link).expect("the link remains"), held);
+        assert_eq!(names(&held), ["file"], "the directory keeps its one entry");
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        fs::remove_file(&file).expect("the directory's file is removed");
         fresh
             .remove(&[], &[fresh.path().to_owned()])
             .expect("the fresh directory is removed");
