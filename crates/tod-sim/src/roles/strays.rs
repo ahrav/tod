@@ -130,6 +130,7 @@ enum Call {
     StepAs(Lease),
     DispatchAs(Lease, OperationId),
     RegisterAs(Lease, WaitRequest),
+    StepNaming(EventId, WaitRequest),
 }
 
 fn stranger() -> Option<(TaskId, EventId)> {
@@ -287,16 +288,29 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
             Call::Bind(unbound.id)
         }
         Form::StepCompletion => {
+            let own = own?;
             let unsettled = |id: CorrelationId| {
                 view.wait(id)
                     .is_none_or(|wait| wait.state == WaitState::Open)
             };
             let bound = view.events().find(|event| {
-                event.task.is_some_and(mine)
+                event.task == Some(own)
                     && event.status == EventStatus::Pending
                     && event.correlation_id.is_some_and(unsettled)
             })?;
-            Call::Step(vec![bound.id], StepEnd::Continue)
+            let open = bound.correlation_id.and_then(|id| view.wait(id));
+            match open.filter(|wait| wait.task == own) {
+                Some(wait) => Call::StepNaming(
+                    bound.id,
+                    WaitRequest::new(
+                        wait.correlation_id,
+                        wait.trigger,
+                        wait.deadline,
+                        wait.cancel_rule,
+                    ),
+                ),
+                None => Call::Step(vec![bound.id], StepEnd::Continue),
+            }
         }
     })
 }
@@ -324,7 +338,7 @@ fn owed(form: Form, call: &Call) -> KernelError {
         (Form::DispatchUnknown, _) => E::OutcomeUnknown,
         (_, Call::Dispatch(_)) => E::WrongTask,
         (Form::LeaseMade, _) => E::NotLeased,
-        (Form::RegisterParked, _) => E::IllegalTransition,
+        (Form::RegisterParked, _) | (_, Call::StepNaming(..)) => E::IllegalTransition,
         (_, Call::StepAs(made) | Call::DispatchAs(made, _) | Call::RegisterAs(made, _)) => {
             E::NotFound(Key::Task(made.task))
         }
@@ -362,6 +376,11 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
         }
         Call::Step(handled, then) => {
             let step = Step::new(handled, Vec::new(), Vec::new(), then);
+            let verb = step_verb(&step);
+            fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
+        }
+        Call::StepNaming(event, wait) => {
+            let step = Step::new(vec![event], vec![wait], Vec::new(), StepEnd::Continue);
             let verb = step_verb(&step);
             fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
         }
@@ -418,6 +437,10 @@ fn moved(form: Form, after: &Snapshot, task: Option<TaskId>) -> bool {
 }
 
 fn settled(form: Form, call: &Call, after: &Snapshot) -> bool {
+    if let Call::StepNaming(_, wait) = call {
+        let stored = after.wait(wait.correlation_id);
+        return stored.is_none_or(|wait| wait.state != WaitState::Open);
+    }
     let Call::Dispatch(id) = call else {
         return form == Form::BindCompletion;
     };
