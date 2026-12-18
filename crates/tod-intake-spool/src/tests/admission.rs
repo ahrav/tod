@@ -232,6 +232,15 @@ fn sound_refuses_a_user_other_than_the_files_owner_at_the_owners_step_and_passes
         })
     );
     assert_eq!(listings(), before, "the refusals change nothing");
+    let text = |answer: Result<(u64, u64), OpenError>| answer.map_err(|error| error.to_string());
+    assert_eq!(
+        text(crate::sound(&path, owner.wrapping_add(1))),
+        Err("find the spool's files under this process's user failed with code 0".to_owned())
+    );
+    assert_eq!(
+        text(crate::sound(&path, owner)),
+        Err("find the spool file under one name failed with code 0".to_owned())
+    );
     File::options()
         .write(true)
         .open(&path)
@@ -1695,6 +1704,8 @@ fn driven(named: &std::ffi::OsStr) {
         before,
         "two opens and their closes leave the driver, which runs this case alone, its count of descriptors"
     );
+    let listings = || OWNERS.map(|name| found(&case.join(name)));
+    let listed = listings();
     let refused = launched(&case, std::process::Command::new(&binary))
         .expect("run the child in this mount namespace");
     assert!(
@@ -1702,6 +1713,7 @@ fn driven(named: &std::ffi::OsStr) {
             && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
         "a child in the parent's own mount namespace refuses its handoff"
     );
+    assert_eq!(listings(), listed, "a refused handoff changes nothing");
     let rows = if remapped(&case, &binary) {
         REMAPPED
     } else {
