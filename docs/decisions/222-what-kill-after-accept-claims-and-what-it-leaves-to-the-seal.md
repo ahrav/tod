@@ -36,7 +36,9 @@ that could not start or reported nothing. An unseen fault ends the script after 
 holder's end, before any step of the successor, and the drill runs no end condition, so the line reads `invalid`
 unless a step check found a violation; the unit case
 `a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor` holds it for a holder whose
-dispatch confirmed its write. The operation's `created_at` is the reading the drill gave the holder.
+dispatch confirmed its write, and
+`a_holder_that_ended_after_its_sync_with_no_signal_9_reads_invalid_and_runs_no_end_check` for one that ended
+inside its closure and left the operation `Dispatched` with its line held. The operation's `created_at` is the reading the drill gave the holder.
 *missed* holds where the successor's first claim did not answer `LeaseHeld`, its dispatch did not answer
 `Confirmed`, its record holds no lookup or anything other than a lookup of the operation (`drill::kill::resent`),
 a sum of a reading and an offset passes `u64`, or an answer, a record or the last snapshot's lines and sends of

@@ -212,6 +212,12 @@ pub(super) fn draw(draws: &dyn Entropy, below: u64) -> u64 {
     (draws.next_u128() % u128::from(below)) as u64
 }
 
+pub(super) fn ended(drill: Drill, judge: &mut Judge, facts: &Facts) {
+    if !(drill == Drill::KillAfterAccept && facts.unseen) {
+        judge.end(drill.end());
+    }
+}
+
 pub struct Played {
     pub world: World,
     pub judge: Judge,
@@ -255,9 +261,7 @@ pub fn play(
         }
     };
     facts.missed |= played.is_err();
-    if !(drill == Drill::KillAfterAccept && facts.unseen) {
-        judge.end(drill.end());
-    }
+    ended(drill, &mut judge, &facts);
     Some(Played {
         world,
         judge,

@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -269,6 +270,10 @@ fn holder(
     seed: u64,
     accepted: Accepted,
 ) -> Result<(Kernel, TaskId), Held> {
+    let marked = fs::symlink_metadata(dir.join(MARKER)).is_ok_and(|found| found.is_file());
+    if !marked {
+        return Err(Held::Usage);
+    }
     let uid = stores::run_user().map_err(failed)?;
     let layout = Layout::new(dir).map_err(failed)?;
     if !confined(dir, &layout, uid) {
@@ -329,6 +334,7 @@ fn report_and_wait() {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::AssertUnwindSafe;
     use std::path::Path;
 
     use tod_core::ports::clock::Clock;
@@ -337,14 +343,17 @@ mod tests {
 
     use super::{Cut, KILLED, Run, Schedule, Seen, holder, recover, request};
     use crate::drill::verdict::{Facts, Judge, Verdict};
-    use crate::drill::world::{World, taken};
+    use crate::drill::world::{World, ended, taken};
     use crate::drill::{Drill, Recovery};
     use crate::stores::Scratch;
 
-    #[test]
-    fn a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor() {
+    /// `played` runs the holder in the test process so `accepted` can control whether dispatch returns or panics.
+    fn played(
+        name: &str,
+        accepted: tod_destination_file::Accepted,
+    ) -> (Scratch, World, Judge, Facts, Seen) {
         let binary = std::env::current_exe().expect("the test binary");
-        let case = Scratch::new(binary.parent().unwrap(), "drill-returned").expect("a case");
+        let case = Scratch::new(binary.parent().unwrap(), name).expect("a case");
         let seed = 4;
         let drill = Drill::KillAfterAccept;
         let mut world = World::build(case.path(), drill, !seed).expect("a world");
@@ -353,13 +362,12 @@ mod tests {
         let task = world.kernel.bind(event).expect("a bind").expect("a task");
         world.mark().expect("the marker");
         let at = Clock::now(&*world.clock);
-        let returns = Box::new(|_: &_, _: &_, _: &_| {});
-        let (kernel, held) = holder(world.root(), at, seed, returns).expect("the holder");
+        let (kernel, held) = holder(world.root(), at, seed, accepted).expect("the holder");
         assert_eq!(held, task);
         let lease = kernel.claim(task).expect("the holder's lease");
         let effect = request(KILLED).expect("a request");
         let id = kernel.request_effect(&lease, effect).expect("an effect");
-        assert_eq!(kernel.dispatch(&lease, id), Ok(OperationState::Confirmed));
+        let dispatched = std::panic::catch_unwind(AssertUnwindSafe(|| kernel.dispatch(&lease, id)));
         drop(kernel);
         let mut facts = Facts {
             unseen: true,
@@ -377,16 +385,46 @@ mod tests {
             &mut world, &mut judge, &schedule, &run, &cut, &mut facts, &mut seen,
         );
         script.expect("the script ends");
+        ended(drill, &mut judge, &facts);
+        let confirmed = matches!(dispatched, Ok(Ok(OperationState::Confirmed)));
+        let state = seen.killed.as_ref().map(|operation| operation.state);
+        assert_eq!(state == Some(OperationState::Confirmed), confirmed);
+        (case, world, judge, facts, seen)
+    }
+
+    fn removed(case: Scratch, world: World) {
+        assert!(world.remove(), "the run's names are removed");
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case is removed");
+    }
+
+    #[test]
+    fn a_holder_that_returned_from_its_dispatch_reads_invalid_and_plays_no_successor() {
+        let returns = Box::new(|_: &_, _: &_, _: &_| {});
+        let (case, world, judge, facts, seen) = played("drill-returned", returns);
         assert!(facts.unseen, "{seen:?}");
         let killed = seen.killed.as_ref().map(|operation| operation.state);
         assert_eq!(killed, Some(OperationState::Confirmed));
         assert_eq!((seen.probed_at, seen.taken_at), (None, None), "no claim");
         assert!(world.hook.calls().is_empty(), "the successor made no call");
-        let judged = judge.judged(drill, facts);
+        let judged = judge.judged(Drill::KillAfterAccept, facts);
         assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
         assert!(judged.violations.is_empty(), "{judged:?}");
-        assert!(world.remove(), "the run's names are removed");
-        case.remove(&[], &[case.path().to_path_buf()])
-            .expect("the case is removed");
+        removed(case, world);
+    }
+
+    #[test]
+    fn a_holder_that_ended_after_its_sync_with_no_signal_9_reads_invalid_and_runs_no_end_check() {
+        let ends = Box::new(|_: &_, _: &_, _: &_| panic!("the holder ends inside its closure"));
+        let (case, world, judge, facts, seen) = played("drill-ended", ends);
+        assert!(facts.unseen, "{seen:?}");
+        let killed = seen.killed.as_ref().expect("the holder's operation");
+        assert_eq!(killed.state, OperationState::Dispatched);
+        assert_eq!(killed.receipt, None);
+        assert!(world.hook.calls().is_empty(), "the successor made no call");
+        let judged = judge.judged(Drill::KillAfterAccept, facts);
+        assert_eq!(judged.verdict(), Verdict::Invalid, "{judged:?}");
+        assert!(judged.violations.is_empty(), "no end check: {judged:?}");
+        removed(case, world);
     }
 }
