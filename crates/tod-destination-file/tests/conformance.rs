@@ -2,8 +2,8 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use tod_core::records::{
     CompartmentId, ContentHash, DestinationId, EffectKind, Operation, OperationId, OperationState,
@@ -31,10 +31,6 @@ fn operation(kind: &str, payload: &[u8]) -> Operation {
     operation
 }
 
-static COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// A new directory under the target's temporary directory, made by a call that fails where the name exists,
-/// with one empty file in it. `finish` removes the file and the directory by name; a failed case leaves both.
 struct Scratch {
     dir: PathBuf,
     file: PathBuf,
@@ -42,15 +38,7 @@ struct Scratch {
 
 impl Scratch {
     fn new(case: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("a time after the epoch")
-            .as_nanos();
-        let (pid, count) = (std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-        let name = format!("tod-destination-file-{case}-{pid}-{count}-{nanos}");
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::create_dir(&dir)
-            .unwrap_or_else(|error| panic!("make the new directory {dir:?}: {error}"));
+        let dir = common::scratch_dir(Path::new(env!("CARGO_TARGET_TMPDIR")), case);
         let file = dir.join("destination.jsonl");
         File::create_new(&file)
             .unwrap_or_else(|error| panic!("make the new file {file:?}: {error}"));
@@ -748,7 +736,6 @@ mod hooked {
     use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -763,12 +750,10 @@ mod hooked {
         crate::operation(kind, PAYLOADS[0])
     }
 
-    /// A hooked handle on the case's file whose closure counts its runs.
-    fn counted(path: &Path) -> (HookedDestination, Arc<AtomicUsize>) {
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counter = runs.clone();
-        let accepted: Accepted = Box::new(move |_, _, _| {
-            counter.fetch_add(1, Ordering::SeqCst);
+    fn counted(path: &Path) -> (HookedDestination, Receiver<OperationId>) {
+        let (counter, runs) = mpsc::channel();
+        let accepted: Accepted = Box::new(move |op, _, _| {
+            counter.send(op.id).expect("the case collects the keys");
         });
         let hooked = HookedDestination::open(path, accepted).expect("open the hooked form");
         (hooked, runs)
@@ -786,15 +771,25 @@ mod hooked {
         let ((one, ones), (two, twos)) = (counted(&scratch.file), counted(&scratch.file));
         conformance(&one, &file(), PAYLOADS, &observe, 11);
         conformance_shared(&one, &two, &file(), PAYLOADS, &observe, 12);
-        let held_lines = lines(&scratch.file).len();
-        let runs = [ones.load(Ordering::SeqCst), twos.load(Ordering::SeqCst)];
-        assert_eq!(runs[0] + runs[1], held_lines, "one run for each new key");
-        assert_eq!([synced(&one.calls()), synced(&two.calls())], runs);
-        for hooked in [&one, &two] {
+        let mut keys = Vec::new();
+        for (hooked, runs) in [(&one, ones), (&two, twos)] {
             let calls = hooked.calls();
+            let ids: Vec<_> = runs
+                .try_iter()
+                .map(|id| crate::hex(id.as_bytes()))
+                .collect();
+            assert_eq!(synced(&calls), ids.len());
+            keys.extend(ids);
             let delivers = calls.iter().filter(|call| matches!(call, Call::Deliver(_)));
             assert!(delivers.count() > synced(&calls), "the suites repeat keys");
         }
+        let mut expected: Vec<_> = lines(&scratch.file)
+            .into_iter()
+            .map(|line| line.key)
+            .collect();
+        keys.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(keys, expected, "one closure run for each key on disk");
         scratch.finish();
     }
 
@@ -805,15 +800,14 @@ mod hooked {
         let (first, second) = (operation("first"), operation("second"));
         assert_eq!(one.lookup(&first), Ok(None));
         let line_1 = one.deliver(&first, PAYLOADS[0]).expect("deliver answers");
-        assert_eq!(ones.load(Ordering::SeqCst), 1, "a new key runs the closure");
+        assert_eq!(ones.try_recv(), Ok(first.id));
         let mut reworded = first.clone();
         reworded.payload_hash = ContentHash::of(PAYLOADS[1]);
         assert_eq!(one.deliver(&reworded, PAYLOADS[1]), Ok(line_1.clone()));
         assert_eq!(two.deliver(&first, PAYLOADS[0]), Ok(line_1));
-        let counts = [ones.load(Ordering::SeqCst), twos.load(Ordering::SeqCst)];
-        assert_eq!(counts, [1, 0], "a repeat runs no closure on either handle");
+        assert_eq!(ones.try_iter().chain(twos.try_iter()).count(), 0);
         let line_2 = two.deliver(&second, PAYLOADS[0]).expect("deliver answers");
-        assert_eq!(twos.load(Ordering::SeqCst), 1);
+        assert_eq!(twos.try_recv(), Ok(second.id));
         let (id, other) = (first.id, second.id);
         assert_eq!(
             one.calls(),
@@ -916,7 +910,7 @@ mod hooked {
             .map_err(|error| error.kind());
         assert_eq!(lost, Err(PortErrorKind::OutcomeUnknown), "the armed write");
         assert_eq!(
-            runs.load(Ordering::SeqCst),
+            runs.try_iter().count(),
             2,
             "the armed write ran the closure"
         );
@@ -934,6 +928,7 @@ mod hooked {
     #[derive(Debug, PartialEq, Eq)]
     enum Step {
         Inside,
+        Panicked,
         Answered(Result<Receipt, PortErrorKind>),
     }
 
@@ -972,7 +967,13 @@ mod hooked {
         fn write(&self, operation: Operation) -> std::thread::JoinHandle<()> {
             let (writer, tells) = (self.hooked.clone(), self.tells.clone());
             std::thread::spawn(move || {
-                let answer = kind(writer.deliver(&operation, PAYLOADS[0]));
+                let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    kind(writer.deliver(&operation, PAYLOADS[0]))
+                }))
+                .unwrap_or_else(|panic| {
+                    let _ = tells.send(Step::Panicked);
+                    std::panic::resume_unwind(panic)
+                });
                 tells.send(Step::Answered(answer)).expect("the case waits");
             })
         }
@@ -1058,7 +1059,63 @@ mod hooked {
             before
         );
         assert_eq!(hooked.calls(), [Call::Deliver(fresh.id)]);
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(runs.try_iter().count(), 0);
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_panicking_writer_signals_the_controller() {
+        let scratch = Scratch::new("writer-panic");
+        let first = operation("first");
+        let gate = gated(&scratch.file, first.id);
+        let writer = gate.write(first);
+        assert_eq!(gate.told.recv(), Ok(Step::Inside));
+        drop(gate.release);
+        assert!(writer.join().is_err());
+        assert_eq!(gate.told.try_recv(), Ok(Step::Panicked));
+        scratch.finish();
+    }
+
+    #[test]
+    fn scratch_skips_a_name_left_by_another_run() {
+        let scratch = Scratch::new("collision");
+        let pid = std::process::id();
+        let occupied = scratch
+            .dir
+            .join(format!("tod-destination-file-stale-{pid}-0"));
+        let marker = File::create_new(&occupied).expect("reserve the first name");
+        let dir = crate::common::scratch_dir(&scratch.dir, "stale");
+        assert_ne!(dir, occupied);
+        fs::remove_dir(dir).expect("remove the fresh directory");
+        drop(marker);
+        fs::remove_file(occupied).expect("the occupied name is preserved");
+        scratch.finish();
+    }
+
+    #[test]
+    fn the_hook_accepts_an_encoded_line_that_fits_exactly() {
+        let scratch = Scratch::new("exact-bound");
+        let plain = FileDestination::open(&scratch.file).unwrap();
+        let first = operation("first");
+        plain.deliver(&first, PAYLOADS[0]).unwrap();
+        let len = fs::metadata(&scratch.file).unwrap().len();
+        let fresh = operation("fresh");
+        let (hooked, runs) = counted(&scratch.file);
+        let mut padding = OpenOptions::new().append(true).open(&scratch.file).unwrap();
+        padding.set_len(HookedDestination::BOUND - len - 1).unwrap();
+        padding.write_all(b"\n").unwrap();
+        let longer = [b'x'; 64];
+        assert_eq!(
+            kind(hooked.deliver(&crate::operation("fresh", &longer), &longer)),
+            Err(PortErrorKind::Unavailable)
+        );
+        let receipt = hooked.deliver(&fresh, PAYLOADS[0]).unwrap();
+        assert_eq!(padding.metadata().unwrap().len(), HookedDestination::BOUND);
+        assert_eq!(hooked.lookup(&fresh), Ok(Some(receipt)));
+        assert_eq!(runs.try_iter().collect::<Vec<_>>(), [fresh.id]);
+        let next = operation("next");
+        let receipt = plain.deliver(&next, PAYLOADS[0]).unwrap();
+        assert_eq!(plain.lookup(&next), Ok(Some(receipt)));
         scratch.finish();
     }
 
@@ -1084,6 +1141,14 @@ mod hooked {
             Ok(Some(line_1.clone())),
             "at the bound"
         );
+        assert_eq!(hooked.deliver(&held, PAYLOADS[0]), Ok(line_1.clone()));
+        assert_eq!(
+            kind(hooked.deliver(&fresh, PAYLOADS[0])),
+            Err(Unavailable),
+            "the encoded append exceeds the bound"
+        );
+        assert_eq!(file.metadata().unwrap().len(), HookedDestination::BOUND);
+        assert_eq!(synced(&hooked.calls()), 1);
         file.write_all(b"\n").expect("one byte past the bound");
         let before = fs::read(&scratch.file).expect("read the case's file");
         assert_eq!(before.len() as u64, HookedDestination::BOUND + 1);
@@ -1097,11 +1162,7 @@ mod hooked {
         }
         let after = fs::read(&scratch.file).expect("read the case's file");
         assert!(after == before, "the file keeps its bytes");
-        assert_eq!(
-            runs.load(Ordering::SeqCst),
-            1,
-            "the held key's closure alone"
-        );
+        assert_eq!(runs.try_iter().count(), 1, "the held key's closure alone");
         file.set_len(line).expect("cut the file to its one line");
         assert_eq!(hooked.lookup(&held), Ok(Some(line_1)));
         let (_, bytes) = hooked.read().expect("a read within the bound");
@@ -1131,6 +1192,6 @@ mod hooked {
         assert!(changed, "the file accepted the line's bytes");
         assert_eq!(answer, Err(PortErrorKind::OutcomeUnknown));
         assert_eq!(hooked.calls(), [Call::Deliver(unsynced_write.id)]);
-        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert_eq!(runs.try_iter().count(), 0);
     }
 }

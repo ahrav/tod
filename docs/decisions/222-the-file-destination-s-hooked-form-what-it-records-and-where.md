@@ -4,8 +4,8 @@ Area: File destination
 `tod-destination-file` holds a second type beside `FileDestination`: `HookedDestination`, the hooked form, a
 wrapper that holds one `FileDestination`, a record of its events, an armed flag and the
 caller's closure. It is a wrapper beside the plain form, and no second constructor of `FileDestination`, because
-a wrapper leaves every line of the plain form as it stands: `FileDestination`'s fields, its `open`, its `deliver`
-and its `lookup` keep their bytes, and so do its unit cases and its suite runs. The wrapper stands in the
+a wrapper keeps the callback, arming and call record out of the plain form. `FileDestination` retains its
+uncapped append and lookup behavior and runs the same port suites. The wrapper stands in the
 adapter's own crate, since an adapter crate depends on no other adapter crate and the drill that uses it is a
 command of the binary, and the package `tod` implements no port trait in `src/`.
 
@@ -22,7 +22,7 @@ sink away, places another file under its name and reads the hook's line in the f
 What it records, in the order the events occur, under a mutex of its own: `Call::Deliver(id)` as each `deliver`
 begins, `Call::Lookup(id)` as each `lookup` begins, and `Call::Synced(id)` once a `deliver` appended its key's
 line and that line's data sync returned success, under the file's exclusive lock. `HookedDestination::calls`
-returns a copy of the record. A `lookup` answers through the plain form's `lookup`. A `deliver` takes the plain
+returns a copy of the record. Both forms use the same locked lookup path. A `deliver` takes the plain
 form's handle and lock and calls the module's own `append_once` and `settle`, as the plain `deliver` does, so a
 held key, a partial last line, a failed write, a failed sync and a failed release answer as the plain form
 answers them.
@@ -38,13 +38,12 @@ lock: the drill reads the sink behind the holder's end, when no other handle app
 differs only beside a live appender, which a case cannot order without a wall-clock bound; a caller that reads
 beside a live appender relies on the lock, as the method's rustdoc states.
 
-The same bound holds the hooked form's `deliver` and `lookup`. A `deliver` reads the file's length through the
-descriptor under the exclusive lock, ahead of `append_once`, and a `lookup` reads it ahead of the plain form's
-`lookup`; where the length stands above `BOUND` the call answers `Unavailable`, appends nothing and leaves its
-entry in the record. A `lookup` reads the length before the plain form takes its shared lock, so its read holds
-at most the bound and the lines that writers append between the two. The bound holds the holder child as well,
-which opens a sink it did not make. The plain form's `deliver`, `lookup` and `find` keep their bytes, so the
-service's sink reads its whole file as before. The case
+The same bound holds the hooked form's `deliver` and `lookup`. Each checks the length of its descriptor under
+the lock it holds through the scan: exclusive for delivery, shared for lookup. A fresh delivery also checks
+that the existing bytes plus the complete encoded line fit before it writes. An exact fit is accepted. A
+refusal returns `Unavailable`, appends nothing and leaves the arm available. An accepted line therefore remains
+readable through the hooked form after a lost answer, including a line that ends at the bound. The limit applies
+to the holder child as well; the service uses the plain form without these size checks. The case
 `hooked::a_file_past_the_bound_answers_unavailable_to_both_calls_and_gains_no_byte` fills a file of one held line
 with complete empty lines up to the bound, where a lookup answers, adds one byte, reads `Unavailable` from
 `deliver`, `lookup` and `read` for the held key and a fresh one with the file's bytes unchanged, and reads both
@@ -85,3 +84,12 @@ This sentence of `216-the-file-destination-is-the-service-s-sink.md`, which keep
 "the crate's role is the file destination, which is the service's sink and the destination of the wired tests".
 The crate also holds the hooked form, which the drill `kill-after-accept` uses; the service's sink stays the plain
 form.
+
+Two statements in `62-the-file-destination-holds-one-line-for-each-key.md` apply to the plain form's suite:
+
+- "The crate's own cases stand under `conformance::destination::`, the graded filter." The hooked form's cases
+  stand under `hooked::` in the same test target and run in the workspace suite.
+- "Each case besides the two over the process filesystem makes its file in a new directory under the target's
+  temporary directory, names the file on standard error, and removes both by name once it has passed." The
+  hooked form adds a third Linux procfs case. It opens `/proc/thread-self/comm` and restores the thread name
+  after observing a successful write followed by a failed sync.

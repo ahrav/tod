@@ -14,8 +14,9 @@
 //! `<K>` is the operation id and `<H>` the payload hash, each as 64 lowercase hex digits; `<D>` and `<P>` are the
 //! lowercase hex of the destination text's bytes and of the payload; `<n>` is the line's ordinal from 1.
 //!
-//! Each `deliver` and `lookup` reads the whole file under the file's lock, and under contention it waits for that
-//! lock with no bound.
+//! The plain destination may scan the whole file while holding its lock. The hooked destination rejects scans
+//! of files larger than [`HookedDestination::BOUND`] and appends that would exceed that bound. Both forms may
+//! wait indefinitely for the lock.
 
 #![forbid(unsafe_code)]
 
@@ -279,18 +280,22 @@ enum Delivery {
 
 /// The receipt of the write held under `key`, or of the line this call appends and syncs. A file whose last line
 /// is partial takes no further line.
-fn append_once(
+fn append_once<const HOOKED: bool>(
     file: &File,
     operation: &Operation,
     key: &str,
     payload: &[u8],
 ) -> Result<Delivery, PortError> {
+    let length = if HOOKED { bounded(file)? } else { 0 };
     let lines = match find(file, key.as_bytes())? {
         Found::Held(receipt) => return Ok(Delivery::Held(receipt)),
         Found::Absent { lines } => lines,
         Found::Torn | Found::TornUnderKey => return Err(partial_line()),
     };
     let receipt = receipt(lines + 1);
+    if HOOKED {
+        within(length.saturating_add((payload.len() as u64).saturating_mul(2)))?;
+    }
     let line = format!(
         concat!(
             "{}",
@@ -304,6 +309,9 @@ fn append_once(
         hex(operation.payload_hash.as_bytes()),
         receipt.as_str(),
     );
+    if HOOKED {
+        within(length.saturating_add(line.len() as u64))?;
+    }
     append_synced(file, line.as_bytes(), |file| file.sync_data())?;
     Ok(Delivery::Appended(receipt))
 }
@@ -315,7 +323,7 @@ impl Destination for FileDestination {
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let delivered = append_once(file, operation, &key, payload);
+        let delivered = append_once::<false>(file, operation, &key, payload);
         let released = file.unlock();
         // A line this call appended and synced stands whatever the release answers.
         let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
@@ -325,12 +333,22 @@ impl Destination for FileDestination {
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.lookup_locked(operation, |_| Ok(()))
+    }
+}
+
+impl FileDestination {
+    fn lookup_locked(
+        &self,
+        operation: &Operation,
+        check: impl FnOnce(&File) -> Result<(), PortError>,
+    ) -> Result<Option<Receipt>, PortError> {
         let key = key_prefix(operation);
         let mut handle = self.handle();
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock_shared()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let found = find(file, key.as_bytes());
+        let found = check(file).and_then(|()| find(file, key.as_bytes()));
         let released = file.unlock();
         match settle(&mut handle, released, found, |_| false)? {
             Found::Held(receipt) => Ok(Some(receipt)),
@@ -459,7 +477,7 @@ impl HookedDestination {
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let delivered = bounded(file).and_then(|()| append_once(file, operation, &key, payload));
+        let delivered = append_once::<true>(file, operation, &key, payload);
         let mut taken = None;
         if let Ok(Delivery::Appended(_)) = delivered {
             let mut record = self.record();
@@ -485,10 +503,10 @@ fn within(length: u64) -> Result<(), PortError> {
     Ok(())
 }
 
-fn bounded(file: &File) -> Result<(), PortError> {
+fn bounded(file: &File) -> Result<u64, PortError> {
     let found = file.metadata();
     let found = found.map_err(|error| failed(PortErrorKind::Unavailable, "length read", &error))?;
-    within(found.len())
+    within(found.len()).map(|()| found.len())
 }
 
 /// What an appending `deliver` read under the record's lock: the record through its `Synced`, and whether it took
@@ -515,10 +533,14 @@ impl Destination for HookedDestination {
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
         self.record().push(Call::Lookup(operation.id));
-        bounded(self.plain.handle().as_ref().ok_or_else(retired)?)?;
-        self.plain.lookup(operation)
+        self.plain
+            .lookup_locked(operation, |file| bounded(file).map(|_| ()))
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 #[cfg(test)]
 mod tests {
@@ -526,8 +548,6 @@ mod tests {
     use std::fs::{self, File, TryLockError};
     use std::io::{self, ErrorKind, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::destination::Destination;
@@ -623,8 +643,6 @@ mod tests {
         assert_eq!(synced(Ok(())), (Ok(()), line));
     }
 
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-
     /// A new directory under the system's temporary directory with one empty file in it. `finish` removes
     /// both by name.
     struct Scratch {
@@ -634,14 +652,7 @@ mod tests {
 
     impl Scratch {
         fn new(case: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("a time after the epoch")
-                .as_nanos();
-            let (pid, count) = (std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-            let name = format!("tod-destination-file-unit-{case}-{pid}-{count}-{nanos}");
-            let dir = std::env::temp_dir().join(name);
-            fs::create_dir(&dir).expect("make the case's new directory");
+            let dir = super::common::scratch_dir(&std::env::temp_dir(), &format!("unit-{case}"));
             let file = dir.join("destination.jsonl");
             File::create_new(&file).expect("make the case's new file");
             Self { dir, file }
@@ -690,6 +701,30 @@ mod tests {
         Lookup,
     }
 
+    #[test]
+    fn lookup_checks_length_while_holding_the_shared_lock() {
+        let scratch = Scratch::new("lookup-length");
+        let destination = scratch.open();
+        let probe = File::options()
+            .read(true)
+            .write(true)
+            .open(&scratch.file)
+            .unwrap();
+        probe.set_len(super::HookedDestination::BOUND + 1).unwrap();
+        let checked = destination.lookup_locked(&operation("fresh", b""), |file| {
+            assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+            probe.try_lock_shared().expect("lookups may share the lock");
+            probe.unlock().unwrap();
+            super::bounded(file).map(|_| ())
+        });
+        assert_eq!(
+            checked.map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        assert!(lock_is_free(&scratch.file));
+        scratch.finish();
+    }
+
     /// `settle` receives the simulated release error while the descriptor still holds the file lock.
     fn settle_a_failed_release(
         destination: &FileDestination,
@@ -703,7 +738,7 @@ mod tests {
         let answer = match verb {
             Verb::Deliver => {
                 file.lock().expect("take the exclusive lock");
-                let delivered = append_once(file, operation, &key, payload);
+                let delivered = append_once::<false>(file, operation, &key, payload);
                 let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
                 settle(&mut handle, failed_release(), delivered, appended).map(|delivery| {
                     match delivery {
