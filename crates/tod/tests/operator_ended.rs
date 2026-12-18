@@ -657,10 +657,14 @@ impl Run {
         }
         let names = names_under(&self.data);
         let private = names.iter().filter(|name| name.contains("/.new-"));
+        let private: Vec<&String> = private.collect();
+        let length =
+            |name: &&String| std::fs::metadata(self.data.join(name)).map_or(0, |meta| meta.len());
+        let bytes: u64 = private.iter().map(length).sum();
         println!(
-            "private: case={name} names_under_the_root={} private_names={}",
+            "private: case={name} names_under_the_root={} private_names={} private_bytes={bytes}",
             names.len(),
-            private.count()
+            private.len()
         );
         for (left, count) in &self.left {
             println!("left: case={name} name={left} count={count}");
