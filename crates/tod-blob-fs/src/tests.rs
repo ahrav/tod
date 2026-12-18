@@ -3513,7 +3513,7 @@ mod first_use {
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -4157,7 +4157,7 @@ mod first_use {
         let unsignalled = second_leg.swap(false, Ordering::SeqCst);
         let _ = release.send(());
         let peer_busy = checkpointing.join().expect("the peer's thread ends");
-        let error = first.expect_err("the first leg's step meets the checkpoint lock");
+        let error = first.expect_err("the first leg's BEGIN IMMEDIATE meets the peer's write lock");
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         assert_eq!(error.detail(), BUSY);
         assert_eq!(first_fault, None, "a busy step quarantines nothing");
@@ -4200,25 +4200,27 @@ mod first_use {
             140,
             Durability::Full,
         );
-        let holder: Arc<Mutex<Option<Connection>>> = Arc::new(Mutex::new(None));
         let calls = Arc::new(AtomicUsize::new(0));
-        let (slot, called) = (Arc::clone(&holder), Arc::clone(&calls));
-        let store = adopted(&peer, |connection| {
-            connection
-                .busy_handler(Some(move |_| {
-                    called.fetch_add(1, Ordering::SeqCst);
-                    slot.lock()
-                        .expect("lock the writing peer's slot")
-                        .take()
-                        .is_some_and(|writer| writer.execute_batch("ROLLBACK").is_ok())
-                }))
-                .expect("install the handle's busy handler");
-        });
+        let called = Arc::clone(&calls);
+        let store = adopted(&peer, |_| {});
         let writer = open_file(&peer.path).expect("open the writing peer");
         writer
             .execute_batch("BEGIN IMMEDIATE")
             .expect("the writing peer takes the write lock");
-        *holder.lock().expect("lock the writing peer's slot") = Some(writer);
+        let mut writer = Some(writer);
+        store
+            .lock()
+            .open
+            .get_mut(&peer.at)
+            .expect("the handle holds the compartment")
+            .connection
+            .busy_handler(Some(move |_| {
+                called.fetch_add(1, Ordering::SeqCst);
+                writer
+                    .take()
+                    .is_some_and(|writer| writer.execute_batch("ROLLBACK").is_ok())
+            }))
+            .expect("install the handle's busy handler");
         assert_eq!(
             store.put(peer.at, B),
             Ok(ContentHash::of(B)),
@@ -4228,13 +4230,6 @@ mod first_use {
             calls.load(Ordering::SeqCst),
             1,
             "the first use's BEGIN IMMEDIATE meets the peer's write lock and waits under the handle's busy handler"
-        );
-        assert!(
-            holder
-                .lock()
-                .expect("lock the writing peer's slot")
-                .is_none(),
-            "the busy handler ended the peer's transaction"
         );
         assert_eq!(store.fault(), None);
         assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -4315,11 +4310,27 @@ mod first_use {
         );
         let armed = Arc::new(AtomicBool::new(false));
         let ignoring = Arc::clone(&armed);
+        let record = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&record);
         let store = adopted(&peer, |connection| {
             no_wait(connection);
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
-                    if ignoring.load(Ordering::SeqCst) && checkpoint_statement(&context.action) {
+                    if !ignoring.load(Ordering::SeqCst) {
+                        return Authorization::Allow;
+                    }
+                    let entry = match context.action {
+                        AuthAction::Pragma {
+                            pragma_name,
+                            pragma_value,
+                        } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                            Some(pragma_value.unwrap_or_default().to_owned())
+                        }
+                        AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                        _ => None,
+                    };
+                    seen.lock().expect("lock the record").extend(entry);
+                    if checkpoint_statement(&context.action) {
                         Authorization::Ignore
                     } else {
                         Authorization::Allow
@@ -4332,6 +4343,16 @@ mod first_use {
         let error = store
             .put(peer.at, B)
             .expect_err("a checkpoint with no row fails");
+        armed.store(false, Ordering::SeqCst);
+        assert_eq!(
+            *record.lock().expect("lock the record"),
+            ["NOOP"],
+            "the reading returns no row, and the first use compiles no BEGIN and no pass behind it"
+        );
+        assert!(
+            !store.lock().open[&peer.at].synced,
+            "the mark of the first use stays unset"
+        );
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         let fault = store.fault().expect("the handle is quarantined");
         assert_eq!(
@@ -7158,6 +7179,7 @@ mod first_use {
             }
             let log = log_len(&peer.path);
             assert!(log > 1 << 20, "the log runs past one piece of 1 MiB");
+            written();
             let marks = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&marks);
             let store = adopted(&peer, |connection| {
@@ -7445,67 +7467,157 @@ mod first_use {
         }
 
         #[test]
-        fn a_handle_admitted_beside_an_empty_log_holds_its_close_checkpoint_behind_a_failed_second_write()
-         {
+        fn beside_an_empty_log_at_admission_a_failed_first_use_holds_the_close_checkpoint() {
+            for (leg, draw) in [("begin", 141), ("pass", 144), ("sync", 145)] {
+                let peer = peer(
+                    &format!("beside_an_empty_log_at_admission_{leg}"),
+                    draw,
+                    Durability::Full,
+                );
+                assert_eq!(
+                    peer.connection
+                        .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .expect("run the peer's truncating checkpoint"),
+                    (0, 0, 0)
+                );
+                assert_eq!(
+                    log_len(&peer.path),
+                    0,
+                    "{leg}: the log is empty at the admission"
+                );
+                let armed = Arc::new(AtomicBool::new(false));
+                let fired = Arc::new(AtomicBool::new(false));
+                let (due, seen) = (Arc::clone(&armed), Arc::clone(&fired));
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            let refused = match leg {
+                                "begin" => matches!(context.action, AuthAction::Transaction { .. }),
+                                "pass" => truncating_statement(&context.action),
+                                _ => false,
+                            };
+                            if refused && due.load(Ordering::SeqCst) {
+                                seen.store(true, Ordering::SeqCst);
+                                return Authorization::Deny;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                assert!(
+                    !settings(&store, peer.at).1,
+                    "{leg}: beside an empty log the admission puts the caller's close setting back at once"
+                );
+                insert(&peer.connection, b"the peer's payload C");
+                assert!(log_len(&peer.path) > 0, "{leg}: the peer fills the log");
+                drop(peer.connection);
+                let before = snapshot(&peer.path);
+                armed.store(true, Ordering::SeqCst);
+                let log = sidecar(&peer.path, "-wal");
+                let aside = peer.dir.made_file(peer.dir.join("aside"));
+                if leg == "sync" {
+                    fs::rename(&log, &aside).expect("move the log's name aside");
+                    std::os::unix::fs::symlink("/dev/zero", &log)
+                        .expect("link the log's name to a device that refuses a sync");
+                }
+                let put = store.put(peer.at, B);
+                if leg == "sync" {
+                    fs::remove_file(&log).expect("remove the link");
+                    fs::rename(&aside, &log).expect("restore the log's name");
+                }
+                let error = put.expect_err("the failed first use fails the put");
+                assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+                let fault = store.fault().expect("the handle is quarantined");
+                let expected = if leg == "sync" {
+                    ("sync the compartment's log", ErrorClass::Io, 22)
+                } else {
+                    ("empty the compartment's log", ErrorClass::Other, 23)
+                };
+                assert_eq!(
+                    (fault.step, fault.class, fault.code),
+                    expected,
+                    "{leg}: {fault}"
+                );
+                assert_eq!(
+                    fired.load(Ordering::SeqCst),
+                    leg != "sync",
+                    "{leg}: the authorizer refuses the statement its leg names"
+                );
+                assert!(
+                    settings(&store, peer.at).1,
+                    "{leg}: the quarantining failure turns the close checkpoint off"
+                );
+                drop(store);
+                assert!(
+                    snapshot(&peer.path) == before,
+                    "{leg}: the handle's close as the file's last connection copies no frame and keeps the log"
+                );
+                peer.dir.finish();
+            }
+        }
+
+        #[test]
+        fn an_ignored_rollback_of_the_second_write_holds_the_pass_back_as_busy() {
+            use rusqlite::hooks::TransactionOperation;
             let peer = peer(
-                "a_handle_admitted_beside_an_empty_log_holds",
-                141,
+                "an_ignored_rollback_of_the_second_write",
+                146,
                 Durability::Full,
             );
-            assert_eq!(
-                peer.connection
-                    .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    })
-                    .expect("run the peer's truncating checkpoint"),
-                (0, 0, 0)
-            );
-            assert_eq!(log_len(&peer.path), 0, "the log is empty at the admission");
             let armed = Arc::new(AtomicBool::new(false));
             let due = Arc::clone(&armed);
             let store = adopted(&peer, |connection| {
                 connection
                     .authorizer(Some(move |context: AuthContext<'_>| {
-                        if matches!(context.action, AuthAction::Transaction { .. })
-                            && due.load(Ordering::SeqCst)
+                        if matches!(
+                            context.action,
+                            AuthAction::Transaction {
+                                operation: TransactionOperation::Rollback
+                            }
+                        ) && due.swap(false, Ordering::SeqCst)
                         {
-                            return Authorization::Deny;
+                            return Authorization::Ignore;
                         }
                         Authorization::Allow
                     }))
                     .expect("install the authorizer");
             });
-            assert!(
-                !settings(&store, peer.at).1,
-                "beside an empty log the admission puts the caller's close setting back at once"
-            );
-            insert(&peer.connection, b"the peer's payload C");
-            assert!(log_len(&peer.path) > 0, "the peer fills the log");
-            peer.connection
-                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-                .expect("hold the peer's close checkpoint");
-            drop(peer.connection);
-            let before = snapshot(&peer.path);
             armed.store(true, Ordering::SeqCst);
             let error = store
                 .put(peer.at, B)
-                .expect_err("a denied BEGIN IMMEDIATE fails the second write");
-            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
-            let fault = store.fault().expect("the handle is quarantined");
+                .expect_err("the pass meets the handle's own transaction");
+            assert!(
+                !armed.load(Ordering::SeqCst),
+                "the authorizer ignored the second write's ROLLBACK"
+            );
             assert_eq!(
-                (fault.step, fault.class, fault.code),
-                ("empty the compartment's log", ErrorClass::Other, 23),
-                "{fault}"
+                (error.kind(), error.detail()),
+                (
+                    PortErrorKind::Unavailable,
+                    "empty the compartment's log failed: busy error, code 6"
+                ),
+                "the pass inside the transaction answers the engine's lock as busy"
             );
-            assert!(
-                settings(&store, peer.at).1,
-                "the quarantining failure of the second write turns the close checkpoint off"
+            assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
+            {
+                let state = store.lock();
+                let entry = &state.open[&peer.at];
+                assert!(!entry.synced, "the first use stays owed");
+                assert!(
+                    entry.connection.is_autocommit(),
+                    "the cleanup behind the failed put ends the transaction"
+                );
+            }
+            assert!(log_len(&peer.path) > 0, "the pass copies nothing");
+            assert_eq!(
+                store.put(peer.at, B),
+                Ok(ContentHash::of(B)),
+                "the next put runs the first use again"
             );
-            drop(store);
-            assert!(
-                snapshot(&peer.path) == before,
-                "the handle's close as the file's last connection copies no frame and keeps the log"
-            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            drop((store, peer.connection));
             peer.dir.finish();
         }
 
@@ -7570,6 +7682,7 @@ mod first_use {
                 len > counted,
                 "the log's file holds {len} bytes, past the {counted} bytes of its {frames} frames"
             );
+            written();
             let marks = Arc::new(Mutex::new(Vec::new()));
             let seen = Arc::clone(&marks);
             let store = adopted(&peer, |connection| {
