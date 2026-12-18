@@ -40,8 +40,12 @@ end the stored wait must carry the claimed task and the drawn deadline. Each of 
 answer `AlreadySettled` with the first settlement's state, and the stored wait's state must equal it: `Completed`
 for an early run and `Cancelled` for a late one. Each take-in must store its one arrival as exactly one event,
 whose id the script binds or settles with. The completion's event must read `Handled` and bound to the wait's
-task after the registration of an early run and after each completion call. What it claims: over the stores on disk, the cancel takes effect, the
-first settlement stands and no
+task after the registration of an early run and after each completion call. At the script's end the store must
+hold exactly one wait. The record store removes no row, so one wait at the end is one wait at each snapshot behind
+the registration, and a kernel that registers a second wait of the task and cancels both reads `fail`; the case
+`a_second_stored_wait_of_the_task_reads_fail_by_a_missed_answer_alone` stores such a wait ahead of a late run,
+whose cancel settles both, and reads a missed answer alone. What it claims: over the stores on disk, the cancel
+takes effect, the first settlement stands and no
 later call rewrites the wait, which `i3_c` judges at each step behind it, and `end_waits` finds the wait settled.
 The drawn order shows in the stores of a late run alone, where the completion's event is taken in before the
 deadline when the completion goes first and at the deadline when the timeout goes first; in an early run both

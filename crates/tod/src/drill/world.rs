@@ -317,9 +317,9 @@ mod tests {
     use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
     use tod_core::predicates::{HeldWrite, check_state};
     use tod_core::records::{
-        Alert, CompartmentId, ContentHash, DeliveryKey, DestinationId, EffectKind, Event, EventId,
-        EventKind, Key, Operation, OperationId, Position, Receipt, ScopeId, Serves, TaskId,
-        Timestamp, WaitState,
+        Alert, CompartmentId, ContentHash, CorrelationId, DeliveryKey, DestinationId, EffectKind,
+        Event, EventId, EventKind, Key, Operation, OperationId, Position, Receipt, ScopeId, Serves,
+        TaskId, Timestamp, Wait, WaitState,
     };
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_store_sqlite::HostClock;
@@ -798,6 +798,44 @@ mod tests {
             assert_eq!(judged.verdict(), verdict, "shift {shift}: {judged:?}");
             assert!(played.world.remove(), "the run's names are removed");
         }
+        finish(&case);
+    }
+
+    #[test]
+    fn a_second_stored_wait_of_the_task_reads_fail_by_a_missed_answer_alone() {
+        let case = case("drill-second-wait");
+        let drawn = |seed: u64| cancel_wait::Schedule::draw(&InMemoryEntropy::new(seed));
+        let seed = (0..64)
+            .find(|seed| !drawn(*seed).early)
+            .expect("a late run");
+        let world = World::build(case.path(), Drill::CancelWait, !seed).expect("a world");
+        let reference = played(Drill::CancelWait, seed, world, Recovery::Played);
+        let last = reference.judge.last().expect("a snapshot");
+        let stored: Vec<Wait> = last.waits().cloned().collect();
+        assert_eq!(stored.len(), 1, "the one wait the script registered");
+        let judged = reference.judge.judged(Drill::CancelWait, reference.facts);
+        assert_eq!(judged.verdict(), Verdict::Pass, "{judged:?}");
+        assert!(reference.world.remove(), "the run's names are removed");
+        let world = World::build(case.path(), Drill::CancelWait, !seed).expect("a world");
+        let mut second = stored[0].clone();
+        second.correlation_id = CorrelationId::mint(START, 1).expect("an id");
+        second.state = WaitState::Open;
+        assert_ne!(second.correlation_id, stored[0].correlation_id);
+        let put = Transaction::new().put(Record::Wait(second.clone()), Expect::Absent);
+        world.opened.records.commit(put).expect("a commit");
+        let played = played(Drill::CancelWait, seed, world, Recovery::Played);
+        let last = played.judge.last().expect("a snapshot");
+        let states: Vec<WaitState> = last.waits().map(|wait| wait.state).collect();
+        assert_eq!(states, [WaitState::Cancelled; 2], "the cancel settled both");
+        let judged = played.judge.judged(Drill::CancelWait, played.facts);
+        let facts = judged.facts();
+        assert!(facts.missed, "{judged:?}");
+        assert!(
+            !facts.unseen && !facts.violated && !facts.unpremised,
+            "{judged:?}"
+        );
+        assert_eq!(judged.verdict(), Verdict::Fail, "{judged:?}");
+        assert!(played.world.remove(), "the run's names are removed");
         finish(&case);
     }
 

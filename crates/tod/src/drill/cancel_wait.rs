@@ -103,6 +103,7 @@ pub(super) fn script(
         }
     }
     facts.missed |= wait(judge) != Some((first, task, deadline));
+    facts.missed |= judge.last().map(|last| last.waits().count()) != Some(1);
     Ok(())
 }
 
