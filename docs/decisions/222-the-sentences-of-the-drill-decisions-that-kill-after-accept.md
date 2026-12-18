@@ -110,7 +110,10 @@ From `221-the-drill-s-cases-remove-their-case-directory-whole.md`:
 
 The drill's world and the unit fixtures of `crates/tod/src/drill/kill.rs` and `crates/tod/src/drill/world.rs`
 use `stores::Scratch::fresh`. A directory name includes the case name, process id, per-process serial number and
-attempt number. Exclusive directory creation decides whether the name is available. An occupied name stays
+attempt number. The serial number is a count of `fresh` alone: `Scratch::new` keeps the count it landed with,
+which rises by one with each call of `new` in the process, and a call of `fresh` spends none of it; the case below
+holds that a call of `fresh` between two calls of `new` leaves their counts in sequence. Exclusive directory
+creation decides whether the name is available. An occupied name stays
 untouched. `fresh` tries 16 names of one prefix, the constant `stores::ATTEMPTS`, and answers `AlreadyExists`
 where each of them stands; the case
 `fresh_takes_the_first_free_name_of_its_prefix_and_leaves_each_occupied_one` holds it. The helper of the file

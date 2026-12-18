@@ -263,6 +263,7 @@ pub enum Place {
 pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
+static FRESH: AtomicU64 = AtomicU64::new(0);
 
 /// `Scratch::fresh` tries up to `ATTEMPTS` names for its prefix, taking the first free name and leaving
 /// occupied names untouched.
@@ -302,7 +303,7 @@ impl Scratch {
 
     /// The caller must meet the root ownership requirements of [`Self::new`].
     pub fn fresh(root: &Path, name: &str) -> io::Result<Self> {
-        let count = MADE.fetch_add(1, Ordering::Relaxed);
+        let count = FRESH.fetch_add(1, Ordering::Relaxed);
         Self::available(root, &format!("{name}-{}-{count}", std::process::id()))
     }
 
@@ -797,9 +798,9 @@ mod tests {
     #[test]
     fn fresh_takes_the_first_free_name_of_its_prefix_and_leaves_each_occupied_one() {
         let parent = scratch("fresh-parent");
-        let first = super::MADE.load(super::Ordering::Relaxed);
+        let first = super::FRESH.load(super::Ordering::Relaxed);
         let case = Scratch::fresh(parent.path(), "stores-fresh").expect("a new scratch directory");
-        let next = super::MADE.load(super::Ordering::Relaxed);
+        let next = super::FRESH.load(super::Ordering::Relaxed);
         let prefix = format!("stores-fresh-{}-", std::process::id());
         let name = case.path().file_name().unwrap().to_str().unwrap();
         let suffix = name.strip_prefix(&prefix).unwrap();
@@ -843,6 +844,22 @@ mod tests {
             "no name past the budget"
         );
         fs::remove_file(link).expect("the link is removed");
+        let count = |made: &Scratch| {
+            let name = made.path().file_name().unwrap().to_str().unwrap();
+            let count = name.rsplit('-').next().unwrap().parse::<u64>();
+            count.expect("the count of `new` ends the name")
+        };
+        let in_sequence = (0..4).any(|_| {
+            let one = Scratch::new(case.path(), "sequence").expect("a first directory");
+            let between = Scratch::fresh(case.path(), "sequence").expect("a fresh one");
+            let two = Scratch::new(case.path(), "sequence").expect("a second directory");
+            for made in [&one, &between, &two] {
+                made.remove(&[], &[made.path().to_owned()])
+                    .expect("the directory is removed");
+            }
+            count(&two) == count(&one) + 1
+        });
+        assert!(in_sequence, "`fresh` between two calls of `new`");
         case.remove(&rest, &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
         parent
