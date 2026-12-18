@@ -18,6 +18,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rusqlite::Connection;
 use tod::cli::Command;
 use tod::operator::{self, Exit};
 use tod::serve::health::{Reason, Status};
@@ -31,7 +32,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, EventStatus, Task, TaskState};
 use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
-use tod_intake_spool::IntakeSpool;
+use tod_intake_spool::{FILE_NAME, IntakeSpool};
 use tod_kernel::{EndCause, PassKind};
 use tod_listener_https::{Answer, Code, Handler, Refusals};
 
@@ -628,7 +629,19 @@ fn seen(layout: &Layout, clock: &StoreClock, sent: &[Sent]) -> String {
 }
 
 fn alerts(layout: &Layout, root: &Path, clock: &StoreClock) -> String {
-    let listed = caught(|| {
+    match listed(layout, root, clock, &["alert "]) {
+        Ok(alerts) => format!("alerts {alerts:?}"),
+        Err(error) => format!("status unread: {error}"),
+    }
+}
+
+fn listed(
+    layout: &Layout,
+    root: &Path,
+    clock: &StoreClock,
+    heads: &[&str],
+) -> Result<Vec<String>, String> {
+    caught(|| {
         let ports = support::operator_ports(layout, clock);
         let root = root.to_path_buf();
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -637,13 +650,114 @@ fn alerts(layout: &Layout, root: &Path, clock: &StoreClock) -> String {
             return Err(String::from_utf8_lossy(&err).into_owned());
         }
         let text = String::from_utf8_lossy(&out);
-        let alerts = text.lines().filter(|line| line.starts_with("alert "));
-        Ok(alerts.map(str::to_owned).collect::<Vec<_>>())
-    });
-    match listed {
-        Ok(alerts) => format!("alerts {alerts:?}"),
-        Err(error) => format!("status unread: {error}"),
+        let named = |line: &&str| heads.iter().any(|head| line.starts_with(head));
+        Ok(text.lines().filter(named).map(str::to_owned).collect())
+    })
+}
+
+fn ticking(pace: &Arc<Pace>) -> Wait {
+    let pace = Arc::clone(pace);
+    Box::new(move |_| {
+        while pace.hold.load(Ordering::SeqCst) {
+            pace.parked.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pace.parked.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        if pace.over.load(Ordering::SeqCst) {
+            Woke::Done
+        } else {
+            Woke::Again
+        }
+    })
+}
+
+fn ticker(clock: &StoreClock, pace: &Arc<Pace>) -> std::thread::JoinHandle<()> {
+    let (clock, pace) = (clock.clone(), Arc::clone(pace));
+    std::thread::spawn(move || {
+        while !pace.over.load(Ordering::SeqCst) {
+            clock.advance(system_ms().saturating_sub(clock.now()));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+fn read_meanwhile(case: &Case, clock: &StoreClock, host: &Hosted) -> String {
+    let layout = case.layout();
+    let done = caught(|| stored(&layout, clock)).map(|records| records.done);
+    format!(
+        "steps {}, tasks done {done:?}; health {}; status {:?}",
+        host.tally.steps.load(Ordering::SeqCst),
+        health_line(&layout),
+        listed(&layout, case.root(), clock, &["source=", "alert "])
+    )
+}
+
+fn held_busy(seconds: u64, sizes: [usize; 3]) -> String {
+    let case = Case::new("serve-taken-busy");
+    let (clock, keys, layout) = (StoreClock::at(system_ms()), support::keys(), case.layout());
+    let pace = Arc::new(Pace::default());
+    let ticks = ticker(&clock, &pace);
+    let host = hosted(case.root(), &clock, keys.tls(), ticking(&pace));
+    assert!(host.up.is_some(), "the host serves");
+    pace.park();
+    let [count, threads, len] = sizes;
+    let sent = produce(&layout, "a", count, threads, len);
+    let held = Connection::open(spool_dir(&layout).join(FILE_NAME)).expect("a connection");
+    held.execute_batch("BEGIN IMMEDIATE")
+        .expect("the write lock");
+    let began = Instant::now();
+    pace.release();
+    let late = produce(&layout, "b", 2, 1, len);
+    let answered = began.elapsed().as_millis();
+    let mut reads = Vec::new();
+    for part in 1..=3 {
+        while began.elapsed() < Duration::from_secs(seconds * part / 3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let at = began.elapsed().as_secs();
+        reads.push(format!(
+            "at {at} s: {}",
+            read_meanwhile(&case, &clock, &host)
+        ));
     }
+    held.execute_batch("ROLLBACK")
+        .expect("the lock is released");
+    drop(held);
+    let freed = Instant::now();
+    let again = resent(&layout, &late, len);
+    let all: Vec<Sent> = sent.iter().chain(&again).cloned().collect();
+    let whole = |records: Stored| records.done >= all.len();
+    while !caught(|| stored(&layout, &clock)).is_ok_and(whole)
+        && freed.elapsed() < Duration::from_secs(120)
+    {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let healed = freed.elapsed().as_millis();
+    pace.over.store(true, Ordering::SeqCst);
+    ticks.join().expect("the ticker ends");
+    let line = format!(
+        "first answers: {}; under the lock: {} in {answered} ms; {reads:?}; behind the lock: sent \
+         again: {}; every task done or the limit behind {healed} ms; host: {}; at the end: {}; {}",
+        answers(&sent),
+        answers(&late),
+        answers(&again),
+        host.end(),
+        seen(&layout, &clock, &all),
+        alerts(&layout, case.root(), &clock)
+    );
+    case.finish();
+    line
+}
+
+#[test]
+#[ignore = "rows for a table: TOD_TAKEN_BUSY holds the seconds that a second connection holds the spool's \
+            write lock, the count of arrivals, the count of sender threads and the payload's length"]
+fn a_spool_that_answers_busy_under_a_held_write_lock() {
+    let spec = std::env::var("TOD_TAKEN_BUSY").expect("TOD_TAKEN_BUSY is set");
+    let [seconds, count, threads, len] = numbers(&spec);
+    let line = held_busy(seconds as u64, [count, threads, len]);
+    eprintln!("taken: busy: {seconds} s: {line}");
 }
 
 fn resent(layout: &Layout, sent: &[Sent], len: usize) -> Vec<Sent> {
