@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
@@ -14,18 +14,6 @@ use crate::{Durability, FsBlobStore, OpenError};
 mod scratch;
 
 use scratch::Scratch;
-
-thread_local! {
-    static FAIL_FINAL_LOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn final_sync_file(log: fs::File) -> fs::File {
-    if FAIL_FINAL_LOG_SYNC.replace(false) {
-        fs::File::open("/dev/null").expect("open a device that refuses fsync")
-    } else {
-        log
-    }
-}
 
 /// The unit tests' scratch base, found at compile time.
 const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
@@ -70,6 +58,13 @@ fn synchronous(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
 
 fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
     pragma(store, compartment, "busy_timeout")
+}
+
+fn quarantine(fault: crate::Fault) -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        &format!("the handle is quarantined by its first fault: {fault}"),
+    )
 }
 
 #[test]
@@ -498,10 +493,8 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
         let store = open(&root);
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"w")),
-            Ok(Some(b"w".to_vec()))
-        );
+        let connection = open_file(&store.path(at)).expect("open the handle's connection");
+        store.adopt(at, connection).expect("adopt the connection");
         let log = crate::file::sidecar(&store.path(at), "-wal");
         let aside = dir.made_file(dir.join("log-aside"));
         fs::rename(&log, &aside).expect("move the log's name aside");
@@ -517,14 +510,22 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
                 .expect("a failed log sync quarantines the handle");
             assert_eq!(fault.step, "sync the compartment's log", "{fault}");
             assert_eq!(fault.code, 22, "{fault}");
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"w")),
+                Err(quarantine(fault))
+            );
+            assert_eq!(
+                first_use::held(&store, at, &ContentHash::of(b"w")),
+                Some(b"w".to_vec())
+            );
         } else {
             assert_eq!(put, Ok(ContentHash::of(b"w")), "NoSync runs no log sync");
             assert_eq!(store.fault(), None);
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"w")),
+                Ok(Some(b"w".to_vec()))
+            );
         }
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"w")),
-            Ok(Some(b"w".to_vec()))
-        );
         drop(store);
         dir.finish();
     }
@@ -542,10 +543,8 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
         b"w",
     );
     let store = open(&root);
-    assert_eq!(
-        store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
-    );
+    let connection = open_file(&store.path(at)).expect("open the handle's connection");
+    store.adopt(at, connection).expect("adopt the connection");
     let log = crate::file::sidecar(&store.path(at), "-wal");
     let aside = dir.made_file(dir.join("log-aside"));
     fs::rename(&log, &aside).expect("move the log's name aside");
@@ -571,7 +570,11 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
     );
     assert_eq!(
         store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
+        Err(quarantine(fault))
+    );
+    assert_eq!(
+        first_use::held(&store, at, &ContentHash::of(b"w")),
+        Some(b"w".to_vec())
     );
     drop(store);
     dir.finish();
@@ -3767,7 +3770,7 @@ mod first_use {
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::limits::Limit;
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash};
@@ -4038,6 +4041,61 @@ mod first_use {
             .expect("set the automatic checkpoint's threshold");
     }
 
+    /// `held` reads the row of `hash` through the handle's own connection, which runs no first use.
+    pub(super) fn held(store: &FsBlobStore, at: CompartmentId, hash: &ContentHash) -> Option<Vec<u8>> {
+        store.lock().open[&at]
+            .connection
+            .query_row(
+                "SELECT data FROM blob WHERE hash = ?1",
+                [&hash.as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("read a row through the handle's connection")
+    }
+
+    /// `summed` changes the bytes of `payload` in its first frame of the log beside `path` past `cut`, so that the
+    /// engine's sum over the frame holds: from the first pair of the page at or behind the payload's start, 1 more in
+    /// the first word and 1 less in each of the two words behind it, in the byte order that the log header's magic
+    /// number names. It answers the payload's changed bytes.
+    pub(super) fn summed(path: &Path, cut: usize, payload: &[u8]) -> Vec<u8> {
+        let name = sidecar(path, "-wal");
+        let mut bytes = bounded(&name).expect("the log stands");
+        let found = bytes
+            .get(cut..)
+            .expect("the log reaches the cut")
+            .windows(payload.len())
+            .position(|window| window == payload)
+            .expect("a frame holds the payload")
+            + cut;
+        let page = u32::from_be_bytes(bytes[8..12].try_into().expect("four bytes"));
+        let frame = usize::try_from(page).expect("a page fits usize") + 24;
+        let start = 32 + (found - 32) / frame * frame + 24;
+        let at = start + (found - start).div_ceil(8) * 8;
+        assert!(
+            at + 12 <= found + payload.len(),
+            "three words of the payload's bytes start at a pair of its page"
+        );
+        let big = bytes[3] & 1 == 1;
+        for (offset, step) in [(0, 1), (4, u32::MAX), (8, u32::MAX)] {
+            let place = at + offset..at + offset + 4;
+            let word: [u8; 4] = bytes[place.clone()].try_into().expect("four bytes");
+            let word = if big {
+                u32::from_be_bytes(word).wrapping_add(step).to_be_bytes()
+            } else {
+                u32::from_le_bytes(word).wrapping_add(step).to_le_bytes()
+            };
+            bytes[place].copy_from_slice(&word);
+        }
+        let offset = u64::try_from(at).expect("an offset fits u64");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&name)
+            .and_then(|log| log.write_all_at(&bytes[at..at + 12], offset))
+            .expect("change the payload's bytes in its frame");
+        bytes[found..found + payload.len()].to_vec()
+    }
+
     #[test]
     fn a_first_repeat_rests_on_rows_that_the_image_holds_and_commits_nothing() {
         let peer = peer(
@@ -4115,13 +4173,13 @@ mod first_use {
     #[test]
     fn a_busy_step_answers_unavailable_leaves_the_handle_usable_and_runs_again() {
         let legs = [
-            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK", (1, 0)),
+            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK", (0, 0)),
             (
                 "reader",
                 72,
                 "BEGIN; SELECT count(*) FROM blob;",
                 "COMMIT",
-                (2, 2),
+                (1, 2),
             ),
         ];
         for (leg, draw, begin, end, (runs, reads)) in legs {
@@ -4146,7 +4204,7 @@ mod first_use {
             assert_eq!(
                 counts.read(),
                 (checkpoints + runs, timeouts + reads),
-                "{leg}: a busy answer runs the reading, and the pass where the write lock was free, which reads the timeout ahead of it and behind its restore"
+                "{leg}: a busy answer runs the pass where the write lock was free, which reads the timeout ahead of it and behind its restore"
             );
             assert_eq!(super::busy_timeout(&store, peer.at), 0);
             assert_eq!(
@@ -4417,13 +4475,14 @@ mod first_use {
             no_wait(connection);
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
-                    if checkpoint_statement(&context.action)
-                        && counted.fetch_add(1, Ordering::SeqCst) == 1
+                    if matches!(context.action, AuthAction::Transaction { .. })
+                        && armed.swap(false, Ordering::SeqCst)
                     {
                         let _ = sender.send(());
-                        if armed.swap(false, Ordering::SeqCst) {
-                            let _ = ended.recv();
-                        }
+                        let _ = ended.recv();
+                    }
+                    if checkpoint_statement(&context.action) {
+                        counted.fetch_add(1, Ordering::SeqCst);
                     }
                     if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
                     {
@@ -4485,7 +4544,10 @@ mod first_use {
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         assert_eq!(error.detail(), BUSY);
         assert_eq!(first_fault, None, "a busy step quarantines nothing");
-        assert_eq!(first_runs, 1, "a zero timeout runs the statement once");
+        assert_eq!(
+            first_runs, 0,
+            "a zero timeout answers busy at BEGIN IMMEDIATE ahead of any checkpoint statement"
+        );
         assert_eq!(
             first_reads, 0,
             "the step waits at BEGIN IMMEDIATE ahead of its checkpoint and reads no timeout"
@@ -4496,13 +4558,13 @@ mod first_use {
             "behind the peer's end the second leg's step empties the log"
         );
         assert!(
-            runs.load(Ordering::SeqCst) > 2,
-            "the second leg compiles the reading and the pass"
+            runs.load(Ordering::SeqCst) > 0,
+            "the second leg compiles the pass"
         );
-        assert!(!unsignalled, "the second leg's reading released the peer");
+        assert!(!unsignalled, "the second leg's BEGIN released the peer");
         assert_eq!(
             runs.load(Ordering::SeqCst),
-            3,
+            1,
             "the second leg's pass empties the log at its first run"
         );
         assert_eq!(
@@ -4572,33 +4634,11 @@ mod first_use {
         let store = adopted(&peer, no_wait);
         let hash = ContentHash::of(B);
         assert_eq!(
-            store.get(peer.at, &hash),
-            Ok(Some(B.to_vec())),
-            "a get warms the cache"
+            held(&store, peer.at, &hash),
+            Some(B.to_vec()),
+            "a read through the handle's connection warms the cache"
         );
-        let name = sidecar(&peer.path, "-wal");
-        let log = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&name)
-            .expect("open the log");
-        let len = log.metadata().expect("read the log's length").len();
-        assert!(
-            len <= FILE,
-            "{name:?} holds {len} bytes: a case reads a log of at most {FILE} bytes"
-        );
-        let mut bytes = vec![0; usize::try_from(len).expect("a log's length fits usize")];
-        log.read_exact_at(&mut bytes, 0).expect("read the log");
-        let at = bytes
-            .get(peer.cut..)
-            .expect("the log reaches the cut")
-            .windows(B.len())
-            .position(|window| window == B)
-            .expect("B's frame holds B")
-            + peer.cut;
-        let changed = b"the peer's payload X";
-        log.write_all_at(changed, u64::try_from(at).expect("an offset fits u64"))
-            .expect("change B's bytes in its frame");
+        let changed = summed(&peer.path, peer.cut, B);
         let row = |connection: &Connection| -> Vec<u8> {
             connection
                 .query_row(
@@ -4622,7 +4662,7 @@ mod first_use {
             B,
             "a fresh connection reads the acknowledged bytes"
         );
-        drop((log, fresh, store, peer.connection));
+        drop((fresh, store, peer.connection));
         peer.dir.finish();
     }
 
@@ -4671,8 +4711,8 @@ mod first_use {
         armed.store(false, Ordering::SeqCst);
         assert_eq!(
             *record.lock().expect("lock the record"),
-            ["NOOP"],
-            "the reading returns no row, and the first use compiles no BEGIN and no pass behind it"
+            ["Begin", "Rollback", "TRUNCATE"],
+            "the first use writes the log under the write lock, and its truncating statement returns no row"
         );
         assert!(
             !store.lock().open[&peer.at].synced,
@@ -4763,8 +4803,8 @@ mod first_use {
         assert_eq!(store.fault(), None, "a busy step quarantines nothing");
         assert_eq!(
             counts.read(),
-            (checkpoints + 2, timeouts + 2),
-            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
         );
         let (after, mark) = marks();
         assert_eq!(after, frames, "the log keeps its frames");
@@ -5065,8 +5105,8 @@ mod first_use {
         let (runs, reads) = counts.read();
         let (runs, reads) = (runs - checkpoints, reads - timeouts);
         assert_eq!(
-            runs, 1,
-            "the step compiles the reading alone and waits out its busy timeout at BEGIN IMMEDIATE"
+            runs, 0,
+            "the step compiles no checkpoint statement and waits out its busy timeout at BEGIN IMMEDIATE"
         );
         assert_eq!(
             steps.ran() - ran,
@@ -5166,50 +5206,73 @@ mod first_use {
 
     #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
-        let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
-        let store = adopted(&peer, |connection| {
-            no_wait(connection);
-            threshold(connection);
-        });
-        let log = sidecar(&peer.path, "-wal");
-        let held = log_len(&peer.path);
-        let before = snapshot(&peer.path);
-        let aside = peer.dir.made_file(peer.dir.join("aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/zero", &log)
-            .expect("link the log's name to a device that reads a byte");
-        let put = store.put(peer.at, B);
-        fs::remove_file(&log).expect("remove the link");
-        let left = fs::symlink_metadata(&aside)
-            .expect("read the log at its new name")
-            .len();
-        let behind = [bounded(&peer.path), bounded(&aside)];
-        fs::rename(&aside, &log).expect("restore the log's name");
-        let error = put.expect_err("a device refuses the sync");
-        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
-        let fault = store
-            .fault()
-            .expect("a failed log sync quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            ("sync the compartment's log", ErrorClass::Io, 22),
-            "{fault}"
-        );
-        assert_eq!(
-            left, held,
-            "the second write's sync fails ahead of the pass, and the log keeps its bytes"
-        );
-        assert!(
-            behind == before,
-            "behind the refused sync the compartment's file and the log hold the bytes they held ahead of the put: no checkpoint copies a frame ahead of the sync"
-        );
-        assert_eq!(
-            settings(&store, peer.at),
-            (77, true),
-            "a quarantining sync turns the checkpoint on close off"
-        );
-        drop((store, peer.connection));
-        peer.dir.finish();
+        let legs = [
+            (
+                "comparison",
+                87,
+                ("compare the log with the engine's index", ErrorClass::Other, 0),
+            ),
+            ("sync", 156, ("sync the compartment's log", ErrorClass::Io, 22)),
+        ];
+        for (leg, draw, expected) in legs {
+            let peer = peer(
+                &format!("a_failed_sync_behind_the_checkpoint_{leg}"),
+                draw,
+                Durability::Full,
+            );
+            let store = adopted(&peer, |connection| {
+                no_wait(connection);
+                threshold(connection);
+            });
+            if leg == "sync" {
+                assert_eq!(
+                    peer.connection
+                        .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .expect("run the peer's truncating checkpoint"),
+                    (0, 0, 0),
+                    "{leg}: the peer's checkpoint leaves no frame admitted"
+                );
+            }
+            let log = sidecar(&peer.path, "-wal");
+            let held = log_len(&peer.path);
+            let before = snapshot(&peer.path);
+            let aside = peer.dir.made_file(peer.dir.join("aside"));
+            fs::rename(&log, &aside).expect("move the log's name aside");
+            std::os::unix::fs::symlink("/dev/zero", &log)
+                .expect("link the log's name to a device that reads a byte");
+            let put = store.put(peer.at, B);
+            fs::remove_file(&log).expect("remove the link");
+            let left = fs::symlink_metadata(&aside)
+                .expect("read the log at its new name")
+                .len();
+            let behind = [bounded(&peer.path), bounded(&aside)];
+            fs::rename(&aside, &log).expect("restore the log's name");
+            let error = put.expect_err("the first use fails");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+            let fault = store.fault().expect("the failure quarantines the handle");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                expected,
+                "{leg}: {fault}"
+            );
+            assert_eq!(
+                left, held,
+                "{leg}: the first use fails ahead of any write that changes the log's length"
+            );
+            assert!(
+                behind == before,
+                "{leg}: behind the failure the compartment's file and the log hold the bytes they held ahead of the put"
+            );
+            assert_eq!(
+                settings(&store, peer.at),
+                (77, true),
+                "{leg}: a quarantining failure turns the checkpoint on close off"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
     }
 
     #[test]
@@ -5217,9 +5280,20 @@ mod first_use {
         let peer = peer("failed_final_sync_after_truncation", 155, Durability::Full);
         let store = adopted(&peer, no_wait);
         assert!(log_len(&peer.path) > 0);
-        super::FAIL_FINAL_LOG_SYNC.set(true);
-        let answer = store.put(peer.at, B);
-        super::FAIL_FINAL_LOG_SYNC.set(false);
+        let calls = AtomicUsize::new(0);
+        let sync = |log: &File| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                log.sync_all()
+            } else {
+                Err(std::io::Error::from_raw_os_error(22))
+            }
+        };
+        let answer = {
+            let mut state = store.lock();
+            let entry = state.open.get_mut(&peer.at).expect("the compartment is open");
+            let answer = store.first_use(entry, peer.at, &sync);
+            crate::error::settle(&mut state, answer)
+        };
         assert_eq!(log_len(&peer.path), 0);
         let error = answer.expect_err("the final sync fails after the pass empties the log");
         assert_eq!(error.kind(), PortErrorKind::Unavailable);
@@ -5230,7 +5304,13 @@ mod first_use {
             (fault.step, fault.class),
             ("sync the compartment's log", ErrorClass::Io)
         );
-        assert!(!store.lock().open[&peer.at].synced);
+        assert_eq!(
+            (
+                calls.load(Ordering::SeqCst),
+                store.lock().open[&peer.at].used
+            ),
+            (2, false)
+        );
         assert!(settings(&store, peer.at).1);
         drop((store, peer.connection));
         peer.dir.finish();
@@ -5334,11 +5414,11 @@ mod first_use {
                 ("empty the compartment's log", ErrorClass::Other, 9),
                 "{leg}"
             );
-            let ran = (checkpoints + 1, 1);
+            let ran = (checkpoints, 1);
             assert_eq!(
                 counts.read(),
                 ran,
-                "{leg}: the reading runs, the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
+                "{leg}: the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
             );
             assert!(
                 log_len(&peer.path) > 0,
@@ -5459,8 +5539,8 @@ mod first_use {
         );
         assert_eq!(
             counts.read(),
-            (checkpoints + 2, timeouts + 2),
-            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
         );
         assert_eq!(
             log_len(&peer.path),
@@ -5628,9 +5708,9 @@ mod first_use {
         use super::super::scratch::Scratch;
         use super::super::{busy_timeout, numbered, stored};
         use super::{
-            A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
+            A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh, held,
             insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
-            snapshot, truncating_statement,
+            snapshot, summed, truncating_statement,
         };
         use crate::file::{open_file, sidecar};
         use crate::{Durability, ErrorClass, FsBlobStore};
@@ -6295,26 +6375,11 @@ mod first_use {
             });
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
-            let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let changed = b"the peer's payload X";
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(changed, u64::try_from(at).expect("an offset fits u64"))
-                .expect("change B's bytes in its frame");
+            let changed = summed(&peer.path, peer.cut, B);
             let row = |connection: &Connection| -> Vec<u8> {
                 connection
                     .query_row(
@@ -6359,7 +6424,7 @@ mod first_use {
                 B,
                 "a fresh connection reads the acknowledged bytes"
             );
-            drop((log, fresh, store, peer.connection));
+            drop((fresh, store, peer.connection));
             peer.dir.finish();
         }
 
@@ -7325,31 +7390,14 @@ mod first_use {
                 .expect("adopt the connection");
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
-            let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(
-                b"the peer's payload X",
-                u64::try_from(at).expect("an offset fits u64"),
-            )
-            .expect("change B's bytes in its frame");
+            let frame = summed(&peer.path, peer.cut, B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
                 "the cache answers B beside the changed frame"
             );
             let sibling = Connection::open_with_flags(&peer.path, flags)
@@ -7365,21 +7413,15 @@ mod first_use {
                 (PortErrorKind::Unavailable, LOCKED)
             );
             assert_eq!(store.fault(), None, "a locked step quarantines nothing");
-            let read = store.get(peer.at, &hash).expect_err(
-                "behind the locked step the handle reads B's frame as the log holds it",
-            );
             assert_eq!(
-                (read.kind(), read.detail()),
-                (
-                    PortErrorKind::Refused,
-                    "the stored bytes do not match their hash"
-                ),
-                "a locked step releases the cached pages"
+                held(&store, peer.at, &hash),
+                Some(frame),
+                "behind the locked step the handle reads B's frame as the log holds it: a locked step releases the cached pages"
             );
             sibling
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
-            drop((log, store, sibling, peer.connection));
+            drop((store, sibling, peer.connection));
             peer.dir.finish();
         }
 
@@ -7410,32 +7452,16 @@ mod first_use {
                 .expect("adopt the connection");
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
+            let frame = summed(&peer.path, peer.cut, B);
             let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(
-                b"the peer's payload X",
-                u64::try_from(at).expect("an offset fits u64"),
-            )
-            .expect("change B's bytes in its frame");
             let changed = saved(&name);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
                 "the cache answers B beside the changed frame"
             );
             armed.store(true, Ordering::SeqCst);
@@ -7457,23 +7483,17 @@ mod first_use {
             );
             assert_eq!(store.fault(), None, "a locked pass quarantines nothing");
             assert_eq!(saved(&name), changed, "the locked pass copies no frame");
-            let read = store.get(peer.at, &hash).expect_err(
-                "behind the locked pass the handle reads B's frame as the log holds it",
-            );
             assert_eq!(
-                (read.kind(), read.detail()),
-                (
-                    PortErrorKind::Refused,
-                    "the stored bytes do not match their hash"
-                ),
-                "a locked pass releases the cached pages"
+                held(&store, peer.at, &hash),
+                Some(frame),
+                "behind the locked pass the handle reads B's frame as the log holds it: a locked pass releases the cached pages"
             );
             sibling
                 .lock()
                 .expect("take the sibling")
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
-            drop((log, store, sibling, peer.connection));
+            drop((store, sibling, peer.connection));
             peer.dir.finish();
         }
 
@@ -7519,13 +7539,8 @@ mod first_use {
             );
             assert_eq!(
                 *record.lock().expect("lock the record"),
-                [
-                    "NOOP false",
-                    "Begin false",
-                    "Rollback true",
-                    "TRUNCATE true"
-                ],
-                "the first use reads the frame count, writes the log under the write lock, and then runs its pass"
+                ["Begin false", "Rollback true", "TRUNCATE true"],
+                "the first use writes the log under the write lock, and then runs its pass"
             );
             assert_eq!(log_len(&peer.path), 0, "the log holds no byte");
             drop((store, peer.connection));
@@ -7548,15 +7563,14 @@ mod first_use {
                 before[1].as_ref().is_some_and(|log| !log.is_empty()),
                 "the log holds bytes and no connection is on the file"
             );
-            let reader = open(&peer.root);
-            assert_eq!(
-                reader.get(peer.at, &ContentHash::of(A)),
-                Ok(Some(A.to_vec()))
-            );
-            drop(reader);
+            let idle = open(&peer.root);
+            let connection = open_file(&peer.path).expect("open the handle's connection");
+            idle.adopt(peer.at, connection)
+                .expect("adopt the connection");
+            drop(idle);
             assert!(
                 snapshot(&peer.path) == before,
-                "a handle that only read closes with the file's and the log's bytes as they were"
+                "a handle that adopted and made no call closes with the file's and the log's bytes as they were"
             );
             let writer = open(&peer.root);
             assert_eq!(writer.put(peer.at, B), Ok(ContentHash::of(B)));
@@ -7577,10 +7591,10 @@ mod first_use {
                 149,
                 Durability::Full,
             );
-            let store = open(&peer.root);
+            let store = adopted(&peer, |_| {});
             assert_eq!(
-                store.get(peer.at, &ContentHash::of(A)),
-                Ok(Some(A.to_vec()))
+                held(&store, peer.at, &ContentHash::of(A)),
+                Some(A.to_vec())
             );
             assert!(
                 settings(&store, peer.at).1,
@@ -7847,8 +7861,8 @@ mod first_use {
                     .get(1)
                     .zip(marks.first())
                     .map(|(end, start)| (end.0 - start.0, end.1 - start.1)),
-                Some((log, 3)),
-                "between BEGIN and ROLLBACK the thread writes {log} bytes in three calls: {marks:?}"
+                Some((log, 4)),
+                "between BEGIN and ROLLBACK the thread writes {log} bytes in four calls, the header and then whole frames in three pieces: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -8178,7 +8192,7 @@ mod first_use {
                 assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
                 let fault = store.fault().expect("the handle is quarantined");
                 let expected = if leg == "sync" {
-                    ("sync the compartment's log", ErrorClass::Io, 22)
+                    ("compare the log with the engine's index", ErrorClass::Other, 0)
                 } else {
                     ("empty the compartment's log", ErrorClass::Other, 23)
                 };
@@ -8326,106 +8340,6 @@ mod first_use {
                 "the pass copies no frame, and the handle's close as the file's last connection keeps the log"
             );
             peer.dir.finish();
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_reading_with_no_frame_count_answers_busy_and_compiles_no_begin() {
-            let peer = peer("a_reading_with_no_frame_count", 148, Durability::Full);
-            let record = Arc::new(Mutex::new(Vec::new()));
-            let seen = Arc::clone(&record);
-            let store = adopted(&peer, |connection| {
-                no_wait(connection);
-                connection
-                    .authorizer(Some(move |context: AuthContext<'_>| {
-                        let entry = match context.action {
-                            AuthAction::Pragma {
-                                pragma_name,
-                                pragma_value,
-                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
-                                Some(pragma_value.unwrap_or_default().to_owned())
-                            }
-                            AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
-                            _ => None,
-                        };
-                        seen.lock().expect("lock the record").extend(entry);
-                        Authorization::Allow
-                    }))
-                    .expect("install the authorizer");
-            });
-            let witness = open_file(&peer.path).expect("open the witness");
-            assert_eq!(reading(&witness).0, 0, "the witness reads a frame count");
-            let index = File::options()
-                .read(true)
-                .write(true)
-                .open(sidecar(&peer.path, "-shm"))
-                .expect("open the index");
-            let mut copy = [0; 1];
-            index
-                .read_exact_at(&mut copy, 48)
-                .expect("read the first byte of the header's second copy");
-            peer.connection
-                .execute_batch("BEGIN IMMEDIATE")
-                .expect("the peer takes the write lock");
-            index
-                .write_all_at(&[!copy[0]], 48)
-                .expect("change the byte, as a writer inside its update of the header leaves it");
-            assert_eq!(
-                reading(&witness),
-                (1, -1, -1),
-                "beside the changed header and the peer's write lock a reading answers no frame count"
-            );
-            let before = snapshot(&peer.path);
-            record.lock().expect("lock the record").clear();
-            let answer = store.put(peer.at, B);
-            index.write_all_at(&copy, 48).expect("put the byte back");
-            peer.connection
-                .execute_batch("ROLLBACK")
-                .expect("the peer ends");
-            let error = answer.expect_err("a reading with no frame count holds the first use back");
-            assert_eq!(
-                (error.kind(), error.detail()),
-                (PortErrorKind::Unavailable, BUSY)
-            );
-            assert_eq!(
-                *record.lock().expect("lock the record"),
-                ["NOOP"],
-                "the first use compiles no BEGIN and no pass behind a reading with no frame count"
-            );
-            assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
-            assert!(
-                !store.lock().open[&peer.at].synced,
-                "the first use stays owed"
-            );
-            assert!(
-                snapshot(&peer.path) == before,
-                "the first use copies no frame"
-            );
-            assert_eq!(
-                store.put(peer.at, B),
-                Ok(ContentHash::of(B)),
-                "the next put runs the first use again"
-            );
-            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
-            drop((store, witness, peer.connection));
-            peer.dir.finish();
-        }
-
-        #[test]
-        fn a_reading_gives_the_engines_32_bit_frame_count() {
-            for (row, count) in [
-                ((0, 0, 0), Some(0)),
-                ((0, 7, 3), Some(7)),
-                ((0, i64::from(i32::MAX), 0), Some(2_147_483_647)),
-                ((0, i64::from(i32::MIN), 0), Some(2_147_483_648)),
-                ((0, i64::from(i32::MIN) + 1, 0), Some(2_147_483_649)),
-                ((0, -2, 0), Some(4_294_967_294)),
-                ((0, -1, -1), None),
-                ((1, -1, -1), None),
-                ((1, 5, 5), None),
-            ] {
-                assert_eq!(crate::write::counted(row), count, "{row:?}");
-            }
         }
 
         #[test]
@@ -9020,10 +8934,8 @@ mod batch {
             let (dir, root) = stored(&name, at, b"w");
             assert_eq!(open(&root).put(at, b"x"), Ok(ContentHash::of(b"x")));
             let store = open(&root);
-            assert_eq!(
-                store.get(at, &ContentHash::of(b"w")),
-                Ok(Some(b"w".to_vec()))
-            );
+            let connection = open_file(&store.path(at)).expect("open the handle's connection");
+            store.adopt(at, connection).expect("adopt the connection");
             let log = crate::file::sidecar(&store.path(at), "-wal");
             let aside = dir.made_file(dir.join("log-aside"));
             fs::rename(&log, &aside).expect("move the log's name aside");
@@ -9407,7 +9319,6 @@ mod batch {
 
     #[test]
     fn a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer() {
-        use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicBool;
 
         use crate::ErrorClass;
@@ -9631,22 +9542,14 @@ mod batch {
             "a fourth batch commits two rows into the log, which the open handle keeps in place"
         );
         let retry = open(&root);
+        let connection = open_file(&path).expect("open the handle's connection");
+        retry.adopt(at, connection).expect("adopt the connection");
         assert_eq!(
-            retry.get(at, &ContentHash::of(&later[0])),
-            Ok(Some(later[0].clone())),
-            "a get through a third handle caches the page of the fourth batch's first row"
+            super::first_use::held(&retry, at, &ContentHash::of(&later[0])),
+            Some(later[0].clone()),
+            "a read through the connection of a handle that adopts it caches the page of the fourth batch's first row"
         );
-        let place = whole(&log)
-            .windows(later[0].len())
-            .position(|window| window == later[0])
-            .expect("a frame of the log holds the fourth batch's first payload");
-        let changed = numbered(11, 24);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&log)
-            .expect("open the log")
-            .write_all_at(&changed, u64::try_from(place).expect("an offset fits u64"))
-            .expect("change the payload's bytes in its frame");
+        let changed = super::first_use::summed(&path, 0, &later[0]);
         let fresh = open_file(&path).expect("open a fresh connection");
         let row = |connection: &rusqlite::Connection| -> Vec<u8> {
             connection
