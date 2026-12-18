@@ -588,6 +588,12 @@ mod tests {
         assert!(held_write(2, &again).is_some(), "{again}");
         let repeated = held_writes(&format!("{first}{again}"));
         assert_eq!(repeated, Err(Missed), "a repeated key");
+        fs::write(&sink, format!("{first}{again}")).unwrap();
+        let repeated = world.snapshot().err();
+        assert_eq!(repeated, Some(Missed), "a repeated key in the sink's file");
+        fs::write(&sink, first).unwrap();
+        let alone = world.snapshot().expect("the first of the two lines reads");
+        assert_eq!(alone.destinations()[&test].writes.len(), 1);
         let second = text.split_inclusive('\n').nth(1).unwrap();
         let upper = format!(
             "{}{}{}",
@@ -671,6 +677,25 @@ mod tests {
         let file = OpenOptions::new().write(true).open(&sink).unwrap();
         let bound = tod_destination_file::HookedDestination::BOUND;
         assert_eq!(bound, 1 << 20, "1 MiB");
+        file.set_len(bound).unwrap();
+        let snapshot = world.snapshot().expect("a sink at the bound reads");
+        let test = DestinationId::new("test").unwrap();
+        assert!(snapshot.destinations()[&test].writes.is_empty());
+        file.set_len(bound + 1).unwrap();
+        assert_eq!(world.snapshot().err(), Some(Missed), "a byte past it");
+        file.set_len(0).unwrap();
+        assert!(world.snapshot().is_ok(), "the empty sink reads");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_sink_longer_than_the_hooks_bound_fails_the_snapshot() {
+        let case = case("drill-long-hook");
+        let world = World::build(case.path(), Drill::KillAfterAccept, 8).expect("a world");
+        let sink = world.layout.data().join(SINK);
+        let file = OpenOptions::new().write(true).open(&sink).unwrap();
+        let bound = tod_destination_file::HookedDestination::BOUND;
         file.set_len(bound).unwrap();
         let snapshot = world.snapshot().expect("a sink at the bound reads");
         let test = DestinationId::new("test").unwrap();
@@ -886,6 +911,12 @@ mod tests {
         assert_eq!(judged.violations(), ["I1.a"]);
         assert_eq!(judged.verdict(), Verdict::Fail);
         assert!(run.world.remove(), "the run's names are removed");
+        let mut world = World::build(case.path(), drill, 2).expect("a second world");
+        put(&world, base + 1);
+        assert_eq!(stored(&world), Err(Missed), "one past an empty spool");
+        world.append(&arrival("k").unwrap()).unwrap();
+        assert_eq!(stored(&world), Ok(1), "the cursor at the last position");
+        assert!(world.remove(), "the second world's names are removed");
         finish(&case);
     }
 
