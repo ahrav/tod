@@ -1162,6 +1162,13 @@ fn a_file_system_mounted_over_a_directory_of_data_is_judged_by_its_type() {
             let copy = root.join(format!("{dir}.copy"));
             std::fs::remove_dir_all(copy).expect("the copy is removed");
         }
+        let cell = "mount -t tmpfs tmpfs /proc";
+        println!("cell: {cell}");
+        CELL.set(Some(cell.to_owned()));
+        let state = "a-start-that-finds-no-proc-file-system";
+        let answer = refused_with(name, state, &root, USUAL, "stores", "");
+        data_stands(name, state, &answer);
+        CELL.set(None);
         worked(name, "no-mount", &root, &mut ids, 1);
         assert!(whole(name, &data, &ids));
     }
