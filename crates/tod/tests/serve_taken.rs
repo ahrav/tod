@@ -45,6 +45,10 @@ const FULL: &str = "full ";
 const REAL: &str = "real ";
 const HOST: &str = "host";
 const SENDER: &str = "sender ";
+const LIMITED: &str = "limited ";
+const READ: &str = "read ";
+const MEND: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+const LIMIT_STARTS: usize = 6;
 const UP: &str = "up";
 const TAKEN: &str = "taken ";
 const ANSWERED: &str = "answered ";
@@ -240,7 +244,7 @@ fn entered(
 ) -> (u8, String) {
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let stops = tallied(tally, clock);
-    let Some(wired) = wire::wire(&args, root, &clock.host(), &stops, tls) else {
+    let Some(wired) = wire::wire(&args, root, &clock.host(), &stops, tls, support::fns()) else {
         return (1, "unwired".to_owned());
     };
     let line = faults_line(&wired.opened);
@@ -892,7 +896,48 @@ fn child() {
     if let Some(spec) = role.strip_prefix(SENDER) {
         return sender_child(spec);
     }
+    if let Some(spec) = role.strip_prefix(LIMITED) {
+        return limited_child(spec);
+    }
+    if let Some(spec) = role.strip_prefix(READ) {
+        return read_child(spec);
+    }
     panic!("the role {role} names no child of this test binary");
+}
+
+fn millis(spec: &str) -> u64 {
+    let [at] = numbers(spec);
+    u64::try_from(at).expect("a time in milliseconds")
+}
+
+fn limited_child(spec: &str) {
+    let root = kill::dir();
+    let clock = StoreClock::at(millis(spec));
+    let host = hosted(&root, &clock, support::tls(), made(&clock));
+    let ended = host.end();
+    kill::report(&format!("{ended}; clock {}", clock.now()));
+}
+
+fn status_read(layout: &Layout, root: &Path, clock: &StoreClock) -> String {
+    match listed(layout, root, clock, &[""]) {
+        Ok(lines) => {
+            let tasks = lines.iter().filter(|line| line.starts_with("task "));
+            let (tasks, done) = tasks.fold((0, 0), |(tasks, done), line| {
+                (tasks + 1, done + usize::from(line.ends_with("state=done")))
+            });
+            let named = |line: &&String| line.starts_with("source=") || line.starts_with("alert ");
+            let named: Vec<&String> = lines.iter().filter(named).collect();
+            format!("status ran: {named:?}; task lines {tasks}, done {done}")
+        }
+        Err(error) => format!("status unread: {error}"),
+    }
+}
+
+fn read_child(spec: &str) {
+    let root = kill::dir();
+    let clock = StoreClock::at(millis(spec));
+    let layout = Layout::new(&root).expect("the root resolves");
+    kill::report(&status_read(&layout, &root, &clock));
 }
 
 fn host_child() {
@@ -1260,4 +1305,267 @@ fn a_kill_of_the_senders_loses_no_delivery_they_were_told_and_doubles_none() {
         judged_whole(behind.split_once("; sent again: ").expect("the resend").0);
         ended_whole(&row, SENDERS[0]);
     }
+}
+
+fn lengths(layout: &Layout) -> String {
+    let mut found = Vec::new();
+    support::files_under(layout.data(), &mut found);
+    found.sort();
+    let shown = found.iter().map(|file| {
+        let length = std::fs::metadata(file).map_or(0, |file| file.len());
+        let name = file.strip_prefix(layout.data()).unwrap_or(file);
+        format!("{}={length}+{}", name.display(), length % 4096)
+    });
+    shown.collect::<Vec<_>>().join(" ")
+}
+
+fn limiting(bytes: usize) -> String {
+    format!("trap '' XFSZ && exec prlimit --fsize={bytes} \"$0\" \"$@\"")
+}
+
+fn limit_stands(bytes: usize) -> bool {
+    let shell = Process::new("sh")
+        .args(["-c", &limiting(bytes), "cat", "/proc/self/limits"])
+        .stdin(Stdio::null())
+        .output();
+    shell.is_ok_and(|ran| {
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let row = out.lines().find(|row| row.starts_with("Max file size"));
+        row.and_then(|row| row.split_whitespace().nth(3)) == Some(bytes.to_string().as_str())
+    })
+}
+
+fn under_limit(case: &Case, bytes: usize, role: &str) -> (Option<i32>, Vec<String>) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let ran = Process::new("sh")
+        .args(["-c", &limiting(bytes)])
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", role)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the child runs under a file size limit");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    (ran.status.code(), lines.map(str::to_owned).collect())
+}
+
+fn mended(layout: &Layout) -> String {
+    let main = record_file(layout);
+    let length = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len());
+    let ahead = length(&main);
+    let pass = caught(|| {
+        let text = |error: rusqlite::Error| error.to_string();
+        let connection = Connection::open(&main).map_err(text)?;
+        let pass: (i64, i64, i64) = connection
+            .query_row(MEND, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(text)?;
+        let check: String = connection
+            .query_row("PRAGMA main.integrity_check", [], |row| row.get(0))
+            .map_err(text)?;
+        Ok(format!(
+            "the pass answers {pass:?}, integrity_check {check}"
+        ))
+    });
+    format!(
+        "an engine connection's truncating pass: store.db {ahead} bytes ahead, {} behind; {pass:?}",
+        length(&main)
+    )
+}
+
+fn lifted(case: &Case, clock: &StoreClock, keys: &Keys, sent: &[Sent], head: &str) -> Vec<String> {
+    let layout = case.layout();
+    let starts = restarted(case.root(), clock, keys, STARTS);
+    vec![
+        format!(
+            "{head}: new starts {starts:?}; health {}; {}",
+            health_line(&layout),
+            lengths(&layout)
+        ),
+        format!(
+            "{head}: at the end: {}; {}",
+            seen(&layout, clock, sent),
+            status_read(&layout, case.root(), clock)
+        ),
+    ]
+}
+
+fn opens(lines: &[String]) -> bool {
+    lines.iter().any(|line| line.contains("\"status 0;"))
+}
+
+fn record_file(layout: &Layout) -> PathBuf {
+    layout
+        .data()
+        .join(tod::stores::RECORDS)
+        .join(tod_store_sqlite::FILE_NAME)
+}
+
+fn limited_run(
+    limit: impl Fn(usize) -> usize,
+    sizes: [usize; 3],
+    starts: usize,
+    flow: usize,
+) -> Vec<String> {
+    let case = Case::new("serve-taken-limited");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let first = restarted(case.root(), &clock, &keys, 1);
+    let mut lines = vec![format!("the set-up: {first:?}; {}", lengths(&layout))];
+    let stands = std::fs::metadata(record_file(&layout)).expect("the record store's file");
+    let bytes = limit(usize::try_from(stands.len()).expect("a length"));
+    assert!(limit_stands(bytes), "sh and prlimit set a file size limit");
+    lines.push(format!("the limit: {bytes} bytes"));
+    let [count, threads, len] = sizes;
+    let mut sent = produce(&layout, "a", count, threads, len);
+    lines.push(format!("answers: {}; {}", answers(&sent), lengths(&layout)));
+    for start in 0..starts {
+        if flow > 0 && start > 0 {
+            let batch = produce(
+                &layout,
+                &format!("b{start:03}-"),
+                flow,
+                threads.min(flow),
+                len,
+            );
+            sent.extend(batch);
+        }
+        clock.advance(TERM);
+        let (code, told) = under_limit(&case, bytes, &format!("{LIMITED}{}", clock.now()));
+        let told = told.join(" | ");
+        let moved = told
+            .rsplit_once("clock ")
+            .and_then(|(_, at)| at.parse().ok());
+        clock.advance(moved.map_or(0, |at: u64| at.saturating_sub(clock.now())));
+        lines.push(format!(
+            "start {start} under the limit: exit {code:?}; {told}; health {}; {}",
+            health_line(&layout),
+            lengths(&layout)
+        ));
+    }
+    let (_, told) = under_limit(&case, bytes, &format!("{READ}{}", clock.now()));
+    lines.push(format!("under the limit: {}", told.join(" | ")));
+    let mut after = lifted(&case, &clock, &keys, &sent, "lifted");
+    if !opens(&after) {
+        after.push(mended(&layout));
+        after.extend(lifted(&case, &clock, &keys, &sent, "mended"));
+    }
+    lines.extend(after);
+    case.finish();
+    lines
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_TAKEN_LIMIT holds the first, the last and the step of the file size \
+            limit in bytes, the count of arrivals, the count of sender threads, the payload's length, the \
+            count of starts under the limit and the count of arrivals ahead of each later start"]
+fn a_sweep_of_file_size_limits_under_restarts() {
+    let spec = std::env::var("TOD_TAKEN_LIMIT").expect("TOD_TAKEN_LIMIT is set");
+    let [first, last, step, count, threads, len, starts, flow] = numbers(&spec);
+    assert!(limit_stands(first), "sh and prlimit set a file size limit");
+    for bytes in (first..=last).step_by(step) {
+        for line in limited_run(|_| bytes, [count, threads, len], starts, flow) {
+            eprintln!("taken: limit: bytes {bytes}: {line}");
+        }
+    }
+}
+
+const LIMITED_SENDERS: [usize; 3] = [8, 2, 0];
+
+/// `part_page` reads the bytes of `store.db` past its last whole page from a line of `lengths`.
+fn part_page(line: &str) -> usize {
+    let (_, rest) = line
+        .split_once("records/store.db=")
+        .unwrap_or_else(|| panic!("the record store's file in {line}"));
+    let length = rest.split(' ').next().unwrap_or(rest);
+    let (_, part) = length.split_once('+').expect("a length and its part");
+    part.parse().expect("a count of bytes")
+}
+
+fn starts_under(lines: &[String]) -> Vec<&String> {
+    let starts = lines.iter().filter(|line| line.starts_with("start "));
+    starts.collect()
+}
+
+fn whole_end(lines: &[String], head: &str, count: usize) {
+    let starts = found(lines, &format!("{head}: new starts "));
+    assert!(starts.contains("new starts [\"status 0;"), "{starts}");
+    let end = found(lines, &format!("{head}: at the end: "));
+    let holds = [
+        "absent 0, ".to_owned(),
+        "doubled 0, ".to_owned(),
+        format!("ended {count} of {count}; "),
+        "spool: 0 positions behind the last, 0 deliveries, 0 keys; ".to_owned(),
+        format!("{count} tasks, {count} done, 0 at the bound, "),
+        "status ran: ".to_owned(),
+    ];
+    for held in holds {
+        assert!(end.contains(&held), "{held}: {end}");
+    }
+    assert!(!end.contains("alert "), "{end}");
+}
+
+#[test]
+fn a_file_size_limit_inside_a_page_that_stays_cuts_the_record_file_and_no_start_opens_the_root() {
+    let [count, ..] = LIMITED_SENDERS;
+    let limit = |stands: usize| stands + PAGE_BYTES + 785;
+    let lines = limited_run(limit, LIMITED_SENDERS, LIMIT_STARTS, 0);
+    eprintln!("taken: limit inside a page: {lines:#?}");
+    let starts = starts_under(&lines);
+    let cut = starts.iter().position(|line| part_page(line) != 0);
+    let cut = cut.expect("a start under the limit leaves a part of a page");
+    assert_eq!(part_page(starts[cut]), 785, "{}", starts[cut]);
+    assert!(!starts[cut].contains("unwired"), "{}", starts[cut]);
+    assert!(cut + 1 < starts.len(), "a start follows the cut");
+    for later in &starts[cut + 1..] {
+        assert!(
+            later.contains("exit Some(0); status 1; unwired; "),
+            "{later}"
+        );
+        assert!(later.contains("health unhealthy/stores "), "{later}");
+        assert_eq!(part_page(later), 785, "{later}");
+    }
+    let read = found(&lines, "under the limit: ");
+    assert!(
+        read.contains("status unread: ") && read.contains("Damaged"),
+        "{read}"
+    );
+    let lifted = found(&lines, "lifted: new starts ");
+    assert_eq!(
+        lifted.matches("status 1; unwired; ").count(),
+        STARTS,
+        "{lifted}"
+    );
+    assert!(!lifted.contains("status 0;"), "{lifted}");
+    let end = found(&lines, "lifted: at the end: ");
+    assert!(
+        end.contains("records unread: ") && end.contains("Damaged"),
+        "{end}"
+    );
+    assert!(end.contains("status unread: "), "{end}");
+    let pass = found(&lines, "an engine connection's truncating pass: ");
+    assert!(pass.contains("(0, 0, 0), integrity_check ok"), "{pass}");
+    whole_end(&lines, "mended", count);
+    assert_eq!(part_page(found(&lines, "mended: new starts ")), 0);
+}
+
+#[test]
+fn a_file_size_limit_at_a_page_end_that_stays_keeps_whole_pages_and_heals_once_lifted() {
+    let [count, ..] = LIMITED_SENDERS;
+    let limit = |stands: usize| stands + PAGE_BYTES;
+    let lines = limited_run(limit, LIMITED_SENDERS, LIMIT_STARTS, 0);
+    eprintln!("taken: limit at a page end: {lines:#?}");
+    let starts = starts_under(&lines);
+    assert_eq!(starts.len(), LIMIT_STARTS);
+    for start in &starts {
+        assert!(start.contains("exit Some(0); status 1; "), "{start}");
+        assert_eq!(part_page(start), 0, "{start}");
+    }
+    let last = starts[LIMIT_STARTS - 1];
+    assert!(last.contains("status 1; unwired; "), "{last}");
+    let read = found(&lines, "under the limit: ");
+    assert!(read.contains("empty the store's log"), "{read}");
+    whole_end(&lines, "lifted", count);
+    assert!(lines.iter().all(|line| !line.starts_with("mended")));
 }
