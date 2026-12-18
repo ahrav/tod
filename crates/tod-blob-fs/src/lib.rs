@@ -278,8 +278,9 @@ struct State {
     open: BTreeMap<CompartmentId, Compartment>,
     /// While `fault` is set, every put returns `Unavailable` before any engine call.
     fault: Option<Fault>,
-    /// The count in frames of 1,024-byte pages from which the reading behind a put's commit runs a `FULL` pass; a
-    /// file of other pages counts the same bytes in its own pages, as [`Compartment::pass_at`] gives.
+    /// The count in frames of 1,024-byte pages from which the handle's pass is due; a file of other pages counts
+    /// the same bytes in its own pages, as [`Compartment::pass_at`] gives. The reading behind a commit that opens
+    /// the byte gate runs a `FULL` pass where its row is not busy and the log holds more frames than the mark.
     threshold: u64,
     /// The log's length in bytes at which a put runs a `TRUNCATE` pass ahead of its write.
     bound: u64,

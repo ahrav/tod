@@ -6845,15 +6845,23 @@ mod first_use {
         const LARGE: usize = 260 << 10;
         const MARGIN: i64 = 600;
 
-        fn admits(store: &FsBlobStore, at: CompartmentId, page: i64, automatic: i64, count: u64) {
+        fn admits(
+            store: &FsBlobStore,
+            at: CompartmentId,
+            durability: Durability,
+            page: i64,
+            automatic: i64,
+            count: u64,
+        ) {
             let payload = numbered(0, 3_000);
             let hash = ContentHash::of(&payload);
             assert_eq!(store.put(at, &payload), Ok(hash), "{page}");
             assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())), "{page}");
-            let level = match store.durability() {
+            let level = match durability {
                 Durability::Full => 2,
                 Durability::NoSync => 1,
             };
+            assert_eq!(store.durability(), durability, "{page}");
             assert_eq!(
                 [
                     pragma(store, at, "page_size"),
@@ -6879,11 +6887,16 @@ mod first_use {
             let mut log = reading(&third).1;
             for n in 1.. {
                 assert!(n < 1_000, "puts reach {count} frames of {page} bytes");
-                let bytes = numbered(n, if count - log > MARGIN { LARGE } else { 100 });
+                let small = count - log <= MARGIN;
+                let bytes = numbered(n, if small { 100 } else { LARGE });
                 assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)), "{page}");
                 let (busy, frames, mark) = reading(&third);
                 let ([_, full, ..], _) = counts.taken();
                 if frames >= count {
+                    assert!(
+                        small,
+                        "the put that first reaches {count} frames of {page} bytes is one of 100 bytes"
+                    );
                     assert_eq!(
                         (full, busy, mark),
                         (1, 0, frames),
@@ -6903,17 +6916,16 @@ mod first_use {
         #[test]
         fn a_file_keeps_its_page_size_and_counts_its_threshold_in_its_pages() {
             let full = [
-                (124, 512, 2_000, false),
-                (125, 1024, 1_000, false),
-                (126, 4096, 250, false),
-                (128, 4096, 250, true),
+                (compartment(124), 512, 2_000, None),
+                (compartment(125), 1024, 1_000, None),
+                (compartment(126), 4096, 250, None),
+                (compartment(128), 4096, 250, Some(1_000)),
             ];
-            let ats = full.map(|(draw, ..)| compartment(draw));
             let dir = fresh("a_file_keeps_its_page_size");
             let root = dir.join("root");
-            made_store(&dir, &root, &ats);
+            made_store(&dir, &root, &full.map(|(at, ..)| at));
             drop(created(&dir, &root, Durability::Full));
-            for (&at, (_, page, ..)) in ats.iter().zip(full) {
+            for (at, page, ..) in full {
                 if page != 512 {
                     let path = root.join(crate::hex(at) + ".db");
                     plain_file(&path, at, page)
@@ -6923,18 +6935,48 @@ mod first_use {
                 }
             }
             let store = open(&root);
-            for (&at, (_, page, count, adopt)) in ats.iter().zip(full) {
-                if adopt {
+            for (at, page, count, caller) in full {
+                if caller.is_some() {
                     let connection =
                         open_file(&store.path(at)).expect("open the caller's connection");
                     store
                         .adopt(at, connection)
                         .expect("adopt the caller's connection");
                 }
-                admits(&store, at, page, if adopt { 1_000 } else { 0 }, count);
+                admits(
+                    &store,
+                    at,
+                    Durability::Full,
+                    page,
+                    caller.unwrap_or(0),
+                    count,
+                );
             }
-            for (&at, (_, page, count, _)) in ats.iter().zip(full) {
+            for (at, page, count, _) in full {
                 crosses(&store, at, page, count);
+            }
+            drop(store);
+            let (built, ..) = full[0];
+            let store = open(&root);
+            let caller = open_file(&store.path(built)).expect("open the caller's connection");
+            let untouched: i64 = caller
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .expect("read the caller's threshold");
+            store
+                .adopt(built, caller)
+                .expect("adopt the caller's connection");
+            assert_eq!(
+                [
+                    untouched,
+                    pragma(&store, built, "wal_autocheckpoint"),
+                    pragma(&store, built, "page_size"),
+                ],
+                [1_000, 1_000, 512],
+                "adopt keeps the caller's default threshold on a file the store built"
+            );
+            {
+                let state = store.lock();
+                assert_eq!(state.open[&built].pass_at(state.threshold), 2_000);
             }
             drop(store);
             dir.finish();
@@ -6944,7 +6986,7 @@ mod first_use {
             made_store(&dir, &root, &[at]);
             drop(created(&dir, &root, Durability::NoSync));
             let store = open(&root);
-            admits(&store, at, 512, 0, 2_000);
+            admits(&store, at, Durability::NoSync, 512, 0, 2_000);
             crosses(&store, at, 512, 2_000);
             let path = store.path(at);
             let length = log_len(&path);
@@ -6967,6 +7009,7 @@ mod first_use {
 
         #[test]
         fn the_count_is_1_024_000_bytes_of_the_files_pages_rounded_down() {
+            use crate::write::{SMALLEST_FRAME, THRESHOLD, pass_at};
             for (page, count) in [
                 (512, 2_000),
                 (1_024, 1_000),
@@ -6977,14 +7020,9 @@ mod first_use {
                 (32_768, 31),
                 (65_536, 15),
             ] {
-                let entry = crate::Compartment {
-                    connection: Connection::open_in_memory().expect("open a connection"),
-                    synced: false,
-                    page,
-                };
-                assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
+                assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
                 assert!(
-                    32 + count * (page + 24) > crate::write::THRESHOLD * 536,
+                    32 + count * (page + 24) > THRESHOLD * SMALLEST_FRAME,
                     "a log of {count} frames of {page} bytes is longer than the byte gate"
                 );
             }

@@ -35,7 +35,7 @@ pub(crate) const LOG_BOUND: u64 = 1 << 28;
 /// Multiplying the handle's threshold by `SMALLEST_FRAME` gives the byte gate of the reading behind a commit; at the
 /// starting threshold a log that holds a compartment's `pass_at` frames is longer than the gate at every page size the
 /// engine takes, so the first put that reads the log's length after the crossing opens the gate.
-const SMALLEST_FRAME: u64 = 536;
+pub(crate) const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -199,12 +199,17 @@ impl FsBlobStore {
 }
 
 impl Compartment {
-    /// The count of the handle's pass on this compartment: the bytes of `threshold` frames of 1,024-byte pages
-    /// counted in the file's own pages, rounded down. The reading behind a commit that opens the byte gate runs
-    /// a `FULL` pass where the log holds at least this many frames and more frames than the mark.
+    /// The frame count from which the handle's pass on this compartment is due, as [`pass_at`] gives it for
+    /// the file's page size. The reading behind a commit that opens the byte gate runs a `FULL` pass where its
+    /// row is not busy and the log holds at least this many frames and more frames than the mark.
     pub(crate) const fn pass_at(&self, threshold: u64) -> u64 {
-        threshold.saturating_mul(THRESHOLD_PAGE) / self.page
+        pass_at(threshold, self.page)
     }
+}
+
+/// The bytes of `threshold` frames of 1,024-byte pages counted in pages of `page` bytes, rounded down.
+pub(crate) const fn pass_at(threshold: u64, page: u64) -> u64 {
+    threshold.saturating_mul(THRESHOLD_PAGE) / page
 }
 
 /// Whether the file holds a row of `hash` whose bytes equal `bytes`.
@@ -247,6 +252,7 @@ fn quarantined(fault: Fault) -> PortError {
     )
 }
 
+/// `threshold` counts frames of the file's own pages, the value [`Compartment::pass_at`] gives.
 fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
         Ok((0, frames, mark))
