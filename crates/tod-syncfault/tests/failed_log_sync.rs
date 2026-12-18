@@ -811,3 +811,32 @@ fn a_cut_record_at_another_event_is_no_reading() {
     let moved = events.replace("\tpwrite\t", "\tpwrite64\t");
     case.cut_at(&moved, event);
 }
+
+#[test]
+fn a_process_ends_by_sigkill_inside_its_selected_sync_with_the_kernels_answer_logged() {
+    use std::os::unix::process::ExitStatusExt;
+    let case = Case::new(CUT_SCENARIO.store);
+    let mut command = Command::new(EXE);
+    command
+        .args(["work", case.store, "first"])
+        .arg(case.dir.join("world"))
+        .arg(case.dir.join("acks"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("SYNCFAULT_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("LD_PRELOAD", library())
+        .env("SYNCFAULT_SHADOW", case.dir.join("shadow"))
+        .env("SYNCFAULT_STEP", case.dir.join("step"))
+        .env("SYNCFAULT_FAIL", "1")
+        .env("SYNCFAULT_SELFKILL", "1");
+    let output = command.output().expect("start the harness");
+    let status = output.status;
+    assert_eq!(status.signal(), Some(9), "the workload ended with {status}");
+    let log = case.text("shadow/sync.log");
+    let last = log.lines().last().expect("a line of the sync log");
+    assert_eq!(fields(last).first().copied(), Some("1"), "{last}");
+    assert!(last.ends_with("\tok, then SIGKILL on itself"), "{last}");
+}

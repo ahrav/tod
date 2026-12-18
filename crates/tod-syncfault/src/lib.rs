@@ -32,6 +32,10 @@
 //! they run around the first truncation of a main file behind sync call `SYNCFAULT_FAIL` instead: the
 //! truncation a checkpoint makes between its copy and its sync of the main file.
 //!
+//! When `SYNCFAULT_SELFKILL` is nonempty, the library uses the normal sync result for the selected fault:
+//! the kernel's own, or 0 where `SYNCFAULT_KERNEL` is `skip`. The library appends that result to the sync
+//! log and raises `SIGKILL` on its own process, which ends inside the selected sync call.
+//!
 //! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
@@ -167,6 +171,9 @@ struct Config {
     /// When `truncation` is true, the programs of `around` bracket the first truncation of a main file
     /// behind call `fail`, and no sync call.
     truncation: bool,
+    /// When `selfkill` is true, the library uses the normal sync result for the selected fault, logs that
+    /// result, and ends the process by `SIGKILL` inside the call.
+    selfkill: bool,
     full: usize,
     full_name: usize,
     full_rest: bool,
@@ -244,6 +251,7 @@ fn load() -> Option<Config> {
         around: std::env::var_os("SYNCFAULT_BEFORE")
             .zip(std::env::var_os("SYNCFAULT_AFTER"))
             .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
+        selfkill: !text("SYNCFAULT_SELFKILL").is_empty(),
         page: u64::try_from(page)
             .ok()
             .filter(|&page| page > 0)
@@ -553,9 +561,11 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             None => config.fail,
             Some(_) => AIMED.load(Ordering::SeqCst),
         };
+        let selfkill = config.selfkill && fault;
         let around = config.around.as_ref();
-        let around = around.filter(|_| fault && !config.truncation);
+        let around = around.filter(|_| fault && !config.truncation && !selfkill);
         let failed = config.around.is_none()
+            && !selfkill
             && (fault
                 || (config.rest
                     && from > 0
@@ -571,6 +581,17 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             (false, true) => 0,
         };
         let errno = unsafe { *libc::__errno_location() };
+        if selfkill {
+            record(if answer == 0 {
+                "ok, then SIGKILL on itself"
+            } else {
+                "FAIL by the kernel, then SIGKILL on itself"
+            });
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
         if let Some((_, after)) = around {
             run(after);
         }
