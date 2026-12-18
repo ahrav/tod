@@ -546,15 +546,15 @@ mod acceptance {
                     }
                 }
 
-                /// `frames` reads the pipe to its end and returns, in pipe order, each of `words` whose
-                /// frame `{TOKEN} {word};` stands alone on a line.
+                /// `frames` reads the pipe to its end in order. For each line equal to `{TOKEN} {word};\n`, it
+                /// appends every matching entry of `words`.
                 fn frames<'w>(&self, words: &[&'w str], what: &str) -> Vec<&'w str> {
                     let end = Instant::now() + self.deadline;
                     let late = "the child's pipe reaches its end within the deadline";
                     let mut held = Vec::new();
                     while let Some(line) = self.next(end, what, late) {
-                        let framed = |word: &&str| line == format!("{TOKEN} {word};\n");
-                        held.extend(words.iter().copied().filter(framed));
+                        let is_frame = |word: &&str| line == format!("{TOKEN} {word};\n");
+                        held.extend(words.iter().copied().filter(is_frame));
                     }
                     held
                 }
@@ -665,6 +665,10 @@ mod acceptance {
                 let order = format!("{TOKEN} done;\n{TOKEN} started;\n");
                 let pipe = drained(order.into_bytes(), DEADLINE);
                 assert_eq!(pipe.frames(&["started", "done"], what), ["done", "started"]);
+                let twice = format!("{TOKEN} done;\n{TOKEN} started;\n{TOKEN} done;\n");
+                let pipe = drained(twice.into_bytes(), DEADLINE);
+                let held = pipe.frames(&["started", "done"], what);
+                assert_eq!(held, ["done", "started", "done"]);
 
                 let mut malformed = b"x\xff\n".to_vec();
                 malformed.extend_from_slice(format!("{TOKEN} ready;\n").as_bytes());
