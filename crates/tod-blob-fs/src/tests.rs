@@ -8917,9 +8917,10 @@ mod first_use {
             let size = usize::try_from(page).expect("a page fits usize") + 24;
             let end = 32 + usize::try_from(frames).expect("a count fits usize") * size;
             assert!(
-                copy.len() >= end
+                frames > 0
+                    && copy.len() >= end
                     && log.len() >= end
-                    && copy[..end] != log[..end]
+                    && copy[32..end] != log[32..end]
                     && (32..end).step_by(size).all(|at| copy[at..at + 4] != [0; 4]),
                 "the copy holds a frame at each of the {frames} admitted frames' places, and other bytes there"
             );
@@ -9487,56 +9488,89 @@ mod first_use {
         #[test]
         fn a_get_behind_an_ignored_rollback_of_the_second_write_ends_its_transaction() {
             use rusqlite::hooks::TransactionOperation;
-            let peer = peer("a_get_behind_an_ignored_rollback", 183, Durability::Full);
-            let armed = Arc::new(AtomicBool::new(false));
-            let due = Arc::clone(&armed);
-            let store = adopted(&peer, |connection| {
-                connection
-                    .authorizer(Some(move |context: AuthContext<'_>| {
-                        if matches!(
-                            context.action,
-                            AuthAction::Transaction {
-                                operation: TransactionOperation::Rollback
+            for (ignored, draw) in [(1, 183), (2, 184)] {
+                let peer = peer(
+                    &format!("a_get_behind_{ignored}_ignored_rollbacks"),
+                    draw,
+                    Durability::Full,
+                );
+                let armed = Arc::new(AtomicUsize::new(0));
+                let due = Arc::clone(&armed);
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if matches!(
+                                context.action,
+                                AuthAction::Transaction {
+                                    operation: TransactionOperation::Rollback
+                                }
+                            ) && due
+                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                    left.checked_sub(1)
+                                })
+                                .is_ok()
+                            {
+                                return Authorization::Ignore;
                             }
-                        ) && due.swap(false, Ordering::SeqCst)
-                        {
-                            return Authorization::Ignore;
-                        }
-                        Authorization::Allow
-                    }))
-                    .expect("install the authorizer");
-            });
-            armed.store(true, Ordering::SeqCst);
-            assert_eq!(
-                store.get(peer.at, &ContentHash::of(A)),
-                Err(PortError::new(
-                    PortErrorKind::Unavailable,
-                    "empty the compartment's log failed: busy error, code 6"
-                )),
-                "the pass meets the handle's own transaction"
-            );
-            assert!(
-                !armed.load(Ordering::SeqCst),
-                "the authorizer ignored the ROLLBACK"
-            );
-            assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
-            assert_eq!(
-                {
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                armed.store(ignored, Ordering::SeqCst);
+                assert_eq!(
+                    store.get(peer.at, &ContentHash::of(A)),
+                    Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "empty the compartment's log failed: busy error, code 6"
+                    )),
+                    "{ignored}: the pass meets the handle's own transaction"
+                );
+                assert_eq!(
+                    armed.load(Ordering::SeqCst),
+                    0,
+                    "{ignored}: the authorizer ignored each ROLLBACK it was armed for"
+                );
+                let left = {
                     let state = store.lock();
-                    let entry = &state.open[&peer.at];
-                    (entry.used, entry.connection.is_autocommit())
-                },
-                (false, true),
-                "the cleanup behind the failed get ends the transaction, and the first use stays owed"
-            );
-            assert_eq!(
-                store.get(peer.at, &ContentHash::of(A)),
-                Ok(Some(A.to_vec())),
-                "the next get runs the first use again"
-            );
-            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
-            drop((store, peer.connection));
-            peer.dir.finish();
+                    state
+                        .open
+                        .get(&peer.at)
+                        .map(|entry| (entry.used, entry.connection.is_autocommit()))
+                };
+                if ignored == 1 {
+                    assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
+                    assert_eq!(
+                        left,
+                        Some((false, true)),
+                        "the cleanup behind the failed get ends the transaction, and the first use stays owed"
+                    );
+                } else {
+                    assert_eq!(
+                        store.fault(),
+                        Some(crate::Fault {
+                            step: "close a connection left inside its transaction",
+                            class: ErrorClass::Other,
+                            code: 0,
+                        })
+                    );
+                    assert_eq!(
+                        left, None,
+                        "the cleanup closes a connection that stays inside its transaction"
+                    );
+                }
+                assert_eq!(
+                    store.get(peer.at, &ContentHash::of(A)),
+                    Ok(Some(A.to_vec())),
+                    "{ignored}: the next get runs the first use again"
+                );
+                assert_eq!(
+                    log_len(&peer.path),
+                    0,
+                    "{ignored}: the first use empties the log"
+                );
+                drop((store, peer.connection));
+                peer.dir.finish();
+            }
         }
 
         #[test]
