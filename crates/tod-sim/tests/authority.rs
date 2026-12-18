@@ -16,7 +16,7 @@ use tod_sim::scenarios::authority::{
     I4, I4_DENIAL, I4_LADDER, I4_LINKS, I4_RESULTS, I4_ROOM, I4_SPAN, cases,
 };
 
-const WITNESSES: [(&str, Option<&str>); 36] = [
+const WITNESSES: [(&str, Option<&str>); 38] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
@@ -51,6 +51,8 @@ const WITNESSES: [(&str, Option<&str>); 36] = [
     (review::UNSETTLED, Some(I4_LINKS)),
     (review::CONTESTED, Some(I4_LINKS)),
     (review::WITHDRAWN, Some(I4_LINKS)),
+    (review::DRAWN, Some(I4_LINKS)),
+    (review::SETTLED, Some(I4_LINKS)),
     (FINISH_BLOBS, Some(I4_LINKS)),
     (FINISH_UNVERIFIED, Some(I4_LINKS)),
 ];
@@ -224,6 +226,8 @@ fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_ba
         assert_eq!(unsettled, count(review::VERIFIED), "seed {seed}");
         let contested = count(review::CONTESTED);
         assert_eq!(contested, count(review::WITHDRAWN), "seed {seed}");
+        let drawn = count(review::DRAWN);
+        assert!(drawn <= 1 && drawn == count(review::SETTLED), "seed {seed}");
         blobs += count(FINISH_BLOBS);
         unverified += count(FINISH_UNVERIFIED);
         let cases = cases();

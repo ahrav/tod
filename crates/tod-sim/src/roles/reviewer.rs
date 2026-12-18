@@ -1,7 +1,7 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
-    Claim, ClaimId, ClaimState, ContentHash, EvidenceRef, Key, LinkId, ScopeId, TaskState,
+    Claim, ClaimId, ClaimState, ContentHash, EvidenceRef, Key, Link, LinkId, ScopeId, TaskState,
 };
 
 use crate::report::Failure;
@@ -26,6 +26,8 @@ pub mod witness {
     pub const UNSETTLED: &str = "review.unsettled";
     pub const CONTESTED: &str = "review.contested";
     pub const WITHDRAWN: &str = "review.withdrawn";
+    pub const DRAWN: &str = "review.drawn";
+    pub const SETTLED: &str = "review.settled";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,6 +50,8 @@ enum Move {
     Unsettle,
     Contest,
     Withdraw,
+    Draw,
+    Settle,
 }
 
 impl Move {
@@ -71,6 +75,8 @@ impl Move {
             Self::Unsettle => 10,
             Self::Contest => 11,
             Self::Withdraw => 12,
+            Self::Draw => 13,
+            Self::Settle => 14,
         }
     }
 
@@ -87,6 +93,8 @@ impl Move {
             Self::Unsettle => witness::UNSETTLED,
             Self::Contest => witness::CONTESTED,
             Self::Withdraw => witness::WITHDRAWN,
+            Self::Draw => witness::DRAWN,
+            Self::Settle => witness::SETTLED,
         }
     }
 
@@ -293,26 +301,70 @@ fn contested(snapshot: &Snapshot, seconds: &[Claim]) -> bool {
     })
 }
 
-fn contest(ctx: &mut SlotContext, seconds: &[Claim], state: ClaimState) -> bool {
+fn store(ctx: &mut SlotContext, records: Vec<Record>) -> bool {
     let mut transaction = Transaction::new();
-    let mut wrote = Vec::new();
-    for second in seconds {
-        let key = Key::Claim(second.id);
-        let expect = match ctx.store().get(&key) {
+    for record in &records {
+        let expect = match ctx.store().get(&record.key()) {
             Ok(Some(read)) => Expect::Version(read.version()),
             Ok(None) => Expect::Absent,
             Err(_) => return false,
         };
-        let record = Record::Claim(Claim {
-            state,
-            ..second.clone()
-        });
-        wrote.push((key, record.clone()));
-        transaction = transaction.put(record, expect);
+        transaction = transaction.put(record.clone(), expect);
     }
     let _ = ctx.store().commit(transaction);
-    let mut stored = wrote.into_iter();
-    stored.all(|(key, record)| ctx.world().read(&key) == Some(record))
+    let mut stored = records.into_iter();
+    stored.all(|record| ctx.world().read(&record.key()) == Some(record))
+}
+
+fn contest(ctx: &mut SlotContext, seconds: &[Claim], state: ClaimState) -> bool {
+    let second = |second: &Claim| {
+        Record::Claim(Claim {
+            state,
+            ..second.clone()
+        })
+    };
+    store(ctx, seconds.iter().map(second).collect())
+}
+
+/// Finding `n` (zero-based) uses draw `DRAWN + n` for the ids of its drawn link and that link's result.
+const DRAWN: u128 = 0xd0a0;
+
+fn drawn(
+    snapshot: &Snapshot,
+    judged: &Judged,
+    copies: &[(LinkId, EvidenceRef)],
+) -> Vec<(Link, Claim)> {
+    let mut drawn = Vec::new();
+    for (at, (&result, &(last, _))) in (0_u128..).zip(judged.last.iter().zip(copies)) {
+        let held = |key| snapshot.records().get(&key).map(Versioned::record);
+        let (Some(Record::Link(link)), Some(Record::Claim(claim))) =
+            (held(Key::Link(last)), held(Key::Claim(result)))
+        else {
+            continue;
+        };
+        let ids = (
+            LinkId::mint(link.created_at, DRAWN + at),
+            ClaimId::mint(claim.created_at, DRAWN + at),
+        );
+        let (Some(link_id), Some(claim_id)) = ids else {
+            continue;
+        };
+        let copy = ContentHash::of(format!("drawn/{at}").as_bytes());
+        let evidence = vec![EvidenceRef::Blob(copy)];
+        let link = Link {
+            id: link_id,
+            evidence: evidence.clone(),
+            ..link.clone()
+        };
+        let claim = Claim {
+            id: claim_id,
+            evidence,
+            state: ClaimState::Verified,
+            ..claim.clone()
+        };
+        drawn.push((link, claim));
+    }
+    drawn
 }
 
 fn apply(
@@ -369,10 +421,18 @@ impl Role for Reviewer {
         let copies = copies(&snapshot, &judged);
         let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
         let seconds = seconds(&snapshot, &judged);
+        let drawn = drawn(&snapshot, &judged, &copies);
+        let held = |key: Key| snapshot.records().contains_key(&key);
+        let unsettled = drawn
+            .iter()
+            .any(|(link, claim)| held(Key::Link(link.id)) && !held(Key::Claim(claim.id)));
+        let undrawn = drawn.iter().any(|(link, _)| !held(Key::Link(link.id)));
         let back = if malformed {
             Some(Move::Attach)
         } else if contested(&snapshot, &seconds) {
             Some(Move::Withdraw)
+        } else if unsettled {
+            Some(Move::Settle)
         } else {
             next(unverified(&snapshot, &judged), source, root)
         };
@@ -381,7 +441,9 @@ impl Role for Reviewer {
         } else if ctx.phase() == Phase::Fault && self.left > 0 && (running || open_work(&snapshot))
         {
             let links = self.links.then_some(Move::LINKS);
-            for first in Move::FIRST.into_iter().chain(links.into_iter().flatten()) {
+            let links = links.into_iter().flatten();
+            let draw = (self.links && undrawn).then_some(Move::Draw);
+            for first in Move::FIRST.into_iter().chain(links).chain(draw) {
                 candidates.push((first.ordinal(), first));
             }
         }
@@ -391,9 +453,13 @@ impl Role for Reviewer {
             return Ok(Did::Idle);
         };
         attempt(ctx, Attempt("review", chosen.ordinal(), 0), |ctx| {
-            let applied = match chosen.second() {
-                Some(state) => contest(ctx, &seconds, state),
-                None => apply(ctx, &judged, rows, &copies, chosen),
+            let link = |(link, _): &(Link, Claim)| Record::Link(link.clone());
+            let result = |(_, claim): &(Link, Claim)| Record::Claim(claim.clone());
+            let applied = match (chosen, chosen.second()) {
+                (_, Some(state)) => contest(ctx, &seconds, state),
+                (Move::Draw, _) => store(ctx, drawn.iter().map(link).collect()),
+                (Move::Settle, _) => store(ctx, drawn.iter().map(result).collect()),
+                _ => apply(ctx, &judged, rows, &copies, chosen),
             };
             if applied {
                 ctx.count(chosen.counter());
