@@ -18,7 +18,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::{Stage, Verb, Window};
+use crate::ports::{Cut, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext, Unproven, unproven};
 use crate::world::World;
@@ -359,6 +359,13 @@ fn finish_class(
     classify(error, false)
 }
 
+const CUT: bool = true;
+
+#[must_use]
+pub const fn cut(refused: bool, at: Cut) -> bool {
+    if CUT { at.held } else { refused }
+}
+
 /// A `refused` flag in `denied` or `size` witnesses a store state during the call that justifies
 /// `Denied(Publish)` or `TooLarge`, respectively.
 pub fn windowed(
@@ -367,7 +374,9 @@ pub fn windowed(
     size: Option<Window>,
 ) -> Result<Class, Failure> {
     let supported = match error {
-        KernelError::Denied(DenialKind::Publish) => denied.is_none_or(|window| window.refused),
+        KernelError::Denied(DenialKind::Publish) => {
+            denied.is_none_or(|window| cut(window.refused, window.fresh))
+        }
         KernelError::TooLarge => size.is_none_or(|window| window.refused),
         _ => return classify(error, false),
     };
@@ -2028,9 +2037,18 @@ mod tests {
     #[test]
     fn a_refused_protected_check_is_a_refusal_where_a_state_inside_the_call_fails_it() {
         use super::{Class, finish_class};
-        use crate::ports::Window;
+        use crate::ports::{Cut, Window};
         let unproven = KernelError::Unproven(CheckStage::ProtectedCheck);
-        let window = |passed, refused| Some(Window { passed, refused });
+        let window = |passed, refused| {
+            let (fresh, ahead) = (Cut::default(), Cut::default());
+            let window = Window {
+                passed,
+                refused,
+                fresh,
+                ahead,
+            };
+            Some(window)
+        };
         for held in [None, window(false, true), window(true, true)] {
             assert_eq!(finish_class(&unproven, held, true), Ok(Class::Refused));
         }
@@ -2053,9 +2071,26 @@ mod tests {
     #[test]
     fn a_denial_and_a_size_refusal_are_refusals_where_a_state_inside_the_call_holds_them() {
         use super::{Class, windowed};
-        use crate::ports::Window;
+        use crate::ports::{Cut, Window};
         let denial = KernelError::Denied(DenialKind::Publish);
-        let window = |passed, refused| Some(Window { passed, refused });
+        let at = |held| Cut {
+            held,
+            repeated: true,
+        };
+        let window = |passed, refused| {
+            let (fresh, ahead) = (at(refused), at(refused));
+            let window = Window {
+                passed,
+                refused,
+                fresh,
+                ahead,
+            };
+            Some(window)
+        };
+        let stale = window(true, true).map(|window| Window {
+            fresh: at(false),
+            ..window
+        });
         let (holds, mixed, stands) = (window(false, true), window(true, true), window(true, false));
         let refused = [
             (&denial, None, None),
@@ -2071,6 +2106,7 @@ mod tests {
         }
         let unclassified = [
             (&denial, stands, holds),
+            (&denial, stale, None),
             (&KernelError::TooLarge, holds, stands),
             (&KernelError::Denied(DenialKind::Oversight), holds, holds),
         ];

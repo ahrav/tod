@@ -34,7 +34,7 @@ use crate::faults::{
     Order, slot_id,
 };
 use crate::ports::{
-    Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
+    Call, Cut, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe,
     Reading, SlotId, Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
@@ -81,9 +81,11 @@ struct Flight {
     /// For `RegisterWait` with a lease, `completion_pending` records whether a matching completion existed at
     /// the start mark. Otherwise, `completion_pending` is `false`.
     completion_pending: bool,
-    /// For a finishing step judged with the oracle on, each read that `Engine::reading` reports for the slot
-    /// since the start mark, in call order.
+    /// When `reads` is `Some`, it records every `Reading` reported by `Engine::reading` for the slot in call
+    /// order, including repeats.
     reads: Option<Vec<Reading>>,
+    finish: bool,
+    last_new: usize,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -1499,6 +1501,7 @@ struct Rules {
 struct Held {
     ground: Ground,
     window: Window,
+    last: bool,
     /// `passing` retains distinct `Counted` values from snapshots that passed the protected check.
     passing: Vec<Counted>,
     /// `states` retains each snapshot that a `Ground::Unproven` window took.
@@ -1510,10 +1513,16 @@ impl Held {
         let mut held = Self {
             ground,
             window: Window::default(),
+            last: false,
             passing: Vec::new(),
             states: Vec::new(),
         };
         held.take(state);
+        let cut = Cut {
+            held: held.last,
+            repeated: true,
+        };
+        (held.window.fresh, held.window.ahead) = (cut, cut);
         held
     }
 
@@ -1533,6 +1542,7 @@ impl Held {
             }
             ground => ground.holds(state),
         };
+        self.last = refused;
         self.window.refused |= refused;
         self.window.passed |= !refused;
     }
@@ -2042,7 +2052,11 @@ impl Engine for Run {
                         let fixed = entries - call.checks.iter().filter(counted).count();
                         let room = TRANSACTION_BOUND.saturating_sub(fixed);
                         let flight = core.flights.get_mut(&slot);
-                        let reads = flight.and_then(|flight| flight.reads.take());
+                        let flight = flight.filter(|flight| flight.finish);
+                        let mut reads = flight.and_then(|flight| flight.reads.take());
+                        if let Some(reads) = reads.as_mut() {
+                            reads.retain(Reading::of_a_finish);
+                        }
                         rules.finished = Some((mark.clone(), room, reads));
                     }
                 }
@@ -2081,9 +2095,11 @@ impl Engine for Run {
                 ..
             }
         );
-        let windowed = finish || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let bulk = matches!(verb, Verb::CommitStep { then, destinations, .. }
+            if *then != StepEnd::Finish && destinations.len() >= TRANSACTION_BOUND);
+        let windowed = finish || bulk || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
         let judged = self.world.judged().is_some();
-        let reads = (finish && judged && self.oracle == Oracle::On).then(Vec::new);
+        let finish = finish && judged && self.oracle == Oracle::On;
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
             let state = Arc::new(self.world.snapshot());
             let grounds = grounds(verb, lease, &state, judged);
@@ -2092,6 +2108,7 @@ impl Engine for Run {
         } else {
             Vec::new()
         };
+        let reads = (finish || !held.is_empty()).then(Vec::new);
         let mut core = self.core();
         core.windows.remove(&slot);
         if !held.is_empty() {
@@ -2115,15 +2132,37 @@ impl Engine for Run {
             marked: None,
             completion_pending,
             reads,
+            finish,
+            last_new: 0,
         };
         core.flights.insert(slot, flight);
     }
 
     fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
         let mut core = self.core();
-        let flight = core.flights.get_mut(&slot);
-        if let Some(reads) = flight.and_then(|flight| flight.reads.as_mut()) {
-            reads.push(read());
+        let core = &mut *core;
+        let Some(flight) = core.flights.get_mut(&slot) else {
+            return;
+        };
+        let Some(reads) = flight.reads.as_mut() else {
+            return;
+        };
+        let reading = read();
+        let first = reads.iter().position(|earlier| *earlier == reading);
+        if first.is_none() {
+            flight.last_new = reads.len();
+        }
+        reads.push(reading);
+        for held in core.windows.get_mut(&slot).into_iter().flatten() {
+            held.window.ahead = held.window.fresh;
+            if first.is_none() {
+                held.window.fresh = Cut {
+                    held: held.last,
+                    repeated: false,
+                };
+            } else if first == Some(flight.last_new) {
+                held.window.fresh.repeated = true;
+            }
         }
     }
 

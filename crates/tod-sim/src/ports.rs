@@ -369,9 +369,9 @@ pub trait Engine: Send + Sync {
         None
     }
 
-    /// For a live slot, the wrapper calls `reading` once after each qualifying read that returns `Ok`, including
-    /// empty pages and key misses. A qualifying read is a page of the entry `OwnerLinkTo` or `ResultOf`, or a
-    /// read of a task, a link or a claim by its key. An engine that keeps the read calls `read` for it.
+    /// For a live slot, the wrapper calls `reading` once after each read that returns `Ok`, including empty pages
+    /// and key misses. The hook covers key reads and pages of index entries, pending events by correlation, and
+    /// open waits by task. An engine that records the read calls `read()`.
     fn reading(&self, _slot: SlotId, _read: &mut dyn FnMut() -> Reading) {}
 }
 
@@ -386,6 +386,36 @@ pub enum Reading {
         rows: Vec<Versioned>,
     },
     Row(Key, Option<u64>),
+    Pending {
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: usize,
+        rows: Vec<(Key, u64)>,
+    },
+    Open {
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: usize,
+        rows: Vec<(Key, u64)>,
+    },
+}
+
+impl Reading {
+    #[must_use]
+    pub const fn of_a_finish(&self) -> bool {
+        match self {
+            Self::Page { entry, .. } => {
+                matches!(entry, IndexEntry::OwnerLinkTo(_) | IndexEntry::ResultOf(_))
+            }
+            Self::Row(key, _) => matches!(key, Key::Task(_) | Key::Link(_) | Key::Claim(_)),
+            Self::Pending { .. } | Self::Open { .. } => false,
+        }
+    }
+}
+
+fn versions(rows: &[Versioned]) -> Vec<(Key, u64)> {
+    let pair = |row: &Versioned| (row.record().key(), row.version());
+    rows.iter().map(pair).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +423,7 @@ pub enum Stage {
     Protected,
     Denied,
     Size,
+    Step,
 }
 
 /// A valid refusal requires one store state during the call that contains all rows supporting the refusal.
@@ -400,6 +431,14 @@ pub enum Stage {
 pub struct Window {
     pub passed: bool,
     pub refused: bool,
+    pub fresh: Cut,
+    pub ahead: Cut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cut {
+    pub held: bool,
+    pub repeated: bool,
 }
 
 /// Takes `lock` with `try_lock` and recovers a poisoned lock.
@@ -539,10 +578,8 @@ impl RecordStore for Wrapper<dyn RecordStore> {
 
     fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
         let held = self.gate.pass(&Call::get(key), |_| self.inner.get(key))?;
-        if matches!(key, Key::Task(_) | Key::Link(_) | Key::Claim(_)) {
-            let version = held.as_ref().map(Versioned::version);
-            self.gate.reading(|| Reading::Row(key.clone(), version));
-        }
+        let version = held.as_ref().map(Versioned::version);
+        self.gate.reading(|| Reading::Row(key.clone(), version));
         Ok(held)
     }
 
@@ -574,7 +611,14 @@ impl RecordStore for Wrapper<dyn RecordStore> {
             self.inner
                 .pending_events_by_correlation(correlation, after, limit)
         };
-        self.gate.pass(&call, read)
+        let rows = self.gate.pass(&call, read)?;
+        self.gate.reading(|| Reading::Pending {
+            correlation,
+            after,
+            limit: limit.get(),
+            rows: versions(&rows),
+        });
+        Ok(rows)
     }
 
     fn open_waits_of_task(
@@ -584,8 +628,15 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         let call = Call::plain(Method::OpenWaitsOfTask);
-        self.gate
-            .pass(&call, |_| self.inner.open_waits_of_task(task, after, limit))
+        let read = |_| self.inner.open_waits_of_task(task, after, limit);
+        let rows = self.gate.pass(&call, read)?;
+        self.gate.reading(|| Reading::Open {
+            task,
+            after,
+            limit: limit.get(),
+            rows: versions(&rows),
+        });
+        Ok(rows)
     }
 
     fn records_with(
@@ -597,14 +648,12 @@ impl RecordStore for Wrapper<dyn RecordStore> {
         let call = Call::plain(Method::RecordsWith);
         let read = |_| self.inner.records_with(entry, after, limit);
         let rows = self.gate.pass(&call, read)?;
-        if matches!(entry, IndexEntry::OwnerLinkTo(_) | IndexEntry::ResultOf(_)) {
-            self.gate.reading(|| Reading::Page {
-                entry: entry.clone(),
-                after: after.cloned(),
-                full: rows.len() >= limit.get(),
-                rows: rows.clone(),
-            });
-        }
+        self.gate.reading(|| Reading::Page {
+            entry: entry.clone(),
+            after: after.cloned(),
+            full: rows.len() >= limit.get(),
+            rows: rows.clone(),
+        });
         Ok(rows)
     }
 

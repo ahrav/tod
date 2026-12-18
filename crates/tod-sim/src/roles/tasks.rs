@@ -25,7 +25,7 @@ use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
-    step_verb, windowed,
+    cut, step_verb, windowed,
 };
 use crate::slot::{Attempt, Phase, SlotContext};
 
@@ -68,6 +68,10 @@ pub mod witness {
     pub const STEP_TOO_LARGE: &str = "bound.step_too_large";
     /// A step over the transaction bound answered an error of the roles' classes.
     pub const STEP_OTHER: &str = "bound.step_other";
+    pub const STEP_STALE: &str = "bound.step_stale";
+    pub const STEP_UNREPEATED: &str = "bound.step_unrepeated";
+    pub const DENIED_STALE: &str = "authority.denied_stale";
+    pub const DENIED_UNREPEATED: &str = "authority.denied_unrepeated";
     pub const FAILED_AGAIN: &str = "refusal.dispatched_again";
 }
 
@@ -649,7 +653,22 @@ impl Run {
             match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
                 Some(Err(KernelError::TooLarge)) => {
                     ctx.count(witness::STEP_TOO_LARGE);
-                    Ok(None)
+                    let Some(window) = ctx.window(Stage::Step) else {
+                        return Ok(None);
+                    };
+                    if !window.ahead.repeated {
+                        ctx.count(witness::STEP_UNREPEATED);
+                    }
+                    if window.refused && !window.ahead.held {
+                        ctx.count(witness::STEP_STALE);
+                    }
+                    if cut(window.refused, window.ahead) {
+                        return Ok(None);
+                    }
+                    Err(Failure {
+                        id: FailureId::UnclassifiedError,
+                        detail: format!("{:?}", KernelError::TooLarge),
+                    })
                 }
                 Some(Err(error)) => {
                     ctx.count(witness::STEP_OTHER);
@@ -788,6 +807,14 @@ impl Run {
                 return Ok(None);
             };
             let (denied, size) = (ctx.window(Stage::Denied), ctx.window(Stage::Size));
+            if let (KernelError::Denied(DenialKind::Publish), Some(window)) = (&error, denied) {
+                if !window.fresh.repeated {
+                    ctx.count(witness::DENIED_UNREPEATED);
+                }
+                if window.refused && !window.fresh.held {
+                    ctx.count(witness::DENIED_STALE);
+                }
+            }
             let class = windowed(&error, denied, size)?;
             if error == KernelError::TooLarge {
                 ctx.count(MARK_TOO_LARGE);

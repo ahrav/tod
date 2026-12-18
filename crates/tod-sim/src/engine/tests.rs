@@ -1035,8 +1035,9 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     linked.profile.drawn_crashes = false;
     linked.fixture.links = 1;
     let report = run(linked, CASE, 0, Oracle::On);
-    let window = |passed, refused| Some(Window { passed, refused });
-    let windows = hold(&seen, "the windows").clone();
+    let window = |passed, refused| Some((passed, refused));
+    let pair = |held: &Option<Window>| held.map(|held| (held.passed, held.refused));
+    let windows: Vec<_> = hold(&seen, "the windows").iter().map(pair).collect();
     let text = report.failure_text().unwrap_or_default();
     assert_eq!(
         windows,

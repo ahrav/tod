@@ -12,7 +12,7 @@ use tod_core::ports::record_store::{
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, OperationId,
-    Origin, Scope, ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
+    Origin, Scope, ScopeId, Serves, SourceId, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -555,6 +555,13 @@ pub enum Ground {
         scope: ScopeId,
         least: usize,
     },
+    /// For a continuing or parking step with at least `TRANSACTION_BOUND` destinations, one snapshot must show
+    /// `task` running. If the parking step supplies no waits (`park` is true), the same snapshot must also
+    /// contain an open wait for `task`.
+    Step {
+        task: TaskId,
+        park: bool,
+    },
 }
 
 impl Ground {
@@ -564,6 +571,7 @@ impl Ground {
             Self::Unproven(_) => Stage::Protected,
             Self::Denied(_) => Stage::Denied,
             Self::TooLarge { .. } => Stage::Size,
+            Self::Step { .. } => Stage::Step,
         }
     }
 
@@ -574,6 +582,13 @@ impl Ground {
             Self::Denied(id) => denied(snapshot, *id),
             Self::TooLarge { scope, least } => {
                 chain(snapshot, *scope).is_some_and(|chain| chain.len() >= *least)
+            }
+            Self::Step { task, park } => {
+                let running = |held: &tod_core::records::Task| held.state == TaskState::Running;
+                let open = |wait: &tod_core::records::Wait| {
+                    wait.task == *task && wait.state == WaitState::Open
+                };
+                snapshot.task(*task).is_some_and(running) && (!*park || snapshot.waits().any(open))
             }
         }
     }
@@ -629,6 +644,19 @@ pub fn grounds(
                     least: least(4),
                 });
             }
+        }
+        (
+            Verb::CommitStep {
+                then,
+                waits,
+                destinations,
+                ..
+            },
+            Some(lease),
+        ) if *then != StepEnd::Finish && destinations.len() >= TRANSACTION_BOUND => {
+            let park = *then == StepEnd::Park && waits.is_empty();
+            let task = lease.task;
+            grounds.push(Ground::Step { task, park });
         }
         (
             Verb::CommitStep {
