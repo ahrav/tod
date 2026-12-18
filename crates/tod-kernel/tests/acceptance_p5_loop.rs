@@ -6584,6 +6584,12 @@ mod acceptance {
             fx.rig.put(Record::Scope(store));
         }
 
+        fn take_in_reads(fx: &mut Fixture, key: &Key) -> usize {
+            let reads = fx.store.reads(key);
+            fx.worker.take_in();
+            fx.store.reads(key) - reads
+        }
+
         #[test]
         fn seeking_pass_ends_at_the_first_paused_claim() {
             let seed = tod_seed();
@@ -6606,10 +6612,11 @@ mod acceptance {
                     .collect::<Vec<_>>()
             };
             let before = rows(&fx);
+            let taken = take_in_reads(&mut fx, &store_row);
             let (row_reads, page_reads) = (fx.store.reads(&store_row), claimable_pages(&fx));
             let did = stepped(&mut fx, step);
             assert_eq!(did, PassKind::Idle, "a paused pass over a full page");
-            let claims = fx.store.reads(&store_row) - row_reads;
+            let claims = fx.store.reads(&store_row) - row_reads - taken;
             assert_eq!(claims, 1, "the paused pass ends at its first claim");
             assert_eq!(
                 claimable_pages(&fx),
@@ -6631,11 +6638,12 @@ mod acceptance {
             assert!(fx.listed(second), "a second claimable task");
             set_store_pause(&fx, true);
             let before = [fx.rig.task(kept), fx.rig.task(second)];
+            let taken = take_in_reads(&mut fx, &store_row);
             let (row_reads, page_reads) = (fx.store.reads(&store_row), claimable_pages(&fx));
             let did = stepped(&mut fx, step);
             assert_eq!(did, PassKind::Idle, "a paused claim of the kept task");
             assert!(fx.now() <= fx.expiry(kept), "under the kept lease");
-            let claims = fx.store.reads(&store_row) - row_reads;
+            let claims = fx.store.reads(&store_row) - row_reads - taken;
             assert_eq!(claims, 1, "the paused claim of the kept task ends the pass");
             assert_eq!(
                 claimable_pages(&fx),

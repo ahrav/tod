@@ -145,13 +145,15 @@ its page (4 to 8) and its clock step (50 to 500 ms) from `TOD_SEED` ahead of its
 moves the store's clock by its step ahead of each pass. It sets and lifts the store's pause by writing the store's own
 scope row with the store's time as its pause time and with none, over the row that `store_scope_row` reads, as the
 operator's `pause` and `resume` store the row. It counts a claim as one read of the store's scope row through the
-worker's store handle, since a claim refused under the pause makes that one get and the passes' take-ins bind nothing.
-In leg (a) one task more than a page is pending and the worker holds no cursor: under the pause one pass is `Idle`,
-reads the store's row once and one page, and leaves every listed task's row and version as they stood; behind the
-resume the next pass answers `Claimed`, and the first task that the work queue listed is `Running`. In leg (b) a kept
-task stands `Pending` under the worker's live lease beside a second claimable task: under the pause one pass is
-`Idle`, reads the store's row once and no page, and leaves both rows as they stood; behind the resume the next pass
-answers `Claimed` with no page read, the kept task is `Running` and the second task stays `Pending`. On the seek
+worker's store handle, since a claim refused under the pause makes that one get, and it takes off the reads of that
+row that a take-in alone makes under the same pause just ahead of the pass: the walk of parked calls of
+`288-a-stored-tool-call-whose-job-is-gone-is-served-again.md` reads the row in a take-in whose walk is due, and the
+passes' take-ins bind nothing. In leg (a) one task more than a page is pending and the worker holds no cursor: under
+the pause one pass is `Idle`, makes one claim, reads one page, and leaves every listed task's row and version as they
+stood; behind the resume the next pass answers `Claimed`, and the first task that the work queue listed is `Running`.
+In leg (b) a kept task stands `Pending` under the worker's live lease beside a second claimable task: under the pause
+one pass is `Idle`, makes one claim, reads no page, and leaves both rows as they stood; behind the resume the next
+pass answers `Claimed` with no page read, the kept task is `Running` and the second task stays `Pending`. On the seek
 before this change leg (a) reads one claim for each task of the page and leg (b) two claims, one of the kept task and
 one of the page's task. What this case does not observe: a cursor that stood when the pause began, whose drop limit 1
 states; a pause that commits inside a pass's claim, which #215's cases hold for `claim`; several kept tasks under a
