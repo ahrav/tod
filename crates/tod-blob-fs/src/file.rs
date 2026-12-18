@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -143,17 +145,20 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
-        let saved = connection
+        let entry = Compartment::new(connection, Share::take(&self.path(compartment)));
+        let saved = entry
+            .connection
             .db_config(NO_CHECKPOINT_ON_CLOSE)
             .map_err(OpenError::engine(GUARD))?;
-        connection
+        entry
+            .connection
             .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
             .map_err(OpenError::engine(GUARD))?;
         let mut state = self.lock();
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, Some(saved))
+        self.install(&mut state, compartment, entry, Some(saved))
     }
 
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
@@ -207,11 +212,13 @@ impl FsBlobStore {
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
-            let connection = open_file(&path)?;
-            connection
+            let share = Share::take(&path);
+            let entry = Compartment::new(open_file(&path)?, share);
+            entry
+                .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, connection, None)?;
+            self.install(state, compartment, entry, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -228,13 +235,13 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
-        connection: Connection,
+        mut entry: Compartment,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
         let mut made = false;
-        let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        let checked = self.admit(&entry.connection, compartment, saved.is_some(), &mut made);
         if checked.is_err() && made {
-            release(&connection);
+            release(&entry.connection);
         }
         checked?;
         let close = saved.unwrap_or(false);
@@ -242,18 +249,13 @@ impl FsBlobStore {
             && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
                 .is_ok_and(|log| log.len() > 0);
         if !deferred {
-            connection
+            entry
+                .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
                 .map_err(OpenError::engine(GUARD))?;
         }
-        state.open.insert(
-            compartment,
-            Compartment {
-                connection,
-                synced: false,
-                close: deferred.then_some(close),
-            },
-        );
+        entry.close = deferred.then_some(close);
+        state.open.insert(compartment, entry);
         Ok(())
     }
 
@@ -635,4 +637,68 @@ pub(crate) fn scalar<T: FromSql>(
     connection
         .query_row(sql, [], |row| row.get(0))
         .map_err(OpenError::engine(step))
+}
+
+pub(crate) static INDEXES: Mutex<BTreeMap<(u64, u64), Index>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct Index {
+    pub(crate) shares: usize,
+    pub(crate) file: Option<File>,
+}
+
+pub(crate) struct Share {
+    pub(crate) key: (u64, u64),
+    index: PathBuf,
+}
+
+fn indexes() -> MutexGuard<'static, BTreeMap<(u64, u64), Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Share {
+    pub(crate) fn take(path: &Path) -> Option<Self> {
+        let found = fs::symlink_metadata(path).ok()?;
+        let key = (found.dev(), found.ino());
+        let mut list = indexes();
+        list.entry(key)
+            .or_insert(Index {
+                shares: 0,
+                file: None,
+            })
+            .shares += 1;
+        Some(Self {
+            key,
+            index: sidecar(path, "-shm"),
+        })
+    }
+
+    pub(crate) fn header(&self) -> Option<[u8; 100]> {
+        let mut list = indexes();
+        let entry = list.get_mut(&self.key)?;
+        let named = fs::symlink_metadata(&self.index).ok()?;
+        let same = |held: Metadata| (held.dev(), held.ino()) == (named.dev(), named.ino());
+        if !entry
+            .file
+            .as_ref()
+            .is_some_and(|file| file.metadata().is_ok_and(same))
+        {
+            entry.file = Some(File::open(&self.index).ok()?);
+        }
+        let mut header = [0; 100];
+        let file = entry.file.as_ref()?;
+        file.read_exact_at(&mut header, 0).ok()?;
+        Some(header)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(entry) = list.get_mut(&self.key) {
+            entry.shares = entry.shares.saturating_sub(1);
+            if entry.shares == 0 {
+                list.remove(&self.key);
+            }
+        }
+    }
 }

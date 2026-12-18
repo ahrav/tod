@@ -9,8 +9,10 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
-use crate::file::sidecar;
-use crate::{Durability, FsBlobStore, State};
+use crate::file::{Share, sidecar};
+use crate::{Compartment, Durability, FsBlobStore, State};
+
+pub(crate) type SyncLog<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
 /// `+b.hash=?1` as an index lookup constraint.
@@ -23,6 +25,9 @@ const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
 const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
+const SYNC: &str = "sync the compartment's log";
+const COMPARE: &str = "compare the log with the engine's index";
+pub(crate) const STEPS: [&str; 3] = [SYNC, EMPTY, COMPARE];
 const COPY: &str = "copy the compartment's log";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
@@ -101,33 +106,8 @@ impl FsBlobStore {
         if !entry.synced {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
-            if self.durability == Durability::Full {
-                let failed = |error: std::io::Error| {
-                    Fault::io("sync the compartment's log", &error)
-                        .quarantine(PortErrorKind::Unavailable)
-                };
-                let path = sidecar(&self.path(compartment), "-wal");
-                let log = File::options().read(true).write(true).open(path);
-                let log = log.map_err(failed)?;
-                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
-                let step = if held {
-                    rewrite(&entry.connection, &log, failed)
-                        .and_then(|()| empty(&mut entry.connection))
-                } else {
-                    Ok(())
-                };
-                #[cfg(test)]
-                let log = crate::tests::final_sync_file(log);
-                let step = step.and_then(|()| log.sync_all().map_err(failed));
-                if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
-                    drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
-                }
-                step?;
-                if let Some(close) = entry.close {
-                    let connection = &entry.connection;
-                    let restored = connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
-                    restored.map_err(|error| write_failure(EMPTY, &error, false))?;
-                }
+            if self.durability == Durability::Full && !entry.used {
+                self.first_use(entry, compartment, &File::sync_all)?;
             }
             entry.synced = true;
         }
@@ -201,6 +181,38 @@ impl FsBlobStore {
         }
         Ok(())
     }
+
+    pub(crate) fn first_use(
+        &self,
+        entry: &mut Compartment,
+        compartment: CompartmentId,
+        sync: SyncLog<'_>,
+    ) -> Result<(), Failure> {
+        let failed =
+            |error: std::io::Error| Fault::io(SYNC, &error).quarantine(PortErrorKind::Unavailable);
+        let path = sidecar(&self.path(compartment), "-wal");
+        let log = File::options().read(true).write(true).open(path);
+        let log = log.map_err(failed)?;
+        let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+        let step = if held {
+            rewrite(&entry.connection, &log, entry.share.as_ref(), sync, failed)
+                .and_then(|()| empty(&mut entry.connection))
+        } else {
+            Ok(())
+        };
+        let step = step.and_then(|()| sync(&log).map_err(failed));
+        if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
+            drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
+        }
+        step?;
+        if let Some(close) = entry.close {
+            let connection = &entry.connection;
+            let restored = connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
+            restored.map_err(|error| write_failure(EMPTY, &error, false))?;
+        }
+        entry.used = true;
+        Ok(())
+    }
 }
 
 /// Whether the file holds a row of `hash` whose bytes equal `bytes`.
@@ -236,7 +248,7 @@ fn check(held: rusqlite::Result<bool>) -> Result<(), Failure> {
     }
 }
 
-fn quarantined(fault: Fault) -> PortError {
+pub(crate) fn quarantined(fault: Fault) -> PortError {
     PortError::new(
         PortErrorKind::Unavailable,
         &format!("the handle is quarantined by its first fault: {fault}"),
@@ -320,16 +332,11 @@ fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i6
     })
 }
 
-/// At `status == 0`, `counted` treats `frames == -1` as a missing count; masking that sentinel would yield
-/// `u32::MAX`.
-pub(crate) fn counted((status, frames, _): (i64, i64, i64)) -> Option<u64> {
-    (status == 0 && frames != -1).then_some(frames.cast_unsigned() & u64::from(u32::MAX))
-}
-
 /// A `-1` in `frames` or `mark` denotes a missing count and suppresses the pass; masking it would yield
 /// `u32::MAX`.
 pub(crate) fn due(frames: i64, mark: i64, threshold: u64) -> bool {
-    let counts = counted((0, frames, 0)).zip(counted((0, mark, 0)));
+    let count = |count: i64| (count != -1).then_some(count.cast_unsigned() & u64::from(u32::MAX));
+    let counts = count(frames).zip(count(mark));
     counts.is_some_and(|(log, copied)| log >= threshold && log > copied)
 }
 
@@ -359,6 +366,8 @@ const fn busy(step: &'static str) -> Fault {
 fn rewrite(
     connection: &Connection,
     log: &File,
+    share: Option<&Share>,
+    sync: SyncLog<'_>,
     failed: impl Fn(std::io::Error) -> Failure,
 ) -> Result<(), Failure> {
     let engine = |error: rusqlite::Error| {
@@ -367,33 +376,78 @@ fn rewrite(
         }
         write_failure(EMPTY, &error, true)
     };
-    let Some(frames) = counted(answer(connection, NOOP).map_err(engine)?) else {
-        return Err(busy(EMPTY).usable());
-    };
     let page: u32 = connection
         .query_one("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(engine)?;
-    let frame = u64::from(page) + 24;
-    let end = frames.saturating_mul(frame).saturating_add(32);
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(engine)?;
     if connection.is_autocommit() {
         return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
     }
-    let mut buffer = vec![0; PIECE];
-    let written = log.metadata().and_then(|found| {
-        let end = end.min(found.len());
-        (0..end).step_by(PIECE).try_for_each(|at| {
-            let left = usize::try_from(end - at).map_or(PIECE, |left| left.min(PIECE));
-            let piece = &mut buffer[..left];
-            log.read_exact_at(piece, at)?;
-            log.write_all_at(piece, at)
-        })
-    });
-    let written = written.and_then(|()| log.sync_all()).map_err(failed);
+    let compared = compare(log, share, u64::from(page) + 24, sync, failed);
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
-    written.and(rolled)
+    compared.and(rolled)
+}
+
+fn compare(
+    log: &File,
+    share: Option<&Share>,
+    frame: u64,
+    sync: SyncLog<'_>,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<(), Failure> {
+    let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
+    let index = share.and_then(Share::header).ok_or_else(refused)?;
+    let word = |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let (frames, copied) = (word(16), word(96));
+    if index[..48] != index[48..96] {
+        return Err(refused());
+    }
+    if frames == 0 {
+        return Ok(());
+    }
+    let end = u64::from(frames) * frame + 32;
+    if copied > frames || log.metadata().map_err(&failed)?.len() < end {
+        return Err(refused());
+    }
+    let mut head = [0; 32];
+    log.read_exact_at(&mut head, 0).map_err(&failed)?;
+    if head[16..24] != index[32..40] {
+        return Err(refused());
+    }
+    log.write_all_at(&head, 0).map_err(&failed)?;
+    let big = head[3] & 1 == 1;
+    let mut sum = summed(big, &head[..24], (0, 0));
+    let whole = usize::try_from(frame).map_err(|_| refused())?;
+    let mut buffer = vec![0; (PIECE / whole).max(1) * whole];
+    let mut at = 32;
+    while at < end {
+        let left = usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
+        let piece = &mut buffer[..left];
+        log.read_exact_at(piece, at).map_err(&failed)?;
+        for frame in piece.chunks(whole) {
+            sum = summed(big, &frame[24..], summed(big, &frame[..8], sum));
+        }
+        log.write_all_at(piece, at).map_err(&failed)?;
+        at += u64::try_from(left).map_err(|_| refused())?;
+    }
+    if sum != (word(24), word(28)) {
+        return Err(refused());
+    }
+    sync(log).map_err(failed)
+}
+
+fn summed(big: bool, bytes: &[u8], (mut first, mut second): (u32, u32)) -> (u32, u32) {
+    let word = |bytes: &[u8]| {
+        let bytes = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if big { u32::from_be_bytes(bytes) } else { u32::from_le_bytes(bytes) }
+    };
+    for pair in bytes.as_chunks::<8>().0 {
+        first = first.wrapping_add(word(&pair[..4])).wrapping_add(second);
+        second = second.wrapping_add(word(&pair[4..])).wrapping_add(first);
+    }
+    (first, second)
 }
 
 /// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.

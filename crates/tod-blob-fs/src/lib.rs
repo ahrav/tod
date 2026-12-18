@@ -298,6 +298,20 @@ struct Compartment {
     /// nonempty WAL. The first put restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
+    used: bool,
+    share: Option<file::Share>,
+}
+
+impl Compartment {
+    const fn new(connection: Connection, share: Option<file::Share>) -> Self {
+        Self {
+            connection,
+            synced: false,
+            close: None,
+            used: false,
+            share,
+        }
+    }
 }
 
 impl std::fmt::Debug for FsBlobStore {

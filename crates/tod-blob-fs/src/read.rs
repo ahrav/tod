@@ -1,11 +1,14 @@
+use std::fs::File;
+
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, Params, Row};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::FsBlobStore;
 use crate::error::{Failure, read_failure, settle};
+use crate::write::{STEPS, quarantined};
+use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
 
@@ -60,12 +63,28 @@ impl FsBlobStore {
         map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
         let mut state = self.lock();
+        let used = state.open.get(&compartment).is_some_and(|entry| entry.used);
+        if let Some(fault) = state.fault
+            && !used
+            && STEPS.contains(&fault.step)
+        {
+            return Err(quarantined(fault));
+        }
         let read = match self.opened(&mut state, compartment) {
-            Ok(Some(entry)) => entry
-                .connection
-                .query_row(sql, params, map_row)
-                .optional()
-                .map_err(|error| read_failure("read the payload", &error)),
+            Ok(Some(entry)) => {
+                let full = self.durability == Durability::Full;
+                let used = if full && !entry.used && self.rooted().is_ok() {
+                    self.first_use(entry, compartment, &File::sync_all)
+                } else {
+                    Ok(())
+                };
+                used.and_then(|()| {
+                    let found = entry.connection.query_row(sql, params, map_row);
+                    found
+                        .optional()
+                        .map_err(|error| read_failure("read the payload", &error))
+                })
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
