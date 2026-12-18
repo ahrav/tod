@@ -273,6 +273,47 @@ mod within {
         dir.finish();
     }
 
+    #[test]
+    fn a_read_within_a_bound_answers_as_get_does_on_a_connection_of_one_bound_variable() {
+        let at = compartment(8);
+        let payload = vec![0x6a_u8; 2000];
+        let hash = ContentHash::of(&payload);
+        let missing = ContentHash::of(b"never put");
+        let (dir, root) = stored(
+            "a_read_within_one_bound_variable",
+            at,
+            std::slice::from_ref(&payload),
+        );
+        let store = open(&root);
+        let connection = engine_open(&file_of(&root, at));
+        connection
+            .set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 1)
+            .expect("lower the limit of bound variables");
+        store.adopt(at, connection).expect("adopt the connection");
+        assert_eq!(
+            store.get(at, &hash),
+            Ok(Some(payload.clone())),
+            "get answers the stored payload"
+        );
+        assert_eq!(store.get(at, &missing), Ok(None), "get answers none");
+        for (key, bound, expected) in [
+            (&hash, 2000, BoundedBlob::Within(payload.clone())),
+            (&hash, u64::MAX, BoundedBlob::Within(payload.clone())),
+            (&hash, 1999, BoundedBlob::Longer(2000)),
+            (&hash, 0, BoundedBlob::Longer(2000)),
+            (&missing, 2000, BoundedBlob::Absent),
+        ] {
+            assert_eq!(
+                answer(&store, at, key, bound),
+                Ok(expected),
+                "a read within {bound} answers on one bound variable"
+            );
+        }
+        assert_eq!(store.fault(), None, "no read quarantines the handle");
+        drop(store);
+        dir.finish();
+    }
+
     fn page_size(file: &[u8]) -> usize {
         match u16::from_be_bytes([file[16], file[17]]) {
             1 => 65_536,

@@ -1,5 +1,5 @@
 use rusqlite::types::ValueRef;
-use rusqlite::{OptionalExtension, Params, Row, params};
+use rusqlite::{OptionalExtension, Params, Row};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::records::{CompartmentId, ContentHash};
@@ -8,8 +8,12 @@ use crate::FsBlobStore;
 use crate::error::{Failure, read_failure, settle};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
-pub(crate) const READ_WITHIN: &str =
-    "SELECT length(data), CASE WHEN length(data) <= ?2 THEN data END FROM blob WHERE hash = ?1;";
+
+pub(crate) fn read_within(bound: i64) -> String {
+    format!(
+        "SELECT length(data), CASE WHEN length(data) <= {bound} THEN data END FROM blob WHERE hash = ?1;"
+    )
+}
 
 impl FsBlobStore {
     pub(crate) fn get_bytes(
@@ -30,8 +34,8 @@ impl FsBlobStore {
         bound: u64,
     ) -> Result<BoundedBlob, PortError> {
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
-        let key = &hash.as_bytes()[..];
-        let read = self.read(compartment, READ_WITHIN, params![key, bound], |row| {
+        let key = [&hash.as_bytes()[..]];
+        let read = self.read(compartment, &read_within(bound), key, |row| {
             let reported = row.get::<_, i64>(0)?;
             Ok(match row.get_ref(1)? {
                 ValueRef::Blob(cell) => {

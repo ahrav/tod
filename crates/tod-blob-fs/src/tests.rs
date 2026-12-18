@@ -1004,11 +1004,9 @@ fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
     let key = &hash.as_bytes()[..];
     let projected = |bound: i64| {
         connection
-            .query_row(
-                crate::read::READ_WITHIN,
-                rusqlite::params![key, bound],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
-            )
+            .query_row(&crate::read::read_within(bound), [key], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+            })
             .expect("the statement reads the row")
     };
     assert_eq!(
