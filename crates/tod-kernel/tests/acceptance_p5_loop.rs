@@ -2625,11 +2625,11 @@ mod acceptance {
             fx.store
                 .fail_get_of(Key::Task(bound[70]), PortErrorKind::Unavailable);
             let ends = [
-                "a claim answered Unavailable on the second page",
-                "a short second page",
-                "a short second page again",
+                ("a claim answered Unavailable on the second page", 70),
+                ("a short second page", 100),
+                ("a short second page again", 100),
             ];
-            for what in ends {
+            for (what, noted) in ends {
                 let start = claimable_pages(&fx);
                 assert_eq!(
                     fx.did(),
@@ -2639,6 +2639,9 @@ mod acceptance {
                 let read = claimable_pages(&fx) - start;
                 let first = "the pass reads from the first page, the cursor dropped";
                 assert_eq!(read, 2, "behind 100 tasks at the bound, {what}: {first}");
+                let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+                let what = format!("{what}: the notes of the claims refused ahead of it");
+                assert_eq!(notes.len(), noted, "behind 100 tasks at the bound, {what}");
             }
         }
 
