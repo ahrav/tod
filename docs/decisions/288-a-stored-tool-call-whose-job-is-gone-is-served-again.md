@@ -33,17 +33,22 @@ its job there.
 
 | What the rule finds | What it does |
 |---|---|
-| such an instance stands, the task can read the command, its bytes match the stored hash and fit `MAX_FRAME_BODY_LEN`, the clock reads before the instance's limit, and the task and its grants still have the versions checked before the read | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
+| such an instance stands at the read of the instances; the task's row, read behind it, is not `Cancelled` and stands in the wait's compartment; the task's scope chain, read behind that row, grants a read of the wait's compartment; the scope rows and the task's row still hold the versions of those reads at a check ahead of the command's read; the command's bytes match the stored hash and fit `MAX_FRAME_BODY_LEN`; the clock, read behind the command, lies before the instance's limit; and the scope rows and then the task's row still hold those versions at a second check, whose reads are the last ahead of the submit | one submit of that command to that instance under the wait's correlation id; whatever the sandbox answers, the wait stays `Open` |
 | such an instance stands at or past its limit by the store's clock, or the blob store holds no command | nothing: no submit, and the wait stays `Open` for the timeout at its deadline |
+| such an instance stands, and the task's row reads `Cancelled` or stands in another compartment than the wait, or a row of the task or of its chain holds another version at either check than at its read | nothing: no denial and no submit, and the wait stays `Open`; the command is not read where the task's row or the first check ends the repeat |
+| such an instance stands, and the task's chain as the first check confirmed it grants no read of the wait's compartment, or is no chain: a scope absent or ill formed, a cycle, or the store's own scope | `KernelError::Denied(DenialKind::Read)` is returned; the command is not read, nothing is submitted and nothing is cancelled |
 | the task holds no instance whose limit is the wait's deadline, the search finds no pending completion of the wait and, in the walk, the same take-in deferred no completion of it | the wait is cancelled; nothing is submitted |
 | the task holds no such instance, and the search finds a pending completion of the wait or, in the walk, the same take-in deferred one | nothing: the take-in settles the wait with that completion |
-| a read of the instances, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
+| a read of the instances, of the task's row, of a scope row, of the command, of the clock or of the stored completions fails | the error is returned; nothing is submitted and nothing is cancelled |
 | the command's read answers bytes whose `ContentHash::of` differs from the call note's hash, or answers that the stored blob is longer than `MAX_FRAME_BODY_LEN` bytes | `Unavailable` is returned; nothing is submitted and nothing is cancelled |
 
 - The third row reads no command: a call whose task holds no instance of the wait's limit is cancelled whatever the
   blob store holds, and the second row's clause on a blob store that holds no command is for a call whose instance
   still stands.
-- Before reading the command, the kernel reads the task and its scope chain. A cancelled task or a changed compartment gets no repeat. If the chain does not grant access to the wait's compartment, the kernel returns a read denial without fetching the blob. A task or grant version that changes during the read prevents submission. The version check and the sandbox call are separate port operations.
+- Beside a standing instance the repeat judges the task's read authority at the moment it acts, in this order of port calls: the task's row; each scope row of the task's chain, from the task's scope to the root; a first check, which reads each scope row and then the task's row again by key and compares versions; the command; the clock; a second check in the first's order; the submit. The first read of the task's row judges a cancelled task: a row that reads `Cancelled`, or that stands in another compartment than the wait, ends the repeat there, ahead of every read of the chain and of the command.
+- The first check judges whether the rows the repeat read are one state. Each row is read in a port call of its own, so a policy edit that commits between two of them hands the repeat rows of different committed states. A child read under its old parent beside that parent's new row reads as a chain without the grant, though the edit moved the child to another granting parent in the commit that took the old parent's grant, and the reverse mix reads as a grant that no committed state held. Store versions only rise, so equal versions at the check show that the rows stood together as read, and only then is the judgment used, for a denial or for the command's read, as `Kernel::read` confirms a read decision before it serves or denies. `Kernel::read` plans again on a miss; the repeat ends, since a later wake or walk meets the call again.
+- A denial and a version miss are different answers. A chain that the first check confirmed and that grants no read of the wait's compartment answers `KernelError::Denied(DenialKind::Read)`. A version miss at either check answers no error: the repeat ends with no submit, and at the first check with no read of the command. The waking pass ends its wake on the denial, as on every error of `serve_gone`: `NotStarted`, with no second read of the jobs, no run and no checkpoint. It meets the denial only where the grant left behind its wake context's read, since `wake_context` denies a task whose chain does not read the task's compartment. The walk drops the denial as it drops every failed serve: it passes the call, and its next walk meets the call again. Behind a version miss the waking pass goes on to its second read of the jobs and to `begin_run`, and a run that starts reads the job `Gone`; the walk goes on to its next row (limit 13).
+- The second check judges a change inside the command's read and the clock's. It reads the scope rows first and the task's row last, so the task's read is the last port call ahead of the submit: a cancel of the task that commits ahead of that read, even behind the check's reads of the scope rows, makes no submit. The instance is judged by other reads. The read of the instances, ahead of the task's row, names the instance of the wait's limit, and the clock's read behind the command judges that limit; neither check reads the instances again. A change that commits behind the check's read of its row meets the submit, since the check and the submit are separate port calls (limit 14).
 - Behind `New` the job runs and its result settles the wait. Behind `Duplicate` a submit of an earlier holder was
   accepted first. Behind `Refused`, `Unavailable`, an unknown outcome or a kind the kernel does not know, a later
   pass serves the call again where its job still reads `Gone`.
@@ -140,13 +145,19 @@ starts once one period has passed since that page's clock reading.
   submit belongs to a task that is `Running` under the calling holder's lease, so the walk meets such a call only
   where that holder stalled past its lease and a later holder parked the task. There the rule's repeat makes the
   stalled submit a duplicate, and its cancel is made only where that submit is refused. A task that woke behind the
-  walk's probe may still get the walk's repeat, which keeps the call's id. It gets the walk's cancel only where it
+  walk's probe and ahead of the repeat's first read of its row may still get the walk's repeat, which keeps the
+  call's id; one that wakes between that read and either check moves its row and ends the repeat (limit 13). Such
+  a task gets the walk's cancel only where it
   stands `Waiting` again when the cancel plans, as behind a run that parked once more, and only where the cancel
   then finds again no instance of the wait's limit and no pending completion: a plan that meets the task's row at
   another version than the walk read judges both anew, so no cancel commits on evidence read under an earlier
   park. A wait
-  that leaves `Open` behind the walk's second read, as by its task's cancel, may still get the repeat: the job runs
-  under the call's id and its result settles nothing, as behind `run_tool`'s own submit.
+  that leaves `Open` behind the walk's second read of it, as by a completion or a timeout, may still get the repeat:
+  the job runs under the call's id and its result settles nothing, as behind `run_tool`'s own submit. A cancel of
+  the wait's task is judged by the repeat's two reads of the task's row: one that commits ahead of the first ends
+  the repeat ahead of the command's read, even where its sweep has not closed the wait; one that commits behind it
+  and ahead of the second check's read of that row fails a check; and one that commits behind that read meets the
+  submit (limit 14).
 - The walk holds no lease. Its cancel is the crate-private `Kernel::cancel_parked` beside `run_tool`'s: one commit
   with no fence that puts the wait `Cancelled` under the version read and the task `Pending` under the version
   read, as a completion and a timeout put a parked task. It is made only where the take-in deferred no completion
@@ -172,9 +183,12 @@ starts once one period has passed since that page's clock reading.
   take-in's other steps run under the pause as before: the intake, the binds and offers of completions and the due
   walk's timeouts. The read holds for a pause that stands when the walk reads the row: a pause that commits behind
   the read does not stop that take-in's page, at most one page of calls, and a submit that the sandbox took is not
-  taken back. The walk reads no scope of a task's chain, as `claim` reads none.
-- A call whose serve fails (a read of its rows, of the instances, of the command, of the clock or of the stored
-  completions, or the cancel's commit) is passed: the error is dropped, the cursor moves behind its row, and the
+  taken back. For the pause the walk reads the store's scope row alone, as `claim` does, and no scope of a task's
+  chain. The walk reads a task's chain in one place, the rule's repeat beside a standing instance, which reads the
+  parked task's row and each scope row of its chain to judge that task's read of the wait's compartment.
+- A call whose serve fails (a read of its rows, of the instances, of the task's chain, of the command, of the clock
+  or of the stored completions, the repeat's read denial, or the cancel's commit) is passed: the error is dropped,
+  the cursor moves behind its row, and the
   walk goes on, as the due walk goes on behind a failed settle. The next walk meets the call again. A failed read
   of a page, or of the clock, ends that take-in's part of the walk with the cursor where it stood, and the next
   take-in reads that page again.
@@ -192,7 +206,7 @@ call. A take-in in which a walk is due or under way makes one point read of the 
 pause no further call of the walk. A walk makes one page read of the due index for each page of open waits inside the bound; for each of those
 waits one point read of its task's row; for each wait of a parked task one point read of a note; and for each
 parked tool call whose note stands in its wait's compartment and cites it alone one probe of the sandbox. A call that reads `Gone`
-costs one point read of its wait and one read of the instances. Where an instance of its limit stands, a repeat reads the task and its scope chain, then reads the command within one frame's body bound. If its bytes match the stored hash, recovery reads the clock. Before submitting to a live instance, it rechecks the versions of the task and each scope. Where no such instance stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
+costs one point read of its wait and one read of the instances. Where an instance of its limit stands, a repeat costs one point read of the task's row and one of each scope row of its chain, and one more of each of those rows for the first check; where the confirmed chain grants the read, one blob read within the bound of one frame's body; where its bytes hash to the note's command, one clock read; where the limit lies after the clock, one more point read of each scope row and of the task's row; and where those rows hold their versions, one submit. Where no such instance stands it costs one search of the wait's stored pending events and, where the wait is cancelled,
 two point reads and one commit; a plan of the cancel that judges again costs one read of the instances and one
 search more. Walks start at least one period apart and read one page a take-in, so each worker
 probes each parked tool call once a walk, and the gap between two probes of one call is one period and the
@@ -202,7 +216,10 @@ once a walk, by each worker, until its deadline.
 **What a run and a caller see.** A run that wakes beside a call the waking pass served again reads the call's wait
 `Open` and its job as the second read of the jobs probed it: `Live` where the sandbox took the repeat and that
 probe reached it, `Unknown` where the probe did not reach the sandbox (limit 1), and `Gone` where the sandbox took
-nothing (limit 2). Behind `Live` it parks and is woken by the result. A run that wakes beside a cancelled
+nothing (limit 2). Behind `Live` it parks and is woken by the result. The repeat of a stored command answers
+`Denied(Read)` in the waking pass where the task's chain no longer reads the wait's compartment, and that wake ends
+`NotStarted`; it ends quietly where the rows it read changed under it, and a run that starts then reads the job
+`Gone` (limit 13). A run that wakes beside a cancelled
 call reads the wait `Cancelled` and decides: the landed rule lets it make the call again as a new call. A parked
 task whose call the walk cancelled becomes `Pending` and is run again. `Worker::pass`, `WorkerPass`, `PassKind`,
 `EndCause` and `TakeIn` keep their variants and fields. A run's own second call stays what it is: a run that makes
@@ -321,6 +338,17 @@ with no job in the states of limits 1, 2, 4 and 5 below.
     of one frame's body: each waking pass ends `NotStarted` until the wait leaves `Open`.
 12. The kernel still releases no instance, and a call made again behind a cancel provisions anew where `held` lists
     none.
+13. A version miss can leave a valid call unserved. Where a row of the task or of its chain moves between the
+    repeat's read of it and either check, the repeat ends with no submit and no error, whatever the change and
+    whoever wrote it: a settlement or a claim of a parked task, a fact that a read commits on the task's row, or an
+    edit of a scope row that keeps the grant. The call stays as in limit 2: the next walk, or the task's next waking
+    pass, serves it, and a run that wakes meanwhile reads the job `Gone`.
+14. A change behind the last read can still race the submit. The second check reads each row once, the scope rows
+    first and the task's row last, and the submit is the next port call. A cancel of the task that commits behind
+    the check's read of the task's row, and a grant removed behind the check's read of its scope row, do not stop
+    the submit: the job starts under the call's id with the command that the chain granted when the check read its
+    rows. Behind a cancel its result completes the wait where the wait still reads `Open` when the result arrives,
+    and settles nothing where the cancel's sweep of the waits came first, as behind `run_tool`'s own submit.
 
 **What this change leaves.** A line of the status command for a task held behind an unserved call. Durable adapters
 of the sandbox and compute ports, and what they must keep for the repeat to be safe across a restart: the accepted
@@ -336,11 +364,9 @@ the same call hold no order on the wait row. What a store's pause stops under a 
 pause and visits no call under it, and the waking pass reads none, as `run_tool` reads none under a held
 lease (`82-either-worker-entry-point-requires-pause-enforcement.md`, `215-claim-refuses-under-the-store-s-pause.md`),
 so a holder whose claim was granted ahead of a pause still submits a stored call again and cancels a lost call's
-wait in its waking pass. The repeat reads its task again ahead of the submit
-and makes none where the task reads `Cancelled`. A cancel that commits between that read and the submit still races
-it, as behind `run_tool`'s own submit: the job runs under the call's id, and its result completes the wait where the
-wait still reads `Open` when the result arrives, and settles nothing where the cancel's sweep of the waits came
-first.
+wait in its waking pass. The repeat reads its task's row twice: ahead of the chain's reads, where a row that reads
+`Cancelled` ends it, and as the last read of the second check, where a row that a cancel moved fails the check. A
+cancel that commits behind that last read still races the submit (limit 14).
 
 **The forms weighed.** A run's own second call beside an open first wait cannot finish, and the sandbox port
 already makes a repeat under one id safe, so the kernel repeats the stored call and every worker makes the repeat.
@@ -419,6 +445,19 @@ store's whole read, submits the longer blob or puts its wait.
 `crates/tod-kernel/tests/acceptance_p5_tools.rs` holds the admission, which the lead ruled on the same finding: a
 command of exactly the bound is admitted and submitted once with the request's bytes, and a command one byte past
 it answers `Refused` with no wait, no note, no blob, no instance and no submit.
+`repeat_judges_read_authority_on_one_state_of_the_chain` holds the repeat's first check. Its task's scope stands
+under a parent beside a second parent, and one commit lands between the repeat's read of the child's row and its
+read of the old parent's. Where the commit moves the child to the other granting parent and takes the old parent's
+grant, the wake reads the jobs a second time and starts, with no denial. Where it takes the old parent's grant
+alone, the wake ends `NotStarted` behind one probe. Where the old parent's grant left inside the probe and the
+commit moves the child to a parent without the grant and returns the old parent's, the reverse mix, the command is
+not read. No leg reads the command or submits. `wait_settled_behind_the_probe_is_not_submitted` gains a cancel
+that commits between the second check's read of the scope row and its read of the task's row, which makes no
+submit, and its two legs of a revoked grant count the probes: one where the grant leaves in the probe, since the
+denial ends the wake ahead of the second read of the jobs, and two where it leaves inside the command's read.
+`walk_serves_nothing_for_a_task_or_a_wait_that_moved_behind_the_probe` gains a parked call whose task's cancel
+commits inside the probe while its sweep of the waits fails and the call's instance stands: the walk reads no
+command and submits nothing.
 
 **The mutation run's timeouts.** In the mutation run over the kernel's crate, two mutants of the loop end of
 `Kernel::walk` (`crates/tod-kernel/src/tasks/wake.rs`, `<` read as `==` and as `>`) end by the run's time bound
