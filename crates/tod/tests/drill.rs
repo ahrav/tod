@@ -854,6 +854,44 @@ mod dr_4_one_line_and_status {
         case.finish();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_whose_last_state_is_unread_behind_a_seen_kill_names_it_on_the_error_writer() {
+        let case = Case::new("drill-unread-run");
+        let parent = dir(&case, "runs", 0o700);
+        let data = case.layout().data().to_path_buf();
+        let data = data.strip_prefix(case.root()).expect("the data directory");
+        let store = data.join(tod::stores::RECORDS);
+        let store = store.join(tod_store_sqlite::FILE_NAME);
+        let planted = case.root().join("holder");
+        let lines = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "'{holder}' \"$@\" < /dev/null > \"$0.report\"\n",
+                "[ $? -eq 3 ] || exit 1\n",
+                "store=\"$2/{store}\"\n",
+                "truncate -s $(({budget} - $(stat -c %s \"$store-wal\"))) \"$store\" || exit 1\n",
+                "cat \"$0.report\"\n",
+                "read end\n",
+            ),
+            holder = holder().display(),
+            store = store.display(),
+            budget = 8 << 20,
+        );
+        fs::write(&planted, lines).expect("a planted holder");
+        fs::set_permissions(&planted, Permissions::from_mode(0o700)).expect("the mode is set");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let drill = Drill::KillAfterAccept;
+        let played = Recovery::Played;
+        let ran = drill::world::run(drill, 0, &parent, played, &planted, &mut out, &mut err);
+        assert!(ran.is_ok(), "{ran:?}");
+        let unread = "tod drill: the last state was not read\n";
+        assert_eq!(String::from_utf8_lossy(&err), unread, "one line");
+        let (line, _) = one_line(&out);
+        assert_eq!(line, expected(drill, "fail", 0, &[]));
+        case.finish();
+    }
+
     struct Refuses;
 
     impl std::io::Write for Refuses {
