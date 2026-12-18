@@ -356,6 +356,14 @@ fn log_mode(log: &Path) -> (u32, u64) {
     (seen.mode() & 0o777, seen.len())
 }
 
+fn alone(dir: &Path) {
+    let held = File::open(dir).expect("open the spool directory");
+    held.lock().expect(
+        "take the directory's lock behind every earlier holder, a launched child's copy of a closed handle among them",
+    );
+    held.unlock().expect("release the directory's lock");
+}
+
 #[test]
 fn a_first_open_sets_an_empty_logs_mode_ahead_of_its_kept_connection() {
     let mut case = case("empty-log-mode");
@@ -366,6 +374,7 @@ fn a_first_open_sets_an_empty_logs_mode_ahead_of_its_kept_connection() {
         assert!(crate::absent(&log), "the last close removed the log");
         File::create_new(&log).expect("make an empty log");
         mode(&log, bits);
+        alone(&dir);
         let (handle, seen) = seen_at_connect(&dir, &log);
         let handle = handle.expect("a first open beside an empty masked log passes");
         assert_eq!(
@@ -385,6 +394,7 @@ fn a_first_open_sets_an_empty_logs_mode_ahead_of_its_kept_connection() {
     mode(&dir.join(FILE_NAME), 0o700);
     File::create_new(&log).expect("make an empty log");
     mode(&log, 0o000);
+    alone(&dir);
     let (handle, seen) = seen_at_connect(&dir, &log);
     let handle = handle.expect("a first open beside a spool file at 0700 passes");
     assert_eq!(
@@ -469,6 +479,7 @@ fn a_refused_open_leaves_an_empty_logs_mode() {
         (0o400, 0),
         "the refused open leaves the log's mode"
     );
+    alone(&control);
     let handle = IntakeSpool::open(&control).expect("the control opens");
     reads(&handle, &["a"]);
     assert_eq!(
