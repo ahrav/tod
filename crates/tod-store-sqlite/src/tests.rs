@@ -5914,7 +5914,7 @@ mod directory_sync {
 
     mod a_handle_runs_every_checkpoint_itself {
         use std::fs::{self, File};
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{FileExt, MetadataExt};
         use std::path::{Path, PathBuf};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -6855,8 +6855,17 @@ mod directory_sync {
 
         #[test]
         fn the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte() {
-            for adopted in [false, true] {
+            for (adopted, size) in [(false, 4096), (true, 4096), (true, 8192)] {
                 let dir = closed_store("second-write-pieces");
+                if size != 4096 {
+                    let resize = format!(
+                        "PRAGMA journal_mode = DELETE; PRAGMA page_size = {size}; VACUUM; PRAGMA journal_mode = WAL"
+                    );
+                    connect(&dir)
+                        .execute_batch(&resize)
+                        .expect("give the store file another page size");
+                    assert_eq!(len(&dir), None, "the resize leaves no log");
+                }
                 let writer = connect(&dir);
                 writer
                     .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
@@ -6886,6 +6895,7 @@ mod directory_sync {
                 }
                 let (_, frames, _) = reading(live(&writer.raw()));
                 let page = setting(&writer, "main.page_size");
+                assert_eq!(page, size, "the store file's page size");
                 drop(writer);
                 let logged = read_log(&dir, u64::MAX);
                 let length = u64::try_from(logged.len()).expect("the log's length");
@@ -6940,7 +6950,7 @@ mod directory_sync {
                     SqliteStore::enter(&dir, clock(), &open, &sync)
                 };
                 let store = store.expect("the call");
-                let leg = format!("adopted: {adopted}");
+                let leg = format!("adopted: {adopted}, page size: {size}");
                 let unchanged = first.borrow().to_owned();
                 assert_eq!(
                     unchanged,
@@ -6969,6 +6979,102 @@ mod directory_sync {
                 drop(store);
                 remove(&dir);
             }
+        }
+
+        #[test]
+        fn the_second_write_puts_each_piece_back_at_its_own_offset() {
+            let dir = closed_store("second-write-offsets");
+            let writer = connect(&dir);
+            writer
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            let writer = SqliteStore::from_connection(writer, clock()).expect("the writer");
+            for draw in 2..=6 {
+                writer.commit(one(draw)).expect("commit a large record");
+            }
+            let (_, frames, _) = reading(live(&writer.raw()));
+            let page = setting(&writer, "main.page_size");
+            drop(writer);
+            let covered = u64::try_from(32 + frames * (24 + page)).expect("a frame count");
+            let piece = u64::try_from(crate::PIECE).expect("a piece");
+            assert!(
+                covered >= 3 * piece,
+                "the frames span three pieces or more: {covered}"
+            );
+            let holes = |name: &str| {
+                let made = File::options()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(dir.join(name));
+                let file = made.expect("make a file beside the store");
+                file.set_len(covered)
+                    .expect("give the file the length of the log's frames");
+                file
+            };
+            let (written, control) = (holes("written"), holes("control"));
+            for at in (0..covered).step_by(crate::PIECE) {
+                let length = usize::try_from((covered - at).min(piece)).expect("a piece's length");
+                control
+                    .write_all_at(&vec![0; length], at)
+                    .expect("write a piece of the control at its own offset");
+            }
+            control.sync_all().expect("sync the control");
+            let connection = connect(&dir);
+            let sync = |handle: &File| handle.sync_all();
+            let answer = crate::rewrite(&connection, &written, &sync);
+            assert_eq!(answer, Ok(()), "the second write over a file of holes");
+            let blocks = |file: &File| file.metadata().expect("read the file's entry").blocks();
+            let (found, expected) = (blocks(&written), blocks(&control));
+            assert!(
+                found.abs_diff(expected) * 512 < piece,
+                "the second write leaves blocks where a write of each piece at its own offset leaves them: {found} against {expected}"
+            );
+            drop(connection);
+            for name in ["written", "control"] {
+                fs::remove_file(dir.join(name)).expect("remove the file beside the store");
+            }
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_reading_with_no_frame_count_writes_the_whole_file_back() {
+            let dir = closed_store("second-write-no-count");
+            let plain = Connection::open(dir.join("plain")).expect("open a main file of its own");
+            assert_eq!(
+                reading(&plain),
+                (0, -1, -1),
+                "a main file outside the log's mode gives no frame count"
+            );
+            let path = dir.join("bytes");
+            fs::write(&path, vec![7; 5_000]).expect("write the file");
+            let file = File::options().read(true).write(true).open(&path);
+            let file = file.expect("open the file");
+            let fixed = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            file.set_modified(fixed)
+                .expect("set the file's modification time");
+            let moved = std::cell::Cell::new(None);
+            let sync = |handle: &File| {
+                moved.set(Some(handle.metadata()?.modified()? != fixed));
+                handle.sync_all()
+            };
+            let answer = crate::rewrite(&plain, &file, &sync);
+            assert_eq!(answer, Ok(()), "the second write");
+            assert_eq!(
+                moved.get(),
+                Some(true),
+                "the file's time has moved at its sync"
+            );
+            assert_eq!(
+                fs::read(&path).ok(),
+                Some(vec![7; 5_000]),
+                "the file's bytes"
+            );
+            drop(plain);
+            for name in ["plain", "bytes"] {
+                fs::remove_file(dir.join(name)).expect("remove the file beside the store");
+            }
+            remove(&dir);
         }
 
         #[test]
