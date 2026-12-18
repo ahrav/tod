@@ -339,21 +339,32 @@ mod dr_4_one_line_and_status {
 
     #[test]
     fn the_built_binary_prints_one_passing_line_whose_seed_replays_byte_for_byte() {
-        for drill in Drill::ALL {
+        let rows: [(Drill, &str, &[&str], &[&str]); 3] = [
+            (Drill::StopIntake, "stop-intake", &["I5"], &["delay"]),
+            (Drill::CancelWait, "cancel-wait", &["I3"], &["reorder"]),
+            (
+                Drill::KillAfterAccept,
+                "kill-after-accept",
+                &["I2"],
+                &["crash", "duplicate"],
+            ),
+        ];
+        for (drill, name, invariants, faults) in rows {
             let case = Case::new("drill-binary");
             let (tmp, cwd) = (dir(&case, "tmp", 0o1777), dir(&case, "cwd", 0o700));
             let before = (support::listing(&tmp), support::listing(&cwd));
-            let output = binary(&line_words(drill), &tmp, &cwd);
+            let words = ["drill", name, "--destination", "test", "--json"];
+            let output = binary(&words, &tmp, &cwd);
             let err = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(0), "{err}");
             assert_eq!(err, "", "the drill writes nothing to standard error");
             let (line, value) = one_line(&output.stdout);
             assert_eq!(value["v"], 1, "{line}");
-            assert_eq!(value["drill"], drill.name(), "{line}");
+            assert_eq!(value["drill"], name, "{line}");
             assert_eq!(value["result"], "pass", "{line}");
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
-            assert_eq!(value["invariants"], serde_json::json!(drill.invariants()));
-            assert_eq!(value["faults"], serde_json::json!(drill.faults()));
+            assert_eq!(value["invariants"], serde_json::json!(invariants));
+            assert_eq!(value["faults"], serde_json::json!(faults));
             assert_eq!(value["violations"], serde_json::json!([]), "{line}");
             let after = (support::listing(&tmp), support::listing(&cwd));
             assert_eq!(after, before, "the drill's directory is gone: {line}");
