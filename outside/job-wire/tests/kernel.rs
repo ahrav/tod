@@ -16,13 +16,13 @@ use tod_core::records::{
     ScopeId, SourceCursor, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::run::{RunReply, RunRequest};
-use tod_core::verbs::{Step, StepEnd, ToolRequest};
+use tod_core::verbs::{SANDBOX_TERM_MS, Step, StepEnd, ToolRequest};
 use tod_kernel::{PassKind, RunLimits, Worker};
 
 const START: u64 = 1_800_000_000_250;
 const TASKS: usize = 3;
 const OUTPUT: usize = 5_000;
-const PASSES: usize = 8_000;
+const PASSES: usize = 20_000;
 const COMMAND: &[u8] = b"\x01make check";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +37,10 @@ enum Plan {
     DeclineHeld,
     ResultTwice,
     Restart,
+    LateSecondCall,
 }
 
-const PLANS: [Plan; 15] = [
+const PLANS: [Plan; 16] = [
     Plan::Plain,
     Plan::Armed(Event::LoseSubmitAnswer),
     Plan::Armed(Event::DropSubmit),
@@ -55,6 +56,7 @@ const PLANS: [Plan; 15] = [
     Plan::DeclineHeld,
     Plan::ResultTwice,
     Plan::Restart,
+    Plan::LateSecondCall,
 ];
 
 type Notes = Arc<Mutex<Vec<String>>>;
@@ -81,6 +83,7 @@ struct Caller {
     reads: u8,
     refusals: u8,
     completed: bool,
+    wants: usize,
 }
 
 impl Caller {
@@ -156,7 +159,9 @@ impl ScriptedPeer for Caller {
                     self.job = Some(wait.correlation_id);
                     return self.read(0);
                 }
-                if let Some(wait) = first(WaitState::Completed) {
+                let latest = context.waits.iter().rev();
+                let done = latest.filter(|wait| wait.state == WaitState::Completed);
+                if let Some(wait) = done.take(1).find(|_| completed >= self.wants) {
                     self.job = Some(wait.correlation_id);
                     self.completed = true;
                     return self.read(2_048);
@@ -274,7 +279,14 @@ fn counted(ports: &InMemoryPorts, kind: RecordKind) -> BTreeMap<String, usize> {
     for row in rows.expect("the store scans a kind") {
         let name = match row.into_record() {
             Record::Task(task) => format!("{:?}", task.state),
-            Record::Wait(wait) => format!("{:?}", wait.state),
+            Record::Wait(wait) => {
+                let term = wait.deadline.as_millis() - wait.created_at.as_millis();
+                if term == SANDBOX_TERM_MS {
+                    format!("{:?}", wait.state)
+                } else {
+                    format!("{:?} with a term of {term} ms", wait.state)
+                }
+            }
             Record::Event(event) => {
                 let bound = if event.task.is_some() {
                     "bound"
@@ -347,6 +359,7 @@ fn peers(plan: Plan, subject: &Subject, heard: &Notes) -> InMemoryRunner {
             reads: 0,
             refusals: 0,
             completed: false,
+            wants: if plan == Plan::LateSecondCall { 2 } else { 1 },
         })
     }));
     runner
@@ -379,8 +392,10 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
     let (mut ended, mut quiet) = (false, None);
     let (stop, coarse) = match plan {
         Plan::NoFinish(_) => (500, 10_000),
+        Plan::LateSecondCall => (4_000, 1_000),
         _ => (100, 120_000),
     };
+    let mut seen_at: Vec<(CorrelationId, u64)> = Vec::new();
     while passes < PASSES && streak < stop {
         passes += 1;
         let did = worker.pass().did;
@@ -420,7 +435,18 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
         }
         for (place, (job, instance)) in controls.submitted().into_iter().enumerate() {
             let never = place == 0 && matches!(plan, Plan::NoFinish(_));
-            if finished.contains(&job) || never || holds_results {
+            if !seen_at.iter().any(|(seen, _)| *seen == job) {
+                seen_at.push((job, now));
+            }
+            let first_seen = seen_at.iter().find(|(seen, _)| *seen == job);
+            let age = now - first_seen.map_or(now, |(_, seen)| *seen);
+            let takes = if place < TASKS {
+                SANDBOX_TERM_MS - 2_000
+            } else {
+                5_000
+            };
+            let runs_on = plan == Plan::LateSecondCall && age < takes;
+            if finished.contains(&job) || never || holds_results || runs_on {
                 continue;
             }
             if plan == Plan::EndInstance && !ended {
@@ -654,4 +680,27 @@ fn a_restart_over_the_kept_backend_cancels_no_call() {
     let rule = "a new in-memory pair holds no job, so each parked call is cancelled and made again";
     assert_eq!(lost.waits.get("Cancelled"), Some(&TASKS), "{rule}");
     assert_eq!(lost.waits.get("Completed"), Some(&TASKS), "{rule}");
+}
+
+#[test]
+fn a_call_one_second_before_the_instances_limit_loses_its_job() {
+    for seen in [rig::sound(), rig::memory()].map(|subject| drive(&subject, Plan::LateSecondCall)) {
+        let cut_short = seen.waits.get("TimedOut with a term of 1000 ms");
+        assert_eq!(
+            cut_short,
+            Some(&TASKS),
+            "each second call times out a second later"
+        );
+        assert_eq!(
+            seen.waits.get("Completed"),
+            Some(&(2 * TASKS)),
+            "two calls a task complete"
+        );
+        assert_eq!(
+            seen.end.accepted,
+            3 * TASKS,
+            "a third job a task makes up for the lost one"
+        );
+        assert_eq!(seen.end.issued, 2 * TASKS as u64, "in a second instance");
+    }
 }

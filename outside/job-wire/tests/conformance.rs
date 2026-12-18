@@ -176,3 +176,30 @@ fn the_submit_suite_on_a_second_value_over_one_backend_meets_the_accepted_ids() 
     tod_core::ports::sandbox::conformance(&*first.sandbox, instance, rig::COMMANDS, 1);
     tod_core::ports::sandbox::conformance(&*second.sandbox, instance, rig::COMMANDS, 1);
 }
+
+#[test]
+fn the_sound_pair_passes_two_suites_from_four_threads_over_one_backend() {
+    let subject = rig::sound();
+    let until = Timestamp::from_millis(60_000);
+    std::thread::scope(|scope| {
+        for thread in 0..4_u64 {
+            let subject = &subject;
+            scope.spawn(move || {
+                let draw = u128::from(thread);
+                let owners = [owner(10 + 2 * draw), owner(11 + 2 * draw)];
+                tod_core::ports::compute::conformance(&*subject.compute, owners, until);
+                let instance = subject
+                    .compute
+                    .provision(owners[0], until)
+                    .expect("provision answers");
+                let sandbox = &*subject.sandbox;
+                tod_core::ports::sandbox::conformance(
+                    sandbox,
+                    instance,
+                    rig::COMMANDS,
+                    10 + thread,
+                );
+            });
+        }
+    });
+}
