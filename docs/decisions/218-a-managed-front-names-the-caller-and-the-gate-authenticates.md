@@ -21,9 +21,12 @@ checks no signature, chain or date itself. A certificate that the library does n
 with a TLS alert and no HTTP byte. A connection is verified where the handshake's verified chain begins with a
 certificate whose bytes equal, byte for byte, a certificate of the bundle; every other connection is direct. A
 certificate that verifies under the bundle and equals none of its certificates, such as a second leaf of an
-authority in the bundle, counts as a direct connection, so a bundle that holds an authority admits that
-authority's own certificate alone. The gate takes the connection's kind from the handshake before it reads any
-header, and a direct connection on a wired gate reads the one refusal.
+authority in the bundle, counts as a direct connection, so a bundle admits a leaf only where it holds that leaf
+itself. A certificate of the bundle that is an authority admits no connection of its own, since the TLS library
+refuses an authority's certificate as a client's end entity. The gate takes the connection's kind from the
+handshake before it reads any header, and a direct connection on a wired gate reads the one refusal.
+`Gate::anchored` takes at most `ANCHOR_BYTES`, 16 KiB, of PEM text, a conservative input limit that keeps the
+names of the bundle's certificates well inside the 16-bit length of the certificate request that carries them.
 
 Session resumption stays off, as `217-session-resumption-is-off-and-the-listener-serves-tls-1-2-be.md` states, so
 a verified connection always means that this handshake verified a chain against this start's anchor. An expired

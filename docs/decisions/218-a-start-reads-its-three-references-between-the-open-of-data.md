@@ -1,8 +1,9 @@
 # A start reads its three references between the open of data and the bind
 Area: Service
 
-The order of a start: `starting`; the set-up and the open of `data`; the three reads, the key, the chain and the
-trust anchor in that order; the bind; `healthy`. So a start whose `data` does not open makes no read, no call
+The order of a start: `starting`; the set-up and the open of `data`; the client's home; the three reads, the key,
+the chain and the trust anchor in that order; the bind; `healthy`. So a start whose `data` does not open makes no
+read, no call
 leaves the host before the local state is known good, and a start whose read fails leaves `data` built. Ahead of
 `healthy` a start makes the three reads and no other call over the network (R5), each inside the reader's
 deadline.
@@ -16,7 +17,8 @@ feature `reference-reader`. The wired value holds the reader as the field `reade
 The rows of a start, each at status 1 unless it says otherwise:
 
 - A key or certificate reference that is absent, unresolved, late, a key held in clear, or a key and chain that
-  the TLS library refuses: `unhealthy` with the reason `listener`.
+  the TLS library refuses: `unhealthy` with the reason `listener`. A client's home that the layout refuses ends
+  the start the same way and starts no child.
 - A trust-anchor reference that is set and not resolved or late, or resolved to a value that holds no
   certificate or that the TLS library refuses: `unhealthy` with the reason `gate`. An anchor that cannot be used
   settles as the unresolved one does.
@@ -25,14 +27,15 @@ The rows of a start, each at status 1 unless it says otherwise:
   `127.0.0.1`, and the process stays up.
 - All three in memory: `healthy`, bound as asked, and the process stays up.
 
-The layout gains `var/tod/client/`, mode 0700, the home of the platform's client, which `Layout::make` makes
-behind `var/tod`. This entry ends three sentences of
+The layout gains `var/tod/client/`, mode 0700, the home of the platform's client, which `Layout::make_client`
+makes and judges as `Layout::make` does `var/tod`, behind the open of `data` and ahead of the first read. The
+health file's writes make `var` and `var/tod` alone, so a home that the layout refuses leaves them able to record
+the start's end. This entry ends two sentences of
 `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` on the point each names, and the rest of
 that file stands: "Every path the service writes stands under `var/tod` of the root: `var/tod/health.json`, ...,
-and `var/tod/data/`" gains `var/tod/client/`, under which the reader's child alone writes; "`Layout::make` makes
-`var` and then `var/tod` one at a time" gains `var/tod/client` behind them; and "A leftover is an entry of
-`var/tod` other than `data`, `health.json` and `health.json.new`" gains `client` among the names that are no
-leftover. The command `load concurrent` removes the client's home with the rest of its run's layout.
+and `var/tod/data/`" gains `var/tod/client/`, under which the reader's child alone writes; and "A leftover is an
+entry of `var/tod` other than `data`, `health.json` and `health.json.new`" gains `client` among the names that
+are no leftover.
 
 This entry ends two sentences of `217-the-service-s-entry-takes-the-listener-s-key-and-settles-on.md`, and the
 rest of that file stands: "From this change `tod::serve::entry`, `tod::serve::Tls`, `tod::serve::wire::Wired` and
@@ -44,8 +47,9 @@ paragraph's word holds from this change: a wired start settles `healthy`, and th
 
 A wired start publishes `healthy` only behind the start of every thread. The entry starts the listener's eight
 workers and then the thread that writes the start line, which it holds until the settled write succeeds; it then
-writes the settled state, releases the writer and waits for it to take standard output before the loop's first
-step. A refused thread ends the start `unhealthy` with the reason `listener` at status 1, and no version of the
+writes the settled state, releases the writer and waits up to one idle period (`run::IDLE`) for the writer to
+take standard output. The loop's first step follows that wait, whether or not the writer holds standard output
+by then. A refused thread ends the start `unhealthy` with the reason `listener` at status 1, and no version of the
 health file reads `healthy`; the unwired start takes the same order. This entry ends, quoted, two sentences of
 `217-the-service-s-entry-takes-the-listener-s-key-and-settles-on.md`: "From this change the entry spawns that thread
 behind the settled write and the start of the listener's workers, and a refused thread ends the start `unhealthy`
