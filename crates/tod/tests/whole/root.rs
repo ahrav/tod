@@ -12,6 +12,8 @@ mod hold;
 mod host;
 #[path = "list.rs"]
 mod list;
+#[path = "lookup.rs"]
+mod lookup;
 #[path = "many.rs"]
 mod many;
 #[path = "pace.rs"]
@@ -1437,7 +1439,12 @@ fn hosts_killed_at_drawn_times_settle_one_root() {
 
 type Case = (&'static str, bool, fn());
 
-const CASES: [Case; 26] = [
+const CASES: [Case; 27] = [
+    (
+        "lookup_cost_of_unacknowledged_deliveries",
+        true,
+        lookup::cost,
+    ),
     (
         "entry_sweep_settles_each_root",
         true,
