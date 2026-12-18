@@ -858,6 +858,11 @@ fn open_refuses_a_store_file_with_a_second_link() {
         "a store file with a second name"
     );
     assert_eq!([&dir, &outside].map(|at| identities(at)), before);
+    assert_eq!(
+        OpenError::NotRegularFile.to_string(),
+        "no regular store, or the store file or an engine file is irregular or hard-linked",
+        "the refusal's text names the store file"
+    );
     fs::remove_file(outside.join(FILE_NAME)).expect("remove the second name");
     drop(SqliteStore::open(&dir, clock()).expect("with one name the store opens"));
     case.remove();

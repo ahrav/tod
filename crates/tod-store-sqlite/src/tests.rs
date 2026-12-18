@@ -6559,6 +6559,15 @@ mod directory_sync {
             );
             assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             assert!(read(&main) == bytes, "the store file keeps its bytes");
+            set_mode(&main, 0o640);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "the count answers ahead of a group bit"
+            );
+            set_mode(&main, 0o600);
+            assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             fs::remove_file(&second).expect("remove the second name");
             let (answer, opens) = counted(&dir);
             assert_eq!(
@@ -6577,6 +6586,11 @@ mod directory_sync {
                 (answer.map(drop), opens),
                 (Err(OpenError::NotRegularFile), 0),
                 "an empty masked log with a second name keeps its landed answer"
+            );
+            assert_eq!(
+                preflight(&path),
+                Err(OpenError::NotRegularFile),
+                "on the adopted route the count answers ahead of a file of 0 bytes"
             );
             assert_eq!([&dir, &outside].map(|at| entries(at)), before);
             assert!(
@@ -6603,25 +6617,29 @@ mod directory_sync {
             assert_eq!(owner_only(&path, &found), Ok(()), "a vanished name");
             assert!(!standing(&path), "the name stays absent");
 
-            let found = made(&path, 0o400);
-            set_mode(&path, 0o600);
-            fs::write(&path, b"a frame").expect("the same file gains bytes");
-            set_mode(&path, 0o400);
-            let before = (entries(&dir), read(&path));
-            assert_eq!(
-                owner_only(&path, &found),
-                Err(refused(OPEN_FILE)),
-                "bytes at 0400"
-            );
-            assert_eq!(
-                (entries(&dir), read(&path)),
-                before,
-                "bytes at 0400 as found"
-            );
-            set_mode(&path, 0o600);
-            assert_eq!(owner_only(&path, &found), Ok(()), "bytes at 0600");
-            assert_eq!((mode(&path), read(&path)), (0o600, b"a frame".to_vec()));
-            fs::remove_file(&path).expect("remove the log");
+            for bytes in [&b"a"[..], b"a frame"] {
+                let found = made(&path, 0o400);
+                set_mode(&path, 0o600);
+                fs::write(&path, bytes).expect("the same file gains bytes");
+                set_mode(&path, 0o400);
+                let before = (entries(&dir), read(&path));
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "{} bytes at 0400",
+                    bytes.len()
+                );
+                assert_eq!(
+                    (entries(&dir), read(&path)),
+                    before,
+                    "{} bytes at 0400 as found",
+                    bytes.len()
+                );
+                set_mode(&path, 0o600);
+                assert_eq!(owner_only(&path, &found), Ok(()), "bytes at 0600");
+                assert_eq!((mode(&path), read(&path)), (0o600, bytes.to_vec()));
+                fs::remove_file(&path).expect("remove the log");
+            }
 
             let other = dir.join(format!("{FILE_NAME}-shm"));
             for planted in [0o400, 0o600] {
@@ -6704,6 +6722,46 @@ mod directory_sync {
             assert!(
                 contents(&dir, &skipped) == files,
                 "every file but the log keeps its bytes"
+            );
+            let second = dir.join("second-name");
+            for (named, row) in [(&path, "the log"), (&main, "the store file")] {
+                fs::hard_link(named, &second).expect("a second name");
+                let (answer, opens) = counted(&dir);
+                assert_eq!(
+                    (answer.map(drop), opens),
+                    (Err(OpenError::NotRegularFile), 0),
+                    "a second name of {row} answers ahead of the log's length on the direct route"
+                );
+                fs::remove_file(&second).expect("remove the second name");
+            }
+            fs::hard_link(&main, &second).expect("a second name");
+            assert_eq!(
+                preflight(&main),
+                Err(OpenError::NotRegularFile),
+                "a second name of the store file answers ahead of the log's length on the adopted route"
+            );
+            fs::remove_file(&second).expect("remove the second name");
+            let kept = dir.join("kept-store-file");
+            fs::rename(&main, &kept).expect("move the store file");
+            fs::write(&main, [0]).expect("a store file of one byte");
+            set_mode(&main, 0o600);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(refused(LOG_LENGTH)), 0),
+                "the log's length answers ahead of a store file of one byte on the direct route"
+            );
+            assert_eq!(
+                preflight(&main),
+                Err(refused(LOG_LENGTH)),
+                "the log's length answers ahead of a store file of one byte on the adopted route"
+            );
+            fs::remove_file(&main).expect("remove the store file of one byte");
+            fs::rename(&kept, &main).expect("move the store file back");
+            assert_eq!(
+                entries(&dir),
+                before,
+                "the listing as found behind the rows"
             );
             set_mode(&path, 0o640);
             let before = entries(&dir);
