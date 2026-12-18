@@ -558,3 +558,46 @@ fn the_repair_s_second_read_sets_0600_passes_a_vanished_name_and_refuses_another
     fs::remove_dir(&at).expect("remove the directory");
     remove(&dir);
 }
+
+#[test]
+fn open_sets_0600_on_an_empty_log_and_an_empty_index_that_both_stand_at_a_masked_mode() {
+    let dir = closed_store("masked-log-and-index");
+    let files = [(log(&dir), 0o200), (index(&dir), 0o400)];
+    let pins = files.each_ref().map(|(at, bits)| {
+        let pin = File::create_new(at).expect("make an empty engine file");
+        set_mode(at, *bits);
+        pin
+    });
+    let state = |at: &Path| {
+        let found = fs::symlink_metadata(at).expect("read the engine file");
+        (file_of(&found), found.len(), mode(at))
+    };
+    let planted = files.each_ref().map(|(at, _)| state(at));
+    assert_eq!(
+        planted.map(|(_, length, bits)| (length, bits)),
+        [(0, 0o200), (0, 0o400)],
+        "the log and the index ahead of the open"
+    );
+    let seen = Cell::new(None);
+    let opened = SqliteStore::enter(
+        &dir,
+        clock(),
+        &|path: &Path| {
+            seen.set(Some(files.each_ref().map(|(at, _)| state(at))));
+            File::open(path)
+        },
+        &File::sync_all,
+    );
+    let store = opened.expect("open beside the masked log and the masked index");
+    assert_eq!(
+        seen.get(),
+        Some(planted.map(|(file, _, _)| (file, 0, 0o600))),
+        "when the directory's handle opens, the same empty log and the same empty index stand at 0600"
+    );
+    store.commit(put(2)).expect("a commit through the handle");
+    assert!(holds(&store, 1) && holds(&store, 2), "every record reads");
+    assert!(store.fault().is_none(), "no fault stands");
+    drop(store);
+    drop(pins);
+    remove(&dir);
+}
