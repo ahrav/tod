@@ -1,4 +1,4 @@
-//! The tests exercise the service's spool under volume exhaustion and process termination.
+//! The tests exercise the service's spool and stores under volume exhaustion, file size limits and process termination.
 
 #![cfg(target_os = "linux")]
 
@@ -1423,12 +1423,17 @@ fn record_file(layout: &Layout) -> PathBuf {
         .join(tod_store_sqlite::FILE_NAME)
 }
 
-fn limited_run(
-    limit: impl Fn(usize) -> usize,
-    sizes: [usize; 3],
+#[derive(Clone, Copy, Default)]
+struct Form {
     starts: usize,
     flow: usize,
-) -> Vec<String> {
+    inside: bool,
+    kill_first: Option<u64>,
+    keep: bool,
+}
+
+fn limited_run(limit: impl Fn(usize) -> usize, sizes: [usize; 3], form: Form) -> Vec<String> {
+    let Form { starts, flow, .. } = form;
     let case = Case::new("serve-taken-limited");
     let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
     let first = restarted(case.root(), &clock, &keys, 1);
@@ -1438,15 +1443,14 @@ fn limited_run(
     assert!(limit_stands(bytes), "sh and prlimit set a file size limit");
     lines.push(format!("the limit: {bytes} bytes"));
     let [count, threads, len] = sizes;
-    let mut sent = if std::env::var_os("TOD_TAKEN_INSIDE").is_some() {
+    let mut sent = if form.inside {
         let (sent, answered) = sent_under(&case, bytes, sizes);
         lines.push(format!("senders under the limit: {answered}"));
         sent
     } else {
         produce(&layout, "a", count, threads, len)
     };
-    if let Ok(micros) = std::env::var("TOD_TAKEN_KILL_FIRST") {
-        let micros = micros.parse().expect("a count of microseconds");
+    if let Some(micros) = form.kill_first {
         let _ = killed(started(&case, HOST), Instant::now(), micros);
         lines.push(format!(
             "a host with no limit, killed: {}",
@@ -1480,10 +1484,22 @@ fn limited_run(
     }
     let (_, told) = under_limit(&case, bytes, &format!("{READ}{}", clock.now()));
     lines.push(format!("under the limit: {}", told.join(" | ")));
-    if std::env::var_os("TOD_TAKEN_KEEP").is_some() {
+    if form.keep {
         lines.push(format!("kept: {}", case.root().display()));
         return lines;
     }
+    let held = caught(|| pending(&layout)).map(|spool| {
+        let refused = sent.iter().filter(|one| one.position.is_none());
+        let refused = refused.filter(|one| spool.keys.contains(&one.key)).count();
+        format!(
+            "the spool holds {} keys, {refused} of them refused",
+            spool.keys.len()
+        )
+    });
+    lines.push(format!(
+        "ahead of the second sending: {held:?}; {}",
+        lengths(&layout)
+    ));
     let again = resent(&layout, &sent, len);
     lines.push(format!("sent again with no limit: {}", answers(&again)));
     let mut after = lifted(&case, &clock, &keys, &sent, "lifted");
@@ -1499,13 +1515,22 @@ fn limited_run(
 #[test]
 #[ignore = "a sweep for a table: TOD_TAKEN_LIMIT holds the first, the last and the step of the file size \
             limit in bytes, the count of arrivals, the count of sender threads, the payload's length, the \
-            count of starts under the limit and the count of arrivals ahead of each later start"]
+            count of starts under the limit and the count of arrivals ahead of each later start; \
+            TOD_TAKEN_INSIDE sends under the limit, TOD_TAKEN_KILL_FIRST kills a host with no limit that \
+            many microseconds behind its start, TOD_TAKEN_KEEP leaves the root behind the starts"]
 fn a_sweep_of_file_size_limits_under_restarts() {
     let spec = std::env::var("TOD_TAKEN_LIMIT").expect("TOD_TAKEN_LIMIT is set");
     let [first, last, step, count, threads, len, starts, flow] = numbers(&spec);
-    assert!(limit_stands(first), "sh and prlimit set a file size limit");
+    let micros = std::env::var("TOD_TAKEN_KILL_FIRST").ok();
+    let form = Form {
+        starts,
+        flow,
+        inside: std::env::var_os("TOD_TAKEN_INSIDE").is_some(),
+        kill_first: micros.map(|micros| micros.parse().expect("a count of microseconds")),
+        keep: std::env::var_os("TOD_TAKEN_KEEP").is_some(),
+    };
     for bytes in (first..=last).step_by(step) {
-        for line in limited_run(|_| bytes, [count, threads, len], starts, flow) {
+        for line in limited_run(|_| bytes, [count, threads, len], form) {
             eprintln!("taken: limit: bytes {bytes}: {line}");
         }
     }
@@ -1513,14 +1538,18 @@ fn a_sweep_of_file_size_limits_under_restarts() {
 
 const LIMITED_SENDERS: [usize; 3] = [8, 2, 0];
 
-/// `part_page` reads the bytes of `store.db` past its last whole page from a line of `lengths`.
-fn part_page(line: &str) -> usize {
+/// `part_of` reads the bytes of the file `name` past its last whole page of 4,096 bytes from a line of `lengths`.
+fn part_of(line: &str, name: &str) -> usize {
     let (_, rest) = line
-        .split_once("records/store.db=")
-        .unwrap_or_else(|| panic!("the record store's file in {line}"));
+        .split_once(&format!("{name}="))
+        .unwrap_or_else(|| panic!("the file {name} in {line}"));
     let length = rest.split(' ').next().unwrap_or(rest);
     let (_, part) = length.split_once('+').expect("a length and its part");
     part.parse().expect("a count of bytes")
+}
+
+fn part_page(line: &str) -> usize {
+    part_of(line, "records/store.db")
 }
 
 fn starts_under(lines: &[String]) -> Vec<&String> {
@@ -1550,7 +1579,7 @@ fn whole_end(lines: &[String], head: &str, count: usize) {
 fn a_file_size_limit_inside_a_page_that_stays_cuts_the_record_file_and_no_start_opens_the_root() {
     let [count, ..] = LIMITED_SENDERS;
     let limit = |stands: usize| stands + PAGE_BYTES + 785;
-    let lines = limited_run(limit, LIMITED_SENDERS, LIMIT_STARTS, 0);
+    let lines = limited_run(limit, LIMITED_SENDERS, under(LIMIT_STARTS));
     eprintln!("taken: limit inside a page: {lines:#?}");
     let starts = starts_under(&lines);
     let cut = starts.iter().position(|line| part_page(line) != 0);
@@ -1594,7 +1623,7 @@ fn a_file_size_limit_inside_a_page_that_stays_cuts_the_record_file_and_no_start_
 fn a_file_size_limit_at_a_page_end_that_stays_keeps_whole_pages_and_heals_once_lifted() {
     let [count, ..] = LIMITED_SENDERS;
     let limit = |stands: usize| stands + PAGE_BYTES;
-    let lines = limited_run(limit, LIMITED_SENDERS, LIMIT_STARTS, 0);
+    let lines = limited_run(limit, LIMITED_SENDERS, under(LIMIT_STARTS));
     eprintln!("taken: limit at a page end: {lines:#?}");
     let starts = starts_under(&lines);
     assert_eq!(starts.len(), LIMIT_STARTS);
@@ -1620,4 +1649,52 @@ fn a_read_of_a_kept_root() {
     );
     let records = caught(|| stored(&layout, &clock).map(|stored| stored.tasks));
     eprintln!("taken: kept: records {records:?}; {}", lengths(&layout));
+}
+
+fn under(starts: usize) -> Form {
+    Form {
+        starts,
+        ..Form::default()
+    }
+}
+
+#[test]
+fn a_spool_file_that_a_file_size_limit_cuts_inside_a_page_opens_again_with_each_taken_delivery() {
+    let (count, limit) = (16, 100_001);
+    let form = Form {
+        inside: true,
+        ..under(3)
+    };
+    let lines = limited_run(|_| limit, [count, 2, 8192], form);
+    eprintln!("taken: senders under a limit: {lines:#?}");
+    let senders = found(&lines, "senders under the limit: ");
+    let unknown = "[OutcomeUnknown: commit the write failed with code 778]";
+    assert!(
+        senders.contains("[taken]") && senders.contains(unknown),
+        "{senders}"
+    );
+    let answered = found(&lines, "answers: ");
+    assert_eq!(
+        part_of(answered, "spool/spool.db"),
+        limit % PAGE_BYTES,
+        "{answered}"
+    );
+    for start in starts_under(&lines) {
+        assert!(
+            start.contains("exit Some(0); status 1; unwired; "),
+            "{start}"
+        );
+        assert!(start.contains("health unhealthy/spool "), "{start}");
+        assert_eq!(part_page(start), 0, "{start}");
+    }
+    let held = found(&lines, "ahead of the second sending: ");
+    assert!(held.contains(" keys, 0 of them refused"), "{held}");
+    assert_eq!(part_of(held, "spool/spool.db"), 0, "{held}");
+    let again = found(&lines, "sent again with no limit: ");
+    assert!(
+        again.ends_with(" [taken] dead 0") && !again.contains(", "),
+        "{again}"
+    );
+    whole_end(&lines, "lifted", count);
+    assert!(lines.iter().all(|line| !line.starts_with("mended")));
 }
