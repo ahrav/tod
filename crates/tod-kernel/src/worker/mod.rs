@@ -1,7 +1,8 @@
 //! The caller steps `Worker` one pass at a time for one untrusted run. Each pass seeks work, follows the wake
 //! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the
 //! run under the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's
-//! clock at its top.
+//! clock at its top. Every seeking pass runs the take-in. A running pass whose renewal is not due runs it when
+//! `TAKE_IN_MS` of store time have passed since the last pass that ran it.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -25,6 +26,10 @@ mod relay;
 
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
+
+/// A running pass whose renewal is not due runs the take-in before its relay when at least this many
+/// milliseconds of store time have passed since `Worker::taken_at`.
+const TAKE_IN_MS: u64 = 1_000;
 
 /// The third unknown submit of one wake ends it.
 const UNKNOWN_SUBMITS: u8 = 3;
@@ -155,6 +160,8 @@ pub struct Worker {
     due_after: Option<(Timestamp, Key)>,
     completion_after: Option<(Wait, tod_core::records::EventId)>,
     claim_after: Option<(Timestamp, Key)>,
+    /// The store's clock reading of the last pass that ran the take-in.
+    taken_at: Timestamp,
     /// The tasks whose runs this worker ended with a committed park, oldest first, at most `RunLimits::page`.
     kept: VecDeque<TaskId>,
     limits: RunLimits,
@@ -204,6 +211,7 @@ impl Worker {
             due_after: None,
             completion_after: None,
             claim_after: None,
+            taken_at: Timestamp::from_millis(0),
             kept: VecDeque::new(),
             limits,
             model: None,
@@ -271,6 +279,11 @@ impl Worker {
                 ref mut rule,
                 ..
             } => {
+                let since = now.as_millis().saturating_sub(self.taken_at.as_millis());
+                if since >= TAKE_IN_MS && !renewal_due(now, lease) {
+                    self.taken_at = now;
+                    self.take_in();
+                }
                 let did = self.run(lease, run, rule);
                 if did == Err(EndCause::Parked) {
                     self.keep(lease.task);
@@ -291,6 +304,7 @@ impl Worker {
 
     fn seek(&mut self, now: Timestamp) -> (Phase, PassKind) {
         self.stop();
+        self.taken_at = now;
         self.take_in();
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.

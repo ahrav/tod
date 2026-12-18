@@ -6145,5 +6145,228 @@ mod acceptance {
             assert_eq!(stepped(&mut fx, step), PassKind::Idle);
             assert_eq!(fx.store.reads(&key), reads, "the expired entry left");
         }
+
+        /// A held run's next take-in is due this many milliseconds of store time after the last one.
+        const TAKE_IN_MS: u64 = 1_000;
+
+        fn source_row(fx: &Fixture) -> (SourceCursor, u64) {
+            let row = fx.rig.row(&Key::SourceCursor(fx.rig.source.clone()));
+            let version = row.version();
+            match row.into_record() {
+                Record::SourceCursor(cursor) => (cursor, version),
+                other => panic!("{other:?} under a cursor key"),
+            }
+        }
+
+        fn delivered(fx: &Fixture, key: &str) -> Option<EventId> {
+            let delivery = DeliveryId::new(fx.rig.source.clone(), arrival(key).key().clone());
+            let row = fx.rig.observer().event_by_delivery(&delivery).unwrap()?;
+            match row.record().key() {
+                Key::Event(event) => Some(event),
+                other => panic!("{other:?} under a delivery's lookup"),
+            }
+        }
+
+        /// The peer keeps the run open in both modes: `asks` selects repeated reads of `key`; otherwise the peer hangs.
+        fn holding(asks: bool, key: &Key) -> Role {
+            if asks {
+                reader(key.clone())
+            } else {
+                Role::once(vec![Step::Hang])
+            }
+        }
+
+        /// `held_run` returns the fixture, the run's task and the store time of the claiming pass.
+        fn held_run(
+            seed: u64,
+            page: u64,
+            step: u64,
+            stale: u64,
+            asks: bool,
+        ) -> (Fixture, TaskId, u64) {
+            let mut fx = Fixture::new(limits(u32::MAX, LONG, page), 0, &[]);
+            let (mut cursor, _) = source_row(&fx);
+            cursor.stale_after_ms = stale;
+            fx.rig.put(Record::SourceCursor(cursor));
+            let task = fx.task("held");
+            let read = Key::SourceCursor(fx.rig.source.clone());
+            fx.play(seed, move |_| holding(asks, &read));
+            fx.at(step);
+            fresh(&fx);
+            assert_eq!(fx.did(), PassKind::Claimed);
+            let claimed = fx.now();
+            fx.at(2 * step);
+            fresh(&fx);
+            assert_eq!(fx.did(), PassKind::Started);
+            (fx, task, claimed)
+        }
+
+        fn fresh(fx: &Fixture) {
+            let status = fx.rig.kernel.status().unwrap();
+            let (cursor, _) = source_row(fx);
+            let age = fx.now() - cursor.checked_at.unwrap_or(cursor.created_at).as_millis();
+            for source in &status.sources {
+                let state = source.health.state;
+                assert_ne!(state, HealthState::Stale, "a last good check {age} ms old");
+            }
+            assert_eq!(status.alerts, [], "a last good check {age} ms old");
+            let raised = fx.rig.kernel.raise_alerts(&fx.rig.source);
+            assert_eq!(raised, Ok(vec![]), "a last good check {age} ms old");
+        }
+
+        /// `modelled` checks that a take-in occurs exactly when `now - *last >= TAKE_IN_MS`, and sets `last` to
+        /// `now` after each take-in.
+        fn modelled(fx: &mut Fixture, step: u64, last: &mut u64) -> PassKind {
+            fx.at(fx.now() - START + step);
+            fresh(fx);
+            let (now, before) = (fx.now(), source_row(fx));
+            let since = now - *last;
+            let did = fx.did();
+            let (cursor, version) = source_row(fx);
+            if let PassKind::Relayed(_) = did {
+                let log = fx.log();
+                let reply = log.iter().rev().find_map(|event| match event {
+                    RunEvent::Answered(_, reply) => Some(reply),
+                    _ => None,
+                });
+                let Some(RunReply::Record(Record::SourceCursor(read))) = reply else {
+                    panic!("a relayed read of the cursor, answered {reply:?}");
+                };
+                let rule = "the relay reads the cursor behind the pass's take-in";
+                assert_eq!(read.checked_at, cursor.checked_at, "{rule}");
+            }
+            if since >= TAKE_IN_MS {
+                let checked = cursor.checked_at.map(Timestamp::as_millis);
+                assert_eq!(checked, Some(now), "a take-in {since} ms past the last");
+                assert!(version > before.1, "the take-in commits the cursor");
+                *last = now;
+            } else {
+                assert_eq!((cursor, version), before, "no take-in at {since} ms past");
+            }
+            did
+        }
+
+        /// The second result holds only this pass's commit attempts, and the third whether it ran the take-in.
+        fn placed(fx: &mut Fixture, at: u64) -> (WorkerPass, Vec<Result<(), CommitError>>, bool) {
+            let (before, attempts) = (source_row(fx), fx.store.commit_attempts().len());
+            fx.at(at);
+            let pass = fx.pass();
+            let tried = fx.store.commit_attempts()[attempts..].to_vec();
+            let (cursor, version) = source_row(fx);
+            let took = (&cursor, version) != (&before.0, before.1);
+            if took {
+                let checked = cursor.checked_at.map(Timestamp::as_millis);
+                assert_eq!(checked, Some(START + at), "the take-in's good check");
+                assert_eq!(version, before.1 + 1, "the cursor's one commit");
+            }
+            (pass, tried, took)
+        }
+
+        #[test]
+        fn held_run_stores_a_delivery_within_its_take_in_bound() {
+            let seed = tod_seed();
+            let name = "held_run_stores_a_delivery_within_its_take_in_bound";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 16);
+            let step = stream.between(50, 500);
+            let stale = stream.between(1_600, 3_000);
+            let hold = 4 * stale + stream.between(1, 2_000);
+            for asks in [false, true] {
+                let (mut fx, task, mut last) = held_run(seed, page, step, stale, asks);
+                let (granted, started) = (fx.rig.task(task).0, fx.now());
+                let holds = |did: &PassKind| match did {
+                    PassKind::Relayed(turn) => {
+                        asks && turn.request == RequestKind::Read && turn.refused.is_none()
+                    }
+                    PassKind::Quiet => !asks,
+                    _ => false,
+                };
+                while fx.now() - started <= hold {
+                    let did = modelled(&mut fx, step, &mut last);
+                    assert!(holds(&did), "the run holds: {did:?}");
+                }
+                let (pushed, source) = (fx.now(), fx.rig.source.clone());
+                let position = fx.rig.ports.intake().push(&source, arrival("during"));
+                let due = (TAKE_IN_MS - (pushed - last)).div_ceil(step);
+                let count = (1..=due + 1).find(|_| {
+                    let did = modelled(&mut fx, step, &mut last);
+                    assert!(holds(&did), "the run holds: {did:?}");
+                    delivered(&fx, "during").is_some()
+                });
+                assert_eq!(count, Some(due), "passes from the push to the stored event");
+                let late = fx.now() - pushed;
+                assert!(late < TAKE_IN_MS + step, "stored {late} ms behind the push");
+                let event = fx.rig.event(delivered(&fx, "during").unwrap());
+                let bound = event.task.expect("the take-in binds the delivery");
+                assert_ne!(bound, task, "the delivery's task is a new one");
+                assert_eq!(fx.rig.task(bound).0.state, TaskState::Pending);
+                let acked = fx.rig.ports.intake().acked(&source);
+                assert_eq!(acked, position, "the spool's delivery is acknowledged");
+                let lease = |task: &Task| (task.state, task.lease_holder, task.fencing_token);
+                let held = fx.rig.task(task).0;
+                assert_eq!(lease(&held), lease(&granted), "the run keeps its lease");
+                assert_eq!(fx.stops(), 0, "the run is kept");
+                let did = modelled(&mut fx, step, &mut last);
+                assert!(holds(&did), "the run goes on: {did:?}");
+            }
+        }
+
+        #[test]
+        fn held_run_takes_in_at_its_bound_and_in_no_pass_before() {
+            let seed = tod_seed();
+            let name = "held_run_takes_in_at_its_bound_and_in_no_pass_before";
+            let mut stream = Stream::new(seed, name);
+            let page = stream.between(2, 16);
+            let claimed = stream.between(1, 5_000);
+            let refused = claimed + LEASE_TERM_MS / 3 + stream.between(0, 2_000);
+            let renews = refused + stream.between(0, 1_000);
+            let ends = renews + TAKE_IN_MS + stream.between(0, 5_000);
+            let woke = claimed + TAKE_IN_MS;
+            let mut fx = Fixture::new(limits(200, ends - woke, page), 0, &[]);
+            let task = fx.task("edges");
+            fx.play(seed, |_| Role::once(vec![Step::Hang]));
+            fx.at(claimed);
+            assert_eq!(fx.did(), PassKind::Claimed);
+            let expiry = fx.expiry(task);
+
+            let (pass, _, took) = placed(&mut fx, woke);
+            let want = (false, PassKind::Started, false);
+            assert_eq!((pass.renewed, pass.did, took), want, "the waking pass");
+            let (pass, tried, took) = placed(&mut fx, woke);
+            let want = (PassKind::Quiet, true);
+            assert_eq!((pass.did, took), want, "the run's first pass at the bound");
+            assert_eq!(tried, [Ok(())], "the cursor's one commit");
+            let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS - 1);
+            let want = (PassKind::Quiet, 0, false);
+            let short = "a pass one millisecond short of the bound commits nothing";
+            assert_eq!((pass.did, tried.len(), took), want, "{short}");
+            let (pass, tried, took) = placed(&mut fx, woke + TAKE_IN_MS);
+            assert_eq!((pass.did, took), (PassKind::Quiet, true), "at the bound");
+            assert_eq!(tried, [Ok(())], "the cursor's one commit");
+
+            for _ in 0..8 {
+                let bump = bump_row(fx.rig.worker_store(), Key::Task(task));
+                fx.store.before_commit(bump);
+            }
+            let (pass, tried, took) = placed(&mut fx, refused);
+            let want = (true, PassKind::Quiet, false);
+            assert_eq!((pass.renewed, pass.did, took), want, "a refused renewal");
+            let refusal = vec![Err(CommitError::Conflict(Key::Task(task))); 8];
+            assert_eq!(tried, refusal, "the renewal's commits alone, each refused");
+            let kept = fx.expiry(task);
+            assert_eq!(kept, expiry, "the refused renewal moves no expiry");
+            let (pass, tried, took) = placed(&mut fx, renews);
+            let want = (true, PassKind::Quiet, true);
+            assert_eq!((pass.renewed, pass.did, took), want, "the pass that renews");
+            let both = "the renewal's commit and the cursor's";
+            assert_eq!(tried, [Ok(()), Ok(())], "{both}");
+            assert_eq!(fx.expiry(task), START + renews + LEASE_TERM_MS);
+
+            let (pass, tried, took) = placed(&mut fx, ends);
+            let want = (false, PassKind::Ended(EndCause::Deadline), false);
+            assert_eq!((pass.renewed, pass.did, took), want, "the deadline");
+            assert_eq!(tried, [], "the pass at the deadline commits nothing");
+            assert_eq!(fx.stops(), 1, "the worker stops the run at its deadline");
+        }
     }
 }
