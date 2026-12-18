@@ -610,6 +610,7 @@ fn the_rows_under_each_variant() {
     println!(
         "{moved} of {pairs} pairs of a plan and a variant leave other rows than the sound pair"
     );
+    assert_eq!((moved, pairs), (86, 592), "the pairs with other rows");
 }
 
 #[test]

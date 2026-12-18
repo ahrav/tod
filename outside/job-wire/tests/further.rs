@@ -92,4 +92,6 @@ fn the_cases_over_each_variant() {
         );
     }
     println!("failed by no case: {} {silent:?}", silent.len());
+    assert_eq!(passing, 16, "the variants that pass the three suites");
+    assert_eq!(silent, [], "the suite-passing variants that no case fails");
 }

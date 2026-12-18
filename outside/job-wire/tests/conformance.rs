@@ -90,12 +90,12 @@ fn two_adapter_values_over_one_backend_share_instances_and_accepted_ids() {
 #[test]
 fn a_late_or_malformed_answer_is_an_unknown_outcome() {
     let backend = Arc::new(Backend::start());
-    let bound = Duration::from_millis(40);
+    let bound = Duration::from_millis(250);
     let compute = WireCompute::new(backend.line(), bound);
     let sandbox = WireSandbox::new(backend.line(), bound);
     let until = Timestamp::from_millis(60_000);
     let unknown = Some(PortErrorKind::OutcomeUnknown);
-    backend.arm(AskKind::Start, Fault::Late(120));
+    backend.arm(AskKind::Start, Fault::Late(750));
     let late = compute
         .provision(owner(1), until)
         .map_err(|error| error.kind());
@@ -123,7 +123,7 @@ fn a_late_or_malformed_answer_is_an_unknown_outcome() {
         Ok(Submitted::Duplicate),
         "the job stands accepted"
     );
-    backend.arm(AskKind::Run, Fault::Late(120));
+    backend.arm(AskKind::Run, Fault::Late(750));
     assert_eq!(
         submit(2).err(),
         unknown,
@@ -135,7 +135,7 @@ fn a_late_or_malformed_answer_is_an_unknown_outcome() {
         Ok(Submitted::Duplicate),
         "the job stands accepted"
     );
-    backend.arm(AskKind::Job, Fault::Late(120));
+    backend.arm(AskKind::Job, Fault::Late(750));
     let probe = |draw| sandbox.probe(ResourceHandle::Job(job(draw)));
     assert_eq!(
         probe(2),

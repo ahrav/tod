@@ -61,4 +61,5 @@ fn the_suites_over_each_variant() {
             "the sound pair passes {name}"
         );
     }
+    assert_eq!(passed.len(), 16, "the variants that pass the three suites");
 }
