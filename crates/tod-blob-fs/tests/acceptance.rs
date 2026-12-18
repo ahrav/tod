@@ -276,6 +276,29 @@ mod acceptance {
                     .expect("open a compartment's file without the create flag")
             }
 
+            /// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+            /// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at
+            /// that page size.
+            fn repaged(path: &Path, page: i64) {
+                let plain = engine_open(path);
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+                    .expect("leave the write-ahead log");
+                assert_eq!(mode, "delete", "the file leaves the write-ahead log");
+                plain
+                    .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
+                    .expect("rewrite the file's pages");
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                    .expect("return to the write-ahead log");
+                assert_eq!(mode, "wal", "the file returns to the write-ahead log");
+                let found: i64 = plain
+                    .query_one("PRAGMA page_size", [], |row| row.get(0))
+                    .expect("read the page size back");
+                assert_eq!(found, page, "the file is rewritten at {page}-byte pages");
+                plain.close().expect("close the plain connection");
+            }
+
             /// A caller of `adopt` checks the file length before its first schema load because that load
             /// deletes the adjacent log when the file holds 0 or 1 byte.
             fn assert_above_one_byte(path: &Path) {
@@ -1057,6 +1080,7 @@ mod acceptance {
                     }
                 }
                 let path = file_of(&root, home);
+                repaged(&path, 1024);
                 let mut file = fs::read(&path).expect("read the closed compartment file");
                 let found: Vec<usize> = file
                     .windows(target.len())
