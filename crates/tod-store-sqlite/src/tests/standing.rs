@@ -702,3 +702,118 @@ fn a_table_of_what_the_next_open_costs_on_a_standing_store() {
         remove(&dir);
     }
 }
+
+const FRAME: u64 = 24 + 4_096;
+const RUN: usize = 32;
+
+/// The log starts empty at `open`, and a handle copies no frame out of a log below 1,000 frames, so the log's
+/// length holds every frame the handle's commits wrote.
+fn frames(dir: &Path) -> u64 {
+    let (_, log) = lengths(dir);
+    log.saturating_sub(32) / FRAME
+}
+
+/// Each row is a run of `RUN` commits of one kind on a handle of its own: the name, the frames the run added
+/// to the log and the file's length when that handle opened. Each commit follows a call of `now`.
+fn put_rows(smalls: usize) -> Vec<(&'static str, u64, u64)> {
+    let dir = fresh(&format!("standing-puts-{smalls}"));
+    let store = SqliteStore::create(&dir, clock()).expect("create");
+    fill_sized(&store, 0, 0, smalls);
+    drop(store);
+    let mut mint = Mint::new();
+    mint.count = 50_000_000;
+    let [source, _] = sources();
+    let new = |record: Record| Transaction::new().put(record, Expect::Absent);
+    let next = |record: Record, held: u64| Transaction::new().put(record, Expect::Version(held));
+    let tasks: Vec<Task> = (0..RUN)
+        .map(|_| mint.task(None, TaskState::Pending))
+        .collect();
+    let arrivals: Vec<Event> = (0..RUN).map(|_| mint.event(&source, None, 0)).collect();
+    let bound = arrivals.iter().zip(&tasks).map(|(arrival, task)| {
+        let mut bound = arrival.clone();
+        bound.task = Some(task.id);
+        bound
+    });
+    let bound: Vec<Event> = bound.collect();
+    let subjects = (0..RUN).map(|index| new(subject(60_000_000 + index as u128)));
+    let done = tasks.iter().map(|task| {
+        let mut done = task.clone();
+        done.state = TaskState::Done;
+        next(Record::Task(done), 1)
+    });
+    let handled = bound.iter().map(|bound| {
+        let mut handled = bound.clone();
+        handled.status = EventStatus::Handled;
+        next(Record::Event(handled), 2)
+    });
+    let large: Vec<Transaction> = (0..RUN)
+        .map(|_| new(Record::Event(mint.event(&source, None, 4_080))))
+        .collect();
+    let pages = (0..RUN).map(|_| {
+        (0..30).fold(Transaction::new(), |commit, _| {
+            commit.put(Record::Event(mint.event(&source, None, 0)), Expect::Absent)
+        })
+    });
+    let pages: Vec<Transaction> = pages.collect();
+    let runs: Vec<(&'static str, Vec<Transaction>)> = vec![
+        ("a new subject", subjects.collect()),
+        (
+            "a new pending task",
+            tasks.iter().cloned().map(Record::Task).map(new).collect(),
+        ),
+        ("the task done", done.collect()),
+        (
+            "an arrival",
+            arrivals.into_iter().map(Record::Event).map(new).collect(),
+        ),
+        (
+            "the arrival bound",
+            bound
+                .iter()
+                .cloned()
+                .map(|bound| next(Record::Event(bound), 1))
+                .collect(),
+        ),
+        ("the arrival handled", handled.collect()),
+        ("an arrival of 4,080 subjects", large),
+        ("thirty arrivals", pages),
+    ];
+    let mut rows = Vec::new();
+    for (name, commits) in runs {
+        let store = SqliteStore::open(&dir, clock()).expect("open the filled store");
+        let (file, log) = lengths(&dir);
+        assert_eq!(log, 0, "the log is empty behind an open");
+        for commit in commits {
+            store.now().expect("read the store's time");
+            store.commit(commit).expect("commit one transaction");
+        }
+        rows.push((name, frames(&dir), file));
+        drop(store);
+    }
+    remove(&dir);
+    rows
+}
+
+#[test]
+fn a_run_of_puts_writes_at_most_a_tenth_more_pages_into_the_log_behind_ten_times_the_rows() {
+    let counts = |smalls| -> Vec<u64> { put_rows(smalls).iter().map(|row| row.1).collect() };
+    let (few, many) = (counts(1_000), counts(10_000));
+    assert_eq!(few, [81, 122, 96, 191, 168, 160, 736, 530], "behind 1,000 rows");
+    assert_eq!(many, [85, 122, 96, 191, 171, 160, 745, 540], "behind 10,000 rows");
+    let within = few.iter().zip(&many).all(|(few, many)| many * 10 <= few * 11);
+    assert!(within, "each run writes at most a tenth more pages behind ten times the rows");
+}
+
+#[test]
+#[ignore = "prints one row for each run of commits behind the count of rows in TOD_PUTS; run by name"]
+fn a_table_of_the_pages_one_put_writes() {
+    let smalls = std::env::var("TOD_PUTS").unwrap_or_else(|_| "1000".to_owned());
+    let smalls: usize = smalls.trim().parse().expect("a count of rows");
+    println!();
+    for (name, frames, file) in put_rows(smalls) {
+        let bytes = frames * FRAME;
+        println!(
+            "put rows={smalls} file={file} commits={RUN} frames={frames} log_bytes={bytes} commit={name}"
+        );
+    }
+}
