@@ -115,19 +115,8 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
 /// `listening` returns the local port when `/proc/self/net/tcp` lists `target`'s socket inode in the state
 /// LISTEN on 127.0.0.1.
 fn listening(target: &Path) -> Option<u16> {
-    let inode = target
-        .to_str()
-        .and_then(|target| target.strip_prefix("socket:["));
-    let inode = inode.and_then(|inode| inode.strip_suffix(']'))?;
-    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
-    let local = format!("{:08X}:", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
-    table.lines().skip(1).find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let port = fields.get(1)?.strip_prefix(&local)?;
-        let listens = fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode);
-        let port = u16::from_str_radix(port, 16).expect("the table's port");
-        listens.then_some(port)
-    })
+    let at = support::listening(target)?;
+    (*at.ip() == Ipv4Addr::LOCALHOST).then_some(at.port())
 }
 
 const LISTENER: &str = "a socket that listens on 127.0.0.1";

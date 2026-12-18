@@ -840,6 +840,35 @@ pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// `listening` returns the local address when `/proc/self/net/tcp` lists the socket inode of the descriptor
+/// target `target` in the state LISTEN.
+#[cfg(target_os = "linux")]
+pub fn listening(target: &Path) -> Option<std::net::SocketAddrV4> {
+    let inode = target
+        .to_str()
+        .and_then(|target| target.strip_prefix("socket:["));
+    let inode = inode.and_then(|inode| inode.strip_suffix(']'))?;
+    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(3) != Some(&"0A") || fields.get(9) != Some(&inode) {
+            return None;
+        }
+        let (host, port) = fields.get(1)?.split_once(':')?;
+        let host = u32::from_str_radix(host, 16).expect("the table's address");
+        let port = u16::from_str_radix(port, 16).expect("the table's port");
+        Some(std::net::SocketAddrV4::new(host.to_ne_bytes().into(), port))
+    })
+}
+
+/// Descriptors that share a listening socket contribute one copy of its address each.
+#[cfg(target_os = "linux")]
+pub fn listeners() -> Vec<std::net::SocketAddrV4> {
+    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let targets = table.filter_map(|entry| fs::read_link(entry.expect("an entry").path()).ok());
+    targets.filter_map(|target| listening(&target)).collect()
+}
+
 pub fn registered(records: &dyn RecordStore) -> tod_core::records::ScopeId {
     let scopes = rows(records, RecordKind::Scope);
     let mut ids = scopes.into_iter().filter_map(|row| match row {

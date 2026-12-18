@@ -170,6 +170,26 @@ fn child() {
             });
             (dir.clone(), stops)
         }
+        #[cfg(target_os = "linux")]
+        "bound" | "bound 1" | "bound 2" | "bound 3" => {
+            println!("@held {}", support::listeners().len());
+            let stepped = std::sync::atomic::AtomicBool::new(false);
+            let stops = support::stops(move |stop| match stop {
+                Stop::Written(status) => {
+                    let reason = match status {
+                        Status::Unhealthy(reason) => reason.word(),
+                        Status::Starting | Status::Healthy => "none",
+                    };
+                    let held = support::listeners().len();
+                    println!("@written {} {reason} {held}", status.word());
+                }
+                Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                    println!("@stepped {}", support::listeners().len());
+                }
+                _ => {}
+            });
+            (dir.clone(), stops)
+        }
         "up" => {
             wait = Box::new(|_| {
                 let mut rest = Vec::new();
@@ -206,6 +226,16 @@ fn child() {
     let mut host = support::host(&clock, wait, stops);
     if role == "held" {
         host.read_deadline = std::time::Duration::MAX;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(late) = role.strip_prefix("bound") {
+        let late: usize = late.trim().parse().unwrap_or(0);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        host.read_wait = Box::new(move |ended: &tod_reference_reader::Ended, _| {
+            println!("@read {}", support::listeners().len());
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            call != late && ended.within(support::DEADLINE)
+        });
     }
     let status = tod::serve::entry(words, &root, host, references, &client);
     if role == "stacks" {
@@ -2220,8 +2250,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(keys, listed);
         assert_eq!(file["v"], 1);
         assert_eq!(
-            (file["status"].as_str(), file["reason"].as_str()),
-            (Some("healthy"), None)
+            (&file["status"], &file["reason"]),
+            (&"healthy".into(), &serde_json::Value::Null),
+            "a healthy file's reason is the JSON null"
         );
         assert_eq!(
             (file["mode"].as_str(), file["region"].as_str()),
@@ -3857,7 +3888,7 @@ fn limited(case: &Case, stacks: usize, references: &tod::serve::References) -> s
     support::ran_with(limited, "stacks", "")
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(target_os = "linux")]
 fn marks(out: &str) -> Vec<String> {
     let marks = out.lines().filter_map(|line| line.split_once('@'));
     marks.map(|(_, mark)| mark.to_owned()).collect()
@@ -3981,6 +4012,12 @@ mod sv_27_the_listeners_rows {
             let case = Case::new("serve-row-key");
             let stand_in = answered(&key_pem, &chain_pem, &keys.front_pem);
             settled(&case, written_by(&case, &LINE, &stand_in), "listener");
+            let order = [support::KEY, support::CHAIN, support::ANCHOR];
+            assert_eq!(
+                stand_in.order(),
+                order,
+                "the library's refusal stands behind the three reads"
+            );
             case.finish();
         }
         let case = Case::new("serve-row-key-control");
@@ -4305,7 +4342,95 @@ mod sv_27_the_listeners_rows {
         let words = line_with("--port", &port);
         let stand_in = StandIn::serving(&support::keys());
         settled(&case, written_by(&case, &words, &stand_in), "listener");
+        let order = [support::KEY, support::CHAIN, support::ANCHOR];
+        assert_eq!(stand_in.order(), order, "the bind follows the three reads");
         drop(taken);
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn watched(case: &Case, role: &str, stand_in: &StandIn) -> (Option<i32>, Vec<String>) {
+        let mut child = support::rerun(CHILD, role, case.root(), &LINE);
+        support::give(&mut child, stand_in, &support::references());
+        let output = support::ran_with(child, role, "");
+        let out = String::from_utf8(output.stdout).expect("UTF-8");
+        (output.status.code(), marks(&out))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unbound(reads: usize, reason: &str) -> (Option<i32>, Vec<String>) {
+        let mut marks = vec!["held 0".to_owned(), "written starting none 0".to_owned()];
+        marks.extend(std::iter::repeat_n("read 0".to_owned(), reads));
+        marks.push(format!("written unhealthy {reason} 0"));
+        (Some(1), marks)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_holds_no_listening_socket_at_a_read_or_beside_a_data_that_does_not_open() {
+        let keys = support::keys();
+        let case = Case::new("serve-row-bound-sink");
+        assert_eq!(start(&case), 0, "a first start builds data");
+        let sink = case.layout().data().join(tod::serve::layout::SINK);
+        std::fs::remove_file(&sink).expect("the sink is removed");
+        std::fs::create_dir(&sink).expect("a directory at the sink's name");
+        assert_eq!(
+            watched(&case, "bound", &StandIn::serving(&keys)),
+            unbound(0, "sink"),
+            "a data that does not open"
+        );
+        case.finish();
+
+        let rows = [
+            (support::KEY, 1, "listener"),
+            (support::CHAIN, 2, "listener"),
+            (support::ANCHOR, 3, "gate"),
+        ];
+        for (unresolved, reads, reason) in rows {
+            let case = Case::new("serve-row-bound-unresolved");
+            let mut stand_in = StandIn::new();
+            let values = [
+                (support::KEY, "SecureString", &keys.key_pem),
+                (support::CHAIN, "String", &keys.chain_pem),
+                (support::ANCHOR, "String", &keys.front_pem),
+            ];
+            for (reference, kind, value) in values {
+                if reference != unresolved {
+                    stand_in.answer(reference, &support::answer(kind, value));
+                }
+            }
+            assert_eq!(
+                watched(&case, "bound", &stand_in),
+                unbound(reads, reason),
+                "{unresolved} unresolved"
+            );
+            case.finish();
+
+            let case = Case::new("serve-row-bound-late");
+            let role = format!("bound {reads}");
+            assert_eq!(
+                watched(&case, &role, &StandIn::serving(&keys)),
+                unbound(reads, reason),
+                "{unresolved} late"
+            );
+            case.finish();
+        }
+
+        let case = Case::new("serve-row-bound-control");
+        let settled = [
+            "held 0",
+            "written starting none 0",
+            "read 0",
+            "read 0",
+            "read 0",
+            "written healthy none 1",
+            "stepped 1",
+        ];
+        assert_eq!(
+            watched(&case, "bound", &StandIn::serving(&keys)),
+            (Some(0), settled.map(str::to_owned).to_vec()),
+            "the control: the listener's socket is counted from the settled write on"
+        );
         case.finish();
     }
 
