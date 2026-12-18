@@ -59,7 +59,10 @@ keeps a writer
 from starting the log again under the write, which would put new frames where old bytes are written back, and it
 keeps out a checkpoint that restarts or truncates the log, since those hold the write lock too. Under the
 directory's exclusive lock no other handle of the spool lives. Under the shared lock the opening lock `spool.lock`
-keeps another opener out while the step runs, and the passed check shows that no connection held the file; the
+keeps another opener out while the step runs, and the passed check shows that no connection held a lock on the
+file when the check read it. A handle's connection that stands idle between two calls holds none, so the check
+passes beside a producer that keeps the spool open, as the probe's row under "An emptied log whose sync failed
+beside a shared holder" shows; the
 write lock orders the step with any writer that reaches the file all the same. The lock is released ahead
 of the checkpoint, which takes it again. The sync goes through the open's sync function, so a unit case observes
 it with the log's length, as case 7 of issue 278 observes the step's other sync. The engine keeps its record locks
@@ -114,7 +117,8 @@ acknowledged and 0 of 2 cuts losing, in each of two runs.
 ## The evidence
 
 Unit cases of the crate hold the order and the write. `a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoint`
-plants a log whose frames span more than one piece, with 65,560 bytes of zeros past its last frame (one frame of
+plants a log of 1,308 frames in six pieces, more than the 1,000 frames at which a handle checkpoints its own log
+and the frames of one delivery of the largest size, with 65,560 bytes of zeros past its last frame (one frame of
 the largest page) that the engine counts as no frame, and records, through an authorizer on the kept connection and the open's sync function, the
 reading, `BEGIN`, the log's sync at its full length with the write lock held, as a second connection's
 `BEGIN IMMEDIATE` answers busy there, `ROLLBACK`, the truncating statement and the emptied log's sync, in that
@@ -146,6 +150,23 @@ The busy case's writer leg also shows that the log's modification time stays whe
 function and `empty_log` carry no doc comment: the builders' comment check refused three wordings of each, and
 this entry states what they do.
 
+The lane's probe, a session that built none of the change, planted 73 defects in `rewrite`, `empty_log` and
+`admit`, one at a time in a scratch copy, and ran the crate's cases over each. The cases as the review lane left
+them turned red on 66 of the 73, and the cases as the probe leaves them on 71, with the unplanted tree green in
+8 of 8 runs beside each pass. The probe's cases: a log cut short of its one counted frame refuses a direct call of
+`rewrite`; a reading taken beside a writer and an index header whose two copies differ answers busy with the
+frame count -1 and refuses the call with code 5 and nothing read, written or synced; the second-write case's log
+holds the 1,308 frames above; an entry that left the log's name behind the step's check refuses the open at "sync
+the spool's log" with code 2 and no file made at the name; the busy case counts the checkpoint statements of its
+refused opens, one beside a writer and two beside a reader; and
+`the_write_waits_for_a_writer_under_the_kept_connections_busy_handler` shows `BEGIN IMMEDIATE` run under the kept
+connection's busy handler, inside which the writer leaves. Two planted defects stay green. A step that ignores
+the reading's busy flag reads as the tree does on the bundled engine, where a busy reading carries the frame count
+-1 (`sqlite3.c` 71340 to 71358 and 104476), which the same line refuses; the probe's case holds that fact. A step whose
+checkpoint gives up at its first busy answer reads as the tree does in every case: the cases' kept connection
+carries a busy timeout of zero, and the checkpoint function puts its own busy handler in the connection's place,
+so no case shows that the step's checkpoint waits.
+
 The proof cases are those of `crates/tod-syncfault/tests/failed_log_sync.rs` on the branch
 `tod/tod-1/outside/explore-store-sync-faults/bet-4` at commit `74a923b5`, which run a store's workload in two
 processes under a library that models the page cache and fail one sync of the log in the first; in the spool's
@@ -172,6 +193,20 @@ crate, at commit `9bd29ed8`, holds the first-use step and the second write of co
 `PRAGMA wal_autocheckpoint = 0` at the open, as the base does; its record store and blob store also carry the
 repair of issues 291 and 292, which the spool has no ticket of.
 
+The lane's probe built the harness over this rule's head and over its base, the default branch at `ba3d7c01`,
+with the spool's crate alone exchanged between the two, on one host. At `74a923b5` of `bet-4` the spool's nine
+cases read 8 passed on the base, the proof case failed, and 9 passed on the head, in 4 of 4 runs each. At
+`205ed118` of `bet-11` (245 cases with the ignored ones, the case of 2^20 appends left out) and at `4eb7281c` of
+`bet-15` (269 cases), which holds the default branch at `ba3d7c01` and whose harness requires the cut's record at
+the planned event of each armed replay, one case differs between the base and the head: that proof case, failed
+on the base and passed on the head, in 1 run of each whole set and in 3 more runs of the spool's cases at
+`4eb7281c`. The cases that fail on both, 18 and 12, are the record store's and the blob store's. The 25 cases that
+the seat's branch marks as failing and that pass on the default branch at `205ed118` pass on the head, seven of
+them cases that drive the spool. At `d6db4fd0` of `bet-10` the four `later_appends` cases of `spool_bound_order`
+pass on the base and on the head, 1 run each. The six cases of `dropped_log_pages` at `8d55504c` of `bet-12` are
+the record store's and the blob store's and read 3 passed and 3 failed on both; that binary holds no case of the
+spool.
+
 ## Later appends behind a spool set back
 
 The window this rule closes, where the step's sync puts the log on the device ahead of the copy (limits 2 and 4
@@ -196,15 +231,29 @@ shared; the step ran because this open's check found no engine connection on the
 shared and runs no step: beside a log of 0 bytes its check takes no engine lock and passes; it reads an entry of
 0 bytes, cannot tell it from an idle log, and admits
 reads with no sync behind the truncation, so a power loss can put an older prefix of frames back, by entry 278's
-mechanism; no row has read the state on this rule's head. A producer in
+mechanism. A producer in
 another process is such a holder, so the first deployment can reach the state. This rule keeps it as a stated
-limit, limit 3 of entry 278. A barrier would stand on a producer's open, which is on the append path: either the
+limit, limit 3 of entry 278, and builds no barrier. A barrier would stand on a producer's open, which is on the append path: either the
 open whose sync failed leaves the next open a way to tell the state from an idle log, or a shared join syncs an
-empty entry it finds. The row of the sync-fault harness that makes the state and shows what the next open and a
-power loss leave behind the shared join, and the barrier's cost on the bench host's `burst_intake` and
-`oldest_pending_age`, are read by the lane's later steps; the barrier taken into this rule where it reads the same
-on both measures, or the limit kept with that reading as its ground, is the answer they settle, and until then the
-limit stands.
+empty entry it finds. No barrier was built on this rule's head and none was measured on the bench host.
+
+The lane's probe made the state on this rule's head and on its base, in five cases of its own under the
+sync-fault harness's model of the page cache (the harness of the branch
+`tod/tod-1/outside/explore-store-sync-faults/bet-15` at `4eb7281c`; the cases stand on no branch). In each case
+an open runs the step beside a log that holds bytes and the sync of the emptied log fails, so the open returns no
+handle; the next open then reads every acknowledged append and appends three times. In one case the holder is a
+producer in another process that keeps the spool open behind one append: the step ran beside it, since its idle
+connection held a lock on the directory and one on the log's index and none on the spool's file. In three cases
+the holder is a descriptor that keeps the directory's lock shared and holds no connection, behind a log whose
+every sync passed and behind a failed sync of the log that left its pages dirty or clean. In the fifth no holder
+stands, and the next open syncs the empty entry. Beside a holder the next open synced the directory alone, which
+is the state. The image that a power loss leaves was read through the spool's own open behind the refused step,
+behind the next open's reads, behind its appends and behind the producer's next append. Every image held every
+acknowledged append, 30 to 42 of them: 26 readings a run, in 5 of 5 runs on the head and 3 of 3 on the base.
+Behind the refused step the head's image held a log of 20,632 to 634,512 bytes, the log that the step wrote again
+and synced ahead of its copy, since the truncation was not durable, and the image's file held the copy of those
+frames. The rows leave unestablished what a device holds, a log that the device holds in part behind
+a sync that passed (limits 2 and 4 below), and any workload but theirs. On that reading the limit stands.
 
 ## Clean pages dropped ahead of the write's read
 
