@@ -944,6 +944,26 @@ pub fn front(name: &str) -> (String, String) {
 /// waits in its open, that open returns too.
 const NONBLOCK: i32 = 0o4000;
 
+/// `PIN` encodes Linux `O_PATH | O_NOFOLLOW` on aarch64, arm, x86_64, x86, and riscv64.
+const PIN: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o10000000 | 0o100000
+} else {
+    0o10000000 | 0o400000
+};
+
+/// `pinned` checks the FIFO type and `(device, inode)` pair `made` on the same descriptor it returns.
+fn pinned(pipe: &Path, made: (u64, u64)) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let mut open = fs::OpenOptions::new();
+    let pin = open.read(true).custom_flags(PIN).open(pipe)?;
+    let held = pin.metadata()?;
+    if held.file_type().is_fifo() && (held.dev(), held.ino()) == made {
+        Ok(pin)
+    } else {
+        Err(ErrorKind::InvalidInput.into())
+    }
+}
+
 pub const KEY: &str = "tod-tls-key";
 pub const CHAIN: &str = "tod-tls-cert";
 pub const ANCHOR: &str = "tod-front-cert";
@@ -969,8 +989,9 @@ pub fn answer(kind: &str, value: &str) -> String {
 }
 
 pub struct StandIn {
-    case: Option<Case>,
+    case: Case,
     program: PathBuf,
+    pipes: Vec<(String, (u64, u64))>,
     writers: Vec<std::process::Child>,
     feeders: Vec<std::thread::JoinHandle<()>>,
 }
@@ -984,11 +1005,10 @@ impl StandIn {
             !text.contains(['"', '$', '`', '\\']),
             "the scratch path quotes plainly: {text}"
         );
-        fs::create_dir(dir.join("pipes")).expect("the pipes' directory");
         let program = dir.join("client");
         let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
         let script = format!(
-            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipes/$name\"\n"
+            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
         );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
@@ -997,8 +1017,9 @@ impl StandIn {
         )
         .expect("the stand-in runs");
         Self {
-            case: Some(case),
+            case,
             program,
+            pipes: Vec::new(),
             writers: Vec::new(),
             feeders: Vec::new(),
         }
@@ -1014,19 +1035,21 @@ impl StandIn {
         &self.program
     }
 
+    pub fn root(&self) -> &Path {
+        self.case.root()
+    }
+
     /// `report` reads the last start of the stand-in for `reference`: its home, its working directory, the targets
     /// of its standard input and standard error, and its arguments, one a line.
     pub fn report(&self, reference: &str) -> Vec<String> {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        let report = fs::read_to_string(case.root().join(format!("report-{reference}")));
+        let report = fs::read_to_string(self.root().join(format!("report-{reference}")));
         let report = report.expect("the stand-in's report");
         report.lines().map(str::to_owned).collect()
     }
 
     /// `order` returns the references the stand-in was started for, in the order of its starts.
     pub fn order(&self) -> Vec<String> {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        match fs::read_to_string(case.root().join("order")) {
+        match fs::read_to_string(self.root().join("order")) {
             Ok(order) => order.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("the stand-in's order: {error}"),
@@ -1034,8 +1057,7 @@ impl StandIn {
     }
 
     pub fn pipe(&self, reference: &str) -> PathBuf {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        case.root().join("pipes").join(reference)
+        self.root().join(format!("pipe-{reference}"))
     }
 
     pub fn serve(&mut self, keys: &Keys) {
@@ -1044,41 +1066,49 @@ impl StandIn {
         self.answer(ANCHOR, &answer("String", &keys.front_pem));
     }
 
-    pub fn hold(&mut self, reference: &str) {
-        let made = Command::new("mkfifo").arg(self.pipe(reference)).status();
+    fn made(&mut self, reference: &str) -> (u64, u64) {
+        if let Some((_, made)) = self.pipes.iter().find(|(held, _)| held == reference) {
+            return *made;
+        }
+        assert!(
+            !reference.contains('/'),
+            "{reference} names one entry of the stand-in's directory"
+        );
+        let pipe = self.pipe(reference);
+        let made = Command::new("mkfifo").arg(&pipe).status();
         assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        let held = fs::symlink_metadata(&pipe).expect("the pipe reads");
+        let made = (held.dev(), held.ino());
+        self.pipes.push((reference.to_owned(), made));
+        made
+    }
+
+    pub fn hold(&mut self, reference: &str) {
+        self.made(reference);
     }
 
     /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
     pub fn answer(&mut self, reference: &str, text: &str) {
-        let pipe = self.pipe(reference);
-        match fs::symlink_metadata(&pipe) {
-            Ok(held) => {
-                let kind = held.file_type();
-                assert!(
-                    std::os::unix::fs::FileTypeExt::is_fifo(&kind),
-                    "the pipe's name holds a pipe"
-                );
-            }
-            Err(_) => {
-                let made = Command::new("mkfifo").arg(&pipe).status();
-                assert!(made.expect("mkfifo runs").success(), "a named pipe");
-            }
-        }
+        let written = self.write(reference, text);
+        written.expect("the pipe's name holds the pipe that the stand-in made");
+    }
+
+    pub fn write(&mut self, reference: &str, text: &str) -> std::io::Result<()> {
+        let made = self.made(reference);
+        let pin = pinned(&self.pipe(reference), made)?;
         let mut writer = Command::new("/bin/sh")
-            .args(["-c", "exec /bin/cat > \"$0\""])
-            .arg(&pipe)
+            .args(["-c", "exec /bin/cat > /proc/self/fd/1"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(pin)
             .stderr(Stdio::null())
-            .spawn()
-            .expect("the pipe's writer starts");
+            .spawn()?;
         let mut input = writer.stdin.take().expect("the writer's input");
         let text = text.as_bytes().to_vec();
         self.writers.push(writer);
         self.feeders.push(std::thread::spawn(move || {
             let _ = input.write_all(&text);
         }));
+        Ok(())
     }
 }
 
@@ -1091,24 +1121,39 @@ impl Drop for StandIn {
         for feeder in self.feeders.drain(..) {
             let _ = feeder.join();
         }
-        let pipes = self.case.as_ref().map(|case| case.root().join("pipes"));
-        for pipe in pipes
-            .and_then(|pipes| fs::read_dir(pipes).ok())
-            .into_iter()
-            .flatten()
-        {
-            let Ok(pipe) = pipe else { continue };
-            let held = pipe.file_type();
-            if !held.is_ok_and(|kind| std::os::unix::fs::FileTypeExt::is_fifo(&kind)) {
-                continue;
+        for (reference, made) in &self.pipes {
+            if let Ok(pin) = pinned(&self.pipe(reference), *made) {
+                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
+                let mut release = fs::OpenOptions::new();
+                std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
+                drop(release.open(name));
             }
-            let mut release = fs::OpenOptions::new();
-            std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
-            drop(release.open(pipe.path()));
         }
-        if let Some(case) = self.case.take() {
-            case.finish();
+        let root = self.case.root();
+        let held = fs::symlink_metadata(root);
+        let made = |held: fs::Metadata| held.is_dir() && (held.dev(), held.ino()) == self.case.made;
+        if !held.is_ok_and(made) {
+            assert!(
+                std::thread::panicking(),
+                "{} is another directory than the one the stand-in made",
+                root.display()
+            );
+            return;
         }
+        let order = fs::read_to_string(root.join("order")).unwrap_or_default();
+        let started = order.lines().filter(|reference| !reference.contains('/'));
+        let reports = started.map(|reference| format!("report-{reference}"));
+        let pipes = self.pipes.iter();
+        let pipes = pipes.map(|(reference, _)| format!("pipe-{reference}"));
+        let own = ["client".to_owned(), "order".to_owned()].into_iter();
+        for name in own.chain(reports).chain(pipes) {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let removed = fs::remove_dir(root);
+        assert!(
+            removed.is_ok() || std::thread::panicking(),
+            "the stand-in's directory holds its own entries alone: {removed:?}"
+        );
     }
 }
 

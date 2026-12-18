@@ -4967,3 +4967,110 @@ fn an_up_whose_child_writes_past_a_pipes_bound_ends_with_the_guards_failure() {
     }
     case.finish();
 }
+
+mod the_stand_in_of_the_client {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::panic::{self, AssertUnwindSafe};
+
+    use super::support::{self, StandIn};
+
+    #[test]
+    fn a_dropped_stand_in_unlinks_its_own_names_and_enters_no_directory_it_did_not_make() {
+        let keys = support::keys();
+        let stand_in = StandIn::serving(&keys);
+        let root = stand_in.root().to_path_buf();
+        let pipe = stand_in.pipe(support::KEY);
+        assert!(
+            root.join("client").is_file() && pipe.parent() == Some(root.as_path()),
+            "the script and a pipe stand directly under the stand-in's directory"
+        );
+        drop(stand_in);
+        assert!(
+            !root.exists(),
+            "the drop removes the directory with its script and its pipes"
+        );
+
+        let stand_in = StandIn::serving(&keys);
+        let root = stand_in.root().to_path_buf();
+        let foreign = root.join("foreign");
+        fs::create_dir(&foreign).expect("a directory that the stand-in did not make");
+        fs::write(foreign.join("kept"), "kept").expect("a file in it");
+        let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(stand_in)));
+        assert!(
+            dropped.is_err(),
+            "the drop names the entry that keeps the directory"
+        );
+        assert_eq!(
+            fs::read_to_string(foreign.join("kept")).expect("the file"),
+            "kept",
+            "a directory that the stand-in did not make is not entered"
+        );
+        assert!(
+            !root.join("client").exists() && !pipe.exists(),
+            "the stand-in's own names are unlinked"
+        );
+        fs::remove_file(foreign.join("kept")).expect("the file removed");
+        for dir in [foreign, root] {
+            fs::remove_dir(dir).expect("an empty directory removed");
+        }
+
+        let stand_in = StandIn::new();
+        let root = stand_in.root().to_path_buf();
+        let aside = root.with_extension("aside");
+        fs::rename(&root, &aside).expect("the directory moved aside");
+        fs::create_dir(&root).expect("another directory at the name");
+        fs::write(root.join("client"), "kept").expect("a file at a name the stand-in owns");
+        let dropped = panic::catch_unwind(AssertUnwindSafe(|| drop(stand_in)));
+        assert!(dropped.is_err(), "the drop refuses another directory");
+        assert_eq!(
+            fs::read_to_string(root.join("client")).expect("the file"),
+            "kept",
+            "a directory replaced under its name keeps its entry"
+        );
+        fs::remove_file(root.join("client")).expect("the file removed");
+        fs::remove_file(aside.join("client")).expect("the script removed");
+        for dir in [root, aside] {
+            fs::remove_dir(dir).expect("an empty directory removed");
+        }
+    }
+
+    #[test]
+    fn a_stand_ins_answer_goes_to_the_pipe_it_made_and_to_no_other_file_at_its_name() {
+        let mut stand_in = StandIn::new();
+        stand_in.hold(support::KEY);
+        let pipe = stand_in.pipe(support::KEY);
+        let aside = stand_in.root().join("aside");
+        let mut refused = |row: &str| {
+            let written = stand_in.write(support::KEY, "an answer");
+            let written = written.map_err(|error| error.kind());
+            assert_eq!(written, Err(ErrorKind::InvalidInput), "{row}");
+        };
+        fs::rename(&pipe, &aside).expect("the pipe moved aside");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("mkfifo runs").success(), "another pipe");
+        refused("another pipe at the pipe's name");
+        fs::remove_file(&pipe).expect("the other pipe removed");
+
+        fs::write(&pipe, "kept").expect("a file at the pipe's name");
+        refused("a file at the pipe's name");
+        assert_eq!(
+            fs::read_to_string(&pipe).expect("the file"),
+            "kept",
+            "the file takes no byte"
+        );
+        fs::remove_file(&pipe).expect("the file removed");
+
+        std::os::unix::fs::symlink(&aside, &pipe).expect("a link at the pipe's name");
+        refused("a link to the pipe at the pipe's name");
+        fs::remove_file(&pipe).expect("the link removed");
+
+        fs::rename(&aside, &pipe).expect("the pipe moved back");
+        stand_in.answer(support::KEY, "an answer");
+        assert_eq!(
+            fs::read_to_string(&pipe).expect("the pipe's reader"),
+            "an answer",
+            "the control: the pipe that the stand-in made takes the answer"
+        );
+    }
+}
