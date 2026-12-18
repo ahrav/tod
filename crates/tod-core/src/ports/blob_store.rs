@@ -440,6 +440,7 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
             "an earlier blob reads back whole behind the numbered blobs"
         );
     }
+    assert_eq!(get(home, &empty), Some(Vec::new()), "the empty blob stays");
     let home_bits = u128::from_be_bytes(home.scope().to_bytes());
     let later = CompartmentId::of(
         ScopeId::mint(Timestamp::from_millis(1), home_bits)

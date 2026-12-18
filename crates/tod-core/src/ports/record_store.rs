@@ -2465,7 +2465,9 @@ fn unfenced_put_ignores_the_token(store: &dyn RecordStore, mint: &mut Mint) {
         unfenced_put_replaces_a_lease(store, mint, deadline);
     }
     let task = mint.task();
-    put_new(store, &with_token(&task, 6));
+    let initial = with_token(&task, 6);
+    put_new(store, &initial);
+    holds(store, &initial, 1, "the unleased task starts at token 6");
     let lowered = with_token(&task, 1);
     let beside = Record::Subject(mint.subject());
     let transaction = put(&lowered, Expect::Version(1)).put(beside.clone(), Expect::Absent);
