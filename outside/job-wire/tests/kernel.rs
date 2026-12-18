@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use job_wire::backend::{AskKind, Fault};
-use job_wire::broken::FLAWS;
+use job_wire::broken::{FLAWS, Flaw};
 use job_wire::rig::{self, Event, Figures, Subject};
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
@@ -35,9 +35,11 @@ enum Plan {
     Elsewhere,
     OddArrival,
     DeclineHeld,
+    ResultTwice,
+    Restart,
 }
 
-const PLANS: [Plan; 13] = [
+const PLANS: [Plan; 15] = [
     Plan::Plain,
     Plan::Armed(Event::LoseSubmitAnswer),
     Plan::Armed(Event::DropSubmit),
@@ -51,6 +53,8 @@ const PLANS: [Plan; 13] = [
     Plan::Elsewhere,
     Plan::OddArrival,
     Plan::DeclineHeld,
+    Plan::ResultTwice,
+    Plan::Restart,
 ];
 
 type Notes = Arc<Mutex<Vec<String>>>;
@@ -350,7 +354,8 @@ fn peers(plan: Plan, subject: &Subject, heard: &Notes) -> InMemoryRunner {
 
 fn drive(subject: &Subject, plan: Plan) -> Seen {
     let (ports, feed, results) = world(plan);
-    let controls = &subject.controls;
+    let mut controls = Arc::clone(&subject.controls);
+    let mut restarted: Option<Subject> = None;
     let skew = match plan {
         Plan::NoFinish(skew) => skew,
         _ => 0,
@@ -358,14 +363,15 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
     let backend_time = |now: u64| now.checked_add_signed(skew).expect("a time in range");
     controls.set_clock(backend_time(START));
     let heard: Notes = Arc::default();
-    let runner = peers(plan, subject, &heard);
+    let runner = Arc::new(peers(plan, subject, &heard));
     let mut wired = ports.ports();
     wired.compute = Arc::clone(&subject.compute);
     wired.sandbox = Arc::clone(&subject.sandbox);
     let page = PageLimit::new(8).expect("a page of 8 rows");
     let limits = RunLimits::new(300, 600_000, page);
     let sources = vec![feed, results.clone()];
-    let mut worker = Worker::new(wired, Arc::new(runner), sources, limits).expect("a worker");
+    let first = Worker::new(wired, runner.clone(), sources.clone(), limits);
+    let mut worker = first.expect("a worker");
     let output: Vec<u8> = (0..OUTPUT).map(|n| b"<ok>\xff\n"[n % 6]).collect();
     let (mut now, mut streak, mut idles, mut passes) = (START, 0_usize, 0_usize, 0_usize);
     let (mut runs, mut current) = (Vec::new(), Vec::new());
@@ -397,11 +403,24 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
             continue;
         }
         idles += 1;
+        if plan == Plan::Restart && idles == 3 {
+            let again = (subject.again)();
+            let mut wired = ports.ports();
+            wired.compute = Arc::clone(&again.compute);
+            wired.sandbox = Arc::clone(&again.sandbox);
+            let second = Worker::new(wired, runner.clone(), sources.clone(), limits);
+            worker = second.expect("a worker");
+            controls = Arc::clone(&again.controls);
+            controls.set_clock(backend_time(now));
+            restarted = Some(again);
+        }
+        let holds_results = plan == Plan::Restart && restarted.is_none();
         if streak == 39 && quiet.is_none() {
             quiet = Some(controls.figures());
         }
         for (place, (job, instance)) in controls.submitted().into_iter().enumerate() {
-            if finished.contains(&job) || (place == 0 && matches!(plan, Plan::NoFinish(_))) {
+            let never = place == 0 && matches!(plan, Plan::NoFinish(_));
+            if finished.contains(&job) || never || holds_results {
                 continue;
             }
             if plan == Plan::EndInstance && !ended {
@@ -419,6 +438,9 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
                 } else {
                     arrival
                 };
+                if plan == Plan::ResultTwice {
+                    let _ = ports.intake().push(&results, arrival.clone());
+                }
                 let _ = ports.intake().push(&results, arrival);
                 finished.push(job);
             }
@@ -434,6 +456,7 @@ fn drive(subject: &Subject, plan: Plan) -> Seen {
         runs.push(current.join(" "));
     }
     drop(worker);
+    drop(restarted);
     let end = controls.figures();
     let heard = heard.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let notes = counted(&ports, RecordKind::Note);
@@ -538,8 +561,8 @@ fn the_sound_pair_and_the_in_memory_pair_leave_the_same_rows() {
     }
     assert_eq!(
         unequal,
-        [],
-        "the plans under which the two pairs leave unequal rows"
+        [Plan::Restart],
+        "the two pairs leave unequal rows under the restart alone, where the in-memory pair loses its jobs"
     );
 }
 
@@ -548,6 +571,7 @@ fn the_rows_under_each_variant() {
     let mut moved = 0;
     for plan in PLANS {
         let sound = drive(&rig::sound(), plan);
+        println!("{plan:?} sound pair: {}", row(&sound));
         for (flaw, _) in FLAWS {
             let differ = differences(&sound, &drive(&rig::broken(flaw), plan));
             if !differ.is_empty() {
@@ -560,4 +584,74 @@ fn the_rows_under_each_variant() {
     println!(
         "{moved} of {pairs} pairs of a plan and a variant leave other rows than the sound pair"
     );
+}
+
+#[test]
+fn a_lost_answer_reported_unavailable_runs_a_second_job_for_one_call() {
+    let plan = Plan::Armed(Event::LoseSubmitAnswer);
+    let sound = drive(&rig::sound(), plan);
+    let flawed = drive(&rig::broken(Flaw::LostSubmitUnavailable), plan);
+    assert_eq!(
+        sound.quiet.accepted, TASKS,
+        "the sound pair runs one job a task"
+    );
+    assert_eq!(
+        flawed.quiet.accepted,
+        TASKS + 1,
+        "the first call's job runs twice"
+    );
+    assert_eq!(
+        flawed.waits.get("Cancelled"),
+        Some(&1),
+        "its first wait is cancelled"
+    );
+    assert_eq!(
+        flawed.tasks.get("Done"),
+        Some(&TASKS),
+        "every task still ends done"
+    );
+    let handled = flawed.events.get("Handled bound tool-result");
+    assert_eq!(
+        handled,
+        Some(&(TASKS + 1)),
+        "both jobs' results are stored and handled"
+    );
+}
+
+#[test]
+fn a_result_through_another_compartment_completes_no_wait() {
+    let seen = drive(&rig::sound(), Plan::Elsewhere);
+    assert_eq!(seen.waits.get("Completed"), None, "no wait completes");
+    assert_eq!(
+        seen.waits.get("TimedOut"),
+        Some(&(8 * TASKS)),
+        "every wait times out"
+    );
+    let pending = seen.events.get("Pending unbound tool-result");
+    assert_eq!(
+        pending,
+        Some(&(8 * TASKS)),
+        "every result stands pending and unbound"
+    );
+    let refused = seen.heard.iter().filter(|line| line.contains("refused"));
+    assert_eq!(refused.count(), 0, "no run hears a refusal");
+}
+
+#[test]
+fn a_restart_over_the_kept_backend_cancels_no_call() {
+    let kept = drive(&rig::sound(), Plan::Restart);
+    assert_eq!(
+        kept.waits.get("Cancelled"),
+        None,
+        "new adapter values find every job"
+    );
+    assert_eq!(
+        kept.waits.get("Completed"),
+        Some(&TASKS),
+        "each call completes once"
+    );
+    let lost = drive(&rig::memory(), Plan::Restart);
+    let rule = "a new in-memory pair holds no job, so each parked call is cancelled and made again";
+    assert_eq!(lost.waits.get("Cancelled"), Some(&TASKS), "{rule}");
+    assert_eq!(lost.waits.get("Completed"), Some(&TASKS), "{rule}");
 }

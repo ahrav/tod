@@ -48,7 +48,12 @@ pub struct Subject {
     pub sandbox: Arc<dyn Sandbox>,
     pub controls: Arc<dyn Controls>,
     pub backend: Option<Arc<Backend>>,
+    /// `again` builds the subject a restarted host holds: new adapter values over the same backend, or a new
+    /// in-memory pair.
+    pub again: Arc<dyn Fn() -> Subject + Send + Sync>,
 }
+
+pub type Adapters = Arc<dyn Fn(Line, Line) -> (Arc<dyn Compute>, Arc<dyn Sandbox>) + Send + Sync>;
 
 pub type Make<'a> = dyn Fn() -> Subject + Sync + 'a;
 
@@ -253,37 +258,39 @@ pub fn memory() -> Subject {
         sandbox,
         controls: Arc::new(controls),
         backend: None,
+        again: Arc::new(memory),
     }
 }
 
 /// `adapters` receives the compute line first and the sandbox line second. `WireControls` retains the sandbox
 /// line.
-pub fn wired(
-    backend: Arc<Backend>,
-    adapters: impl FnOnce(Line, Line) -> (Arc<dyn Compute>, Arc<dyn Sandbox>),
-) -> Subject {
+#[must_use]
+pub fn wired(backend: Arc<Backend>, adapters: Adapters) -> Subject {
     let sandbox_line = backend.line();
     let (compute, sandbox) = adapters(backend.line(), sandbox_line.clone());
     let controls = WireControls {
         backend: Arc::clone(&backend),
         sandbox_line,
     };
+    let kept = Arc::clone(&backend);
     Subject {
         compute,
         sandbox,
         controls: Arc::new(controls),
         backend: Some(backend),
+        again: Arc::new(move || wired(Arc::clone(&kept), Arc::clone(&adapters))),
     }
 }
 
 #[must_use]
 pub fn sound_over(backend: Arc<Backend>) -> Subject {
-    wired(backend, |compute, sandbox| {
+    let adapters: Adapters = Arc::new(|compute, sandbox| {
         (
             Arc::new(WireCompute::new(compute, BOUND)),
             Arc::new(WireSandbox::new(sandbox, BOUND)),
         )
-    })
+    });
+    wired(backend, adapters)
 }
 
 #[must_use]
@@ -342,7 +349,7 @@ pub fn broken(flaw: crate::broken::Flaw) -> Subject {
     use crate::broken::{BrokenCompute, BrokenSandbox, COMPUTE_FLAWS, FLAWS};
     let place = FLAWS.iter().position(|(listed, _)| *listed == flaw);
     let of_compute = place.expect("FLAWS lists every flaw") < COMPUTE_FLAWS;
-    wired(Arc::new(Backend::start()), |compute, sandbox| {
+    let adapters: Adapters = Arc::new(move |compute, sandbox| {
         if of_compute {
             (
                 Arc::new(BrokenCompute::new(flaw, compute, BOUND)),
@@ -354,5 +361,6 @@ pub fn broken(flaw: crate::broken::Flaw) -> Subject {
                 Arc::new(BrokenSandbox::new(flaw, sandbox, BOUND)),
             )
         }
-    })
+    });
+    wired(Arc::new(Backend::start()), adapters)
 }
