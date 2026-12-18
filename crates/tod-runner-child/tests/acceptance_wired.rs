@@ -48,6 +48,10 @@ mod acceptance {
         const WIDE_ROLE: &str = "wide-";
         /// The canary role asks a tool call, a model call and the reporting tool call.
         const CANARY_ROLE: &str = "canary";
+        /// The canary exit role issues the canary role's first three requests and exits at its fourth call, after the
+        /// reply to the reporting tool call. At that call the canary role asks a fourth request once it has scanned
+        /// three reply frames with no canary hit.
+        const CANARY_EXIT_ROLE: &str = "canary-exit";
         const PAGED: &str = "child_refused_too_large_pages_its_row_keys_and_reads_a_row";
         const PAGING_ROLE: &str = "paging";
         const MIXED: &str = "child_pages_rows_of_other_states_in_key_order";
@@ -72,6 +76,12 @@ mod acceptance {
                         scanned.fetch_add(1, Ordering::SeqCst);
                     });
                     Part::Script(Box::new(CanaryPeer::new(seed, hits, frames)), hook)
+                }
+                CANARY_EXIT_ROLE => {
+                    let Part::Script(script, hook) = roles(CANARY_ROLE, seed) else {
+                        unreachable!("the canary role is scripted");
+                    };
+                    Part::Script(Box::new(ExitBehindReport { script, calls: 0 }), hook)
                 }
                 PAGING_ROLE => Part::script(PagingPeer::default()),
                 PAGING_MIXED_ROLE => Part::script(PagingPeer {
@@ -960,6 +970,22 @@ mod acceptance {
             }
         }
 
+        struct ExitBehindReport {
+            script: Box<dyn ScriptedPeer>,
+            calls: u32,
+        }
+
+        impl ScriptedPeer for ExitBehindReport {
+            fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+                self.calls += 1;
+                if self.calls > 3 {
+                    peer::Receipt::hook()(3, REPLY_MARK.as_bytes());
+                    return PeerMove::Exit;
+                }
+                self.script.next(reply)
+            }
+        }
+
         /// The host's sandbox wrapper: it keeps the command of every submit and fails the first one with an
         /// `Unavailable` error whose text holds the canary.
         struct FailFirst {
@@ -1032,6 +1058,16 @@ mod acceptance {
         fn canary_reaches_no_child() {
             peer::play(roles);
             let seed = peer::seed();
+            // The canary role's fourth request acknowledges the three scans, and the turn cap of 3 ends the run
+            // before the worker relays the fourth request.
+            let acked = "the peer acknowledges all three clean reply frames";
+            canary_leg(seed, CANARY_ROLE, 3, EndCause::TurnCap, acked);
+            let exits = "the peer exits behind its report";
+            // The canary exit role asks three requests, under the turn cap of 4, so the peer's exit ends the run.
+            canary_leg(seed, CANARY_EXIT_ROLE, 4, EndCause::PeerGone, exits);
+        }
+
+        fn canary_leg(seed: u64, role: &str, cap: u32, cause: EndCause, held: &str) {
             let canary = canary(seed);
             assert_eq!(
                 (
@@ -1068,12 +1104,16 @@ mod acceptance {
                 puts: Mutex::new(Vec::new()),
             });
             ports.blob_store = blobs.clone();
-            // The fourth request acknowledges all three scans. The turn cap stops it before relay.
             let limits = tod_kernel::RunLimits {
-                turns: 3,
+                turns: cap,
                 ..world::limits()
             };
-            let mut wired = Wired::over(world, launch(CANARY, CANARY_ROLE, seed), ports, limits);
+            let receipt = (role == CANARY_EXIT_ROLE).then(peer::Receipt::new);
+            let mut launch = launch(CANARY, role, seed);
+            if let Some(receipt) = &receipt {
+                launch = receipt.named(launch);
+            }
+            let mut wired = Wired::over(world, launch, ports, limits);
             let mut turns = Vec::new();
             let end = wired.drive(|_, did| {
                 if let PassKind::Relayed(turn) = did {
@@ -1081,11 +1121,10 @@ mod acceptance {
                 }
                 matches!(did, PassKind::Ended(_))
             });
-            assert_eq!(
-                end,
-                PassKind::Ended(EndCause::TurnCap),
-                "the peer acknowledges all three clean reply frames"
-            );
+            assert_eq!(end, PassKind::Ended(cause), "{role}: {held}");
+            if let Some(receipt) = receipt {
+                assert_eq!(receipt.read(1).expect("the peer decoded reply three"), b"r");
+            }
             assert_eq!(turns.len(), 3, "three requests were relayed: {turns:?}");
             assert_eq!(
                 turns[0].refused,
