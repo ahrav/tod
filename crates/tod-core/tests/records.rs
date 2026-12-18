@@ -159,5 +159,12 @@ mod records {
                 .collect();
             assert_eq!(body.lines().collect::<Vec<_>>(), expected, "{name}");
         }
+        let named = LATER_FIELDS.map(|(name, _)| name);
+        assert!(
+            named
+                .iter()
+                .all(|name| DAY_ONE_FIELDS.iter().any(|(day_one, _)| day_one == name)),
+            "each record with fields behind schema_version is a day-one record"
+        );
     }
 }
