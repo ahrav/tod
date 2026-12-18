@@ -36,8 +36,8 @@ pub enum Error {
     OneOfTwo,
     /// `open` requires `Durability::Full`; `NotFull` carries the durability reported by the blob store.
     NotFull(Durability),
-    /// Resolving, making, checking or syncing the root failed. `NotADirectory` names a root that is a link or
-    /// another file, and `PermissionDenied` a root that a group or other user can write.
+    /// A store directory or its path failed resolution, creation, admission, or sync.
+    /// Admission checks directory type, ownership, and write permissions.
     Root(ErrorKind),
     /// The record store's adapter returned a handle whose `fault()` names this fault.
     Quarantined(tod_store_sqlite::Fault),

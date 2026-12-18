@@ -81,6 +81,14 @@ of its sync.
 
 The landed entries keep their bytes; each sentence below reads as stated.
 
+- `40-the-package-tod-wires-the-two-stores-behind-two-features.md` assigns trust above the root to the caller.
+  The host now checks that chain and the two store directories when opening an existing pair. The caller still
+  keeps the chain stable while the handles are live.
+- `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` assigns the service root and its ancestors
+  to the caller. `Layout::make` checks the chain above `var` before creating the layout, including on health writes.
+- `60-recovery-throughput-is-measured-over-the-sqlite-store-the-bu.md` and
+  `220-a-load-s-directory-under-tmpdir-or-var-tmp.md` describe the recovery driver checking the scratch root's
+  mode. The driver also checks directory ownership and the chain above that root before creating its private run.
 - `38-two-named-limits-of-the-owner-only-modes.md` (lines 9 to 12 and 16 to 17): "a log or index that a process
   killed in the masked moment left without its owner's write bit is `Unsupported` until its mode is repaired", and,
   of both limits, "they stand for the record store". The first limit ends for the record store's index where it
