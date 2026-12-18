@@ -337,6 +337,10 @@ fn causes(root: &Path) -> Vec<String> {
             }
             Some(meta) if meta.uid() != uid => found.push(format!("{part}:owner")),
             Some(meta) if meta.mode() & 0o077 != 0 => found.push(format!("{part}:mode")),
+            Some(meta) if !dir && meta.nlink() > 1 => found.push(format!("{part}:names")),
+            Some(meta) if meta.mode() & owner_bits(dir) != owner_bits(dir) => {
+                found.push(format!("{part}:owner-bits"))
+            }
             _ => {}
         }
     }
@@ -356,10 +360,17 @@ fn causes(root: &Path) -> Vec<String> {
             Some(meta) if !meta.is_file() => found.push(format!("compartment-{nth}:kind")),
             Some(meta) if meta.uid() != uid => found.push(format!("compartment-{nth}:owner")),
             Some(meta) if meta.mode() & 0o077 != 0 => found.push(format!("compartment-{nth}:mode")),
+            Some(meta) if meta.mode() & 0o600 != 0o600 => {
+                found.push(format!("compartment-{nth}:owner-bits"))
+            }
             _ => {}
         }
     }
     found
+}
+
+const fn owner_bits(dir: bool) -> u32 {
+    if dir { 0o700 } else { 0o600 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,7 +571,7 @@ fn whole(case: &str, data: &Path, ids: &[String]) -> bool {
         && faults.iter().all(|count| *count == 0)
 }
 
-fn word(case: &str, state: &str, data: &Path) {
+fn word(case: &str, state: &str, data: &Path) -> i32 {
     let mut command = Command::new(TOD);
     command.arg("status").arg(data).stdin(Stdio::null());
     let output = command.output().expect("the built binary runs");
@@ -576,6 +587,7 @@ fn word(case: &str, state: &str, data: &Path) {
     println!(
         "word: case={case} state={state} tod-status={status} first={first:?} state_word={state_word} stderr={said:?}"
     );
+    status
 }
 
 fn on_xfs(case: &str, root: &Path) -> bool {
@@ -1246,6 +1258,165 @@ fn tod_load_concurrent_off_xfs_or_under_an_owner_mask_prints_workload_at_status_
         } else {
             println!("row: case={name} state=not-run reason=no-other-file-system");
         }
+    }
+    case.finish();
+}
+
+/// `OWNER_CELL` changes the owner of its first argument inside a user namespace that maps two users: 0 is the
+/// run's user and 1 is the first user of the run's user's range in `/etc/subuid`.
+const OWNER_CELL: &str = r#"set -eu
+base=$(awk -F: -v user="$(id -un)" '$1 == user { print $2; exit }' /etc/subuid)
+gbase=$(awk -F: -v user="$(id -un)" '$1 == user { print $2; exit }' /etc/subgid)
+[ -n "$base" ] && [ -n "$gbase" ]
+unshare --user sh -c 'n=0
+while [ "$(id -u):$(id -g)" != 0:0 ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+chown "$2:$2" "$1"' sh "$1" "$2" &
+cell=$!
+n=0
+until newuidmap "$cell" 0 "$(id -u)" 1 1 "$base" 1 2>/dev/null; do
+    n=$((n + 1)); [ "$n" -lt 100 ] || exit 1; sleep 0.05
+done
+newgidmap "$cell" 0 "$(id -g)" 1 1 "$gbase" 1
+wait "$cell"
+"#;
+
+fn give(root: &Path, path: &str, to: &str) -> bool {
+    println!("cell: chown {to}:{to} {path}");
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg(OWNER_CELL).arg("sh").arg(path).arg(to);
+    let shell = shell.current_dir(root).stdin(Stdio::null());
+    shell.status().is_ok_and(|status| status.success())
+}
+
+const STORE: &str = "var/tod/data/records/store.db";
+const SPOOL_MAIN: &str = "var/tod/data/spool/spool.db";
+const SINK_FILE: &str = "var/tod/data/sink.jsonl";
+
+#[test]
+fn a_store_file_with_a_second_name_or_without_an_owner_bit_is_refused_and_tod_status_reads_the_record_store()
+ {
+    let name = "store-files";
+    let case = Case::new("refusals-store-files");
+    let root = case.root().to_path_buf();
+    let data = root.join("var/tod/data");
+    if on_xfs(name, &root) {
+        let mut ids = Vec::new();
+        worked(name, "first", &root, &mut ids, 3);
+        let files = compartment_files(&data.join("blobs"));
+        assert_eq!(files.len(), 1, "{files:?}: one compartment file");
+        let blob = format!("var/tod/data/blobs/{}", files[0]);
+        let chmod =
+            |mode: &str, at: &str| (format!("chmod {mode} {at}"), format!("chmod 600 {at}"));
+        let link = |at: &str, to: &str| (format!("ln {at} {to}"), format!("unlink {to}"));
+        for (state, (make, undo), reason, read, said, whole_data) in [
+            (
+                "a-second-name-beside-store.db",
+                link(STORE, &format!("{STORE}.bak")),
+                "stores",
+                format!("{STORE}:names"),
+                1,
+                true,
+            ),
+            (
+                "a-second-name-of-store.db-outside-var",
+                link(STORE, "store.db.second"),
+                "stores",
+                format!("{STORE}:names"),
+                1,
+                true,
+            ),
+            (
+                "store.db-0400",
+                chmod("400", STORE),
+                "stores",
+                format!("{STORE}:owner-bits"),
+                1,
+                true,
+            ),
+            (
+                "store.db-0200",
+                chmod("200", STORE),
+                "stores",
+                format!("{STORE}:owner-bits"),
+                1,
+                true,
+            ),
+            (
+                "a-second-name-beside-spool.db",
+                link(SPOOL_MAIN, &format!("{SPOOL_MAIN}.bak")),
+                "spool",
+                format!("{SPOOL_MAIN}:names"),
+                0,
+                true,
+            ),
+            (
+                "spool.db-0400",
+                chmod("400", SPOOL_MAIN),
+                "spool",
+                format!("{SPOOL_MAIN}:owner-bits"),
+                0,
+                true,
+            ),
+            (
+                "sink.jsonl-0400",
+                chmod("400", SINK_FILE),
+                "sink",
+                format!("{SINK_FILE}:owner-bits"),
+                0,
+                false,
+            ),
+            (
+                "the-compartment-file-0400",
+                chmod("400", &blob),
+                "stores",
+                "compartment-0:owner-bits".to_owned(),
+                0,
+                false,
+            ),
+        ] {
+            act(&root, &make);
+            let answer = refused_with(name, state, &root, USUAL, reason, &read);
+            if whole_data {
+                data_stands(name, state, &answer);
+            } else {
+                files_stand(name, state, &answer);
+            }
+            assert_eq!(word(name, state, &data), said, "{state}: tod status");
+            act(&root, &undo);
+        }
+        let (make, undo) = link(&blob, &format!("{blob}.bak"));
+        act(&root, &make);
+        worked(
+            name,
+            "a-second-name-beside-the-compartment-file",
+            &root,
+            &mut ids,
+            1,
+        );
+        act(&root, &undo);
+        for (file, part, reason, said) in [
+            (STORE, STORE, "stores", 1),
+            (blob.as_str(), "compartment-0", "stores", 0),
+            (SPOOL_MAIN, SPOOL_MAIN, "spool", 0),
+            (SINK_FILE, SINK_FILE, "sink", 0),
+        ] {
+            if !give(&root, file, "1") {
+                println!(
+                    "row: case={name} state=another-user-not-run reason=no-user-namespace-with-a-second-user"
+                );
+                break;
+            }
+            let state = format!(
+                "another-user-owns-{}",
+                part.rsplit('/').next().unwrap_or(part)
+            );
+            let answer = refused_with(name, &state, &root, USUAL, reason, &format!("{part}:owner"));
+            data_stands(name, &state, &answer);
+            assert_eq!(word(name, &state, &data), said, "{state}: tod status");
+            assert!(give(&root, file, "0"), "{state}: the owner is put back");
+        }
+        worked(name, "as-made", &root, &mut ids, 1);
+        assert!(whole(name, &data, &ids));
     }
     case.finish();
 }
