@@ -151,10 +151,11 @@ impl World {
             rows.extend(records.scan(kind)?);
         }
         let source = setup::source();
+        let last = self.opened.spool.last(&source)?;
         let ordinal = |at: Position| match at.get().checked_sub(self.base.get()) {
-            Some(n) => usize::try_from(n).map_err(|_| Missed),
+            Some(n) if at <= last => usize::try_from(n).map_err(|_| Missed),
             None if at == Position::START => Ok(0),
-            None => Err(Missed),
+            _ => Err(Missed),
         };
         let stored = ordinal(self.cursor()?.position)?;
         let acked = ordinal(self.opened.spool.acked(&source)?)?;
@@ -611,21 +612,38 @@ mod tests {
         assert_eq!(clauses(&judge), ["I1.b"], "acknowledged ahead of stored");
         let log = &judge.last().unwrap().sources()[&source];
         assert_eq!((log.stored, log.acked), (0, 1));
-        let row = world.opened.records.get(&Key::SourceCursor(source.clone()));
-        let row = row.unwrap().unwrap();
-        let version = row.version();
-        let Record::SourceCursor(mut cursor) = row.into_record() else {
-            panic!("a cursor");
+        assert!(world.remove(), "the run's names are removed");
+        finish(&case);
+    }
+
+    #[test]
+    fn a_stored_cursor_one_past_the_spools_last_position_fails_the_snapshot() {
+        let case = case("drill-overrun");
+        let mut world = World::build(case.path(), Drill::StopIntake, 2).expect("a world");
+        let source = setup::source();
+        let base = world.opened.spool.acked(&source).unwrap().get();
+        let stored = |world: &World| world.snapshot().map(|read| read.sources()[&source].stored);
+        let put = |world: &World, position: u64| {
+            let row = world.opened.records.get(&Key::SourceCursor(source.clone()));
+            let row = row.unwrap().unwrap();
+            let version = row.version();
+            let Record::SourceCursor(mut cursor) = row.into_record() else {
+                panic!("a cursor");
+            };
+            cursor.position = Position::new(position).unwrap();
+            let put = Record::SourceCursor(cursor);
+            let commit = Transaction::new().put(put, Expect::Version(version));
+            world.opened.records.commit(commit).expect("a commit");
         };
-        cursor.position = Position::new(base.get() + 2).unwrap();
-        let put = Record::SourceCursor(cursor);
-        let commit = Transaction::new().put(put, Expect::Version(version));
-        world.opened.records.commit(commit).expect("a commit");
-        let mut judge = Judge::default();
-        world.observe(&mut judge).expect("a snapshot");
-        let log = &judge.last().unwrap().sources()[&source];
-        assert_eq!((log.stored, log.acked), (2, 1), "a cursor past the tail");
-        assert!(clauses(&judge).contains(&"I1.a"), "{:?}", clauses(&judge));
+        assert_eq!(stored(&world), Ok(0), "the cursor at its start");
+        put(&world, base);
+        assert_eq!(stored(&world), Ok(0), "an empty spool ends at its base");
+        put(&world, base + 1);
+        assert_eq!(stored(&world), Err(Missed), "one past an empty spool");
+        world.append(&arrival("k").unwrap()).unwrap();
+        assert_eq!(stored(&world), Ok(1), "the cursor at the last position");
+        put(&world, base + 2);
+        assert_eq!(stored(&world), Err(Missed), "one past the last position");
         assert!(world.remove(), "the run's names are removed");
         finish(&case);
     }

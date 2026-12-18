@@ -49,6 +49,17 @@ From `221-a-drill-s-directory-and-its-world.md`:
   path that names another file means the holder's write and the parent's reading are of two files. The cases
   `a_sink_whose_path_names_another_file_fails_the_snapshot` and
   `a_sink_longer_than_the_hooks_bound_fails_the_snapshot` hold both.
+- "so a position past the last append keeps its own count and `Position::START` reads 0, while a position
+  below the base fails the snapshot". In its place: `Position::START` reads 0, and a stored cursor or an
+  acknowledged position below the base or past the spool's last position for the source (`IntakeSpool::last`,
+  the base for a spool with no append, which reads 0) fails the snapshot. The drill moves the cursor through its
+  own take-in alone, and the end condition `end_intake` reads a cursor at or past the pushes as full cover, so a
+  cursor past the spool's end is a world whose record store and spool disagree, and the judge receives no state
+  of it; the clause of `i1_a` for a stored count above the pushes then has no such state to read in a drill. The
+  case `a_stored_cursor_one_past_the_spools_last_position_fails_the_snapshot` reads 0 for a cursor at an empty
+  spool's base, a failed snapshot one past it, the count 1 at the last position after one append and a failed
+  snapshot one past that; `each_snapshot_goes_to_check_state_with_the_spools_ordinals` keeps the acknowledgement
+  ahead of the stored cursor, which reads `I1.b`, and ends there.
 - "A drill whose verdict is `pass` drops its handles, removes the run directory's files and directories by name
   with `load::removed`". In its place: a drill whose verdict is `pass` drops its handles, removes the marker file
   `drill` by name where it stands, and then removes the run directory's files and directories by name with
