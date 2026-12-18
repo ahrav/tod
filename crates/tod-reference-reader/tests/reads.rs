@@ -842,8 +842,21 @@ fn a_home_that_holds_an_alias_a_model_or_a_link_starts_no_child() {
         mode(&home.join(dir), 0o700);
     }
     mode(&home.join(".aws"), 0o000);
-    fault(reader.read("tls-key", Kind::Sealed), Fault::Home);
-    assert!(!marker.exists(), "no child started where a lookup fails");
+    let process = if fs::symlink_metadata(home.join(".aws/cli")).is_ok() {
+        "this process looks names up past the mode bits, and the case needs a process that the mode bits bind"
+    } else {
+        "the mode bits bind this process"
+    };
+    let refused = reader.read("tls-key", Kind::Sealed).err();
+    assert_eq!(
+        refused,
+        Some(Fault::Home),
+        "a lookup that fails below mode 000: {process}"
+    );
+    assert!(
+        !marker.exists(),
+        "no child started where a lookup fails: {process}"
+    );
     match fs::symlink_metadata(home.join(".aws/cli")) {
         Err(denied) => {
             assert_eq!(

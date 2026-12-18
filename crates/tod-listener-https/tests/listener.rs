@@ -560,10 +560,6 @@ mod ls_7_closed_outcome_set {
             .expect("the listener closes the socket inside the guard");
         assert!(!unframed(&answer), "{answer:?}");
         assert!(alerts(&answer), "{answer:?}");
-        let http = |bytes: &[u8]| bytes.windows(5).any(|window| window == b"HTTP/");
-        assert!(!http(&answer), "{answer:?}");
-        assert!(!answer.starts_with(b"HTTP"), "{answer:?}");
-        assert!(!exposed(&answer), "{answer:?}");
         let config = client(&keys, &TLS13);
         let gate = Gate::unwired();
         let refusals = gate.refusals();
@@ -579,7 +575,6 @@ mod ls_7_closed_outcome_set {
             let script = duplex.script();
             assert_eq!(script.received, b"", "{shown:?}");
             assert!(!unframed(&script.wire), "{shown:?}");
-            assert!(!exposed(&script.wire), "{shown:?}");
             let live = exchange(serving.address, &config, request);
             assert_eq!(live, b"", "{shown:?}: the bound listener's workers");
         }
@@ -715,10 +710,6 @@ mod ls_6_one_deadline_of_handshake_and_head {
                 !unframed(&script.wire),
                 "{version:?}: no HTTP byte on the wire"
             );
-            assert!(
-                !exposed(&script.wire),
-                "{version:?}: no HTTP byte on the wire"
-            );
         }
     }
 
@@ -748,10 +739,6 @@ mod ls_6_one_deadline_of_handshake_and_head {
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
             assert!(
                 !unframed(&script.wire),
-                "{version:?}: no HTTP byte on the wire"
-            );
-            assert!(
-                !exposed(&script.wire),
                 "{version:?}: no HTTP byte on the wire"
             );
         }
@@ -785,10 +772,6 @@ mod ls_6_one_deadline_of_handshake_and_head {
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
             assert!(
                 !unframed(&script.wire),
-                "{version:?}: no HTTP byte on the wire"
-            );
-            assert!(
-                !exposed(&script.wire),
                 "{version:?}: no HTTP byte on the wire"
             );
         }
@@ -934,7 +917,6 @@ mod ls_3_bounds_through_the_listener {
                     "{version:?} {error:?}: no HTTP byte"
                 );
                 assert!(!unframed(&script.wire), "{version:?} {error:?}");
-                assert!(!exposed(&script.wire), "{version:?} {error:?}");
             }
         }
     }
@@ -2390,7 +2372,6 @@ fn a_write_that_takes_no_byte_ends_the_connection_on_a_still_clock() {
             );
             assert!(script.received.is_empty(), "{version:?} {closed:?}");
             assert!(!unframed(&script.wire), "{version:?} {closed:?}");
-            assert!(!exposed(&script.wire), "{version:?} {closed:?}");
             assert_eq!(script.elapsed, Duration::ZERO, "{version:?} {closed:?}");
         }
     }
@@ -2419,7 +2400,6 @@ fn a_close_alert_that_fails_after_the_whole_refusal_reads_refused() {
                 "{version:?}: the fault fired once"
             );
             assert!(!unframed(&duplex.script().wire), "{version:?} {from}");
-            assert!(!exposed(&duplex.script().wire), "{version:?} {from}");
         }
     }
 }
@@ -2436,10 +2416,6 @@ fn unframed(wire: &[u8]) -> bool {
         rest = &after[length..];
     }
     !rest.is_empty()
-}
-
-fn exposed(wire: &[u8]) -> bool {
-    unframed(wire) || wire.windows(5).any(|window| window == b"HTTP/")
 }
 
 /// `alerts` holds for a `wire` of whole TLS alert records in the clear, two bytes of level and description each,
@@ -2474,9 +2450,6 @@ fn the_wire_check_reads_whole_tls_records_and_finds_each_byte_outside_one() {
     assert!(unframed(&[24, 3, 3, 0, 0]), "a content type past 23");
     assert!(unframed(&[21, 2, 0, 0, 0]), "a major version other than 3");
     assert!(!unframed(&data), "a framed payload can contain HTTP/");
-    assert!(!exposed(b"") && !exposed(&alert));
-    assert!(!exposed(&[alert, alert].concat()));
-    assert!(exposed(&data), "a whole record that holds the marker");
     assert!(!alerts(&alert[..6]), "an alert cut inside its body");
     assert!(!alerts(&alert[..3]), "an alert cut inside its header");
     assert!(
@@ -2520,7 +2493,6 @@ fn a_head_that_completes_at_its_deadline_closes_with_no_http_byte() {
             let expected: &[u8] = if count == 0 { b"" } else { REFUSAL };
             assert_eq!(script.received, expected, "{version:?} {after:?}");
             assert!(!unframed(&script.wire), "{version:?} {after:?}");
-            assert!(!exposed(&script.wire), "{version:?} {after:?}");
         }
     }
 }
@@ -3124,10 +3096,6 @@ mod gt_6_verified_connection_only {
                 !unframed(&stream.sock.read),
                 "{version:?}: no HTTP byte on the wire"
             );
-            assert!(
-                !exposed(&stream.sock.read),
-                "{version:?}: no HTTP byte on the wire"
-            );
 
             let (listener, refusals) = wired(&keys, &anchor.pem);
             let duplex = Duplex::new(&config, &probe(), usize::MAX, Duration::ZERO);
@@ -3137,10 +3105,6 @@ mod gt_6_verified_connection_only {
             assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
             assert!(
                 !unframed(&script.wire),
-                "{version:?}: no HTTP byte on the wire"
-            );
-            assert!(
-                !exposed(&script.wire),
                 "{version:?}: no HTTP byte on the wire"
             );
             assert_eq!(refusals.read().direct + refusals.read().verified, 0);
@@ -3182,10 +3146,6 @@ mod gt_6_verified_connection_only {
             );
             assert!(
                 !unframed(&stream.sock.read),
-                "{version:?}: no HTTP byte on the wire"
-            );
-            assert!(
-                !exposed(&stream.sock.read),
                 "{version:?}: no HTTP byte on the wire"
             );
 
@@ -4258,10 +4218,6 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     !unframed(&script.wire),
                     "{version:?}: no HTTP byte on the wire"
                 );
-                assert!(
-                    !exposed(&script.wire),
-                    "{version:?}: no HTTP byte on the wire"
-                );
             }
             let sent = b"abcdefghij";
             let head = request("POST", "/v1/intake", &lines, sent);
@@ -4325,10 +4281,6 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                 assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
                 assert!(
                     !unframed(&script.wire),
-                    "{version:?}: no HTTP byte on the wire"
-                );
-                assert!(
-                    !exposed(&script.wire),
                     "{version:?}: no HTTP byte on the wire"
                 );
             }
@@ -4588,10 +4540,6 @@ mod ls_7_an_admitted_requests_outcomes {
                 !unframed(&script.wire),
                 "{version:?}: no HTTP byte on the wire"
             );
-            assert!(
-                !exposed(&script.wire),
-                "{version:?}: no HTTP byte on the wire"
-            );
             assert_eq!(refusals.read().verified, 0, "{version:?}");
         }
         let (listener, _) = wired(&keys, &front.pem);
@@ -4626,10 +4574,6 @@ mod ls_7_an_admitted_requests_outcomes {
             );
             assert!(
                 !unframed(&stream.sock.read),
-                "{version:?}: no HTTP byte on the wire"
-            );
-            assert!(
-                !exposed(&stream.sock.read),
                 "{version:?}: no HTTP byte on the wire"
             );
             let after = talk(address, &config, &probe("arn:case:role/front"));

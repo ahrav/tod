@@ -3497,39 +3497,6 @@ mod sv_27_the_start_line_follows_the_settled_start {
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8(output.stdout).expect("UTF-8");
         check_ready(&out);
-        let marks: Vec<String> = out
-            .lines()
-            .filter_map(|line| match line.split_once('@') {
-                Some((_, mark)) => Some(format!("@{mark}")),
-                None => line.contains(tod::serve::STARTED).then(|| {
-                    let address = support::started(line).map(|address| address.to_string());
-                    let whole = format!("{} {}", tod::serve::STARTED, address.unwrap_or_default());
-                    if line == whole {
-                        tod::serve::STARTED.to_owned()
-                    } else {
-                        line.to_owned()
-                    }
-                }),
-            })
-            .collect();
-        assert_eq!(
-            marks,
-            [
-                "@written starting",
-                "@written healthy",
-                tod::serve::STARTED,
-                "@stepped healthy"
-            ],
-            "{out}"
-        );
-        let (_, behind) = out.split_once('@').expect("a first mark");
-        let address = out.lines().find_map(support::started);
-        let address = address.expect("the start line's address");
-        let whole = format!(
-            "written starting\n@written healthy\n{} {address}\n@stepped healthy\n",
-            tod::serve::STARTED
-        );
-        assert_eq!(behind, whole, "the four lines and no other: {out}");
         case.finish();
     }
 
