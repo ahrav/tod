@@ -47,6 +47,8 @@ pub const TIMED_OUT: i32 = 3;
 const PRODUCE_ONCE: &str = "TOD_WHOLE_PRODUCE_ONCE";
 const PRODUCED: &str = "produced.log";
 const TIDY_ANY: &str = "TOD_WHOLE_TIDY_ANY";
+/// With `free`, the serve host locks a side directory and leaves the stores' directory to the commands.
+const LEASE: &str = "TOD_WHOLE_LEASE";
 
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|text| text.parse().ok())
@@ -385,11 +387,30 @@ pub fn run(root: &Path) -> i32 {
         let watch = watch.expect("the watcher's spool handle opens");
         let tally = &sites.tally;
         let status = if crate::serve::chosen() {
+            let free = std::env::var(LEASE).is_ok_and(|kind| kind == "free");
+            let held = if free {
+                root.join("lease")
+            } else {
+                root.join(crate::STORES)
+            };
+            let _ = std::fs::create_dir_all(&held);
+            let waited = Instant::now();
+            let lease = loop {
+                match tod::stores::lock(&held) {
+                    Ok(lease) => break lease,
+                    Err(refusal) if waited.elapsed() > Duration::from_secs(5) => {
+                        eprintln!("host: the lease refused: {refusal:?}");
+                        std::process::exit(OPEN_RUNNER);
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
             let opened = tod::serve::setup::Opened {
                 records: store.clone(),
                 blobs: blobs.clone(),
                 spool: spool.clone(),
                 sink: file.clone(),
+                lease,
             };
             let (ports, runner) = (ports.clone(), Arc::clone(&runner));
             let records = Arc::clone(&records);
