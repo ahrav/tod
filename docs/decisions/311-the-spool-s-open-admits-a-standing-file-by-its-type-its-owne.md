@@ -182,7 +182,10 @@ binding of the system call, which needs `unsafe` code or a dependency, where the
    spool's refusal of a log that holds bytes without an owner's bit holds for every opener.
 
 **The cases.** Twelve unit cases stand in `crates/tod-intake-spool/src/tests/admission.rs`. The case of another owner
-starts its own test binary again through `unshare --user --map-root-user --mount`: the command that `unshare`
+starts its own test binary once as a driver, which runs that case alone and makes every further launch, so that
+no other case of the test process meets a launch that copies its descriptors, and their locks, into a child for
+the span of the child's start. The driver starts the test binary again through
+`unshare --user --map-root-user --mount`: the command that `unshare`
 starts in the new namespaces binds `/etc/passwd`
 over a `spool.db` and over a log that holds bytes, `/proc/version`, which holds 0 bytes by its metadata, over
 an empty log, and `/sys/devices/system/cpu/online`, which holds bytes by its metadata and lacks its owner's write

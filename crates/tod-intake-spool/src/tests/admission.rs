@@ -986,6 +986,9 @@ const OTHER_OWNER_CASE: &str =
 const OTHER_OWNER_CHILD: &str = "TOD_SPOOL_OTHER_OWNER_CHILD";
 const OTHER_OWNER_PARENT: &str = "TOD_SPOOL_OTHER_OWNER_PARENT";
 const OTHER_OWNER_PARENT_USER: &str = "TOD_SPOOL_OTHER_OWNER_PARENT_USER";
+const OTHER_OWNER_DRIVER: &str = "TOD_SPOOL_OTHER_OWNER_DRIVER";
+const BOUND: &str = "other-owner: the namespace's child ran";
+const UNBOUND: &str = "other-owner: the host binds no file of another owner";
 const OTHER_OWNER_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_owner: the host gives the \
      process no user namespace with a mount over a file of another owner";
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
@@ -1134,10 +1137,73 @@ fn bound_and_refused(case: &Path) {
     drop(handle);
 }
 
+fn launched(
+    case: &Path,
+    mut command: std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    command
+        .args([
+            OTHER_OWNER_CASE,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OTHER_OWNER_CHILD, case)
+        .env_remove(OTHER_OWNER_DRIVER)
+        .env_remove(OTHER_OWNER_PARENT)
+        .env_remove(OTHER_OWNER_PARENT_USER)
+        .stdin(std::process::Stdio::null());
+    for (kind, variable) in HANDED {
+        if let Some(parent) = namespace(kind) {
+            command.env(variable, parent);
+        }
+    }
+    command.output()
+}
+
+fn driven(named: &std::ffi::OsStr) {
+    let root = fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"))
+        .expect("resolve the scratch root");
+    let case = fs::canonicalize(named)
+        .ok()
+        .filter(|case| *case != root && case.starts_with(&root))
+        .unwrap_or_else(|| panic!("refused drive: the case directory {named:?} beneath {root:?}"));
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let refused = launched(&case, std::process::Command::new(&binary))
+        .expect("run the child in this mount namespace");
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
+        "a child in the parent's own mount namespace refuses its handoff"
+    );
+    if !host_binds(&case) {
+        println!("{UNBOUND}");
+        return;
+    }
+    let mut command = std::process::Command::new("unshare");
+    command.args(NAMESPACE).args(["sh", "-c", BIND, "sh"]);
+    for (target, source, _) in targets(&case) {
+        command.arg(source).arg(target);
+    }
+    command.arg(&binary);
+    let run = launched(&case, command).expect("run the child in a namespace");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && out.contains("test result: ok. 1 passed"),
+        "the case in the namespace: {out}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    println!("{BOUND}");
+}
+
 #[test]
 fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
     if let Some(named) = std::env::var_os(OTHER_OWNER_CHILD) {
         bound_and_refused(&handed(&named));
+        return;
+    }
+    if let Some(named) = std::env::var_os(OTHER_OWNER_DRIVER) {
+        driven(&named);
         return;
     }
     let mut case = case("other-owner");
@@ -1148,26 +1214,6 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
         mode(&log, 0o600);
     }
     let before = dirs.each_ref().map(|dir| found(dir));
-    let binary = std::env::current_exe().expect("the test binary's path");
-    let launch = |mut command: std::process::Command| {
-        command
-            .args([
-                OTHER_OWNER_CASE,
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(OTHER_OWNER_CHILD, case.path())
-            .env_remove(OTHER_OWNER_PARENT)
-            .env_remove(OTHER_OWNER_PARENT_USER)
-            .stdin(std::process::Stdio::null());
-        for (kind, variable) in HANDED {
-            if let Some(parent) = namespace(kind) {
-                command.env(variable, parent);
-            }
-        }
-        command.output()
-    };
     let (one, two) = (Some(OsString::from("one")), Some(OsString::from("two")));
     let own = [one.clone(), one.clone()];
     let others = [two.clone(), two.clone()];
@@ -1197,38 +1243,36 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
     ] {
         assert!(!apart(&own, &parent, map), "{row}: the handoff is refused");
     }
-    let refused =
-        launch(std::process::Command::new(&binary)).expect("run the child in this mount namespace");
+    let binary = std::env::current_exe().expect("the test binary's path");
+    let driver = std::process::Command::new(&binary)
+        .args([
+            OTHER_OWNER_CASE,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OTHER_OWNER_DRIVER, case.path())
+        .env_remove(OTHER_OWNER_CHILD)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run the driver");
+    let out = String::from_utf8_lossy(&driver.stdout);
     assert!(
-        !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
-        "a child in the parent's own mount namespace refuses its handoff"
+        driver.status.success() && out.contains("test result: ok. 1 passed"),
+        "the driver: {out}\n{}",
+        String::from_utf8_lossy(&driver.stderr)
+    );
+    let arms = [BOUND, UNBOUND].map(|arm| out.matches(arm).count());
+    assert!(
+        arms == [1, 0] || arms == [0, 1],
+        "the driver names one arm once: {out}"
     );
     assert_eq!(
         dirs.each_ref().map(|dir| found(dir)),
         before,
-        "a refused handoff changes nothing"
+        "every listing as found around the driver and its children"
     );
-    if host_binds(case.path()) {
-        let mut command = std::process::Command::new("unshare");
-        command.args(NAMESPACE).args(["sh", "-c", BIND, "sh"]);
-        for (target, source, _) in targets(case.path()) {
-            command.arg(source).arg(target);
-        }
-        command.arg(&binary);
-        let run = launch(command).expect("run the child in a namespace");
-        let out = String::from_utf8_lossy(&run.stdout);
-        assert!(
-            run.status.success() && out.contains("test result: ok. 1 passed"),
-            "the case in the namespace: {out}\n{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert_eq!(
-            dirs.each_ref().map(|dir| found(dir)),
-            before,
-            "every listing as found around the child"
-        );
-    } else {
+    if arms == [0, 1] {
         let keys = std::env::var("TOD_P2_WAIVED_ARMS").unwrap_or_default();
         let waived = keys.split(',').any(|key| key.trim() == "other-owner");
         assert!(
