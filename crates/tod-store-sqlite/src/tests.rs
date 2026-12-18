@@ -6600,6 +6600,14 @@ mod directory_sync {
                 (read(&main), read(&path)) == bytes,
                 "both files keep their bytes"
             );
+            fs::remove_file(outside.join(format!("{FILE_NAME}-wal")))
+                .expect("remove the log's second name");
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(|store| holds(&store, 1)), opens),
+                (Ok(true), 1),
+                "with one name the store opens beside its empty masked log and reads its record"
+            );
             remove(&outside);
             remove(&dir);
         }
