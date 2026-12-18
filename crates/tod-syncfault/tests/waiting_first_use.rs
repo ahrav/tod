@@ -77,10 +77,28 @@ fn lines(dir: &Path) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
-fn started(mut command: Command, what: &str) -> Child {
-    command
+/// `Reaped` kills its process when a failed assertion unwinds the case, so a process stopped at the gate
+/// cannot take the release of a later run in the same directory.
+struct Reaped(Child);
+
+impl Reaped {
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.wait()
+    }
+}
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn started(mut command: Command, what: &str) -> Reaped {
+    let child = command
         .spawn()
-        .unwrap_or_else(|error| panic!("{what}: {error}"))
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    Reaped(child)
 }
 
 fn every_put_is_read(name: &str, store: &str, commit: Commit) {
