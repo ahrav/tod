@@ -27,7 +27,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
 
 use super::support::{self, Case, START, StoreClock};
-use super::{TERM, made, numbers, restarted, spool_dir, unavailable};
+use super::{TERM, health_line, made, numbers, restarted, spool_dir, unavailable};
 
 /// `chain` filters `HELPERS`, so each chain names the kernel's verbs and their callers.
 const HELPERS: [&str; 17] = [
@@ -475,6 +475,20 @@ fn run_of(
     }
     send_all(&case, "a", count, subjects as u128, len);
     clock.advance(TERM);
+    if let Some(dir) = std::env::var_os("TOD_TAKEN_READS_FILL") {
+        let filler = std::path::Path::new(&dir).join("fill");
+        let mut file = std::fs::File::create(&filler).expect("the filler opens");
+        while std::io::Write::write_all(&mut file, &[0; 4096]).is_ok() {}
+        let stalled = restarted(case.root(), &clock, &keys, 1);
+        let health = health_line(&case.layout());
+        let left = ends(&case, &clock);
+        let pending = left.iter().filter(|line| line.contains(" Pending "));
+        let pending = pending.count();
+        println!("filled\t{stalled:?}\thealth {health}\t{pending} pending of {count}");
+        drop(file);
+        std::fs::remove_file(filler).expect("the filler is removed");
+        clock.advance(TERM);
+    }
     let served = served(&case, &clock, keys.tls(), made(&clock), traced);
     let ends = ends(&case, &clock);
     case.finish();
@@ -484,7 +498,8 @@ fn run_of(
 #[test]
 #[ignore = "rows for a table: TOD_TAKEN_READS holds the count of arrivals, the count of subjects an arrival, \
             the payload's length, and 1 where each call's chain of kernel functions is read from a backtrace; \
-            two further numbers give a count of arrivals and their subjects that an earlier start ends"]
+            two further numbers give a count of arrivals and their subjects that an earlier start ends; \
+            TOD_TAKEN_READS_FILL names a directory that the case fills for one start ahead of the counted one"]
 fn a_table_of_what_the_loop_reads_through_the_record_store() {
     let spec = std::env::var("TOD_TAKEN_READS").expect("TOD_TAKEN_READS is set");
     let (spec, earlier) = match spec.match_indices(' ').nth(3) {
