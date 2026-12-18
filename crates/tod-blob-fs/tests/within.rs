@@ -66,6 +66,19 @@ mod within {
         (dir, root)
     }
 
+    /// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+    /// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at
+    /// that page size.
+    fn repaged(path: &Path, page: usize) {
+        let plain = Connection::open(path).expect("open the closed file");
+        plain
+            .execute_batch(&format!(
+                "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
+            ))
+            .expect("rewrite the file's pages");
+        plain.close().expect("close the plain connection");
+    }
+
     fn limited(root: &Path, at: CompartmentId, limit: i32) -> FsBlobStore {
         let store = open(root);
         let connection = engine_open(&file_of(root, at));
@@ -93,6 +106,7 @@ mod within {
         let payload = vec![0x3c_u8; 2000];
         let hash = ContentHash::of(&payload);
         let (dir, root) = stored("a_read_within_less_loads_no_payload", at, &[payload]);
+        repaged(&file_of(&root, at), 1024);
         let mut header = [0_u8; 18];
         fs::File::open(file_of(&root, at))
             .and_then(|mut file| file.read_exact(&mut header))
@@ -132,6 +146,7 @@ mod within {
         let short = vec![0x3d_u8; 500];
         let short_hash = ContentHash::of(&short);
         let (page_dir, page_root) = stored("a_payload_on_its_rows_page", on_its_page, &[short]);
+        repaged(&file_of(&page_root, on_its_page), 1024);
         let store = limited(&page_root, on_its_page, 400);
         assert_eq!(
             answer(&store, on_its_page, &short_hash, 499),

@@ -988,6 +988,7 @@ fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
     let at = compartment(75);
     let short = [0x3e_u8; 500];
     let (dir, root) = stored("a_read_within_less_projects_no_byte", at, &short);
+    repaged(&root.join(crate::hex(at) + ".db"), 1024);
     let store = open(&root);
     let connection = open_file(&store.path(at)).expect("open the compartment's file");
     store.adopt(at, connection).expect("adopt the connection");
@@ -2782,6 +2783,19 @@ fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connecti
         ))
         .expect("write the layout");
     plain
+}
+
+/// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+/// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at that
+/// page size.
+fn repaged(path: &Path, page: i64) {
+    let plain = rusqlite::Connection::open(path).expect("open the closed file");
+    plain
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE; PRAGMA page_size = {page}; VACUUM; PRAGMA journal_mode = WAL;"
+        ))
+        .expect("rewrite the file's pages");
+    plain.close().expect("close the plain connection");
 }
 
 /// `owner_only_files` gives mode 0600 to the compartment's file at `path` and to each engine file beside it.
@@ -5320,7 +5334,7 @@ mod first_use {
         use tod_core::records::{CompartmentId, ContentHash};
 
         use super::super::scratch::Scratch;
-        use super::super::{busy_timeout, numbered, stored};
+        use super::super::{busy_timeout, numbered, repaged, stored};
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
             log_len, made_store, no_wait, open, peer, peer_between, pragma, snapshot,
@@ -5504,6 +5518,7 @@ mod first_use {
             let at = compartment(95);
             let (dir, root) = stored("a_pass_that_a_reader_holds_back", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
+            repaged(&path, 1024);
             assert!(
                 !sidecar(&path, "-wal").exists(),
                 "the last close left no log"
@@ -5618,6 +5633,7 @@ mod first_use {
             let at = compartment(96);
             let (dir, root) = stored("a_failed_pass_is_the_answer_of_its_put", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
+            repaged(&path, 1024);
             let store = open(&root);
             let large = numbered(0, 600 << 10);
             assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)));
@@ -6724,6 +6740,7 @@ mod first_use {
             assert_eq!(made.put(at, STORED), Ok(ContentHash::of(STORED)));
             drop(made);
             let path = root.join(crate::hex(at) + ".db");
+            repaged(&path, 1024);
             let store = open(&root);
             let put = |n: usize| {
                 let bytes = numbered(n, 260 << 10);
@@ -6791,6 +6808,7 @@ mod first_use {
                 let at = compartment(draw);
                 let (dir, root) = stored(&format!("a_pass_runs_{leg}_the_threshold"), at, STORED);
                 let path = root.join(crate::hex(at) + ".db");
+                repaged(&path, 1024);
                 let store = open(&root);
                 assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)), "{leg}");
                 if let Some(frames) = counted {
