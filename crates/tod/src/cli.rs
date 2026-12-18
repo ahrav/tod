@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 
 use tod_core::records::TaskId;
 
+use crate::drill::{DESTINATION, Drill};
 use crate::load::Load;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     Operator(Command),
     Load(Load),
+    Drill(Drill),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,13 +58,27 @@ impl std::error::Error for Usage {}
 
 pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery --json";
 
+pub const DRILL_USAGE: &str = "usage: tod drill stop-intake|cancel-wait --destination test --json";
+
 /// `line` expects the arguments after the program name.
 ///
 /// # Errors
 ///
-/// `line` returns `LOAD_USAGE` for malformed `load` commands and `USAGE` when `parse` returns `Usage`.
+/// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands and
+/// `USAGE` when `parse` returns `Usage`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args.first().is_some_and(|word| word == "drill") {
+        return match &args[1..] {
+            [name, flag, test, json]
+                if [flag, test, json] == ["--destination", DESTINATION, "--json"] =>
+            {
+                let drill = name.to_str().and_then(Drill::named);
+                drill.map(Line::Drill).ok_or(DRILL_USAGE)
+            }
+            _ => Err(DRILL_USAGE),
+        };
+    }
     if args.first().is_none_or(|word| word != "load") {
         return parse(args).map(Line::Operator).map_err(|Usage| USAGE);
     }
@@ -153,6 +169,46 @@ mod tests {
     }
 
     #[test]
+    fn line_routes_drill_to_its_own_words() {
+        use super::{DRILL_USAGE, LOAD_USAGE, Line, USAGE, line};
+        use crate::drill::Drill;
+
+        for (name, drill) in [
+            ("stop-intake", Drill::StopIntake),
+            ("cancel-wait", Drill::CancelWait),
+        ] {
+            let words = args(&["drill", name, "--destination", "test", "--json"]);
+            assert_eq!(line(words), Ok(Line::Drill(drill)), "{drill:?}");
+        }
+        for words in [
+            args(&["drill"]),
+            args(&["drill", "stop-intake", "--json"]),
+            args(&["drill", "cancel-wait", "--destination", "private", "--json"]),
+            args(&[
+                "drill",
+                "kill-after-accept",
+                "--destination",
+                "test",
+                "--json",
+            ]),
+            args(&["drill", "burst", "--destination", "test", "--json"]),
+        ] {
+            assert_eq!(line(words.clone()), Err(DRILL_USAGE), "{words:?}");
+        }
+        let load = args(&["load", "stop-intake", "--destination", "test", "--json"]);
+        assert_eq!(line(load), Err(LOAD_USAGE));
+        let root = PathBuf::from("drill");
+        assert_eq!(
+            line(args(&["status", "drill"])),
+            Ok(Line::Operator(Command::Status { root }))
+        );
+        assert_eq!(line(args(&["Drill", "stop-intake"])), Err(USAGE));
+        let named = format!("--destination {} --json", crate::drill::DESTINATION);
+        assert!(DRILL_USAGE.ends_with(&named), "{DRILL_USAGE}");
+        assert_eq!(crate::drill::DESTINATION, "test");
+    }
+
+    #[test]
     fn each_command_parses_with_its_root() {
         let task = TaskId::mint(Timestamp::from_millis(1), 2).unwrap();
         let root = PathBuf::from("r");
@@ -194,6 +250,10 @@ mod tests {
         for line in lines {
             assert_eq!(parse(line.clone()), Err(Usage), "{line:?}");
         }
+        let drill = ["drill", "", "--destination", "test", "--json"].map(OsString::from);
+        let mut drill = drill.to_vec();
+        drill[1] = OsString::from_vec(vec![0xff]);
+        assert_eq!(super::line(drill), Err(super::DRILL_USAGE));
     }
 
     #[test]
