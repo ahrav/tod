@@ -425,6 +425,10 @@ fn made(case: &Case) -> (PathBuf, PathBuf) {
 }
 
 fn whole(case: &str, data: &Path, ids: &[String]) -> bool {
+    accounted(case, data, ids, true)
+}
+
+fn accounted(case: &str, data: &Path, ids: &[String], drained: bool) -> bool {
     let began = Instant::now();
     let opened = stores::open_on(data, tod::load::host_clock()).expect("the stores open");
     let events = support::events(&opened.records);
@@ -456,9 +460,11 @@ fn whole(case: &str, data: &Path, ids: &[String]) -> bool {
          unbound={unbound} unheld={unheld} doubled={doubled} missing={missing} read_ms={}",
         began.elapsed().as_millis(),
     );
-    let faults = [unhandled, unbound, unheld, doubled, missing];
-    (events, tasks, done) == (arrivals, arrivals, arrivals)
-        && faults.iter().all(|count| *count == 0)
+    let faults = [unheld, doubled, missing];
+    let handled = events - unhandled;
+    let stored = events == arrivals && faults.iter().all(|count| *count == 0);
+    let bound = unbound == unhandled && done == handled && tasks <= arrivals;
+    stored && bound && (!drained || (tasks, done) == (arrivals, arrivals))
 }
 
 struct Said {
@@ -1134,6 +1140,127 @@ fn repeats_under_a_pause_keep_a_new_key_out_of_the_pending_count_one_idle_period
 }
 
 const APPENDS: (&str, u64) = ("TOD_HOUR_APPENDS", 300);
+
+const BACKLOG: (&str, u64) = ("TOD_HOUR_BACKLOG", 192);
+
+const WINDOW_S: (&str, u64) = ("TOD_HOUR_WINDOW_S", 30);
+
+fn seeks(tail: &Tail, from: u64) -> Vec<(usize, u64)> {
+    let mut found = Vec::new();
+    let mut ended = 0;
+    for pair in tail.steps.windows(2) {
+        if pair[1].at < from {
+            continue;
+        }
+        ended += usize::from(is_end(&pair[1]));
+        if is_end(&pair[0]) && pair[1].name == "claimed" {
+            found.push((ended, pair[1].at - pair[0].at));
+        }
+    }
+    found
+}
+
+#[test]
+fn a_pending_backlog_behind_a_pause_is_bound_a_page_a_pass_and_slows_each_claim() {
+    let name = "backlog";
+    let count = usize::try_from(knob(BACKLOG)).expect("a count");
+    let case = Case::new("hour-backlog");
+    let (root, data) = made(&case);
+    let deadline = Duration::from_secs(3_600);
+    let mut live = begin(&root, &case.root().join("steps-1.log"), deadline);
+    let mut producer = Producer::over(&data);
+    for nth in 0..BASE + 3 * PAGE {
+        producer.append(&format!("free-{nth:03}"));
+    }
+    producer.close();
+    live.ended(BASE + 3 * PAGE, IDLE * 4);
+    let free = seeks(&live.tail, 0);
+    let free: Vec<u64> = free.iter().map(|(_, took)| *took).collect();
+    let free_us = spread(name, "end-to-claim-with-no-backlog", 0, &free);
+    let mut sorted = free.clone();
+    sorted.sort_unstable();
+    let slow_ms = (sorted[sorted.len() / 2] * 10).max(10);
+    let rested = live.rest();
+    sleep_until(rested + 500);
+    let paused = say(name, "pause", &data);
+    assert_eq!(paused.code, 0, "{name}: the pause");
+    let began = Instant::now();
+    let mut last = paused.at;
+    for nth in 0..count {
+        last = producer.append(&format!("held-{nth:06}"));
+    }
+    producer.close();
+    let appended = began.elapsed().as_millis();
+    let limit = IDLE * 6 + Duration::from_millis(count as u64 * 10);
+    let stored = live.until(limit, "the take-in's rest under the pause", |tail| {
+        tail.first("paused", last)
+    });
+    sleep_until(stored.max(paused.at + WORD_GAP_MS));
+    let held = status(name, "under-the-pause", &data, paused.at);
+    let word = now_ms();
+    let under = live.tail.steps.iter().filter(|step| step.at > paused.at);
+    let claims = under.filter(|step| step.name == "claimed").count();
+    println!(
+        "backlog: case={name} count={count} append_ms={appended} stored_behind_last_append_ms={} \
+         pending={} claims_under_the_pause={claims} no_backlog_seek_us={free_us}",
+        stored.saturating_sub(last),
+        held.pending,
+    );
+    assert_eq!(
+        (held.state.as_str(), held.pending, claims),
+        ("paused", count as u64, 0),
+        "{name}: the word under the pause"
+    );
+    sleep_until(word + WORD_GAP_MS);
+    let resumed = say(name, "resume", &data);
+    assert_eq!(resumed.code, 0, "{name}: the resume");
+    let total = producer.ids.len();
+    let window = knob(WINDOW_S) * 1_000;
+    while now_ms() < resumed.at + window {
+        live.tail.pull();
+        assert!(live.child.running(), "{name}: the service ended");
+        if live.tail.ends.len() >= total && live.tail.resting().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let drained = live.tail.ends.len() >= total;
+    let found = seeks(&live.tail, resumed.at);
+    let slow = found.iter().filter(|(_, took)| *took >= slow_ms).count();
+    let eighth = (count / 8).max(1);
+    let mut parts: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    for (ended, took) in found.iter().skip(slow) {
+        parts.entry(ended / eighth).or_default().push(*took);
+    }
+    for (part, took) in &parts {
+        let left = count.saturating_sub(part * eighth);
+        let mean_us = took.iter().sum::<u64>() * 1_000 / took.len() as u64;
+        println!(
+            "drain: case={name} pending_at_most={left} claims={} mean_end_to_claim_us={mean_us}",
+            took.len()
+        );
+    }
+    let first = live.tail.first("claimed", resumed.at).unwrap_or(resumed.at);
+    let ends = live.tail.ends.iter().filter(|at| **at > resumed.at).count();
+    let last_end = live.tail.ends.last().copied().unwrap_or(first);
+    println!(
+        "resume: case={name} first_claim_ms={} passes_of_{slow_ms}_ms_or_more={slow} pages={} ends={ends} of={count} \
+         in_ms={} drained={drained} steps=[{}]",
+        first.saturating_sub(resumed.at),
+        count.div_ceil(PAGE),
+        last_end.saturating_sub(first),
+        live.tail.kinds()
+    );
+    if drained {
+        live.rest();
+    }
+    live.stop(name, "end", &root);
+    assert!(
+        accounted(name, &data, &producer.ids, drained),
+        "{name}: an arrival is no event, or a handled event has no finished task"
+    );
+    case.finish();
+}
 
 const RANGE: u64 = 1 << 20;
 
