@@ -1121,8 +1121,19 @@ const OTHER_OWNER_PARENT_USER: &str = "TOD_SPOOL_OTHER_OWNER_PARENT_USER";
 const OTHER_OWNER_DRIVER: &str = "TOD_SPOOL_OTHER_OWNER_DRIVER";
 const BOUND: &str = "other-owner: the namespace's child ran";
 const UNBOUND: &str = "other-owner: the host binds no file of another owner";
+const UNORDERED: &str = "other-owner: the host binds no log without its owner's write bit";
+const REMAPPED: &str = "other-owner: the repair's child ran under a late user map";
+const UNMAPPED: &str = "other-owner: the host starts no child under a late user map";
+const FIRST_READ: &str = "other-owner: the repair's child took its first read";
+const OTHER_OWNER_REMAPPED: &str = "TOD_SPOOL_OTHER_OWNER_REMAPPED";
 const OTHER_OWNER_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_owner: the host gives the \
      process no user namespace with a mount over a file of another owner";
+const ORDERING_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_owner: the host binds no \
+     file of another owner that holds bytes and lacks its owner's write bit, for the log's owner judged ahead \
+     of its mode";
+const REMAPPED_ARM: &str = "open_refuses_a_spool_file_or_a_log_of_another_owner: the host starts no \
+     child in a user namespace whose user map is written behind the child's first read, for the repair \
+     beside another owner at one of its two reads";
 const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
 const OWNERS: [&str; 5] = ["main", "log", "empty", "unwritable", "control"];
 const UNWRITABLE: &str = "/sys/devices/system/cpu/online";
@@ -1344,6 +1355,112 @@ fn launched(
     command.output()
 }
 
+fn remapped(case: &Path, binary: &Path) -> bool {
+    use std::io::{BufRead, Read, Write};
+    use std::process::Stdio;
+    let mut command = std::process::Command::new("unshare");
+    command
+        .arg("--user")
+        .arg(binary)
+        .args([
+            OTHER_OWNER_CASE,
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OTHER_OWNER_REMAPPED, case)
+        .env_remove(OTHER_OWNER_DRIVER)
+        .env_remove(OTHER_OWNER_CHILD)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let mut out = std::io::BufReader::new(child.stdout.take().expect("the child's output"));
+    let mut printed = String::new();
+    let marker = format!("{FIRST_READ}\n");
+    let mut reached = false;
+    while !reached && out.read_line(&mut printed).is_ok_and(|read| read > 0) {
+        reached = printed.ends_with(&marker);
+    }
+    let user = crate::run_user().expect("read the user");
+    let map = format!("/proc/{}/uid_map", child.id());
+    let mapped = reached && fs::write(map, format!("0 {user} 1\n")).is_ok();
+    let mut input = child.stdin.take().expect("the child's input");
+    if mapped {
+        input
+            .write_all(b"mapped\n")
+            .expect("tell the child that its user map stands");
+    }
+    drop(input);
+    out.read_to_string(&mut printed)
+        .expect("read the child's output to its end");
+    let run = child.wait_with_output().expect("wait for the child");
+    if !printed.contains("running 1 test") || (reached && !mapped) {
+        return false;
+    }
+    assert!(
+        run.status.success() && printed.contains("test result: ok. 1 passed"),
+        "the case under a user map written behind its first read: {printed}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    true
+}
+
+fn repaired_beside_another_owner_at_one_read(named: &std::ffi::OsStr) {
+    let root = fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"))
+        .expect("resolve the scratch root");
+    let case = fs::canonicalize(named)
+        .ok()
+        .filter(|case| *case != root && case.starts_with(&root))
+        .unwrap_or_else(|| panic!("refused remap: the case directory {named:?} beneath {root:?}"));
+    let dir = case.join("repair");
+    let path = dir.join("mapped");
+    let stat = || fs::symlink_metadata(&path).expect("read the file's metadata");
+    let first = stat();
+    println!("{FIRST_READ}");
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .expect("wait for the user map");
+    assert_eq!(line, "mapped\n", "the driver wrote this process's user map");
+    let second = stat();
+    let file = |seen: &fs::Metadata| (seen.dev(), seen.ino(), seen.mode(), seen.nlink());
+    let planted = (first.dev(), first.ino(), 0o100_400, 1);
+    assert_eq!(
+        (file(&first), file(&second), first.len(), second.len()),
+        (planted, planted, 0, 0),
+        "both reads show one empty file of one name at 0400"
+    );
+    let (unmapped, user) = (first.uid(), second.uid());
+    assert_ne!(unmapped, user, "the two reads show two owners");
+    assert_eq!(
+        crate::run_user().expect("read the user"),
+        user,
+        "behind the map the file reads as this process's user"
+    );
+    let rows = [
+        ("another owner at the first read", user),
+        ("another owner at the second read", unmapped),
+    ];
+    for (row, user) in rows {
+        let before = found(&dir);
+        assert_eq!(crate::repair(&path, &first, user), Ok(None), "{row}");
+        assert_eq!(
+            found(&dir),
+            before,
+            "{row}: every name, mode and byte as found"
+        );
+    }
+    assert_eq!(
+        crate::repair(&path, &second, user),
+        Ok(Some(((second.dev(), second.ino()), 0o400))),
+        "the control: this process's user at both reads"
+    );
+    assert_eq!(log_mode(&path), (0o600, 0), "the control's file takes 0600");
+}
+
 fn driven(named: &std::ffi::OsStr) {
     let root = fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"))
         .expect("resolve the scratch root");
@@ -1377,6 +1494,12 @@ fn driven(named: &std::ffi::OsStr) {
             && String::from_utf8_lossy(&refused.stderr).contains("refused handoff"),
         "a child in the parent's own mount namespace refuses its handoff"
     );
+    let rows = if remapped(&case, &binary) {
+        REMAPPED
+    } else {
+        UNMAPPED
+    };
+    println!("{rows}");
     let Some(ordering) = host_binds(&case) else {
         println!("{UNBOUND}");
         return;
@@ -1399,6 +1522,9 @@ fn driven(named: &std::ffi::OsStr) {
         String::from_utf8_lossy(&run.stderr)
     );
     println!("{BOUND}");
+    if !ordering {
+        println!("{UNORDERED}");
+    }
 }
 
 #[test]
@@ -1411,6 +1537,10 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
         driven(&named);
         return;
     }
+    if let Some(named) = std::env::var_os(OTHER_OWNER_REMAPPED) {
+        repaired_beside_another_owner_at_one_read(&named);
+        return;
+    }
     let mut case = case("other-owner");
     let dirs = OWNERS.map(|name| stored(&mut case, name, &["a"]));
     for dir in &dirs[1..4] {
@@ -1418,6 +1548,12 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
         File::create_new(&log).expect("make the log's name");
         mode(&log, 0o600);
     }
+    let repair = case.dir(case.path().join("repair"));
+    fs::create_dir(&repair).expect("make the repair's directory");
+    mode(&repair, 0o700);
+    let mapped = case.file(repair.join("mapped"));
+    File::create_new(&mapped).expect("make the repair's empty file");
+    mode(&mapped, 0o400);
     let before = dirs.each_ref().map(|dir| found(dir));
     let (one, two) = (Some(OsString::from("one")), Some(OsString::from("two")));
     let own = [one.clone(), one.clone()];
@@ -1472,19 +1608,39 @@ fn open_refuses_a_spool_file_or_a_log_of_another_owner() {
         arms == [1, 0] || arms == [0, 1],
         "the driver names one arm once: {out}"
     );
+    let rows = [REMAPPED, UNMAPPED].map(|arm| out.matches(arm).count());
+    assert!(
+        rows == [1, 0] || rows == [0, 1],
+        "the driver names the repair's rows once, as run or as left: {out}"
+    );
+    let unordered = out.matches(UNORDERED).count();
+    assert!(
+        unordered == 0 || (unordered == 1 && arms == [1, 0]),
+        "the driver names the log without its owner's write bit as left at most once, beside the namespace's child: {out}"
+    );
     assert_eq!(
         dirs.each_ref().map(|dir| found(dir)),
         before,
         "every listing as found around the driver and its children"
     );
-    if arms == [0, 1] {
+    assert_eq!(
+        log_mode(&mapped),
+        (if rows == [1, 0] { 0o600 } else { 0o400 }, 0),
+        "the repair's file stands at the mode its child's control set, or as planted where no child ran"
+    );
+    let left = [
+        (arms == [0, 1], OTHER_OWNER_ARM),
+        (unordered == 1, ORDERING_ARM),
+        (rows == [0, 1], REMAPPED_ARM),
+    ];
+    for (_, arm) in left.into_iter().filter(|(left, _)| *left) {
         let keys = std::env::var("TOD_P2_WAIVED_ARMS").unwrap_or_default();
         let waived = keys.split(',').any(|key| key.trim() == "other-owner");
         assert!(
             waived,
-            "TOD_P2_WAIVED_ARMS does not list the key other-owner: {OTHER_OWNER_ARM}"
+            "TOD_P2_WAIVED_ARMS does not list the key other-owner: {arm}"
         );
-        let line = format!("passed over: {OTHER_OWNER_ARM}\n");
+        let line = format!("passed over: {arm}\n");
         eprint!("{line}");
     }
     for dir in &dirs {
