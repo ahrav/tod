@@ -747,6 +747,17 @@ fn a_standing_root_opened_to_a_group_is_refused_and_its_health_file_keeps_the_ea
             );
             act(&root, close);
         }
+        if acls(&root) {
+            for dir in ["var", "var/tod"] {
+                let state = format!("an-acl-entry-for-another-user-on-{}", dir.replace('/', "-"));
+                append(&data, &mut ids, &state, 1);
+                act(&root, &format!("setfacl -m u:nobody:rx {dir}"));
+                refused_at_the_directories(name, &state, &root, &format!("{dir}:mode"));
+                act(&root, &format!("setfacl -b {dir}"));
+            }
+        } else {
+            println!("row: case={name} state=acl-not-run reason=setfacl-sets-no-entry-for-nobody");
+        }
         append(&data, &mut ids, "var-0055", 1);
         act(&root, "chmod 055 var");
         let Began::Down(down) = begin(&root, USUAL) else {
@@ -869,6 +880,60 @@ fn a_directory_opened_under_a_running_service_shows_at_the_next_start_alone() {
         word(name, "next-start", &data);
         act(&root, "chmod 700 var var/tod");
         worked(name, "closed-again", &root, &mut ids, 1);
+        assert!(whole(name, &data, &ids));
+    }
+    case.finish();
+}
+
+fn acls(root: &Path) -> bool {
+    let probe = root.join("acl-probe");
+    std::fs::create_dir(&probe).expect("a directory");
+    let mut set = Command::new("setfacl");
+    set.args(["-m", "u:nobody:rx"]).arg(&probe);
+    let set = set
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let able = set.status().is_ok_and(|status| status.success());
+    std::fs::remove_dir(&probe).expect("the directory is removed");
+    able
+}
+
+#[test]
+fn a_copy_beside_a_store_and_a_set_group_id_bit_leave_the_start_good() {
+    let name = "admitted";
+    let case = Case::new("refusals-admitted");
+    let root = case.root().to_path_buf();
+    let data = root.join("var/tod/data");
+    if on_xfs(name, &root) {
+        let mut ids = Vec::new();
+        act(&root, "chmod g+s .");
+        worked(name, "set-group-id-on-the-root", &root, &mut ids, 1);
+        println!("made: {}", shown(&tree(&root)));
+        let files = compartment_files(&data.join("blobs"));
+        assert_eq!(files.len(), 1, "{files:?}: one compartment file");
+        for (state, copied) in [
+            (
+                "a-copy-beside-the-compartment-file",
+                format!("var/tod/data/blobs/{}", files[0]),
+            ),
+            (
+                "a-copy-beside-the-record-store",
+                "var/tod/data/records/store.db".to_owned(),
+            ),
+            (
+                "a-copy-beside-the-spool",
+                "var/tod/data/spool/spool.db".to_owned(),
+            ),
+            (
+                "a-copy-beside-the-sink",
+                "var/tod/data/sink.jsonl".to_owned(),
+            ),
+        ] {
+            act(&root, &format!("cp -p {copied} {copied}.bak"));
+            worked(name, state, &root, &mut ids, 1);
+            unlink(&root, &format!("{copied}.bak"));
+        }
         assert!(whole(name, &data, &ids));
     }
     case.finish();
