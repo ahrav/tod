@@ -154,7 +154,11 @@ impl Listener {
             )]
             let verifier = WebPkiClientVerifier::builder(gate.roots());
             let verifier = verifier.allow_unauthenticated().build();
-            builder.with_client_cert_verifier(verifier.map_err(|_| ListenerError::Anchor)?)
+            let verifier = verifier.map_err(|_| ListenerError::Anchor)?;
+            if !gate.presentable(|pinned, now| verifier.verify_client_cert(pinned, &[], now)) {
+                return Err(ListenerError::Anchor);
+            }
+            builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
         };

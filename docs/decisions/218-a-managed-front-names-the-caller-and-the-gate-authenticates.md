@@ -28,6 +28,18 @@ handshake before it reads any header, and a direct connection on a wired gate re
 `Gate::anchored` takes at most `ANCHOR_BYTES`, 16 KiB, of PEM text, a conservative input limit that keeps the
 names of the bundle's certificates well inside the 16-bit length of the certificate request that carries them.
 
+A start refuses a bundle that holds no certificate a client can present. `Listener::new` gives the TLS library's
+client verifier each certificate of the bundle as a client's end entity, with no intermediates and at the
+system's time, and answers `ListenerError::Anchor` ahead of the bind where the verifier rules out every one, so
+the start settles `unhealthy` with the reason `gate`. A certificate counts as a possible leaf where the verifier
+accepts it or answers `UnknownIssuer`, `BadSignature` or `UnsupportedSignatureAlgorithmForPublicKeyContext`, the
+three answers that intermediates from a client can resolve, so a bundle whose leaf needs an intermediate that
+the bundle leaves out starts. Every other answer rules the certificate out; the library gives one for an
+authority's certificate, a certificate whose extended key usage leaves out client authentication, and a
+certificate outside its validity period at the start. The source calls the verifier that `WebPkiClientVerifier`
+builds and names no item of the library's `danger` module, and Tod's code still checks no signature, chain or
+date itself.
+
 Session resumption stays off, as `217-session-resumption-is-off-and-the-listener-serves-tls-1-2-be.md` states, so
 a verified connection always means that this handshake verified a chain against this start's anchor. An expired
 certificate and one for server authentication alone are the TLS library's to refuse.

@@ -4145,7 +4145,18 @@ mod sv_27_the_listeners_rows {
         let keys = support::keys();
         let junk =
             "-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n";
-        for anchor in [None, Some(""), Some("no certificate"), Some(junk)] {
+        let end = "-----END CERTIFICATE-----\n";
+        let (_, authority) = keys
+            .chain_pem
+            .split_once(end)
+            .expect("a leaf and its issuer");
+        for anchor in [
+            None,
+            Some(""),
+            Some("no certificate"),
+            Some(junk),
+            Some(authority),
+        ] {
             let case = Case::new("serve-row-anchor");
             let mut stand_in = StandIn::new();
             stand_in.answer(

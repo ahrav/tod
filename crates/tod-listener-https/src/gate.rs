@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustls::RootCertStore;
-use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::{CertificateError, Error, RootCertStore};
 
 use crate::http::Head;
 use crate::server::ListenerError;
@@ -270,6 +270,21 @@ impl Gate {
 
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
         Arc::clone(&self.roots)
+    }
+
+    /// Client-supplied intermediates can resolve `UnknownIssuer`, `BadSignature`, or `Unsigned`, so `presentable`
+    /// treats the pinned certificate as a candidate leaf.
+    pub(crate) fn presentable<V>(
+        &self,
+        verify: impl Fn(&CertificateDer<'static>, UnixTime) -> Result<V, Error>,
+    ) -> bool {
+        use CertificateError::UnsupportedSignatureAlgorithmForPublicKeyContext as Unsigned;
+        use CertificateError::{BadSignature, UnknownIssuer};
+        let leaf = |pinned| match verify(pinned, UnixTime::now()) {
+            Err(Error::InvalidCertificate(UnknownIssuer | BadSignature | Unsigned { .. })) => true,
+            verified => verified.is_ok(),
+        };
+        self.anchor.iter().any(leaf)
     }
 
     /// `connection` returns [`Connection::Verified`] when the verified chain begins with a certificate whose

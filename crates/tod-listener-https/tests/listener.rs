@@ -4288,6 +4288,61 @@ mod gt_5_admission_through_the_anchor {
     }
 
     #[test]
+    fn a_bundle_with_no_certificate_that_can_be_a_clients_leaf_wires_no_listener() {
+        let keys = keys();
+        let authority = |name: &str| {
+            let mut params = named(name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            (params, KeyPair::generate().expect("a key"))
+        };
+        let (root, root_key) = authority("case root");
+        let root_pem = root.self_signed(&root_key).expect("the root").pem();
+        let (middle, middle_key) = authority("case intermediate");
+        let middle_cert = middle
+            .signed_by(&middle_key, &Issuer::new(root, root_key))
+            .expect("the intermediate");
+        let leaf_key = KeyPair::generate().expect("a key");
+        let leaf = named("case leaf")
+            .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
+            .expect("the leaf");
+        let own_key = KeyPair::generate().expect("a key");
+        let mut serving = named("case server");
+        serving.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let serving = serving.self_signed(&own_key).expect("a certificate");
+        let mut expired = named("case expired");
+        expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        let expired = expired.self_signed(&own_key).expect("a certificate");
+        let ruled_out = [
+            ("one authority", root_pem.clone()),
+            (
+                "an authority and its intermediate",
+                format!("{root_pem}{}", middle_cert.pem()),
+            ),
+            ("a certificate for server authentication", serving.pem()),
+            ("a certificate past its last day", expired.pem()),
+        ];
+        for (row, bundle) in ruled_out {
+            let gate = Gate::anchored(&bundle).expect("the bundle parses");
+            assert!(gate.wired(), "{row}");
+            let error = Listener::new(&keys.key, &keys.chain, gate).err();
+            assert_eq!(error, Some(ListenerError::Anchor), "{row}");
+        }
+
+        let bundle = format!("{root_pem}{}{}", serving.pem(), leaf.pem());
+        let served = serve_wired(&keys, &bundle);
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let chain = vec![leaf.der().clone(), middle_cert.der().clone()];
+        let key = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+        let config = versioned(&keys, &TLS13).with_client_auth_cert(chain, key.into());
+        let config = Arc::new(config.expect("the client's chain"));
+        assert_eq!(
+            talk(served.address, &config, &probe),
+            (answered(), Ok(())),
+            "the control: a leaf of the bundle whose intermediate the client sends"
+        );
+    }
+
+    #[test]
     fn anchored_refuses_an_empty_bundle_a_text_with_no_certificate_and_a_bundle_the_parser_refuses()
     {
         let (anchor, second) = (front("case front"), front("case front two"));
