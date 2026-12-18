@@ -2117,9 +2117,9 @@ fn a_count_of_kills_inside_the_sinks_append() {
     );
 }
 
-const TORN_PAYLOAD: usize = 65_536;
+const TORN_PAYLOAD: usize = 262_144;
 const TORN_FIRST: usize = 238;
-const TORN_KILLS: usize = 8;
+const TORN_KILLS: usize = 16;
 const UNAVAILABLE: &str = "Unavailable (the destination file ends in a partial line)";
 const KEY_OPENS: usize = "{\"key\":\"".len();
 
