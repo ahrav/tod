@@ -269,9 +269,10 @@ pub fn case() {
         (Path::new(env!("CARGO_TARGET_TMPDIR")), None),
     ];
     if mapped() {
-        eprintln!(
-            "passed over: refuses_another_owner: the handoff outside a mapped user namespace that \
-             names another mount namespace: this process runs in a mapped user namespace"
+        crate::engine_mutex::waived_arm!(
+            "other-owner",
+            "refuses_another_owner: the handoff outside a mapped user namespace that names another \
+             mount namespace: this process runs in a mapped user namespace"
         );
     } else {
         handoffs.push((case.path(), Some("mnt:[0]".into())));
@@ -310,9 +311,10 @@ pub fn case() {
         );
         let past = host_gives_a_long_log(case.path(), &sound.join(FILE_NAME));
         if !past {
-            eprintln!(
-                "passed over: refuses_another_owner: a log of another owner past the frame bound: the \
-                 host gives no file of another owner past the frame bound to bind"
+            crate::engine_mutex::waived_arm!(
+                "other-owner",
+                "refuses_another_owner: a log of another owner past the frame bound: the host \
+                 gives no file of another owner past the frame bound to bind"
             );
         }
         let run = launch(

@@ -146,6 +146,10 @@ launches the child in a namespace of its own with another launcher's process id,
 child admits a handoff only in a user namespace whose map of users differs from the initial namespace's identity map,
 in a mount namespace other than the one the parent names, and from the process whose id the parent names, which is
 the child's own parent; inside the namespace it compares each refused store's listing around the three refusals.
+The key also covers the case's two sub-arms, each of which the host may not give: the handoff that names another
+mount namespace, which runs where the parent stands in the initial user namespace, and the log of another owner past
+the frame bound, which runs where the host gives such a file to bind; where either cannot run, the case fails with
+the same message unless the variable lists the key, and with the key it writes that sub-arm's line and goes on.
 
 **The way out of each refusal.** Each runs while no handle is open. For a second name of the main file, the last
 paragraph of the entry of #183 holds: every name of a copy by hard links is removed, the main file's included, and an
