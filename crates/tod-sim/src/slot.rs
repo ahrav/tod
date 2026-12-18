@@ -2014,6 +2014,45 @@ mod tests {
 
         type Judged = Box<dyn FnOnce(&mut Vec<Scope>, &mut Link, &mut Claim)>;
 
+        #[test]
+        fn a_step_over_the_bound_holds_beside_an_open_wait_or_ahead_of_a_completion() {
+            let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+            held.state = tod_core::records::TaskState::Running;
+            let running = Record::Task(held);
+            let view = |rows: Vec<Record>| snapshot([vec![running.clone()], rows].concat());
+            let step = |park, wait| Ground::Step {
+                task: task(),
+                park,
+                wait,
+            };
+            let mut completion = event(5, "k2");
+            completion.correlation_id = Some(correlation());
+            completion.task = None;
+            let open = Record::Wait(wait(WaitState::Open));
+            let settled = Record::Wait(wait(WaitState::Completed));
+            let named = Some(correlation());
+            assert!(step(false, None).holds(&view(Vec::new())));
+            assert!(!step(false, None).holds(&snapshot(Vec::new())));
+            assert!(step(true, None).holds(&view(vec![open.clone()])));
+            assert!(!step(true, None).holds(&view(vec![settled.clone()])));
+            assert!(!step(true, None).holds(&view(Vec::new())));
+            assert!(step(true, named).holds(&view(Vec::new())));
+            assert!(!step(true, named).holds(&view(vec![Record::Event(completion)])));
+            assert!(step(true, named).holds(&view(vec![open])));
+            assert!(!step(true, named).holds(&view(vec![settled])));
+            let park = Mark {
+                verb: Verb::CommitStep {
+                    then: super::StepEnd::Park,
+                    handled: Vec::new(),
+                    waits: vec![correlation()],
+                    destinations: vec![to(0); tod_core::ports::record_store::TRANSACTION_BOUND - 1],
+                },
+                ..step_mark(&[])
+            };
+            let of = grounds(&park.verb, park.lease.as_ref(), &view(Vec::new()), false);
+            assert_eq!(of, [step(true, named)]);
+        }
+
         fn finding() -> SubjectId {
             SubjectId::mint(START, 20).expect("a time inside the id range")
         }
