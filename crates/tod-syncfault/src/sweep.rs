@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -60,9 +60,12 @@ impl Scratch {
         Self { dir }
     }
 
+    /// `work` waits for both the workload's exit and the end of file on the workload's standard output
+    /// pipe. A child that inherits the pipe's write end can delay the end of file beyond the workload's
+    /// exit.
     fn work(&self, tools: &Tools, setting: &Setting, phase: &str, fault: Fault) -> String {
         let fail = fault.fail;
-        let status = Command::new(&tools.exe)
+        let output = Command::new(&tools.exe)
             .args(["work", &setting.store, phase])
             .arg(self.dir.join("world"))
             .arg(self.dir.join("acks"))
@@ -94,8 +97,14 @@ impl Scratch {
                 },
             )
             .env("SYNCFAULT_CUT_EVENT", fault.event.to_string())
-            .status()
+            .stdout(Stdio::piped())
+            .spawn()
+            .and_then(std::process::Child::wait_with_output)
             .expect("start the workload");
+        if !output.stdout.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&output.stdout));
+        }
+        let status = output.status;
         if status.success() {
             String::new()
         } else {
