@@ -1009,8 +1009,11 @@ mod sv_05_setup_acts_by_what_it_finds {
         fs::create_dir(&target).expect("a directory outside var/tod");
         symlink(&target, case.data()).expect("a link at data");
         let listed = listing(&case.tod());
-        let (refused, used) = uses(&case, std::slice::from_ref(&target), || {
-            set_up(&case, &no_stops()).err()
+        let (tod, end) = ([case.tod()], case.dir().join("watch-end"));
+        let ((refused, used), named) = watch::during(&end, &tod, watch::NAMES, || {
+            uses(&case, std::slice::from_ref(&target), || {
+                set_up(&case, &no_stops()).err()
+            })
         });
         assert_eq!(refused, Some(Reason::Stores));
         assert_eq!(
@@ -1019,10 +1022,18 @@ mod sv_05_setup_acts_by_what_it_finds {
             "the set-up builds nothing beside the link"
         );
         assert_eq!(
+            named,
+            Vec::new(),
+            "the set-up makes and removes no entry of var/tod"
+        );
+        assert_eq!(
             used,
             Vec::new(),
             "the set-up leaves the link's target unopened"
         );
+        if cfg!(not(target_os = "linux")) {
+            eprintln!("no watch on this target: the row holds the reason and the listing alone");
+        }
         let data = case.data();
         case.finish(&[data], &[target]);
     }

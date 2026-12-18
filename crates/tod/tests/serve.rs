@@ -5031,8 +5031,11 @@ mod cq_17_a_root_has_one_owning_process {
             listed
         };
         let listed = beside_the_health_file();
-        let (beside, events) = watched(&case, &[], || {
-            support::spawn("child", "ready", case.root(), &LINE)
+        let (tod, end) = ([layout.tod().to_path_buf()], case.root().join("watch-end"));
+        let ((beside, events), named) = watch::during(&end, &tod, watch::NAMES, || {
+            watched(&case, &[], || {
+                support::spawn("child", "ready", case.root(), &LINE)
+            })
         });
         assert_eq!(beside.status.code(), Some(1), "{beside:?}");
         assert!(beside.stderr.is_empty(), "{beside:?}");
@@ -5056,6 +5059,13 @@ mod cq_17_a_root_has_one_owning_process {
             beside_the_health_file(),
             listed,
             "the refused start leaves no entry beside data and the health file"
+        );
+        let health = [tod::serve::layout::HEALTH, tod::serve::layout::HEALTH_NEW];
+        assert!(
+            named
+                .iter()
+                .all(|(_, _, name)| health.contains(&name.as_str())),
+            "the refused start makes and removes no entry of var/tod but the health file's: {named:?}"
         );
         drop(lease);
         assert_eq!(start(&case), 0);
