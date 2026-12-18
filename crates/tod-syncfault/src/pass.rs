@@ -1,0 +1,445 @@
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use tod_blob_fs::{Durability, FsBlobStore};
+use tod_core::port_error::PortErrorKind;
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
+use tod_core::records::{
+    CompartmentId, ContentHash, DeliveryKey, EventKind, Note, NoteId, Position, ScopeId, SourceId,
+    Subject, SubjectId, SubjectKind, Timestamp,
+};
+use tod_intake_spool::IntakeSpool;
+use tod_store_sqlite::SqliteStore;
+
+const AT: u64 = 1_700_000_000_000;
+
+fn scope() -> ScopeId {
+    ScopeId::mint(Timestamp::from_millis(AT), 1).expect("an id time inside the id range")
+}
+
+fn subject(draw: u128) -> Record {
+    let at = Timestamp::from_millis(AT);
+    let id = SubjectId::mint(at, draw).expect("an id time inside the id range");
+    let kind = SubjectKind::new("finding").expect("a valid label");
+    let scope = scope();
+    Record::Subject(Subject::new(id, kind, scope, CompartmentId::of(scope), at))
+}
+
+fn payload(n: u64) -> Vec<u8> {
+    sized(n, 3_000)
+}
+
+fn large(draw: u128) -> Record {
+    let at = Timestamp::from_millis(AT);
+    let id = NoteId::mint(at, draw).expect("an id time inside the id range");
+    let member = SubjectId::mint(at, draw).expect("an id time inside the id range");
+    let scope = scope();
+    let body = ContentHash::of(b"large");
+    let mut note = Note::new(id, body, scope, CompartmentId::of(scope), at);
+    note.subjects = vec![member; 48_000];
+    Record::Note(note)
+}
+
+fn refused(store: &SqliteStore, from: u64) -> Result<&'static str, String> {
+    let count = std::env::var("PASS_LARGE").ok();
+    let count: u64 = count.and_then(|text| text.parse().ok()).unwrap_or(4);
+    let mut puts = Transaction::new();
+    for at in 0..count {
+        let draw = 1_000_000 + u128::from(from) * 100 + u128::from(at);
+        puts = puts.put(large(draw), Expect::Absent);
+    }
+    let commit = std::env::var_os("PASS_COMMIT").is_some();
+    let last = if commit {
+        subject(9_000_000 + u128::from(from))
+    } else {
+        subject(1)
+    };
+    match store.commit(puts.put(last, Expect::Absent)) {
+        Err(CommitError::Conflict(_)) if !commit => Ok("CONFLICT"),
+        Ok(()) if commit => Ok("COMMITTED"),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+const ENGINE_LENGTH_LIMIT: usize = 1_000_000_000;
+const BOUND_PAYLOAD_WHOSE_ROW_PASSES_THE_LIMIT: usize = ENGINE_LENGTH_LIMIT - 10;
+
+/// When `length >= 8`, the payload's first eight bytes hold `seed`, so distinct seeds give distinct payloads.
+fn sized(seed: u64, length: usize) -> Vec<u8> {
+    let turn = usize::try_from(seed).unwrap_or(0);
+    let mut bytes: Vec<u8> = (0..length)
+        .map(|at| ((at * 31 + turn * 7) % 251) as u8)
+        .collect();
+    for (byte, stamp) in bytes.iter_mut().zip(seed.to_le_bytes()) {
+        *byte = stamp;
+    }
+    bytes
+}
+
+fn sized_by(name: &str, default: usize) -> usize {
+    let given = std::env::var(name).ok();
+    given.and_then(|text| text.parse().ok()).unwrap_or(default)
+}
+
+fn refused_batch(store: &FsBlobStore, from: u64) -> Result<&'static str, String> {
+    let count = sized_by("PASS_LARGE", 4) as u64;
+    let size = sized_by("PASS_SIZE", 768_000);
+    let last = sized_by("PASS_LAST", BOUND_PAYLOAD_WHOSE_ROW_PASSES_THE_LIMIT);
+    let commit = std::env::var_os("PASS_COMMIT").is_some();
+    let mut payloads: Vec<Vec<u8>> = (0..count)
+        .map(|at| sized(1_000_000 + from * 100 + at, size))
+        .collect();
+    if !commit {
+        payloads.push(vec![0x5a; last]);
+    }
+    let batch: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    match store.put_batch(CompartmentId::of(scope()), &batch) {
+        Err(error) if !commit && error.kind() == PortErrorKind::Refused => match store.fault() {
+            None => Ok("REFUSED"),
+            Some(fault) => Err(format!("{error:?}, quarantined by {fault:?}")),
+        },
+        Ok(_) if commit => Ok("COMMITTED"),
+        other => Err(format!("{other:?}")),
+    }
+}
+
+fn step(word: &str) {
+    if let Some(path) = std::env::var_os("SYNCFAULT_STEP") {
+        std::fs::write(path, word).expect("write the step");
+    }
+}
+
+fn wait(gate: Option<PathBuf>) {
+    let Some(gate) = gate else {
+        return;
+    };
+    let mut reached = gate.clone().into_os_string();
+    reached.push(".reached");
+    std::fs::write(reached, b"").expect("write the gate's file");
+    while !gate.exists() {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn sync_the_logs(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sync_the_logs(&path);
+        } else if path.to_string_lossy().ends_with("-wal") {
+            let log = std::fs::File::open(&path).expect("open a log");
+            log.sync_data().expect("sync a log");
+        }
+    }
+}
+
+enum Held {
+    Records(SqliteStore),
+    Blobs(FsBlobStore),
+    Spool(IntakeSpool),
+}
+
+fn held(store: &str, dir: &Path) -> Result<Held, String> {
+    let text = |error: &dyn std::fmt::Debug| format!("{error:?}");
+    if store == "records" {
+        let (path, clock) = (
+            dir.join("records"),
+            Arc::new(tod_store_sqlite::system_clock),
+        );
+        let found = if path.exists() {
+            SqliteStore::open(&path, clock)
+        } else {
+            SqliteStore::create(&path, clock)
+        };
+        let found = found.map_err(|error| text(&error))?;
+        match found.fault() {
+            Some(fault) => Err(text(&fault)),
+            None => Ok(Held::Records(found)),
+        }
+    } else if store == "spool" {
+        let path = dir.join("spool");
+        let found = if path.exists() {
+            IntakeSpool::open(&path)
+        } else {
+            IntakeSpool::create(&path, Timestamp::from_millis(AT))
+        };
+        found.map(Held::Spool).map_err(|error| text(&error))
+    } else {
+        let path = dir.join("blobs");
+        let found = if path.exists() {
+            FsBlobStore::open(&path)
+        } else {
+            FsBlobStore::create(&path, Durability::Full)
+        };
+        found.map(Held::Blobs).map_err(|error| text(&error))
+    }
+}
+
+impl Held {
+    fn put(&self, n: u64) -> Result<(), String> {
+        match self {
+            Self::Records(store) => {
+                let put = Transaction::new().put(subject(u128::from(n) + 1), Expect::Absent);
+                store.commit(put).map_err(|error| format!("{error:?}"))
+            }
+            Self::Blobs(store) => {
+                let put = store.put(CompartmentId::of(scope()), &payload(n));
+                put.map(|_| ()).map_err(|error| format!("{error:?}"))
+            }
+            Self::Spool(store) => {
+                let put = store.append(&feed(), &arrival(n));
+                put.map(|_| ()).map_err(|error| format!("{error:?}"))
+            }
+        }
+    }
+
+    fn present(&self, n: u64) -> bool {
+        match self {
+            Self::Records(store) => {
+                let record = subject(u128::from(n) + 1);
+                matches!(store.get(&record.key()), Ok(Some(held)) if *held.record() == record)
+            }
+            Self::Blobs(store) => {
+                let bytes = payload(n);
+                let found = store.get(CompartmentId::of(scope()), &ContentHash::of(&bytes));
+                matches!(found, Ok(Some(stored)) if stored == bytes)
+            }
+            Self::Spool(store) => {
+                let expected = arrival(n);
+                let read = store.read(&feed(), Position::START, usize::MAX);
+                read.is_ok_and(|batch| batch.arrivals().contains(&expected))
+            }
+        }
+    }
+}
+
+fn arrival(n: u64) -> Arrival {
+    let kind = EventKind::new("note").expect("a valid kind");
+    let body = sized(n, sized_by("PASS_BODY", 3_000));
+    Arrival::new(delivery(n), kind, Vec::new(), body)
+}
+
+fn feed() -> SourceId {
+    SourceId::new("feed").expect("a valid source")
+}
+
+fn delivery(n: u64) -> DeliveryKey {
+    DeliveryKey::new(&format!("p{n}")).expect("a valid key")
+}
+
+fn line(log: &Path, text: &str) {
+    let file = OpenOptions::new().append(true).create(true).open(log);
+    let mut file = file.expect("open the log");
+    let text = text.replace('\n', " ");
+    file.write_all(format!("{text}\n").as_bytes())
+        .expect("write a line of the log");
+}
+
+fn acknowledged(log: &Path) -> Vec<u64> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let puts = text.lines().filter_map(|line| {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["C", n, "OK"] => n.parse().ok(),
+            _ => None,
+        }
+    });
+    puts.collect()
+}
+
+fn mark(word: &str) {
+    let Some(program) = std::env::var_os("PASS_MARK") else {
+        return;
+    };
+    let ran = std::process::Command::new(program).arg(word).status();
+    assert!(ran.is_ok_and(|status| status.success()), "PASS_MARK ran");
+}
+
+fn spare() -> u64 {
+    let spare = std::env::var("PASS_ON").ok();
+    spare.and_then(|text| text.parse().ok()).unwrap_or(0)
+}
+
+fn puts(store: &Held, log: &Path, from: u64, count: u64, spare: u64) -> bool {
+    let mut failed = 0;
+    for n in from..from + count {
+        match store.put(n) {
+            Ok(()) => {
+                line(log, &format!("C\t{n}\tOK"));
+                mark(&format!("ack-{n}"));
+            }
+            Err(error) => {
+                line(log, &format!("C\t{n}\tERR\t{error}"));
+                failed += 1;
+                if failed > spare {
+                    return false;
+                }
+            }
+        }
+    }
+    failed == 0
+}
+
+fn next(log: &Path) -> u64 {
+    let base = std::env::var("PASS_BASE").ok();
+    let base = base.and_then(|text| text.parse().ok()).unwrap_or(0);
+    numbered(log).map_or(base, |last| (last + 1).max(base))
+}
+
+pub fn run(args: &[&str]) -> ExitCode {
+    match args {
+        ["puts", store, dir, log, count] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let count: u64 = count.parse().expect("a count");
+            let from = next(&log);
+            let store = match held(store, &dir) {
+                Ok(store) => store,
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{error}"));
+                    std::process::exit(1);
+                }
+            };
+            line(&log, "O\tOK");
+            mark("opened");
+            if let Some(peek) = std::env::var_os("PASS_PEEK").map(PathBuf::from) {
+                let reads = |label: &str| {
+                    let acked = acknowledged(&log);
+                    let absent = acked.iter().filter(|&&n| !store.present(n));
+                    line(&log, &format!("R\t{label}\tabsent={}", absent.count()));
+                };
+                reads("first");
+                let mut reached = peek.clone().into_os_string();
+                reached.push(".reached");
+                std::fs::write(reached, b"").expect("write the peek's file");
+                while !peek.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                reads("second");
+            }
+            let gate = std::env::var_os("PASS_WAIT").map(PathBuf::from);
+            let ahead = u64::from(gate.is_some()).min(count);
+            let mut done = puts(&store, &log, from, ahead, spare());
+            if let Some(gate) = gate.filter(|_| done) {
+                let mut reached = gate.clone().into_os_string();
+                reached.push(".reached");
+                std::fs::write(reached, b"").expect("write the gate's file");
+                while !gate.exists() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            done = done && puts(&store, &log, from + ahead, count - ahead, spare());
+            wait(std::env::var_os("PASS_LINGER").map(PathBuf::from));
+            std::process::exit(i32::from(!done))
+        }
+        [verb @ ("spill" | "batch"), dir, log, ahead, behind] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let ahead: u64 = ahead.parse().expect("a count");
+            let behind: u64 = behind.parse().expect("a count");
+            let from = next(&log);
+            step("ahead");
+            let name = if *verb == "spill" { "records" } else { "blobs" };
+            let store = match held(name, &dir) {
+                Ok(store) => store,
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{error}"));
+                    std::process::exit(1);
+                }
+            };
+            line(&log, "O\tOK");
+            let mut done = puts(&store, &log, from, ahead, 0);
+            if std::env::var_os("PASS_NO_SPILL").is_none() {
+                let answer = match &store {
+                    Held::Records(records) => refused(records, from),
+                    Held::Blobs(blobs) => refused_batch(blobs, from),
+                    Held::Spool(_) => unreachable!("held opens the record store or the blob store"),
+                };
+                match answer {
+                    Ok(answer) => line(&log, &format!("S\t{answer}")),
+                    Err(error) => {
+                        line(&log, &format!("S\tOTHER\t{error}"));
+                        std::process::exit(1);
+                    }
+                }
+            }
+            mark("refused");
+            if std::env::var_os("PASS_WRITTEN_OUT").is_some() {
+                sync_the_logs(&dir);
+            }
+            wait(std::env::var_os("PASS_WAIT").map(PathBuf::from));
+            step("behind");
+            done = done && puts(&store, &log, from + ahead, behind, spare());
+            std::process::exit(i32::from(!done))
+        }
+        ["pair", store, dir, log, first, second] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let first: u64 = first.parse().expect("a count");
+            let second: u64 = second.parse().expect("a count");
+            let open = |label: &str| match held(store, &dir) {
+                Ok(found) => {
+                    line(&log, &format!("O\tOK\t{label}"));
+                    mark(&format!("opened-{label}"));
+                    found
+                }
+                Err(error) => {
+                    line(&log, &format!("O\tERR\t{label}\t{error}"));
+                    std::process::exit(1);
+                }
+            };
+            let (a, b) = (open("a"), open("b"));
+            let _ = puts(&b, &log, next(&log), 1, 0);
+            let _ = puts(&a, &log, next(&log), first, 0);
+            let mut done = puts(&b, &log, next(&log), second, spare());
+            if !done && std::env::var_os("PASS_THIRD").is_some() {
+                let c = open("c");
+                done = puts(&c, &log, next(&log), second, spare());
+            }
+            std::process::exit(i32::from(!done))
+        }
+        ["written-out", dir] => {
+            sync_the_logs(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
+        ["check", store, dir, log] => {
+            let (dir, log) = (PathBuf::from(dir), PathBuf::from(log));
+            let store = match held(store, &dir) {
+                Ok(store) => store,
+                Err(error) => {
+                    println!("OPEN\tERR\t{error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let puts = acknowledged(&log);
+            let absent: Vec<String> = puts
+                .iter()
+                .filter(|&&n| !store.present(n))
+                .map(u64::to_string)
+                .collect();
+            println!("SUM\tacked={}\tabsent={}", puts.len(), absent.len());
+            println!("ABSENT\t{}", absent.join(","));
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!(
+                "usage: tod-syncfault pass puts records|blobs|spool DIR LOG COUNT | pass spill|batch DIR LOG AHEAD BEHIND | pass pair records|blobs DIR LOG FIRST SECOND | pass written-out DIR | pass check records|blobs|spool DIR LOG"
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn numbered(log: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let puts = text.lines().filter_map(|line| {
+        let mut fields = line.split('\t');
+        match (fields.next(), fields.next()) {
+            (Some("C"), Some(n)) => n.parse::<u64>().ok(),
+            _ => None,
+        }
+    });
+    puts.max()
+}
