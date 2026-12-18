@@ -5272,6 +5272,17 @@ mod acceptance {
                 });
                 assert_eq!(fresh.did(), PassKind::Ended(EndCause::NotStarted));
                 assert_eq!(fresh.puts.withins().len(), usize::from(during_read));
+                assert_eq!(
+                    probed.probes(),
+                    vec![
+                        (ResourceHandle::Job(stored.job), Presence::Gone);
+                        1 + usize::from(during_read)
+                    ],
+                    "a revocation in the probe ends the wake at the denial, ahead of the second \
+                     read of the jobs; a revocation inside the command's read ends the repeat \
+                     quietly, and the wake reads the jobs again"
+                );
+                assert_eq!(fresh.puts.gets(), [], "no pass reads the command whole");
                 assert_eq!(world.submitted().len(), 1, "no repeat after revocation");
                 assert_eq!(world.rig.wait(stored.job).state, WaitState::Open);
             }
