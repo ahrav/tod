@@ -521,6 +521,50 @@ fn a_refused_open_leaves_an_empty_logs_mode() {
         fs::write(&logs[1], []).expect("restore the empty fixture");
         mode(&logs[1], 0o400);
     }
+    let resolved = control.canonicalize().expect("the spool path");
+    let read = sidecar(&resolved.join(FILE_NAME), "-wal");
+    let unread = OpenError::Failed {
+        step: "read the spool's metadata",
+        code: 5,
+    };
+    let rows = [
+        ("another mode behind the repair", &failed_connect, 0o640),
+        (
+            "a failed read of the log's entry by the undo",
+            &unread,
+            0o600,
+        ),
+    ];
+    for (row, answer, left) in rows {
+        alone(&control);
+        let planted = fs::symlink_metadata(&logs[1]).expect("the log stands");
+        let opened = IntakeSpool::enter(
+            &control,
+            |_| {
+                assert_eq!(log_mode(&logs[1]), (0o600, 0), "{row}: the repair ran");
+                if left == 0o640 {
+                    mode(&logs[1], left);
+                } else {
+                    super::FAIL_METADATA.set(Some(read.clone()));
+                }
+                Err(failed_connect.clone())
+            },
+            |dir| File::open(dir),
+            &File::sync_all,
+        );
+        assert_eq!(opened.map(drop).as_ref(), Err(answer), "{row}");
+        assert!(
+            super::FAIL_METADATA.with_borrow(Option::is_none),
+            "{row}: the undo's read of the log's entry met the fault"
+        );
+        let seen = fs::symlink_metadata(&logs[1]).expect("the log stands");
+        assert_eq!(
+            (seen.mode() & 0o7777, seen.len(), seen.ino()),
+            (left, 0, planted.ino()),
+            "{row}: the undo leaves the log's mode as that row left it"
+        );
+        mode(&logs[1], 0o400);
+    }
     let handle = IntakeSpool::open(&control).expect("the control opens");
     reads(&handle, &["a"]);
     assert_eq!(
