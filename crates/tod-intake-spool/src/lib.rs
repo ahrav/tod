@@ -15,13 +15,15 @@ mod tests;
 
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
@@ -71,6 +73,9 @@ const PARENT_SYNC: &str = "sync the spool directory's parent";
 const HOLD_STEP: &str = "hold the close checkpoint";
 const LIVE: &str = "hold the live spool";
 const LOG: &str = "find the spool's log as a regular file";
+const ONE_NAME: &str = "find the spool file under one name";
+const OWNER: &str = "find the spool's files under this process's user";
+const SCRATCH: &str = "build the scratch layout";
 const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
@@ -223,10 +228,12 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `NowOutOfRange`, `PathExists`, or `Failed` with its step for any other failure. A failed call keeps
+    /// `NowOutOfRange`, `PathExists`, `ApplicationId` for a `main.application_id` mismatch, `Layout` for a
+    /// `main.user_version` mismatch, `Schema` for a `schema` mismatch, or `Failed` with its step for any other
+    /// failure. A failed call keeps
     /// what it made. If `create` makes `dir` and then fails before the layout transaction commits, `open`
-    /// rejects the incomplete spool; after that commit `open` accepts it, and producers may have appended to
-    /// it. The operator removes the directory only where `open` rejects it and no producer has had its path.
+    /// rejects the incomplete spool; after that commit `open` runs its admission checks on it, and producers may
+    /// have appended to it. The operator removes the directory only where `open` rejects it and no producer has had its path.
     /// After a failed directory sync the caller removes what the call left only where that call made it and the
     /// caller has had exclusive access since, and creates again; the layout can already stand.
     pub fn create(dir: &Path, now: Timestamp) -> Result<Self, OpenError> {
@@ -341,15 +348,32 @@ impl IntakeSpool {
     }
 
     /// `open` requires an existing spool at `dir`: a directory with a regular file `spool.db`. Before
-    /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. Files of zero
-    /// or one byte yield `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
+    /// connecting, `open` rejects group or other permissions on `dir` or `spool.db` with `ModeBits`. In `sound`, a
+    /// `spool.db` with the same UID as a new pipe, one hard link, and a length of zero or one byte yields
+    /// `ApplicationId { found: 0 }`. For a longer file, `open` yields `Failed` where a rollback
     /// journal exists, the log has an irregular file type, or the log or its index is a regular file with more
     /// than one hard link.
+    /// After the `dir` mode check and before the `spool.db` mode check, `open` refuses a `spool.db` whose owner
+    /// differs from the owner UID of a new pipe, with `Failed` at "find the spool's files under this process's user"
+    /// and code 0. After the `spool.db` mode
+    /// check passes, `sound` refuses a `spool.db` with more than one hard link with `Failed` at "find the spool file
+    /// under one name" and code 0.
+    /// For a regular log file with one hard link, `sound` rejects an owner mismatch at "find the spool's files
+    /// under this process's user" and a nonempty log missing either the owner read bit or the owner write bit at
+    /// "find the spool's log as a regular file", each with code 0; an empty log passes whatever its mode.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
     /// exclusive advisory lock; while another SQLite client holds the file and its log holds frames, that check
     /// answers `Failed` with the engine's busy code 5 once the busy timeout has passed, and changes nothing.
+    /// If the check passes and the log is nonempty, `empty_log` calls `rewrite` and then truncates the log before
+    /// `open` returns the handle.
+    /// Under the exclusive lock, after `check_quiescent` succeeds and before `kept` opens the connection, `repair`
+    /// sets mode 0600 by path when the log is an empty regular file with one hard link, the same UID as a new pipe, and
+    /// its low nine permission bits differ from 0600.
+    /// Admission compares the stored schema rows with the layout's expected rows in the same read transaction, after
+    /// validating `main.user_version` and before reading `base.position`. A mismatch immediately returns
+    /// `OpenError::Schema` under either lock.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -364,14 +388,25 @@ impl IntakeSpool {
     ///
     /// # Errors
     ///
-    /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, or `Layout` for the corresponding validation
-    /// errors. For other failures, `Failed` identifies the step. The mode checks resolve entries by name, so the
+    /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Schema` for the corresponding
+    /// validation errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
+    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
+    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
+    /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
+    /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
+    /// `Failed` at "find the spool's log as a regular file" with code 0.
+    /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
     ///
     /// If the directory's sync fails, the engine attempts to remove the empty log when the last connection closes.
     /// A later successful `open` leaves both the earlier log's removal and the durability of its directory entry
-    /// uncertain.
+    /// uncertain. `admit` calls `empty_log` behind a successful `sync(live)`, so an `open` whose directory sync
+    /// fails returns before `rewrite` or the log checkpoint.
+    ///
+    /// A power loss after the `PRAGMA main.wal_checkpoint(TRUNCATE)` of `empty_log` and before its last `sync`
+    /// can leave the log's truncation unpersisted.
     pub fn open(dir: &Path) -> Result<Self, OpenError> {
         Self::enter(dir, connect, |dir: &Path| File::open(dir), &File::sync_all)
     }
@@ -411,12 +446,14 @@ impl IntakeSpool {
         if directory.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
+        let user = run_user().map_err(OpenError::io(OWNER))?;
         let path = dir.join(FILE_NAME);
         let file = entry(&path, fs::Metadata::is_file)?;
+        owned(&file, user)?;
         if file.permissions().mode() & 0o077 != 0 {
             return Err(OpenError::ModeBits);
         }
-        sound(&path)?;
+        sound(&path, user)?;
         let gate = gate(dir);
         let live = hold(dir).map_err(OpenError::io("open the spool directory"))?;
         let started = now();
@@ -442,17 +479,37 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
-                match check_quiescent(&path) {
+                match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
-                        let stood = optional_metadata(&sidecar(&path, "-wal"))?.is_some();
-                        let owed = if stood { Owed::Stood } else { Owed::Made };
-                        let kept = kept(&connect, &path)?;
-                        return Self::admit(kept, &path, Some(live), Some(base), sync, gated, owed);
+                        let log = sidecar(&path, "-wal");
+                        let (owed, prior) = match optional_metadata(&log)? {
+                            Some(found) => (Owed::Stood, repair(&log, &found, user)?),
+                            None => (Owed::Made, None),
+                        };
+                        let mut live = Some(live);
+                        let opened = kept(&connect, &path, user).and_then(|kept| {
+                            Self::admit(kept, &path, &mut live, Some(base), sync, gated, owed)
+                        });
+                        match opened {
+                            Err(error) => {
+                                if let Some((identity, mode)) = prior
+                                    && live.is_some()
+                                    && let Some(now) = optional_metadata(&log)?
+                                    && empty_identity(&now, user) == Some(identity)
+                                    && now.permissions().mode() & 0o7777 == OWNER_FILE
+                                {
+                                    fs::set_permissions(&log, Permissions::from_mode(mode))
+                                        .map_err(OpenError::io(LOG))?;
+                                }
+                                return Err(error);
+                            }
+                            Ok(handle) => return Ok(handle),
+                        }
                     }
                     Ok((base, log)) => {
-                        if let Some(kept) = joined(&connect, &path)? {
+                        if let Some(kept) = joined(&connect, &path, user)? {
                             let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
-                            let live = Some(live);
+                            let live = &mut Some(live);
                             return Self::admit(kept, &path, live, Some(base), sync, true, owed);
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
@@ -461,7 +518,7 @@ impl IntakeSpool {
                     Err(OpenError::Failed { step: CHECK, code })
                         if !exclusive && code & 0xff == 5 =>
                     {
-                        if let Some(kept) = joined(&connect, &path)? {
+                        if let Some(kept) = joined(&connect, &path, user)? {
                             return Self::adopt(kept, &path, Some(live), None, sync);
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
@@ -481,23 +538,27 @@ impl IntakeSpool {
         }
     }
 
-    /// `adopt` rechecks the file on `connection` while it holds the close checkpoint. A first open keeps `live`'s
-    /// lock exclusive until `sync` has passed, and the connection closes before `live` releases the lock. `path`
-    /// identifies the main database file.
+    /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.
     fn adopt(
         connection: Connection,
         path: &Path,
-        live: Option<File>,
+        mut live: Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
     ) -> Result<Self, OpenError> {
+        let live = &mut live;
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
+    /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
+    /// An error before the `live.try_lock_shared()` call leaves the file in `held`, so the caller still holds its
+    /// lock. If `shared` is `Err`, `connection` owns the file and drops it as `admit` returns the error. When `share`
+    /// is false, an error of `PRAGMA wal_autocheckpoint = 0` or of the last `set_db_config` also leaves the file in
+    /// `held`.
     fn admit(
         connection: Connection,
         path: &Path,
-        live: Option<File>,
+        held: &mut Option<File>,
         expected: Option<i64>,
         sync: &dyn Fn(&File) -> std::io::Result<()>,
         share: bool,
@@ -506,7 +567,7 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
-            live,
+            live: None,
         };
         connection
             .set_db_config(HOLD, true)
@@ -542,7 +603,7 @@ impl IntakeSpool {
             )
             .map_err(OpenError::engine("register delivery size check"))?;
         full(&connection)?;
-        if let Some(live) = &connection.live {
+        if let Some(live) = held.as_ref() {
             if let Err(error) = sync(live) {
                 if fs::symlink_metadata(sidecar(path, "-wal")).is_ok_and(|log| log.len() == 0) {
                     // The sync's error is the answer, also where this release fails.
@@ -553,7 +614,9 @@ impl IntakeSpool {
             empty_log(&mut connection.db, path, owed, sync)?;
             if share {
                 let started = std::time::Instant::now();
-                until(|| started.elapsed(), || live.try_lock_shared())?;
+                let shared = until(|| started.elapsed(), || live.try_lock_shared());
+                connection.live = held.take();
+                shared?;
             }
         } else if !matches!(owed, Owed::Nothing) {
             return Err(OpenError::Failed {
@@ -567,6 +630,7 @@ impl IntakeSpool {
         connection
             .set_db_config(HOLD, false)
             .map_err(OpenError::engine(HOLD_STEP))?;
+        connection.live = connection.live.or(held.take());
         Ok(Self {
             base,
             connection: Mutex::new(Some(connection)),
@@ -1092,7 +1156,7 @@ fn empty_log(
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
-    use std::os::unix::fs::FileExt;
+    use std::os::unix::fs::{FileExt, MetadataExt};
     let (absent, stood) = match owed {
         Owed::Nothing => return Ok(()),
         Owed::Made => (true, false),
@@ -1100,13 +1164,22 @@ fn empty_log(
         Owed::Stood => (false, true),
     };
     let name = sidecar(path, "-wal");
-    match (optional_metadata(&name)?, absent) {
-        (Some(log), _) if log.is_file() && !has_second_link(&log) => {}
+    let checked = match (optional_metadata(&name)?, absent) {
+        (Some(log), _) if log.is_file() && !has_second_link(&log) => log,
         (None, true) => return Ok(()),
         _ => return Err(OpenError::Failed { step: LOG, code: 0 }),
+    };
+    let log = File::options()
+        .read(true)
+        .write(true)
+        .open(&name)
+        .map_err(OpenError::io(LOG_SYNC))?;
+    let opened = log.metadata().map_err(OpenError::io(LOG_SYNC))?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) || has_second_link(&opened) {
+        return Err(OpenError::Failed { step: LOG, code: 0 });
     }
-    let log = File::open(&name).map_err(OpenError::io(LOG_SYNC))?;
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
+        rewrite(connection, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1122,6 +1195,55 @@ fn empty_log(
         return Ok(());
     }
     sync(&log).map_err(OpenError::io(LOG_SYNC))
+}
+
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
+    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
+    let (held, frames) = connection
+        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(OpenError::engine(EMPTY))?;
+    let (0, Ok(frames)) = (held, u64::try_from(frames)) else {
+        return Err(OpenError::Failed {
+            step: EMPTY,
+            code: 5,
+        });
+    };
+    let page: i64 = connection
+        .query_row("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(OpenError::engine(EMPTY))?;
+    let end = 32 + frames * (24 + page.unsigned_abs());
+    if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
+        let code = if busy(&error) { 5 } else { code(&error) };
+        return Err(OpenError::Failed { step: EMPTY, code });
+    }
+    let written = (|| {
+        let mut piece = vec![0; size(end)];
+        let mut at = 0;
+        while at < end {
+            let read = log.read_at(&mut piece[..size(end - at)], at)?;
+            if read == 0 && frames > 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            } else if read == 0 {
+                break;
+            }
+            log.write_all_at(&piece[..read], at)?;
+            at += read as u64;
+        }
+        sync(log)
+    })();
+    let ended = connection.execute_batch("ROLLBACK");
+    written.map_err(OpenError::io(LOG_SYNC))?;
+    ended.map_err(OpenError::engine(EMPTY))
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
@@ -1200,6 +1322,11 @@ fn check(connection: &Connection) -> Result<i64, OpenError> {
     if found != layout::LAYOUT {
         let known = layout::LAYOUT;
         return Err(OpenError::Layout { found, known });
+    }
+    let expected = layout_rows()?;
+    let limit = i64::try_from(expected.len() + 1).unwrap_or(i64::MAX);
+    if schema(&read, limit).map_err(OpenError::engine(CHECK))? != expected {
+        return Err(OpenError::Schema);
     }
     let base =
         number("SELECT position FROM base WHERE id = 1").map_err(OpenError::engine(CHECK))?;
@@ -1297,8 +1424,16 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 /// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
 /// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
 /// the log and its index.
-fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
-    let length = entry(path, fs::Metadata::is_file)?.len();
+fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
+    let file = entry(path, fs::Metadata::is_file)?;
+    owned(&file, user)?;
+    if has_second_link(&file) {
+        return Err(OpenError::Failed {
+            step: ONE_NAME,
+            code: 0,
+        });
+    }
+    let length = file.len();
     if length <= 1 {
         return Err(OpenError::ApplicationId { found: 0 });
     }
@@ -1312,7 +1447,13 @@ fn sound(path: &Path) -> Result<(u64, u64), OpenError> {
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
         None => Ok((length, 0)),
-        Some(log) if log.is_file() && !has_second_link(&log) => Ok((length, log.len())),
+        Some(log) if log.is_file() && !has_second_link(&log) => {
+            owned(&log, user)?;
+            if log.len() != 0 && log.permissions().mode() & OWNER_FILE != OWNER_FILE {
+                return Err(OpenError::Failed { step: LOG, code: 0 });
+            }
+            Ok((length, log.len()))
+        }
         Some(_) => Err(OpenError::Failed { step: LOG, code: 0 }),
     }
 }
@@ -1324,14 +1465,110 @@ fn has_second_link(entry: &fs::Metadata) -> bool {
     entry.nlink() > 1
 }
 
+/// A new pipe's owner UID identifies the user under which the process creates files.
+fn run_user() -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    if found.uid() != user {
+        return Err(OpenError::Failed {
+            step: OWNER,
+            code: 0,
+        });
+    }
+    Ok(())
+}
+
+/// The engine gives an empty log that it opens the low nine bits of the main file's mode, which are 0600 for a spool
+/// that `create` made, so `repair` sets `OWNER_FILE` by path on an empty log left by a crash between creation and
+/// the mode change. Path-based chmod works even at mode 0000.
+fn repair(log: &Path, found: &fs::Metadata, user: u32) -> Result<Option<RepairedMode>, OpenError> {
+    let Some(identity) = empty_identity(found, user) else {
+        return Ok(None);
+    };
+    if found.permissions().mode() & 0o777 != OWNER_FILE
+        && let Some(now) = optional_metadata(log)?
+        && empty_identity(&now, user) == Some(identity)
+        && now.permissions().mode() & 0o777 != OWNER_FILE
+    {
+        fs::set_permissions(log, Permissions::from_mode(OWNER_FILE)).map_err(OpenError::io(LOG))?;
+        return Ok(Some((identity, now.permissions().mode() & 0o7777)));
+    }
+    Ok(None)
+}
+
+type RepairedMode = ((u64, u64), u32);
+
+fn empty_identity(seen: &fs::Metadata, user: u32) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    (seen.is_file() && seen.nlink() == 1 && seen.len() == 0 && seen.uid() == user)
+        .then(|| (seen.dev(), seen.ino()))
+}
+
+const SCHEMA_ROWS: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+
+fn schema(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare(SCHEMA_ROWS)?;
+    let rows = statement.query_map([limit], |row| {
+        let cells = [row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?, row.get_ref(3)?];
+        let long = cells.iter().any(|cell| {
+            matches!(cell, ValueRef::Text(bytes) | ValueRef::Blob(bytes) if bytes.len() > layout::CELL)
+        });
+        Ok(if long { String::new() } else { format!("{cells:?}") })
+    })?;
+    rows.collect()
+}
+
+/// `layout_rows` derives the expected schema rows by applying `layout::STEP_1` to an in-memory database. The rows
+/// stay in `ROWS` for later calls. A failing call maps the error with `OpenError::engine(SCRATCH)` and returns
+/// before `ROWS.get_or_init`. If `schema` yields an empty row, `layout_rows` likewise leaves the result uncached and
+/// returns `Failed` at `SCRATCH` with code 0.
+fn layout_rows() -> Result<&'static [String], OpenError> {
+    static ROWS: OnceLock<Vec<String>> = OnceLock::new();
+    if let Some(rows) = ROWS.get() {
+        return Ok(rows);
+    }
+    fill_layout_rows(&ROWS, Connection::open_in_memory)
+}
+
+fn fill_layout_rows(
+    rows: &OnceLock<Vec<String>>,
+    scratch: impl FnOnce() -> rusqlite::Result<Connection>,
+) -> Result<&[String], OpenError> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(kept) = rows.get() {
+        return Ok(kept);
+    }
+    let built = scratch()
+        .and_then(|scratch| {
+            scratch.execute_batch(layout::STEP_1)?;
+            schema(&scratch, i64::MAX)
+        })
+        .map_err(OpenError::engine(SCRATCH))?;
+    if built.iter().any(String::is_empty) {
+        return Err(OpenError::Failed {
+            step: SCRATCH,
+            code: 0,
+        });
+    }
+    Ok(rows.get_or_init(|| built))
+}
+
 /// `kept` opens the connection a handle keeps and runs `sound` and `fits` again before its first read, which
 /// would otherwise meet a file moved in after the check.
 fn kept(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
     path: &Path,
+    user: u32,
 ) -> Result<Connection, OpenError> {
     let connection = connect(path)?;
-    let (length, log) = sound(path)?;
+    let (length, log) = sound(path, user)?;
     fits(&connection, path, length, log)?;
     Ok(connection)
 }
@@ -1343,6 +1580,7 @@ fn kept(
 fn joined(
     connect: &impl Fn(&Path) -> Result<Connection, OpenError>,
     path: &Path,
+    user: u32,
 ) -> Result<Option<Connection>, OpenError> {
     use std::os::unix::fs::MetadataExt;
     let identity = || -> Result<_, OpenError> {
@@ -1353,7 +1591,7 @@ fn joined(
     if optional_metadata(&sidecar(path, "-wal"))?.is_none() {
         return Ok(None);
     }
-    let connection = kept(connect, path)?;
+    let connection = kept(connect, path, user)?;
     connection
         .set_db_config(HOLD, true)
         .map_err(OpenError::engine(HOLD_STEP))?;
@@ -1373,11 +1611,11 @@ fn joined(
 
 /// The caller holds the spool directory's lock across the check and its handoff to the live connection. A
 /// lock that another SQLite client holds on the file answers the engine's busy code at once.
-fn check_quiescent(path: &Path) -> Result<(i64, u64), OpenError> {
+fn check_quiescent(path: &Path, user: u32) -> Result<(i64, u64), OpenError> {
     use std::fmt::Write;
     use std::os::unix::ffi::OsStrExt;
 
-    let (length, log) = sound(path)?;
+    let (length, log) = sound(path, user)?;
     let connection = if log != 0 {
         // The exclusive locking mode, set before the first read, makes the pager take the file's exclusive lock
         // through the process's shared lock records and rebuild the log's index in heap memory.

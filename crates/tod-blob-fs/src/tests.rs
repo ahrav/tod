@@ -122,6 +122,8 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
         store.get(lazy, &ContentHash::of(b"y")),
         Ok(Some(b"y".to_vec()))
     );
+    let idle = open_file(&store.path(lazy)).expect("open the file");
+    assert_eq!(store.adopt(lazy, idle), Err(OpenError::AlreadyOpen));
     let again = open_file(&store.path(lazy)).expect("open the file");
     again
         .execute_batch("BEGIN IMMEDIATE")
@@ -147,6 +149,8 @@ fn adopt_refuses_a_compartment_the_handle_holds_open() {
 
 #[test]
 fn adopt_refuses_a_connection_it_cannot_own() {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use std::sync::{Arc, Mutex};
     let dir = fresh("adopt_refuses_a_connection_it_cannot_own");
     let root = dir.join("root");
     let at = compartment(5);
@@ -191,6 +195,39 @@ fn adopt_refuses_a_connection_it_cannot_own() {
         Err(OpenError::Unsupported {
             check: "check the temporary schema"
         })
+    );
+    let setup = "PRAGMA synchronous = OFF; CREATE TEMP TABLE t (x);";
+    let mut connection = open_file(&path).expect("open the file");
+    connection
+        .execute_batch(setup)
+        .expect("prepare the connection");
+    let pragmas = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&pragmas);
+    connection
+        .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } = context.action
+            {
+                seen.lock()
+                    .expect("the log's lock")
+                    .push(format!("{pragma_name}={}", pragma_value.unwrap_or("")));
+            }
+            Authorization::Allow
+        }))
+        .expect("install the authorizer");
+    assert_eq!(
+        store.adopt(at, connection),
+        Err(OpenError::Unsupported {
+            check: "check the temporary schema"
+        }),
+        "{setup}"
+    );
+    let pragmas = pragmas.lock().expect("the log's lock");
+    assert!(
+        pragmas.iter().any(|pragma| pragma == "synchronous=2"),
+        "{setup}: {pragmas:?}"
     );
     assert_eq!(
         store.get(at, &ContentHash::of(b"z")),
@@ -479,6 +516,53 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         drop(store);
         dir.finish();
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_first_put_answers_a_log_that_cannot_be_opened() {
+    let control = Path::new("/proc/sys/vm/compact_memory");
+    assert!(control.exists(), "the host holds {}", control.display());
+    let at = compartment(12);
+    let (dir, root) = stored(
+        "the_first_put_answers_a_log_that_cannot_be_opened",
+        at,
+        b"w",
+    );
+    let store = open(&root);
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"w")),
+        Ok(Some(b"w".to_vec()))
+    );
+    let log = crate::file::sidecar(&store.path(at), "-wal");
+    let aside = dir.made_file(dir.join("log-aside"));
+    fs::rename(&log, &aside).expect("move the log's name aside");
+    std::os::unix::fs::symlink(control, &log).expect("link the log's name to the control file");
+    assert_eq!(
+        fs::File::open(&log).map(drop).map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "the system denies a read open of {}",
+        control.display()
+    );
+    let put = store.put(at, b"w");
+    fs::remove_file(&log).expect("remove the link");
+    fs::rename(&aside, &log).expect("restore the log's name");
+    let error = put.expect_err("the log cannot be opened");
+    assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
+    let fault = store
+        .fault()
+        .expect("a failed open of the log quarantines the handle");
+    assert_eq!(
+        (fault.step, fault.class, fault.code),
+        ("sync the compartment's log", crate::ErrorClass::Io, 13),
+        "{fault}"
+    );
+    assert_eq!(
+        store.get(at, &ContentHash::of(b"w")),
+        Ok(Some(b"w".to_vec()))
+    );
+    drop(store);
+    dir.finish();
 }
 
 #[test]
@@ -2261,6 +2345,11 @@ fn a_put_past_the_page_limit_fails_and_the_compartment_reopens() {
         .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 2))
         .expect("lower the page limit");
     store.adopt(home, lowered).expect("adopt a connection");
+    assert_eq!(
+        pragma(&store, home, "max_page_count"),
+        pages + 2,
+        "adopt keeps it"
+    );
     assert_eq!(store.put(home, second), Ok(ContentHash::of(second)));
     assert_eq!(
         pragma(&store, home, "max_page_count"),
@@ -3416,6 +3505,11 @@ mod directory_sync {
             built.exists(),
             !by_get,
             "a compartment not yet open was built at the path"
+        );
+        assert_eq!(
+            store.get(target, &ContentHash::of(b"n")),
+            Ok(None),
+            "the refused put stored nothing"
         );
         drop(store);
         dir.finish();
