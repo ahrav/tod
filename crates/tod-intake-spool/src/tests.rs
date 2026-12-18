@@ -12541,3 +12541,186 @@ fn a_join_whose_admission_takes_no_share_keeps_the_attempts_share_behind_the_ste
     );
     case.remove();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_created_handle_keeps_its_locks_on_the_index_behind_a_stepped_handles_drop() {
+    let mut case = case("created-locks");
+    let (dir, created) = spool(&mut case);
+    let main = dir.join(FILE_NAME);
+    let index = super::sidecar(&main, "-shm");
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    let byte = dms_row();
+    assert_eq!(dms_lock(&index), byte, "ahead");
+    let live = File::open(&dir).expect("open the spool directory");
+    let stepped = IntakeSpool::admit(
+        connect(&main).expect("a connection of its own"),
+        &main,
+        &mut Some(live),
+        None,
+        &File::sync_all,
+        true,
+        super::Owed::Bytes,
+    )
+    .expect("an admission that runs the step");
+    assert_eq!(
+        log_length(&dir),
+        0,
+        "beside the stepped handle: the log that its step emptied"
+    );
+    drop(stepped);
+    assert_eq!(
+        (dms_lock(&index), shared_index(&dir)),
+        (byte, (1, 1)),
+        "behind the stepped handle's drop: the created handle's lock, and the descriptor that the step opened"
+    );
+    let batch = created.read(&name, Position::START, 2).expect("read");
+    assert_eq!(
+        batch.arrivals(),
+        [arrival("a")],
+        "the created handle reads its delivery"
+    );
+    drop(created);
+    assert_eq!(
+        (shared_index(&dir), index_links(&dir)),
+        ((0, 0), 0),
+        "behind the created handle's drop"
+    );
+    case.remove();
+}
+
+#[test]
+fn a_last_word_of_other_bytes_in_the_last_admitted_frame_refuses_the_open() {
+    let mut case = case("last-word");
+    let (dir, _) = two_commits(&mut case, false);
+    let before = files(&dir);
+    let mut copy = before.1.clone();
+    let last = copy.len() - 1;
+    copy[last] ^= 1;
+    let big = copy[3] & 1 == 1;
+    let summed = |log: &[u8]| {
+        let mut sum = sums((0, 0), &log[..24], big);
+        for frame in log[32..].as_chunks::<4_120>().0 {
+            sum = sums(sums(sum, &frame[..8], big), &frame[24..], big);
+        }
+        sum
+    };
+    let (live, other) = (summed(&before.1), summed(&copy));
+    assert_eq!(
+        (copy.len(), other.0, other.1 == live.1),
+        (32 + 6 * 4_120, live.0, false),
+        "the copy keeps the log's length and differs in the last byte of the sixth frame's page, so its running \
+         sum keeps the first word and changes the second"
+    );
+    let (log, written) = (super::sidecar(&dir.join(FILE_NAME), "-wal"), copy.clone());
+    let stop = stopped(&dir, false, at_begin(move || overwrite(&log, &written)));
+    refused_at_the_stop(&stop, "a last word of other bytes");
+    drop(stop);
+    left(
+        &dir,
+        &before.0,
+        &copy,
+        &[arrival("first"), arrival("a")],
+        "a last word of other bytes",
+    );
+    case.remove();
+}
+
+#[test]
+fn a_log_one_byte_short_of_its_admitted_frames_refuses_the_open_ahead_of_its_first_read() {
+    let mut case = case("one-byte-short");
+    let (dir, _) = two_commits(&mut case, false);
+    let before = files(&dir);
+    let short = before.1.len() - 1;
+    let log = super::sidecar(&dir.join(FILE_NAME), "-wal");
+    let length = u64::try_from(short).expect("a length");
+    drop(positioned());
+    let stop = stopped(&dir, false, at_begin(move || set_len(&log, length)));
+    assert_eq!(
+        (short, positioned()),
+        (32 + 6 * 4_120 - 1, vec![]),
+        "the log ends one byte ahead of its sixth admitted frame's end, and no positioned call reads or writes it"
+    );
+    refused_at_the_stop(&stop, "a log one byte short");
+    drop(stop);
+    left(
+        &dir,
+        &before.0,
+        &before.1[..short],
+        &[arrival("first"), arrival("a")],
+        "a log one byte short",
+    );
+    case.remove();
+}
+
+#[test]
+fn a_log_header_whose_one_salt_alone_differs_under_a_checksum_that_holds_refuses_the_open() {
+    let wide = |big: bool| {
+        if big {
+            4_096_u32
+        } else {
+            4_096_u32.swap_bytes()
+        }
+    };
+    let legs = [
+        (
+            "the first salt alone",
+            [(8, 1_u32), (12, u32::MAX), (16, u32::MAX)],
+            (false, true),
+        ),
+        (
+            "the second salt alone",
+            [(8, 1), (12, u32::MAX - 1), (20, 1)],
+            (true, false),
+        ),
+    ];
+    for (leg, changes, equal) in legs {
+        let mut case = case("one-salt");
+        let (dir, _) = two_commits(&mut case, false);
+        let before = files(&dir);
+        let mut copy = before.1.clone();
+        let big = copy[3] & 1 == 1;
+        for (at, times) in changes {
+            let by = wide(big).wrapping_mul(times);
+            let bytes: [u8; 4] = copy[at..at + 4].try_into().expect("four bytes");
+            let word = if big {
+                u32::from_be_bytes(bytes).wrapping_add(by).to_be_bytes()
+            } else {
+                u32::from_le_bytes(bytes).wrapping_add(by).to_le_bytes()
+            };
+            copy[at..at + 4].copy_from_slice(&word);
+        }
+        assert_eq!(
+            (
+                sums((0, 0), &copy[..24], big),
+                copy[24..32] == before.1[24..32],
+                (
+                    copy[16..20] == before.1[16..20],
+                    copy[20..24] == before.1[20..24]
+                ),
+                (&before.1[8..12], &copy[8..12])
+            ),
+            (
+                sums((0, 0), &before.1[..24], big),
+                true,
+                equal,
+                (&4_096_u32.to_be_bytes()[..], &8_192_u32.to_be_bytes()[..])
+            ),
+            "{leg}: the header's running sum and its stored checksum stand, one salt differs, and the header \
+             names a page of 8,192 bytes where it named 4,096"
+        );
+        let (log, written) = (super::sidecar(&dir.join(FILE_NAME), "-wal"), copy.clone());
+        drop(positioned());
+        let stop = stopped(&dir, false, at_begin(move || overwrite(&log, &written)));
+        refused_at_the_stop(&stop, leg);
+        assert_eq!(
+            positioned(),
+            vec![("read", 0, 32)],
+            "{leg}: the log header's read alone"
+        );
+        drop(stop);
+        left(&dir, &before.0, &copy, &[arrival("first")], leg);
+        case.remove();
+    }
+}
