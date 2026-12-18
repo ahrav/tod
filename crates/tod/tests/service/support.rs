@@ -15,13 +15,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
-use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
-use tod::serve::wire::{self, Wired};
-use tod::serve::{Host, Stops};
-use tod::serve::{Reads, References};
+use tod::serve::{Host, References, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
@@ -29,31 +26,15 @@ use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
-    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_reference_reader::Ended;
-use tod_store_sqlite::{HostClock, SqliteStore};
+use tod_store_sqlite::SqliteStore;
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
-use rustls::pki_types::CertificateDer;
-
-pub const LINE: [&str; 10] = [
-    "--mode",
-    "shadow",
-    "--bind",
-    "127.0.0.1",
-    "--port",
-    "0",
-    "--destination",
-    "private",
-    "--region",
-    "test-1",
-];
+#[path = "case.rs"]
+mod case;
+pub use case::*;
 
 pub const START: u64 = 1_750_000_000_000;
-
-pub const DEADLINE: Duration = Duration::from_secs(60);
 
 pub fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
@@ -61,76 +42,6 @@ pub fn words(line: &[&str]) -> Vec<OsString> {
 
 pub fn line() -> Vec<OsString> {
     words(&LINE)
-}
-
-pub struct Case {
-    dir: PathBuf,
-    made: (u64, u64),
-}
-
-impl Case {
-    pub fn new(name: &str) -> Self {
-        let root =
-            fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("the scratch root resolves");
-        let scratch = stores::Scratch::new(&root, name).expect("a new case directory");
-        let dir = scratch.path().to_path_buf();
-        let made = fs::symlink_metadata(&dir).expect("the case directory reads");
-        Self {
-            dir,
-            made: (made.dev(), made.ino()),
-        }
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.dir
-    }
-
-    pub fn layout(&self) -> Layout {
-        Layout::new(&self.dir).expect("the case root resolves")
-    }
-
-    pub fn finish(self) {
-        self.unreplaced();
-        fs::remove_dir_all(&self.dir).expect("the case's directory is removed");
-    }
-
-    pub fn finish_empty(self, child: &str) {
-        self.unreplaced();
-        let inner = self.dir.join(child);
-        fs::remove_dir(&inner).expect("the case's one directory is empty and removed");
-        fs::remove_dir(&self.dir).expect("the case's directory is empty and removed");
-    }
-
-    fn unreplaced(&self) {
-        let found = fs::symlink_metadata(&self.dir).expect("the case directory reads");
-        assert!(
-            found.is_dir() && (found.dev(), found.ino()) == self.made,
-            "{} is another directory than the one the case made",
-            self.dir.display()
-        );
-    }
-}
-
-#[derive(Clone)]
-pub struct StoreClock(Arc<AtomicU64>);
-
-impl StoreClock {
-    pub fn at(millis: u64) -> Self {
-        Self(Arc::new(AtomicU64::new(millis)))
-    }
-
-    pub fn host(&self) -> HostClock {
-        let reading = Arc::clone(&self.0);
-        Arc::new(move || Timestamp::from_millis(reading.load(Ordering::SeqCst)))
-    }
-
-    pub fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-
-    pub fn advance(&self, millis: u64) {
-        self.0.fetch_add(millis, Ordering::SeqCst);
-    }
 }
 
 pub fn stops(hook: impl Fn(Stop<'_>) + Send + Sync + 'static) -> Stops {
@@ -183,14 +94,6 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         woke
     });
     (reset, guarded)
-}
-
-pub fn fns() -> HostFns {
-    HostFns {
-        file_system: |_| Some(XFS.to_owned()),
-        umask: || Some(0o022),
-        sync: fs::File::sync_all,
-    }
 }
 
 pub fn private_dirs(dir: &Path) {
@@ -392,23 +295,6 @@ pub fn status(layout: &Layout) -> (String, serde_json::Value) {
     (status, file["reason"].clone())
 }
 
-pub fn inode(path: &Path) -> u64 {
-    fs::symlink_metadata(path).expect("the name reads").ino()
-}
-
-pub fn listing(dir: &Path) -> Vec<(String, u64)> {
-    let mut names: Vec<(String, u64)> = fs::read_dir(dir)
-        .expect("a listing")
-        .map(|entry| {
-            let entry = entry.expect("an entry");
-            let name = entry.file_name().into_string().expect("a UTF-8 name");
-            (name, inode(&entry.path()))
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 pub fn source() -> SourceId {
     SourceId::new("intake").expect("the source's name")
 }
@@ -426,28 +312,6 @@ pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
 }
 
-pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
-    wired_at(case.root(), clock)
-}
-
-pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
-    wired_with(root, clock, &keys())
-}
-
-pub fn wired_with(root: &Path, clock: &StoreClock, keys: &Keys) -> Wired {
-    let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let stand_in = StandIn::serving(keys);
-    let wired = wire::wire(
-        &args,
-        root,
-        &clock.host(),
-        &no_stops(),
-        reads(&stand_in),
-        fns(),
-    );
-    wired.expect("the root wires")
-}
-
 /// `board` shows the loop's documents in a slot of its own, with the gate's counts at 0.
 pub fn board(
     stepper: &tod::serve::run::Stepper,
@@ -456,15 +320,6 @@ pub fn board(
 ) -> tod::serve::run::Board {
     let counts = Box::new(tod::serve::run::GateCounts::default);
     tod::serve::run::Board::new(stepper, health, Arc::clone(spool), counts)
-}
-
-pub fn reads(stand_in: &StandIn) -> Reads {
-    Reads {
-        references: references(),
-        client: stand_in.program().to_path_buf(),
-        deadline: tod::serve::READ_DEADLINE,
-        wait: guarded_read(),
-    }
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -612,6 +467,7 @@ pub struct Child {
     events: Receiver<Piped>,
     pipes: [Pipe; 2],
     grouped: bool,
+    kept: Vec<Box<dyn Send>>,
 }
 
 impl Child {
@@ -650,6 +506,7 @@ impl Child {
             events,
             pipes: Default::default(),
             grouped: false,
+            kept: Vec::new(),
         };
         if let Some(out) = out {
             child.attach(OUT, out, CAPTURE);
@@ -762,12 +619,66 @@ impl Child {
         line.unwrap_or_else(|stopped| panic!("{}", stopped.why))
     }
 
+    /// `reached` returns `Ok(())` when `done()` returns true within the child's deadline, including on the final
+    /// call after `try_wait()` reports exit. It answers `Err` once the deadline has passed, or once the child has
+    /// ended and `done()` still returns false. Each poll calls `done()` before `try_wait()` can reap the child and
+    /// release its PID for reuse.
+    pub fn reached(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(true, done)
+    }
+
+    /// `reached_alive` uses the same deadline as `reached` and calls `done()` only while the child retains its
+    /// PID, so PID-based checks precede PID reuse.
+    pub fn reached_alive(&mut self, done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        self.polled(false, done)
+    }
+
+    fn polled(&mut self, behind: bool, mut done: impl FnMut() -> bool) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            if done() {
+                return self.remaining().map(drop);
+            }
+            if self
+                .process
+                .try_wait()
+                .expect("the child status reads")
+                .is_some()
+            {
+                if behind && done() {
+                    return self.remaining().map(drop);
+                }
+                self.drained()?;
+                return Err(self.stop("ended"));
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn until(&mut self, what: &str, done: impl FnMut() -> bool) {
+        if let Err(stopped) = self.reached(done) {
+            panic!("{} before {what}", stopped.why);
+        }
+    }
+
     pub fn id(&self) -> u32 {
         self.process.id()
     }
 
-    pub fn signal(&self, number: i32) -> bool {
-        signal(self.process.id(), number)
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_zombie(&mut self) -> Result<(), Stopped> {
+        loop {
+            self.remaining()?;
+            if process_state(self.id()) == 'Z' {
+                return self.remaining().map(drop);
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    pub fn signal(&mut self, number: i32) -> bool {
+        let ended = self.process.try_wait().expect("the child status reads");
+        ended.is_none() && signal(self.process.id(), number)
     }
 
     pub fn close_input(&mut self) {
@@ -776,6 +687,12 @@ impl Child {
 
     pub fn expire_in(&mut self, left: Duration) {
         self.end = Instant::now() + left;
+    }
+
+    /// `kept` stays alive throughout the guard's destructor.
+    pub fn keeping(mut self, kept: impl Send + 'static) -> Self {
+        self.kept.push(Box::new(kept));
+        self
     }
 
     pub fn feed(&mut self, input: &[u8]) {
@@ -855,29 +772,56 @@ impl Drop for Child {
     }
 }
 
-/// A separate non-blocking handle preserves the blocking mode of file descriptor 1.
+/// The separate non-blocking handle preserves the blocking mode of `pipe`. `NONBLOCK` is the target's
+/// `O_NONBLOCK`.
 #[cfg(target_os = "linux")]
-pub fn fill_standard_output() -> usize {
+pub fn fill(pipe: impl std::os::fd::AsFd) -> usize {
+    fill_within(pipe.as_fd(), 1 << 24)
+}
+
+/// `fill_within` returns the number of newline bytes written before `WouldBlock`. It panics if the first write
+/// would block or all `budget` writes succeed.
+#[cfg(target_os = "linux")]
+pub fn fill_within(pipe: std::os::fd::BorrowedFd<'_>, budget: usize) -> usize {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    const NONBLOCK: i32 = 0o4000;
-    let mut pipe = fs::OpenOptions::new()
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
+        [b'm', b'i', b'p', b's', ..] => 0x0080,
+        b"sparc" | b"sparc64" => 0x4000,
+        _ => 0o4000,
+    };
+    let path = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+    let kind = fs::metadata(&path).expect("the descriptor's metadata");
+    assert!(kind.file_type().is_fifo(), "{path} names a pipe");
+    let mut writer = fs::OpenOptions::new()
         .write(true)
         .custom_flags(NONBLOCK)
-        .open("/proc/self/fd/1")
-        .expect("standard output opens again");
-    let mut filled = 0;
-    loop {
-        match pipe.write(b"\n") {
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return filled,
-            Err(error) => panic!("standard output fills: {error}"),
+        .open(&path)
+        .expect("the pipe opens again");
+    for filled in 0..budget {
+        match writer.write(b"\n") {
+            Ok(1) => {}
+            Ok(count) => panic!("{path} answers {count} to a one-byte write"),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(filled > 0, "{path} takes a byte");
+                return filled;
+            }
+            Err(error) => panic!("the pipe fills: {error}"),
         }
     }
+    panic!("{path} fills within {budget} bytes");
 }
 
 pub const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
+
+#[cfg(target_os = "linux")]
+pub fn process_state(pid: u32) -> char {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("the child's process state");
+    let (_, fields) = stat.rsplit_once(')').expect("the child's command name");
+    fields.trim_start().chars().next().expect("the state field")
+}
 
 unsafe extern "C" {
     /// For `pid > 0`, POSIX `kill` targets one process, and for `pid < -1` each process of the group `-pid`. The
@@ -982,321 +926,6 @@ pub fn idle(stepped: &Stepped) -> bool {
     }
 }
 
-/// `keys()` generates the listener credentials and the front's certificate in memory. `chain_pem` holds the leaf
-/// and the intermediate that signs it, and `authority` is the root that signs the intermediate. `front_pem` holds
-/// the front's self-signed certificate, the trust anchor, and `front_key_pem` its private key.
-pub struct Keys {
-    pub key_pem: String,
-    pub chain_pem: String,
-    pub authority: CertificateDer<'static>,
-    pub front_key_pem: String,
-    pub front_pem: String,
-}
-
-pub fn keys() -> Keys {
-    let authority = |name: &str| {
-        let mut params = CertificateParams::new(Vec::new()).expect("parameters");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, name);
-        (params, KeyPair::generate().expect("a key"))
-    };
-    let (root, root_key) = authority("case root");
-    let root_cert = root.self_signed(&root_key).expect("the root");
-    let (middle, middle_key) = authority("case intermediate");
-    let middle_cert = middle
-        .signed_by(&middle_key, &Issuer::new(root, root_key))
-        .expect("the intermediate");
-    let leaf_key = KeyPair::generate().expect("a key");
-    let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
-    let leaf = leaf
-        .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
-        .expect("the leaf");
-    let (front_pem, front_key_pem) = front("case front");
-    Keys {
-        key_pem: leaf_key.serialize_pem(),
-        chain_pem: leaf.pem() + &middle_cert.pem(),
-        authority: root_cert.der().clone(),
-        front_key_pem,
-        front_pem,
-    }
-}
-
-/// `front` returns a self-signed certificate made from default parameters and a common name, and its key, each
-/// in PEM text.
-pub fn front(name: &str) -> (String, String) {
-    let key = KeyPair::generate().expect("a key");
-    let mut params = CertificateParams::new(Vec::new()).expect("parameters");
-    params
-        .distinguished_name
-        .push(rcgen::DnType::CommonName, name);
-    let certificate = params.self_signed(&key).expect("the front's certificate");
-    (certificate.pem(), key.serialize_pem())
-}
-
-/// `O_NONBLOCK` of Linux: an open of a named pipe for writing with this flag returns at once, and where a reader
-/// waits in its open, that open returns too.
-const NONBLOCK: i32 = 0o4000;
-
-/// `PIN` encodes Linux `O_PATH | O_NOFOLLOW` on aarch64, arm, x86_64, x86, and riscv64.
-const PIN: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
-    0o10000000 | 0o100000
-} else {
-    0o10000000 | 0o400000
-};
-
-/// `pinned` checks the FIFO type and `(device, inode)` pair `made` on the same descriptor it returns.
-fn pinned(pipe: &Path, made: (u64, u64)) -> std::io::Result<fs::File> {
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    let mut open = fs::OpenOptions::new();
-    let pin = open.read(true).custom_flags(PIN).open(pipe)?;
-    let held = pin.metadata()?;
-    if held.file_type().is_fifo() && (held.dev(), held.ino()) == made {
-        Ok(pin)
-    } else {
-        Err(ErrorKind::InvalidInput.into())
-    }
-}
-
-pub const KEY: &str = "tod-tls-key";
-pub const CHAIN: &str = "tod-tls-cert";
-pub const ANCHOR: &str = "tod-front-cert";
-
-pub fn references() -> References {
-    References {
-        key: Some(KEY.to_owned()),
-        chain: Some(CHAIN.to_owned()),
-        anchor: Some(ANCHOR.to_owned()),
-    }
-}
-
-pub fn unwired() -> References {
-    References {
-        anchor: None,
-        ..references()
-    }
-}
-
-pub fn answer(kind: &str, value: &str) -> String {
-    let parameter = serde_json::json!({"Name": "case", "Type": kind, "Value": value, "Version": 1});
-    serde_json::json!({ "Parameter": parameter }).to_string()
-}
-
-pub struct StandIn {
-    case: Case,
-    program: PathBuf,
-    pipes: Vec<(String, (u64, u64))>,
-    writers: Vec<std::process::Child>,
-    feeders: Vec<std::thread::JoinHandle<()>>,
-}
-
-/// `Hold` lets the caller control the write end of a stand-in's pipe and read the PID of the last stand-in
-/// started for that reference.
-#[derive(Clone)]
-pub struct Hold {
-    pipe: PathBuf,
-    made: (u64, u64),
-    pid: PathBuf,
-}
-
-impl Hold {
-    /// `reached` returns the pipe's write end once a stand-in has opened the pipe to read it. Keeping the
-    /// returned file open delays EOF. `reached` panics if the wait for the open result exceeds `DEADLINE`.
-    pub fn reached(&self) -> fs::File {
-        let (pipe, made) = (self.pipe.clone(), self.made);
-        let (sender, opened) = mpsc::channel();
-        std::thread::spawn(move || {
-            let end = pinned(&pipe, made).and_then(|pin| {
-                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
-                fs::OpenOptions::new().write(true).open(name)
-            });
-            let _ = sender.send(end);
-        });
-        let end = opened.recv_timeout(DEADLINE);
-        let end = end.expect("a stand-in opens the held pipe inside the hang guard");
-        end.expect("the pipe's name holds the pipe that the stand-in made")
-    }
-
-    pub fn pid(&self) -> u32 {
-        let text = fs::read_to_string(&self.pid).expect("the stand-in's process id");
-        text.trim().parse().expect("a process id")
-    }
-}
-
-impl StandIn {
-    pub fn new() -> Self {
-        let case = Case::new("stand-in");
-        let dir = case.root().to_path_buf();
-        let text = dir.to_str().expect("a UTF-8 scratch path");
-        assert!(
-            !text.contains(['"', '$', '`', '\\']),
-            "the scratch path quotes plainly: {text}"
-        );
-        let program = dir.join("client");
-        let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
-        let script = format!(
-            "#!/bin/sh\numask 077\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\nprintf '%s\\n' \"$$\" > \"{text}/pid-$name\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
-        );
-        fs::write(&program, script).expect("the stand-in program");
-        fs::set_permissions(
-            &program,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .expect("the stand-in runs");
-        Self {
-            case,
-            program,
-            pipes: Vec::new(),
-            writers: Vec::new(),
-            feeders: Vec::new(),
-        }
-    }
-
-    pub fn serving(keys: &Keys) -> Self {
-        let mut stand_in = Self::new();
-        stand_in.serve(keys);
-        stand_in
-    }
-
-    pub fn program(&self) -> &Path {
-        &self.program
-    }
-
-    pub fn root(&self) -> &Path {
-        self.case.root()
-    }
-
-    pub fn writers(&self) -> Vec<u32> {
-        self.writers.iter().map(std::process::Child::id).collect()
-    }
-
-    /// `report` reads the last start of the stand-in for `reference`: its home, its working directory, the targets
-    /// of its standard input and standard error, and its arguments, one a line.
-    pub fn report(&self, reference: &str) -> Vec<String> {
-        let report = fs::read_to_string(self.root().join(format!("report-{reference}")));
-        let report = report.expect("the stand-in's report");
-        report.lines().map(str::to_owned).collect()
-    }
-
-    /// `order` returns the references the stand-in was started for, in the order of its starts.
-    pub fn order(&self) -> Vec<String> {
-        match fs::read_to_string(self.root().join("order")) {
-            Ok(order) => order.lines().map(str::to_owned).collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(error) => panic!("the stand-in's order: {error}"),
-        }
-    }
-
-    pub fn pipe(&self, reference: &str) -> PathBuf {
-        self.root().join(format!("pipe-{reference}"))
-    }
-
-    pub fn serve(&mut self, keys: &Keys) {
-        self.answer(KEY, &answer("SecureString", &keys.key_pem));
-        self.answer(CHAIN, &answer("String", &keys.chain_pem));
-        self.answer(ANCHOR, &answer("String", &keys.front_pem));
-    }
-
-    fn made(&mut self, reference: &str) -> (u64, u64) {
-        if let Some((_, made)) = self.pipes.iter().find(|(held, _)| held == reference) {
-            return *made;
-        }
-        assert!(
-            !reference.contains('/'),
-            "{reference} names one entry of the stand-in's directory"
-        );
-        let pipe = self.pipe(reference);
-        let made = Command::new("mkfifo")
-            .args(["-m", "600"])
-            .arg(&pipe)
-            .status();
-        assert!(made.expect("mkfifo runs").success(), "a named pipe");
-        let held = fs::symlink_metadata(&pipe).expect("the pipe reads");
-        let made = (held.dev(), held.ino());
-        self.pipes.push((reference.to_owned(), made));
-        made
-    }
-
-    pub fn hold(&mut self, reference: &str) -> Hold {
-        Hold {
-            made: self.made(reference),
-            pipe: self.pipe(reference),
-            pid: self.root().join(format!("pid-{reference}")),
-        }
-    }
-
-    /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
-    pub fn answer(&mut self, reference: &str, text: &str) {
-        let written = self.write(reference, text);
-        written.expect("the pipe's name holds the pipe that the stand-in made");
-    }
-
-    pub fn write(&mut self, reference: &str, text: &str) -> std::io::Result<()> {
-        let made = self.made(reference);
-        let pin = pinned(&self.pipe(reference), made)?;
-        let mut writer = Command::new("/bin/sh")
-            .args(["-c", "exec /bin/cat > /proc/self/fd/1"])
-            .stdin(Stdio::piped())
-            .stdout(pin)
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut input = writer.stdin.take().expect("the writer's input");
-        let text = text.as_bytes().to_vec();
-        self.writers.push(writer);
-        self.feeders.push(std::thread::spawn(move || {
-            let _ = input.write_all(&text);
-        }));
-        Ok(())
-    }
-}
-
-impl Drop for StandIn {
-    fn drop(&mut self) {
-        for mut writer in self.writers.drain(..) {
-            let _ = writer.kill();
-            let _ = writer.wait();
-        }
-        for feeder in self.feeders.drain(..) {
-            let _ = feeder.join();
-        }
-        for (reference, made) in &self.pipes {
-            if let Ok(pin) = pinned(&self.pipe(reference), *made) {
-                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
-                let mut release = fs::OpenOptions::new();
-                std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
-                drop(release.open(name));
-            }
-        }
-        let root = self.case.root();
-        let held = fs::symlink_metadata(root);
-        let made = |held: fs::Metadata| held.is_dir() && (held.dev(), held.ino()) == self.case.made;
-        if !held.is_ok_and(made) {
-            assert!(
-                std::thread::panicking(),
-                "{} is another directory than the one the stand-in made",
-                root.display()
-            );
-            return;
-        }
-        let order = fs::read_to_string(root.join("order")).unwrap_or_default();
-        let started = order.lines().filter(|reference| !reference.contains('/'));
-        let marks = started
-            .flat_map(|reference| [format!("report-{reference}"), format!("pid-{reference}")]);
-        let pipes = self.pipes.iter();
-        let pipes = pipes.map(|(reference, _)| format!("pipe-{reference}"));
-        let own = ["client".to_owned(), "order".to_owned()].into_iter();
-        for name in own.chain(marks).chain(pipes) {
-            let _ = fs::remove_file(root.join(name));
-        }
-        let removed = fs::remove_dir(root);
-        assert!(
-            removed.is_ok() || std::thread::panicking(),
-            "the stand-in's directory holds its own entries alone: {removed:?}"
-        );
-    }
-}
-
 pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
     let (wait, stops) = guarded(wait, stops);
     Host {
@@ -1308,19 +937,6 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: guarded_read(),
     }
-}
-
-/// `guarded_read` waits for a read's end up to `DEADLINE`, the cases' hang guard, whatever deadline it is given.
-pub fn guarded_read() -> tod_reference_reader::Wait {
-    Box::new(|ended: &Ended, _| read_within(ended, DEADLINE))
-}
-
-pub fn read_within(ended: &Ended, guard: Duration) -> bool {
-    assert!(
-        ended.within(guard),
-        "the reference read exceeded the hang guard"
-    );
-    true
 }
 
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
@@ -1695,6 +1311,7 @@ pub fn scanned_beside(
     needles: &[Vec<u8>],
     kept: impl Fn(&Path) -> bool,
 ) -> Result<Vec<PathBuf>, String> {
+    const NONBLOCK: i32 = 0o4000;
     let mut files = Vec::new();
     files_under(root, &mut files);
     let mut held = Vec::new();

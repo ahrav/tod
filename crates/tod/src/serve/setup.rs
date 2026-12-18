@@ -24,7 +24,7 @@ use super::health::Reason;
 use super::host::{HostFns, XFS};
 use super::layout::{LEFTOVERS, Layout, SINK, SPOOL};
 use super::stop::Stop;
-use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, RECORDS, Stores};
+use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores};
 
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
@@ -73,6 +73,9 @@ pub struct Opened {
     pub spool: Arc<IntakeSpool>,
     pub sink: Arc<FileDestination>,
     pub sink_identity: (u64, u64, u32),
+    /// Keeping `lease` last holds the data directory's lock while `Opened` drops its four handles. Callers must
+    /// keep `Opened` alive until all cloned handles drop.
+    pub lease: Lock,
 }
 
 pub fn set_up(
@@ -87,15 +90,19 @@ pub fn set_up(
         return Err(Reason::Stores);
     }
     layout.make().map_err(|_| Reason::Stores)?;
-    if !stores::stands(layout.data()).map_err(|_| Reason::Stores)? {
-        on_xfs(fns, layout.tod(), Reason::Stores)?;
-        let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
-        if leftovers >= LEFTOVERS {
-            return Err(Reason::Stores);
+    let lease = match fs::symlink_metadata(layout.data()) {
+        Ok(found) if found.is_dir() => stores::lock(layout.data()).map_err(|_| Reason::Stores)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            on_xfs(fns, layout.tod(), Reason::Stores)?;
+            let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;
+            if leftovers >= LEFTOVERS {
+                return Err(Reason::Stores);
+            }
+            build(layout, store_clock, publish, ids, stops, fns)?
         }
-        build(layout, store_clock, publish, ids, stops, fns)?;
-    }
-    open(layout, store_clock, fns)
+        _ => return Err(Reason::Stores),
+    };
+    open(layout, store_clock, lease, fns)
 }
 
 fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Reason> {
@@ -110,12 +117,13 @@ fn build(
     ids: (&dyn Clock, &dyn Entropy),
     stops: &Stops,
     fns: HostFns,
-) -> Result<(), Reason> {
+) -> Result<Lock, Reason> {
     let (_, entropy) = ids;
     let staging = layout
         .tod()
         .join(format!("setup-{:032x}", entropy.next_u128()));
     stores::make_new_private_dir(&staging).map_err(|_| Reason::Stores)?;
+    let lease = stores::lock(&staging).map_err(|_| Reason::Stores)?;
     stops(Stop::Staging(&staging));
     make_sink(&staging, fns.sync).map_err(|_| Reason::Sink)?;
     stops(Stop::Sink);
@@ -132,7 +140,7 @@ fn build(
     }
     fs::rename(&staging, layout.data()).map_err(|_| Reason::Stores)?;
     stops(Stop::Renamed);
-    Ok(())
+    Ok(lease)
 }
 
 fn make_sink(staging: &Path, sync: fn(&File) -> io::Result<()>) -> io::Result<()> {
@@ -219,7 +227,12 @@ fn register(
     Ok(())
 }
 
-fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened, Reason> {
+fn open(
+    layout: &Layout,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Reason> {
     File::open(layout.tod())
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(|_| Reason::Stores)?;
@@ -279,6 +292,7 @@ fn open(layout: &Layout, store_clock: &HostClock, fns: HostFns) -> Result<Opened
         spool: Arc::new(spool),
         sink: Arc::new(sink),
         sink_identity: (found.dev(), found.ino(), uid),
+        lease,
     })
 }
 

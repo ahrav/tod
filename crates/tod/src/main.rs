@@ -1,11 +1,17 @@
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use tod::cli::{self, Line};
+use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
-use tod::stores;
+use tod::stores::{self, Lock, Stores, Unlocked};
+
+fn parent() -> PathBuf {
+    load::parent(std::env::var_os("TMPDIR"))
+}
 
 fn main() -> ExitCode {
     let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
@@ -15,7 +21,7 @@ fn main() -> ExitCode {
             Exit::Usage
         }
         Ok(Line::Load(name)) => {
-            let line = load::run(name, &load::parent(std::env::var_os("TMPDIR")));
+            let line = load::run(name, &parent());
             match writeln!(out, "{line}").and_then(|()| out.flush()) {
                 Ok(()) => Exit::Ran,
                 Err(_) => {
@@ -24,12 +30,32 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Ok(Line::Operator(command)) => match stores::open(command.root()) {
+        Ok(Line::Drill(name)) => {
+            match drill::world::run(
+                name,
+                drill::seed(),
+                &parent(),
+                Recovery::Played,
+                &mut out,
+                &mut err,
+            ) {
+                Ok(()) => Exit::Ran,
+                Err(_) => {
+                    let _ = writeln!(err, "tod drill: standard output failed");
+                    Exit::Failed
+                }
+            }
+        }
+        Ok(Line::Operator(command)) => match leased(command.root()) {
+            Err(Exit::Held) => {
+                let _ = writeln!(err, "tod {}: the service holds the root", command.word());
+                Exit::Held
+            }
             Err(_) => {
                 let _ = writeln!(err, "tod {}: the stores did not open", command.word());
                 Exit::Failed
             }
-            Ok(stores) => {
+            Ok((stores, _lease)) => {
                 // The four commands read the store's clock and no worker clock, draw no entropy, read no
                 // source and send nothing; `no_command_calls_an_unused_port` counts zero calls on each of
                 // these four ports for the four commands. A command that mints ids from the worker's clock or
@@ -42,4 +68,13 @@ fn main() -> ExitCode {
         },
     };
     ExitCode::from(exit as u8)
+}
+
+fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
+    let lease = stores::lock(root).map_err(|unlocked| match unlocked {
+        Unlocked::Held => Exit::Held,
+        Unlocked::Failed(_) => Exit::Failed,
+    })?;
+    let stores = stores::open(root).map_err(|_| Exit::Failed)?;
+    Ok((stores, lease))
 }
