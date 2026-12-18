@@ -15,6 +15,7 @@ use tod::serve::setup::source;
 use tod::serve::stop::Stop;
 use tod::serve::{Host, STARTED, Stops};
 use tod::stores;
+use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState};
@@ -636,6 +637,12 @@ pub fn report(root: &Path) -> Vec<String> {
                         let made = task.created_at.as_millis();
                         again.push(format!("again token={token} created_ms={made} state={:?}", task.state));
                     }
+                }
+                Record::Note(note) if again.len() < 400 => {
+                    let body = opened.blobs.get(note.compartment, &note.body);
+                    let text = body.ok().flatten().map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                    let made = note.created_at.as_millis();
+                    again.push(format!("note created_ms={made} text={:?}", text.unwrap_or_default()));
                 }
                 Record::Event(event) => {
                     events += 1;
