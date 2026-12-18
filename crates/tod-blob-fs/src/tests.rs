@@ -3034,6 +3034,38 @@ fn a_file_past_the_page_limb_is_refused_at_admission() {
     dir.finish();
 }
 
+#[test]
+fn the_name_of_a_compartments_file_is_taken_and_an_engine_files_name_beside_it_is_not() {
+    let dir = fresh("the_name_of_a_compartments_file");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[]);
+    let store = created(&dir, &root, Durability::Full);
+    for draw in [0, 9, u128::MAX] {
+        let path = store.path(compartment(draw));
+        let name = path.file_name().expect("a file name");
+        assert!(crate::is_compartment_file(name), "{}", path.display());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut engine = name.to_os_string();
+            engine.push(suffix);
+            assert!(!crate::is_compartment_file(&engine), "{engine:?}");
+        }
+    }
+    let digits = "0123456789abcdef".repeat(2);
+    let refused = [
+        format!("{}.db", &digits[1..]),
+        format!("{digits}0.db"),
+        format!("A{}.db", &digits[1..]),
+        format!("g{}.db", &digits[1..]),
+        ".new-1-0.db".to_owned(),
+        ".db".to_owned(),
+    ];
+    for name in refused {
+        assert!(!crate::is_compartment_file(name.as_ref()), "{name}");
+    }
+    drop(store);
+    dir.finish();
+}
+
 /// The root's syncs of `create` and of a compartment's first put, reached through the private bodies with
 /// recording or failing functions, or a socket in place of the kept handle.
 mod directory_sync {
