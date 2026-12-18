@@ -4152,6 +4152,7 @@ mod acceptance {
             hand
         }
 
+        #[track_caller]
         fn killed_call(hand: &mut Hand, applied: u64) {
             let store = hand.store.clone();
             let records = store.records();
@@ -4160,6 +4161,7 @@ mod acceptance {
             assert!(records.killed(), "the kill refused a commit of the turn");
         }
 
+        #[track_caller]
         fn wakes_and_dies(world: &World, seed: u64, policy: &ModelPolicy, calls: &[Vec<u8>]) {
             let mut hand = calling_hand(world, seed, policy, calls);
             hand.start();
@@ -4399,7 +4401,7 @@ mod acceptance {
                     let [hold] = holds[..] else {
                         panic!("{name}: the failed settle leaves its hold: {holds:?}");
                     };
-                    let rule = "the outcome's stored cost differs from the hold's amount";
+                    let rule = "only the fault that charges the hold stores the hold's amount";
                     assert_eq!(
                         cost == hold,
                         fault == Some(ModelFault::Server),

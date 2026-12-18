@@ -357,8 +357,8 @@ impl Kernel {
         }
         let hash = hasher.finish();
         let placed = Some((task.scope, task.compartment));
-        let ahead = behind(run, history.position);
-        let first = recast(ahead.to_bytes(), CorrelationId::mint);
+        let behind_turn = behind(run, history.position);
+        let first = recast(behind_turn.to_bytes(), CorrelationId::mint);
         let (correlation, scope) = match self.reserve_placed(lease, first, hold, placed) {
             Err(KernelError::IllegalTransition) => {
                 let minted = self.mint(CorrelationId::mint)?;

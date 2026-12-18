@@ -110,8 +110,9 @@ reads as this entry says.
 - From `79-reserve-spend-and-settle-spend-hold-a-request-s-spend-and-se.md`: "a correlation id is single use
   within a scope, and once its hold is settled no reservation of that scope uses it again". A turn's id is
   reserved again only by a later turn at the same position of the same run, after the earlier hold was released
-  at nothing. No call was made under the earlier reservation: `call` follows the input entry's commit and the
-  request entry's, and an input entry put under `Expect::Absent` would have moved the position. None of the
+  at nothing, where a run's turns are made one after another, as the worker makes them. No call was made under
+  the earlier reservation: `call` follows the input entry's commit and the request entry's, and an input entry
+  put under `Expect::Absent` would have moved the position. None of the
   earlier hold's settles is outstanding either: every reservation and every settle puts the whole spend row under
   `Expect::Version` or `Expect::Absent`, and `Spend::admit` refuses an id that stands, so the id is reserved
   again only after the settle that removed it landed, and a late copy of a commit planned on an older version of
@@ -155,12 +156,12 @@ reads as this entry says.
 2. A turn whose worker lost the lease between its request entry and its outcome entry, and whose task the next
    holder woke before the answer came, is charged its hold's amount and not its cost: the settling pass comes
    first, and the turn's own settle then finds no hold. A call that outlasts the rest of its lease beside a second
-   worker is enough; it needs no kill. A worker renews only at the top of a pass, at the latest 20,000 ms before
-   its lease's expiry (`RENEW_AHEAD_MS` of `crates/tod-kernel/src/worker/mod.rs`), so a call that takes longer
-   than about 20 s can reach it wherever another worker seeks work. Before this entry that turn's settle posted
-   its cost. The late turn's
-   output entry stores the answer's cost, so the amount posted above the bill is the hold's amount less that
-   entry's cost and can be read from the trace.
+   worker is enough; it needs no kill. A worker renews only at the top of a pass, and only once 20,000 ms or less
+   of its lease remain (`RENEW_AHEAD_MS` of `crates/tod-kernel/src/worker/mod.rs`), so a pass can start with just
+   over 20 s left and a call that takes longer than about 20 s can reach this wherever another worker seeks work;
+   behind a renewal that answered `Contended` or `Unavailable` a shorter call can. Before this entry that turn's
+   settle posted its cost. The late turn's output entry stores the answer's cost, so the amount posted above the
+   bill is the hold's amount less that entry's cost and can be read from the trace.
 3. A hold of a task whose settling pass does not run again stays: a task cancelled with a hold left, and a task
    whose finishing step's settling pass failed. So does a hold at or behind a row that ends the settling pass, one
    at a turn's id that names another task, run or label, which no writer of the kernel puts.
@@ -171,7 +172,10 @@ reads as this entry says.
    was billed. Before this entry that hold stayed whole. One unknown outcome is enough to reach it: a reservation
    whose commit applied and whose reply was lost leaves its hold under the turn's id, the run's next model call
    is a turn at the same position under a minted id, and the finishing step's settling pass then posts that
-   turn's cost once more for the first hold.
+   turn's cost once more for the first hold. A caller of the public `model_call` that overlaps two turns of one
+   run can also reserve a turn's id again after the first turn's settle at its cost; the second turn's input
+   commit then meets the first turn's entry, so it sends nothing and releases its hold at nothing, and a kill
+   between those two commits leaves a hold that the settling pass charges at the first turn's cost once more.
 6. The settling pass reads the spend row of the scope that the task row names at the pass. A hold in the row of
    another scope, where a store write moved the task between the reservation and the pass, stays.
 7. A task that parked keeps its left holds until its next wake.
