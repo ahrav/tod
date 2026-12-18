@@ -1197,22 +1197,61 @@ mod dr_7_kill_after_accept_one_write {
 mod dr_1_the_hidden_word {
     use super::*;
 
+    fn unopened<T>(root: &Path, end: &Path, run: impl FnOnce() -> T) -> T {
+        let mut watched = vec![root.to_path_buf()];
+        watched.extend(tree(root).into_iter().map(|(path, _, _)| path));
+        let (out, opened) = support::watch::during(end, &watched, support::watch::OPEN, run);
+        let held = match cfg!(target_os = "linux") {
+            true => "no open under the root, which the open observer reports",
+            false => {
+                "the status, both streams and the listing, sizes and inodes, with no open observer"
+            }
+        };
+        assert_eq!(
+            opened,
+            Vec::new(),
+            "{}: the row holds {held}",
+            root.display()
+        );
+        out
+    }
+
     #[test]
     fn the_hidden_word_given_a_directory_with_no_marker_reads_status_2_and_opens_nothing() {
         let (case, elsewhere) = (Case::new("drill-hidden"), Case::new("drill-hidden-tmp"));
         drop(support::wired(&case, &StoreClock::at(START)));
         let before = tree(case.root());
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
+        let end = elsewhere.root().join("watch-end");
         let data = case.layout().data().to_path_buf();
         for refused in [case.root().to_path_buf(), data] {
             let refused = refused.to_str().expect("a UTF-8 path");
-            let words = [HOLDER, refused, "0", "0"];
-            let output = binary(&words, &tmp, &cwd, Stream::Err);
-            assert_eq!(output.status.code(), Some(2), "{words:?}");
-            assert_eq!(output.stdout, b"", "{words:?}");
-            let err = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(err, format!("{USAGE}\n"), "{words:?}");
-            assert_eq!(tree(case.root()), before, "{words:?}");
+            let lines: [&[&str]; 5] = [
+                &[HOLDER, refused, "0", "0"],
+                &[HOLDER, refused, "0"],
+                &[HOLDER, refused, "0", "0", "0"],
+                &[HOLDER, refused, "x", "0"],
+                &[HOLDER, refused, "0", "-1"],
+            ];
+            for words in lines {
+                let run = || binary(words, &tmp, &cwd, Stream::Err);
+                let output = unopened(case.root(), &end, run);
+                assert_eq!(output.status.code(), Some(2), "{words:?}");
+                assert_eq!(output.stdout, b"", "{words:?}");
+                let err = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(err, format!("{USAGE}\n"), "{words:?}");
+                assert_eq!(tree(case.root()), before, "{words:?}");
+            }
+        }
+        let sink = case.layout().data().join(tod::serve::layout::SINK);
+        let read = || drop(fs::File::open(&sink).expect("the sink opens"));
+        let open = support::watch::OPEN;
+        let (_, opened) = support::watch::during(&end, std::slice::from_ref(&sink), open, read);
+        if cfg!(target_os = "linux") {
+            let seen = opened
+                .iter()
+                .any(|(path, mask, _)| path == &sink && mask & open != 0);
+            assert!(seen, "the observer reports an open of the sink: {opened:?}");
         }
         let marker = case.root().join(kill::MARKER);
         let regular = case.root().join("regular");
@@ -1224,8 +1263,10 @@ mod dr_1_the_hidden_word {
             }
             let before = tree(case.root());
             let root = case.root().to_str().expect("a UTF-8 path");
-            let output = binary(&[HOLDER, root, "0", "0"], &tmp, &cwd, Stream::Err);
+            let run = || binary(&[HOLDER, root, "0", "0"], &tmp, &cwd, Stream::Err);
+            let output = unopened(case.root(), &end, run);
             assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(output.stdout, b"", "the marker of kind {made}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stderr),
                 format!("{USAGE}\n")
@@ -1271,11 +1312,12 @@ mod dr_1_the_hidden_word {
         let elsewhere = Case::new("drill-hidden-link-tmp");
         drop(support::wired(&live, &StoreClock::at(START)));
         let (tmp, cwd) = (dir(&elsewhere, "tmp", 0o700), dir(&elsewhere, "cwd", 0o700));
+        let end = elsewhere.root().join("watch-end");
         marked(linked.root());
         let var = linked.root().join("var");
         std::os::unix::fs::symlink(live.root().join("var"), &var).expect("a link named var");
         let before = tree(live.root());
-        refused(linked.root(), &tmp, &cwd);
+        unopened(live.root(), &end, || refused(linked.root(), &tmp, &cwd));
         assert_eq!(tree(live.root()), before, "the linked root");
         fs::remove_file(&var).expect("the link is removed");
         let outside = elsewhere.root().join("outside.jsonl");
@@ -1285,7 +1327,7 @@ mod dr_1_the_hidden_word {
         std::os::unix::fs::symlink(&outside, &sink).expect("a link named as the sink");
         let marker = marked(live.root());
         let before = tree(live.root());
-        refused(live.root(), &tmp, &cwd);
+        unopened(live.root(), &end, || refused(live.root(), &tmp, &cwd));
         assert_eq!(tree(live.root()), before, "the root whose sink is a link");
         assert_eq!(fs::read(&outside).expect("the outside file"), b"");
         for made in [marker, sink, outside] {
