@@ -293,3 +293,51 @@ sentences of `admit` read: `admit` sets the close checkpoint's hold on the kept 
 judged a wording of `indexes` to restate its code. The same check refused three wordings of a sentence in the
 rustdoc of `create` on the close of the last share, whose rule limit 7 states, and of one in the rustdoc of
 `open` on a later open behind a refusal, which the section on what a refusal leaves states.
+
+## What the mutation runs read
+
+The mutation stage ran cargo-mutants with `.cargo/mutants.toml` over the whole of `src/lib.rs`, the one production
+file of this ticket's diff, each mutant judged by the cases of the package. The run figures stand in the pull
+request's text. Every mutant that compiles on a line this ticket adds or changes fails a case, except one that
+times out, so the runs add no case. The 13 mutants that pass every case stand on lines this ticket leaves as they
+were. The configuration takes no entry and no skip attribute for them, by "Report equivalent mutants in the raw
+count".
+
+**Equivalent mutants.**
+
+- `|` read as `^` between flags of one bit each, six mutants: the three function flags of `spool_check_size` in
+  `admit`; `SQLITE_OPEN_READ_WRITE` beside `CONNECTION_FLAGS` in `connect` and in `check_quiescent`; and
+  `CONNECTION_FLAGS`, `SQLITE_OPEN_READ_ONLY` and `SQLITE_OPEN_URI` in `check_quiescent`. The joined values share
+  no bit, so each mutant hands the engine the same flags.
+- `check_quiescent`, `byte == b'/' || byte.is_ascii_alphanumeric()` read as `&&`: a byte is one of the two at
+  most, so the mutant writes every byte of the path as `%XX`, and the engine decodes the same file name.
+- `repair`, four mutants: `& 0o777` read as `|` or as `^` in each of its two comparisons of a mode with
+  `OWNER_FILE`. A mode read from a regular file's metadata holds the bit of its type above the low nine, so either
+  reading makes its comparison true for every log that `empty_identity` takes. The first comparison reads the mode
+  of the entry that `repair` was handed and the second the mode of the same entry read again, so wherever the two
+  reads give one mode the other comparison decides as in the code: `None` and the mode untouched at 0600, the
+  repair at any other mode. The four differ from the code only where the empty log's mode changes between the
+  open's read of its entry and `repair`'s, or where `repair`'s read fails. There the first pair sets 0600 where
+  the code leaves the changed mode, or answers the failed read where the code reads the entry again later in the
+  open; the second pair sets 0600 over 0600 and returns that mode for a put-back that changes nothing.
+
+**Two mutants at one clock reading.** `started.elapsed() < wait` in the busy handler of `checkpoint` and
+`started.elapsed() < timeout` in `begin`, each with `<` read as `<=`, differ from the code only where the clock
+reads the timeout to the nanosecond: the mutant then waits one further step of 100 microseconds and tries once
+more. A case that tells them apart hands the clock in, and both functions read the system's clock. They stand as
+the mutation stage of ticket 295 left them.
+
+**Timeouts.** A mutant that only times out stands as a timeout, outside the missed count, as the lead ruled for
+ticket 63. One stands on a line this ticket adds: `while at < end` in `rewrite` read as `<=` runs the loop again
+at the end of the admitted frames with a piece of no bytes, where `at` stays, so an open beside admitted frames
+waits without end. Six stand on lines this ticket leaves as they were, each a wait whose end the mutant removes:
+`patient && started.elapsed() < wait` in `checkpoint` with `&&` read as `||` and with `<` read as `>`; the guard
+`busy(&error) && started.elapsed() < timeout` of `begin` read as `true` and with `&&` read as `||`; the guard of
+`until` on `wait_to_retry` read as `true`; and `sleep_to_retry` read as `true`.
+
+**What the tool generates no mutant for.** cargo-mutants 27.1.0 replaces a function's body, a binary or unary
+operator and a guard of a match arm, and deletes an arm of a match that holds a wildcard arm. On this ticket's
+lines it generates no mutant of one call that takes a share (in `create`, in an attempt of `open`, in `admit`), of
+the order of the fields of `LiveConnection`, or of the header's write-back, the pieces' write-backs, the sync and
+the `ROLLBACK` of `rewrite` and the order of its checks; its one mutant of `or_share` does not compile. The
+planted defects of the probe stage cover those forms, and the pull request's text gives their recall.
