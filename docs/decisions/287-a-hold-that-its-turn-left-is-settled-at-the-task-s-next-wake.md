@@ -63,12 +63,10 @@ and no public item changes; `reserve_spend` and `settle_spend` keep their signat
   whose outcome entries number more than one or name another scope or compartment than its request entry, and a
   request entry of another scope whose input entry names another placement; the turn's own walk of its history
   refuses an output beside a fault or a late output and reads neither id where no output stands, so the pass alone
-  refuses a fault beside a late output. The pass's settle refuses a spend row that holds two holds under one id
-  with `Contended`, ahead of any write, since one charge would then be posted for each copy. A row at one of the
-  turn's ids that names another task, another run or another label ends the pass there with `WrongTask`, as it
-  ends the turn's own walk. At each such end that hold stays, and so does every hold behind it in the row, until
-  the row is gone. The model path's own writes never put such rows, since each derives its id from its run, its
-  label and its position, and `Spend::admit` refuses an id that stands. A host's `record_trace` or
+  refuses a fault beside a late output. A row at one of the turn's ids that names another task, another run or
+  another label ends the pass there with `WrongTask`, as it ends the turn's own walk. At each such end that hold
+  stays, and so does every hold behind it in the row, until the row is gone. The model path's own writes never put
+  such rows, since each derives its id from its run, its label and its position. A host's `record_trace` or
   `record_model_request` puts an entry at a minted id under `Expect::Absent`, which lands on a turn's vacant id
   only where the host's clock reads the run's millisecond and its entropy draw holds that id's 80 digest bits,
   and a store write can put any row. Matching placements show that the rows read agree, and nothing on who wrote
@@ -215,11 +213,10 @@ reads as this entry says.
    answer `RestartBound`, so that no worker wakes it after its last holder died in a model turn (a committed step
    under the last grant's token or an operator's cancel ends the stand, and a cancel settles nothing); and a task
    whose finishing step's settling pass failed. So does a hold at or behind a row that ends the settling pass: a
-   position with more than one outcome entry or with entries of disagreeing placements, a spend row with two holds
-   under one id, or a row at a turn's id that names another task, run or label, which the model path's own writes
-   never put. So does a reservation whose commit answered `Unavailable` and that a store applies after it answered,
-   behind the finishing step's pass, on a task that no pass reaches again; the stores of this repository apply or
-   refuse a commit before they answer.
+   position with more than one outcome entry or with entries of disagreeing placements, or a row at a turn's id
+   that names another task, run or label, which the model path's own writes never put. So does a reservation whose
+   commit answered `Unavailable` and that a store applies after it answered, behind the finishing step's pass, on
+   a task that no pass reaches again; the stores of this repository apply or refuse a commit before they answer.
 4. A hold under a minted id stays where its turn does not settle it: one made by a caller of the public
    `reserve_spend`, and one of a second reservation at one position.
 5. Where a second turn ran at a position under a minted id, the settling pass sorts the first try's hold by that
