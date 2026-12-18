@@ -249,6 +249,22 @@ mod dr_2_verdict_is_total {
             judged.facts().unpremised,
             "i5_e counted no premise: {judged:?}"
         );
+        let (passed, pass) = played(Drill::StopIntake, 0, case.root(), Recovery::Played);
+        assert_eq!(pass.verdict(), Verdict::Pass, "{pass:?}");
+        let mut ended = Judge::default();
+        ended.step(passed.judge.last().expect("a snapshot").clone());
+        ended.end(Drill::StopIntake);
+        assert!(ended.tally().is_clean(), "{:?}", ended.tally());
+        assert!(ended.tally().premise_count("end_intake") > 0, "end_intake");
+        assert_eq!(ended.tally().premise_count("i5_e"), 0, "i5_e");
+        let judged = ended.judged(Drill::StopIntake, Facts::default());
+        let facts = judged.facts();
+        assert!(
+            facts.unpremised && !facts.violated,
+            "a clean tally with no count of i5_e: {judged:?}"
+        );
+        assert_eq!(judged.verdict(), Verdict::Fail, "end_intake alone");
+        assert!(passed.world.remove(), "the run's names are removed");
         let (played, _) = played(Drill::CancelWait, 0, case.root(), Recovery::Played);
         let settled = played.judge.last().expect("a snapshot").clone();
         let wait = settled.waits().next().expect("a settled wait");
@@ -562,6 +578,8 @@ mod dr_4_one_line_and_status {
             let (open, cwd) = (dir(&case, "open", 0o777), dir(&case, "cwd", 0o700));
             let output = binary(&line_words(drill), &open, &cwd, Stream::Out);
             assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(err, "", "a refused parent writes nothing to standard error");
             let (line, value) = one_line(&output.stdout);
             let seed = value["seed"].as_u64().unwrap_or_else(|| panic!("{line}"));
             assert_eq!(line, expected(drill, "invalid", seed, &[]));
@@ -590,6 +608,41 @@ mod dr_4_one_line_and_status {
             .mode();
         assert_eq!(mode & 0o7777, 0o700);
         assert!(!tree(&kept).is_empty(), "the world's files stay");
+        case.finish();
+    }
+
+    #[test]
+    fn a_drill_that_builds_no_world_in_the_directory_it_made_reads_invalid_and_keeps_it() {
+        let case = Case::new("drill-made-invalid");
+        // The bundled SQLite defines `MAX_PATHNAME` as 512 bytes.
+        let mut deep = case.root().to_path_buf();
+        for _ in 0..2 {
+            deep.push("d".repeat(250));
+            fs::create_dir(&deep).expect("a new directory");
+            fs::set_permissions(&deep, Permissions::from_mode(0o700)).expect("the mode is set");
+        }
+        assert!(deep.as_os_str().len() > 512, "a path past the bound");
+        for (made, drill) in Drill::ALL.into_iter().enumerate() {
+            let mut out = Vec::new();
+            drill::world::run(drill, 5, case.root(), Recovery::Played, &mut out).expect("a line");
+            let (line, _) = one_line(&out);
+            assert_eq!(line, expected(drill, "pass", 5, &[]), "a short parent");
+            let mut out = Vec::new();
+            drill::world::run(drill, 5, &deep, Recovery::Played, &mut out).expect("a line");
+            let (line, _) = one_line(&out);
+            assert_eq!(line, expected(drill, "invalid", 5, &[]), "a store's path");
+            let kept = support::listing(&deep);
+            assert_eq!(
+                kept.len(),
+                made + 1,
+                "{drill:?}'s directory stays: {kept:?}"
+            );
+            for (name, _) in &kept {
+                let found = fs::symlink_metadata(deep.join(name)).expect("the directory reads");
+                assert!(found.is_dir(), "{name}");
+                assert_eq!(found.mode() & 0o7777, 0o700, "{name}");
+            }
+        }
         case.finish();
     }
 
