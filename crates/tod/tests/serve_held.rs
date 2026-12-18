@@ -1921,7 +1921,7 @@ fn full_child(layout: &Layout, clock: &StoreClock, opened: Opened, spec: &str) {
         ));
     };
     words("behind the loop");
-    for start in 1..=3 {
+    let entered = |name: &str| {
         let (moved, mut waits) = (clock.clone(), 0);
         let wait: Wait = Box::new(move |_| {
             waits += 1;
@@ -1933,8 +1933,15 @@ fn full_child(layout: &Layout, clock: &StoreClock, opened: Opened, spec: &str) {
             }
         });
         let host = support::host(clock, wait, support::no_stops());
-        let entered = tod::serve::entry(support::line(), &root, host, support::tls());
-        words(&format!("entry {start} while full: status {entered}"));
+        let status = tod::serve::entry(support::line(), &root, host, support::tls());
+        words(&format!("{name}: status {status}"));
+    };
+    let rest = root.join("rest");
+    fill_volume_but(&rest, 0);
+    entered("a start with no free page");
+    std::fs::remove_file(&rest).expect("the second fill file is removed");
+    for start in 1..=3 {
+        entered(&format!("entry {start} while full"));
     }
     let read = || observed(layout, &root, clock);
     kill::report(&format!("while full: {}", line_or_panic_text(read)));
@@ -2230,9 +2237,11 @@ fn ends_partial_and_checked(lines: &[String], inside_key: bool) -> bool {
         the_line(lines, "full:"),
         &["loop status 1", "claimed 1, started 1", full],
     );
+    let up = "\"status\":\"healthy\"";
+    holds(behind, &[up, "health.json.new: Some(0)"]);
     holds(
-        behind,
-        &["\"status\":\"healthy\"", "health.json.new: Some(0)"],
+        the_line(lines, "a start with no free page"),
+        &["status 1", up],
     );
     let down = "\"status\":\"unhealthy\",\"reason\":\"stores\"";
     for start in 1..=3 {
