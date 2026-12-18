@@ -849,36 +849,54 @@ fn a_directory_opened_under_a_running_service_shows_at_the_next_start_alone() {
     let data = root.join("var/tod/data");
     if on_xfs(name, &root) {
         let mut ids = Vec::new();
-        let mut live = up(name, "first", &root, USUAL);
-        let line = health(&root).expect("the health file of the live service");
-        append(&data, &mut ids, "before", 3);
-        assert!(rest(&mut live, &data), "the service came to no rest");
-        act(&root, "chmod 750 var var/tod");
-        append(&data, &mut ids, "behind", 3);
-        let rested = rest(&mut live, &data);
-        let (running, kept) = (live.running(), health(&root).as_ref() == Some(&line));
-        println!(
-            "row: case={name} state=opened-while-up running={running} rested={rested} health_kept={kept}"
-        );
-        assert!(
-            running && rested && kept,
-            "the service works on behind the change of mode"
-        );
-        assert_eq!(stopped(name, "opened-while-up", live).status, 0);
-        assert_eq!(
-            health(&root).as_ref(),
-            Some(&line),
-            "the stop writes nothing"
-        );
-        append(&data, &mut ids, "down", 1);
-        refused_at_the_directories(name, "next-start", &root, "var:mode var/tod:mode");
-        assert_eq!(
-            health(&root).as_ref(),
-            Some(&line),
-            "the file names the stopped process"
-        );
-        word(name, "next-start", &data);
-        act(&root, "chmod 700 var var/tod");
+        let mut acts = vec![(
+            "chmod",
+            "chmod 750 var var/tod",
+            "chmod 700 var var/tod",
+            "var:mode var/tod:mode",
+        )];
+        if acls(&root) {
+            let (open, close) = ("setfacl -m u:nobody:rx var/tod", "setfacl -b var/tod");
+            acts.push(("acl", open, close, "var/tod:mode"));
+        } else {
+            println!("row: case={name} state=acl-not-run reason=setfacl-sets-no-entry-for-nobody");
+        }
+        for (by, open, close, read) in acts {
+            let state = format!("opened-while-up-by-{by}");
+            let mut live = up(name, &format!("up-ahead-of-{by}"), &root, USUAL);
+            let line = health(&root).expect("the health file of the live service");
+            append(&data, &mut ids, &format!("before-{by}"), 3);
+            assert!(rest(&mut live, &data), "the service came to no rest");
+            act(&root, open);
+            append(&data, &mut ids, &format!("behind-{by}"), 3);
+            let rested = rest(&mut live, &data);
+            let (running, kept) = (live.running(), health(&root).as_ref() == Some(&line));
+            println!(
+                "row: case={name} state={state} running={running} rested={rested} health_kept={kept}"
+            );
+            assert!(
+                running && rested && kept,
+                "{state}: the service works on behind the change"
+            );
+            assert_eq!(stopped(name, &state, live).status, 0, "{state}");
+            let found = health(&root);
+            assert_eq!(
+                found.as_ref(),
+                Some(&line),
+                "{state}: the stop writes nothing"
+            );
+            append(&data, &mut ids, &format!("down-{by}"), 1);
+            let next = format!("next-start-behind-{by}");
+            refused_at_the_directories(name, &next, &root, read);
+            let found = health(&root);
+            assert_eq!(
+                found.as_ref(),
+                Some(&line),
+                "{next}: the stopped process's line"
+            );
+            word(name, &next, &data);
+            act(&root, close);
+        }
         worked(name, "closed-again", &root, &mut ids, 1);
         assert!(whole(name, &data, &ids));
     }
