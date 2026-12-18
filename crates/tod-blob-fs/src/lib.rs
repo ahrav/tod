@@ -8,10 +8,10 @@
 //!   .new-<pid>-<counter>.db     0600  a compartment's file being built
 //! ```
 //!
-//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root. A compartment's
-//! file opens at the first `put`, `get` or `put_batch` of a payload that names it, through the same checks as
-//! [`FsBlobStore::adopt`], and the first `put` or `put_batch` of a payload into a compartment with no file builds
-//! the file; an empty batch opens and builds nothing. A row holds a payload and its hash,
+//! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root.
+//! The first `put`, `get`, `get_within` or nonempty `put_batch` that names a compartment opens its file.
+//! Opening checks the file as [`FsBlobStore::adopt`] does. The first nonempty write builds a missing file;
+//! an empty `put_batch` leaves compartment files untouched. A row holds a payload and its hash,
 //! so SQLite commits both atomically: a process kill leaves the payload whole or absent.
 //!
 //! # Order for callers
@@ -232,6 +232,7 @@ mod tests;
 mod write;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -339,8 +340,25 @@ impl FsBlobStore {
     /// The compartment's file name holds the 32 lowercase hex digits of the compartment's 16 bytes, most
     /// significant byte first, then `.db`.
     fn path(&self, compartment: CompartmentId) -> PathBuf {
-        self.root.join(hex(compartment) + ".db")
+        self.root.join(hex(compartment) + COMPARTMENT_SUFFIX)
     }
+}
+
+const COMPARTMENT_SUFFIX: &str = ".db";
+
+/// `is_compartment_file` recognizes the filename format used by `FsBlobStore::path`: 32 lowercase hex digits
+/// followed by `.db`.
+#[must_use]
+pub fn is_compartment_file(name: &OsStr) -> bool {
+    let digits = name
+        .to_str()
+        .and_then(|name| name.strip_suffix(COMPARTMENT_SUFFIX));
+    digits.is_some_and(|digits| {
+        digits.len() == 32
+            && digits
+                .bytes()
+                .all(|digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn hex(compartment: CompartmentId) -> String {
