@@ -575,6 +575,41 @@ mod tests {
 
     use super::MOST_PARTS;
 
+    #[test]
+    fn an_earlier_request_past_the_manifest_bound_is_refused_by_its_length() {
+        use tod_core::ports::wiring::InMemoryPorts;
+        use tod_core::records::{
+            CompartmentId, Cost, RunId, ScopeId, Serves, Task, TaskId, WorkerId,
+        };
+        use tod_core::trace::{TraceContext, TraceError, TraceLabel, run_entry_id};
+
+        let at = Timestamp::from_millis(1);
+        let memory = InMemoryPorts::new(3);
+        let kernel = crate::Kernel::new(memory.ports(), WorkerId::mint(at, 1).unwrap());
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let id = TaskId::mint(at, 3).unwrap();
+        let run = RunId::mint(at, 4).unwrap();
+        let task = Task::new(id, Serves::Goal, scope, home, at);
+        let context = TraceContext::new(id, run, Cost::from_billionths(0), scope, home);
+        let request = run_entry_id(run, TraceLabel::Request, 0);
+        kernel
+            .write_entry_at(
+                request,
+                &context,
+                TraceLabel::Request.kind(),
+                &vec![2; MAX_MANIFEST_LEN + 1],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            kernel.last_request(&task, run, 1, b"instructions"),
+            Err(crate::KernelError::Trace(TraceError::MalformedManifest(
+                ManifestError::TooLong
+            )))
+        );
+    }
+
     /// The fixture models a turn's manifest.
     fn encoded(traces: usize, len: u64) -> Result<usize, ManifestError> {
         let hash = ContentHash::of(b"the instruction text");

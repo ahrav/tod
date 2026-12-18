@@ -250,26 +250,42 @@ mod within {
             at,
             std::slice::from_ref(&payload),
         );
-        let store = open(&root);
+        for reported in [0_i64, 2001] {
+            let store = open(&root);
+            let connection = engine_open(&file_of(&root, at));
+            connection
+                .create_scalar_function("length", 1, FunctionFlags::SQLITE_UTF8, move |_| {
+                    Ok(reported)
+                })
+                .expect("register the connection's length");
+            store.adopt(at, connection).expect("adopt the connection");
+            for bound in [1999, 1000, 0] {
+                assert_eq!(
+                    answer(&store, at, &hash, bound),
+                    Ok(BoundedBlob::Longer(2000)),
+                    "a read within {bound} answers the length of the cell it is handed"
+                );
+            }
+            assert_eq!(
+                answer(&store, at, &hash, 2000),
+                Ok(BoundedBlob::Within(payload.clone())),
+                "a read within 2000 answers the payload"
+            );
+            assert_eq!(store.fault(), None, "no read quarantines the handle");
+            drop(store);
+        }
         let connection = engine_open(&file_of(&root, at));
         connection
-            .create_scalar_function("length", 1, FunctionFlags::SQLITE_UTF8, |_| Ok(0_i64))
-            .expect("register a length that answers 0");
-        store.adopt(at, connection).expect("adopt the connection");
-        for bound in [1999, 1000, 0] {
-            assert_eq!(
-                answer(&store, at, &hash, bound),
-                Ok(BoundedBlob::Longer(2000)),
-                "a read within {bound} answers the length of the cell it is handed"
-            );
-        }
-        assert_eq!(
-            answer(&store, at, &hash, 2000),
-            Ok(BoundedBlob::Within(payload)),
-            "a read within 2000 answers the payload"
-        );
-        assert_eq!(store.fault(), None, "no read quarantines the handle");
-        drop(store);
+            .create_scalar_function("OCTET_LENGTH", 1, FunctionFlags::SQLITE_UTF8, |_| {
+                Ok(2001_i64)
+            })
+            .expect("register the connection's byte count");
+        assert!(matches!(
+            open(&root).adopt(at, connection),
+            Err(tod_blob_fs::OpenError::Unsupported {
+                check: "check the payload byte count"
+            })
+        ));
         dir.finish();
     }
 

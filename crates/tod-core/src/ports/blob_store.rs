@@ -8,9 +8,8 @@ use crate::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 /// Each compartment exposes only the blobs stored in it.
 ///
-/// The default `get_within` loads the full payload even when it returns `BoundedBlob::Longer`. An adapter with
-/// access to the stored length can override `get_within` to return `BoundedBlob::Longer` before copying a payload
-/// that exceeds `bound`.
+/// The default `get_within` loads the full payload even when it returns `BoundedBlob::Longer`.
+/// Adapters that store payloads must override it and check the stored length before copying bytes.
 pub trait BlobStore: Send + Sync {
     /// `put` stores `bytes` in `compartment` and returns [`ContentHash::of`] the bytes. A second put of the same
     /// bytes in the same compartment returns the same hash and keeps one blob.

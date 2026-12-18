@@ -23,6 +23,7 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     /// When set, `ROOM` holds this thread's remaining allocation budget in bytes.
     static ROOM: Cell<Option<usize>> = const { Cell::new(None) };
+    static LARGEST: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 struct Ceiling;
@@ -31,6 +32,11 @@ struct Ceiling;
 // contract allows as a refusal.
 unsafe impl GlobalAlloc for Ceiling {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = LARGEST.try_with(|cell| {
+            if let Some(largest) = cell.get() {
+                cell.set(Some(largest.max(layout.size())));
+            }
+        });
         let room = ROOM.try_with(Cell::get).ok().flatten();
         if ARMED.try_with(Cell::get).unwrap_or(false) && layout.size() > CEILING
             || room.is_some_and(|room| layout.size() > room)
@@ -424,6 +430,23 @@ fn the_offsets_are_live_while_the_first_buffer_grows() {
 /// `4 * CEILING` bytes.
 #[test]
 fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
+    struct DefaultRead<'a>(&'a InMemoryBlobStore);
+    impl BlobStore for DefaultRead<'_> {
+        fn put(
+            &self,
+            at: CompartmentId,
+            bytes: &[u8],
+        ) -> Result<ContentHash, tod_core::port_error::PortError> {
+            self.0.put(at, bytes)
+        }
+        fn get(
+            &self,
+            at: CompartmentId,
+            hash: &ContentHash,
+        ) -> Result<Option<Vec<u8>>, tod_core::port_error::PortError> {
+            self.0.get(at, hash)
+        }
+    }
     let store = InMemoryBlobStore::new();
     let compartment = CompartmentId::of(
         ScopeId::mint(Timestamp::from_millis(3), 1).expect("time 3 lies inside the id range"),
@@ -442,9 +465,18 @@ fn a_read_within_less_than_the_blobs_length_copies_no_blob() {
         Ok(BoundedBlob::Longer(len)),
         "the armed read within less answers the length"
     );
-    assert_eq!(
-        store.get_within(compartment, &hash, len),
-        Ok(BoundedBlob::Within(blob)),
-        "unarmed, the read within the length answers the bytes"
-    );
+    let measure = |reader: &dyn BlobStore, bound| {
+        LARGEST.set(Some(0));
+        let answer = reader.get_within(compartment, &hash, bound);
+        (answer, LARGEST.take().unwrap())
+    };
+    let (answer, largest) = measure(&store, len - 1);
+    assert_eq!(answer, Ok(BoundedBlob::Longer(len)));
+    assert!(largest < blob.len());
+    let (answer, largest) = measure(&DefaultRead(&store), len - 1);
+    assert_eq!(answer, Ok(BoundedBlob::Longer(len)));
+    assert!(largest >= blob.len());
+    let (answer, largest) = measure(&store, len);
+    assert!(largest >= blob.len());
+    assert_eq!(answer, Ok(BoundedBlob::Within(blob)));
 }

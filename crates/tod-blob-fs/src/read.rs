@@ -11,7 +11,7 @@ const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
 
 pub(crate) fn read_within(bound: i64) -> String {
     format!(
-        "SELECT length(data), CASE WHEN length(data) <= {bound} THEN data END FROM blob WHERE hash = ?1;"
+        "SELECT octet_length(data), CASE WHEN octet_length(data) <= {bound} THEN data END FROM blob WHERE hash = ?1;"
     )
 }
 
