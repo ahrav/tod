@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS};
+use tod_sim::roles::knots::TIED;
 use tod_sim::roles::strays::Form;
-use tod_sim::scenarios::strays::{I1_STRAY, I3_UNBOUND, cases};
+use tod_sim::roles::tasks::witness::SEND_DENIED;
+use tod_sim::scenarios::strays::{I1_STRAY, I3_UNBOUND, I4_KNOT, cases};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
     let cases = cases();
@@ -13,15 +15,15 @@ fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
     (case.run)(seed, oracle)
 }
 
-fn swept(name: &str) -> BTreeMap<&'static str, u64> {
+fn swept(name: &str, counters: &[&'static str]) -> BTreeMap<&'static str, u64> {
     let mut answered = BTreeMap::new();
     for seed in SWEEP_SEEDS {
         let judged = run(name, seed, Oracle::On);
         let text = judged.failure_text().unwrap_or_default();
         assert_eq!(judged.failure, None, "{name} seed {seed}: {text}");
-        for form in Form::ALL {
-            let count = judged.witnesses.get(form.name()).copied().unwrap_or(0);
-            *answered.entry(form.name()).or_insert(0) += count;
+        for &counter in counters {
+            let count = judged.witnesses.get(counter).copied().unwrap_or(0);
+            *answered.entry(counter).or_insert(0) += count;
         }
         let plain = run(name, seed, Oracle::Off);
         assert_eq!(
@@ -35,7 +37,7 @@ fn swept(name: &str) -> BTreeMap<&'static str, u64> {
 
 #[test]
 fn every_dev_seed_passes_and_each_form_meets_its_own_answer() {
-    let answered = swept(I1_STRAY);
+    let answered = swept(I1_STRAY, &Form::ALL.map(Form::name));
     // `Form::BindCompletion` requires an unbound completion; each completion in the plan names its task.
     let unmet: Vec<&str> = Form::ALL
         .into_iter()
@@ -48,7 +50,14 @@ fn every_dev_seed_passes_and_each_form_meets_its_own_answer() {
 
 #[test]
 fn every_dev_seed_passes_where_completions_name_no_task_and_a_bind_takes_one() {
-    let answered = swept(I3_UNBOUND);
+    let answered = swept(I3_UNBOUND, &Form::ALL.map(Form::name));
     let bound = answered[Form::BindCompletion.name()];
     assert!(bound >= 8, "{bound} binds of an unbound completion");
+}
+
+#[test]
+fn every_dev_seed_passes_beside_a_tied_chain_and_a_send_is_denied_under_one() {
+    let counted = swept(I4_KNOT, &[TIED, SEND_DENIED]);
+    assert!(counted[TIED] >= 64, "{counted:?}");
+    assert!(counted[SEND_DENIED] >= 8, "{counted:?}");
 }

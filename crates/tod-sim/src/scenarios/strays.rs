@@ -3,14 +3,28 @@ use tod_core::ports::intake::Arrival;
 use crate::engine::run;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::report::{Case, Oracle, Report};
+use crate::roles::knots::Knot;
 use crate::roles::strays::Stray;
+use crate::scenarios::authority::LINKS;
 use crate::scenarios::tasks::{captured, scenario};
-use crate::scenarios::waits::I11_SHAPE;
+use crate::scenarios::waits::{I6_CRASH_SHAPE, I11_SHAPE};
 use crate::scenarios::{Push, Scenario};
 
 pub const I1_STRAY: &str = "sim::i1::a_call_on_an_absent_or_another_task_s_record_is_refused";
 
 pub const I3_UNBOUND: &str = "sim::i3::a_completion_that_names_no_task_binds_to_its_wait_s_task";
+
+pub const I4_KNOT: &str = "sim::i4::a_chain_tied_under_itself_blocks_a_send_and_a_finish";
+
+fn knotted(seed: u64, oracle: Oracle) -> Report {
+    captured(I4_KNOT, seed, || {
+        let plan = TaskPlan::new(&I6_CRASH_SHAPE, I4_KNOT, seed);
+        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+        scenario.fixture.links = LINKS;
+        scenario.slots.insert(0, vec![Box::new(Knot::default())]);
+        run(scenario, I4_KNOT, seed, oracle)
+    })
+}
 
 pub const I1_STRAY_SHAPE: Shape = Shape {
     cancel: true,
@@ -73,6 +87,11 @@ pub fn cases() -> Vec<Case> {
             name: I3_UNBOUND,
             invariant: 3,
             run: |seed, oracle| strayed(I3_UNBOUND, unbind, seed, oracle),
+        },
+        Case {
+            name: I4_KNOT,
+            invariant: 4,
+            run: knotted,
         },
     ]
 }
