@@ -66,11 +66,18 @@ syncs the log; and, in a spool without a usable lock file, where the open never 
 the automatic checkpoint's setting or at the release of the close checkpoint. The undo runs behind the kept
 connection's close and ahead of the lock's release. In a spool with a usable lock file a first handle's open gives
 no undo to its last three refusals, which stand at and behind its attempt to share the directory's lock: a failure
-of that attempt, of the automatic checkpoint's setting or of the release of the close checkpoint leaves the log
-at 0600 or at the mode the engine gave it, since the lock is no longer exclusive there. Two states leave the
-undo nothing to set: where `spool.db` stands at another admitted mode than 0600 the engine's open has given the
-log that mode, which the undo leaves, and behind a failed directory sync the engine's close removes the empty
-log, as `open`'s doc states. The
+of that attempt, of the automatic checkpoint's setting or of the release of the close checkpoint. `admit` takes
+the directory's descriptor from its caller at that attempt (`connection.live = held.take()`), whatever the attempt
+answers, and `open` runs the undo only while it holds that descriptor (`live.is_some()`). The skip rests on the
+descriptor's holder alone, whatever mode the lock then has, which the code leaves unread; behind that attempt a
+refused open reads the log's entry no more and leaves the log's mode as it stands. The mode of `spool.db` is
+none of the undo's conditions: where the engine has opened the empty log and given it a mode other than 0600,
+the undo sets nothing, and where the same log still stands at 0600 beside a `spool.db` at another admitted mode,
+the undo sets the log's earlier mode. Behind a failed sync of the directory, `admit` tries to release the hold on
+the close checkpoint where the log's entry reads as 0 bytes, and the engine attempts to remove the empty log when
+the last connection closes, as `open`'s doc states. The undo has nothing to set where the engine removed the log
+or gave it a mode other than 0600; where the same eligible log still stands at 0600, the undo sets its earlier
+mode. The
 condition on the owner keeps the repair off a file of
 another owner, which the kept connection's entries' read then refuses.
 
