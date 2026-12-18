@@ -544,20 +544,41 @@ mod ls_7_closed_outcome_set {
         let keys = keys();
         let serving = serve(&keys);
         let mut plain = TcpStream::connect(serving.address).expect("a connection");
-        let _ = plain.write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let guard = Some(FIXTURE_GUARD);
+        plain
+            .set_read_timeout(guard)
+            .expect("the probe's hang guard");
+        plain
+            .set_write_timeout(guard)
+            .expect("the probe's hang guard");
+        plain
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the plaintext reaches the listener's socket");
         let mut answer = Vec::new();
-        let _ = plain.read_to_end(&mut answer);
+        plain
+            .read_to_end(&mut answer)
+            .expect("the listener closes the socket inside the guard");
         assert!(!unframed(&answer), "{answer:?}");
+        assert!(alerts(&answer), "{answer:?}");
         let config = client(&keys, &TLS13);
+        let gate = Gate::unwired();
+        let refusals = gate.refusals();
+        let unwired = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
         for request in [
             &b"GET /v1/health HTTP/9.9\r\n\r\n"[..],
             b"GET /v1/health HTTP/1.1\r\nX Y: z\r\n\r\n",
         ] {
-            let answer = exchange(serving.address, &config, request);
-            assert_eq!(answer, b"", "{:?}", String::from_utf8_lossy(request));
+            let shown = String::from_utf8_lossy(request);
+            let duplex = Duplex::new(&config, request, usize::MAX, Duration::ZERO);
+            let malformed = Outcome::Closed(Closed::Head(HeadError::Malformed));
+            assert_eq!(duplex.served(&unwired), malformed, "{shown:?}");
+            let script = duplex.script();
+            assert_eq!(script.received, b"", "{shown:?}");
+            assert!(!unframed(&script.wire), "{shown:?}");
         }
         assert_eq!(serving.calls.load(Ordering::SeqCst), 0);
         assert_eq!(serving.refusals.read().direct, 0);
+        assert_eq!(refusals.read().direct, 0);
     }
 }
 
@@ -2380,22 +2401,55 @@ fn unframed(wire: &[u8]) -> bool {
     !rest.is_empty()
 }
 
+/// `alerts` holds for a `wire` of whole TLS alert records in the clear, two bytes of level and description each,
+/// and for an empty `wire`. The plaintext HTTP probe reaches the listener before TLS key exchange, so any TLS
+/// alert the listener sends is in the clear.
+fn alerts(wire: &[u8]) -> bool {
+    let mut rest = wire;
+    while let [21, 3, _, 0, 2, _, _, after @ ..] = rest {
+        rest = after;
+    }
+    rest.is_empty()
+}
+
 #[test]
 fn the_wire_check_reads_whole_tls_records_and_finds_each_byte_outside_one() {
     let alert = [21, 3, 3, 0, 2, 2, 50];
     let data = [&[23, 3, 3, 0, 5][..], b"HTTP/"].concat();
     assert!(!unframed(b"") && !unframed(&alert));
     assert!(!unframed(&[alert, alert].concat()));
+    assert!(alerts(b"") && alerts(&alert));
+    assert!(alerts(&[alert, alert].concat()));
     for plain in [&b"HTTP"[..], b"H", b"HTTP/1.1 403 Forbidden\r\n\r\n"] {
         assert!(unframed(plain), "{plain:?}");
         assert!(unframed(&[&alert[..], plain].concat()), "{plain:?}");
         assert!(unframed(&[plain, &alert[..]].concat()), "{plain:?}");
+        assert!(!alerts(plain), "{plain:?}");
+        assert!(!alerts(&[&alert[..], plain].concat()), "{plain:?}");
+        assert!(!alerts(&[plain, &alert[..]].concat()), "{plain:?}");
     }
     assert!(unframed(&alert[..6]), "a record cut inside its body");
     assert!(unframed(&alert[..3]), "a record cut inside its header");
     assert!(unframed(&[24, 3, 3, 0, 0]), "a content type past 23");
     assert!(unframed(&[21, 2, 0, 0, 0]), "a major version other than 3");
     assert!(!unframed(&data), "a framed payload can contain HTTP/");
+    assert!(!alerts(&alert[..6]), "an alert cut inside its body");
+    assert!(!alerts(&alert[..3]), "an alert cut inside its header");
+    assert!(
+        !alerts(&[21, 2, 3, 0, 2, 2, 50]),
+        "a major version other than 3"
+    );
+    assert!(!alerts(&data), "a whole record of application data");
+    assert!(
+        !alerts(&[&alert[..], &data].concat()),
+        "an alert, then data"
+    );
+    let long = [&[21, 3, 3, 0, 5][..], b"HTTP/"].concat();
+    assert!(!alerts(&long), "an alert record of another length than 2");
+    for kind in [20, 22] {
+        let other = [kind, 3, 3, 0, 2, 2, 50];
+        assert!(!unframed(&other) && !alerts(&other), "content type {kind}");
+    }
 }
 
 #[test]
