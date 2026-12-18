@@ -107,3 +107,32 @@ pub fn update_stores_every_field(store: &dyn RecordStore, other: &dyn RecordStor
         }
     }
 }
+
+/// A reading of `now` on one handle after a commit of one passing check through the other is at least the
+/// committing handle's reading before that commit, in both directions. The case tells adapters apart where the
+/// two handles read host clocks of their own and the committing handle's clock moved since its last put.
+pub fn now_after_a_guard_only_commit(store: &dyn RecordStore, other: &dyn RecordStore, run: u64) {
+    let now = store.now().expect("now answers");
+    let at = now.min(Timestamp::from_millis(LAST_ID_MILLI));
+    let mut rng = Rng::new(run);
+    let held = drawn(&mut rng, RecordKind::Subject, at, u128::from(run) << 16);
+    lands(
+        store,
+        &held,
+        Expect::Absent,
+        "further: the checked subject lands",
+    );
+    for (first, second) in [(store, other), (other, store)] {
+        let before = first.now().expect("now answers");
+        let check = Transaction::new().check(held.key(), Expect::Version(1));
+        assert_eq!(
+            first.commit(check),
+            Ok(()),
+            "further: a passing check commits"
+        );
+        let after = second.now().expect("now answers");
+        let rule = "further: now on the second handle after a guard-only commit through the first is not \
+                    earlier than the first handle's reading before that commit";
+        assert!(before <= after, "{rule}");
+    }
+}

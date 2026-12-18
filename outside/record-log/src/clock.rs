@@ -29,8 +29,10 @@ pub fn fixed_clock(at: Timestamp) -> Clock {
     Arc::new(move || at)
 }
 
-/// A clock whose readings a test sets: every clone of the returned function reads the cell.
+/// Clones share one sequence of millisecond readings starting at `start`. Each call advances the sequence by
+/// one millisecond, wrapping from `u64::MAX` to 0.
 #[must_use]
-pub fn cell_clock(cell: Arc<AtomicU64>) -> Clock {
-    Arc::new(move || Timestamp::from_millis(cell.load(Ordering::SeqCst)))
+pub fn stepped_clock(start: Timestamp) -> Clock {
+    let next = AtomicU64::new(start.as_millis());
+    Arc::new(move || Timestamp::from_millis(next.fetch_add(1, Ordering::SeqCst)))
 }

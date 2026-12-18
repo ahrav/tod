@@ -13,7 +13,7 @@ use std::{error, fmt};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Guard, IndexEntry, PageLimit, PendingSummary, Put, Record, RecordKind,
-    RecordStore, Transaction, Versioned,
+    RecordStore, TRANSACTION_BOUND, Transaction, Versioned,
 };
 use tod_core::records::{
     CorrelationId, DeliveryId, EventId, FormError, Key, MAX_BODY_LEN, SourceId, TaskId, TaskState,
@@ -87,6 +87,8 @@ struct Shared {
     durability: Durability,
     mutant: Option<Mutant>,
     inner: Mutex<Inner>,
+    /// The puts of refused commits that a mutant stores behind the next commit that lands.
+    pending: Mutex<Vec<Transaction>>,
 }
 
 struct Inner {
@@ -101,6 +103,8 @@ struct Inner {
     quarantined: bool,
     /// The count of this value's clock readings and whether its open has replayed the file; mutants read both.
     readings: u64,
+    /// The count of this value's commits that landed with puts; a mutant reads it.
+    landed: u64,
     opened: bool,
     state: State,
 }
@@ -187,6 +191,7 @@ impl Inner {
         transaction: &Transaction,
         stored: &[(u64, Vec<u8>)],
         shared: &Shared,
+        further: bool,
     ) -> Result<(), CommitError> {
         let mutant = shared.mutant;
         let marked =
@@ -194,11 +199,12 @@ impl Inner {
         if stored.is_empty() && marked {
             return Ok(());
         }
-        let mut rows: Vec<Row<'_>> = transaction
-            .puts()
-            .iter()
-            .zip(stored)
-            .map(|(put, (version, body))| Row {
+        self.landed += u64::from(!stored.is_empty());
+        let kept = broken::kept(mutant, transaction, self.landed, further);
+        let puts = || transaction.puts().iter().zip(stored).zip(&kept);
+        let mut rows: Vec<Row<'_>> = puts()
+            .filter(|(_, kept)| **kept)
+            .map(|((put, (version, body)), _)| Row {
                 kind: put.key().kind(),
                 version: *version,
                 body,
@@ -215,7 +221,7 @@ impl Inner {
             self.append(&frame::frame(mark, &rows), shared.durability)?;
         }
         self.file_mark = self.file_mark.max(mark);
-        for (put, (version, _)) in transaction.puts().iter().zip(stored) {
+        for ((put, (version, _)), _) in puts().filter(|(_, kept)| **kept) {
             self.state.put(put.record().clone(), *version, mutant);
         }
         Ok(())
@@ -476,6 +482,7 @@ impl LogStore {
             file_mark: 0,
             quarantined: false,
             readings: 0,
+            landed: 0,
             opened: false,
             state: State::default(),
         };
@@ -484,6 +491,7 @@ impl LogStore {
             durability,
             mutant,
             inner: Mutex::new(inner),
+            pending: Mutex::new(Vec::new()),
         };
         drop(shared.enter(false)?);
         Ok(Self::of(Arc::new(shared), Role::First))
@@ -612,7 +620,12 @@ impl LogStore {
             Some(judged) => judged?,
             None => judge(&inner.state, transaction, mutant, inner.mark)?,
         };
-        inner.write(transaction, &stored, &self.shared)
+        inner.write(
+            transaction,
+            &stored,
+            &self.shared,
+            self.role == Role::Further,
+        )
     }
 
     /// What a stopped handle answers under a mutant of the stopped handle's rule.
@@ -635,6 +648,15 @@ impl LogStore {
             Some(Mutant::StoppedGuardOnlyLands) if transaction.puts().is_empty() => self
                 .commit_live(transaction)
                 .map_err(|_| CommitError::Unavailable),
+            Some(Mutant::StoppedRefusalAppliesAtNextCommit) => {
+                let refused = puts_alone(transaction.puts());
+                self.shared
+                    .pending
+                    .lock()
+                    .expect("the pending puts")
+                    .push(refused);
+                Err(CommitError::Unavailable)
+            }
             _ => Err(CommitError::Unavailable),
         }
     }
@@ -646,13 +668,53 @@ impl LogStore {
         transaction: &Transaction,
         result: &Result<(), CommitError>,
     ) {
-        let alone = |puts: &[Put]| {
-            puts.iter().fold(Transaction::new(), |transaction, put| {
-                transaction.put(put.record().clone(), put.expect())
-            })
-        };
+        let alone = puts_alone;
         let puts = transaction.puts();
+        let refused = matches!(
+            result,
+            Err(CommitError::Conflict(_) | CommitError::Fenced(_) | CommitError::Invalid)
+        );
+        let pending = || self.shared.pending.lock().expect("the pending puts");
         match (mutant, result) {
+            (Mutant::ConflictOnCheckAppliesPuts, Err(CommitError::Conflict(key)))
+                if puts.iter().all(|put| put.key() != *key) =>
+            {
+                let _ = self.commit_live(&alone(puts));
+            }
+            (Mutant::ConflictOnPutAppliesTheOthers, Err(CommitError::Conflict(key))) => {
+                let others: Vec<Put> = puts
+                    .iter()
+                    .filter(|put| put.key() != *key)
+                    .cloned()
+                    .collect();
+                if others.len() < puts.len() {
+                    let _ = self.commit_live(&alone(&others));
+                }
+            }
+            (Mutant::OverBoundAppliesPuts, Err(CommitError::Invalid))
+                if transaction.len() > TRANSACTION_BOUND =>
+            {
+                for chunk in puts.chunks(TRANSACTION_BOUND) {
+                    let _ = self.commit_live(&alone(chunk));
+                }
+            }
+            (Mutant::InvalidPutAppliesTheOthers, Err(CommitError::Invalid)) => {
+                let taken = |put: &&Put| encode(put.record()).is_ok();
+                let others: Vec<Put> = puts.iter().filter(taken).cloned().collect();
+                if others.len() < puts.len() {
+                    let _ = self.commit_live(&alone(&others));
+                }
+            }
+            (Mutant::RefusalAppliesAtNextCommit, _) if refused => pending().push(alone(puts)),
+            (
+                Mutant::RefusalAppliesAtNextCommit | Mutant::StoppedRefusalAppliesAtNextCommit,
+                Ok(()),
+            ) => {
+                let waiting = std::mem::take(&mut *pending());
+                for transaction in waiting {
+                    let _ = self.commit_live(&transaction);
+                }
+            }
             (Mutant::FailedPutKeepsEarlierPuts, Err(CommitError::Conflict(key))) => {
                 if let Some(at) = puts.iter().position(|put| put.key() == *key) {
                     let _ = self.commit_live(&alone(&puts[..at]));
@@ -678,6 +740,13 @@ impl LogStore {
         }
         self.refresh();
     }
+}
+
+/// A transaction of `puts` with no guard.
+fn puts_alone(puts: &[Put]) -> Transaction {
+    puts.iter().fold(Transaction::new(), |transaction, put| {
+        transaction.put(put.record().clone(), put.expect())
+    })
 }
 
 impl RecordStore for LogStore {

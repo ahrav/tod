@@ -550,3 +550,34 @@ pub(crate) fn records_due(
         .cloned()
         .collect()
 }
+
+/// Which puts of a landing commit a mutant stores. `landed` counts the store value's commits that landed with
+/// puts, this one included, and `further` is true for a handle made by `handle`.
+pub(crate) fn kept(
+    mutant: Option<Mutant>,
+    transaction: &Transaction,
+    landed: u64,
+    further: bool,
+) -> Vec<bool> {
+    let puts = transaction.puts();
+    let guards = transaction.guards();
+    let fenced = guards.iter().any(|guard| matches!(guard, Guard::Fence(..)));
+    let checked = guards.iter().any(|guard| matches!(guard, Guard::Check(..)));
+    let updates = puts
+        .iter()
+        .any(|put| matches!(put.expect(), Expect::Version(_)));
+    let first_kind = puts.first().map(|put| put.record().kind());
+    let keep = |(at, put): (usize, &tod_core::ports::record_store::Put)| match mutant {
+        Some(Mutant::TenthCommitAppliesNothing) => !landed.is_multiple_of(10),
+        Some(Mutant::FencedCommitAppliesNothing) => !fenced,
+        Some(Mutant::CheckedCommitAppliesNothing) => !checked,
+        Some(Mutant::OtherHandleCommitAppliesNothing) => !further,
+        Some(Mutant::AppliesFirstPutOnly) => at == 0,
+        Some(Mutant::DropsLastPut) => puts.len() == 1 || at + 1 < puts.len(),
+        Some(Mutant::AppliesFirst32Puts) => at < 32,
+        Some(Mutant::DropsInsertsBesideUpdates) => !(updates && put.expect() == Expect::Absent),
+        Some(Mutant::DropsPutsOfOtherKinds) => Some(put.record().kind()) == first_kind,
+        _ => true,
+    };
+    puts.iter().enumerate().map(keep).collect()
+}

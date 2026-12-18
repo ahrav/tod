@@ -9,6 +9,7 @@ pub enum Rule {
     NowAfterCommit,
     Durable,
     Atomic,
+    Applied,
     Get,
     Whole,
     Scan,
@@ -32,12 +33,13 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Visible,
         Self::NowOneHandle,
         Self::NowAfterCommit,
         Self::Durable,
         Self::Atomic,
+        Self::Applied,
         Self::Get,
         Self::Whole,
         Self::Scan,
@@ -74,7 +76,10 @@ impl Rule {
                 "A store that outlives its process makes a commit visible [...] and returns `Ok(())` for it, only once the whole commit survives a restart of that store"
             }
             Self::Atomic => {
-                "`commit` judges the transaction and applies its puts in one atomic step against every other commit; a read's answer comes from one committed state"
+                "`commit` judges the transaction and applies its puts in one atomic step against every other commit; one scan reads one committed state"
+            }
+            Self::Applied => {
+                "`commit` judges the transaction and applies its puts in one atomic step"
             }
             Self::Get => {
                 "`get` returns the versioned record at `key`, or `None` if `key` is absent"
@@ -289,10 +294,25 @@ mutants! {
     FailedPutKeepsEarlierPuts, Unchanged, "a conflict on a put leaves the puts listed before it stored";
     FencedAppliesPuts, Unchanged, "a fenced commit stores its puts and answers `Fenced`";
     InvalidAppliesFirstPut, Unchanged, "an invalid transaction stores its first put";
+    ConflictOnCheckAppliesPuts, Unchanged, "a failing check leaves the transaction's puts stored and answers `Conflict`";
+    ConflictOnPutAppliesTheOthers, Unchanged, "a failing put leaves the transaction's other puts stored and answers `Conflict`";
+    OverBoundAppliesPuts, Unchanged, "a transaction over the bound stores its puts and answers `Invalid`";
+    InvalidPutAppliesTheOthers, Unchanged, "a put that `encode` refuses leaves the transaction's other puts stored and answers `Invalid`";
+    RefusalAppliesAtNextCommit, Unchanged, "the puts of a refused commit are stored behind the store value's next commit that lands";
+    TenthCommitAppliesNothing, Applied, "every tenth commit of a store value that lands with puts answers `Ok` and stores nothing";
+    FencedCommitAppliesNothing, Applied, "a commit whose fences pass answers `Ok` and stores nothing";
+    CheckedCommitAppliesNothing, Applied, "a commit whose checks pass answers `Ok` and stores nothing";
+    OtherHandleCommitAppliesNothing, Applied, "a commit through a handle made by `handle` answers `Ok` and stores nothing";
+    AppliesFirstPutOnly, Applied, "a commit stores its first put alone";
+    DropsLastPut, Applied, "a commit of several puts stores all but the last";
+    AppliesFirst32Puts, Applied, "a commit stores its first 32 puts";
+    DropsInsertsBesideUpdates, Applied, "a commit that holds a put under `Version` stores none of its puts under `Absent`";
+    DropsPutsOfOtherKinds, Applied, "a commit stores the puts of its first put's kind alone";
     StoppedJudgesFirst, Stopped, "a stopped handle answers a judged failure ahead of `Unavailable`";
     StoppedAppliesThenRefuses, Stopped, "a stopped handle applies the commit and answers `Unavailable`";
     StoppedReadsAtItsMaking, Stopped, "a stopped handle reads the state of its making";
     StoppedGuardOnlyLands, Stopped, "a stopped handle answers `Ok` for a transaction with no put whose guards pass";
+    StoppedRefusalAppliesAtNextCommit, Stopped, "the puts a stopped handle refused are stored behind the store value's next commit that lands";
     GuardOnlyCommitWritesNoMark, Unstated, "a commit with no put writes no frame, so another value's `now` learns nothing from it";
     FailedReadIsOutcomeUnknown, Unstated, "a failed read carries `OutcomeUnknown`";
 }

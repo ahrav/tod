@@ -46,9 +46,6 @@ fn the_adapter_answers_as_the_in_memory_adapter() {
     );
 }
 
-/// The test expects each listed mutant to match the adapter on seed 1, sequence numbers 0 through 399. Their
-/// differences show under two host clocks, two threads, a version above 32 bits, more than 1,000 matching rows,
-/// a body at its bound, or a read that fails.
 const SAME_ANSWERS: &[Mutant] = &[
     Mutant::NowIsHostClock,
     Mutant::MarkNotInFrame,
@@ -59,6 +56,7 @@ const SAME_ANSWERS: &[Mutant] = &[
     Mutant::SummaryCapsAt1000,
     Mutant::BodyBoundOneLess,
     Mutant::LastVersionWraps,
+    Mutant::AppliesFirst32Puts,
     Mutant::GuardOnlyCommitWritesNoMark,
     Mutant::FailedReadIsOutcomeUnknown,
 ];
