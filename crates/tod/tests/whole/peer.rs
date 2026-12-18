@@ -96,6 +96,17 @@ pub fn play(root: &Path) -> ! {
         std::thread::sleep(std::time::Duration::from_millis(nap as u64));
         note(root, "napped");
     }
+    let think = crate::number(crate::feed::THINK_MS).map(|millis| std::time::Duration::from_millis(millis as u64));
+    for _ in 0..crate::number(crate::feed::TURNS).unwrap_or(0) {
+        if let Some(think) = think {
+            std::thread::sleep(think);
+        }
+        step(
+            root,
+            "think",
+            Step::new(vec![], vec![], vec![], StepEnd::Continue),
+        );
+    }
     let mut pending = context.pending_events;
     let model_turn = |turn: u32| {
         let question = format!("question {turn} of the task").into_bytes();

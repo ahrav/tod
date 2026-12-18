@@ -246,6 +246,14 @@ pub fn run(root: &Path) -> i32 {
             crate::feed::TIMES,
             std::env::var(crate::feed::TIMES).unwrap_or_default(),
         )
+        .env(
+            crate::feed::TURNS,
+            std::env::var(crate::feed::TURNS).unwrap_or_default(),
+        )
+        .env(
+            crate::feed::THINK_MS,
+            std::env::var(crate::feed::THINK_MS).unwrap_or_default(),
+        )
         .env(PLAN, plan);
     let runner = match descriptors::child_runner(launch) {
         Ok(runner) => runner,
