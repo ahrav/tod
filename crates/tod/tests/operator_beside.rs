@@ -1449,3 +1449,43 @@ fn a_word_that_stands_inside_its_run_refuses_a_second_word_and_each_start_until_
     assert!(rows(&data, &ids, &[]).whole(ids.len()), "the rows");
     case.finish();
 }
+
+const RACES: (&str, usize) = ("TOD_BESIDE_RACES", 10);
+
+#[test]
+fn a_word_said_at_once_behind_the_stop_signal_ends_at_status_3_or_runs_and_the_next_word_runs() {
+    let rounds = knob(RACES);
+    let case = Case::new("beside-at-once");
+    let layout = case.layout();
+    let data: PathBuf = layout.data().to_path_buf();
+    println!("set: case=beside-at-once rounds={rounds}");
+    let (mut held, mut ran) = (0, 0);
+    let mut answers = Answers::default();
+    for nth in 1..=rounds {
+        let mut live = up(case.root());
+        gate(&layout, &live);
+        let (rested, _) = rest(&mut live, &data);
+        assert!(rested, "round {nth}: the root comes to rest");
+        assert!(live.0.signal(support::SIGTERM), "the stop signal is sent");
+        let at_once = say("status", &data, None);
+        answers.add("status-at-once", &at_once, None);
+        let ran_out = live.0.ended();
+        let later = say("status", &data, None);
+        answers.add("status-behind-the-exit", &later, None);
+        held += usize::from(at_once.held());
+        ran += usize::from(at_once.code == 0);
+        assert!(
+            at_once.held() || at_once.code == 0,
+            "round {nth}: the word at once answered {} {:?}",
+            at_once.code,
+            at_once.err
+        );
+        assert_eq!(later.code, 0, "round {nth}: the word behind the exit");
+        assert_eq!(field(&later.out, "paused="), "no", "round {nth}");
+        println!("child: {}", ran_out.status);
+    }
+    answers.show();
+    println!("run: case=beside-at-once rounds={rounds} held_at_once={held} ran_at_once={ran}");
+    assert_eq!(held + ran, rounds);
+    case.finish();
+}
