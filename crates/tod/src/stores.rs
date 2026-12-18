@@ -844,27 +844,50 @@ mod tests {
             "no name past the budget"
         );
         fs::remove_file(link).expect("the link is removed");
-        let count = |made: &Scratch| {
-            let name = made.path().file_name().unwrap().to_str().unwrap();
-            let count = name.rsplit('-').next().unwrap().parse::<u64>();
-            count.expect("the count of `new` ends the name")
-        };
-        let in_sequence = (0..4).any(|_| {
-            let one = Scratch::new(case.path(), "sequence").expect("a first directory");
-            let between = Scratch::fresh(case.path(), "sequence").expect("a fresh one");
-            let two = Scratch::new(case.path(), "sequence").expect("a second directory");
-            for made in [&one, &between, &two] {
-                made.remove(&[], &[made.path().to_owned()])
-                    .expect("the directory is removed");
-            }
-            count(&two) == count(&one) + 1
-        });
-        assert!(in_sequence, "`fresh` between two calls of `new`");
         case.remove(&rest, &[held, case.path().to_path_buf()])
             .expect("the case's names are removed");
         parent
             .remove(&[], &[parent.path().to_path_buf()])
             .expect("the parent is removed");
+    }
+
+    /// A child process runs this case alone, so its calls of `Scratch::new` are the only ones in the process.
+    #[test]
+    fn fresh_between_two_calls_of_new_leaves_their_counts_in_sequence() {
+        const CASE: &str =
+            "stores::tests::fresh_between_two_calls_of_new_leaves_their_counts_in_sequence";
+        const CHILD: &str = "stores-sequence-child";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let binary = std::env::current_exe().expect("the test binary");
+            let child = std::process::Command::new(binary)
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{out} {err}");
+            assert!(
+                out.contains(&format!("{CHILD} read both counts\n")),
+                "the child ran the case to its end: {out} {err}"
+            );
+            return;
+        }
+        let case = scratch("sequence");
+        let count = |made: &Scratch| {
+            let name = made.path().file_name().unwrap().to_str().unwrap();
+            let count = name.rsplit('-').next().unwrap().parse::<u64>();
+            count.expect("the count of `new` ends the name")
+        };
+        let one = Scratch::new(case.path(), "sequence").expect("a first directory");
+        let between = Scratch::fresh(case.path(), "sequence").expect("a fresh one");
+        let two = Scratch::new(case.path(), "sequence").expect("a second directory");
+        let counts = (count(&one), count(&two));
+        assert_eq!(counts.1, counts.0 + 1, "`fresh` between two calls of `new`");
+        for made in [&one, &between, &two, &case] {
+            made.remove(&[], &[made.path().to_owned()])
+                .expect("the directory is removed");
+        }
+        println!("{CHILD} read both counts");
     }
 
     const ALONE: &str = "stores-alone-child";
