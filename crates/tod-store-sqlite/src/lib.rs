@@ -90,6 +90,7 @@ const HOLD_LOG: &str = "set the close checkpoint";
 const CHUNK: &str = "clear the store file's chunk size";
 const EMPTY_LOG: &str = "empty the store's log";
 const SYNC_LOG: &str = "sync the store's log";
+const COMPARE: &str = "compare the log with the engine's index";
 const PIECE: usize = 1 << 20;
 const NO_CHECKPOINT: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
@@ -120,6 +121,7 @@ struct Inner {
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    _share: Share,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +222,7 @@ impl SqliteStore {
             file.metadata().expect("stat the created file"),
         );
         drop(file);
+        let share = Share::take(&path);
         let connection = open_file(&path)?;
         set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)?;
         set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT)?;
@@ -247,6 +250,7 @@ impl SqliteStore {
         };
         let schema = layout::scratch_rows(layout::STEPS).map_err(OpenError::engine(LAYOUT));
         Self::settle(
+            share,
             connection,
             clock,
             false,
@@ -411,13 +415,23 @@ impl SqliteStore {
             owner_only(&sidecar(&path, "-wal"), &found)?;
         }
         let held = open(dir);
+        let share = Share::take(&path);
         let mut connection = open_file(&path)?;
         let checked = set_pragma(&connection, "synchronous", FULL, SET_SYNCHRONOUS)
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
             .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
-        Self::settle(connection, clock, false, true, Some(&path), checked, sync)
-            .map(|store| store.synced(held, sync))
+        Self::settle(
+            share,
+            connection,
+            clock,
+            false,
+            true,
+            Some(&path),
+            checked,
+            sync,
+        )
+        .map(|store| store.synced(held, sync))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -541,6 +555,7 @@ impl SqliteStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let keep = hold(&connection)?;
+        let share = Share::take(Path::new(connection.path().unwrap_or_default()));
         let named = connection.path().map(Path::new);
         let held = match named.and_then(Path::parent) {
             Some(dir) if !dir.as_os_str().is_empty() => directory(dir, open),
@@ -556,11 +571,14 @@ impl SqliteStore {
             }
             validate(&mut connection, steps, &main, filled, sync)
         });
-        Self::settle(connection, clock, keep, full, None, checked, sync)
+        Self::settle(share, connection, clock, keep, full, None, checked, sync)
             .map(|store| store.synced(held, sync))
     }
 
+    /// Parameters drop in the reverse of their order, so a refused call's connection closes ahead of its share.
+    #[allow(clippy::too_many_arguments)]
     fn settle(
+        share: Share,
         connection: Connection,
         clock: HostClock,
         keep: bool,
@@ -602,7 +620,7 @@ impl SqliteStore {
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema, main))
+        Ok(Self::new(connection, clock, meta, schema, main, share))
     }
 
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
@@ -622,6 +640,7 @@ impl SqliteStore {
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
         main: Option<PathBuf>,
+        share: Share,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -633,6 +652,7 @@ impl SqliteStore {
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
+                _share: share,
             }),
             clock,
         }
@@ -996,7 +1016,7 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     }
     let (log, holds) = first_byte(&wal, true).map_err(OpenError::io(SYNC_LOG))?;
     if holds {
-        rewrite(connection, &log, sync)?;
+        rewrite(connection, main, &log, sync)?;
     }
     let emptied = if holds { truncate(connection) } else { Ok(()) };
     let synced = sync(&log).map_err(OpenError::io(SYNC_LOG));
@@ -1004,28 +1024,28 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
 }
 
 /// `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
-fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(), OpenError> {
+fn rewrite(
+    connection: &Connection,
+    main: &Path,
+    log: &File,
+    sync: SyncDir<'_>,
+) -> Result<(), OpenError> {
     const HELD: OpenError = OpenError::Failed {
         step: EMPTY_LOG,
         class: ErrorClass::Busy,
         code: rusqlite::ffi::SQLITE_BUSY,
     };
     let engine = OpenError::engine(EMPTY_LOG);
-    let (0, frames, _) = store::row(connection, store::NOOP).map_err(&engine)? else {
-        return Err(HELD);
-    };
     let page: i64 = scalar(connection, "PRAGMA main.page_size", EMPTY_LOG)?;
-    let end =
-        u64::try_from(frames.saturating_mul(24 + page).saturating_add(32)).unwrap_or(u64::MAX);
+    let frame = u64::try_from(page).unwrap_or(0).saturating_add(24);
     let require = |kept: bool| kept.then_some(()).ok_or(OpenError::setting(EMPTY_LOG));
     let begun = match connection.execute_batch("BEGIN IMMEDIATE") {
         Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Err(HELD),
         begun => begun.map_err(&engine),
     };
     let state = connection.transaction_state(Some(rusqlite::MAIN_DB));
-    let write = || rewrite_prefix(log, end.min(log.metadata()?.len())).and_then(|()| sync(log));
     let locked = begun.and(require(state == Ok(TransactionState::Write)));
-    let written = locked.and_then(|()| write().map_err(OpenError::io(SYNC_LOG)));
+    let written = locked.and_then(|()| compare(main, log, frame, sync));
     let roll = || match connection.is_autocommit() {
         true => Ok(()),
         false => connection.execute_batch("ROLLBACK"),
@@ -1035,14 +1055,140 @@ fn rewrite(connection: &Connection, log: &File, sync: SyncDir<'_>) -> Result<(),
     written.and(rolled.map_err(engine)).and(idle)
 }
 
-fn rewrite_prefix(log: &impl FileExt, end: u64) -> std::io::Result<()> {
-    let mut piece = vec![0; PIECE];
-    for at in (0..end).step_by(PIECE) {
+fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
+    const REFUSED: OpenError = OpenError::Failed {
+        step: COMPARE,
+        class: ErrorClass::Other,
+        code: 0,
+    };
+    let index = index_header(main).ok_or(REFUSED)?;
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let (count, copied) = (u64::from(word(16)), u64::from(word(96)));
+    if index[..48] != index[48..96] {
+        return Err(REFUSED);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let end = count.saturating_mul(frame).saturating_add(32);
+    let short = log.metadata().map_err(OpenError::io(SYNC_LOG))?.len() < end;
+    if copied > count || short {
+        return Err(REFUSED);
+    }
+    let sum = rewrite_prefix(log, end, frame, &index[32..40]).map_err(OpenError::io(SYNC_LOG))?;
+    if sum != Some([word(24), word(28)]) {
+        return Err(REFUSED);
+    }
+    sync(log).map_err(OpenError::io(SYNC_LOG))
+}
+
+/// `index_header` reads through the index descriptor retained in `SHARES`, preserving the engine's record locks.
+fn index_header(main: &Path) -> Option<[u8; 100]> {
+    let (file, named) = (
+        fs::metadata(main).ok()?,
+        fs::metadata(sidecar(main, "-shm")).ok()?,
+    );
+    let mut list = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+    let entry = list
+        .iter_mut()
+        .find(|entry| entry.key == (file.dev(), file.ino()))?;
+    let held = entry.index.as_ref().and_then(|index| index.metadata().ok());
+    if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
+        entry.index = Some(File::open(sidecar(main, "-shm")).ok()?);
+    }
+    let mut header = [0; 100];
+    entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
+    Some(header)
+}
+
+static SHARES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+struct Entry {
+    key: (u64, u64),
+    shares: usize,
+    index: Option<File>,
+}
+
+/// One share of a store file's entry in `SHARES`, or none where the file's metadata could not be read.
+struct Share(Option<(u64, u64)>);
+
+impl Share {
+    fn take(main: &Path) -> Self {
+        let Ok(found) = fs::metadata(main) else {
+            return Self(None);
+        };
+        let key = (found.dev(), found.ino());
+        let mut list = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        match list.iter_mut().find(|entry| entry.key == key) {
+            Some(entry) => entry.shares += 1,
+            None => list.push(Entry {
+                key,
+                shares: 1,
+                index: None,
+            }),
+        }
+        Self(Some(key))
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = SHARES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = list.iter().position(|entry| Some(entry.key) == self.0) {
+            list[at].shares -= 1;
+            if list[at].shares == 0 {
+                list.swap_remove(at);
+            }
+        }
+    }
+}
+
+/// `rewrite_prefix` writes back the log's header and its frames up to `end`, each batch of whole frames from the
+/// buffer that the running checksum read. A salt mismatch makes `rewrite_prefix` return `None` before its first
+/// write; success returns the running checksum.
+fn rewrite_prefix(
+    log: &impl FileExt,
+    end: u64,
+    frame: u64,
+    salts: &[u8],
+) -> std::io::Result<Option<[u32; 2]>> {
+    let mut header = [0; 32];
+    log.read_exact_at(&mut header, 0)?;
+    if header[16..24] != *salts {
+        return Ok(None);
+    }
+    log.write_all_at(&header, 0)?;
+    let (big, frame) = (header[3] & 1 == 1, usize::try_from(frame).unwrap_or(PIECE));
+    let mut sum = checksum([0, 0], &header[..24], big);
+    let mut piece = vec![0; (PIECE / frame).max(1) * frame];
+    for at in (32..end).step_by(piece.len()) {
         piece.truncate(usize::try_from(end - at).unwrap_or(PIECE));
         log.read_exact_at(&mut piece, at)?;
+        for one in piece.chunks(frame) {
+            sum = checksum(checksum(sum, &one[..8], big), &one[24..], big);
+        }
         log.write_all_at(&piece, at)?;
     }
-    Ok(())
+    Ok(Some(sum))
+}
+
+/// `checksum` implements the engine's `walChecksumBytes` over pairs of 32-bit words and reads each word as
+/// big-endian when `big` is true.
+fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
+    for pair in bytes.as_chunks::<8>().0 {
+        let word = |at: usize| {
+            let bytes = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
+            if big {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            }
+        };
+        sum[0] = sum[0].wrapping_add(word(0)).wrapping_add(sum[1]);
+        sum[1] = sum[1].wrapping_add(word(4)).wrapping_add(sum[0]);
+    }
+    sum
 }
 
 /// `Pass::Whole(0, 0)` is the engine's answer to `store::TRUNCATE` when every frame is copied and the log is truncated to zero bytes.
