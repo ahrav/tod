@@ -2,9 +2,12 @@
 //!
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
+//!
+//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
+//! to their caller.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, Metadata, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -230,6 +233,45 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         found => found.map(|_| true),
+    }
+}
+
+/// `Lock` holds an exclusive advisory lock on one directory through an open of it. Dropping the value closes this
+/// process's descriptor; the system releases the lock when it releases that open file description. A forked child
+/// inherits a descriptor for the same open file description, and the child's descriptor keeps the lock alive until
+/// that descriptor closes.
+#[derive(Debug)]
+#[must_use = "dropping the value closes the lock's descriptor"]
+pub struct Lock {
+    _dir: File,
+}
+
+/// `Unlocked` distinguishes lock contention from I/O errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlocked {
+    /// Another open of the directory holds its lock.
+    Held,
+    /// Resolving or opening the directory, or the lock call, failed with this kind.
+    Failed(ErrorKind),
+}
+
+/// `lock` takes an exclusive advisory lock on `dir` and answers `Unlocked::Held` at once where another open of
+/// the directory holds it. The trailing `.` of the opened path requires `dir` to resolve to a directory. The
+/// lock follows the directory's inode across a rename and lasts until the system releases that open file
+/// description. A `dir` that is a link to a directory locks the link's target.
+///
+/// # Errors
+///
+/// `lock` returns `Held` where another open of the directory holds its lock, and `Failed` with the error's kind
+/// where `dir` does not resolve or open as a directory or where the lock call fails.
+pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
+    let failed = |error: io::Error| Unlocked::Failed(error.kind());
+    let path = resolve(dir).map_err(failed)?.join(".");
+    let dir = File::open(path).map_err(failed)?;
+    match dir.try_lock() {
+        Ok(()) => Ok(Lock { _dir: dir }),
+        Err(TryLockError::WouldBlock) => Err(Unlocked::Held),
+        Err(TryLockError::Error(error)) => Err(failed(error)),
     }
 }
 
