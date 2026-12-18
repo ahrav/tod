@@ -19,5 +19,12 @@ or a chunk step of the kernel that calls `put` once a payload, turns the case re
 The case observes `wire::service_ports` and the step alone. Every other wiring, the entry's lines between
 `wire::service_ports` and `Stepper::new`, and the count of sync calls stay as entry 226 states them.
 
+This file also corrects one clause of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`, which keeps
+its bytes. Under "The burst pair's readings and the terms that remain" that entry states: "`62e00f98` is the
+last head whose code lines equal this change's final head's". The clause predates `71aa9519`, since which
+`crates/tod-blob-fs/src/write.rs` differs from `62e00f98` by six added and four removed lines. The entry's
+figures are the measure gate's reading of `62e00f98`, and the reading of that change's final head `e6753b4b`
+stands in the description of pull request 237.
+
 The reason: a later change to what an entry records is a new file that names it, and the lead's ruling on
 ticket 307 puts this file into that ticket's change.
