@@ -3587,7 +3587,7 @@ fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
         &others,
         foreign,
     );
-    let rule = "the first full page ends below the later id time and the next match lies above it with a smaller draw";
+    let rule = "the first page ends at the earlier id time and the next match has the later time and a smaller draw";
     let times = [earlier.as_millis(), later.as_millis()];
     assert_eq!(seam(&paged), (times, std::cmp::Ordering::Less), "{rule}");
     let page = &paged.rows[..PAGE_BOUND];
@@ -3685,7 +3685,7 @@ fn task_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
         &others,
         foreign,
     );
-    let rule = "the first full page ends below the later id time and the next match lies above it with a smaller draw";
+    let rule = "the first page ends at the earlier id time and the next match has the later time and a smaller draw";
     let times = [earlier.as_millis(), later.as_millis()];
     assert_eq!(seam(&paged), (times, std::cmp::Ordering::Less), "{rule}");
     let compartments: BTreeSet<CompartmentId> = paged
@@ -4814,7 +4814,8 @@ fn interleaved(
     cycle: &[Miss<'_>],
 ) -> (Vec<Record>, Vec<(Record, &'static str)>) {
     let (mut candidates, mut misses) = (Vec::new(), Vec::new());
-    let mut next = cycle.iter().cycle();
+    let mut first = cycle.iter();
+    let mut next = first.by_ref().chain(cycle.iter().cycle());
     for place in 0..EQUALITY_CANDIDATES {
         candidates.push(candidate(mint, place));
         if place % 6 == 2 {
@@ -4822,10 +4823,7 @@ fn interleaved(
             misses.push((build(mint), *how));
         }
     }
-    let made = misses.iter().map(|(_, how)| *how);
-    let built: Vec<&str> = made.take(cycle.len()).collect();
-    let named: Vec<&str> = cycle.iter().map(|(how, _)| *how).collect();
-    assert_eq!(built, named, "each way to miss is built");
+    assert!(first.as_slice().is_empty(), "each way to miss is built");
     (candidates, misses)
 }
 
@@ -6364,6 +6362,17 @@ mod tests {
         budget.admit(free, &store, RecordKind::Note, two, sizing);
         let past = "the page past the sized budget is refused";
         budget.admit(free + 1, &store, RecordKind::Note, two, past);
+    }
+
+    #[test]
+    fn interleaved_runs_distinct_builders_that_share_a_label() {
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        let note = |mint: &mut Mint| mint.record(RecordKind::Note, false);
+        let subject = |mint: &mut Mint| mint.record(RecordKind::Subject, false);
+        let cycle: [super::Miss<'_>; 2] = [("a miss", &note), ("a miss", &subject)];
+        let (_, misses) = super::interleaved(&mut mint, |mint, _| note(mint), &cycle);
+        let kinds: Vec<_> = misses.iter().map(|(record, _)| record.kind()).collect();
+        assert_eq!(kinds, [RecordKind::Note, RecordKind::Subject].repeat(6));
     }
 
     #[test]
