@@ -2313,6 +2313,23 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     }
 
     #[test]
+    fn a_client_home_that_the_layout_would_refuse_leaves_each_write_of_the_health_file() {
+        let case = Case::new("health-client");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        let client = case.tod().join("client");
+        fs::write(&client, "a file at the client's home").expect("a file");
+        file.write(Status::Healthy)
+            .expect("a write beside the file");
+        file.write(Status::Unhealthy(Reason::Stores))
+            .expect("a store's fault is written beside the file");
+        assert_eq!(read(&case)["status"], "unhealthy");
+        assert_eq!(read(&case)["reason"], "stores");
+        fs::remove_file(&client).expect("the file is removed");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
     fn the_deployments_read_takes_the_file_and_a_file_of_two_lines_fails_the_paste() {
         let case = Case::new("health-read");
         let (mut file, _) = health(&case, no_stops());

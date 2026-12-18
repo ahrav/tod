@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
@@ -468,20 +468,30 @@ impl<T: Transport> Body<'_, '_, T> {
 impl<T: Transport> Read for Body<'_, '_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let wanted = !buf.is_empty() && self.take.limit() > 0;
-        if wanted && self.passed() {
+        if !wanted {
+            return Ok(0);
+        }
+        if self.passed() {
             self.late = true;
             return Err(io::ErrorKind::TimedOut.into());
         }
-        let read = self.take.read(buf);
-        let read = read.inspect_err(|error| self.late |= late(error.kind()))?;
-        if read > 0 && self.passed() {
-            self.late = true;
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if read == 0 && wanted {
+        let (now, deadline) = {
+            let timed = &self.take.get_ref().sock;
+            (timed.now, timed.deadline)
+        };
+        let filled = self.take.fill_buf();
+        let held = filled.inspect_err(|error| self.late |= late(error.kind()))?;
+        if held.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(read)
+        if now() >= deadline {
+            self.late = true;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let taken = held.len().min(buf.len());
+        buf[..taken].copy_from_slice(&held[..taken]);
+        self.take.consume(taken);
+        Ok(taken)
     }
 }
 

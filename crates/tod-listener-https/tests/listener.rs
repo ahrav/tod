@@ -3783,6 +3783,83 @@ mod ls_6_the_pool_and_the_bodys_deadline {
             }
         }
     }
+
+    #[test]
+    fn a_refill_that_ends_at_the_bodys_deadline_reads_timed_out_and_one_just_before_it_reads_the_body()
+     {
+        let keys = keys();
+        let front = front("case front");
+        let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+        let head = request("POST", "/v1/intake", &lines, b"abc");
+        let step = Duration::from_millis(1);
+        let rows = [
+            (Duration::ZERO, Outcome::Closed(Closed::Deadline)),
+            (Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
+        ];
+        for version in VERSIONS {
+            let config = presenting(&keys, version, &front);
+            for (early, outcome) in rows {
+                let duplex = Duplex::new(&config, &head, usize::MAX, step);
+                duplex.script().on_late = b"defghij".to_vec();
+                let (listener, _) = wired(&keys, &front.pem);
+                let extra = Arc::new(Mutex::new(Duration::ZERO));
+                let last = Arc::new(Mutex::new(Duration::ZERO));
+                type Read = (Vec<u8>, Result<(), io::ErrorKind>, [u8; 16]);
+                let log: Arc<Mutex<Option<Read>>> = Arc::default();
+                let handler: Handler = {
+                    let (extra, last, log) =
+                        (Arc::clone(&extra), Arc::clone(&last), Arc::clone(&log));
+                    Box::new(move |_, body| {
+                        let at = *last.lock().expect("the clock");
+                        *extra.lock().expect("the clock") = BODY - at - step - early;
+                        let mut read = Vec::new();
+                        let (ended, chunk) = loop {
+                            let mut chunk = [0; 16];
+                            match body.read(&mut chunk) {
+                                Ok(0) => break (Ok(()), chunk),
+                                Ok(taken) => read.extend_from_slice(&chunk[..taken]),
+                                Err(error) => break (Err(error.kind()), chunk),
+                            }
+                        };
+                        *log.lock().expect("the handler's log") = Some((read, ended, chunk));
+                        Answer {
+                            code: Code::Ok,
+                            body: b"{}".to_vec(),
+                        }
+                    })
+                };
+                let base = Instant::now();
+                let clock = duplex.clone();
+                let now = move || {
+                    let at = clock.0.borrow().elapsed + *extra.lock().expect("the clock");
+                    *last.lock().expect("the clock") = at;
+                    base + at
+                };
+                let served = listener.connection(duplex.clone(), base, &now, &handler);
+                assert_eq!(served, outcome, "{version:?} {early:?}");
+                let (body, ended, chunk) = log
+                    .lock()
+                    .expect("the handler's log")
+                    .take()
+                    .expect("an admission");
+                let script = duplex.script();
+                assert_eq!(script.late, 1, "{version:?}: one refill behind the head");
+                if outcome == Outcome::Answered(Code::Ok) {
+                    assert_eq!(body, b"abcdefghij", "{version:?}: the control");
+                    assert_eq!(ended, Ok(()), "{version:?}: the control");
+                    assert_eq!(script.received, answered(), "{version:?}: the control");
+                    continue;
+                }
+                assert_eq!(body, b"abc", "{version:?}: no byte of the refill");
+                assert_eq!(ended, Err(io::ErrorKind::TimedOut), "{version:?}");
+                assert_eq!(
+                    chunk, [0; 16],
+                    "{version:?}: no byte copied into the handler's buffer"
+                );
+                assert!(script.received.is_empty(), "{version:?}: no HTTP byte");
+            }
+        }
+    }
 }
 
 mod ls_7_an_admitted_requests_outcomes {
