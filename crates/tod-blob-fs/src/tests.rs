@@ -7725,6 +7725,38 @@ mod first_use {
             }
             drop(reader);
             peer.dir.finish();
+
+            let peer = super::peer("beside_a_log_past_one_piece_lazily", 133, Durability::Full);
+            peer.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let large: Vec<Vec<u8>> = (0..3).map(|n| numbered(n, 400 << 10)).collect();
+            for payload in &large {
+                insert(&peer.connection, payload);
+            }
+            assert!(
+                log_len(&peer.path) > 1 << 20,
+                "the log runs past one piece of 1 MiB ahead of the lazy open's first use"
+            );
+            let store = open(&peer.root);
+            assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            assert_eq!(store.fault(), None);
+            assert_eq!(
+                log_len(&peer.path),
+                0,
+                "the first use of the lazy open empties the log"
+            );
+            drop((store, peer.connection));
+            let reader = open(&peer.root);
+            for payload in [A.to_vec(), B.to_vec()].into_iter().chain(large) {
+                assert_eq!(
+                    reader.get(peer.at, &ContentHash::of(&payload)),
+                    Ok(Some(payload.clone())),
+                    "the file holds every payload of the log behind the lazy open"
+                );
+            }
+            drop(reader);
+            peer.dir.finish();
         }
 
         #[test]
