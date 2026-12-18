@@ -135,8 +135,8 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let root = case.root().join("service");
     fs::create_dir(&root).expect("the service root");
     let name = stringify!(shadow_child);
-    let mut command = support::rerun(name, name, &root, &[]);
-    command.arg("--ignored").env("TOD_SHADOW_CASE", case.root());
+    let mut command = support::rerun(name, name, case.root(), &[]);
+    command.arg("--ignored");
     let run = support::ran_with(command, name, "");
     assert!(run.status.success(), "{run:?}");
     assert!(String::from_utf8_lossy(&run.stdout).contains("test result: ok. 1 passed;"));
@@ -144,11 +144,14 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 }
 
 #[test]
-#[ignore = "the parent supplies the case directory and sets the working directory"]
+#[ignore = "the parent starts this child in its case directory"]
 fn shadow_child() {
-    let case = PathBuf::from(std::env::var_os("TOD_SHADOW_CASE").expect("the parent's case"));
-    let clock = StoreClock::at(START);
+    let (role, _) = support::role().expect("the parent names the child's role");
+    assert_eq!(role, stringify!(shadow_child));
+    let case = std::env::current_dir().expect("the case directory");
     let root = case.join("service");
+    std::env::set_current_dir(&root).expect("the child enters the service root");
+    let clock = StoreClock::at(START);
     let beside = case.join("spool-beside");
     assert_eq!(
         beside.parent(),
