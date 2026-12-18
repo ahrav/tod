@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tod::operator;
 use tod::serve::Tls;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -195,7 +196,23 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         store_clock: clock.host(),
         wait,
         stops,
+        fns: fns(),
     }
+}
+
+pub fn fns() -> HostFns {
+    HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: fs::File::sync_all,
+    }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -441,7 +458,7 @@ pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
 
 pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
-    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), tls());
+    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), tls(), fns());
     wired.expect("the root wires")
 }
 

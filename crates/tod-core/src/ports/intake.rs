@@ -433,6 +433,13 @@ fn suite_arrivals(run: u64) -> [Arrival; 6] {
                     CorrelationId::mint(at, draw(3)).expect("time 0 lies inside the id range"),
                 )
                 .with_task(TaskId::mint(at, draw(4)).expect("time 0 lies inside the id range"))
+        } else if n == 2 {
+            let subject = SubjectId::mint(at, draw(5)).expect("time 0 lies inside the id range");
+            Arrival::new(key, kind.clone(), vec![subject], Vec::new())
+                .with_correlation_id(
+                    CorrelationId::mint(at, draw(6)).expect("time 0 lies inside the id range"),
+                )
+                .with_task(TaskId::mint(at, draw(7)).expect("time 0 lies inside the id range"))
         } else {
             Arrival::new(key, kind.clone(), Vec::new(), payload)
         }
