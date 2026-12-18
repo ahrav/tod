@@ -43,12 +43,14 @@ fn lease_expiry(now: Timestamp) -> Result<Timestamp, KernelError> {
 /// `lease_expires_at + rest_ms(grants_since_step)`. If `lease_expires_at` is `None` or the sum exceeds `u64::MAX`,
 /// the task rests for every `now`.
 fn resting(task: &Task, now: Timestamp) -> bool {
-    let end = task.lease_expires_at.and_then(|expiry| {
-        expiry
-            .as_millis()
-            .checked_add(rest_ms(task.grants_since_step))
-    });
-    task.grants_since_step >= RESTART_BOUND && end.is_none_or(|end| now.as_millis() <= end)
+    if task.grants_since_step < RESTART_BOUND {
+        return false;
+    }
+    let rest = rest_ms(task.grants_since_step);
+    let end = task
+        .lease_expires_at
+        .map(|expiry| expiry.as_millis().saturating_add(rest));
+    end.is_none_or(|end| now.as_millis() <= end)
 }
 
 impl Kernel {
@@ -59,11 +61,11 @@ impl Kernel {
     /// `claim` answers the first of these that holds: a failed read of the store's scope row, or a row out of the
     /// store's shape, `Unavailable`; a pause time on that row, `Paused`; an absent task, `NotFound`; a done or
     /// cancelled task, `IllegalTransition`; half a lease, `NotLeased`; a failed clock read, `Unavailable`; another
-    /// worker's live lease, `LeaseHeld`; a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`; then
+    /// worker's live lease, `LeaseHeld`; when `resting(task, now)` returns `true`, `RestartBound`; then
     /// the two `OutOfRange` checks of the token and the expiry. A grant stores the count plus one. Past a lease's
     /// expiry each of these answers still applies, so the expiry ends `LeaseHeld` alone.
     ///
-    /// A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`. A note's commit that answers
+    /// A note's commit that answers
     /// `Unavailable` can have applied, and a later refusal of the stand then finds the note. A refusal that finds
     /// the stand's note answers from its reads and commits nothing, so a step, a renewal or a pause that commits
     /// between its read of the task and its read of the note leaves that answer `RestartBound`, and the next claim

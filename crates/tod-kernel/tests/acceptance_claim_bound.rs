@@ -320,12 +320,7 @@ impl Fx {
 
     /// The restart alert of `task` at the token its row holds.
     fn alert(&self, task: TaskId) -> Alert {
-        let (row, _) = self.row(task);
-        Alert::RestartBound {
-            task,
-            onset: row.created_at,
-            token: row.fencing_token,
-        }
+        self.alert_at(task, self.row(task).0.fencing_token.get())
     }
 
     fn alert_at(&self, task: TaskId, token: u64) -> Alert {
@@ -1638,6 +1633,23 @@ mod acceptance {
                 assert_eq!((lease.token, after.fencing_token), (next, next), "{row}");
                 let expires_at = Timestamp::from_millis(end + 1 + LEASE_TERM_MS);
                 assert_eq!(lease.expires_at, expires_at, "{row}: the grant's expiry");
+                if count == RESTART_BOUND {
+                    at(expires_at.as_millis());
+                    let what = "at the expiry of the first grant behind a rest";
+                    let (rival, store) = fx.rival();
+                    let caller = store.records();
+                    let held = KernelError::LeaseHeld;
+                    let call = || rival.claim(task);
+                    assert_refused(fx.rig.observer(), caller, &fx.rig.destination, held, call);
+                    let own = || fx.refused(task, KernelError::RestartBound);
+                    let (_, calls) = fx.measured(own);
+                    let none = (vec![], vec![]);
+                    assert_eq!(
+                        (calls.commits, calls.puts),
+                        none,
+                        "{what}: the holder's own"
+                    );
+                }
             }
             assert_eq!(fx.notes(), 1, "one note for the stand");
             let stepped = fx.kernel.commit_step(&lease, continuing());
@@ -1645,6 +1657,7 @@ mod acceptance {
             assert_eq!(fx.row(task).0.grants_since_step, 0, "the step stores 0");
             fx.expire();
             let lease = fx.grants(task, RESTART_BOUND);
+            let stand = fx.alert_at(task, lease.token.get());
             let end = lease.expires_at.as_millis() + 10 * LEASE_TERM_MS;
             at(end);
             let refused = fx.kernel.claim(task);
@@ -1652,9 +1665,22 @@ mod acceptance {
             assert_eq!(refused, Err(KernelError::RestartBound), "{what}");
             at(end + 1);
             let granted = fx.kernel.claim(task);
-            assert!(granted.is_ok(), "{what}: {granted:?}");
+            let granted = granted.unwrap_or_else(|error| panic!("{what}: {error:?}"));
             assert_eq!(fx.row(task).0.grants_since_step, RESTART_BOUND + 1);
             assert_eq!(fx.notes(), 2, "the next stand's note");
+            at(granted.expires_at.as_millis() + 1);
+            let what = "inside the next stand's second rest";
+            let (_, calls) = fx.measured(|| fx.refused(task, KernelError::RestartBound));
+            let reads = vec![
+                Key::Scope(ScopeId::STORE),
+                Key::Task(task),
+                Key::Note(stand.id().unwrap()),
+            ];
+            let found = (reads, vec![], vec![]);
+            assert_eq!((calls.gets, calls.commits, calls.puts), found, "{what}");
+            let recorded = vec![StandingAlert::new(stand, true)];
+            assert_eq!(fx.restart_alerts(), recorded, "{what}: the stand's alert");
+            assert_eq!(fx.notes(), 2, "{what}: no further note");
         }
 
         #[test]

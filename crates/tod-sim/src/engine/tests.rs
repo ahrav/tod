@@ -3220,59 +3220,72 @@ fn the_liveness_clock_skips_a_cancelled_task_s_expiry() {
     assert_eq!(clock_moves(&report), Vec::<u64>::new(), "{}", report.line());
 }
 
+type Forged = Arc<
+    Mutex<
+        Option<(
+            tod_core::records::FencingToken,
+            Option<tod_core::records::Timestamp>,
+        )>,
+    >,
+>;
+
+fn rester(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Box<dyn Role> {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    let (forged, done) = (Arc::clone(forged), Arc::clone(done));
+    let mut finished = false;
+    holder(move |ctx, event, lease| {
+        let first = *hold(&forged, "forged");
+        match first {
+            None => {
+                let store = ctx.world().host().record_store();
+                let row = store.get(&Key::Task(lease.task)).unwrap().unwrap();
+                let Record::Task(mut task) = row.record().clone() else {
+                    panic!("a task under the task's key");
+                };
+                task.grants_since_step = count;
+                *hold(&forged, "forged") = Some((lease.token, task.lease_expires_at));
+                let put =
+                    Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
+                store.commit(put).expect("the count's put");
+                Some(Ok(None))
+            }
+            Some((token, _)) if token == lease.token => None,
+            Some(_) if std::mem::replace(&mut finished, true) => None,
+            Some(_) => {
+                let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
+                let verb = crate::roles::step_verb(&step);
+                let result = ctx.call(verb, Some(&lease), |kernel| {
+                    kernel.commit_step(&lease, step)
+                });
+                *hold(&done, "done") = result.is_ok();
+                Some(taken(result))
+            }
+        }
+    })
+}
+
+fn resting_scenario(count: u32, forged: &Forged, done: &Arc<Mutex<bool>>) -> Scenario {
+    let slots = vec![
+        vec![pump(), rester(count, forged, done)],
+        vec![rester(count, forged, done)],
+    ];
+    Scenario {
+        decisions: Vec::new(),
+        profile: Profile {
+            drawn_crashes: false,
+            ..profile(&[])
+        },
+        ..scenario(slots, one_arrival())
+    }
+}
+
 #[test]
 fn the_liveness_clock_moves_past_the_rest_of_a_task_at_the_restart_bound() {
-    use tod_core::ports::record_store::{Expect, Record, Transaction};
-    use tod_core::records::{FencingToken, Key, Timestamp};
     use tod_core::verbs::LEASE_TERM_MS;
-    type Forged = Arc<Mutex<Option<(FencingToken, Option<Timestamp>)>>>;
-    let rester = |count: u32, forged: &Forged, done: &Arc<Mutex<bool>>| {
-        let (forged, done) = (Arc::clone(forged), Arc::clone(done));
-        let mut finished = false;
-        holder(move |ctx, event, lease| {
-            let first = *hold(&forged, "forged");
-            match first {
-                None => {
-                    let store = ctx.world().host().record_store();
-                    let row = store.get(&Key::Task(lease.task)).unwrap().unwrap();
-                    let Record::Task(mut task) = row.record().clone() else {
-                        panic!("a task under the task's key");
-                    };
-                    task.grants_since_step = count;
-                    *hold(&forged, "forged") = Some((lease.token, task.lease_expires_at));
-                    let put =
-                        Transaction::new().put(Record::Task(task), Expect::Version(row.version()));
-                    store.commit(put).expect("the count's put");
-                    Some(Ok(None))
-                }
-                Some((token, _)) if token == lease.token => None,
-                Some(_) if std::mem::replace(&mut finished, true) => None,
-                Some(_) => {
-                    let step = Step::new(vec![event], Vec::new(), Vec::new(), StepEnd::Finish);
-                    let verb = crate::roles::step_verb(&step);
-                    let result = ctx.call(verb, Some(&lease), |kernel| {
-                        kernel.commit_step(&lease, step)
-                    });
-                    *hold(&done, "done") = result.is_ok();
-                    Some(taken(result))
-                }
-            }
-        })
-    };
     for (count, rest) in [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)] {
         let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
-        let slots = vec![
-            vec![pump(), rester(count, &forged, &done)],
-            vec![rester(count, &forged, &done)],
-        ];
-        let scenario = Scenario {
-            decisions: Vec::new(),
-            profile: Profile {
-                drawn_crashes: false,
-                ..profile(&[])
-            },
-            ..scenario(slots, one_arrival())
-        };
+        let scenario = resting_scenario(count, &forged, &done);
         let report = run(scenario, CASE, 0, Oracle::Off);
         passed(&report);
         let (_, expiry) = hold(&forged, "forged").expect("the first grant");
@@ -3287,6 +3300,44 @@ fn the_liveness_clock_moves_past_the_rest_of_a_task_at_the_restart_bound() {
             *hold(&done, "done"),
             "count {count}: the other worker finishes the task"
         );
+    }
+}
+
+#[test]
+fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound() {
+    use tod_core::verbs::LEASE_TERM_MS;
+    for (count, rest) in [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)] {
+        let mut seen = 0;
+        for lap in 0..16 {
+            let seed = 2 + 64 * lap;
+            assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
+            let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
+            let log: Arc<Mutex<Vec<Vec<u64>>>> = Arc::default();
+            let asked = Arc::clone(&log);
+            let hooks = Hooks {
+                instants: Some(Box::new(move |instants| {
+                    let instants = instants.iter().map(|at| at.as_millis()).collect();
+                    hold(&asked, "log").push(instants);
+                })),
+                ..Hooks::default()
+            };
+            let scenario = resting_scenario(count, &forged, &done);
+            let _ = execute(scenario, CASE, seed, Oracle::Off, hooks);
+            let Some((_, Some(expiry))) = *hold(&forged, "forged") else {
+                continue;
+            };
+            let expiry = expiry.as_millis();
+            let end = expiry + rest;
+            let log = hold(&log, "log");
+            for instants in log.iter().filter(|instants| instants.contains(&end)) {
+                seen += 1;
+                let what = "the rest's end stands in place of the expiry";
+                let bare = instants.contains(&expiry);
+                assert!(rest == 0 || !bare, "count {count}, seed {seed}: {what}");
+            }
+        }
+        let what = "some call of the fault phase hands the plan the forged row's instant";
+        assert!(seen > 0, "count {count}: {what}");
     }
 }
 

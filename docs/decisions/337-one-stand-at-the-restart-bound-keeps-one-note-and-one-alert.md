@@ -16,7 +16,10 @@ of a claimable task's row moves the token, so the read finds the stand's token o
 writes. For a row whose excess stands above its token, which no verb writes, the read saturates at token 0. At a
 count at `u32::MAX` a grant raises the token alone, so where the row's token stands above the count's excess the
 stand's token rises with each grant and each rest writes a note, and where it stands below, as on a row at token 8,
-the read stays at token 0 and the stand keeps one note; no row that the kernel writes reaches that count. The
+the read stays at token 0 and the stand keeps one note. A row that the kernel writes reaches that count only behind
+`u32::MAX` grants with no step, more than a million years of the store's clock at the ceiling's rest; such a row's
+token stands above the excess, so from then on each grant moves the stand's token and each rest can write a note.
+The
 alert's code, text and id frame stand as #215 has them: the id still hashes the token, so a later stand of the
 task, behind a step and eight more grants, takes another id.
 
@@ -42,7 +45,9 @@ task that reached the bound by grants whose answers were lost, `tod status` prin
 until a refusal's note commit applies, then `yes`. The listing reads the task's row and the note and no checkpoint
 entry, so a task with no checkpoint entry reads as any other.
 
-A `restarts` line now means that the task is granted again by time, and its bytes are the same at a first rest and
-at a stand of hours. The source's oldest pending age, with the `pending` alert, grows while the task's event stays
-pending and tells the two apart for the oldest task of a source. The health file reads `healthy` beside resting
+A `restarts` line now means that time ends the task's refusal at the bound: `claim` grants it again once the
+store's clock passes its rest and the claim's other checks pass. Its bytes are the same at a first rest and at a
+stand of hours. The source's oldest pending age, with the `pending` alert, grows while the task's event stays
+pending, so it bounds how long a stand of the source's oldest task can have lasted; no figure of the status read
+shows which rest a task is in. The health file reads `healthy` beside resting
 tasks. The count on the kernel's status value is for a ticket of the service's status and alerts.

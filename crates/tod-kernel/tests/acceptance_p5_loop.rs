@@ -2643,6 +2643,58 @@ mod acceptance {
                 let what = format!("{what}: the notes of the claims refused ahead of it");
                 assert_eq!(notes.len(), noted, "behind 100 tasks at the bound, {what}");
             }
+
+            let (mut fx, _, eligible) = fixture(64, 1);
+            let what = "behind 64 tasks at the bound, a failed read of the second page";
+            *locked(&fx.clocked.fail_due) = Some(2);
+            let start = claimable_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Idle, "{what}");
+            assert_eq!(
+                *locked(&fx.clocked.fail_due),
+                None,
+                "{what}: the failure fired"
+            );
+            assert_eq!(claimable_pages(&fx) - start, 1, "{what}: one page answered");
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            assert_eq!(notes.len(), 64, "{what}: the first page's notes");
+            let state = fx.rig.task(eligible[0]).0.state;
+            assert_eq!(state, TaskState::Pending, "{what}: the eligible task");
+            let start = claimable_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Claimed, "{what}: the next pass");
+            let read = claimable_pages(&fx) - start;
+            let first = "the next pass reads from the first page, the cursor dropped";
+            assert_eq!(read, 2, "{what}: {first}");
+
+            let (mut fx, _, eligible) = fixture(64, 1);
+            let what = "a full page whose first listed task answers NotLeased";
+            let listed = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            let (mut half, _) = fx.rig.task(listed[0]);
+            half.lease_holder = None;
+            fx.rig.put(Record::Task(half));
+            let relisted = fx.rig.kernel.next_work(PageLimit::MAX).unwrap().claimable;
+            assert_eq!(relisted, listed, "{what}: the listing stands");
+            let start = claimable_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Idle, "{what}");
+            assert_eq!(claimable_pages(&fx) - start, 1, "{what}: one page read");
+            let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
+            assert_eq!(
+                notes.len(),
+                63,
+                "{what}: the notes of the page's other claims"
+            );
+            let state = fx.rig.task(eligible[0]).0.state;
+            assert_eq!(
+                state,
+                TaskState::Pending,
+                "{what}: the task behind the page"
+            );
+            let start = claimable_pages(&fx);
+            assert_eq!(fx.did(), PassKind::Claimed, "{what}: the next pass");
+            let read = claimable_pages(&fx) - start;
+            assert_eq!(
+                read, 1,
+                "{what}: the next pass reads behind the kept cursor"
+            );
         }
 
         #[test]
@@ -2651,18 +2703,25 @@ mod acceptance {
             let name = "a_task_parked_by_eight_failed_wakes_runs_to_its_end_behind_the_rest";
             let mut stream = Stream::new(seed, name);
             let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
-            let task = fx.task("parked");
+            let event = fx.rig.take_in(arrival("parked"));
+            let task = fx.rig.kernel.bind(event).unwrap().expect("a new task");
             fx.play(seed, |_| finisher());
             for wake in 1..=RESTART_BOUND {
                 if wake > 1 {
                     fx.listed_past_expiry(task);
                 }
+                let submits = fx.submits().len();
                 assert_eq!(fx.did(), PassKind::Claimed, "wake {wake}");
                 fx.runner
                     .fail_next(FailedCall::SubmitDropped, PortErrorKind::Refused);
                 let ended = PassKind::Ended(EndCause::NotStarted);
                 assert_eq!(fx.did(), ended, "wake {wake} ends before a step");
                 assert_eq!(fx.rig.task(task).0.grants_since_step, wake, "wake {wake}");
+                let named: Vec<TaskId> = fx.submits()[submits..].iter().map(|s| s.1).collect();
+                assert_eq!(named, [task], "wake {wake}: one submit of the task");
+                let answered = locked(&fx.logged.submitted)[submits..].to_vec();
+                let refused = [Err(PortErrorKind::Refused)];
+                assert_eq!(answered, refused, "wake {wake}: the runner refuses it");
             }
             assert_eq!(fx.runner.runs(), [], "no run started");
             let parked = fx.rig.task(task);
@@ -2692,6 +2751,10 @@ mod acceptance {
             }
             let notes = fx.rig.observer().scan(RecordKind::Note).unwrap();
             assert_eq!(notes.len(), 1, "the refusals write the stand's one note");
+            let pending = fx.rig.event(event);
+            let bound = (pending.status, pending.task);
+            let what = "the delivery stays pending through the rest";
+            assert_eq!(bound, (EventStatus::Pending, Some(task)), "{what}");
             fx.at(end + 1 - START);
             assert_eq!(
                 fx.did(),
@@ -2713,6 +2776,10 @@ mod acceptance {
                 (TaskState::Done, 0),
                 "the task is done with a count of 0"
             );
+            let handled = fx.rig.event(event);
+            let marked = (handled.status, handled.task);
+            let what = "the finished run handles the delivery that woke its task";
+            assert_eq!(marked, (EventStatus::Handled, Some(task)), "{what}");
         }
 
         #[test]

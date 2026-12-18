@@ -11,13 +11,17 @@ is no closed list.
 **Of #209, amended by name.**
 
 - R9: "A task takes at most 8 grants with no committed step between them; the claim that would be the ninth is
-  refused, and one alert names the task." Amended: a task takes 8 grants with no committed step between them at the
-  pace of its leases, and then one grant a rest; a claim inside a rest is refused, and one alert names the task for
-  each stand.
+  refused, and one alert names the task." Amended: a task takes 8 grants with no committed step between them, on
+  the service at the pace of its leases, and then one grant a rest; a claim inside a rest is refused, and one alert
+  names the task for each stand.
 - R10's proviso, "provided the task stays under the restart bound": a task at or past the bound is granted again
   behind each rest, so the proviso narrows to a task one of whose runs commits a step; a task whose runs end with no
   step for their own reason is started again for good, as
-  `337-the-limits-of-a-stand-that-ends-by-time.md` states.
+  `337-the-limits-of-a-stand-that-ends-by-time.md` states. R10's "after a kill behind a claim the successor waits out
+  the dead lease, 30,000 ms of store time" narrows to a task below the bound, as
+  `behind_a_claim_the_successor_is_granted_once_the_store_clock_passes_the_dead_lease` still reads: behind a grant at
+  or past the bound, `claim` grants the successor once the store's clock passes the dead lease's stored expiry, or
+  its renewed one, plus the rest of the count, and the worker's next claim past that time takes it.
 - D2's part (c): "A claim of a task whose count stands at or above `RESTART_BOUND`, 8, answers the new error
   `RestartBound`" ends; such a claim answers `RestartBound` while the task rests, and is judged as a claim below the
   bound behind the rest. Its "The bound stands above the greatest run of grants without a step in the workspace's
@@ -36,12 +40,14 @@ is no closed list.
   until its next committed step or its cancel, and its note stands at the stand's token.
 - CL-16's rule: "A seeking worker whose page holds only tasks at the bound claims an eligible task behind that page
   at its next pass, with no cancel. k full pages cost k idle passes ahead of each grant, since a grant drops the
-  seek's cursor." Amended: a seeking pass whose full page holds only resting tasks reads the next page in the same
-  pass, up to four pages, and claims an eligible task behind k full pages with no idle pass where k is at most 3;
-  the read-on's entry states the range of the old figure by phase.
+  seek's cursor." Amended: a seeking pass whose full page drew `RestartBound` from every claim reads the next page
+  in the same pass, up to four pages, and claims an eligible task behind k such pages with no idle pass where k is at
+  most 3; a short page, or a full one with any other answer, ends the walk with no grant on it; the read-on's entry
+  states the range of the old figure by phase.
 - The limit "a task behind full pages of tasks at the restart bound waits one idle period a page", which
   `216-the-limits-of-the-service-and-its-loop.md` repeats, narrows to the take-in's wait of a batch's first claim
-  and of a lone arrival, and to one idle pass for each four full pages behind more than three.
+  and of a lone arrival, whose range by the phase of the take-in's cursor the limits' entry states, and to one idle
+  pass for each four full pages behind more than three.
 - "a way back to claimable for a task at the restart bound stays for later" ends: time is that way back.
 
 **Of `215-claim-refuses-a-task-at-the-restart-bound.md`.**
@@ -58,7 +64,8 @@ is no closed list.
   above.
 - "bring the task to the bound and to an operator's cancel" ends: they bring the task to the bound and to a rest.
 - "the task stays in the claimable index until an operator's cancel or a committed step under the last grant's
-  token" ends: it stays there, and a grant behind its rest takes it out while its lease is live.
+  token" ends: it stays there, and a grant behind its rest moves its time in the index to one millisecond past the
+  new lease's expiry, so a read of the due tasks omits it while that lease is live.
 - "so k full pages cost k idle passes ahead of each grant, since a grant drops the seek's cursor. Case 14 holds it
   for a page of 64." ends: case 14 reads one pass of two page reads.
 - "until one of them is cancelled, steps under its last grant's token or renews to a later due time" ends for a
@@ -96,11 +103,22 @@ its own alert"; its first clause narrows the same way, and its second stands.
 - For `seeking_passes_claim_behind_a_full_page_whose_last_task_renews_after_its_refusal` and
   `seeking_passes_claim_behind_a_full_page_whose_last_task_is_cancelled_in_the_pass`, "Each reads the first pass
   `Idle`" with "the second pass `Claimed`" ends: each reads one pass `Claimed` with two page reads.
+- "behind the applied commit of the 64th refusal's note, which is the last call the pass makes of the store" ends
+  for its last clause: the pass reads the next page behind that commit.
+
+**Of `215-claim-refuses-under-the-store-s-pause.md`.** Its order of `claim`'s answers, "a `grants_since_step` at or
+above `RESTART_BOUND`, `RestartBound`", narrows to a resting task, as CL-9 above; the pause and the rival's live
+lease stand as it states them. Its "A seeking pass over a full page of 64 tasks at the bound costs 64 refused claims
+and reads `Idle`." ends: such a pass reads on, and the read-on's entry states its cost.
+
+**Of `272-a-worker-claims-a-task-it-parked-in-the-pass-that-settles-it.md`.** "and then reads the work queue's page
+as before" narrows: behind the walk of kept tasks, the pass reads up to four pages where each before drew
+`RestartBound` from every claim of a full page.
 
 **Of `215-the-sentences-that-the-pause-and-the-bound-in-claim-end.md`.**
 
 - "`RESTART_BOUND`, 8 grants with no committed step between them, bounds a task's restarts" ends: it paces them, 8
-  grants at the pace of the leases and then one grant a rest.
+  grants, on the service at the pace of the leases, and then one grant a rest.
 - "writes a row that `claim` refuses until an operator's cancel or a committed step under the last grant's token"
   ends: the row is refused while the task rests.
 - "a count at the bound answers `RestartBound` to the holder's own claim and to another worker's past the expiry"
@@ -130,19 +148,28 @@ leaves.
 
 **The rustdoc.** The change edits the module line of `crates/tod-core/src/verbs.rs` to say that `RESTART_BOUND` and
 the `REST_*` figures pace a task's grants, documents `REST_TERMS`, `REST_BASE_RESTS` and `REST_CEILING_TERMS`, and in
-`crates/tod-kernel/src/leases/mod.rs` gives `restart_alert` the stand's token and the new `resting` its rule. The
-worker's comment check refused two or three wordings each of the other rustdoc that the change touches, so these
-landed sentences keep their bytes and are narrowed or ended here:
+`crates/tod-kernel/src/leases/mod.rs` gives `restart_alert` the stand's token and the new `resting` its rule. Each
+landed sentence of the other rustdoc that the change makes false leaves by deletion, as the lead ruled; where the
+worker's comment check refused a deletion, the line takes a wording that passed it or keeps its landed bytes and is
+narrowed or ended here:
 
-- Of `RESTART_BOUND`, "`RESTART_BOUND` limits grants per task between committed steps" ends, as the sentence of
-  #215 above that the bound "bounds a task's restarts": it paces them. Its "`claim` refuses a task whose
-  `grants_since_step` is at least `RESTART_BOUND`" narrows to a task inside its rest; `rest_ms` carries no rustdoc,
-  and the rule's entry states its schedule.
-- Of `claim`, "a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`" narrows to a resting task, and
-  "A grant stores the count plus one" to a count below `u32::MAX`, where the raise saturates.
-- Of `claim`, "A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`", and of its
-  refusal, "(one task at one fencing token)", end as CL-11 above.
+- Of `RESTART_BOUND`, "`RESTART_BOUND` limits grants per task between committed steps: `claim` refuses a task whose
+  `grants_since_step` is at least `RESTART_BOUND`." is deleted, and the constant carries no rustdoc; the module line
+  and the rule's entry state what it does.
+- `rest_ms` carries no rustdoc; the three constants beside it carry theirs, and the rule's entry states its
+  schedule.
+- Of `claim`'s answer order, "a `grants_since_step` at or above `RESTART_BOUND`, `RestartBound`" reads "when
+  `resting(task, now)` returns `true`, `RestartBound`": the comment check refused its deletion alone, and this
+  wording passed it. "A grant stores the count plus one" stays, true and incomplete: the raise saturates at
+  `u32::MAX`.
+- Of `claim`, "A stand is one task at one fencing token whose count is at or above `RESTART_BOUND`." is deleted. Of
+  its refusal `refuse_at_restart_bound`, "(one task at one fencing token)" keeps its landed bytes: the comment check
+  refused its deletion and two rewordings of its lines. It ends as CL-11 above.
 - Of `KernelError::RestartBound`, "The first such answer at one fencing token of the task follows the commit of the
-  restart alert's note" ends: the first such answer of a stand follows that commit.
-- The seek of `crates/tod-kernel/src/worker/mod.rs` carries no rustdoc of its read-on; the read-on's entry states
-  it.
+  restart alert's note." is deleted; "`claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`."
+  stays, true and incomplete.
+- The seek of `crates/tod-kernel/src/worker/mod.rs` and `SEEK_PAGES` carry no rustdoc of the read-on; the
+  read-on's entry states it. The module line of that file, "Each pass judges time by one reading of the store's clock
+  at its top.", keeps its landed bytes, since the comment check refused its deletion and two rewordings; it narrows
+  to the run's deadline, the lease's renewal and the kept tasks' leases, since the take-in, each page read and each
+  claim read the clock again.

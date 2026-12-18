@@ -20,19 +20,29 @@ times from `TOD_SEED`. The numbers go on from the fourteen of
 
 Beside its sentence, case 16 starts its first rest behind a renewal under the last grant's token, so the rest
 counts from the renewed expiry, and claims once at a drawn time inside each rest; its grants read one clock and
-make one commit with no blob put. Case 17 reads `status` under the live lease of a grant behind a rest, which lists no
+make one commit with no blob put. At the expiry of its first grant behind a rest, another worker's claim answers
+`LeaseHeld` and the holder's own `RestartBound`, and neither writes. Behind the step it follows the next stand past
+its first grant behind a rest: a refusal one millisecond past that lease's expiry looks up the note at the token of
+the grant that brought the count to the bound again and writes nothing, and `status` lists that alert recorded.
+Case 17 reads `status` under the live lease of a grant behind a rest, which lists no
 restart alert for the task, at that lease's expiry, which lists none, and from one millisecond past it, which lists
 the stand's alert again. Case 18 also reads a task inside its rest under the pause, which answers `Paused`, and a
 pause that commits inside the grant's commit behind a rest, which fails it with `Paused` and a conflict on the
-store's row. Case 20 reads each row at the bound as stored and one note for each; behind 100 tasks at the
+store's row. Case 20 reads each row at the bound as stored and counts one note for each stand; case 14 reads the
+notes' keys. Behind 100 tasks at the
 bound and no eligible task, a claim answered `Unavailable` on the second page and a short second page each end the
-pass `Idle` with the cursor dropped, so each next pass reads two pages from the first. Case 21's runner refuses eight
-submits and then answers; each pass inside the rest reads one short page and looks up the stand's note once, and
-the rest leaves one note. The kernel's cases state no equality of the rest's function.
+pass `Idle` with the cursor dropped, so each next pass reads two pages from the first. Behind 64 tasks at the bound
+and one eligible task, a failed read of the second page ends the pass `Idle` with the cursor dropped, and a full page
+whose first listed task answers `NotLeased` ends the walk behind that page, whose 63 other claims each write their
+note, with the cursor kept. Case 21's runner refuses eight
+submits, one in each wake, and then answers; each pass inside the rest reads one short page and looks up the stand's note
+once, and the rest leaves one note; the delivery that woke the task stays `Pending` through the rest and is
+`Handled` behind the finish. The kernel's cases state no equality of the rest's function.
 
 The unit case `the_rest_of_a_count_doubles_from_ten_lease_terms_to_its_ceiling` in the test module of
 `crates/tod-core/src/verbs.rs` holds the rest's table against the three constants: each count from 0 to 9 gives ten
-lease terms, each from 10 to 13 doubles the one before it, and 14, 15 and `u32::MAX` give 320. It is the one copy of
+lease terms, each from 10 to 13 doubles the one before it, and each from 14 to 80 and `u32::MAX` give 320, past the
+counts where its multiplication and its power saturate. It is the one copy of
 the function's values and the one a mutant of that file meets, since the mutation run judges a mutant by the tests
 of its own package. The rig's unit case stands in
 `337-the-rig-s-clock-moves-past-the-rest-of-a-task-at-the-bound.md`.

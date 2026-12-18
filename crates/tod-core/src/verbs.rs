@@ -17,8 +17,6 @@ pub const LEASE_TERM_MS: u64 = 30_000;
 /// `NOTE_CHAIN_DEPTH` limits citations per path from the requested note.
 pub const NOTE_CHAIN_DEPTH: usize = 8;
 
-/// `RESTART_BOUND` limits grants per task between committed steps: `claim` refuses a task whose
-/// `grants_since_step` is at least `RESTART_BOUND`.
 pub const RESTART_BOUND: u32 = 8;
 
 /// For `count < RESTART_BOUND + REST_BASE_RESTS`, `rest_ms` returns `REST_TERMS * LEASE_TERM_MS`.
@@ -583,7 +581,7 @@ mod tests {
             let doubled = 2 * rest_ms(count - 1);
             assert_eq!(rest_ms(count), doubled, "count {count} doubles the rest");
         }
-        for count in [14, 15, u32::MAX] {
+        for count in (14..=80).chain([u32::MAX]) {
             assert_eq!(rest_ms(count), 320 * LEASE_TERM_MS, "count {count}");
         }
         assert_eq!(rest_ms(8), 300_000, "the base rest in milliseconds");

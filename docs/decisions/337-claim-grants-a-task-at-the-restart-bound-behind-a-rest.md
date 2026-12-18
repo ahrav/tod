@@ -6,7 +6,10 @@ panel ruled on 17 December 2026 that a stand at the restart bound ends by time, 
 amends rule R9 and catalog record CL-8 of #209 by name; `337-the-sentences-that-a-stand-ending-by-time-ends-or-narrows.md`
 quotes each sentence that this change makes false and ends or narrows it.
 
-**The rule.** A task takes 8 grants with no committed step between them at the pace of its leases. A claim of a
+**The rule.** A task takes 8 grants with no committed step between them. Another worker's claim answers
+`LeaseHeld` through the last lease's expiry and the seek lists the task from one millisecond past it, so on the
+service those grants come at the pace of the leases; the holder's own claim below the bound is granted under its
+live lease. A claim of a
 task whose `grants_since_step` stands at or above `RESTART_BOUND`, 8, answers `RestartBound` while the store's
 clock stands at or before the expiry of the task's last lease plus its rest. Once the clock stands past that time
 the claim is judged as a claim of a task below the bound: where no other answer holds it is granted, through the
@@ -19,7 +22,10 @@ an absent task `NotFound`, a done or cancelled task `IllegalTransition`, half a 
 another worker's live lease `LeaseHeld`, a resting task `RestartBound`, then the two `OutOfRange` checks of the
 token and the expiry. So a claim under the store's pause is refused at a rest's end as at any other time, a pause
 that commits inside the grant's commit fails it, a cancelled task takes no claim, and the holder's own claim under
-the live lease of a grant behind a rest answers `RestartBound`.
+the live lease of a grant behind a rest answers `RestartBound`. This is the order of the checks inside one attempt;
+behind a resting task's refusal, the note's lookup, blob put and commit answer as
+`215-claim-refuses-a-task-at-the-restart-bound.md` states (`Unavailable`, `OutOfRange`, `Contended`, or a fresh
+attempt behind a commit that conflicts).
 
 **The count.** `Task.grants_since_step` is the number of grants since the task's last committed step. A grant
 stores the count it read plus one, so the count passes the bound; the raise saturates, so a count at `u32::MAX`
@@ -55,8 +61,9 @@ moving it one lease term and one millisecond. No file of that branch lands.
 - *Two rests at the base.* The count cannot tell a run that failed from a wake that never reached a run, or from a
   wake that made progress with no committed step: a grant whose answer was lost, a start that died at its claim, a
   run that sent its effect and exited and finishes at its next wake. Behind a fault repaired inside the first rest,
-  the wake that finishes a task comes 21 idle waits behind the wake that sent its effect where the rest doubles from
-  the first grant past the bound, and 11 under this schedule, as under a fixed rest.
+  the wake that finishes a task comes 21 idle waits (each 30,001 ms of the made clock) behind the wake that sent its
+  effect where the rest doubles from the first grant past the bound, and 11 under this schedule, as under a fixed
+  rest.
 - *320 at the ceiling.* One task under a fault that stands a day (2,880 lease terms), on the day row with its
   length doubled, with the runner refusing each submit:
 
@@ -69,9 +76,11 @@ moving it one lease term and one millisecond. No file of that branch lands.
 
   Each claim of these rows is a wake that ends before a step; where the run itself starts and ends with no step,
   each is a started run. At 320 the claims of day one follow the waits 0 to 7, 18, 29, 50, 91, 172, 333, 654, 975,
-  1,296, 1,617, 1,938, 2,259 and 2,580. The ceiling halves the standing cost against 160, and the longest wait from
-  a fault's end to the next grant is the ceiling and one lease term, 2 h 40 min 30 s, against 5 h 20 min 30 s at
-  640.
+  1,296, 1,617, 1,938, 2,259 and 2,580. The ceiling halves the standing cost against 160. With no renewal, the
+  longest time from a fault's end to the first millisecond of the store's clock at which `claim` grants again is the
+  ceiling, one lease term and one millisecond, about 2 h 40 min 30 s, against 5 h 20 min 30 s at 640: `claim` refuses
+  through the stored expiry plus the rest. The grant itself comes at the worker's next claim past that time, which
+  the idle wait, a held run and pages of resting tasks ahead can delay.
 - A task that is making progress pays the base rest: a committed step sets the count back, and the next stand
   starts at ten lease terms.
 
@@ -106,12 +115,17 @@ A later rule that reads the errors of a pass names both `KernelError::Unavailabl
 the second form.
 
 **What it keeps of #72's rule.** #72's condition that a task's restarts are bounded, which #215 met with a count
-that an operator's cancel or a step alone lifted, is kept as a throttle with the alert: eight grants at the pace of
-the leases and then one grant a rest. A task that never steps takes 21 claims in its first day and at most 9 a day
-from then on. The reading in which an operator's act alone lifts the count returns with the first run whose
+that an operator's cancel or a step alone lifted, is kept as a throttle with the alert: eight grants, on the service
+at the pace of the leases, and then one grant a rest. In the trial's day row a task that never steps took 21 claims
+in its first day and 9 in its second. Once its count stands at 14 or above, the store-clock readings of two
+successive grants' claims stand at least the ceiling, one lease term and one millisecond apart, so at most 9 such
+readings fall in a day; the commits that follow them can fall closer. Only grants raise the count and with it the
+rest; a committed step sets it back, and a cancel ends the task. The reading in which an operator's act alone lifts
+the count returns with the first run whose
 requests a model's output chooses.
 
-**The cost, in port calls.** A claim of a resting task makes three gets and one clock read, and the first of a
+**The cost, in port calls.** In an attempt with no conflicting commit, a claim of a resting task makes three gets
+and one clock read, and the first of a
 stand one blob put and one commit more, as a refusal at the bound made them before. A grant behind a rest makes two
 gets, one clock read and one commit of one check and one put, as every grant. The seek's cost stands in
 `337-a-seeking-pass-reads-on-past-pages-of-resting-tasks.md`. `recovery_throughput` is the one measure whose timed
