@@ -681,8 +681,9 @@ fn beside(name: &str, words: Words) {
         if (tried && producer.done() && worked) || began.elapsed() > LIVE {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(100));
     }
+    let worked = began.elapsed();
     drop(spool);
     let (sent, refused) = producer.end();
     stop.store(true, Ordering::SeqCst);
@@ -728,10 +729,11 @@ fn beside(name: &str, words: Words) {
     let odd = said - answers.count(" status=0 ");
     println!(
         "run: case={name} sent={sent} held={held} cancelled={} lasted_ms={} rest_ms={} health={status}/{reason} \
-         exit={exit:?} words={said} failed={failed:?} refused={refused:?} odd={odd}",
+         exit={exit:?} words={said} failed={failed:?} refused={refused:?} odd={odd} worked_ms={}",
         answered.len(),
         lasted.as_millis(),
         rest_took.as_millis(),
+        worked.as_millis(),
     );
     assert!(failed.is_empty(), "{failed:?}");
     case.finish();
