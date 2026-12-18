@@ -3275,11 +3275,16 @@ mod the_compartment_files_at_the_reopen {
         );
         drop(opened);
         assert_eq!(
-            (identity(&registered), identity(&private)),
-            named,
-            "both names stay"
+            (
+                fs::symlink_metadata(&private)
+                    .map_err(|error| error.kind())
+                    .err(),
+                fs::symlink_metadata(&registered).expect("metadata").nlink(),
+                identity(&registered),
+            ),
+            (Some(std::io::ErrorKind::NotFound), 1, named.0),
+            "the read removes the builder's private name, and the registered file keeps one name"
         );
-        fs::remove_file(&private).expect("the private name is removed");
         case.finish(&[], &[]);
     }
 }
