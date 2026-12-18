@@ -2186,6 +2186,166 @@ fn a_completion_of_a_task_parked_behind_two_pages_at_the_bound_waits_two_to_five
     );
 }
 
+#[derive(Default)]
+struct Reads {
+    gets: AtomicUsize,
+    lists: AtomicUsize,
+    rows: AtomicUsize,
+    commits: AtomicUsize,
+}
+
+impl Reads {
+    fn taken(&self) -> [usize; 4] {
+        [&self.gets, &self.lists, &self.rows, &self.commits]
+            .map(|count| count.swap(0, Ordering::SeqCst))
+    }
+
+    fn listed(&self, rows: Result<Vec<Versioned>, PortError>) -> Result<Vec<Versioned>, PortError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        let found = rows.as_ref().map_or(0, Vec::len);
+        self.rows.fetch_add(found, Ordering::SeqCst);
+        rows
+    }
+}
+
+struct Counted {
+    inner: Arc<dyn RecordStore>,
+    reads: Arc<Reads>,
+}
+
+impl RecordStore for Counted {
+    fn max_version(&self) -> u64 {
+        self.inner.max_version()
+    }
+
+    fn now(&self) -> Result<Timestamp, PortError> {
+        self.inner.now()
+    }
+
+    fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+        self.reads.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(key)
+    }
+
+    fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+        self.reads.listed(self.inner.scan(kind))
+    }
+
+    fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+        self.reads.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.event_by_delivery(delivery)
+    }
+
+    fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+        self.reads.lists.fetch_add(1, Ordering::SeqCst);
+        self.inner.pending_event_summary(source)
+    }
+
+    fn pending_events_by_correlation(
+        &self,
+        correlation: CorrelationId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        let rows = self
+            .inner
+            .pending_events_by_correlation(correlation, after, limit);
+        self.reads.listed(rows)
+    }
+
+    fn open_waits_of_task(
+        &self,
+        task: TaskId,
+        after: Option<CorrelationId>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.reads
+            .listed(self.inner.open_waits_of_task(task, after, limit))
+    }
+
+    fn records_with(
+        &self,
+        entry: &IndexEntry,
+        after: Option<&Key>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.reads
+            .listed(self.inner.records_with(entry, after, limit))
+    }
+
+    fn records_due(
+        &self,
+        index: DueIndex,
+        through: Timestamp,
+        after: Option<&(Timestamp, Key)>,
+        limit: PageLimit,
+    ) -> Result<Vec<Versioned>, PortError> {
+        self.reads
+            .listed(self.inner.records_due(index, through, after, limit))
+    }
+
+    fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.reads.commits.fetch_add(1, Ordering::SeqCst);
+        self.inner.commit(transaction)
+    }
+}
+
+/// The store clock advances by `tod::serve::run::IDLE` between idle steps. Each entry holds one step's point
+/// reads, listing reads, listed rows and commits.
+fn idle_pass_reads(case: &Case, clock: &StoreClock, passes: usize) -> Vec<[usize; 4]> {
+    let Wired {
+        opened,
+        fixed,
+        clock: host_clock,
+        entropy,
+        ..
+    } = support::wired(case, clock);
+    let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+    let reads: Arc<Reads> = Arc::default();
+    let inner = Arc::clone(&ports.record_store);
+    ports.record_store = Arc::new(Counted {
+        inner,
+        reads: Arc::clone(&reads),
+    });
+    let mut stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let _ = reads.taken();
+    let period = u64::try_from(tod::serve::run::IDLE.as_millis()).expect("a period in 64 bits");
+    let mut counted = Vec::new();
+    for _ in 0..passes {
+        let stepped = stepper.step();
+        assert!(stepped.idle(), "{stepped:?}");
+        counted.push(reads.taken());
+        clock.advance(period);
+    }
+    counted
+}
+
+#[test]
+fn an_idle_pass_behind_tasks_at_the_bound_takes_five_point_reads_a_task_of_its_page() {
+    let page = tod::serve::run::PAGE.get();
+    let (case, clock) = set_up("serve-stand-reads", &[]);
+    let empty = idle_pass_reads(&case, &clock, 2);
+    stand(&case, &clock, page);
+    let one = idle_pass_reads(&case, &clock, 4);
+    case.finish();
+    let (case, clock) = stood_tasks("serve-stand-reads", 4 * page);
+    let four = idle_pass_reads(&case, &clock, 10);
+    case.finish();
+    eprintln!(
+        "stand: store calls of one idle pass as [point reads, listing reads, listed rows, commits]: no \
+         task {empty:?}; {page} at the bound {one:?}; {} at the bound {four:?}",
+        4 * page
+    );
+    let (full, short) = ([322, 4, 128, 1], [130, 4, 64, 1]);
+    assert_eq!(empty, [[2, 4, 0, 1]; 2]);
+    assert_eq!(one, [full, short, full, short]);
+    let noted = [322, 3, 128, 65];
+    let again = [322, 3, 128, 1];
+    let walk = [full, noted, noted, noted, short, again, again, again, full];
+    assert_eq!(four[..9], walk);
+    assert_eq!(four[9], [130, 3, 64, 1]);
+}
+
 #[test]
 #[ignore = "runs 50 seconds on the system clock"]
 fn in_real_time_two_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_ten_seconds() {
