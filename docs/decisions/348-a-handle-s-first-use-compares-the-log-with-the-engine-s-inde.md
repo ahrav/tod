@@ -59,8 +59,9 @@ cannot leave that mode (66370); the admission refuses a main locking mode other 
 none, and an index file that cannot be opened or read all the same is refused. Every write of the header stands
 under the write lock (recovery 68309, 68476; a commit 71016, 71217; a restart by a writer 70833 or by a checkpoint
 69312, 69106 to 69114), which `BEGIN IMMEDIATE` takes (70682), failing where the header moved since the connection's
-own read of it (70693): from `BEGIN IMMEDIATE` to `ROLLBACK` no connection changes the header the step reads, and a
-commit between the `ROLLBACK` and the pass is synced by its writer.
+own read of it (70693): from `BEGIN IMMEDIATE` to `ROLLBACK` no connection changes bytes 0 to 95 that the step
+reads, a peer's passive checkpoint can only raise the copied count at bytes 96 to 99 and never above the admitted
+count (69291), and a commit between the `ROLLBACK` and the pass is synced by its writer.
 
 The shared descriptor. The engine holds its locks on the log as `fcntl` record locks on the index file
 (`unixShmSystemLock`, 45405), and the system releases every such lock of a process on a file when the process closes

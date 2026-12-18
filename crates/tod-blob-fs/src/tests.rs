@@ -8907,15 +8907,27 @@ mod first_use {
             let rig = rigged(peer);
             let copy = kept.lock().expect("lock the copy").clone();
             let log = saved(&rig.log());
-            let frames = (log.len() - 32) / (1_024 + 24);
+            let page = u32::from_be_bytes(log[8..12].try_into().expect("four bytes"));
+            let mut header = [0; 20];
+            let index = File::open(sidecar(&rig.path, "-shm")).expect("open the index");
+            index
+                .read_exact_at(&mut header, 0)
+                .expect("read the index header");
+            let frames = u32::from_ne_bytes(header[16..20].try_into().expect("four bytes"));
+            let size = usize::try_from(page).expect("a page fits usize") + 24;
+            let end = 32 + usize::try_from(frames).expect("a count fits usize") * size;
             assert!(
-                copy.len() >= 32 + frames * (1_024 + 24) && copy != log[..copy.len()],
-                "the copy holds a frame at each of the {frames} admitted frames' places, and other bytes"
+                copy.len() >= end
+                    && log.len() >= end
+                    && copy[..end] != log[..end]
+                    && (32..end).step_by(size).all(|at| copy[at..at + 4] != [0; 4]),
+                "the copy holds a frame at each of the {frames} admitted frames' places, and other bytes there"
             );
             let (file, copy) = rig.stopped("Begin", copy);
             let answer = rig.store.put(rig.at, STORED);
             rig.refused(answer, &file, &copy);
             rig.later(&file, &copy, &[STORED, A], &[B, &turned]);
+            drop(index);
         }
 
         #[cfg(target_os = "linux")]
@@ -8929,6 +8941,7 @@ mod first_use {
                 locks
             };
             let ahead = sorted(&index);
+            assert_eq!(ahead, ["READ 128 128"], "the handle holds its shared byte");
             let at_rollback = Arc::new(Mutex::new(Vec::new()));
             let (seen, named) = (Arc::clone(&at_rollback), index.clone());
             rig.armed("Rollback", move || {
@@ -9182,8 +9195,9 @@ mod first_use {
                 .and_then(|file| file.write_all_at(&old, 0))
                 .expect("write the log's old bytes back");
             let mut header = [0; 40];
-            File::open(sidecar(&peer.path, "-shm"))
-                .and_then(|index| index.read_exact_at(&mut header, 0))
+            let index = File::open(sidecar(&peer.path, "-shm")).expect("open the index");
+            index
+                .read_exact_at(&mut header, 0)
                 .expect("read the index header");
             assert_eq!(
                 u32::from_ne_bytes(header[16..20].try_into().expect("four bytes")),
@@ -9209,21 +9223,26 @@ mod first_use {
             assert_eq!(store.fault(), None);
             drop((store, peer.connection));
             reads(peer.dir, &peer.root, peer.at, &[STORED, A, B], &[]);
+            drop(index);
         }
 
-        #[cfg(target_os = "linux")]
         #[test]
         fn a_handles_drop_closes_the_shared_descriptor() {
             let rig = rig("a_handles_drop_closes_the_shared_descriptor", 175);
             let (key, index) = (key(&rig.path), sidecar(&rig.path, "-shm"));
             assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
             assert_eq!(
-                (listed(key), links(&index)),
-                (Some((1, true)), 2),
-                "behind the step the list holds one share and one descriptor, beside the engine's own"
+                listed(key),
+                Some((1, true)),
+                "behind the step the list holds one share and one descriptor"
             );
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&index), 2, "the engine's descriptor and the share's");
             drop(rig.store);
-            assert_eq!((listed(key), links(&index)), (None, 0));
+            assert_eq!(listed(key), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&index), 0);
+            let _ = index;
             rig.dir.finish();
         }
 
@@ -9237,6 +9256,11 @@ mod first_use {
             let first = open(&root);
             assert_eq!(first.put(at, A), Ok(ContentHash::of(A)));
             assert!(log_len(&path) > 0, "the first handle's put fills the log");
+            assert_eq!(
+                listed(key),
+                Some((1, false)),
+                "the first handle holds a share and ran no step"
+            );
             let ahead = super::super::directory_sync::posix_locks(&index);
             assert_eq!(
                 ahead,
@@ -9263,7 +9287,6 @@ mod first_use {
             dir.finish();
         }
 
-        #[cfg(target_os = "linux")]
         #[test]
         fn a_refused_first_use_and_a_refused_adopt_leave_no_entry() {
             let rig = rig("a_refused_first_use_leaves_no_entry", 177);
@@ -9288,7 +9311,10 @@ mod first_use {
                 ..
             } = rig;
             drop(store);
-            assert_eq!((listed(key), links(&index)), (None, 0));
+            assert_eq!(listed(key), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&index), 0);
+            let _ = index;
             let refused = open(&root);
             let connection = open_file(&path).expect("open a connection");
             connection
@@ -9364,11 +9390,20 @@ mod first_use {
             let probed = store.put(peer.at, b"a payload the file lacks");
             denied.store(false, Ordering::SeqCst);
             assert_eq!(
-                probed.map_err(|error| error.kind()),
-                Err(PortErrorKind::Unavailable)
+                probed,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "probe for the payload failed: other error, code 23"
+                ))
             );
-            let fault = store.fault().expect("the probe quarantines the handle");
-            assert_eq!(fault.step, "probe for the payload", "{fault}");
+            assert_eq!(
+                store.fault(),
+                Some(crate::Fault {
+                    step: "probe for the payload",
+                    class: ErrorClass::Other,
+                    code: 23,
+                })
+            );
             for payload in [STORED, A, B] {
                 assert_eq!(
                     store.get(peer.at, &ContentHash::of(payload)),
@@ -9447,6 +9482,61 @@ mod first_use {
             assert_eq!(calls.load(Ordering::SeqCst), 0, "the refusal tries no sync");
             rig.refused(answer, &file, &copy);
             rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn a_get_behind_an_ignored_rollback_of_the_second_write_ends_its_transaction() {
+            use rusqlite::hooks::TransactionOperation;
+            let peer = peer("a_get_behind_an_ignored_rollback", 183, Durability::Full);
+            let armed = Arc::new(AtomicBool::new(false));
+            let due = Arc::clone(&armed);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if matches!(
+                            context.action,
+                            AuthAction::Transaction {
+                                operation: TransactionOperation::Rollback
+                            }
+                        ) && due.swap(false, Ordering::SeqCst)
+                        {
+                            return Authorization::Ignore;
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            armed.store(true, Ordering::SeqCst);
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(A)),
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "empty the compartment's log failed: busy error, code 6"
+                )),
+                "the pass meets the handle's own transaction"
+            );
+            assert!(
+                !armed.load(Ordering::SeqCst),
+                "the authorizer ignored the ROLLBACK"
+            );
+            assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
+            assert_eq!(
+                {
+                    let state = store.lock();
+                    let entry = &state.open[&peer.at];
+                    (entry.used, entry.connection.is_autocommit())
+                },
+                (false, true),
+                "the cleanup behind the failed get ends the transaction, and the first use stays owed"
+            );
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec())),
+                "the next get runs the first use again"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
+            drop((store, peer.connection));
+            peer.dir.finish();
         }
 
         #[test]
