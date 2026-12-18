@@ -474,6 +474,7 @@ pub struct Child {
     events: Receiver<Piped>,
     pipes: [Pipe; 2],
     grouped: bool,
+    kept: Vec<Box<dyn Send>>,
 }
 
 impl Child {
@@ -512,6 +513,7 @@ impl Child {
             events,
             pipes: Default::default(),
             grouped: false,
+            kept: Vec::new(),
         };
         if let Some(out) = out {
             child.attach(OUT, out, CAPTURE);
@@ -692,6 +694,12 @@ impl Child {
 
     pub fn expire_in(&mut self, left: Duration) {
         self.end = Instant::now() + left;
+    }
+
+    /// `kept` stays alive throughout the guard's destructor.
+    pub fn keeping(mut self, kept: impl Send + 'static) -> Self {
+        self.kept.push(Box::new(kept));
+        self
     }
 
     pub fn feed(&mut self, input: &[u8]) {

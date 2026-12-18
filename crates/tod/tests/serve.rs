@@ -5849,9 +5849,9 @@ mod cq_17_a_root_has_one_owning_process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut holder = Child::start(command, role);
-        holder.feed(support::keys().text().as_bytes());
-        holder
+        let stand_in = support::StandIn::serving(&support::keys());
+        support::give(&mut command, &stand_in, &support::references());
+        Child::start(command, role).keeping(stand_in)
     }
 
     fn released(mut holder: Child) {
