@@ -1767,6 +1767,18 @@ fn one_arrival_behind_two_pages_and_two_tasks_at_the_bound_waits_up_to_two_idle_
     assert_eq!(idle_waits(&pairs), [1, 2, 0, 1, 2, 0]);
 }
 
+#[test]
+fn one_arrival_behind_four_pages_of_tasks_at_the_bound_waits_four_to_eleven_idle_waits() {
+    let page = tod::serve::run::PAGE.get();
+    let lands: Vec<usize> = (0..20).map(|nth| 1 + 21 * nth).collect();
+    let pairs = lone_arrivals_behind_stood_tasks(4 * page, &lands, 420);
+    let idle = idle_waits(&pairs);
+    assert_eq!(
+        (idle.iter().min(), idle.iter().max()),
+        (Some(&4), Some(&11))
+    );
+}
+
 /// `arrivals` tasks arrive after all `stood` tasks reach the restart bound. Two workers of distinct ids then
 /// step over the root, each to its first idle step in every round, and the worker that steps first alternates.
 /// Each vector records the rounds in which its worker claims a task.
