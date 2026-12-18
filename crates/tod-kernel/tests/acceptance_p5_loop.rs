@@ -6358,6 +6358,7 @@ mod acceptance {
             let renews = refused + stream.between(0, TAKE_IN_MS - 1);
             let ends = renews + TAKE_IN_MS + stream.between(0, 5_000);
             let lapse = stream.between(1, 5_000);
+            let ahead = stream.between(1, 5_000);
             let woke = claimed + TAKE_IN_MS;
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             fx.task("own-wait");
@@ -6407,6 +6408,53 @@ mod acceptance {
                 "the park behind the timeout"
             );
             assert_eq!(fx.reply(4), RunReply::Refused(RunRefusal::Invalid));
+
+            for (ahead, paged) in [(0, true), (ahead, true), (0, false)] {
+                let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
+                fx.task("own-completion");
+                let deadline = Timestamp::from_millis(START + due + ahead);
+                let steps = vec![
+                    Step::Ask(RunRequest::WakeContext),
+                    Step::Wait {
+                        deadline,
+                        in_step: false,
+                    },
+                    Step::Ask(RunRequest::WakeContext),
+                ];
+                fx.play(seed, move |_| Role::once(steps.clone()));
+                fx.at(claimed);
+                fx.start();
+                assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+                assert_eq!(turn(fx.did(), RequestKind::RegisterWait).refused, None);
+                let id = script::wait_at(seed, 1, deadline).correlation_id;
+                assert_eq!(fx.rig.wait(id).state, WaitState::Open, "the run's own wait");
+                let done = arrival("done").with_correlation_id(id);
+                if paged {
+                    fx.rig.ports.intake().push(&fx.rig.source, done);
+                } else {
+                    let side = SourceId::new("side").unwrap();
+                    let (scope, at) = (fx.rig.scope, fx.rig.at());
+                    let compartment = CompartmentId::of(scope);
+                    let cursor = SourceCursor::new(side.clone(), LONG, scope, compartment, at);
+                    fx.rig.put(Record::SourceCursor(cursor));
+                    fx.rig.ports.intake().push(&side, done);
+                    assert_eq!(fx.rig.kernel.intake(&side, 8).unwrap().stored.len(), 1);
+                }
+                fx.at(due);
+                let leg = format!(
+                    "a completion beside the run, in the page {paged}, its wait due in {ahead} ms"
+                );
+                assert_eq!(turn(fx.did(), RequestKind::WakeContext).refused, None);
+                let state = fx.rig.wait(id).state;
+                assert_eq!(state, WaitState::Completed, "{leg}: settled in the run");
+                let RunReply::WakeContext(context) = fx.reply(3) else {
+                    panic!("the relayed wake context, answered {:?}", fx.reply(3));
+                };
+                let waits = context.waits.iter();
+                let held: Vec<_> = waits.map(|w| (w.correlation_id, w.state)).collect();
+                let read = "the relay reads the wait behind the pass's take-in";
+                assert_eq!(held, [(id, WaitState::Completed)], "{leg}: {read}");
+            }
 
             let mut fx = Fixture::new(limits(200, ends - woke, page), 0, &[]);
             let task = fx.task("edges");
@@ -6464,6 +6512,12 @@ mod acceptance {
             assert_eq!((pass.renewed, pass.did, took), want, "the deadline");
             assert_eq!(tried, [], "the pass at the deadline commits nothing");
             assert_eq!(fx.stops(), 1, "the worker stops the run at its deadline");
+            for seek in ["the next pass", "the pass behind it, at the same reading"] {
+                let (pass, tried, took) = placed(&mut fx, ends);
+                let want = (PassKind::Idle, vec![Ok(())], Some(START + ends));
+                assert_eq!((pass.did, tried, took), want, "{seek} seeks and takes in");
+            }
+            assert_eq!(fx.stops(), 1, "a seeking pass stops no run again");
 
             let mut fx = Fixture::new(limits(200, LONG, page), 0, &[]);
             let task = fx.task("wakes");
@@ -6585,6 +6639,12 @@ mod acceptance {
                 assert_eq!(fx.rig.task(task), row, "{leg}: the run's task row stands");
                 let readings = "the reading at the top, the take-in's four and the one behind them";
                 assert_eq!(fx.store.clock_reads() - reads, 6, "{leg}: {readings}");
+                if short == 0 {
+                    let (pass, tried, took) = placed(&mut fx, claimed + left);
+                    let want = (PassKind::Idle, vec![Ok(())], Some(deadline));
+                    assert_eq!((pass.did, tried, took), want, "{leg}: the next pass seeks");
+                    assert_eq!(fx.stops(), 1, "{leg}: the next pass stops no run again");
+                }
             }
         }
 

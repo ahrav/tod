@@ -297,11 +297,17 @@ that kept a later reading misses the next bound. A second leg holds three waking
 at the bound, one behind a second unknown submit a millisecond short of the renewal, and one that renews, to no read
 of the cursor and no due walk, and the run's first pass behind them to the cursor's one commit. A third leg holds a
 run's own wait due at a running pass behind the bound: that pass's take-in settles it `TimedOut` ahead of the relay,
-the relayed wake context holds it `TimedOut`, and the park behind it is refused. Case 1 also pushes a
+the relayed wake context holds it `TimedOut`, and the park behind it is refused. A fourth leg holds a completion of
+the run's own wait at that pass, in three placements: pushed to the source with the wait due at the pass, pushed
+with the wait due later, and stored from a source outside the worker's list with the wait due at the pass. In each
+the pass's take-in settles the wait `Completed` ahead of the relay, and the relayed wake context holds it
+`Completed`. Behind the pass at the deadline, two seeking passes at the same reading each answer `Idle` with the
+cursor's one commit. Case 1 also pushes a
 page and one more arrival during the run and holds the next take-in to that page and the one behind it to the tail.
 `held_run_ends_at_a_deadline_that_its_take_in_reaches` holds the reading behind the take-in: a hook on the take-in's
 cursor commit carries the store's clock to the run's deadline, and the pass commits the cursor alone, ends with
-`Deadline`, stops the peer once and polls nothing; in a leg 1 ms short of the deadline the pass relays the peer's
+`Deadline`, stops the peer once and polls nothing, and the next pass seeks: it answers `Idle` with the cursor's one
+commit and stops no run again; in a leg 1 ms short of the deadline the pass relays the peer's
 queued read. Its pass below the bound reads the store's clock once, as before this change, and each pass that takes
 in reads it six times: at the top, four times in the take-in and once behind it.
 `held_run_keeps_its_phase_where_the_reading_behind_its_take_in_fails` fails that reading in a pass that renews and
