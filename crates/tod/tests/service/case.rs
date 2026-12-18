@@ -4,6 +4,10 @@ use std::path::{Path, PathBuf};
 
 use tod::stores::Scratch;
 
+#[path = "root.rs"]
+mod root;
+pub use root::*;
+
 pub const LINE: [&str; 10] = [
     "--mode",
     "shadow",

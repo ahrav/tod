@@ -826,26 +826,22 @@ mod dr_4_one_line_and_status {
 
 mod dr_1_own_directory_live_root_unopened {
     use super::*;
-    use std::sync::Arc;
-    use tod::serve::health::{HealthFile, Status};
-    use tod_core::ports::clock::InMemoryClock;
+    use support::StoreClock;
 
     #[test]
     fn each_drill_run_from_a_wired_root_leaves_its_listing_sizes_and_inodes_unchanged() {
         let (case, elsewhere) = (Case::new("drill-wired-root"), Case::new("drill-tmp"));
-        let clock = Arc::new(InMemoryClock::new(drill::world::START));
-        let args =
-            tod::serve::args::parse(support::LINE.map(Into::into)).expect("service arguments");
-        let mut health = HealthFile::new(
-            &case.layout(),
-            args.region().clone(),
-            clock,
-            Arc::new(|_| {}),
+        let clock = StoreClock::at(drill::world::START.as_millis());
+        let opened = support::service_root(&case, &clock);
+        let registered = tod::load::cursor(&*opened.records).expect("the registered cursor");
+        assert_eq!(
+            registered.created_at,
+            drill::world::START,
+            "the registration reads the store's fixed clock"
         );
-        health
-            .write(Status::Starting)
-            .expect("the service health file");
-        drop(tod::load::set_up(case.root(), &tod::load::host_clock()).expect("the service stores"));
+        drop(opened);
+        let health = fs::read_to_string(case.layout().health()).expect("the service's health file");
+        assert!(health.contains(r#""status":"starting""#), "{health}");
         let before = tree(case.root());
         assert!(before.len() > 5, "the root is wired: {before:?}");
         let mut watched = vec![case.root().to_path_buf()];
