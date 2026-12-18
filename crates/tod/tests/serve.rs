@@ -1757,6 +1757,64 @@ mod sv_21_the_loop_waits_when_there_is_nothing_to_do {
         support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
         case.finish();
     }
+
+    fn logged(case: &Case, clock: &StoreClock) -> Vec<Seen> {
+        let log = Log::default();
+        let host = support::host(clock, log.wait(|_| Woke::Done), log.stops());
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        log.seen()
+    }
+
+    #[test]
+    fn a_page_of_repeats_ahead_of_a_new_delivery_is_followed_by_no_wait() {
+        let case = Case::new("serve-wait-repeats");
+        let (layout, clock) = (case.layout(), StoreClock::at(START));
+        assert_eq!(start(&case), 0);
+        support::append(&layout, &["a"]);
+        assert_eq!(start(&case), 0);
+        support::delivered(&layout, &clock, &["a"]);
+        let page = vec!["a"; tod::serve::run::PAGE.get()];
+
+        support::append(&layout, &[&page[..], &["b"]].concat());
+        let seen = logged(&case, &clock);
+        assert!(
+            matches!(&seen[..2], [Seen::Stepped(first), Seen::Stepped(second)]
+                if support::idle(first) && claimed(second)),
+            "the pass behind the page of repeats follows with no wait: {seen:?}"
+        );
+        let waits = seen.iter().filter(|seen| matches!(seen, Seen::Waited(_)));
+        assert_eq!(waits.count(), 1, "{seen:?}");
+        assert!(
+            matches!(&seen[seen.len() - 2..], [Seen::Stepped(last), Seen::Waited(period)]
+                if support::idle(last) && *period == IDLE),
+            "an idle step that leaves the cursor where it stood takes the wait: {seen:?}"
+        );
+        support::delivered(&layout, &clock, &["a", "b"]);
+
+        support::append(&layout, &page);
+        let seen = logged(&case, &clock);
+        assert!(
+            matches!(&seen[..], [Seen::Stepped(only), Seen::Waited(_)] if support::idle(only)),
+            "a cursor that reached the spool's last position takes the wait: {seen:?}"
+        );
+
+        support::pause(&layout, &clock);
+        support::append(&layout, &[&page[..], &["c"]].concat());
+        let stored: Vec<Option<usize>> = logged(&case, &clock)
+            .iter()
+            .map(|seen| match seen {
+                Seen::Stepped(Stepped::Paused(took)) => Some(took.stored),
+                Seen::Stepped(other) => panic!("a step under the pause: {other:?}"),
+                Seen::Waited(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            [Some(0), Some(1), Some(0), None],
+            "under the pause the take-in behind the page of repeats follows with no wait"
+        );
+        case.finish();
+    }
 }
 
 mod sv_22_alerts_on_a_period_of_store_time {

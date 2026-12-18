@@ -5,7 +5,7 @@ use tod_blob_fs::FsBlobStore;
 use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::Timestamp;
+use tod_core::records::{Position, Timestamp};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::{
     Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
@@ -245,6 +245,7 @@ pub fn run(
     let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
     loop {
+        let before = position(&*store);
         let stepped = stepper.step();
         if let Ok(now) = store.now()
             && due(called, now)
@@ -257,7 +258,7 @@ pub fn run(
         if faults.any() {
             return ended(&stepper, health, board);
         }
-        if stepped.idle() {
+        if stepped.idle() && !behind(before, &*store, &board.spool) {
             let woke = wait(IDLE);
             if faults.any() {
                 return ended(&stepper, health, board);
@@ -267,6 +268,16 @@ pub fn run(
             }
         }
     }
+}
+
+fn position(store: &dyn RecordStore) -> Option<Position> {
+    super::setup::intake_root(store).map(|(cursor, _)| cursor.position)
+}
+
+/// An idle step that advances the intake cursor with spool entries remaining skips the `IDLE` wait.
+fn behind(before: Option<Position>, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
+    let read = (before, position(store), spool.last(&source()).ok());
+    matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
 }
 
 fn ended(stepper: &Stepper, health: &mut HealthFile, board: &Board) -> u8 {
