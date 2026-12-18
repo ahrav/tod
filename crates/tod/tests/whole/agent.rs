@@ -88,8 +88,12 @@ pub fn work(
             std::thread::sleep(Duration::from_millis(within(think, drawn)));
         }
         if every > 0 && turn % every == 0 {
-            let handled = if first { std::mem::take(pending) } else { Vec::new() };
-            let step = Step::new(handled, vec![], vec![], StepEnd::Continue);
+            let step = if first && !pending.is_empty() {
+                let handled = std::mem::take(pending);
+                Step::new(handled, vec![], vec![crate::effect()], StepEnd::Continue)
+            } else {
+                Step::new(vec![], vec![], vec![], StepEnd::Continue)
+            };
             match ask(&RunRequest::CommitStep(step)) {
                 RunReply::Stepped => keep(turn),
                 other => return Err(Box::new(other)),
