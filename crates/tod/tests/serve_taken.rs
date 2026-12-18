@@ -1013,7 +1013,7 @@ fn started(case: &Case, role: &str) -> support::Child {
     child
 }
 
-fn killed(child: support::Child, behind: Instant, micros: u64) -> Vec<String> {
+fn killed(mut child: support::Child, behind: Instant, micros: u64) -> Vec<String> {
     while behind.elapsed() < Duration::from_micros(micros) {
         std::hint::spin_loop();
     }
