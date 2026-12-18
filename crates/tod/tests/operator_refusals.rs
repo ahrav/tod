@@ -52,6 +52,14 @@ const REST: Duration = Duration::from_secs(120);
 
 const USUAL: &str = "0022";
 
+const CELL_WORDS: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+
+thread_local! {
+    /// When `CELL` holds a script, `begin` runs it in the child's new user and mount namespaces before setting
+    /// the mask.
+    static CELL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Each child runs one service start through `tod::serve::entry`. The entry's wait returns `Woke::Done` once
 /// the parent closes the child's standard input.
 #[test]
@@ -140,15 +148,27 @@ fn down(pid: u32, ran: &Ran) -> Down {
 
 fn begin(root: &Path, mask: &str) -> Began {
     let exe = std::env::current_exe().expect("the test binary's path");
-    let mut command = Command::new("sh");
+    let masked = format!("umask {mask} && exec \"$@\"");
+    let mut command = match CELL.with_borrow(Clone::clone) {
+        None => {
+            let mut shell = Command::new("sh");
+            shell.arg("-c").arg(masked);
+            shell
+        }
+        Some(script) => {
+            let mut cell = Command::new("unshare");
+            cell.args(CELL_WORDS).args(["sh", "-c"]);
+            cell.arg(format!("{script} && {masked}"));
+            cell
+        }
+    };
     command
-        .arg("-c")
-        .arg(format!("umask {mask} && exec \"$@\""))
         .arg("sh")
         .arg(exe)
         .args([CHILD, "--exact", "--nocapture", "--test-threads=1"])
         .env(START, root)
         .env(PARENT, std::process::id().to_string())
+        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1027,6 +1047,57 @@ fn a_compartment_file_behind_a_link_or_under_a_directory_is_refused_with_stores(
         files_stand(name, state, &answer);
         act(&root, &format!("chmod 600 {at}"));
         worked(name, "mode-0600-again", &root, &mut ids, 1);
+        assert!(whole(name, &data, &ids));
+    }
+    case.finish();
+}
+
+fn cells() -> bool {
+    let mut probe = Command::new("unshare");
+    probe.args(CELL_WORDS).arg("true");
+    let probe = probe
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    probe.status().is_ok_and(|status| status.success())
+}
+
+#[test]
+fn a_file_system_mounted_over_a_directory_of_data_is_judged_by_its_type() {
+    let name = "mount";
+    let case = Case::new("refusals-mount");
+    let root = case.root().to_path_buf();
+    let data = root.join("var/tod/data");
+    if !cells() {
+        println!("row: case={name} state=not-run reason=no-user-and-mount-namespace");
+    } else if on_xfs(name, &root) {
+        let mut ids = Vec::new();
+        worked(name, "first", &root, &mut ids, 3);
+        for (dir, reason) in [
+            ("spool", "spool"),
+            ("records", "stores"),
+            ("blobs", "stores"),
+        ] {
+            let at = format!("var/tod/data/{dir}");
+            act(&root, &format!("cp -a {at} {dir}.copy"));
+            let cell =
+                format!("mount -t tmpfs -o mode=0700 tmpfs {at} && cp -a {dir}.copy/. {at}/");
+            println!("cell: {cell}");
+            CELL.set(Some(cell));
+            let state = format!("a-tmpfs-mounted-over-{dir}");
+            let answer = refused_with(name, &state, &root, USUAL, reason, "");
+            data_stands(name, &state, &answer);
+            let cell = format!("mount --bind {dir}.copy {at}");
+            println!("cell: {cell}");
+            CELL.set(Some(cell));
+            let state = format!("an-xfs-directory-bound-over-{dir}");
+            let live = up(name, &state, &root, USUAL);
+            assert_eq!(stopped(name, &state, live).status, 0, "{state}");
+            CELL.set(None);
+            let copy = root.join(format!("{dir}.copy"));
+            std::fs::remove_dir_all(copy).expect("the copy is removed");
+        }
+        worked(name, "no-mount", &root, &mut ids, 1);
         assert!(whole(name, &data, &ids));
     }
     case.finish();
