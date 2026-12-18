@@ -8,7 +8,7 @@ use tod_core::port_error::PortError;
 use tod_core::ports::model_access::{
     InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
 };
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Authority, Budget, CompartmentId, CorrelationId, Cost, Key, ModelVersion, RunId, Scope,
@@ -427,6 +427,9 @@ fn a_model_with_no_price_under_the_kernel() {
             "{name}\tsettled {}, holds left {}",
             sum.settled, sum.holds_left
         );
+        let notes = world.memory.record_store().scan(RecordKind::Note);
+        let notes = notes.expect("the store scans its notes").len();
+        println!("{name}\tnotes in the store: {notes}");
     }
     let sent = sound.provider.requests().len() + most.provider.requests().len();
     assert_eq!(sent, 0);

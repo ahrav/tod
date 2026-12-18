@@ -20,7 +20,6 @@ tod-core = { path = "../../crates/tod-core" }
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.
 model-wire = { path = ".", features = ["mutants"] }
-# `tests/kernel.rs` runs `Kernel::model_call` over the adapter and its variants.
 tod-kernel = { path = "../../crates/tod-kernel" }
 
 [profile.dev]
