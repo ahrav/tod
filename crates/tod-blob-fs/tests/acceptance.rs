@@ -22,7 +22,7 @@ fn failed_building_waives_a_shell_exec_failure() {
     .unwrap();
     fs::set_permissions(&sh, fs::Permissions::from_mode(0o700)).unwrap();
     let case = "acceptance::p1::repeated_payload_stored_once::a_failed_building_removes_its_files";
-    let arm = format!("{case}: the failed building and its cleanup: no shell starts the child");
+    let no_shell = "no shell starts the child";
     // The stub's `exec` ends its shell with 127 while `program` is absent and with 126 once `program` is
     // a file without an execute bit. Each run of the stub adds one byte to `ran`. In the third row the stub
     // runs the limited child before returning 126, and each run of the case ends with status 101 at the
@@ -31,11 +31,18 @@ fn failed_building_waives_a_shell_exec_failure() {
         b"#!/bin/sh\necho >> \"$PATH/ran\"\n[ $# = 0 ] || shift 2\n\"$@\"\nexit 126\n";
     let sends_done: &[u8] =
         b"#!/bin/sh\necho >> \"$PATH/ran\"\necho 'tod-blob-fs-protocol done;'\nexit 126\n";
-    for (code, child, stub, runs) in [
-        (127, false, None, 3),
-        (126, false, None, 6),
-        (126, true, Some(runs_the_child), 9),
-        (126, true, Some(sends_done), 12),
+    let reversed: &[u8] = b"#!/bin/sh\necho >> \"$PATH/ran\"\necho 'tod-blob-fs-protocol done;'\necho 'tod-blob-fs-protocol started;'\n";
+    for (code, waiver, stub, runs) in [
+        (127, Some(no_shell), None, 3),
+        (126, Some(no_shell), None, 6),
+        (126, None, Some(runs_the_child), 9),
+        (126, None, Some(sends_done), 12),
+        (
+            0,
+            Some("the child sends no completion frame"),
+            Some(reversed),
+            15,
+        ),
     ] {
         if let Some(stub) = stub {
             fs::write(&sh, stub).unwrap();
@@ -58,16 +65,18 @@ fn failed_building_waives_a_shell_exec_failure() {
             }
             let output = run.output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if waived && !child {
+            let arm = waiver
+                .map(|reason| format!("{case}: the failed building and its cleanup: {reason}"));
+            if waived && let Some(arm) = &arm {
                 assert!(output.status.success(), "{stderr}");
                 assert!(stderr.contains(&format!("passed over: {arm}")), "{stderr}");
                 continue;
             }
             assert_eq!(output.status.code(), Some(101), "{stderr}");
-            let message = if child {
-                "role limited: the child succeeds (exit status: 126)".to_owned()
-            } else {
+            let message = if let Some(arm) = arm {
                 format!("TOD_P1_WAIVED_ARMS does not list the key failed-building: {arm}")
+            } else {
+                "role limited: the child succeeds (exit status: 126)".to_owned()
             };
             assert!(
                 stderr.contains(&message) && !stderr.contains("passed over: "),
