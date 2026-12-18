@@ -790,6 +790,77 @@ mod tests {
     }
 
     #[test]
+    fn the_settling_pass_names_what_stands_at_an_outcome_id_with_no_request_entry() {
+        use TraceLabel::{Fault, LateOutput, Output};
+        use tod_core::records::{Cost, RunId};
+        use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
+
+        let at = Timestamp::from_millis(1);
+        let scope = ScopeId::mint(at, 2).unwrap();
+        let home = CompartmentId::of(scope);
+        let (id, other) = (TaskId::mint(at, 3).unwrap(), TaskId::mint(at, 6).unwrap());
+        let token = FencingToken::new(1).unwrap();
+        let task = Task {
+            lease_holder: Some(WorkerId::mint(at, 4).unwrap()),
+            lease_expires_at: Some(at),
+            fencing_token: token,
+            ..Task::new(id, Serves::Goal, scope, home, at)
+        };
+        let (run, later) = (RunId::mint(at, 5).unwrap(), RunId::mint(at, 7).unwrap());
+        let contended = Err(crate::KernelError::Contended);
+        let wrong_task = Err(crate::KernelError::WrongTask);
+        let rows = [
+            ("no outcome entry", None, Ok(())),
+            (
+                "an output of this turn",
+                Some((Output, Output, id, run)),
+                contended.clone(),
+            ),
+            (
+                "a fault of this turn",
+                Some((Fault, Fault, id, run)),
+                contended.clone(),
+            ),
+            (
+                "a late output of this turn",
+                Some((LateOutput, LateOutput, id, run)),
+                contended,
+            ),
+            (
+                "a row of another task",
+                Some((Output, Output, other, run)),
+                wrong_task.clone(),
+            ),
+            (
+                "a row of another run",
+                Some((Fault, Fault, id, later)),
+                wrong_task.clone(),
+            ),
+            (
+                "a row of another label",
+                Some((LateOutput, Fault, id, run)),
+                wrong_task,
+            ),
+        ];
+        for (name, planted, want) in rows {
+            let kernel = with_left_hold(id, &task);
+            if let Some((slot, label, owner, of)) = planted {
+                let context = TraceContext::new(owner, of, Cost::from_billionths(0), scope, home);
+                let outcome = run_entry_id(run, slot, 0);
+                kernel
+                    .write_entry_at(outcome, &context, label.kind(), b"", &[])
+                    .unwrap();
+            }
+            let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
+            let before = spend();
+            let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
+            assert_eq!(answer, want, "{name}: the pass's answer");
+            let rule = "the hold stands where the pass refuses the position, and only there";
+            assert_eq!(spend() == before, want.is_err(), "{name}: {rule}");
+        }
+    }
+
+    #[test]
     fn the_settling_pass_refuses_a_spend_row_with_two_holds_under_one_id() {
         use tod_core::ports::record_store::{Expect, Record, Transaction};
         use tod_core::records::{CorrelationId, Cost, Hold};
