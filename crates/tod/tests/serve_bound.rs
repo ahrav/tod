@@ -2331,14 +2331,19 @@ fn an_idle_pass_behind_tasks_at_the_bound_takes_five_point_reads_a_task_of_its_p
     let (case, clock) = stood_tasks("serve-stand-reads", 4 * page);
     let four = idle_pass_reads(&case, &clock, 10);
     case.finish();
+    let (case, clock) = parked_tasks("serve-park-reads", page);
+    let parked = idle_pass_reads(&case, &clock, 4);
+    case.finish();
     eprintln!(
         "stand: store calls of one idle pass as [point reads, listing reads, listed rows, commits]: no \
-         task {empty:?}; {page} at the bound {one:?}; {} at the bound {four:?}",
+         task {empty:?}; {page} at the bound {one:?}; {} at the bound {four:?}; {page} parked with their \
+         event pending {parked:?}",
         4 * page
     );
     let (full, short) = ([322, 4, 128, 1], [130, 4, 64, 1]);
     assert_eq!(empty, [[2, 4, 0, 1]; 2]);
     assert_eq!(one, [full, short, full, short]);
+    assert_eq!(parked, [short; 4]);
     let noted = [322, 3, 128, 65];
     let again = [322, 3, 128, 1];
     let walk = [full, noted, noted, noted, short, again, again, again, full];
