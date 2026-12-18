@@ -94,7 +94,7 @@ impl Kernel {
         request: ToolRequest,
     ) -> Result<CorrelationId, KernelError> {
         let (task, version) = self.running(lease)?;
-        if request.input.first() != Some(&COMMAND_V1) {
+        if request.input.first() != Some(&COMMAND_V1) || request.input.len() > MAX_FRAME_BODY_LEN {
             return Err(KernelError::Refused);
         }
         let now = self.now()?;

@@ -55,10 +55,11 @@ its job there.
   before it copies a byte. That answer joins the table's last row, beside the bytes of another hash: the rule
   returns `Unavailable`, submits nothing, cancels nothing, makes no read of the whole blob and no second read
   under a wider bound. The walk passes such a call as it passes each call whose serve fails, and a waking pass
-  that meets it ends `NotStarted` (limit 11). `run_tool` stores a command with no size check of its own and makes
-  its first submit from the request's bytes. The relay hands it a command that arrived in one frame, which lies
-  inside the bound. A command past the bound is one that another caller of `run_tool` stored, or a longer blob
-  that an outside writer left under the note's hash: the first is dispatched once and is never submitted again.
+  that meets it ends `NotStarted` (limit 11). `run_tool` refuses a command longer than that bound with `Refused`,
+  behind its lease check and ahead of every write, as it refuses a command of another version, so the first put
+  and the repeat's read hold one bound. The relay hands it a command that arrived in one frame, so no command of a
+  run meets that refusal. The read's refusal stays in the rule for a store that holds a longer blob under a call
+  note's hash, as a store written ahead of this change can.
 - The repeat keeps the stored id and the stored command, and names the task's instance of the wait's limit. The
   sandbox accepts an id once across instances, so a repeat starts no second job, and a job that an earlier submit
   started answers `Duplicate`. That holds where every worker submits and probes through one sandbox authority with
@@ -214,6 +215,12 @@ with no job in the states of limits 1, 2, 4 and 5 below.
 
 **The landed sentences this entry narrows.** Each landed entry and the specification's body keep their bytes.
 
+- `81-a-tool-request-s-input-is-the-sandbox-s-command-of-encoding.md`: "`run_tool` refuses an input that is empty
+  or whose byte 0 is not 1 with `KernelError::Refused`, before it reads the store's clock, and stores nothing. The
+  kernel reads byte 0 alone", and `81-kernelerror-gains-refused-for-a-call-the-sandbox-refuses.md`: "`run_tool`
+  returns it for an input that is empty or whose byte 0 is not `COMMAND_V1`". `run_tool` also refuses, in the same
+  place and with the same answer, an input longer than `MAX_FRAME_BODY_LEN` bytes, so the kernel reads byte 0 and
+  the input's length.
 - `81-run-tool-and-ask-person-have-bodies-and-jobs-and-job-log-joi.md`: "A report's presence is one probe's answer
   and settles no wait: a call whose wait is `Open` is not made again, whatever its probe reads". A run makes no
   such call again, as before. The kernel submits it again under its own id where its probe reads `Gone`, and
@@ -405,11 +412,15 @@ keeps its cursor, and the walk goes on at its second page behind the resume; and
 reads no scope row. The landed case `acceptance::p8::a_pause_changes_no_other_verb` keeps its table: it reads the
 scope rows around each kernel verb and steps no take-in, so the walk's read stands outside it.
 `stored_command_past_the_frame_bound_is_refused_by_its_length_alone` holds the bounded read of the command, which
-the decision panel asked behind review round 1 and which rests on the bounded read of ticket 313. A stored command
-one byte past the bound ends two waking passes `NotStarted`, each with one read within the bound that answers the
-stored length. In a walk it is passed beside a parked call whose command is exactly the bound long, which is read
-within the bound and repeated. No pass calls the blob store's whole read, submits the command past the bound or
-puts its wait.
+the decision panel asked behind review round 1 and which rests on the bounded read of ticket 313. A blob one byte
+past the bound, stored under the hash that a call's note is rewritten to name, ends two waking passes `NotStarted`,
+each with one read within the bound that answers the stored length. In a walk that call is passed beside a parked
+call whose command is exactly the bound long, which is read within the bound and repeated. No pass calls the blob
+store's whole read, submits the longer blob or puts its wait.
+`acceptance::p5::tool_command_past_the_frame_bound_is_refused_at_admission` in
+`crates/tod-kernel/tests/acceptance_p5_tools.rs` holds the admission, which the lead ruled on the same finding: a
+command of exactly the bound is admitted and submitted once with the request's bytes, and a command one byte past
+it answers `Refused` with no wait, no note, no blob, no instance and no submit.
 
 **The mutation run's timeouts.** In the mutation run over the kernel's crate, two mutants of the loop end of
 `Kernel::walk` (`crates/tod-kernel/src/tasks/wake.rs`, `<` read as `==` and as `>`) end by the run's time bound

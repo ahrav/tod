@@ -7456,6 +7456,7 @@ mod acceptance {
             let seed = tod_seed();
             let name = "stored_command_past_the_frame_bound_is_refused_by_its_length_alone";
             let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
             let mut sized = |len: usize| {
                 let mut command = tool_input(&mut draws).input;
                 command.resize(len, draws.draw() as u8);
@@ -7467,12 +7468,25 @@ mod acceptance {
                 (ContentHash::of(&long.input), ContentHash::of(&full.input));
             let past = (long_hash, cap, Bounded::Longer(cap + 1));
             let at = (full_hash, cap, Bounded::Within(MAX_FRAME_BODY_LEN));
+            let lengthen = |world: &World, job: CorrelationId| {
+                let wait = world.rig.wait(job);
+                let id = call_note_id(CallKind::Tool, job, wait.created_at).unwrap();
+                let row = world.rig.row(&Key::Note(id)).into_record();
+                let Record::Note(mut note) = row else {
+                    panic!("a note under the call's note key: {row:?}");
+                };
+                let blobs = world.rig.ports.ports().blob_store;
+                note.body = blobs.put(wait.compartment, &long.input).unwrap();
+                assert_eq!(note.body, long_hash);
+                world.rig.put(Record::Note(note));
+            };
 
             let mut world = World::new();
             let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
             world.sandbox = Some(probed.clone());
-            let stored = dead_call(&world, &long, None);
+            let stored = dead_call(&world, &input, None);
             let (task, job) = (stored.task, stored.job);
+            lengthen(&world, job);
             let mut fresh = world.plain(64);
             fresh.play_with(reader(vec![]));
             let commits = applied(&fresh);
@@ -7505,7 +7519,8 @@ mod acceptance {
             let mut world = World::new();
             let probed = ProbeHook::over(world.rig.ports.ports().sandbox);
             world.sandbox = Some(probed.clone());
-            let (parked, refused, _) = parked_call(&world, "past the bound", &long, true);
+            let (parked, refused, _) = parked_call(&world, "past the bound", &input, true);
+            lengthen(&world, refused);
             world.at(START + 1);
             let (_, served, _) = parked_call(&world, "at the bound", &full, true);
             assert!(world.rig.wait(refused).deadline < world.rig.wait(served).deadline);
