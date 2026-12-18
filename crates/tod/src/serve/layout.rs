@@ -63,8 +63,11 @@ impl Layout {
         let var = self.tod.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let uid = stores::run_user()?;
         stores::make_owned_dir(var, uid)?;
-        stores::make_owned_dir(&self.tod, uid)?;
-        stores::make_owned_dir(&self.client, uid)
+        stores::make_owned_dir(&self.tod, uid)
+    }
+
+    pub fn make_client(&self) -> io::Result<()> {
+        stores::make_owned_dir(&self.client, stores::run_user()?)
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {

@@ -640,14 +640,18 @@ mod sv_02_args_refused_line {
     #[test]
     fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
-        sources(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        sources(&manifest.join("src"), &mut found);
+        sources(&manifest.join("../tod-reference-reader/src"), &mut found);
         assert!(
             found
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
+        );
+        let reader = "tod-reference-reader/src/lib.rs";
+        assert!(
+            found.iter().any(|(path, _)| path.ends_with(reader)),
+            "the reader's sources stand in the scan"
         );
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
@@ -699,8 +703,13 @@ mod sv_02_args_refused_line {
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
+        let planted = format!("{}/../{reader}", env!("CARGO_MANIFEST_DIR"));
+        let planted = [(
+            planted,
+            "fn f() { std::env::r#var_os(\"A\"); }\n".to_owned(),
+        )];
         let mut all = Vec::new();
-        for (path, text) in &found {
+        for (path, text) in found.iter().chain(&planted) {
             let permitted: Vec<&str> = READS
                 .iter()
                 .filter(|(file, _)| *path == format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
@@ -719,6 +728,10 @@ mod sv_02_args_refused_line {
                     .map(|read| format!("{path}: {read}")),
             );
         }
+        let planted = all
+            .pop()
+            .expect("the control: the read planted in the reader's path");
+        assert!(planted.contains(reader), "{planted}");
         assert_eq!(all, Vec::<String>::new());
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
@@ -781,7 +794,7 @@ mod sv_05_setup_acts_by_what_it_finds {
     fn no_data_builds_data_with_its_four_parts() {
         let case = Case::new("setup-none");
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-        assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
+        assert_eq!(names(&listing(&case.tod())), ["data"]);
         assert_eq!(
             names(&listing(&case.data())),
             ["blobs", "records", "sink.jsonl", "spool"]
@@ -978,7 +991,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             let before = listing(&case.data());
             assert_eq!(set_up(&case, &no_stops()).err(), Some(reason), "{part}");
             assert_eq!(listing(&case.data()), before, "{part}: data is not rebuilt");
-            assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
+            assert_eq!(names(&listing(&case.tod())), ["data"]);
             fs::rename(&away, &at).expect("the part moves back");
             case.finish(&[], &[]);
         }
@@ -1443,7 +1456,7 @@ mod sv_05_setup_acts_by_what_it_finds {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .expect("a name");
-            assert_eq!(names(&listing(&case.tod())), ["client", stage], "{planted}");
+            assert_eq!(names(&listing(&case.tod())), [stage], "{planted}");
             let kept = fs::read(staging.join(&planted)).expect("the engine file stays");
             assert_eq!(kept, b"x", "{planted}");
             if at > 0 {
@@ -1546,7 +1559,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             .file_name()
             .and_then(|name| name.to_str())
             .expect("a name");
-        assert_eq!(names(&listing(&case.tod())), ["client", stage]);
+        assert_eq!(names(&listing(&case.tod())), [stage]);
         assert_eq!(
             names(&listing(&staging)),
             ["blobs", "records", "sink.jsonl", "spool"]
@@ -2157,11 +2170,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             assert!(later.is_err(), "{at} at {opened:o}: a later write");
             let now = (inode(&case), fs::read(path(&case)).expect("the file"));
             assert_eq!(now, live, "{at}: the live line stands");
-            assert_eq!(
-                names(&listing(&case.tod())),
-                ["client", "health.json"],
-                "{at}"
-            );
+            assert_eq!(names(&listing(&case.tod())), ["health.json"], "{at}");
             set(0o700);
             file.write(Status::Healthy)
                 .expect("the same status writes under a private tree");
@@ -2299,7 +2308,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .expect("a write over a stale file");
         assert_eq!(read(&case)["status"], "starting");
         assert_eq!(mode(&path(&case)), 0o600);
-        assert_eq!(names(&listing(&case.tod())), ["client", "health.json"]);
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
         case.finish(&[], &[]);
     }
 

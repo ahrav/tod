@@ -718,8 +718,6 @@ mod sv_05_setup_acts_by_what_it_finds {
             .expect("the health file");
         let mut rest = after.clone();
         rest.remove(health);
-        let client = rest.iter().position(|(name, _)| name == "client");
-        rest.remove(client.expect("the client's home"));
         assert_eq!(rest, before, "no data and no new leftover");
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
@@ -2381,8 +2379,6 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
 }
 
 mod sv_27_a_start_settles_in_one_of_these_states {
-    use tod::serve::layout::CLIENT;
-
     use super::*;
 
     #[test]
@@ -2513,7 +2509,7 @@ mod sv_27_a_start_settles_in_one_of_these_states {
             .collect();
         assert_eq!(
             names,
-            [CLIENT, tod::serve::layout::HEALTH_NEW],
+            [tod::serve::layout::HEALTH_NEW],
             "no health file, no data and no staging directory"
         );
         assert_eq!(start(&case), 0, "the next start replaces the stale file");
@@ -3148,7 +3144,7 @@ mod sv_27_the_start_line_follows_the_settled_start {
         assert_eq!(
             marks,
             [
-                "starting 0 client,health.json",
+                "starting 0 health.json",
                 "stepped 1 client,data,health.json"
             ],
             "the descriptors on the random device and the names of var/tod: {out}"
@@ -3978,15 +3974,26 @@ mod sv_27_the_listeners_rows {
             let case = Case::new("serve-row-absent");
             let stand_in = StandIn::serving(&keys);
             let mut references = support::references();
-            match absent {
-                "key" => references.key = None,
-                _ => references.chain = None,
-            }
+            let started: &[&str] = match absent {
+                "key" => {
+                    references.key = None;
+                    &[]
+                }
+                _ => {
+                    references.chain = None;
+                    &[]
+                }
+            };
             let wait = support::guarded_read();
             settled(
                 &case,
                 through(&case, &LINE, &stand_in, references, wait),
                 "listener",
+            );
+            assert_eq!(
+                stand_in.order(),
+                started,
+                "an absent {absent} starts no child"
             );
             case.finish();
         }
@@ -4004,6 +4011,16 @@ mod sv_27_the_listeners_rows {
                 }
             }
             settled(&case, written_by(&case, &LINE, &stand_in), "listener");
+            let attempted = if unresolved == support::KEY {
+                vec![support::KEY]
+            } else {
+                vec![support::KEY, support::CHAIN]
+            };
+            assert_eq!(
+                stand_in.order(),
+                attempted,
+                "no read behind the one that failed"
+            );
             case.finish();
 
             let case = Case::new("serve-row-late");
@@ -4079,6 +4096,7 @@ mod sv_27_the_listeners_rows {
         assert_eq!(outcome, (1, vec!["starting", "unhealthy"]));
         assert_eq!(support::status(&case.layout()), support::unhealthy("sink"));
         assert_eq!(calls(&seen), Vec::<Duration>::new(), "no read");
+        assert_eq!(stand_in.order(), Vec::<String>::new(), "no child started");
         case.finish();
 
         let case = Case::new("serve-row-read-after-data");
@@ -4087,6 +4105,7 @@ mod sv_27_the_listeners_rows {
         let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
         settled(&case, outcome, "listener");
         assert_eq!(calls(&seen).len(), 1, "the key's read alone");
+        assert_eq!(stand_in.order(), [support::KEY], "the key's child alone");
         case.finish();
     }
 
@@ -4101,6 +4120,12 @@ mod sv_27_the_listeners_rows {
         let outcome = through_by(&case, &LINE, &stand_in, references, (deadline, wait));
         assert_eq!(outcome, (0, vec!["starting", "healthy"]));
         assert_eq!(calls(&seen), [deadline; 3], "each of the three reads");
+        let order = [support::KEY, support::CHAIN, support::ANCHOR];
+        assert_eq!(
+            stand_in.order(),
+            order,
+            "the key, the chain and the anchor in that order"
+        );
         let home = case.layout().client().to_path_buf();
         let mode = std::fs::metadata(&home).expect("the client's home").mode();
         assert_eq!(mode & 0o777, 0o700, "the client's home is private");
@@ -4117,6 +4142,55 @@ mod sv_27_the_listeners_rows {
             assert!(rest.ends_with(&tail), "{reference}: {rest:?}");
             assert!(rest.contains(&"--with-decryption".to_owned()), "{rest:?}");
         }
+        case.finish();
+    }
+
+    #[test]
+    fn a_client_home_that_the_layout_refuses_ends_unhealthy_with_listener_and_starts_no_child() {
+        let keys = support::keys();
+        for planted in ["file", "link", "group", "others"] {
+            let case = Case::new("serve-row-home");
+            assert_eq!(start(&case), 0, "{planted}: a first start");
+            assert_eq!(support::status(&case.layout()), support::healthy());
+            let home = case.layout().client().to_path_buf();
+            std::fs::remove_dir(&home).expect("the first start's home is removed");
+            let private = |dir: &Path, mode: u32| {
+                std::fs::create_dir(dir).expect("a home");
+                let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+                std::fs::set_permissions(dir, mode).expect("a mode");
+            };
+            match planted {
+                "file" => std::fs::write(&home, "a file").expect("a file at the home"),
+                "link" => std::os::unix::fs::symlink(case.layout().data(), &home)
+                    .expect("a link at the home"),
+                "group" => private(&home, 0o770),
+                _ => private(&home, 0o707),
+            }
+            let stand_in = StandIn::serving(&keys);
+            let (wait, seen) = counted();
+            let outcome = through(&case, &LINE, &stand_in, support::references(), wait);
+            settled(&case, outcome, "listener");
+            assert_eq!(calls(&seen), Vec::<Duration>::new(), "{planted}: no read");
+            assert_eq!(
+                stand_in.order(),
+                Vec::<String>::new(),
+                "{planted}: no child"
+            );
+            case.finish();
+        }
+        let case = Case::new("serve-row-home-masked");
+        assert_eq!(start(&case), 0, "a first start");
+        let home = case.layout().client().to_path_buf();
+        let masked = std::os::unix::fs::PermissionsExt::from_mode(0o300);
+        std::fs::set_permissions(&home, masked).expect("a mode");
+        let stand_in = StandIn::serving(&keys);
+        assert_eq!(
+            written_by(&case, &LINE, &stand_in),
+            (0, vec!["starting", "healthy"]),
+            "the control: a home that lacks an owner bit is given it"
+        );
+        let mode = std::fs::metadata(&home).expect("the client's home").mode();
+        assert_eq!(mode & 0o777, 0o700);
         case.finish();
     }
 
@@ -4325,12 +4399,21 @@ mod jn_4_the_deployments_reads {
             support::UNAVAILABLE,
             "the admitted request's answer"
         );
-        let other = support::keys();
+        let mut other = support::keys();
+        (other.front_pem, other.front_key_pem) = support::front("another front");
         let control = support::presenting(&keys, Some(&other));
+        let (plain, ended) = support::ended_by(address, &control, &support::admitted());
+        assert_eq!(plain, b"", "the control: no plaintext before the alert");
+        let ended = ended.expect("the control: the exchange ends in an error");
+        let alert = ended
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
         assert_eq!(
-            support::answer_of(address, &control, &support::admitted()),
-            None,
-            "the control: a certificate of another authority reads no answer"
+            alert,
+            Some(&rustls::Error::AlertReceived(
+                rustls::AlertDescription::UnknownCA
+            )),
+            "the control: a certificate of another front reads the listener's alert: {ended:?}"
         );
         assert_eq!(up.finish().status.code(), Some(0));
         case.finish();
@@ -4531,10 +4614,18 @@ mod ep_14_no_request_text_and_no_key {
         let sealed = support::answer("SecureString", &other.key_pem);
         refusing.answer(support::KEY, &sealed);
         refusing.answer(support::CHAIN, &support::answer("String", &keys.chain_pem));
+        refusing.answer(support::ANCHOR, &support::answer("String", &keys.front_pem));
         let mut command = support::rerun(CHILD, CHILD, refused_key.root(), &LINE);
         support::give(&mut command, &refusing, &support::references());
         let output = support::ran_with(command, CHILD, "");
         assert_eq!(output.status.code(), Some(1), "a refused key");
+        assert_eq!(
+            support::status(&refused_key.layout()),
+            support::unhealthy("listener"),
+            "the TLS library refuses the key behind its three reads"
+        );
+        let order = [support::KEY, support::CHAIN, support::ANCHOR].map(str::to_owned);
+        assert_eq!(refusing.order(), order, "the start read all three");
         assert_eq!(leaking_stream(&output, &searched), None);
         assert_eq!(
             files_holding(refused_key.root(), &searched),

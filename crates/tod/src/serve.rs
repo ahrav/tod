@@ -143,7 +143,7 @@ pub fn entry(
     };
     let reads = Reads {
         references,
-        client: client.to_path_buf(),
+        client: std::path::absolute(client).unwrap_or_else(|_| client.to_path_buf()),
         deadline: host.read_deadline,
         wait: host.read_wait,
     };

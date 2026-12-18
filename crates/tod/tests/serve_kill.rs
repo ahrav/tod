@@ -219,20 +219,17 @@ fn cut(case: &Case, clock: &StoreClock) -> Cut {
 fn cut_at(point: &str) -> Cut {
     let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
     let four = ["blobs", "records", "sink.jsonl", "spool"];
-    let staged = ["client", "health.json", "setup"];
+    let staged = ["health.json", "setup"];
     match point {
-        "health written" => (owned(&["client", "health.json.new"]), owned(&[]), 0, None),
-        "starting" => (owned(&["client", "health.json"]), owned(&[]), 0, None),
+        "health written" => (owned(&["health.json.new"]), owned(&[]), 0, None),
+        "starting" => (owned(&["health.json"]), owned(&[]), 0, None),
         "staging" => (owned(&staged), owned(&[]), 0, None),
         "sink" => (owned(&staged), owned(&["sink.jsonl"]), 0, None),
         "stores" => (owned(&staged), owned(&four[..3]), 0, Some(0)),
         "spool" => (owned(&staged), owned(&four), 0, Some(0)),
         "blob put" => (owned(&staged), owned(&four), 1, Some(0)),
         "registered" | "dropped" => (owned(&staged), owned(&four), 1, Some(1)),
-        "renamed" => {
-            let under = ["client", "data", "health.json"];
-            (owned(&under), owned(&four), 1, Some(1))
-        }
+        "renamed" => (owned(&["data", "health.json"]), owned(&four), 1, Some(1)),
         "healthy written" => {
             let under = ["client", "data", "health.json", "health.json.new"];
             (owned(&under), owned(&four), 1, Some(1))

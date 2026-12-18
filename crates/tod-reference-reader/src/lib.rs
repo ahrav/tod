@@ -200,7 +200,7 @@ impl Reader {
         let reading = move || {
             let _ = sender.send(ended(stdout, &watched));
         };
-        thread::Builder::new()
+        let reading = thread::Builder::new()
             .spawn(reading)
             .map_err(|_| Fault::Start)?;
         let end = Ended {
@@ -210,7 +210,10 @@ impl Reader {
         };
         let in_time = (self.wait)(&end, self.deadline);
         match (in_time, end.got.into_inner()) {
-            (true, Some(output)) => output,
+            (true, Some(output)) => {
+                let _ = reading.join();
+                output
+            }
             _ => Err(Fault::Late),
         }
     }

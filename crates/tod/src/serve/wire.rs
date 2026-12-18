@@ -108,6 +108,7 @@ pub fn wire(
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started = open(&layout, store_clock, &clock, stops).and_then(|(opened, entropy)| {
+        layout.make_client().map_err(|_| Reason::Listener)?;
         let listener = bound(args, &reader, &reads.references)?;
         Ok((opened, entropy, listener))
     });
@@ -132,12 +133,15 @@ pub fn wire(
 /// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
 #[cfg(feature = "listener-https")]
 fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
-    let resolved = |reference: Option<&str>, kind| {
-        let value = reference.map(|reference| reader.read(reference, kind));
-        value.and_then(Result::ok).ok_or(Reason::Listener)
+    let (Some(key), Some(chain)) = (&references.key, &references.chain) else {
+        return Err(Reason::Listener);
     };
-    let key = resolved(references.key.as_deref(), Kind::Sealed)?;
-    let chain = resolved(references.chain.as_deref(), Kind::Plain)?;
+    let key = reader
+        .read(key, Kind::Sealed)
+        .map_err(|_| Reason::Listener)?;
+    let chain = reader
+        .read(chain, Kind::Plain)
+        .map_err(|_| Reason::Listener)?;
     let gate = match &references.anchor {
         None => Gate::unwired(),
         Some(anchor) => {

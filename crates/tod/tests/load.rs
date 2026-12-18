@@ -186,15 +186,17 @@ impl Fixture {
     }
 
     /// Records the names that the service's set-up, the service and a load make under `root`: the layout's
-    /// directories with the client's home, the health file, the sink, the spool's files, the record store's files and the blob files
+    /// directories, the health file, the sink, the spool's files, the record store's files and the blob files
     /// of the scope that `records` registers and of the store's scope.
     fn stores(&self, root: &Path, records: &dyn RecordStore) {
         let layout = Layout::new(root).expect("the case root resolves");
         let data = layout.data();
         let (blobs, rows, spool) = (data.join(BLOBS), data.join(RECORDS), data.join(SPOOL));
-        let dirs = [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool];
-        for dir in dirs.into_iter().chain([layout.client()]) {
+        for dir in [&root.join("var"), layout.tod(), data, &blobs, &rows, &spool] {
             self.keep(dir, true);
+        }
+        if fs::symlink_metadata(layout.client()).is_ok_and(|held| held.is_dir()) {
+            self.keep(layout.client(), true);
         }
         let blob = |scope: ScopeId| {
             let bytes = CompartmentId::of(scope).scope().to_bytes();

@@ -972,6 +972,7 @@ pub struct StandIn {
     case: Option<Case>,
     program: PathBuf,
     writers: Vec<std::process::Child>,
+    feeders: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl StandIn {
@@ -987,7 +988,7 @@ impl StandIn {
         let program = dir.join("client");
         let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
         let script = format!(
-            "#!/bin/sh\nfor name; do :; done\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipes/$name\"\n"
+            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipes/$name\"\n"
         );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
@@ -999,6 +1000,7 @@ impl StandIn {
             case: Some(case),
             program,
             writers: Vec::new(),
+            feeders: Vec::new(),
         }
     }
 
@@ -1021,6 +1023,16 @@ impl StandIn {
         report.lines().map(str::to_owned).collect()
     }
 
+    /// `order` returns the references the stand-in was started for, in the order of its starts.
+    pub fn order(&self) -> Vec<String> {
+        let case = self.case.as_ref().expect("the stand-in's directory");
+        match fs::read_to_string(case.root().join("order")) {
+            Ok(order) => order.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("the stand-in's order: {error}"),
+        }
+    }
+
     pub fn pipe(&self, reference: &str) -> PathBuf {
         let case = self.case.as_ref().expect("the stand-in's directory");
         case.root().join("pipes").join(reference)
@@ -1040,9 +1052,18 @@ impl StandIn {
     /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
     pub fn answer(&mut self, reference: &str, text: &str) {
         let pipe = self.pipe(reference);
-        if !pipe.exists() {
-            let made = Command::new("mkfifo").arg(&pipe).status();
-            assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        match fs::symlink_metadata(&pipe) {
+            Ok(held) => {
+                let kind = held.file_type();
+                assert!(
+                    std::os::unix::fs::FileTypeExt::is_fifo(&kind),
+                    "the pipe's name holds a pipe"
+                );
+            }
+            Err(_) => {
+                let made = Command::new("mkfifo").arg(&pipe).status();
+                assert!(made.expect("mkfifo runs").success(), "a named pipe");
+            }
         }
         let mut writer = Command::new("/bin/sh")
             .args(["-c", "exec /bin/cat > \"$0\""])
@@ -1053,11 +1074,11 @@ impl StandIn {
             .spawn()
             .expect("the pipe's writer starts");
         let mut input = writer.stdin.take().expect("the writer's input");
-        input
-            .write_all(text.as_bytes())
-            .expect("the answer reaches the writer");
-        drop(input);
+        let text = text.as_bytes().to_vec();
         self.writers.push(writer);
+        self.feeders.push(std::thread::spawn(move || {
+            let _ = input.write_all(&text);
+        }));
     }
 }
 
@@ -1066,6 +1087,9 @@ impl Drop for StandIn {
         for mut writer in self.writers.drain(..) {
             let _ = writer.kill();
             let _ = writer.wait();
+        }
+        for feeder in self.feeders.drain(..) {
+            let _ = feeder.join();
         }
         let pipes = self.case.as_ref().map(|case| case.root().join("pipes"));
         for pipe in pipes
@@ -1234,12 +1258,12 @@ pub fn exchange(
     answer
 }
 
-/// `answer_of` returns the plaintext of one exchange, or `None` where the handshake, the write or a read fails.
-pub fn answer_of(
+/// `ended_by` returns the plaintext of one exchange with the error that ended it, where one did.
+pub fn ended_by(
     at: std::net::SocketAddr,
     config: &Arc<rustls::ClientConfig>,
     request: &[u8],
-) -> Option<Vec<u8>> {
+) -> (Vec<u8>, Option<std::io::Error>) {
     let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
     let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = std::net::TcpStream::connect(at).expect("a connection");
@@ -1247,16 +1271,17 @@ pub fn answer_of(
         .set_read_timeout(Some(DEADLINE))
         .expect("the probe's hang guard");
     let mut stream = rustls::StreamOwned::new(tls, socket);
-    while stream.conn.is_handshaking() {
-        stream.conn.complete_io(&mut stream.sock).ok()?;
-    }
-    stream
-        .write_all(request)
-        .and_then(|()| stream.flush())
-        .ok()?;
     let mut answer = Vec::new();
-    std::io::Read::read_to_end(&mut stream, &mut answer).ok()?;
-    Some(answer)
+    while stream.conn.is_handshaking() {
+        if let Err(error) = stream.conn.complete_io(&mut stream.sock) {
+            return (answer, Some(error));
+        }
+    }
+    if let Err(error) = stream.write_all(request).and_then(|()| stream.flush()) {
+        return (answer, Some(error));
+    }
+    let read = std::io::Read::read_to_end(&mut stream, &mut answer);
+    (answer, read.err())
 }
 
 pub fn refused(answer: &[u8]) -> bool {
