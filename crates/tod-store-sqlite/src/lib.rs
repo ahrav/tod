@@ -295,7 +295,7 @@ impl SqliteStore {
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
     /// If the kernel drops failed pages before `rewrite` reads them, `rewrite` syncs the device contents and the checkpoint copies those contents unchecked. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
-    /// On storage where power loss can damage neighbouring bytes in a sector, `rewrite` exposes committed frames to damage because it writes every sector of the log.
+    /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
@@ -475,6 +475,7 @@ impl SqliteStore {
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
+    /// During `from_connection`, `rewrite` marks log pages dirty so `sync` retries writeback. If the kernel drops failed pages before `rewrite` reads them, the checkpoint copies device contents unchecked. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {

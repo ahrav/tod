@@ -7212,9 +7212,6 @@ mod directory_sync {
                     compiled.load(Ordering::SeqCst),
                     rolled.load(Ordering::SeqCst),
                 );
-                let peer = zero(&dir);
-                let locked = peer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err();
-                let after = bytes(&dir);
                 connection
                     .rollback_hook(None::<fn()>)
                     .expect("remove the rollback hook");
@@ -7224,6 +7221,9 @@ mod directory_sync {
                 connection
                     .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
                     .expect("remove the authorizer");
+                let peer = zero(&dir);
+                let locked = peer.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_err();
+                let after = bytes(&dir);
                 if open {
                     connection
                         .execute_batch("ROLLBACK")
