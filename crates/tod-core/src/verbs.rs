@@ -581,6 +581,7 @@ mod tests {
             let doubled = 2 * rest_ms(count - 1);
             assert_eq!(rest_ms(count), doubled, "count {count} doubles the rest");
         }
+        assert_eq!(rest_ms(13), 160 * LEASE_TERM_MS, "count 13");
         for count in (14..=80).chain([u32::MAX]) {
             assert_eq!(rest_ms(count), 320 * LEASE_TERM_MS, "count {count}");
         }
