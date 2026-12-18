@@ -3432,14 +3432,56 @@ mod directory_sync {
             [(three.clone(), (0, 0)), (three.clone(), (0, 0))],
             "each directory sync sees the three names and a store file with no layout"
         );
+        let after = names(&dir);
         let (id, count) = read_layout(&dir);
         assert_eq!(
-            (names(&dir), id),
+            (after, id),
             (three, layout::APPLICATION_ID),
             "the layout stands behind the call, and the directory holds the same three names"
         );
         assert!(count > 0, "the layout's schema rows stand behind the call");
         drop(store);
+        remove(&dir);
+        let dir = fresh("create-read-fails");
+        let shm = dir.join(format!("{FILE_NAME}-shm"));
+        let synced = RefCell::new(0);
+        let sync = |_: &File| {
+            *synced.borrow_mut() += 1;
+            Ok(())
+        };
+        let open = |path: &Path| {
+            if path == dir {
+                std::os::unix::fs::symlink(dir.join("absent"), &shm).expect("plant the link");
+            }
+            File::open(path)
+        };
+        let failed = SqliteStore::make(&dir, clock(), &open, &sync).map(drop);
+        assert_eq!(
+            failed,
+            Err(OpenError::Failed {
+                step: "switch to the write-ahead log",
+                class: ErrorClass::Other,
+                code: 14,
+            }),
+            "the read that maps the index answers at the switch's step"
+        );
+        assert_eq!(
+            synced.into_inner(),
+            0,
+            "the failed read stopped create ahead of both syncs"
+        );
+        let header = fs::read(dir.join(FILE_NAME)).expect("read the store file");
+        assert_eq!(
+            header[18..20],
+            [2, 2],
+            "the switch committed ahead of the read"
+        );
+        fs::remove_file(&shm).expect("remove the planted link");
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).map(drop),
+            Err(OpenError::ApplicationId { found: 0 }),
+            "the failed read stopped create ahead of the layout"
+        );
         remove(&dir);
     }
 

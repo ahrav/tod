@@ -228,11 +228,7 @@ impl SqliteStore {
             return Err(OpenError::setting(WAL));
         }
         // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
-        connection
-            .query_one("SELECT count(*) FROM main.sqlite_schema", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .map_err(OpenError::engine(WAL))?;
+        scalar::<i64>(&connection, "SELECT count(*) FROM main.sqlite_schema", WAL)?;
         held.and_then(|handle| sync(&handle))
             .map_err(OpenError::io("sync the store directory"))?;
         above
