@@ -3,7 +3,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use tod_core::port_error::PortErrorKind;
-use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 use crate::file::open_file;
@@ -944,6 +944,84 @@ fn a_put_over_a_hash_index_that_names_a_row_past_the_length_limit_fails_and_keep
         false,
         Err(MISMATCH),
     );
+}
+
+#[test]
+fn a_read_within_a_bound_checks_the_bytes_it_returns_against_the_key() {
+    let at = compartment(72);
+    let (dir, root) = stored("a_read_within_a_bound_checks_the_bytes", at, NAMED);
+    let other = b"the other bytes of the misindexed row";
+    misindex(&open(&root).path(at), NAMED, &ContentHash::of(other), other);
+    let store = open(&root);
+    let named = ContentHash::of(NAMED);
+    let len = other.len() as u64;
+    assert_eq!(
+        store
+            .get(at, &named)
+            .map_err(|error| (error.kind(), error.detail().to_owned())),
+        Err((MISMATCH.0, MISMATCH.1.to_owned())),
+        "get checks the bytes against the key"
+    );
+    for bound in [len, len + 1, u64::MAX] {
+        assert_eq!(
+            store
+                .get_within(at, &named, bound)
+                .map_err(|error| (error.kind(), error.detail().to_owned())),
+            Err((MISMATCH.0, MISMATCH.1.to_owned())),
+            "a read within {bound} checks the bytes it returns against the key"
+        );
+    }
+    for bound in [len - 1, 0] {
+        assert_eq!(
+            store.get_within(at, &named, bound),
+            Ok(BoundedBlob::Longer(len)),
+            "a read within {bound} answers the row's length"
+        );
+    }
+    assert_eq!(store.fault(), None, "no read quarantines the handle");
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
+    let at = compartment(75);
+    let short = [0x3e_u8; 500];
+    let (dir, root) = stored("a_read_within_less_projects_no_byte", at, &short);
+    let store = open(&root);
+    let connection = open_file(&store.path(at)).expect("open the compartment's file");
+    store.adopt(at, connection).expect("adopt the connection");
+    let state = store.lock();
+    let connection = &state.open[&at].connection;
+    let page: i64 = connection
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("read the page size");
+    assert_eq!(
+        page, 1024,
+        "the payload of 500 bytes lies on its row's page"
+    );
+    let hash = ContentHash::of(&short);
+    let key = &hash.as_bytes()[..];
+    let projected = |bound: i64| {
+        connection
+            .query_row(&crate::read::read_within(bound), [key], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+            })
+            .expect("the statement reads the row")
+    };
+    assert_eq!(
+        projected(499),
+        (500, None),
+        "a read within 499 projects no byte of the payload"
+    );
+    assert_eq!(
+        projected(500),
+        (500, Some(short.to_vec())),
+        "a read within 500 projects the payload"
+    );
+    drop(state);
+    drop(store);
+    dir.finish();
 }
 
 const TEXT_LIMIT: Option<(rusqlite::limits::Limit, i32)> =
@@ -2864,6 +2942,38 @@ fn a_file_past_the_page_limb_is_refused_at_admission() {
     let (dir, root) = padded("past-the-page-limb", home, 512, len);
     assert!(len <= SMALL.longest, "the byte limb admits the file");
     refused_at_admission(&root, home, len);
+    dir.finish();
+}
+
+#[test]
+fn the_name_of_a_compartments_file_is_taken_and_an_engine_files_name_beside_it_is_not() {
+    let dir = fresh("the_name_of_a_compartments_file");
+    let root = dir.join("root");
+    made_store(&dir, &root, &[]);
+    let store = created(&dir, &root, Durability::Full);
+    for draw in [0, 9, u128::MAX] {
+        let path = store.path(compartment(draw));
+        let name = path.file_name().expect("a file name");
+        assert!(crate::is_compartment_file(name), "{}", path.display());
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut engine = name.to_os_string();
+            engine.push(suffix);
+            assert!(!crate::is_compartment_file(&engine), "{engine:?}");
+        }
+    }
+    let digits = "0123456789abcdef".repeat(2);
+    let refused = [
+        format!("{}.db", &digits[1..]),
+        format!("{digits}0.db"),
+        format!("A{}.db", &digits[1..]),
+        format!("g{}.db", &digits[1..]),
+        ".new-1-0.db".to_owned(),
+        ".db".to_owned(),
+    ];
+    for name in refused {
+        assert!(!crate::is_compartment_file(name.as_ref()), "{name}");
+    }
+    drop(store);
     dir.finish();
 }
 

@@ -241,6 +241,11 @@ pub fn conformance(
         "one key delivered twice holds one write and one receipt"
     );
     assert_eq!(
+        lookup(&first),
+        Some(receipt.clone()),
+        "lookup finds the one write"
+    );
+    assert_eq!(
         held(&first),
         [wording],
         "a second delivery keeps the first write"

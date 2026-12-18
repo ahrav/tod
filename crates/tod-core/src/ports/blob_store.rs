@@ -7,6 +7,9 @@ use crate::port_error::PortError;
 use crate::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
 /// Each compartment exposes only the blobs stored in it.
+///
+/// The default `get_within` loads the full payload even when it returns `BoundedBlob::Longer`.
+/// Adapters that store payloads must override it and check the stored length before copying bytes.
 pub trait BlobStore: Send + Sync {
     /// `put` stores `bytes` in `compartment` and returns [`ContentHash::of`] the bytes. A second put of the same
     /// bytes in the same compartment returns the same hash and keeps one blob.
@@ -36,6 +39,30 @@ pub trait BlobStore: Send + Sync {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError>;
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        Ok(match self.get(compartment, hash)? {
+            None => BoundedBlob::Absent,
+            Some(bytes) if bytes.len() as u64 > bound => BoundedBlob::Longer(bytes.len() as u64),
+            Some(bytes) => BoundedBlob::Within(bytes),
+        })
+    }
+}
+
+/// Callers can sum exact payload sizes using `bytes.len()` for `Within(bytes)` and the stored length for `Longer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundedBlob {
+    /// The `(compartment, hash)` key is missing.
+    Absent,
+    /// The blob's bytes, at most the bound.
+    Within(Vec<u8>),
+    /// The blob is longer than the bound; the value is its length in bytes.
+    Longer(u64),
 }
 
 type Blobs = BTreeMap<(CompartmentId, ContentHash), Vec<u8>>;
@@ -71,6 +98,19 @@ impl BlobStore for InMemoryBlobStore {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         Ok(self.lock().get(&(compartment, *hash)).cloned())
+    }
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        Ok(match self.lock().get(&(compartment, *hash)) {
+            None => BoundedBlob::Absent,
+            Some(bytes) if bytes.len() as u64 > bound => BoundedBlob::Longer(bytes.len() as u64),
+            Some(bytes) => BoundedBlob::Within(bytes.clone()),
+        })
     }
 }
 
@@ -130,6 +170,47 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         "a second blob leaves the first"
     );
 
+    let within = |compartment: CompartmentId, hash: &ContentHash, bound: u64| {
+        store
+            .get_within(compartment, hash, bound)
+            .expect("get_within answers")
+    };
+    let len = bytes.len() as u64;
+    for bound in [len, len + 1, u64::MAX] {
+        assert_eq!(
+            within(home, &hash, bound),
+            BoundedBlob::Within(bytes.clone()),
+            "a read within the blob's length or more answers its bytes"
+        );
+    }
+    for bound in [len - 1, 0] {
+        assert_eq!(
+            within(home, &hash, bound),
+            BoundedBlob::Longer(len),
+            "a read within less than the blob's length answers that length"
+        );
+    }
+    assert_eq!(
+        within(home, &empty, 0),
+        BoundedBlob::Within(Vec::new()),
+        "the empty blob read within 0 answers no bytes"
+    );
+    let missing = ContentHash::of(format!("conformance blob {run:x} never put").as_bytes());
+    for bound in [0, len, u64::MAX] {
+        for (compartment, key) in [(home, &missing), (other, &hash)] {
+            assert_eq!(
+                within(compartment, key, bound),
+                BoundedBlob::Absent,
+                "a read within a bound of a missing key or of a hash of the other compartment is absent"
+            );
+        }
+    }
+    assert_eq!(
+        get(home, &hash),
+        Some(bytes.clone()),
+        "get answers the bytes after reads within a bound"
+    );
+
     let own = format!("conformance blob {run:x} of the other compartment").into_bytes();
     let own_hash = ContentHash::of(&own);
     assert_eq!(
@@ -141,6 +222,25 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         get(home, &own_hash),
         None,
         "a blob of the other compartment is absent from the first"
+    );
+    let own_len = own.len() as u64;
+    for (compartment, key, key_len) in [
+        (home, &own_hash, own_len),
+        (other, &hash, len),
+        (other, &empty, 0),
+    ] {
+        for bound in [0, key_len, u64::MAX] {
+            assert_eq!(
+                within(compartment, key, bound),
+                BoundedBlob::Absent,
+                "a read within a bound of a hash that only the other compartment holds is absent"
+            );
+        }
+    }
+    assert_eq!(
+        get(other, &hash),
+        None,
+        "the other compartment still lacks the first blob"
     );
     assert_eq!(
         store.put(other, &bytes),
@@ -295,6 +395,68 @@ pub fn conformance(store: &dyn BlobStore, run: u64) {
         get(other, &new_hash),
         Some(new),
         "a blob outside a batch of one empty payload keeps its bytes"
+    );
+
+    let long: Vec<u8> = bytes.iter().copied().cycle().take(65_537).collect();
+    let long_hash = ContentHash::of(&long);
+    for put in 1..=3 {
+        assert_eq!(
+            store.put(home, &long),
+            Ok(long_hash),
+            "a long blob gives the hash of all its bytes on put {put} of three in a row"
+        );
+        assert_eq!(
+            get(home, &long_hash).map(|read| (read.len(), read == long)),
+            Some((long.len(), true)),
+            "a long blob reads back whole after put {put} of three in a row"
+        );
+    }
+    assert_eq!(
+        store.put(home, b""),
+        Ok(empty),
+        "a second put of empty bytes gives their hash"
+    );
+    let many: Vec<Vec<u8>> = (0..96)
+        .map(|number| format!("conformance blob {run:x} number {number}").into_bytes())
+        .collect();
+    for (number, blob) in many.iter().enumerate() {
+        assert_eq!(
+            store.put(home, blob),
+            Ok(ContentHash::of(blob)),
+            "blob number {number} of many in one compartment gives the hash of its bytes"
+        );
+    }
+    for (number, blob) in many.into_iter().enumerate() {
+        assert_eq!(
+            get(home, &ContentHash::of(&blob)),
+            Some(blob),
+            "blob number {number} of many in one compartment reads back"
+        );
+    }
+    for (key, blob) in [(&hash, &bytes), (&long_hash, &long)] {
+        assert_eq!(
+            get(home, key).map(|read| (read.len(), read == *blob)),
+            Some((blob.len(), true)),
+            "an earlier blob reads back whole behind the numbered blobs"
+        );
+    }
+    assert_eq!(get(home, &empty), Some(Vec::new()), "the empty blob stays");
+    let home_bits = u128::from_be_bytes(home.scope().to_bytes());
+    let later = CompartmentId::of(
+        ScopeId::mint(Timestamp::from_millis(1), home_bits)
+            .expect("time 1 lies inside the id range"),
+    );
+    for key in [&hash, &empty] {
+        assert_eq!(
+            get(later, key),
+            None,
+            "a compartment that differs from another in its time bits alone holds none of its blobs"
+        );
+    }
+    assert_eq!(
+        get(later, &long_hash).map(|read| read.len()),
+        None,
+        "a compartment that differs from another in its time bits alone holds none of its blobs"
     );
 }
 

@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
@@ -182,6 +183,21 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         woke
     });
     (reset, guarded)
+}
+
+pub fn fns() -> HostFns {
+    HostFns {
+        file_system: |_| Some(XFS.to_owned()),
+        umask: || Some(0o022),
+        sync: fs::File::sync_all,
+    }
+}
+
+pub fn private_dirs(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut made = fs::DirBuilder::new();
+    made.recursive(true).mode(0o700);
+    made.create(dir).expect("the directories are made");
 }
 
 pub fn done_at_first_wait() -> Wait {
@@ -421,7 +437,14 @@ pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
 pub fn wired_with(root: &Path, clock: &StoreClock, keys: &Keys) -> Wired {
     let args = tod::serve::args::parse(line()).expect("the deployment's line");
     let stand_in = StandIn::serving(keys);
-    let wired = wire::wire(&args, root, &clock.host(), &no_stops(), reads(&stand_in));
+    let wired = wire::wire(
+        &args,
+        root,
+        &clock.host(),
+        &no_stops(),
+        reads(&stand_in),
+        fns(),
+    );
     wired.expect("the root wires")
 }
 
@@ -579,6 +602,8 @@ pub struct Stopped {
 
 /// `Child` guards one child process of a case. `attach` gives each pipe it reads a bound in bytes, and `within`
 /// sets the child's deadline after `spawn` returns. When the guard stops the child, it waits for the exit status.
+/// A child started by `grouped` leads a process group. On stop, the guard signals that group if `try_wait`
+/// returns `Ok(None)`.
 pub struct Child {
     process: std::process::Child,
     role: String,
@@ -586,11 +611,31 @@ pub struct Child {
     sender: Sender<Piped>,
     events: Receiver<Piped>,
     pipes: [Pipe; 2],
+    grouped: bool,
 }
 
 impl Child {
     pub fn start(command: Command, role: &str) -> Self {
         Self::within(command, role, DEADLINE)
+    }
+
+    /// `grouped` starts the child as the leader of a new process group, so the processes that the child starts
+    /// inherit that group by default. `halt` sends SIGKILL to the group if `try_wait` returns `Ok(None)`.
+    pub fn grouped(mut command: Command, role: &str) -> Self {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = Self::start(command, role);
+        child.grouped = true;
+        child
+    }
+
+    /// For a child started by `grouped`, the PID is also the process group ID. The system reserves the PID until a
+    /// wait reaps the child, so after `try_wait` returns `Ok(None)`, `halt` targets the original process group.
+    fn halt(&mut self) {
+        if self.grouped && matches!(self.process.try_wait(), Ok(None)) {
+            let group = i32::try_from(self.process.id()).expect("a process id");
+            let _ = kill(-group, SIGKILL);
+        }
+        let _ = self.process.kill();
     }
 
     pub fn within(mut command: Command, role: &str, deadline: Duration) -> Self {
@@ -604,6 +649,7 @@ impl Child {
             sender,
             events,
             pipes: Default::default(),
+            grouped: false,
         };
         if let Some(out) = out {
             child.attach(OUT, out, CAPTURE);
@@ -644,7 +690,7 @@ impl Child {
     }
 
     fn stop(&mut self, why: &str) -> Stopped {
-        let _ = self.process.kill();
+        self.halt();
         let status = self.process.wait().expect("the child is reaped");
         let why = format!("the child of the role {} {why}", self.role);
         Stopped { why, status }
@@ -804,7 +850,7 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        let _ = self.process.kill();
+        self.halt();
         let _ = self.process.wait();
     }
 }
@@ -831,11 +877,12 @@ pub fn fill_standard_output() -> usize {
 }
 
 pub const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 
 unsafe extern "C" {
-    /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
-    /// value, reads no memory of the caller and reports a refusal through its return value. `pid_t` and `int`
-    /// must be ABI-compatible with `i32`.
+    /// For `pid > 0`, POSIX `kill` targets one process, and for `pid < -1` each process of the group `-pid`. The
+    /// declaration is `safe`: the call takes two integers by value, reads no memory of the caller and reports a
+    /// refusal through its return value. `pid_t` and `int` must be ABI-compatible with `i32`.
     safe fn kill(pid: i32, signal: i32) -> i32;
 }
 
@@ -857,6 +904,35 @@ pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
             found.push(path);
         }
     }
+}
+
+/// `listening` returns the local address when `/proc/self/net/tcp` lists the socket inode of the descriptor
+/// target `target` in the state LISTEN.
+#[cfg(target_os = "linux")]
+pub fn listening(target: &Path) -> Option<std::net::SocketAddrV4> {
+    let inode = target
+        .to_str()
+        .and_then(|target| target.strip_prefix("socket:["));
+    let inode = inode.and_then(|inode| inode.strip_suffix(']'))?;
+    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(3) != Some(&"0A") || fields.get(9) != Some(&inode) {
+            return None;
+        }
+        let (host, port) = fields.get(1)?.split_once(':')?;
+        let host = u32::from_str_radix(host, 16).expect("the table's address");
+        let port = u16::from_str_radix(port, 16).expect("the table's port");
+        Some(std::net::SocketAddrV4::new(host.to_ne_bytes().into(), port))
+    })
+}
+
+/// Descriptors that share a listening socket contribute one copy of its address each.
+#[cfg(target_os = "linux")]
+pub fn listeners() -> Vec<std::net::SocketAddrV4> {
+    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let targets = table.filter_map(|entry| fs::read_link(entry.expect("an entry").path()).ok());
+    targets.filter_map(|target| listening(&target)).collect()
 }
 
 pub fn registered(records: &dyn RecordStore) -> tod_core::records::ScopeId {
@@ -963,6 +1039,26 @@ pub fn front(name: &str) -> (String, String) {
 /// waits in its open, that open returns too.
 const NONBLOCK: i32 = 0o4000;
 
+/// `PIN` encodes Linux `O_PATH | O_NOFOLLOW` on aarch64, arm, x86_64, x86, and riscv64.
+const PIN: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    0o10000000 | 0o100000
+} else {
+    0o10000000 | 0o400000
+};
+
+/// `pinned` checks the FIFO type and `(device, inode)` pair `made` on the same descriptor it returns.
+fn pinned(pipe: &Path, made: (u64, u64)) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    let mut open = fs::OpenOptions::new();
+    let pin = open.read(true).custom_flags(PIN).open(pipe)?;
+    let held = pin.metadata()?;
+    if held.file_type().is_fifo() && (held.dev(), held.ino()) == made {
+        Ok(pin)
+    } else {
+        Err(ErrorKind::InvalidInput.into())
+    }
+}
+
 pub const KEY: &str = "tod-tls-key";
 pub const CHAIN: &str = "tod-tls-cert";
 pub const ANCHOR: &str = "tod-front-cert";
@@ -988,10 +1084,44 @@ pub fn answer(kind: &str, value: &str) -> String {
 }
 
 pub struct StandIn {
-    case: Option<Case>,
+    case: Case,
     program: PathBuf,
+    pipes: Vec<(String, (u64, u64))>,
     writers: Vec<std::process::Child>,
     feeders: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// `Hold` lets the caller control the write end of a stand-in's pipe and read the PID of the last stand-in
+/// started for that reference.
+#[derive(Clone)]
+pub struct Hold {
+    pipe: PathBuf,
+    made: (u64, u64),
+    pid: PathBuf,
+}
+
+impl Hold {
+    /// `reached` returns the pipe's write end once a stand-in has opened the pipe to read it. Keeping the
+    /// returned file open delays EOF. `reached` panics if the wait for the open result exceeds `DEADLINE`.
+    pub fn reached(&self) -> fs::File {
+        let (pipe, made) = (self.pipe.clone(), self.made);
+        let (sender, opened) = mpsc::channel();
+        std::thread::spawn(move || {
+            let end = pinned(&pipe, made).and_then(|pin| {
+                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
+                fs::OpenOptions::new().write(true).open(name)
+            });
+            let _ = sender.send(end);
+        });
+        let end = opened.recv_timeout(DEADLINE);
+        let end = end.expect("a stand-in opens the held pipe inside the hang guard");
+        end.expect("the pipe's name holds the pipe that the stand-in made")
+    }
+
+    pub fn pid(&self) -> u32 {
+        let text = fs::read_to_string(&self.pid).expect("the stand-in's process id");
+        text.trim().parse().expect("a process id")
+    }
 }
 
 impl StandIn {
@@ -1003,11 +1133,10 @@ impl StandIn {
             !text.contains(['"', '$', '`', '\\']),
             "the scratch path quotes plainly: {text}"
         );
-        fs::create_dir(dir.join("pipes")).expect("the pipes' directory");
         let program = dir.join("client");
         let report = "{ printf '%s\\n' \"$HOME\"; pwd -P; /usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2; printf '%s\\n' \"$@\"; }";
         let script = format!(
-            "#!/bin/sh\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipes/$name\"\n"
+            "#!/bin/sh\numask 077\nfor name; do :; done\nprintf '%s\\n' \"$name\" >> \"{text}/order\"\nprintf '%s\\n' \"$$\" > \"{text}/pid-$name\"\n{report} > \"{text}/report-$name\"\nexec /bin/cat \"{text}/pipe-$name\"\n"
         );
         fs::write(&program, script).expect("the stand-in program");
         fs::set_permissions(
@@ -1016,8 +1145,9 @@ impl StandIn {
         )
         .expect("the stand-in runs");
         Self {
-            case: Some(case),
+            case,
             program,
+            pipes: Vec::new(),
             writers: Vec::new(),
             feeders: Vec::new(),
         }
@@ -1033,19 +1163,25 @@ impl StandIn {
         &self.program
     }
 
+    pub fn root(&self) -> &Path {
+        self.case.root()
+    }
+
+    pub fn writers(&self) -> Vec<u32> {
+        self.writers.iter().map(std::process::Child::id).collect()
+    }
+
     /// `report` reads the last start of the stand-in for `reference`: its home, its working directory, the targets
     /// of its standard input and standard error, and its arguments, one a line.
     pub fn report(&self, reference: &str) -> Vec<String> {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        let report = fs::read_to_string(case.root().join(format!("report-{reference}")));
+        let report = fs::read_to_string(self.root().join(format!("report-{reference}")));
         let report = report.expect("the stand-in's report");
         report.lines().map(str::to_owned).collect()
     }
 
     /// `order` returns the references the stand-in was started for, in the order of its starts.
     pub fn order(&self) -> Vec<String> {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        match fs::read_to_string(case.root().join("order")) {
+        match fs::read_to_string(self.root().join("order")) {
             Ok(order) => order.lines().map(str::to_owned).collect(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => panic!("the stand-in's order: {error}"),
@@ -1053,8 +1189,7 @@ impl StandIn {
     }
 
     pub fn pipe(&self, reference: &str) -> PathBuf {
-        let case = self.case.as_ref().expect("the stand-in's directory");
-        case.root().join("pipes").join(reference)
+        self.root().join(format!("pipe-{reference}"))
     }
 
     pub fn serve(&mut self, keys: &Keys) {
@@ -1063,41 +1198,56 @@ impl StandIn {
         self.answer(ANCHOR, &answer("String", &keys.front_pem));
     }
 
-    pub fn hold(&mut self, reference: &str) {
-        let made = Command::new("mkfifo").arg(self.pipe(reference)).status();
+    fn made(&mut self, reference: &str) -> (u64, u64) {
+        if let Some((_, made)) = self.pipes.iter().find(|(held, _)| held == reference) {
+            return *made;
+        }
+        assert!(
+            !reference.contains('/'),
+            "{reference} names one entry of the stand-in's directory"
+        );
+        let pipe = self.pipe(reference);
+        let made = Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&pipe)
+            .status();
         assert!(made.expect("mkfifo runs").success(), "a named pipe");
+        let held = fs::symlink_metadata(&pipe).expect("the pipe reads");
+        let made = (held.dev(), held.ino());
+        self.pipes.push((reference.to_owned(), made));
+        made
+    }
+
+    pub fn hold(&mut self, reference: &str) -> Hold {
+        Hold {
+            made: self.made(reference),
+            pipe: self.pipe(reference),
+            pid: self.root().join(format!("pid-{reference}")),
+        }
     }
 
     /// The writer child waits for a reader to open the FIFO for `reference` before writing `text`.
     pub fn answer(&mut self, reference: &str, text: &str) {
-        let pipe = self.pipe(reference);
-        match fs::symlink_metadata(&pipe) {
-            Ok(held) => {
-                let kind = held.file_type();
-                assert!(
-                    std::os::unix::fs::FileTypeExt::is_fifo(&kind),
-                    "the pipe's name holds a pipe"
-                );
-            }
-            Err(_) => {
-                let made = Command::new("mkfifo").arg(&pipe).status();
-                assert!(made.expect("mkfifo runs").success(), "a named pipe");
-            }
-        }
+        let written = self.write(reference, text);
+        written.expect("the pipe's name holds the pipe that the stand-in made");
+    }
+
+    pub fn write(&mut self, reference: &str, text: &str) -> std::io::Result<()> {
+        let made = self.made(reference);
+        let pin = pinned(&self.pipe(reference), made)?;
         let mut writer = Command::new("/bin/sh")
-            .args(["-c", "exec /bin/cat > \"$0\""])
-            .arg(&pipe)
+            .args(["-c", "exec /bin/cat > /proc/self/fd/1"])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(pin)
             .stderr(Stdio::null())
-            .spawn()
-            .expect("the pipe's writer starts");
+            .spawn()?;
         let mut input = writer.stdin.take().expect("the writer's input");
         let text = text.as_bytes().to_vec();
         self.writers.push(writer);
         self.feeders.push(std::thread::spawn(move || {
             let _ = input.write_all(&text);
         }));
+        Ok(())
     }
 }
 
@@ -1110,24 +1260,40 @@ impl Drop for StandIn {
         for feeder in self.feeders.drain(..) {
             let _ = feeder.join();
         }
-        let pipes = self.case.as_ref().map(|case| case.root().join("pipes"));
-        for pipe in pipes
-            .and_then(|pipes| fs::read_dir(pipes).ok())
-            .into_iter()
-            .flatten()
-        {
-            let Ok(pipe) = pipe else { continue };
-            let held = pipe.file_type();
-            if !held.is_ok_and(|kind| std::os::unix::fs::FileTypeExt::is_fifo(&kind)) {
-                continue;
+        for (reference, made) in &self.pipes {
+            if let Ok(pin) = pinned(&self.pipe(reference), *made) {
+                let name = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&pin));
+                let mut release = fs::OpenOptions::new();
+                std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
+                drop(release.open(name));
             }
-            let mut release = fs::OpenOptions::new();
-            std::os::unix::fs::OpenOptionsExt::custom_flags(release.write(true), NONBLOCK);
-            drop(release.open(pipe.path()));
         }
-        if let Some(case) = self.case.take() {
-            case.finish();
+        let root = self.case.root();
+        let held = fs::symlink_metadata(root);
+        let made = |held: fs::Metadata| held.is_dir() && (held.dev(), held.ino()) == self.case.made;
+        if !held.is_ok_and(made) {
+            assert!(
+                std::thread::panicking(),
+                "{} is another directory than the one the stand-in made",
+                root.display()
+            );
+            return;
         }
+        let order = fs::read_to_string(root.join("order")).unwrap_or_default();
+        let started = order.lines().filter(|reference| !reference.contains('/'));
+        let marks = started
+            .flat_map(|reference| [format!("report-{reference}"), format!("pid-{reference}")]);
+        let pipes = self.pipes.iter();
+        let pipes = pipes.map(|(reference, _)| format!("pipe-{reference}"));
+        let own = ["client".to_owned(), "order".to_owned()].into_iter();
+        for name in own.chain(marks).chain(pipes) {
+            let _ = fs::remove_file(root.join(name));
+        }
+        let removed = fs::remove_dir(root);
+        assert!(
+            removed.is_ok() || std::thread::panicking(),
+            "the stand-in's directory holds its own entries alone: {removed:?}"
+        );
     }
 }
 
@@ -1138,6 +1304,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
         wait,
         wake: Arc::new(|| {}),
         stops,
+        fns: fns(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: guarded_read(),
     }
@@ -1145,7 +1312,15 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
 
 /// `guarded_read` waits for a read's end up to `DEADLINE`, the cases' hang guard, whatever deadline it is given.
 pub fn guarded_read() -> tod_reference_reader::Wait {
-    Box::new(|ended: &Ended, _| ended.within(DEADLINE))
+    Box::new(|ended: &Ended, _| read_within(ended, DEADLINE))
+}
+
+pub fn read_within(ended: &Ended, guard: Duration) -> bool {
+    assert!(
+        ended.within(guard),
+        "the reference read exceeded the hang guard"
+    );
+    true
 }
 
 pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {

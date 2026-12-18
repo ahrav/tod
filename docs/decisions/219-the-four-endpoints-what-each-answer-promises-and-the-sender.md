@@ -103,3 +103,8 @@ Each quoted text keeps its bytes where it stands.
   The one handler that the entry gives the listener answers every admitted request with status 503 and 0 bytes,
   one of the host's five answers, and PR5 puts the four handlers in its place." The four handlers stand in its
   place from this change; `Content-Length: 0` on a post reads 400 at the handler, as an empty body.
+- `218-the-listener-s-seam-gains-the-trust-anchor-and-the-principal.md`: "The entry's one handler reads the
+  admitted request's declared body to a sink, through the reader it is given and so inside the declared length
+  and the body's deadline, and then answers 503 with 0 bytes." From this change the intake and the operator read
+  the declared body to its length before they answer, and the two reads have no body; the rest of that paragraph
+  holds for the four handlers.

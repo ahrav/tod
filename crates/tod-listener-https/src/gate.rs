@@ -1,14 +1,19 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use rustls::{CertificateError, Error, RootCertStore};
 
 use crate::http::Head;
 use crate::server::ListenerError;
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// The TLS library reports `CaUsedAsEndEntity` as the text of a `CertificateError::Other` when a CA certificate
+/// serves as a leaf.
+const AUTHORITY: &str = "CaUsedAsEndEntity";
+const EMPTY_EKU: &str = "EmptyEkuExtension";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -238,7 +243,7 @@ impl Gate {
     /// `anchored` returns [`ListenerError::Anchor`] if PEM parsing fails, the bundle contains no certificates,
     /// or the TLS library refuses a certificate of the bundle as a trust anchor.
     pub fn anchored(bundle: &str) -> Result<Self, ListenerError> {
-        if bundle.len() > ANCHOR_BYTES {
+        if bundle.len() > ANCHOR_BYTES || nested(bundle) {
             return Err(ListenerError::Anchor);
         }
         let anchor =
@@ -270,6 +275,26 @@ impl Gate {
 
     pub(crate) fn roots(&self) -> Arc<RootCertStore> {
         Arc::clone(&self.roots)
+    }
+
+    /// `presentable` treats each pinned certificate as a candidate client leaf unless `verify` reports a CA used
+    /// as a leaf, an invalid purpose, or a validity-period error.
+    pub(crate) fn presentable<V>(
+        &self,
+        verify: impl Fn(&CertificateDer<'static>) -> Result<V, Error>,
+    ) -> bool {
+        use CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
+        use CertificateError::{InvalidPurpose, InvalidPurposeContext, Other};
+        let leaf = |pinned| match verify(pinned) {
+            Err(Error::InvalidCertificate(Expired | ExpiredContext { .. })) => false,
+            Err(Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })) => false,
+            Err(Error::InvalidCertificate(InvalidPurpose | InvalidPurposeContext { .. })) => false,
+            Err(Error::InvalidCertificate(Other(other))) => {
+                !matches!(other.to_string().as_str(), AUTHORITY | EMPTY_EKU)
+            }
+            _ => true,
+        };
+        self.anchor.iter().any(leaf)
     }
 
     /// `connection` returns [`Connection::Verified`] when the verified chain begins with a certificate whose
@@ -317,6 +342,26 @@ impl Gate {
             principal,
         })
     }
+}
+
+/// `nested` returns `true` for a PEM text in which a `-----BEGIN ` line stands inside an open block. Lines end
+/// at `\n` and at `\r`. A `-----BEGIN ` line opens a block under its label, the text up to the first `-` of the
+/// line's closing run of `-` and spaces. A line that starts with `-----END `, that label and `-----` closes the
+/// block.
+pub(crate) fn nested(text: &str) -> bool {
+    let mut open = None;
+    for line in text.split(['\n', '\r']) {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if open.is_some() {
+                return true;
+            }
+            let body = rest.trim_end_matches(['-', ' ']).len();
+            open = Some(&rest[..body + rest[body..].find('-').unwrap_or(0)]);
+        } else if open.is_some_and(|label| line.starts_with(&format!("-----END {label}-----"))) {
+            open = None;
+        }
+    }
+    false
 }
 
 fn principal(head: &Head) -> Option<String> {

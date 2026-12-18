@@ -3,7 +3,7 @@ name = "tod-reference-reader"
 version = "0.1.0"
 edition.workspace = true
 publish = false
-description = "Tod's reader of referenced values: it starts the platform's command-line client as a child with a fixed environment, reads at most 16 KiB of its answer through a pipe into a buffer zeroed on release, and returns the value that the answer names."
+description = "Reads referenced values from the platform client, accepts answers up to 16 KiB, and zeroes the pipe buffer on release."
 
 [package.metadata.tod]
 layer = "adapter"

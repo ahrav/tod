@@ -49,9 +49,10 @@ impl fmt::Display for ErrorClass {
 pub enum OpenError {
     /// `create` received an existing path.
     PathExists,
-    /// `open` found an absent, symbolic-link or non-directory store path, an absent or irregular `store.db`,
-    /// or an engine file that is irregular or has more than one hard link. `from_connection` found an irregular
-    /// entry at the connection's main file path. `gate` or `empty_log` found a `-wal` entry that `regular`
+    /// `open` found an absent, symbolic-link or non-directory store path, an absent or irregular `store.db`, a
+    /// `store.db` with more than one hard link, or an engine file that is irregular or has more than one hard link.
+    /// `from_connection` found an irregular entry or a file with more than one hard link at the connection's main
+    /// file path. `gate` or `empty_log` found a `-wal` entry that `regular`
     /// refuses, or one that `shared` reports as having a second link or the device and inode of the store file or
     /// the index.
     NotRegularFile,
@@ -143,9 +144,9 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PathExists => f.write_str("the store path already exists"),
-            Self::NotRegularFile => {
-                f.write_str("no regular store, or an engine file is irregular or hard-linked")
-            }
+            Self::NotRegularFile => f.write_str(
+                "no regular store, or the store file or an engine file is irregular or hard-linked",
+            ),
             Self::ModeBits => f.write_str(
                 "the store directory, the store file or an engine file has a group or other mode bit",
             ),

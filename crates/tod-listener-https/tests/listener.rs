@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
@@ -15,9 +15,9 @@ use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned, SupportedProtocolVersion,
 };
 use tod_listener_https::{
-    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, Closed, Code, Gate, HEAD, Handler, HeadError,
-    Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER, Refusals, Refused,
-    Serving, Transport, WORKERS, WorkerClock,
+    ANCHOR_BYTES, ANSWER, Action, Answer, BODY, CHAIN_BYTES, Closed, Code, Gate, HEAD, Handler,
+    HeadError, Listener, ListenerError, Outcome, PAUSE, PRINCIPAL_BYTES, PRINCIPAL_HEADER,
+    Refusals, Refused, Serving, Transport, WORKERS, WorkerClock,
 };
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -132,7 +132,7 @@ fn handshaken(
     let name = ServerName::try_from("localhost").expect("a name");
     let tls = ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = TcpStream::connect(at).expect("a connection");
-    let guard = Some(Duration::from_secs(60));
+    let guard = Some(FIXTURE_GUARD);
     socket
         .set_read_timeout(guard)
         .expect("the probe's hang guard");
@@ -174,8 +174,8 @@ fn exchange(at: SocketAddr, config: &Arc<ClientConfig>, request: &[u8]) -> Vec<u
 /// `Script` models the listener's TLS peer in memory. Each successful `Duplex::read` returns at most
 /// `per_read` bytes of client TLS output and advances the clock by `step`. `Duplex::read` counts a read as
 /// late when the handshake is complete and the client has no buffered or pending TLS output. The first late
-/// read queues `on_late`. `late_out` holds the client's whole TLS output written in late reads, before
-/// `per_read` splits its delivery.
+/// read queues `on_late` and, where `closes` is set, the client's close alert behind it. `late_out` holds the
+/// client's whole TLS output written in late reads, before `per_read` splits its delivery.
 struct Script {
     client: ClientConnection,
     out: Vec<u8>,
@@ -186,6 +186,7 @@ struct Script {
     given: usize,
     late: usize,
     on_late: Vec<u8>,
+    closes: bool,
     received: Vec<u8>,
     limits: Vec<(Duration, Duration)>,
     silent: Option<usize>,
@@ -228,6 +229,7 @@ impl Duplex {
             given: 0,
             late: 0,
             on_late: Vec::new(),
+            closes: false,
             received: Vec::new(),
             limits: Vec::new(),
             silent: None,
@@ -279,6 +281,9 @@ impl Read for Duplex {
                 script.late += 1;
                 let late = std::mem::take(&mut script.on_late);
                 script.client.writer().write_all(&late)?;
+                if std::mem::take(&mut script.closes) {
+                    script.client.send_close_notify();
+                }
                 while script.client.wants_write() {
                     script.client.write_tls(&mut script.out)?;
                 }
@@ -539,23 +544,41 @@ mod ls_7_closed_outcome_set {
         let keys = keys();
         let serving = serve(&keys);
         let mut plain = TcpStream::connect(serving.address).expect("a connection");
-        let _ = plain.write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let guard = Some(FIXTURE_GUARD);
+        plain
+            .set_read_timeout(guard)
+            .expect("the probe's hang guard");
+        plain
+            .set_write_timeout(guard)
+            .expect("the probe's hang guard");
+        plain
+            .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("the plaintext reaches the listener's socket");
         let mut answer = Vec::new();
-        let _ = plain.read_to_end(&mut answer);
-        let http = |bytes: &[u8]| bytes.windows(5).any(|window| window == b"HTTP/");
-        assert!(!http(&answer), "{answer:?}");
-        assert!(!answer.starts_with(b"HTTP"), "{answer:?}");
+        plain
+            .read_to_end(&mut answer)
+            .expect("the listener closes the socket inside the guard");
         assert!(!unframed(&answer), "{answer:?}");
+        assert!(alerts(&answer), "{answer:?}");
         let config = client(&keys, &TLS13);
+        let gate = Gate::unwired();
+        let refusals = gate.refusals();
+        let unwired = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
         for request in [
             &b"GET /v1/health HTTP/9.9\r\n\r\n"[..],
             b"GET /v1/health HTTP/1.1\r\nX Y: z\r\n\r\n",
         ] {
-            let answer = exchange(serving.address, &config, request);
-            assert_eq!(answer, b"", "{:?}", String::from_utf8_lossy(request));
+            let shown = String::from_utf8_lossy(request);
+            let duplex = Duplex::new(&config, request, usize::MAX, Duration::ZERO);
+            let malformed = Outcome::Closed(Closed::Head(HeadError::Malformed));
+            assert_eq!(duplex.served(&unwired), malformed, "{shown:?}");
+            let script = duplex.script();
+            assert_eq!(script.received, b"", "{shown:?}");
+            assert!(!unframed(&script.wire), "{shown:?}");
         }
         assert_eq!(serving.calls.load(Ordering::SeqCst), 0);
         assert_eq!(serving.refusals.read().direct, 0);
+        assert_eq!(refusals.read().direct, 0);
     }
 }
 
@@ -833,6 +856,16 @@ mod ls_3_bounds_through_the_listener {
     }
 
     #[test]
+    fn an_oversized_buffered_head_leaves_every_plaintext_byte_past_the_limit() {
+        let mut input = sized(16_385);
+        input.extend_from_slice(b"buffered suffix");
+        let mut remaining = input.as_slice();
+        let result = tod_listener_https::read_head(&mut remaining);
+        assert_eq!(result.err(), Some(HeadError::Long));
+        assert_eq!(remaining, b"\nbuffered suffix");
+    }
+
+    #[test]
     fn a_head_one_byte_past_the_bound_leaves_its_last_record_unread_in_the_transport() {
         let keys = keys();
         for version in VERSIONS {
@@ -1107,6 +1140,12 @@ mod ep_14_no_request_text_and_no_key {
     pub(super) const UNDECODED: &str =
         "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n";
 
+    pub(super) fn restarted(pem: &str, end: &str) -> String {
+        let mut lines: Vec<&str> = pem.lines().collect();
+        lines.insert(2, lines[0]);
+        lines.join(end) + end
+    }
+
     fn refusals(keys: &Keys, other: &str, planted: &str) -> Vec<(String, String, ListenerError)> {
         let (key, chain) = (keys.key.clone(), keys.chain.clone());
         let end = "-----END CERTIFICATE-----\n";
@@ -1121,6 +1160,7 @@ mod ep_14_no_request_text_and_no_key {
         ];
         assert_eq!(block("body"), framed.concat());
         let decoded = base64(format!("{MARKER}\r\n").as_bytes());
+        let over = format!("{chain}{}", "\n".repeat(CHAIN_BYTES + 1 - chain.len()));
         vec![
             (other.to_owned(), chain.clone(), ListenerError::Key),
             (planted.to_owned(), chain.clone(), ListenerError::Key),
@@ -1141,6 +1181,8 @@ mod ep_14_no_request_text_and_no_key {
                 format!("{leaf}{end}{JUNK}{issuer}"),
                 ListenerError::Chain,
             ),
+            (key.clone(), restarted(&chain, "\r"), ListenerError::Chain),
+            (key.clone(), over, ListenerError::Chain),
             (key, format!("{chain}{JUNK}"), ListenerError::Chain),
         ]
     }
@@ -1154,6 +1196,12 @@ mod ep_14_no_request_text_and_no_key {
         let mut searched = needles(&keys.key);
         searched.extend(needles(&other));
         assert!(Listener::new(&keys.key, &keys.chain, Gate::unwired()).is_ok());
+        assert_eq!(CHAIN_BYTES, 16_384);
+        let at = "\n".repeat(CHAIN_BYTES - keys.chain.len()) + &keys.chain;
+        assert!(
+            Listener::new(&keys.key, &at, Gate::unwired()).is_ok(),
+            "the control: a chain at the bound"
+        );
         let rows = refusals(&keys, &other, &planted_key);
         let count = rows.len();
         for (key, chain, expected) in rows {
@@ -2350,7 +2398,18 @@ fn unframed(wire: &[u8]) -> bool {
         }
         rest = &after[length..];
     }
-    !rest.is_empty() || wire.windows(5).any(|window| window == b"HTTP/")
+    !rest.is_empty()
+}
+
+/// `alerts` holds for a `wire` of whole TLS alert records in the clear, two bytes of level and description each,
+/// and for an empty `wire`. The plaintext HTTP probe reaches the listener before TLS key exchange, so any TLS
+/// alert the listener sends is in the clear.
+fn alerts(wire: &[u8]) -> bool {
+    let mut rest = wire;
+    while let [21, 3, _, 0, 2, _, _, after @ ..] = rest {
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 #[test]
@@ -2359,16 +2418,38 @@ fn the_wire_check_reads_whole_tls_records_and_finds_each_byte_outside_one() {
     let data = [&[23, 3, 3, 0, 5][..], b"HTTP/"].concat();
     assert!(!unframed(b"") && !unframed(&alert));
     assert!(!unframed(&[alert, alert].concat()));
+    assert!(alerts(b"") && alerts(&alert));
+    assert!(alerts(&[alert, alert].concat()));
     for plain in [&b"HTTP"[..], b"H", b"HTTP/1.1 403 Forbidden\r\n\r\n"] {
         assert!(unframed(plain), "{plain:?}");
         assert!(unframed(&[&alert[..], plain].concat()), "{plain:?}");
         assert!(unframed(&[plain, &alert[..]].concat()), "{plain:?}");
+        assert!(!alerts(plain), "{plain:?}");
+        assert!(!alerts(&[&alert[..], plain].concat()), "{plain:?}");
+        assert!(!alerts(&[plain, &alert[..]].concat()), "{plain:?}");
     }
     assert!(unframed(&alert[..6]), "a record cut inside its body");
     assert!(unframed(&alert[..3]), "a record cut inside its header");
     assert!(unframed(&[24, 3, 3, 0, 0]), "a content type past 23");
     assert!(unframed(&[21, 2, 0, 0, 0]), "a major version other than 3");
-    assert!(unframed(&data), "a whole record that holds the marker");
+    assert!(!unframed(&data), "a framed payload can contain HTTP/");
+    assert!(!alerts(&alert[..6]), "an alert cut inside its body");
+    assert!(!alerts(&alert[..3]), "an alert cut inside its header");
+    assert!(
+        !alerts(&[21, 2, 3, 0, 2, 2, 50]),
+        "a major version other than 3"
+    );
+    assert!(!alerts(&data), "a whole record of application data");
+    assert!(
+        !alerts(&[&alert[..], &data].concat()),
+        "an alert, then data"
+    );
+    let long = [&[21, 3, 3, 0, 5][..], b"HTTP/"].concat();
+    assert!(!alerts(&long), "an alert record of another length than 2");
+    for kind in [20, 22] {
+        let other = [kind, 3, 3, 0, 2, 2, 50];
+        assert!(!unframed(&other) && !alerts(&other), "content type {kind}");
+    }
 }
 
 #[test]
@@ -2509,10 +2590,21 @@ fn front(name: &str) -> Front {
 }
 
 fn authority(count: usize) -> (String, Vec<Front>) {
+    let (root, leaves) = issuing(count);
+    (root.pem, leaves)
+}
+
+/// `issuing` returns an authority's self-signed certificate with its key, and `count` leaves that it signs.
+fn issuing(count: usize) -> (Front, Vec<Front>) {
     let key = KeyPair::generate().expect("a key");
     let mut params = named("case authority");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let pem = params.self_signed(&key).expect("the authority").pem();
+    let cert = params.self_signed(&key).expect("the authority");
+    let root = Front {
+        pem: cert.pem(),
+        der: cert.der().clone(),
+        key: key.serialize_der(),
+    };
     let issuer = Issuer::new(params, key);
     let leaf = |at: usize| {
         let key = KeyPair::generate().expect("a key");
@@ -2524,7 +2616,7 @@ fn authority(count: usize) -> (String, Vec<Front>) {
             key: key.serialize_der(),
         }
     };
-    (pem, (0..count).map(leaf).collect())
+    (root, (0..count).map(leaf).collect())
 }
 
 fn presenting(
@@ -2686,7 +2778,7 @@ fn taped(at: SocketAddr, config: &Arc<ClientConfig>) -> StreamOwned<ClientConnec
     let name = ServerName::try_from("localhost").expect("a name");
     let tls = ClientConnection::new(Arc::clone(config), name).expect("a client");
     let socket = TcpStream::connect(at).expect("a connection");
-    let guard = Some(Duration::from_secs(60));
+    let guard = Some(FIXTURE_GUARD);
     socket
         .set_read_timeout(guard)
         .expect("the probe's hang guard");
@@ -2992,6 +3084,60 @@ mod gt_6_verified_connection_only {
         assert_eq!(served.refusals.read(), none, "the gate counts no refusal");
     }
 
+    #[test]
+    fn the_authority_of_the_bundle_presented_as_a_leaf_reads_the_librarys_alert_and_no_admission() {
+        let keys = keys();
+        let (root, leaves) = issuing(1);
+        let bundle = format!("{}{}", root.pem, leaves[0].pem);
+        let served = serve_wired(&keys, &bundle);
+        for version in VERSIONS {
+            let leaf = presenting(&keys, version, &leaves[0]);
+            assert_eq!(
+                talk(served.address, &leaf, &probe()),
+                (answered(), Ok(())),
+                "{version:?}: the control: the bundle's leaf is admitted"
+            );
+            let config = presenting(&keys, version, &root);
+            let mut stream = taped(served.address, &config);
+            let (completed, error) = shaken(&mut stream);
+            assert_eq!(
+                completed,
+                version.version == TLS13.version,
+                "{version:?}: the alert ends the handshake over TLS 1.2 and the first read over TLS 1.3"
+            );
+            let refused = rustls::Error::AlertReceived(AlertDescription::CertificateUnknown);
+            assert_eq!(
+                alert(&error),
+                Some(&refused),
+                "{version:?}: the library refuses a pinned authority as a client's leaf: {error:?}"
+            );
+            assert!(
+                !unframed(&stream.sock.read),
+                "{version:?}: no HTTP byte on the wire"
+            );
+
+            let (listener, refusals) = wired(&keys, &bundle);
+            let duplex = Duplex::new(&config, &probe(), usize::MAX, Duration::ZERO);
+            let outcome = duplex.served(&listener);
+            assert_eq!(outcome, Outcome::Closed(Closed::Handshake), "{version:?}");
+            assert!(
+                duplex.script().received.is_empty(),
+                "{version:?}: no HTTP byte"
+            );
+            assert_eq!(refusals.read().direct + refusals.read().verified, 0);
+        }
+        assert_eq!(
+            seen(&served.log).len(),
+            2,
+            "the two admissions of the bundle's leaf, and none of its authority"
+        );
+        let none = Refused {
+            direct: 0,
+            verified: 0,
+        };
+        assert_eq!(served.refusals.read(), none, "the gate counts no refusal");
+    }
+
     fn probe() -> Vec<u8> {
         principal("GET", "/v1/health", "arn:case:role/front", b"")
     }
@@ -3000,10 +3146,14 @@ mod gt_6_verified_connection_only {
 mod gt_8_principal_on_verified_only {
     use super::*;
 
-    const ROWS: [(&str, &str); 6] = [
+    const ROWS: [(&str, &str); 7] = [
         ("absent", ""),
         ("empty", "x-tod-principal: \r\n"),
         ("one value", "x-tod-principal: arn:case:role/front\r\n"),
+        (
+            "identical duplicates",
+            "x-tod-principal: arn:case:role/front\r\nx-tod-principal: arn:case:role/front\r\n",
+        ),
         (
             "two values",
             "x-tod-principal: arn:case:role/front\r\nx-tod-principal: arn:case:role/other\r\n",
@@ -3055,8 +3205,8 @@ mod gt_8_principal_on_verified_only {
             }
         }
         let counts = Refused {
-            direct: 48,
-            verified: 40,
+            direct: 56,
+            verified: 48,
         };
         assert_eq!(served.refusals.read(), counts);
         let admissions: Vec<(Action, String)> = seen(&served.log)
@@ -3129,6 +3279,43 @@ mod gt_8_principal_on_verified_only {
         }
         assert_eq!(seen(&served.log).len(), admitted.len());
         assert_eq!(served.refusals.read().verified, 6);
+    }
+
+    #[test]
+    fn a_header_whose_name_is_one_character_from_the_principals_is_no_principal() {
+        let keys = keys();
+        let front = front("case front");
+        let served = serve_wired(&keys, &front.pem);
+        let config = presenting(&keys, &TLS13, &front);
+        let (name, value) = (PRINCIPAL_HEADER, b"arn:case:role/front");
+        let control = talk(served.address, &config, &with_value(name, value));
+        assert_eq!(
+            control,
+            (answered(), Ok(())),
+            "the control: the principal's own name admits"
+        );
+        let near = [
+            format!("{name}s"),
+            format!("x{name}"),
+            name[..name.len() - 1].to_owned(),
+            name[1..].to_owned(),
+            name.replacen('-', "_", 1),
+            name.replacen('p', "b", 1),
+        ];
+        for name in &near {
+            let sole = talk(served.address, &config, &with_value(name, value));
+            assert_eq!(
+                sole,
+                (REFUSAL.to_vec(), Ok(())),
+                "{name} as the head's one candidate"
+            );
+        }
+        assert_eq!(seen(&served.log).len(), 1, "the control's admission alone");
+        let refused = Refused {
+            direct: 0,
+            verified: 6,
+        };
+        assert_eq!(served.refusals.read(), refused);
     }
 }
 
@@ -3245,7 +3432,7 @@ mod ls_9_client_certificate_requested_not_required {
     }
 
     #[test]
-    fn a_verified_client_that_holds_a_session_makes_a_full_handshake_on_its_second_connection() {
+    fn a_verified_client_makes_full_handshakes_with_and_without_a_stored_offer() {
         let keys = keys();
         let front = front("case front");
         let served = serve_wired(&keys, &front.pem);
@@ -3266,18 +3453,41 @@ mod ls_9_client_certificate_requested_not_required {
                     "{version:?} round {round}"
                 );
             }
-            let control = remembering(&keys, version, &front);
             let server = resuming(&keys, &front);
-            let kinds = [paired(&control, &server), paired(&control, &server)];
+            let kinds = [paired(&config, &server), paired(&config, &server)];
             assert_eq!(
                 kinds,
                 [Some(HandshakeKind::Full), Some(HandshakeKind::Resumed)],
                 "{version:?}: the control, a server that keeps sessions, resumes the held session"
             );
+
+            let mut stream = taped(served.address, &config);
+            let mut hello = Vec::new();
+            while stream.conn.wants_write() {
+                stream.conn.write_tls(&mut hello).expect("the client hello");
+            }
+            stream
+                .sock
+                .write_all(&hello)
+                .expect("send the client hello");
+            stream.write_all(&probe).expect("the probe");
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).expect("the close alert");
+            assert_eq!(answer, answered(), "{version:?}");
+            assert_eq!(stream.conn.handshake_kind(), Some(HandshakeKind::Full));
+
+            // The issuing server recognizes the offer in the exact hello sent to the listener.
+            let mut issuer = ServerConnection::new(server).expect("the issuing server");
+            let mut flight = hello.as_slice();
+            while !flight.is_empty() {
+                issuer.read_tls(&mut flight).expect("read the hello");
+                issuer.process_new_packets().expect("process the hello");
+            }
+            assert_eq!(issuer.handshake_kind(), Some(HandshakeKind::Resumed));
         }
         assert_eq!(
             seen(&served.log).len(),
-            4,
+            6,
             "each connection verified and admitted"
         );
         assert_eq!(served.refusals.read().verified, 0);
@@ -3545,6 +3755,15 @@ mod ls_3_declared_length_on_a_verified_connection {
 struct Latch {
     entered: std::sync::mpsc::Receiver<String>,
     release: std::sync::mpsc::Sender<()>,
+    peak: Arc<AtomicUsize>,
+}
+
+struct Active<'a>(&'a AtomicUsize);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Bomb;
@@ -3563,7 +3782,13 @@ fn latched() -> (Handler, Latch) {
     let (enter, entered) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = Mutex::new(released);
+    let active = AtomicUsize::new(0);
+    let peak = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&peak);
     let handler: Handler = Box::new(move |admission, _| {
+        let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+        let _entry = Active(&active);
+        observed.fetch_max(count, Ordering::SeqCst);
         let principal = admission.principal().to_owned();
         enter.send(principal.clone()).expect("report the entry");
         let _ = released.lock().expect("the latch").recv();
@@ -3578,7 +3803,12 @@ fn latched() -> (Handler, Latch) {
             body: b"{}".to_vec(),
         }
     });
-    (handler, Latch { entered, release })
+    let latch = Latch {
+        entered,
+        release,
+        peak,
+    };
+    (handler, latch)
 }
 
 impl Latch {
@@ -3693,6 +3923,7 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         }
         let ninth = ninth.join().expect("the ninth client ends");
         assert_eq!(ninth, (answered(), Ok(())), "the ninth");
+        assert_eq!(latch.peak.load(Ordering::SeqCst), WORKERS);
         let none = Refused {
             direct: 0,
             verified: 0,
@@ -3927,25 +4158,25 @@ mod ls_6_the_pool_and_the_bodys_deadline {
         let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
         let head = request("POST", "/v1/intake", &lines, b"abc");
         let step = Duration::from_millis(1);
+        let (at, before) = (Duration::ZERO, Duration::from_nanos(1));
+        let (late, read) = (
+            Outcome::Closed(Closed::Deadline),
+            Outcome::Answered(Code::Ok),
+        );
         let rows = [
-            (
-                &b"defghij"[..],
-                Duration::ZERO,
-                Outcome::Closed(Closed::Deadline),
-            ),
-            (
-                b"defghij",
-                Duration::from_nanos(1),
-                Outcome::Answered(Code::Ok),
-            ),
-            (b"", Duration::ZERO, Outcome::Closed(Closed::Deadline)),
-            (b"", Duration::from_nanos(1), Outcome::Answered(Code::Ok)),
+            (&b"defghij"[..], false, at, late),
+            (b"defghij", false, before, read),
+            (b"", false, at, late),
+            (b"", false, before, read),
+            (b"", true, at, late),
+            (b"", true, before, read),
         ];
         for version in VERSIONS {
             let config = presenting(&keys, version, &front);
-            for (later, early, outcome) in rows {
+            for (later, closes, early, outcome) in rows {
                 let duplex = Duplex::new(&config, &head, usize::MAX, step);
                 duplex.script().on_late = later.to_vec();
+                duplex.script().closes = closes;
                 let (listener, _) = wired(&keys, &front.pem);
                 let extra = Arc::new(Mutex::new(Duration::ZERO));
                 let last = Arc::new(Mutex::new(Duration::ZERO));
@@ -3981,7 +4212,10 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     base + at
                 };
                 let served = listener.connection(duplex.clone(), base, &now, &handler);
-                assert_eq!(served, outcome, "{version:?} {early:?} {later:?}");
+                assert_eq!(
+                    served, outcome,
+                    "{version:?} {early:?} {later:?} close alert {closes}"
+                );
                 let (body, ended, chunk) = log
                     .lock()
                     .expect("the handler's log")
@@ -3989,6 +4223,11 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     .expect("an admission");
                 let script = duplex.script();
                 assert_eq!(script.late, 1, "{version:?}: one refill behind the head");
+                assert_eq!(
+                    records(&script.late_out),
+                    usize::from(closes || !later.is_empty()),
+                    "{version:?}: the refill is one record, of the body or of the close alert, or no byte"
+                );
                 if outcome == Outcome::Answered(Code::Ok) {
                     let short = Err(io::ErrorKind::UnexpectedEof);
                     let due = if later.is_empty() { short } else { Ok(()) };
@@ -4069,6 +4308,39 @@ mod ls_7_an_admitted_requests_outcomes {
             principals, ["arn:case:role/first"; 2],
             "one run of the handler a connection"
         );
+    }
+
+    #[test]
+    fn a_body_that_the_peers_close_alert_ends_short_reads_as_an_error_and_not_as_a_whole_body() {
+        let keys = keys();
+        let front = front("case front");
+        let served = serve_wired(&keys, &front.pem);
+        let lines = format!("{PRINCIPAL_HEADER}: arn:case:role/front\r\nContent-Length: 10\r\n");
+        let head = request("POST", "/v1/intake", &lines, b"abc");
+        for version in VERSIONS {
+            let mut stream = handshaken(served.address, &presenting(&keys, version, &front));
+            stream.write_all(&head).expect("the head and three bytes");
+            stream.conn.send_close_notify();
+            while stream.conn.wants_write() {
+                stream
+                    .conn
+                    .write_tls(&mut stream.sock)
+                    .expect("the request and the close alert are sent");
+            }
+            let mut answer = Vec::new();
+            let read = stream.read_to_end(&mut answer).map(|_| ());
+            assert_eq!(
+                (answer, read.map_err(|error| error.kind())),
+                (answered(), Ok(())),
+                "{version:?}: the handler's answer"
+            );
+            let last = seen(&served.log).pop().expect("an admission");
+            assert_eq!(
+                (last.length, last.body, last.ended),
+                (10, b"abc".to_vec(), Err(io::ErrorKind::UnexpectedEof)),
+                "{version:?}: three of ten declared bytes and then the peer's close alert"
+            );
+        }
     }
 
     #[test]
@@ -4213,7 +4485,7 @@ mod gt_2_the_verified_count {
 }
 
 mod gt_5_admission_through_the_anchor {
-    use super::ep_14_no_request_text_and_no_key::{JUNK, UNDECODED};
+    use super::ep_14_no_request_text_and_no_key::{JUNK, UNDECODED, restarted};
     use super::*;
 
     #[test]
@@ -4248,6 +4520,192 @@ mod gt_5_admission_through_the_anchor {
     }
 
     #[test]
+    fn a_bundle_with_no_certificate_that_can_be_a_clients_leaf_wires_no_listener() {
+        let keys = keys();
+        let authority = |name: &str| {
+            let mut params = named(name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            (params, KeyPair::generate().expect("a key"))
+        };
+        let (root, root_key) = authority("case root");
+        let root_pem = root.self_signed(&root_key).expect("the root").pem();
+        let (middle, middle_key) = authority("case intermediate");
+        let middle_cert = middle
+            .signed_by(&middle_key, &Issuer::new(root, root_key))
+            .expect("the intermediate");
+        let leaf_key = KeyPair::generate().expect("a key");
+        let leaf = named("case leaf")
+            .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
+            .expect("the leaf");
+        let own_key = KeyPair::generate().expect("a key");
+        let mut serving = named("case server");
+        serving.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let serving = serving.self_signed(&own_key).expect("a certificate");
+        let mut empty = named("case empty usage");
+        empty
+            .custom_extensions
+            .push(rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 37],
+                vec![0x30, 0],
+            ));
+        let empty = empty.self_signed(&own_key).expect("a certificate");
+        let mut expired = named("case expired");
+        expired.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        let expired = expired.self_signed(&own_key).expect("a certificate");
+        let ruled_out = [
+            ("one authority", root_pem.clone()),
+            (
+                "an authority and its intermediate",
+                format!("{root_pem}{}", middle_cert.pem()),
+            ),
+            ("a certificate for server authentication", serving.pem()),
+            (
+                "a certificate with an empty extended key usage",
+                empty.pem(),
+            ),
+            ("a certificate past its last day", expired.pem()),
+        ];
+        for (row, bundle) in ruled_out {
+            let gate = Gate::anchored(&bundle).expect("the bundle parses");
+            assert!(gate.wired(), "{row}");
+            let error = Listener::new(&keys.key, &keys.chain, gate).err();
+            assert_eq!(error, Some(ListenerError::Anchor), "{row}");
+        }
+
+        let bundle = format!("{root_pem}{}{}", serving.pem(), leaf.pem());
+        let served = serve_wired(&keys, &bundle);
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let chain = vec![leaf.der().clone(), middle_cert.der().clone()];
+        let key = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+        let config = versioned(&keys, &TLS13).with_client_auth_cert(chain, key.into());
+        let config = Arc::new(config.expect("the client's chain"));
+        assert_eq!(
+            talk(served.address, &config, &probe),
+            (answered(), Ok(())),
+            "the control: a leaf of the bundle whose intermediate the client sends"
+        );
+    }
+
+    #[test]
+    fn a_bundle_whose_leaf_the_library_refuses_for_its_path_alone_wires_a_listener() {
+        let keys = keys();
+        let authority = |name: &str| {
+            let mut params = named(name);
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            (params, KeyPair::generate().expect("a key"))
+        };
+        let (mut issuer, issuer_key) = authority("case constrained issuer");
+        issuer.name_constraints = Some(rcgen::NameConstraints {
+            permitted_subtrees: vec![rcgen::GeneralSubtree::DnsName(
+                "permitted.example".to_owned(),
+            )],
+            excluded_subtrees: Vec::new(),
+        });
+        let issuer_pem = issuer.self_signed(&issuer_key).expect("the issuer").pem();
+        let leaf_key = KeyPair::generate().expect("a key");
+        let mut leaf = named("case leaf");
+        let outside = "outside.example".try_into().expect("a name");
+        leaf.subject_alt_names = vec![rcgen::SanType::DnsName(outside)];
+        let leaf = leaf
+            .signed_by(&leaf_key, &Issuer::from_params(&issuer, &issuer_key))
+            .expect("the leaf");
+        let (second, second_key) = authority("case second root");
+        let second_pem = second.self_signed(&second_key).expect("a root").pem();
+        let mut crossed = issuer.clone();
+        crossed.name_constraints = None;
+        let crossed = crossed
+            .signed_by(&issuer_key, &Issuer::new(second, second_key))
+            .expect("the issuer's certificate under the second root");
+
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let presenting = |chain: Vec<CertificateDer<'static>>| {
+            let key = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+            let config = versioned(&keys, &TLS13).with_client_auth_cert(chain, key.into());
+            Arc::new(config.expect("the client's chain"))
+        };
+        let alone = presenting(vec![leaf.der().clone()]);
+        let started = [
+            (
+                "a constrained issuer and a leaf outside its constraint",
+                format!("{issuer_pem}{}", leaf.pem()),
+            ),
+            (
+                "the same two and a second root",
+                format!("{issuer_pem}{second_pem}{}", leaf.pem()),
+            ),
+        ];
+        for (row, bundle) in &started {
+            let gate = Gate::anchored(bundle).expect("the bundle parses");
+            let listener = Listener::new(&keys.key, &keys.chain, gate);
+            let listener = listener.unwrap_or_else(|error| panic!("{row}: {error:?}"));
+            let duplex = Duplex::new(&alone, &probe, usize::MAX, Duration::ZERO);
+            assert_eq!(
+                duplex.served(&listener),
+                Outcome::Closed(Closed::Handshake),
+                "{row}: the library refuses the leaf's one path of the bundle at the handshake"
+            );
+            assert!(duplex.script().received.is_empty(), "{row}: no HTTP byte");
+        }
+
+        let served = serve_wired(&keys, &started[1].1);
+        let chain = presenting(vec![leaf.der().clone(), crossed.der().clone()]);
+        assert_eq!(
+            talk(served.address, &chain, &probe),
+            (answered(), Ok(())),
+            "the leaf with its issuer's certificate under the second root is admitted"
+        );
+    }
+
+    #[test]
+    fn a_wired_start_judges_each_pinned_certificate_at_one_reading_of_its_clock() {
+        let keys = keys();
+        let reads = AtomicUsize::new(0);
+        let started = |bundle: Option<&str>, reading: SystemTime| {
+            let anchored = |bundle| Gate::anchored(bundle).expect("the bundle parses");
+            let gate = bundle.map_or_else(Gate::unwired, anchored);
+            let before = reads.load(Ordering::SeqCst);
+            let clock = || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                reading
+            };
+            let error = Listener::new_on(&keys.key, &keys.chain, gate, &clock).err();
+            (error, reads.load(Ordering::SeqCst) - before)
+        };
+        let month = |year, month| {
+            let seconds = rcgen::date_time_ymd(year, month, 1).unix_timestamp();
+            UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).expect("a day from 1970 on"))
+        };
+        let own_key = KeyPair::generate().expect("a key");
+        let valid = |name: &str, from: i32, to: i32| {
+            let mut params = named(name);
+            params.not_before = rcgen::date_time_ymd(from, 1, 1);
+            params.not_after = rcgen::date_time_ymd(to, 1, 1);
+            params.self_signed(&own_key).expect("a certificate").pem()
+        };
+        let whole = valid("case from 1970", 1970, 2031);
+        let two = valid("case first", 2030, 2031) + &valid("case second", 2040, 2041);
+        let before_1970 = UNIX_EPOCH - Duration::from_nanos(1);
+        let refused = Some(ListenerError::Anchor);
+        let rows = [
+            ("the first instant of 1970", &whole, UNIX_EPOCH, None),
+            ("one nanosecond before 1970", &whole, before_1970, refused),
+            ("before both periods", &two, month(2029, 6), refused),
+            ("inside the first period", &two, month(2030, 6), None),
+            ("between the two periods", &two, month(2035, 6), refused),
+            ("inside the second period", &two, month(2040, 6), None),
+            ("past both periods", &two, month(2041, 6), refused),
+        ];
+        for (row, bundle, reading, due) in rows {
+            assert_eq!(started(Some(bundle), reading), (due, 1), "{row}");
+        }
+        assert_eq!(
+            started(None, before_1970),
+            (None, 0),
+            "an unwired start reads no clock"
+        );
+    }
+
+    #[test]
     fn anchored_refuses_an_empty_bundle_a_text_with_no_certificate_and_a_bundle_the_parser_refuses()
     {
         let (anchor, second) = (front("case front"), front("case front two"));
@@ -4269,6 +4727,10 @@ mod gt_5_admission_through_the_anchor {
                 "a certificate and a block that holds no certificate",
                 format!("{}{JUNK}", anchor.pem),
             ),
+            (
+                "a block that holds a second BEGIN line",
+                restarted(&anchor.pem, "\n"),
+            ),
         ];
         for (row, bundle) in &refused {
             let error = Gate::anchored(bundle).err();
@@ -4278,6 +4740,11 @@ mod gt_5_admission_through_the_anchor {
             anchor.pem.clone(),
             format!("{}{}", anchor.pem, second.pem),
             format!("{}\n{}", anchor.pem, second.pem),
+            format!("front one\n{}front two\n{}", anchor.pem, second.pem),
+            format!(
+                "-----BEGIN NOTE-----\nfront one\n-----END NOTE-----\n{}",
+                anchor.pem
+            ),
         ];
         for bundle in held {
             let gate = Gate::anchored(&bundle);
@@ -4316,6 +4783,35 @@ mod gt_5_admission_through_the_anchor {
 
 mod body_bytes_beside_the_head {
     use super::*;
+
+    #[test]
+    fn the_connection_uses_the_stream_for_the_head_then_only_to_send_a_refusal() {
+        let source = include_str!("../src/server.rs");
+        let (_, request) = source
+            .split_once("self.gate.connection(stream.conn.peer_certificates());")
+            .expect("the verified connection");
+        let (request, _) = request.split_once("\n    }\n").expect("the method end");
+        let (head, judgment) = request
+            .split_once("match self.gate.admit(connection, &head) {")
+            .expect("the head judgment");
+        let (refusal, admitted) = judgment.split_once("Ok(admission) =>").expect("admission");
+        let (_, answer) = admitted.split_once("\n        };").expect("the answer");
+        let accesses: Vec<_> = head
+            .lines()
+            .chain(refusal.lines())
+            .chain(answer.lines())
+            .map(str::trim)
+            .filter(|line| line.contains("stream"))
+            .collect();
+        assert_eq!(
+            accesses,
+            [
+                "let head = match http::read_head(&mut stream) {",
+                "stream.sock.deadline = accepted + ANSWER;",
+                "let sent = send(&mut stream, &bytes);",
+            ]
+        );
+    }
 
     #[test]
     fn a_head_and_its_body_in_one_record_reach_the_handler_whole_and_once() {
@@ -4376,19 +4872,25 @@ mod body_bytes_beside_the_head {
                     "no principal",
                     &verified,
                     request("POST", "/v1/intake", "Content-Length: 256\r\n", &body),
+                    &body,
                 ),
                 (
                     "a length past the bound",
                     &verified,
                     principal("POST", "/v1/operator", "arn:case:role/front", &past),
+                    &past,
                 ),
                 (
                     "a direct connection",
                     &client(&keys, version),
                     principal("POST", "/v1/intake", "arn:case:role/front", &body),
+                    &body,
                 ),
             ];
-            for (row, config, bytes) in rows {
+            for (row, config, bytes, body) in rows {
+                let mut plaintext = bytes.as_slice();
+                tod_listener_https::read_head(&mut plaintext).expect("a complete head");
+                assert_eq!(plaintext, body.as_slice(), "{version:?} {row}");
                 let duplex = Duplex::new(config, b"", usize::MAX, Duration::ZERO);
                 duplex.script().on_late = bytes;
                 let (listener, refusals) = wired(&keys, &anchor.pem);
@@ -4506,6 +5008,7 @@ mod eight_and_more_overlapping_admitted_requests {
             assert_eq!(answer(stream), (answered(), Ok(())), "request {at}");
         }
         assert_eq!(latch.entries(QUEUED), names("queued", QUEUED));
+        assert_eq!(latch.peak.load(Ordering::SeqCst), WORKERS);
         let none = Refused {
             direct: 0,
             verified: 0,

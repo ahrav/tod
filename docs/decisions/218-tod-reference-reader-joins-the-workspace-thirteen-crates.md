@@ -6,9 +6,10 @@ workspace holds twelve crates", on the count alone: the workspace holds thirteen
 `tod-core`, `tod-destination-file`, `tod-host-os`, `tod-intake-spool`, `tod-kernel`, `tod-listener-https`,
 `tod-reference-reader`, `tod-runner-child`, `tod-sim`, `tod-store-sqlite` and `xtask`, as the layer check counts
 them. `crates/tod-reference-reader` joins the table of "Four crates, each with its layer" with layer `adapter`,
-`publish = false`, and the role "the reader of referenced values: it starts the platform's command-line client as
-a child with a fixed environment, reads at most 16 KiB of its answer through a pipe into a buffer zeroed on
-release, and returns the value that the answer names". It forbids unsafe code and depends on no workspace crate.
+`publish = false`, and the role of reading referenced values. It starts the platform's command-line client as a
+child with a fixed environment and accepts an answer of at most 16 KiB. At that length, EOF ends the answer;
+one more byte from the pipe establishes overflow and the reader refuses the answer. The buffer is zeroed on
+release. The crate forbids unsafe code and depends on no workspace crate.
 The workspace's member pattern `crates/*` takes it in, and `tod` takes it as an optional dependency behind the new
 default feature `reference-reader`, which the feature `listener-https` takes in.
 

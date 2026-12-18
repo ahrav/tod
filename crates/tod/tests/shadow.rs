@@ -9,8 +9,9 @@ use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tod::serve::layout::Layout;
 use tod::serve::run::Woke;
@@ -66,9 +67,20 @@ fn outside(before: &Held, tod: &Path) -> Vec<(PathBuf, bool)> {
     new.map(|(_, held)| held)
         .filter(|(target, _)| !target.starts_with(tod))
         .map(|(target, read_only)| match listening(&target) {
-            true => (PathBuf::from(LISTENER), read_only),
-            false => (target, read_only),
+            Some(_) => (PathBuf::from(LISTENER), read_only),
+            None => (target, read_only),
         })
+        .collect()
+}
+
+/// `ports` returns the local port of each descriptor that `outside` names as a listener.
+fn ports(before: &Held, tod: &Path) -> Vec<u16> {
+    let new = descriptors()
+        .into_iter()
+        .filter(|(fd, held)| before.get(fd) != Some(held));
+    new.map(|(_, (target, _))| target)
+        .filter(|target| !target.starts_with(tod))
+        .filter_map(|target| listening(&target))
         .collect()
 }
 
@@ -101,22 +113,11 @@ fn observed(root: &Path, tod: &Path) -> Vec<(PathBuf, u64, u64, i64, i64)> {
     found
 }
 
-fn listening(target: &Path) -> bool {
-    let inode = target
-        .to_str()
-        .and_then(|target| target.strip_prefix("socket:["));
-    let Some(inode) = inode.and_then(|inode| inode.strip_suffix(']')) else {
-        return false;
-    };
-    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
-    let local = format!("{:08X}:", u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()));
-    table.lines().skip(1).any(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let loopback = fields
-            .get(1)
-            .is_some_and(|address| address.starts_with(&local));
-        loopback && fields.get(3) == Some(&"0A") && fields.get(9) == Some(&inode)
-    })
+/// `listening` returns the local port when `/proc/self/net/tcp` lists `target`'s socket inode in the state
+/// LISTEN on 127.0.0.1.
+fn listening(target: &Path) -> Option<u16> {
+    let at = support::listening(target)?;
+    (*at.ip() == Ipv4Addr::LOCALHOST).then_some(at.port())
 }
 
 const LISTENER: &str = "a socket that listens on 127.0.0.1";
@@ -132,22 +133,126 @@ fn admitted(outside: &[(PathBuf, bool)]) -> bool {
 #[test]
 fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let case = Case::new("shadow");
-    let clock = StoreClock::at(START);
     let root = case.root().join("service");
-    let beside = case.root().join("spool-beside");
+    fs::create_dir(&root).expect("the service root");
+    let name = stringify!(shadow_child);
+    let mut command = support::rerun(name, name, case.root(), &[]);
+    command
+        .arg("--ignored")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let run = support::Child::grouped(command, name).ended();
+    assert!(run.status.success(), "{run:?}");
+    assert!(String::from_utf8_lossy(&run.stdout).contains("test result: ok. 1 passed;"));
+    case.finish();
+}
+
+/// In the role `WRITERS` the child starts a stand-in whose three writers wait to open their pipes, prints the
+/// writers' process ids and the stand-in's directory on one line, and parks.
+const WRITERS: &str = "writers";
+
+const ESRCH: i32 = 3;
+
+/// A process that has ended holds the state `Z` in `/proc/<pid>/stat` until its parent reaps it. The state
+/// follows the command name, which stands in parentheses.
+fn ended(pid: u32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, state)| state.starts_with('Z')),
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH)
+        }
+    }
+}
+
+#[test]
+fn a_stop_by_the_guard_ends_the_writers_of_the_childs_stand_in() {
+    use std::os::unix::process::ExitStatusExt;
+    let case = Case::new("shadow-stop");
+    let mut command = support::rerun(stringify!(shadow_child), WRITERS, case.root(), &[]);
+    command
+        .arg("--ignored")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::grouped(command, WRITERS);
+    let leader = child.id().to_string();
+    let line = child.line(support::ERR, "@writers ");
+    let mut fields = line["@writers ".len()..].splitn(4, ' ');
+    let pids = fields.by_ref().take(3);
+    let pids: Vec<u32> = pids.map(|pid| pid.parse().expect("a process id")).collect();
+    let root = PathBuf::from(fields.next().expect("the stand-in's directory"));
+    assert_eq!(pids.len(), 3, "{line}");
+    assert!(
+        !pids.iter().any(|pid| ended(*pid)),
+        "each writer of {pids:?} waits to open its pipe"
+    );
+    child.expire_in(Duration::ZERO);
+    let stopped = child.read_line(support::ERR, "@");
+    let stopped = stopped.expect_err("the guard stops the child at its deadline");
+    assert_eq!(stopped.status.signal(), Some(9), "{}", stopped.why);
+    let deadline = Instant::now() + support::DEADLINE;
+    while !pids.iter().all(|pid| ended(*pid)) {
+        assert!(
+            Instant::now() < deadline,
+            "a writer of {pids:?} outlives the guard's stop"
+        );
+        std::thread::yield_now();
+    }
+    let name = root.file_name().and_then(|name| name.to_str());
+    assert!(
+        root.parent() == case.root().parent()
+            && name.is_some_and(|name| support::case_name(name, &leader)),
+        "{} is a case directory of the stopped child",
+        root.display()
+    );
+    fs::remove_dir_all(&root).expect("the stopped child's stand-in directory is removed");
+    case.finish();
+}
+
+#[test]
+#[ignore = "the parent starts this child in its case directory"]
+fn shadow_child() {
+    let (role, _) = support::role().expect("the parent names the child's role");
+    if role == WRITERS {
+        let mut stand_in = support::StandIn::new();
+        stand_in.serve(&support::keys());
+        let pids: Vec<String> = stand_in.writers().iter().map(u32::to_string).collect();
+        eprintln!("@writers {} {}", pids.join(" "), stand_in.root().display());
+        loop {
+            std::thread::park();
+        }
+    }
+    assert_eq!(role, stringify!(shadow_child));
+    let case = std::env::current_dir().expect("the case directory");
+    let root = case.join("service");
+    std::env::set_current_dir(&root).expect("the child enters the service root");
+    let clock = StoreClock::at(START);
+    let beside = case.join("spool-beside");
     assert_eq!(
         beside.parent(),
         root.parent(),
         "the control is a sibling of the service root"
     );
-    fs::create_dir_all(root.join("var")).expect("var");
+    support::private_dirs(&root.join("var"));
+    assert_eq!(std::env::current_dir().expect("the fixture cwd"), root);
     let planted = [root.join("planted"), root.join("var").join("planted")];
     for path in &planted {
         fs::write(path, "a planted file").expect("a planted file");
     }
     let service = Layout::new(&root).expect("the case root resolves");
     let tod = service.tod().to_path_buf();
-    let (before, listed) = (descriptors(), observed(case.root(), &tod));
+    let (before, listed) = (descriptors(), observed(&case, &tod));
+    let relative = Path::new("relative-write-control");
+    fs::write(relative, "control").expect("a write relative to the working directory");
+    assert!(
+        observed(&case, &tod)
+            .iter()
+            .any(|(path, ..)| path == &root.join(relative)),
+        "the case listing sees the relative write in the service root"
+    );
+    fs::remove_file(relative).expect("remove the relative-write control");
+    assert_eq!(observed(&case, &tod), listed);
 
     let table = fs::File::open("/proc/self/fd").expect("a second descriptor for the table");
     assert!(descriptors().contains_key(&table.as_raw_fd()));
@@ -156,14 +261,29 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
     let keys = support::keys();
     let mut stand_in = support::StandIn::new();
-    let mut wired = || {
+    let order = [support::KEY, support::CHAIN, support::ANCHOR];
+    let mut wired = |start| {
         stand_in.serve(&keys);
         let reads = support::reads(&stand_in);
-        tod::serve::wire::wire(&args, &root, &clock.host(), &support::no_stops(), reads)
-            .expect("the service root wires")
+        let wiring = tod::serve::wire::wire(
+            &args,
+            &root,
+            &clock.host(),
+            &support::no_stops(),
+            reads,
+            support::fns(),
+        )
+        .expect("the service root wires");
+        assert_eq!(stand_in.order(), order.repeat(start), "wire start {start}");
+        wiring
     };
-    let fresh = wired();
-    let live = vec![(outside(&before, &tod), observed(case.root(), &tod))];
+    let fresh = wired(1);
+    let live = vec![(outside(&before, &tod), observed(&case, &tod))];
+    assert_eq!(
+        ports(&before, &tod),
+        [fresh.listener.address().port()],
+        "the first wiring's one new listening socket holds the port of the listener's address"
+    );
     drop(fresh);
     let Wired {
         layout,
@@ -187,9 +307,9 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         reader,
         listener,
         producer,
-    } = wired();
+    } = wired(2);
     let mut live = live;
-    live.push((outside(&before, &tod), observed(case.root(), &tod)));
+    live.push((outside(&before, &tod), observed(&case, &tod)));
     for (held, listing) in &live {
         assert!(admitted(held), "a live wiring: {held:?}");
         assert_eq!(
@@ -204,6 +324,11 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
     }
     assert_eq!(layout.tod(), tod);
     assert_eq!(listener.address().ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        ports(&before, &tod),
+        [listener.address().port()],
+        "the one new listening socket holds the port of the listener's address"
+    );
     assert!(
         listener.wired(),
         "the gate holds the trust anchor that the reader read"
@@ -237,7 +362,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
 
     let seen = Arc::new(Mutex::new(Vec::new()));
     let returned = before.clone();
-    let (log, scope, kept) = (Arc::clone(&seen), case.root().to_path_buf(), tod.clone());
+    let (log, scope, kept) = (Arc::clone(&seen), case.clone(), tod.clone());
     let (appended, at, control_path) = (service.clone(), clock.clone(), beside.clone());
     let wait = Box::new(move |_| {
         let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -259,6 +384,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         tod::serve::entry(support::line(), &root, host, references, program),
         0
     );
+    assert_eq!(stand_in.order(), order.repeat(3), "entry start");
     assert_eq!(
         outside(&returned, &tod),
         Vec::new(),
@@ -285,7 +411,7 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         assert_eq!(*listing, listed, "the root outside var/tod");
     }
     let mut files = Vec::new();
-    support::files_under(case.root(), &mut files);
+    support::files_under(&case, &mut files);
     let stray: Vec<_> = files
         .iter()
         .filter(|file| {
@@ -305,5 +431,4 @@ fn under_shadow_the_wiring_writes_and_opens_under_var_tod_alone() {
         "the listing observer fails the control"
     );
     assert!(control_listing.iter().any(|(path, ..)| path == &beside));
-    case.finish();
 }

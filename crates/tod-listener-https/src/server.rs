@@ -6,10 +6,10 @@ use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
@@ -32,6 +32,9 @@ pub const ANSWER: Duration = Duration::from_secs(40);
 /// returns after `PAUSE` and `work` reads the stop flag. After an `accept` that fails for another cause, `work`
 /// sleeps `PAUSE` before its next `accept`, which limits retries while the descriptor table is full.
 pub const PAUSE: Duration = Duration::from_millis(100);
+
+/// The greatest length in bytes of the chain's PEM text.
+pub const CHAIN_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
@@ -131,6 +134,28 @@ impl Listener {
     /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
     /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
+        Self::new_on(key, chain, gate, &SystemTime::now)
+    }
+
+    /// A wired gate uses one `clock` reading to find a possible client leaf among its pins.
+    ///
+    /// # Errors
+    ///
+    /// `new_on` returns the errors of [`Listener::new`], and [`ListenerError::Anchor`] when a wired gate's
+    /// reading of `clock` precedes the Unix epoch.
+    ///
+    /// # Panics
+    ///
+    /// The TLS provider requirements are the same as for [`Listener::new`].
+    pub fn new_on(
+        key: &str,
+        chain: &str,
+        gate: Gate,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<Self, ListenerError> {
+        if chain.len() > CHAIN_BYTES || crate::gate::nested(chain) {
+            return Err(ListenerError::Chain);
+        }
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();
         let chain = chain.ok().filter(|chain| !chain.is_empty());
         let chain = chain.ok_or(ListenerError::Chain)?;
@@ -151,7 +176,13 @@ impl Listener {
             )]
             let verifier = WebPkiClientVerifier::builder(gate.roots());
             let verifier = verifier.allow_unauthenticated().build();
-            builder.with_client_cert_verifier(verifier.map_err(|_| ListenerError::Anchor)?)
+            let verifier = verifier.map_err(|_| ListenerError::Anchor)?;
+            let now = clock().duration_since(UNIX_EPOCH);
+            let now = UnixTime::since_unix_epoch(now.map_err(|_| ListenerError::Anchor)?);
+            if !gate.presentable(|pinned| verifier.verify_client_cert(pinned, &[], now)) {
+                return Err(ListenerError::Anchor);
+            }
+            builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
         };
@@ -300,6 +331,7 @@ impl Bound {
         let mut serving = Serving {
             shared,
             workers: Vec::with_capacity(WORKERS),
+            owner: std::marker::PhantomData,
         };
         let mut stop = serving.shared.stop();
         for _ in 0..WORKERS {
@@ -318,10 +350,23 @@ impl Bound {
 /// `accept` ends at the socket's receive timeout of `PAUSE`. A worker inside `Listener::connection` returns
 /// when that call returns, under the connection's own deadlines. The listening socket closes when the last
 /// worker has returned and the `Serving` is dropped.
+///
+/// Only the thread that creates a `Serving` can drop it to stop its workers.
+///
+/// ```compile_fail
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Serving>();
+/// ```
+///
+/// ```
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Bound>();
+/// ```
 #[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    owner: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Drop for Serving {

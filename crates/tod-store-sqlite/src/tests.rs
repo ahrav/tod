@@ -18,6 +18,9 @@ CREATE INDEX record_later ON record (later) WHERE later IS NOT NULL;";
 const FAILING_STEP: &str = "INSERT INTO record (kind, key, version, body, later)
 SELECT kind, key, version, body, NULL FROM record;";
 
+/// SQLite rejects `TAKEN_NAME_STEP` when the `meta` table already exists.
+const TAKEN_NAME_STEP: &str = "CREATE TABLE meta (id INTEGER PRIMARY KEY) STRICT;";
+
 const FREEZING_STEP: &str =
     "CREATE TRIGGER meta_frozen BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT, 'frozen'); END;";
 
@@ -272,6 +275,15 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
 fn a_failing_last_step_leaves_the_store_as_it_was() {
     let (dir, held) = store_with_rows("failing-step");
     let before = state(&connect(&dir));
+    let steps = after_steps(&[SECOND_STEP, TAKEN_NAME_STEP]);
+    assert_eq!(
+        SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
+        OpenError::Failed {
+            step: PENDING_STEPS,
+            class: ErrorClass::Other,
+            code: 1,
+        }
+    );
     let steps = after_steps(&[SECOND_STEP, FAILING_STEP]);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a failing step"),
@@ -483,7 +495,12 @@ fn an_engine_code_takes_the_class_of_its_primary_code() {
         "the store file is damaged or is no database (extended code 267)"
     );
     let io = |code| OpenError::io("a step")(std::io::Error::from_raw_os_error(code));
-    for (code, class) in [(28, ErrorClass::Full), (2, ErrorClass::Io)] {
+    for (code, class) in [
+        (28, ErrorClass::Full),
+        #[cfg(target_os = "linux")]
+        (122, ErrorClass::Full),
+        (2, ErrorClass::Io),
+    ] {
         assert_eq!(
             io(code),
             OpenError::Failed {
@@ -721,7 +738,7 @@ fn raise_in_one_transaction(seen: &[String]) -> bool {
     };
     let Some(begin) = seen[..raise]
         .iter()
-        .rposition(|sql| leading_keyword(sql) == "BEGIN" && sql.contains("IMMEDIATE"))
+        .rposition(|sql| sql == "BEGIN IMMEDIATE")
     else {
         return false;
     };
@@ -934,7 +951,7 @@ fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
     let dir = fresh("long-journal-name");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let main = dir.join("s".repeat(252));
-    fs::hard_link(dir.join(FILE_NAME), &main).expect("link the store file under a long name");
+    fs::copy(dir.join(FILE_NAME), &main).expect("copy the store file under a long name");
     let code = fs::symlink_metadata(super::sidecar(&main, "-journal"))
         .expect_err("a journal name past the bound")
         .raw_os_error()
@@ -993,8 +1010,29 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             "{sql}: the refusal runs no statement after the rollback and keeps the close checkpoint off"
         );
     }
-    assert!(admit(&connection, &mut false).is_ok());
+    let mut full = false;
+    assert!(admit(&connection, &mut full).is_ok());
+    assert!(full, "an admitted connection reads back FULL");
     drop(connection);
+    remove(&dir);
+}
+
+#[test]
+fn from_connection_refuses_a_connection_with_an_active_statement() {
+    let dir = fresh("adopted-active-statement");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let connection = connect(&dir);
+    let mut statement = connection.prepare("SELECT id FROM meta").expect("prepare");
+    let mut stepped = statement.query([]).expect("query");
+    stepped.next().expect("step").expect("the meta row");
+    // The stepped statement keeps a read transaction active even while `is_autocommit()` returns true.
+    std::mem::forget(stepped);
+    std::mem::forget(statement);
+    assert!(connection.is_autocommit() && connection.is_busy());
+    assert_eq!(
+        SqliteStore::from_connection(connection, clock()).expect_err("an active statement"),
+        OpenError::InTransaction
+    );
     remove(&dir);
 }
 
@@ -2116,6 +2154,44 @@ mod adapter {
         assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
         drop(store);
         remove(&dir);
+    }
+
+    #[test]
+    fn an_ignored_begin_or_commit_returns_with_the_handle_in_autocommit() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+        for (ignored, phase) in [
+            (TransactionOperation::Begin, Phase::Begin),
+            // The binding reports `COMMIT` to the authorizer as `TransactionOperation::Unknown`.
+            (TransactionOperation::Unknown, Phase::Commit),
+        ] {
+            let (dir, store) = store_with("ignored-boundary", subject(1));
+            let hook = move |context: AuthContext<'_>| match context.action {
+                AuthAction::Transaction { operation } if operation == ignored => {
+                    Authorization::Ignore
+                }
+                _ => Authorization::Allow,
+            };
+            store
+                .raw()
+                .connection
+                .as_mut()
+                .expect("a live connection")
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            assert_eq!(
+                store.commit(put(subject(2))),
+                Err(CommitError::Unavailable),
+                "{phase}"
+            );
+            assert!(
+                super::live(&store.raw()).is_autocommit(),
+                "{phase}: no transaction stays open"
+            );
+            assert_eq!(fault_of(&store), Some((phase, ErrorClass::Other, 0)));
+            drop(store);
+            remove(&dir);
+        }
     }
 
     #[test]
@@ -3437,6 +3513,10 @@ mod directory_sync {
             (1, usize::from(!open_fails)),
             "one open, and one sync where the open passed: a failed open or sync is not tried again"
         );
+        assert!(
+            store.get(&subject(1).key()).expect("get").is_some(),
+            "reads answer"
+        );
         let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let traced = std::sync::Arc::clone(&statements);
         store
@@ -3855,7 +3935,7 @@ mod directory_sync {
         }
 
         /// `logged_store` leaves record 2's commit in the log: its writer closes with the close checkpoint held.
-        fn logged_store(name: &str) -> PathBuf {
+        pub(super) fn logged_store(name: &str) -> PathBuf {
             let dir = closed_store(name);
             let writer = connect(&dir);
             writer
@@ -5465,6 +5545,7 @@ mod directory_sync {
                     .expect("the setup hook ran")
                     .expect("restrict access for the test");
                 drop(restore);
+                set(back).expect("set the mode back");
                 let (answer, store) = match answer {
                     Ok(store) => (Ok(()), Some(store)),
                     Err(error) => (Err(error), None),
@@ -6345,6 +6426,499 @@ mod directory_sync {
             }
         }
     }
+
+    mod standing_files {
+        use std::cell::Cell;
+        use std::ffi::OsString;
+        use std::fs::{self, File, OpenOptions};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::path::Path;
+
+        use super::super::{clock, fresh, remove};
+        use super::open_empties_the_log::{holds, logged_store};
+        use super::{closed_store, log};
+        use crate::{
+            ErrorClass, FILE_NAME, OpenError, SqliteStore, one_name_and_owner, owner_only,
+            preflight,
+        };
+
+        const OPEN_FILE: &str = "open the store file";
+        const LOG_LENGTH: &str = "check the log's length";
+        const OWNER: &str = "check a store file's owner";
+        const JOURNAL: &str = "refuse a rollback journal beside the store file";
+
+        fn refused(step: &'static str) -> OpenError {
+            OpenError::Failed {
+                step,
+                class: ErrorClass::Other,
+                code: 0,
+            }
+        }
+
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set the mode");
+        }
+
+        fn mode(path: &Path) -> u32 {
+            fs::symlink_metadata(path).expect("read the mode").mode() & 0o777
+        }
+
+        fn standing(path: &Path) -> bool {
+            match fs::symlink_metadata(path) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => panic!("read an entry's metadata: {error}"),
+            }
+        }
+
+        type Listed = (OsString, u64, u64, u32, u64);
+
+        fn entries(dir: &Path) -> Vec<Listed> {
+            let listed = |name: OsString, path: &Path| {
+                let found = fs::symlink_metadata(path).expect("read an entry's metadata");
+                (name, found.ino(), found.nlink(), found.mode(), found.len())
+            };
+            let mut all: Vec<_> = fs::read_dir(dir)
+                .expect("read the directory")
+                .map(|found| {
+                    let found = found.expect("read an entry");
+                    listed(found.file_name(), &found.path())
+                })
+                .collect();
+            all.push(listed(".".into(), dir));
+            all.sort();
+            all
+        }
+
+        fn counted(dir: &Path) -> (Result<SqliteStore, OpenError>, usize) {
+            let opens = Cell::new(0);
+            let open = |path: &Path| {
+                opens.set(opens.get() + 1);
+                File::open(path)
+            };
+            let store = SqliteStore::enter(dir, clock(), &open, &File::sync_all);
+            (store, opens.get())
+        }
+
+        fn read(path: &Path) -> Vec<u8> {
+            fs::read(path).expect("read a file")
+        }
+
+        fn contents(dir: &Path, skipped: &str) -> Vec<(OsString, Vec<u8>)> {
+            let mut all: Vec<_> = fs::read_dir(dir)
+                .expect("read the directory")
+                .map(|found| found.expect("read an entry"))
+                .filter(|found| found.file_type().expect("read an entry's type").is_file())
+                .filter(|found| found.file_name() != skipped)
+                .map(|found| (found.file_name(), read(&found.path())))
+                .collect();
+            all.sort();
+            all
+        }
+
+        #[test]
+        fn an_empty_masked_log_stands_at_0600_ahead_of_the_directory_handle_and_the_record_reads() {
+            for (masked, main) in [
+                (0o000, 0o600),
+                (0o400, 0o600),
+                (0o200, 0o600),
+                (0o400, 0o700),
+            ] {
+                let dir = closed_store("masked-empty-log");
+                let row = format!("{masked:o} beside {main:o}");
+                set_mode(&dir.join(FILE_NAME), main);
+                let path = log(&dir);
+                File::create_new(&path).expect("make an empty log");
+                set_mode(&path, masked);
+                let made = fs::symlink_metadata(&path).expect("read the log").ino();
+                let index = dir.join(format!("{FILE_NAME}-shm"));
+                let journal = dir.join(format!("{FILE_NAME}-journal"));
+                let skipped = format!("{FILE_NAME}-wal");
+                for (blocker, planted, step) in
+                    [(&journal, 0o600, JOURNAL), (&index, 0o400, OPEN_FILE)]
+                {
+                    File::create_new(blocker).expect("make a blocking file");
+                    set_mode(blocker, planted);
+                    let before = (entries(&dir), contents(&dir, &skipped));
+                    let (answer, opens) = counted(&dir);
+                    assert_eq!(
+                        (answer.map(drop), opens),
+                        (Err(refused(step)), 0),
+                        "{row}: {step} beside the empty masked log answers ahead of the repair"
+                    );
+                    assert!(
+                        (entries(&dir), contents(&dir, &skipped)) == before,
+                        "{row}: the log keeps its mode and every file its bytes"
+                    );
+                    fs::remove_file(blocker).expect("remove the blocking file");
+                }
+                let seen = Cell::new(None);
+                let open = |at: &Path| {
+                    let found = fs::symlink_metadata(&path).expect("the log stands");
+                    let state = (found.ino(), found.len(), found.mode() & 0o777);
+                    seen.set(Some((state, standing(&index))));
+                    File::open(at)
+                };
+                let store = SqliteStore::enter(&dir, clock(), &open, &File::sync_all)
+                    .unwrap_or_else(|error| panic!("{row}: the store opens: {error}"));
+                assert_eq!(
+                    seen.get(),
+                    Some(((made, 0, 0o600), false)),
+                    "{row}: when the directory's handle opens, the same empty log stands at 0600 and no \
+                     index stands"
+                );
+                assert_eq!(
+                    mode(&path),
+                    main,
+                    "{row}: behind the open the engine gives the empty log the store file's mode"
+                );
+                assert!(holds(&store, 1), "{row}: the record reads");
+                assert_eq!(store.fault(), None, "{row}: the handle has no fault");
+                drop(store);
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn a_log_that_holds_frames_at_a_masked_mode_is_refused_and_keeps_its_frames() {
+            for masked in [0o200, 0o400, 0o000] {
+                let dir = logged_store("masked-log-with-frames");
+                let path = log(&dir);
+                let files = contents(&dir, "");
+                set_mode(&path, masked);
+                let before = entries(&dir);
+                let (answer, opens) = counted(&dir);
+                assert_eq!(
+                    (answer.map(drop), opens),
+                    (Err(refused(OPEN_FILE)), 0),
+                    "{masked:o}: the refusal comes ahead of the directory's handle"
+                );
+                assert_eq!(entries(&dir), before, "{masked:o}: the listing as found");
+                set_mode(&path, 0o600);
+                assert!(
+                    contents(&dir, "") == files,
+                    "{masked:o}: the log keeps its frames and every other file its bytes"
+                );
+                let store = SqliteStore::open(&dir, clock())
+                    .unwrap_or_else(|error| panic!("{masked:o}: the store opens: {error}"));
+                assert!(
+                    holds(&store, 1) && holds(&store, 2),
+                    "{masked:o}: both records read"
+                );
+                drop(store);
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn open_refuses_a_store_file_with_a_second_name_ahead_of_the_directory_handle() {
+            let dir = closed_store("second-name-of-the-store-file");
+            let outside = fresh("second-name-of-the-store-file-outside");
+            fs::create_dir(&outside).expect("make the second name's directory");
+            set_mode(&outside, 0o700);
+            let (main, second) = (dir.join(FILE_NAME), outside.join(FILE_NAME));
+            let single = fs::symlink_metadata(&main).expect("read the store file");
+            fs::hard_link(&main, &second).expect("a second name");
+            let found = fs::symlink_metadata(&main).expect("read the store file");
+            let (own, other) = (single.uid(), single.uid() ^ 1);
+            assert_eq!(
+                [
+                    one_name_and_owner(&single, own),
+                    one_name_and_owner(&single, other),
+                    one_name_and_owner(&found, other)
+                ],
+                [Ok(()), Err(refused(OWNER)), Err(OpenError::NotRegularFile)],
+                "one name of this user's, one name of another's, and two names of another's"
+            );
+            let bytes = read(&main);
+            let before = [&dir, &outside].map(|at| entries(at));
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "the count answers ahead of the directory's handle"
+            );
+            assert_eq!([&dir, &outside].map(|at| entries(at)), before);
+            assert!(read(&main) == bytes, "the store file keeps its bytes");
+            set_mode(&main, 0o640);
+            let masked = [&dir, &outside].map(|at| entries(at));
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "the count answers ahead of a group bit"
+            );
+            assert_eq!([&dir, &outside].map(|at| entries(at)), masked);
+            assert_eq!(read(&main), bytes);
+            set_mode(&main, 0o600);
+            assert_eq!([&dir, &outside].map(|at| entries(at)), before);
+            fs::remove_file(&second).expect("remove the second name");
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(|store| holds(&store, 1)), opens),
+                (Ok(true), 1),
+                "with one name the store opens and reads its record"
+            );
+            let path = log(&dir);
+            File::create_new(&path).expect("make an empty log");
+            set_mode(&path, 0o400);
+            fs::hard_link(&path, outside.join(format!("{FILE_NAME}-wal"))).expect("a second name");
+            let before = [&dir, &outside].map(|at| entries(at));
+            let bytes = (read(&main), read(&path));
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "an empty masked log with a second name keeps its landed answer"
+            );
+            assert_eq!(
+                preflight(&path),
+                Err(OpenError::NotRegularFile),
+                "on the adopted route the count answers ahead of a file of 0 bytes"
+            );
+            assert_eq!([&dir, &outside].map(|at| entries(at)), before);
+            assert!(
+                (read(&main), read(&path)) == bytes,
+                "both files keep their bytes"
+            );
+            fs::remove_file(outside.join(format!("{FILE_NAME}-wal")))
+                .expect("remove the log's second name");
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(|store| holds(&store, 1)), opens),
+                (Ok(true), 1),
+                "with one name the store opens beside its empty masked log and reads its record"
+            );
+            remove(&outside);
+            remove(&dir);
+        }
+
+        #[test]
+        fn the_repair_s_second_read_passes_a_vanished_name_and_refuses_new_bytes_or_another_file() {
+            let dir = fresh("the-repair-s-second-read");
+            fs::create_dir(&dir).expect("make the directory");
+            set_mode(&dir, 0o700);
+            let path = log(&dir);
+            let made = |at: &Path, mode: u32| {
+                drop(File::create_new(at).expect("make an empty file"));
+                set_mode(at, mode);
+                fs::symlink_metadata(at).expect("read the file")
+            };
+            let found = made(&path, 0o400);
+            fs::remove_file(&path).expect("the name vanishes");
+            assert_eq!(owner_only(&path, &found), Ok(()), "a vanished name");
+            assert!(!standing(&path), "the name stays absent");
+
+            for bytes in [&b"a"[..], b"a frame"] {
+                let found = made(&path, 0o400);
+                set_mode(&path, 0o600);
+                fs::write(&path, bytes).expect("the same file gains bytes");
+                set_mode(&path, 0o400);
+                let before = (entries(&dir), read(&path));
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "{} bytes at 0400",
+                    bytes.len()
+                );
+                assert_eq!(
+                    (entries(&dir), read(&path)),
+                    before,
+                    "{} bytes at 0400 as found",
+                    bytes.len()
+                );
+                set_mode(&path, 0o600);
+                assert_eq!(owner_only(&path, &found), Ok(()), "bytes at 0600");
+                assert_eq!((mode(&path), read(&path)), (0o600, bytes.to_vec()));
+                fs::remove_file(&path).expect("remove the log");
+            }
+
+            let other = dir.join(format!("{FILE_NAME}-shm"));
+            for planted in [0o400, 0o600] {
+                let found = made(&path, 0o400);
+                made(&other, planted);
+                fs::rename(&other, &path).expect("another file takes the name");
+                let before = entries(&dir);
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "another file at {planted:o}"
+                );
+                assert_eq!(
+                    entries(&dir),
+                    before,
+                    "another file at {planted:o} as found"
+                );
+                fs::remove_file(&path).expect("remove the other file");
+            }
+
+            let second = dir.join(FILE_NAME);
+            for planted in [0o400, 0o600] {
+                let found = made(&path, 0o400);
+                set_mode(&path, planted);
+                fs::hard_link(&path, &second).expect("a second name");
+                let before = entries(&dir);
+                assert_eq!(
+                    owner_only(&path, &found),
+                    Err(refused(OPEN_FILE)),
+                    "a second name at {planted:o}"
+                );
+                assert_eq!(
+                    entries(&dir),
+                    before,
+                    "a second name at {planted:o} as found"
+                );
+                fs::remove_file(&second).expect("remove the second name");
+                fs::remove_file(&path).expect("remove the log");
+            }
+
+            let found = made(&path, 0o400);
+            fs::rename(&path, &second).expect("the log's file moves to another name");
+            std::os::unix::fs::symlink(&second, &path).expect("a link at the log's name");
+            let before = entries(&dir);
+            assert_eq!(
+                owner_only(&path, &found),
+                Err(OpenError::NotRegularFile),
+                "a link to the same file"
+            );
+            assert_eq!(entries(&dir), before, "the link and its target as found");
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_log_past_the_frame_bound_is_refused_ahead_of_the_directory_handle() {
+            const AT_THE_BOUND: u64 = 32 + 268_402_654 * 536;
+            let dir = logged_store("log-past-the-frame-bound");
+            let (path, main) = (log(&dir), dir.join(FILE_NAME));
+            let skipped = format!("{FILE_NAME}-wal");
+            let (frames, files) = (read(&path), contents(&dir, &skipped));
+            let sized = |length: u64| {
+                let file = OpenOptions::new().write(true).open(&path);
+                let file = file.expect("open the log to set its length");
+                file.set_len(length).expect("set the log's length");
+            };
+            sized(AT_THE_BOUND + 536);
+            let before = entries(&dir);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(refused(LOG_LENGTH)), 0),
+                "one smallest frame past the bound answers ahead of the directory's handle"
+            );
+            assert_eq!(
+                preflight(&main),
+                Err(refused(LOG_LENGTH)),
+                "the adopted route's preflight"
+            );
+            assert_eq!(entries(&dir), before, "the listing as found");
+            assert!(
+                contents(&dir, &skipped) == files,
+                "every file but the log keeps its bytes"
+            );
+            let second = dir.join("second-name");
+            for (named, row) in [(&path, "the log"), (&main, "the store file")] {
+                fs::hard_link(named, &second).expect("a second name");
+                let linked = entries(&dir);
+                let (answer, opens) = counted(&dir);
+                assert_eq!(
+                    (answer.map(drop), opens),
+                    (Err(OpenError::NotRegularFile), 0),
+                    "a second name of {row} answers ahead of the log's length on the direct route"
+                );
+                assert_eq!(entries(&dir), linked);
+                for (name, bytes) in &files {
+                    assert_eq!(&read(&dir.join(name)), bytes);
+                }
+                fs::remove_file(&second).expect("remove the second name");
+            }
+            fs::hard_link(&main, &second).expect("a second name");
+            let linked = (entries(&dir), contents(&dir, &skipped));
+            assert_eq!(
+                preflight(&main),
+                Err(OpenError::NotRegularFile),
+                "a second name of the store file answers ahead of the log's length on the adopted route"
+            );
+            assert_eq!((entries(&dir), contents(&dir, &skipped)), linked);
+            fs::remove_file(&second).expect("remove the second name");
+            let kept = dir.join("kept-store-file");
+            fs::rename(&main, &kept).expect("move the store file");
+            fs::write(&main, [0]).expect("a store file of one byte");
+            set_mode(&main, 0o600);
+            let snapshot = || (entries(&dir), contents(&dir, &skipped));
+            let planted = snapshot();
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(refused(LOG_LENGTH)), 0),
+                "the log's length answers ahead of a store file of one byte on the direct route"
+            );
+            assert_eq!(snapshot(), planted);
+            assert_eq!(
+                preflight(&main),
+                Err(refused(LOG_LENGTH)),
+                "the log's length answers ahead of a store file of one byte on the adopted route"
+            );
+            assert_eq!(snapshot(), planted);
+            fs::remove_file(&main).expect("remove the store file of one byte");
+            fs::rename(&kept, &main).expect("move the store file back");
+            assert_eq!(
+                entries(&dir),
+                before,
+                "the listing as found behind the rows"
+            );
+            set_mode(&path, 0o640);
+            let before = entries(&dir);
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(refused(LOG_LENGTH)), 0),
+                "the length answers ahead of a group bit"
+            );
+            assert_eq!(entries(&dir), before, "the listing at 0640 as found");
+            assert!(
+                contents(&dir, &skipped) == files,
+                "every file but the log keeps its bytes at 0640"
+            );
+            sized(AT_THE_BOUND + 535);
+            let partial = snapshot();
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::ModeBits), 0),
+                "the last byte before the next whole frame passes the length on the direct route"
+            );
+            assert_eq!(snapshot(), partial);
+            set_mode(&path, 0o600);
+            assert_eq!(preflight(&main), Ok(()), "a part of the next frame passes");
+            sized(AT_THE_BOUND + 536);
+            let moved = dir.join("moved-log");
+            fs::rename(&path, &moved).expect("move the log");
+            std::os::unix::fs::symlink(&moved, &path).expect("a link at the log's name");
+            let linked = entries(&dir);
+            assert_eq!(preflight(&main), Ok(()), "the preflight follows no link");
+            let (answer, opens) = counted(&dir);
+            assert_eq!(
+                (answer.map(drop), opens),
+                (Err(OpenError::NotRegularFile), 0),
+                "a link at the log's name on the direct route"
+            );
+            assert_eq!(entries(&dir), linked);
+            assert_eq!(fs::read_link(&path).expect("read the link"), moved);
+            for (name, bytes) in &files {
+                assert_eq!(&read(&dir.join(name)), bytes);
+            }
+            fs::remove_file(&path).expect("remove the link");
+            fs::rename(&moved, &path).expect("move the log back");
+            sized(AT_THE_BOUND);
+            assert_eq!(preflight(&main), Ok(()), "the bound's own length passes");
+            sized(u64::try_from(frames.len()).expect("a length"));
+            assert!(read(&path) == frames, "the log's bytes are its frames");
+            let store = SqliteStore::open(&dir, clock()).expect("the store opens");
+            assert!(holds(&store, 1) && holds(&store, 2), "both records read");
+            drop(store);
+            remove(&dir);
+        }
+    }
 }
 
 #[test]
@@ -6427,6 +7001,21 @@ mod one_path {
     fn main_file(store: &SqliteStore) -> Option<PathBuf> {
         let inner = store.raw();
         inner.connection.as_ref()?.path().map(PathBuf::from)
+    }
+
+    #[test]
+    fn a_store_opens_through_a_link_above_it_at_its_canonical_path() {
+        let (mut case, [checked_above, checked, ..]) = fixture("one-path-stable-link");
+        let link = case.path().join("link");
+        symlink(&checked_above, &link).expect("link to the directory above the checked store");
+        case.planted("link");
+        let canonical = fs::canonicalize(&checked).expect("the checked store's canonical path");
+        let store = SqliteStore::open(&link.join("store"), clock()).expect("open through the link");
+        assert_eq!(main_file(&store), Some(canonical.join(FILE_NAME)));
+        assert_eq!(store.fault(), None);
+        assert!(store.get(&subject(1).key()).expect("get").is_some());
+        drop(store);
+        case.remove();
     }
 
     #[test]
