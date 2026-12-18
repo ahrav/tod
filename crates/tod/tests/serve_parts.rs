@@ -3107,7 +3107,12 @@ mod the_file_system_at_the_set_up {
             );
             let ((opened, asks), used) = uses(&case, &dirs, || set_up_asked(&case));
             let opened = opened.expect("the control opens");
-            assert!(!used.is_empty(), "the control: the watch sees the opens");
+            assert!(
+                used.iter().any(|(path, mask, name)| *path == dirs[1]
+                    && mask & watch::OPEN != 0
+                    && name == tod_store_sqlite::FILE_NAME),
+                "the control: the watch sees the open of the record store's file: {used:?}"
+            );
             assert!(parts_hold(&case), "the opened parts hold descriptors");
             drop(opened);
             assert_eq!(asks, leased(&case, &dirs), "a later start asks four times");
