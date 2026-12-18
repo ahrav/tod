@@ -53,14 +53,20 @@ pub const LINKS: usize = 2;
 
 pub const LINKS_PAST_ROOM: usize = 32;
 
-fn judged(case: &'static str, links: usize, seed: u64, oracle: Oracle) -> Report {
+pub const I4_LINKS: &str = "sim::i4::a_finish_counts_one_blob_and_one_verified_result_for_each_link";
+
+fn judged(
+    case: &'static str,
+    links: usize,
+    reviewer: Reviewer,
+    seed: u64,
+    oracle: Oracle,
+) -> Report {
     captured(case, seed, || {
         let plan = TaskPlan::new(&I6_CRASH_SHAPE, case, seed);
         let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
         scenario.fixture.links = links;
-        scenario
-            .slots
-            .insert(0, vec![Box::new(Reviewer::default())]);
+        scenario.slots.insert(0, vec![Box::new(reviewer)]);
         run(scenario, case, seed, oracle)
     })
 }
@@ -91,12 +97,19 @@ pub fn cases() -> Vec<Case> {
         Case {
             name: I4_RESULTS,
             invariant: 4,
-            run: |seed, oracle| judged(I4_RESULTS, LINKS, seed, oracle),
+            run: |seed, oracle| judged(I4_RESULTS, LINKS, Reviewer::default(), seed, oracle),
         },
         Case {
             name: I4_ROOM,
             invariant: 4,
-            run: |seed, oracle| judged(I4_ROOM, LINKS_PAST_ROOM, seed, oracle),
+            run: |seed, oracle| {
+                judged(I4_ROOM, LINKS_PAST_ROOM, Reviewer::default(), seed, oracle)
+            },
+        },
+        Case {
+            name: I4_LINKS,
+            invariant: 4,
+            run: |seed, oracle| judged(I4_LINKS, LINKS, Reviewer::on_links(), seed, oracle),
         },
     ]
 }

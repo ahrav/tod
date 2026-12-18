@@ -1,6 +1,6 @@
 use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
-use tod_core::records::{ClaimState, Key, ScopeId, TaskState};
+use tod_core::records::{ClaimState, ContentHash, EvidenceRef, Key, LinkId, ScopeId, TaskState};
 
 use crate::report::Failure;
 use crate::roles::operator::open_work;
@@ -18,6 +18,17 @@ pub mod witness {
     pub const NARROWED: [&str; 2] = ["review.narrowed_source", "review.narrowed_root"];
     pub const WIDENED: [&str; 2] = ["review.widened_source", "review.widened_root"];
     pub const TURNED: &str = "review.turned";
+    pub const STRIPPED: &str = "review.stripped";
+    pub const DOUBLED: &str = "review.doubled";
+    pub const ATTACHED: &str = "review.attached";
+    pub const UNSETTLED: &str = "review.unsettled";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blobs {
+    None,
+    One,
+    Two,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,10 +38,18 @@ enum Move {
     Narrow(usize),
     Widen(usize),
     Turn,
+    Strip,
+    Double,
+    Attach,
+    Unsettle,
 }
 
 impl Move {
     const FIRST: [Self; 3] = [Self::Dispute, Self::Narrow(1), Self::Turn];
+
+    /// `Strip` removes the blob of each finding's last link and `Double` adds a second blob to it.
+    /// `Unsettle` returns the result of each finding's last link to `ClaimState::Claimed`.
+    const LINKS: [Self; 3] = [Self::Strip, Self::Double, Self::Unsettle];
 
     const fn ordinal(self) -> usize {
         match self {
@@ -39,6 +58,10 @@ impl Move {
             Self::Widen(row) => 3 + row,
             Self::Verify => 5,
             Self::Turn => 6,
+            Self::Strip => 7,
+            Self::Double => 8,
+            Self::Attach => 9,
+            Self::Unsettle => 10,
         }
     }
 
@@ -49,6 +72,10 @@ impl Move {
             Self::Narrow(row) => witness::NARROWED[row],
             Self::Widen(row) => witness::WIDENED[row],
             Self::Turn => witness::TURNED,
+            Self::Strip => witness::STRIPPED,
+            Self::Double => witness::DOUBLED,
+            Self::Attach => witness::ATTACHED,
+            Self::Unsettle => witness::UNSETTLED,
         }
     }
 
@@ -57,7 +84,7 @@ impl Move {
             Self::Narrow(row) => Some((row, true)),
             Self::Widen(row) => Some((row, false)),
             Self::Turn => Some((0, true)),
-            Self::Dispute | Self::Verify => None,
+            _ => None,
         }
     }
 
@@ -65,18 +92,43 @@ impl Move {
         match self {
             Self::Dispute | Self::Turn => Some(ClaimState::Disputed),
             Self::Verify => Some(ClaimState::Verified),
-            Self::Narrow(_) | Self::Widen(_) => None,
+            Self::Unsettle => Some(ClaimState::Claimed),
+            _ => None,
+        }
+    }
+
+    const fn blobs(self) -> Option<Blobs> {
+        match self {
+            Self::Strip => Some(Blobs::None),
+            Self::Double => Some(Blobs::Two),
+            Self::Attach => Some(Blobs::One),
+            _ => None,
         }
     }
 }
 
 pub struct Reviewer {
     left: u32,
+    links: bool,
 }
 
 impl Default for Reviewer {
     fn default() -> Self {
-        Self { left: TRIPS }
+        Self {
+            left: TRIPS,
+            links: false,
+        }
+    }
+}
+
+impl Reviewer {
+    /// Each trip starts with a move from `Move::FIRST` or `Move::LINKS`.
+    #[must_use]
+    pub fn on_links() -> Self {
+        Self {
+            left: TRIPS,
+            links: true,
+        }
     }
 }
 
@@ -105,7 +157,7 @@ fn narrow(snapshot: &Snapshot, judged: &Judged, id: ScopeId) -> bool {
     }
 }
 
-fn disputed(snapshot: &Snapshot, judged: &Judged) -> bool {
+fn unverified(snapshot: &Snapshot, judged: &Judged) -> bool {
     let state = |id| match snapshot
         .records()
         .get(&Key::Claim(id))
@@ -115,7 +167,55 @@ fn disputed(snapshot: &Snapshot, judged: &Judged) -> bool {
         _ => None,
     };
     let mut states = judged.last.iter().copied().filter_map(state);
-    states.any(|state| state == ClaimState::Disputed)
+    states.any(|state| state != ClaimState::Verified)
+}
+
+/// For each finding, `copies` pairs the last link in key order with the first evidence entry of that link's
+/// result.
+fn copies(snapshot: &Snapshot, judged: &Judged) -> Vec<(LinkId, EvidenceRef)> {
+    let mut copies = Vec::new();
+    for &result in &judged.last {
+        let held = snapshot.records().get(&Key::Claim(result));
+        let Some(Record::Claim(claim)) = held.map(Versioned::record) else {
+            continue;
+        };
+        let links = snapshot
+            .records()
+            .values()
+            .filter_map(|held| match held.record() {
+                Record::Link(link) if link.to == claim.subject => Some(link.id),
+                _ => None,
+            });
+        if let (Some(link), Some(copy)) = (links.max(), claim.evidence.first()) {
+            copies.push((link, *copy));
+        }
+    }
+    copies
+}
+
+fn blobs(snapshot: &Snapshot, link: LinkId) -> usize {
+    match snapshot
+        .records()
+        .get(&Key::Link(link))
+        .map(Versioned::record)
+    {
+        Some(Record::Link(link)) => {
+            let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+            link.evidence.iter().filter(blob).count()
+        }
+        _ => 1,
+    }
+}
+
+fn evidence(copy: EvidenceRef, blobs: Blobs) -> Vec<EvidenceRef> {
+    let second = EvidenceRef::Blob(ContentHash::of(b"a second copy"));
+    let mut evidence = match blobs {
+        Blobs::None => Vec::new(),
+        Blobs::One => vec![copy],
+        Blobs::Two => vec![copy, second],
+    };
+    evidence.sort_unstable();
+    evidence
 }
 
 const fn next(disputed: bool, source: bool, root: bool) -> Option<Move> {
@@ -148,14 +248,22 @@ fn put(ctx: &mut SlotContext, keys: &[Key], change: impl Fn(Record) -> Option<Re
     stored.all(|(key, record)| ctx.world().read(&key) == Some(record))
 }
 
-fn apply(ctx: &mut SlotContext, judged: &Judged, rows: [ScopeId; 2], chosen: Move) -> bool {
-    let (grant, state) = (chosen.grant(), chosen.state());
+fn apply(
+    ctx: &mut SlotContext,
+    judged: &Judged,
+    rows: [ScopeId; 2],
+    copies: &[(LinkId, EvidenceRef)],
+    chosen: Move,
+) -> bool {
+    let (grant, state, blobs) = (chosen.grant(), chosen.state(), chosen.blobs());
     let scope = grant.map(|(row, _)| Key::Scope(rows[row]));
     let claims = judged.last.iter().copied().map(Key::Claim);
     let claims = claims.filter(|_| state.is_some());
-    let keys: Vec<Key> = scope.into_iter().chain(claims).collect();
-    put(ctx, &keys, |record| match (record, grant, state) {
-        (Record::Scope(mut scope), Some((_, narrows)), _) => {
+    let links = copies.iter().map(|&(link, _)| Key::Link(link));
+    let links = links.filter(|_| blobs.is_some());
+    let keys: Vec<Key> = scope.into_iter().chain(claims).chain(links).collect();
+    put(ctx, &keys, |record| match (record, grant, state, blobs) {
+        (Record::Scope(mut scope), Some((_, narrows)), ..) => {
             let authority = if narrows {
                 &judged.narrowed
             } else {
@@ -164,9 +272,14 @@ fn apply(ctx: &mut SlotContext, judged: &Judged, rows: [ScopeId; 2], chosen: Mov
             scope.authority = authority.clone();
             Some(Record::Scope(scope))
         }
-        (Record::Claim(mut claim), _, Some(state)) => {
+        (Record::Claim(mut claim), _, Some(state), _) => {
             claim.state = state;
             Some(Record::Claim(claim))
+        }
+        (Record::Link(mut link), _, _, Some(blobs)) => {
+            let copy = copies.iter().find(|(id, _)| *id == link.id)?.1;
+            link.evidence = evidence(copy, blobs);
+            Some(Record::Link(link))
         }
         _ => None,
     })
@@ -186,11 +299,19 @@ impl Role for Reviewer {
             .tasks()
             .any(|task| task.state == TaskState::Running);
         let mut candidates = Vec::new();
-        if let Some(chosen) = next(disputed(&snapshot, &judged), source, root) {
+        let copies = copies(&snapshot, &judged);
+        let malformed = copies.iter().any(|&(link, _)| blobs(&snapshot, link) != 1);
+        let back = if malformed {
+            Some(Move::Attach)
+        } else {
+            next(unverified(&snapshot, &judged), source, root)
+        };
+        if let Some(chosen) = back {
             candidates.push((chosen.ordinal(), chosen));
         } else if ctx.phase() == Phase::Fault && self.left > 0 && (running || open_work(&snapshot))
         {
-            for first in Move::FIRST {
+            let links = self.links.then_some(Move::LINKS);
+            for first in Move::FIRST.into_iter().chain(links.into_iter().flatten()) {
                 candidates.push((first.ordinal(), first));
             }
         }
@@ -200,7 +321,7 @@ impl Role for Reviewer {
             return Ok(Did::Idle);
         };
         attempt(ctx, Attempt("review", chosen.ordinal(), 0), |ctx| {
-            if apply(ctx, &judged, rows, chosen) {
+            if apply(ctx, &judged, rows, &copies, chosen) {
                 ctx.count(chosen.counter());
                 if starts {
                     self.left = self.left.saturating_sub(1);
