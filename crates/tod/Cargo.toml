@@ -46,6 +46,10 @@ name = "serve_bound"
 required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
+name = "serve_taken"
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
+
+[[test]]
 name = "shadow"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 

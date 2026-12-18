@@ -1,0 +1,944 @@
+//! The tests exercise the service's spool under volume exhaustion and process termination.
+
+#![cfg(target_os = "linux")]
+
+#[path = "../../tod-intake-spool/tests/support/kill.rs"]
+mod kill;
+#[path = "service/support.rs"]
+mod support;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::net::SocketAddr;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tod::cli::Command;
+use tod::operator::{self, Exit};
+use tod::serve::health::{Reason, Status};
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::run::{self, Faults, Stepped, Stepper, Wait, Woke};
+use tod::serve::setup::Opened;
+use tod::serve::stop::Stop;
+use tod::serve::wire;
+use tod::serve::{Stops, Tls};
+use tod_core::port_error::PortError;
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::records::{DeliveryKey, EventKind, EventStatus, Task, TaskState};
+use tod_core::verbs::{LEASE_TERM_MS, RESTART_BOUND};
+use tod_intake_spool::IntakeSpool;
+use tod_kernel::{EndCause, PassKind};
+use tod_listener_https::{Answer, Code, Handler, Refusals};
+
+use support::{Case, Keys, START, StoreClock};
+
+const TERM: u64 = LEASE_TERM_MS + 1;
+const TEST: &str = "child";
+const TOKEN: &str = "@tod-kill ";
+const FULL: &str = "full ";
+const HOST: &str = "host";
+const SENDER: &str = "sender ";
+const UP: &str = "up";
+const TAKEN: &str = "taken ";
+const ANSWERED: &str = "answered ";
+const PAGE_BYTES: usize = 4096;
+const VOLUME_KIB: usize = 64 * 1024;
+const ROUNDS: usize = 12;
+const STARTS: usize = 3;
+const HOST_DEADLINE: Duration = Duration::from_secs(120);
+
+fn spool_dir(layout: &Layout) -> PathBuf {
+    layout.data().join(SPOOL)
+}
+
+fn arrival(key: &str, len: usize) -> Arrival {
+    let name = DeliveryKey::new(key).expect("a delivery key");
+    let kind = EventKind::new("feed.mail").expect("an event kind");
+    let mut payload = key.as_bytes().to_vec();
+    payload.resize(payload.len().max(len), b'.');
+    Arrival::new(name, kind, Vec::new(), payload)
+}
+
+#[derive(Debug, Clone)]
+struct Sent {
+    key: String,
+    position: Option<u64>,
+    refusal: String,
+    dead: bool,
+}
+
+fn send(handle: &mut Result<IntakeSpool, String>, dir: &Path, key: &str, len: usize) -> Sent {
+    let (position, refusal, dead) = match handle {
+        Err(error) => (None, format!("no handle: {error}"), true),
+        Ok(spool) => match spool.append(&support::source(), &arrival(key, len)) {
+            Ok(position) => (Some(position.get()), String::new(), spool.is_dead()),
+            Err(error) => {
+                let refusal = format!("{:?}: {}", error.kind(), error.detail());
+                (None, refusal, spool.is_dead())
+            }
+        },
+    };
+    if dead {
+        *handle = IntakeSpool::open(dir).map_err(|error| format!("{error:?}"));
+    }
+    Sent {
+        key: key.to_owned(),
+        position,
+        refusal,
+        dead,
+    }
+}
+
+type Said = Arc<dyn Fn(&Sent) + Send + Sync>;
+
+fn silent() -> Said {
+    Arc::new(|_: &Sent| ())
+}
+
+fn produce(layout: &Layout, prefix: &str, count: usize, threads: usize, len: usize) -> Vec<Sent> {
+    produce_said(layout, prefix, [count, threads, len], &silent())
+}
+
+fn produce_said(layout: &Layout, prefix: &str, sizes: [usize; 3], said: &Said) -> Vec<Sent> {
+    let [count, threads, len] = sizes;
+    let dir = spool_dir(layout);
+    let senders: Vec<_> = (0..threads)
+        .map(|thread| {
+            let (dir, prefix, said) = (dir.clone(), prefix.to_owned(), Arc::clone(said));
+            std::thread::spawn(move || {
+                let mut handle = IntakeSpool::open(&dir).map_err(|error| format!("{error:?}"));
+                let keys = (thread..count).step_by(threads);
+                keys.map(|at| {
+                    let sent = send(&mut handle, &dir, &format!("{prefix}{at:03}"), len);
+                    said(&sent);
+                    sent
+                })
+                .collect::<Vec<Sent>>()
+            })
+        })
+        .collect();
+    let mut sent: Vec<Sent> = senders
+        .into_iter()
+        .flat_map(|sender| sender.join().expect("a sender's thread ends"))
+        .collect();
+    sent.sort_by(|a, b| a.key.cmp(&b.key));
+    sent
+}
+
+fn answers(sent: &[Sent]) -> String {
+    let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for one in sent {
+        let word = match one.position {
+            Some(_) => "taken".to_owned(),
+            None => one.refusal.clone(),
+        };
+        let count = counts.entry(word).or_default();
+        count.0 += 1;
+        count.1 += usize::from(one.dead);
+    }
+    let lines = counts.iter().map(|(word, (count, dead))| format!("{count} [{word}] dead {dead}"));
+    lines.collect::<Vec<_>>().join(", ")
+}
+
+const UNKNOWN: &str = "OutcomeUnknown: commit the write failed with code 13";
+const NO_HANDLE: &str = "no handle: ";
+
+fn kinds(sent: &[Sent]) -> String {
+    let refused = |one: &&Sent| one.position.is_none();
+    let unknown = |one: &&Sent| refused(one) && one.refusal == UNKNOWN && one.dead;
+    let closed = |one: &&Sent| refused(one) && one.refusal.starts_with(NO_HANDLE);
+    let (taken, unknown, closed) = (
+        sent.len() - sent.iter().filter(refused).count(),
+        sent.iter().filter(unknown).count(),
+        sent.iter().filter(closed).count(),
+    );
+    let other = sent.len() - taken - unknown - closed;
+    format!("kinds: taken {taken}, unknown {unknown}, no handle {closed}, other {other}")
+}
+
+fn unavailable() -> Handler {
+    Box::new(|_, _| Answer {
+        code: Code::Unavailable,
+        body: Vec::new(),
+    })
+}
+
+struct Up {
+    address: SocketAddr,
+    refusals: Refusals,
+}
+
+#[derive(Default)]
+struct Tally {
+    steps: AtomicUsize,
+    finished: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+fn tallied(tally: &Arc<Tally>) -> Stops {
+    let tally = Arc::clone(tally);
+    support::stops(move |stop| {
+        let Stop::Stepped(stepped) = stop else {
+            return;
+        };
+        tally.steps.fetch_add(1, Ordering::SeqCst);
+        if let Stepped::Passed(pass) = stepped {
+            match &pass.did {
+                PassKind::Ended(EndCause::Finished) => {
+                    tally.finished.fetch_add(1, Ordering::SeqCst);
+                }
+                PassKind::Ended(_) => {
+                    tally.failed.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+fn faults_line(opened: &Opened) -> impl Fn() -> String + use<> {
+    let (records, blobs) = (opened.records.clone(), opened.blobs.clone());
+    let spool = opened.spool.clone();
+    move || {
+        let records = records.fault();
+        let records = records.map(|fault| format!("{:?}/{}", fault.class(), fault.code()));
+        let blobs = blobs.fault();
+        let blobs = blobs.map(|fault| format!("{:?}/{}", fault.class, fault.code));
+        let spool = spool.is_dead().then(|| "dead".to_owned());
+        let shown = |read: Option<String>| read.unwrap_or_else(|| "-".to_owned());
+        format!(
+            "records={} blobs={} spool={}",
+            shown(records),
+            shown(blobs),
+            shown(spool)
+        )
+    }
+}
+
+fn entered(
+    root: &Path,
+    clock: &StoreClock,
+    tls: Tls,
+    wait: Wait,
+    tally: &Arc<Tally>,
+    up: &mpsc::Sender<Up>,
+) -> (u8, String) {
+    let args = tod::serve::args::parse(support::line()).expect("the deployment's line");
+    let stops = tallied(tally);
+    let Some(wired) = wire::wire(&args, root, &clock.host(), &stops, tls) else {
+        return (1, "unwired".to_owned());
+    };
+    let line = faults_line(&wired.opened);
+    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
+    let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
+        return (run::unhealthy(&mut health), format!("{} no worker", line()));
+    };
+    let settled = if wired.listener.wired() {
+        Status::Healthy
+    } else {
+        Status::Unhealthy(Reason::Gate)
+    };
+    if health.write(settled).is_err() {
+        return (1, format!("{} the settled line unwritten", line()));
+    }
+    let (address, refusals) = (wired.listener.address(), wired.listener.refusals());
+    let Ok(_serving) = wired.listener.serve(unavailable()) else {
+        let _ = health.write(Status::Unhealthy(Reason::Listener));
+        return (1, format!("{} no listener", line()));
+    };
+    let _ = up.send(Up { address, refusals });
+    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    (status, line())
+}
+
+struct Hosted {
+    up: Option<Up>,
+    ended: mpsc::Receiver<(u8, String)>,
+    tally: Arc<Tally>,
+}
+
+fn hosted(root: &Path, clock: &StoreClock, tls: Tls, wait: Wait) -> Hosted {
+    let (root, clock, tally) = (root.to_path_buf(), clock.clone(), Arc::<Tally>::default());
+    let (up, risen) = mpsc::channel();
+    let (end, ended) = mpsc::channel();
+    let counted = Arc::clone(&tally);
+    std::thread::spawn(move || {
+        let _ = end.send(entered(&root, &clock, tls, wait, &counted, &up));
+    });
+    let up = risen.recv_timeout(HOST_DEADLINE).ok();
+    Hosted { up, ended, tally }
+}
+
+impl Hosted {
+    fn end(&self) -> String {
+        let ended = match self.ended.recv_timeout(HOST_DEADLINE) {
+            Ok((status, line)) => format!("status {status}; {line}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => "status none: still running".to_owned(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => "status none: panicked".to_owned(),
+        };
+        let (steps, finished, failed) = (
+            self.tally.steps.load(Ordering::SeqCst),
+            self.tally.finished.load(Ordering::SeqCst),
+            self.tally.failed.load(Ordering::SeqCst),
+        );
+        format!("{ended}; steps {steps}, finished {finished}, ended otherwise {failed}")
+    }
+}
+
+#[derive(Default)]
+struct Pace {
+    over: AtomicBool,
+    hold: AtomicBool,
+    parked: AtomicBool,
+}
+
+impl Pace {
+    fn park(&self) {
+        self.hold.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        while !self.parked.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < HOST_DEADLINE, "the host reaches a wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn release(&self) {
+        self.hold.store(false, Ordering::SeqCst);
+    }
+}
+
+fn real(pace: &Arc<Pace>) -> Wait {
+    let (pace, mut after) = (Arc::clone(pace), 0);
+    Box::new(move |_| {
+        while pace.hold.load(Ordering::SeqCst) {
+            pace.parked.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        pace.parked.store(false, Ordering::SeqCst);
+        if pace.over.load(Ordering::SeqCst) {
+            after += 1;
+            if after >= 3 {
+                return Woke::Done;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        Woke::Again
+    })
+}
+
+fn made(clock: &StoreClock) -> Wait {
+    let (clock, mut waits) = (clock.clone(), 0);
+    Box::new(move |_| {
+        waits += 1;
+        clock.advance(TERM);
+        if waits >= ROUNDS {
+            Woke::Done
+        } else {
+            Woke::Again
+        }
+    })
+}
+
+fn caught<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read));
+    caught.unwrap_or_else(|panic| {
+        let text = panic.downcast_ref::<String>().cloned();
+        let text = text.or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+        Err(format!("panicked: {}", text.unwrap_or_default()))
+    })
+}
+
+fn heard(up: Option<&Up>, keys: &Keys) -> String {
+    let Some(up) = up else {
+        return "no listener".to_owned();
+    };
+    let request = b"POST /v1/intake HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+    let (address, client) = (up.address, support::client(keys, false));
+    let answer = caught(|| Ok(support::exchange(address, &client, request)));
+    let refused = up.refusals.read().direct;
+    match answer {
+        Ok(answer) => {
+            let text = String::from_utf8_lossy(&answer);
+            let line = text.lines().next().unwrap_or("no line");
+            format!("{line}; refusals counted {refused}")
+        }
+        Err(error) => format!("no answer: {error}; refusals counted {refused}"),
+    }
+}
+
+fn health_line(layout: &Layout) -> String {
+    let text = std::fs::read_to_string(layout.health()).unwrap_or_default();
+    let file: serde_json::Value = serde_json::from_str(text.trim()).unwrap_or_default();
+    let new = std::fs::metadata(layout.health_new()).map(|file| file.len());
+    format!(
+        "{}/{} of process {} (this process {}; health.json.new {:?})",
+        file["status"].as_str().unwrap_or("unread"),
+        file["reason"].as_str().unwrap_or("-"),
+        file["pid"],
+        std::process::id(),
+        new.ok()
+    )
+}
+
+fn free_pages(root: &Path) -> String {
+    let ran = Process::new("stat").args(["-f", "-c", "%a"]).arg(root).output();
+    ran.map_or_else(
+        |_| "unread".to_owned(),
+        |ran| String::from_utf8_lossy(&ran.stdout).trim().to_owned(),
+    )
+}
+
+struct Pending {
+    behind: u64,
+    count: usize,
+    keys: BTreeSet<String>,
+}
+
+fn pending(layout: &Layout) -> Result<Pending, String> {
+    let spool = IntakeSpool::open(&spool_dir(layout)).map_err(|error| format!("{error:?}"))?;
+    let source = support::source();
+    let port = |error: PortError| format!("{:?}: {}", error.kind(), error.detail());
+    let last = spool.last(&source).map_err(port)?;
+    let acked = spool.acked(&source).map_err(port)?;
+    let (mut keys, mut after, mut count) = (BTreeSet::new(), acked, 0);
+    loop {
+        let batch = spool.read(&source, after, 64).map_err(port)?;
+        if batch.arrivals().is_empty() {
+            break;
+        }
+        count += batch.arrivals().len();
+        let read = batch.arrivals().iter();
+        keys.extend(read.map(|arrival| arrival.key().as_str().to_owned()));
+        after = batch.position();
+    }
+    Ok(Pending {
+        behind: last.get() - acked.get(),
+        count,
+        keys,
+    })
+}
+
+type Ends = Vec<(EventStatus, Option<TaskState>)>;
+
+struct Stored {
+    events: BTreeMap<String, Ends>,
+    tasks: usize,
+    done: usize,
+    bound: usize,
+    grants: u32,
+}
+
+fn stored(layout: &Layout, clock: &StoreClock) -> Result<Stored, String> {
+    let opened = tod::stores::open_on(layout.data(), clock.host());
+    let opened = opened.map_err(|error| format!("{error:?}"))?;
+    let (found, tasks) = (
+        support::events(&opened.records),
+        support::tasks(&opened.records),
+    );
+    let mut events: BTreeMap<String, Ends> = BTreeMap::new();
+    for event in &found {
+        let task = event.task.and_then(|id| tasks.iter().find(|task| task.id == id));
+        let key = event.delivery_id.key().as_str().to_owned();
+        let ends = events.entry(key).or_default();
+        ends.push((event.status, task.map(|task| task.state)));
+    }
+    let at_bound = |task: &&Task| u64::from(task.grants_since_step) >= u64::from(RESTART_BOUND);
+    let open = tasks.iter().filter(|task| task.state != TaskState::Done);
+    Ok(Stored {
+        events,
+        tasks: tasks.len(),
+        done: tasks.iter().filter(|task| task.state == TaskState::Done).count(),
+        bound: tasks.iter().filter(at_bound).count(),
+        grants: open.map(|task| task.grants_since_step).max().unwrap_or(0),
+    })
+}
+
+const ENDED: (EventStatus, Option<TaskState>) = (EventStatus::Handled, Some(TaskState::Done));
+
+fn seen(layout: &Layout, clock: &StoreClock, sent: &[Sent]) -> String {
+    let spool = caught(|| pending(layout));
+    let records = caught(|| stored(layout, clock));
+    let taken = sent.iter().filter(|one| one.position.is_some());
+    let taken: Vec<&str> = taken.map(|one| one.key.as_str()).collect();
+    let judged = match (&spool, &records) {
+        (Ok(spool), Ok(records)) => {
+            let held = |key: &&&str| spool.keys.contains(**key) || records.events.contains_key(**key);
+            let absent = taken.len() - taken.iter().filter(held).count();
+            let refused = sent.iter().filter(|one| one.position.is_none());
+            let kept = |one: &&Sent| held(&&one.key.as_str());
+            let kept = refused.filter(kept).count();
+            let doubled = records.events.values().filter(|ends| ends.len() > 1).count();
+            let ended = |one: &&Sent| records.events.get(&one.key).is_some_and(|ends| *ends == [ENDED]);
+            let ended = sent.iter().filter(ended).count();
+            format!(
+                "taken {}, absent {absent}, refused and stored {kept}, doubled {doubled}, ended {ended} \
+                 of {}",
+                taken.len(),
+                sent.len()
+            )
+        }
+        _ => format!("taken {}, unjudged", taken.len()),
+    };
+    let spool = match spool {
+        Ok(spool) => format!(
+            "spool: {} positions behind the last, {} deliveries, {} keys",
+            spool.behind,
+            spool.count,
+            spool.keys.len()
+        ),
+        Err(error) => format!("spool unread: {error}"),
+    };
+    let records = match records {
+        Ok(records) => format!(
+            "records: {} keys under events, {} tasks, {} done, {} at the bound, {} grants at most on \
+             an open task",
+            records.events.len(),
+            records.tasks,
+            records.done,
+            records.bound,
+            records.grants
+        ),
+        Err(error) => format!("records unread: {error}"),
+    };
+    format!("{judged}; {spool}; {records}")
+}
+
+fn alerts(layout: &Layout, root: &Path, clock: &StoreClock) -> String {
+    let listed = caught(|| {
+        let ports = support::operator_ports(layout, clock);
+        let root = root.to_path_buf();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = operator::run(&Command::Status { root }, &ports, &mut out, &mut err);
+        if exit != Exit::Ran {
+            return Err(String::from_utf8_lossy(&err).into_owned());
+        }
+        let text = String::from_utf8_lossy(&out);
+        let alerts = text.lines().filter(|line| line.starts_with("alert "));
+        Ok(alerts.map(str::to_owned).collect::<Vec<_>>())
+    });
+    match listed {
+        Ok(alerts) => format!("alerts {alerts:?}"),
+        Err(error) => format!("status unread: {error}"),
+    }
+}
+
+fn resent(layout: &Layout, sent: &[Sent], len: usize) -> Vec<Sent> {
+    let dir = spool_dir(layout);
+    let mut handle = IntakeSpool::open(&dir).map_err(|error| format!("{error:?}"));
+    let refused = sent.iter().filter(|one| one.position.is_none());
+    refused
+        .map(|one| send(&mut handle, &dir, &one.key, len))
+        .collect()
+}
+
+fn fill_volume_but(fill: &Path, free_pages: usize) {
+    let kept = filled_but(fill, free_pages);
+    kept.expect("the volume holds the freed pages");
+}
+
+fn filled_but(fill: &Path, free_pages: usize) -> Option<usize> {
+    let mut file = std::fs::File::create_new(fill).expect("the fill file is made");
+    let (page, mut pages) = ([0_u8; PAGE_BYTES], 0_usize);
+    while file.write_all(&page).is_ok() {
+        pages += 1;
+    }
+    let kept = pages.checked_sub(free_pages);
+    let cut = file.set_len((kept.unwrap_or(0) * PAGE_BYTES) as u64);
+    cut.expect("the fill file is cut");
+    kept
+}
+
+fn numbers<const N: usize>(spec: &str) -> [usize; N] {
+    let numbers = spec.split(' ').map(str::parse::<usize>);
+    let numbers: Vec<usize> = numbers.map(|number| number.expect("a number")).collect();
+    let count = numbers.len();
+    numbers
+        .try_into()
+        .unwrap_or_else(|_| panic!("{spec} names {count} numbers where {N} stand"))
+}
+
+fn restarted(root: &Path, clock: &StoreClock, keys: &Keys, most: usize) -> Vec<String> {
+    let mut starts = Vec::new();
+    for _ in 0..most {
+        let next = hosted(root, clock, keys.tls(), made(clock));
+        let ended = next.end();
+        let clean = ended.starts_with("status 0;");
+        starts.push(ended);
+        if clean {
+            break;
+        }
+    }
+    starts
+}
+
+fn full_child(spec: &str) {
+    let [free, count, threads, len, stuck] = numbers(spec);
+    let root = kill::dir();
+    let (clock, keys) = (StoreClock::at(START), support::keys());
+    let layout = Layout::new(&root).expect("the root resolves");
+    let pace = Arc::new(Pace::default());
+    let first = hosted(&root, &clock, keys.tls(), real(&pace));
+    assert!(first.up.is_some(), "the first host serves on its volume");
+    let before = heard(first.up.as_ref(), &keys);
+    let fill = root.join("fill");
+    pace.park();
+    fill_volume_but(&fill, free);
+    pace.release();
+    let sent = produce(&layout, "a", count, threads, len);
+    let listener = heard(first.up.as_ref(), &keys);
+    pace.over.store(true, Ordering::SeqCst);
+    let ended = first.end();
+    kill::report(&format!("answers: {}", answers(&sent)));
+    kill::report(&kinds(&sent));
+    kill::report(&format!(
+        "first host: {ended}; health {}; listener before the fill: {before}; behind the senders: \
+         {listener}; free pages {}",
+        health_line(&layout),
+        free_pages(&root)
+    ));
+    kill::report(&format!("while full: {}", seen(&layout, &clock, &sent)));
+    let mut fills = vec![fill];
+    for start in 0..stuck {
+        let fill = root.join(format!("fill-{start}"));
+        let _ = filled_but(&fill, free);
+        fills.push(fill);
+        let starts = restarted(&root, &clock, &keys, 1);
+        kill::report(&format!(
+            "start {start} while full: {starts:?}; health {}; free pages {}",
+            health_line(&layout),
+            free_pages(&root)
+        ));
+    }
+    for fill in &fills {
+        std::fs::remove_file(fill).expect("a fill file is removed");
+    }
+    kill::report(&format!("freed: {}", seen(&layout, &clock, &sent)));
+    let again = resent(&layout, &sent, len);
+    kill::report(&format!("sent again: {}", answers(&again)));
+    let starts = restarted(&root, &clock, &keys, STARTS);
+    kill::report(&format!(
+        "new starts: {starts:?}; health {}",
+        health_line(&layout)
+    ));
+    kill::report(&format!(
+        "at the end: {}; {}; free pages {}",
+        seen(&layout, &clock, &sent),
+        alerts(&layout, &root, &clock),
+        free_pages(&root)
+    ));
+}
+
+#[test]
+fn child() {
+    let Some(role) = kill::role() else {
+        return;
+    };
+    if let Some(spec) = role.strip_prefix(FULL) {
+        return full_child(spec);
+    }
+    if role == HOST {
+        return host_child();
+    }
+    if let Some(spec) = role.strip_prefix(SENDER) {
+        return sender_child(spec);
+    }
+    panic!("the role {role} names no child of this test binary");
+}
+
+fn host_child() {
+    let root = kill::dir();
+    let clock = StoreClock::at(START);
+    let pace = Arc::new(Pace::default());
+    let host = hosted(&root, &clock, support::tls(), real(&pace));
+    assert!(host.up.is_some(), "the host serves");
+    kill::report(UP);
+    kill::block()
+}
+
+fn sender_child(spec: &str) {
+    let sizes: [usize; 3] = numbers(spec);
+    let layout = Layout::new(&kill::dir()).expect("the root resolves");
+    let said: Said = Arc::new(|sent: &Sent| {
+        if sent.position.is_some() {
+            kill::report(&format!("{TAKEN}{}", sent.key));
+        }
+    });
+    kill::report(UP);
+    let sent = produce_said(&layout, "a", sizes, &said);
+    kill::report(&format!("{ANSWERED}{}", answers(&sent)));
+    kill::block()
+}
+
+fn started(case: &Case, role: &str) -> support::Child {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let mut command = Process::new(exe);
+    command
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", role)
+        .env("TOD_KILL_DIR", case.root())
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = support::Child::start(command, role);
+    assert_eq!(child.line(support::OUT, TOKEN), format!("{TOKEN}{UP}"));
+    child
+}
+
+fn killed(child: support::Child, behind: Instant, micros: u64) -> Vec<String> {
+    while behind.elapsed() < Duration::from_micros(micros) {
+        std::hint::spin_loop();
+    }
+    assert!(child.signal(9), "the signal is sent");
+    let ran = child.kill();
+    assert_eq!(ran.status.signal(), Some(9), "SIGKILL ended the child");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    lines.map(str::to_owned).collect()
+}
+
+fn restarted_line(case: &Case, clock: &StoreClock, keys: &Keys, sent: &[Sent]) -> String {
+    let starts = restarted(case.root(), clock, keys, STARTS);
+    let layout = case.layout();
+    format!(
+        "new starts: {starts:?}; health {}; at the end: {}; {}",
+        health_line(&layout),
+        seen(&layout, clock, sent),
+        alerts(&layout, case.root(), clock)
+    )
+}
+
+fn killed_host(micros: u64, sizes: [usize; 3]) -> String {
+    let case = Case::new("serve-taken-killed-host");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let host = started(&case, HOST);
+    let behind = Instant::now();
+    let senders = {
+        let layout = layout.clone();
+        std::thread::spawn(move || produce_said(&layout, "a", sizes, &silent()))
+    };
+    let _ = killed(host, behind, micros);
+    let sent = senders.join().expect("the senders end");
+    let line = format!(
+        "answers: {}; behind the kill: {}; {}",
+        answers(&sent),
+        seen(&layout, &clock, &sent),
+        restarted_line(&case, &clock, &keys, &sent)
+    );
+    case.finish();
+    line
+}
+
+fn killed_sender(micros: u64, sizes: [usize; 3]) -> String {
+    let case = Case::new("serve-taken-killed-sender");
+    let (clock, keys, layout) = (StoreClock::at(START), support::keys(), case.layout());
+    let pace = Arc::new(Pace::default());
+    let host = hosted(case.root(), &clock, keys.tls(), real(&pace));
+    assert!(host.up.is_some(), "the host serves");
+    let [count, threads, len] = sizes;
+    let sender = started(&case, &format!("{SENDER}{count} {threads} {len}"));
+    let lines = killed(sender, Instant::now(), micros);
+    pace.over.store(true, Ordering::SeqCst);
+    let ended = host.end();
+    let told = lines.iter().filter_map(|line| line.strip_prefix(TAKEN));
+    let told: BTreeSet<&str> = told.collect();
+    let whole = lines.iter().any(|line| line.starts_with(ANSWERED));
+    let sent = (0..count).map(|at| {
+        let key = format!("a{at:03}");
+        Sent {
+            position: told.contains(key.as_str()).then_some(0),
+            key,
+            refusal: "no answer read".to_owned(),
+            dead: false,
+        }
+    });
+    let sent: Vec<Sent> = sent.collect();
+    let before = seen(&layout, &clock, &sent);
+    let again = resent(&layout, &sent, len);
+    let line = format!(
+        "told {} of {count}, every answer given: {whole}; host: {ended}; behind the kill: {before}; \
+         sent again: {}; {}",
+        told.len(),
+        answers(&again),
+        restarted_line(&case, &clock, &keys, &sent)
+    );
+    case.finish();
+    line
+}
+
+#[test]
+#[ignore = "a count for a table: TOD_TAKEN_KILLS holds the kind (0 the host's process, 1 the senders'), the \
+            count of kills, the least and the greatest delay in microseconds, the count of arrivals, the \
+            count of sender threads and the payload's length"]
+fn a_count_of_kills_under_senders() {
+    let spec = std::env::var("TOD_TAKEN_KILLS").expect("TOD_TAKEN_KILLS is set");
+    let [kind, kills, least, most, count, threads, len] = numbers(&spec);
+    let mut draws = kill::Draws::new(kill::seed());
+    for kill in 0..kills {
+        let micros = draws.within(least as u64, most as u64);
+        let line = match kind {
+            0 => killed_host(micros, [count, threads, len]),
+            _ => killed_sender(micros, [count, threads, len]),
+        };
+        eprintln!("taken: kill {kill}: kind {kind}, {micros} us: {line}");
+    }
+}
+
+const NAMESPACE: &str = "a mount namespace of the case's own with a tmpfs";
+
+fn namespaces() -> bool {
+    let mut probe = Process::new("unshare");
+    let probe = probe.args(["-Urm", "true"]).stdin(Stdio::null()).output();
+    probe.is_ok_and(|ran| ran.status.success())
+}
+
+fn volume_kib() -> usize {
+    let set = std::env::var("TOD_TAKEN_VOLUME_KIB");
+    set.map_or(VOLUME_KIB, |kib| kib.parse().expect("a count of KiB"))
+}
+
+fn on_a_volume(case: &Case, name: &str, role: &str) -> Vec<String> {
+    let vol = case.root().join(name);
+    std::fs::create_dir(&vol).expect("the mount point is made");
+    let script = format!(
+        "mount -t tmpfs -o size={}k,mode=700 tmpfs \"$1\" || exit 71; shift; exec \"$@\"",
+        volume_kib()
+    );
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let ran = Process::new("unshare")
+        .args(["-Urm", "sh", "-c", &script, "sh"])
+        .arg(&vol)
+        .arg(exe)
+        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+        .env("TOD_KILL_ROLE", role)
+        .env("TOD_KILL_DIR", &vol)
+        .env("TOD_KILL_PARENT", std::process::id().to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("the case runs in a mount namespace");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    let err = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        ran.status.success(),
+        "the child on the volume: {out}\n{err}"
+    );
+    let lines = out.lines().filter_map(|line| line.strip_prefix(TOKEN));
+    lines.map(str::to_owned).collect()
+}
+
+#[test]
+#[ignore = "a sweep for a table: TOD_TAKEN_SWEEP holds the first, the last and the step of the count of free \
+            pages, the count of arrivals, the count of sender threads, the payload's length and the count \
+            of starts while the volume is full"]
+fn a_sweep_of_free_pages_under_senders() {
+    let spec = std::env::var("TOD_TAKEN_SWEEP").expect("TOD_TAKEN_SWEEP is set");
+    let [first, last, step, count, threads, len, stuck] = numbers(&spec);
+    assert!(namespaces(), "{NAMESPACE}");
+    let case = Case::new("serve-taken-full-sweep");
+    for free in (first..=last).step_by(step) {
+        let role = format!("{FULL}{free} {count} {threads} {len} {stuck}");
+        for line in on_a_volume(&case, &format!("vol-{free}"), &role) {
+            eprintln!("taken: full: free {free}: {line}");
+        }
+    }
+    case.finish();
+}
+
+const SENDERS: [usize; 3] = [64, 8, 0];
+
+fn ended_whole(row: &str, count: usize) {
+    let (_, starts) = row.split_once("new starts: ").expect("the row's new starts");
+    let (starts, end) = starts.split_once("at the end: ").expect("the row's end");
+    assert!(starts.starts_with("[\"status 0;"), "the first new start: {row}");
+    let holds = [
+        "absent 0, ".to_owned(),
+        "doubled 0, ".to_owned(),
+        format!("ended {count} of {count}; "),
+        "spool: 0 positions behind the last, 0 deliveries, 0 keys; ".to_owned(),
+        format!("{count} tasks, {count} done, 0 at the bound, "),
+        "alerts []".to_owned(),
+    ];
+    for held in holds {
+        assert!(end.contains(&held), "{held}: {row}");
+    }
+}
+
+fn found<'a>(lines: &'a [String], head: &str) -> &'a str {
+    let found = lines.iter().find(|line| line.starts_with(head));
+    found.unwrap_or_else(|| panic!("a line {head} among {lines:?}"))
+}
+
+fn judged_whole(line: &str) {
+    if !line.contains("unjudged") {
+        assert!(line.contains("absent 0, "), "{line}");
+        assert!(line.contains("doubled 0, "), "{line}");
+    }
+}
+
+#[test]
+fn a_volume_that_fills_under_64_senders_loses_no_taken_delivery_and_heals_with_the_space() {
+    if !namespaces() {
+        return support::waived("taken-full-volume", NAMESPACE);
+    }
+    let case = Case::new("serve-taken-full");
+    let [count, threads, len] = SENDERS;
+    let (mut refused, mut ended) = (0, 0);
+    for free in [0, 40, 200, 360, 600, 4000] {
+        let role = format!("{FULL}{free} {count} {threads} {len} 2");
+        let lines = on_a_volume(&case, &format!("vol-{free}"), &role);
+        eprintln!("taken: full: free {free}: {lines:?}");
+        let kinds = found(&lines, "kinds: ");
+        assert!(kinds.ends_with(", other 0"), "{kinds}");
+        let first = found(&lines, "first host: ");
+        let faulted = !first.contains("; records=- blobs=- spool=-; ");
+        assert_eq!(first.starts_with("first host: status 1;"), faulted, "{first}");
+        assert!(faulted || first.starts_with("first host: status 0;"), "{first}");
+        judged_whole(found(&lines, "while full: "));
+        judged_whole(found(&lines, "freed: "));
+        let again = found(&lines, "sent again: ");
+        let all_taken = again.ends_with(" [taken] dead 0") && !again.contains(", ");
+        assert!(again == "sent again: " || all_taken, "{again}");
+        let row = format!(
+            "{}; {}",
+            found(&lines, "new starts: "),
+            found(&lines, "at the end: ")
+        );
+        ended_whole(&row, count);
+        refused += usize::from(!kinds.contains(&format!("taken {count}, ")));
+        ended += usize::from(faulted);
+    }
+    assert!(refused > 0, "a count of free pages refuses a sender");
+    assert!(ended > 0, "a count of free pages ends the first host");
+    case.finish();
+}
+
+#[test]
+fn a_kill_of_the_host_under_64_senders_loses_no_taken_delivery() {
+    let mut draws = kill::Draws::new(kill::seed());
+    for kill in 0..4 {
+        let micros = draws.within(0, 800_000);
+        let row = killed_host(micros, SENDERS);
+        eprintln!("taken: kill {kill} of the host, {micros} us: {row}");
+        assert!(row.starts_with("answers: 64 [taken] dead 0; "), "{row}");
+        ended_whole(&row, SENDERS[0]);
+    }
+}
+
+#[test]
+fn a_kill_of_the_senders_loses_no_delivery_they_were_told_and_doubles_none() {
+    let mut draws = kill::Draws::new(kill::seed());
+    for kill in 0..4 {
+        let micros = draws.within(0, 120_000);
+        let row = killed_sender(micros, SENDERS);
+        eprintln!("taken: kill {kill} of the senders, {micros} us: {row}");
+        let (_, behind) = row.split_once("behind the kill: ").expect("the row's first read");
+        judged_whole(behind.split_once("; sent again: ").expect("the resend").0);
+        ended_whole(&row, SENDERS[0]);
+    }
+}
