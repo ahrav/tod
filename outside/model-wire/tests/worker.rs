@@ -156,6 +156,7 @@ struct Seen {
     heard: Vec<String>,
     tasks: BTreeMap<String, usize>,
     settled: u64,
+    alerts: usize,
 }
 
 fn scenario(model: Arc<dyn ModelAccess>, arm: Arm) -> Seen {
@@ -258,11 +259,14 @@ fn drive(
         _ => 0,
     };
     let heard = heard.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let alerts = ports.record_store().scan(RecordKind::Note);
+    let alerts = alerts.expect("the store scans its notes").len();
     Seen {
         runs,
         heard,
         tasks,
         settled,
+        alerts,
     }
 }
 
@@ -329,8 +333,8 @@ fn the_worker_under_a_bill_above_the_quote() {
         let billed: u64 = subject.provider.billed().iter().sum();
         let requests = subject.provider.requests().len();
         println!(
-            "{name}\ttasks {:?}, settled {}, billed {billed} for {requests} requests",
-            seen.tasks, seen.settled
+            "{name}\ttasks {:?}, settled {}, billed {billed} for {requests} requests, {} notes",
+            seen.tasks, seen.settled, seen.alerts
         );
     }
 }
@@ -368,8 +372,8 @@ fn a_wait_budget_under_bills_above_the_quote() {
         let billed: u64 = subject.provider.billed().iter().sum();
         let requests = subject.provider.requests().len();
         println!(
-            "{name}\ta wait budget of {BUDGET}: settled {}, billed {billed} for {requests} requests",
-            seen.settled
+            "{name}\ta wait budget of {BUDGET}: settled {}, billed {billed} for {requests} requests, {} notes",
+            seen.settled, seen.alerts
         );
     }
 }

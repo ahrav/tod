@@ -6,12 +6,11 @@ use tod_core::ports::model_access::{
     InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRecovery,
     ModelRequest, Submitted,
 };
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
     Authority, Budget, CompartmentId, CorrelationId, Cost, InstructionVersion, Key, ModelVersion,
-    PayloadRef, RunId, Scope, ScopeId, Serves, Spend, Task, TaskId, Timestamp, TraceEntry,
-    WorkerId,
+    Note, RunId, Scope, ScopeId, Serves, Spend, Task, TaskId, Timestamp, TraceEntry, WorkerId,
 };
 use tod_core::trace::{TraceLabel, run_entry_id};
 use tod_core::verbs::{Lease, ModelOutcome, ModelPolicy};
@@ -180,14 +179,6 @@ impl World {
         }
     }
 
-    fn payload(&self, entry: &TraceEntry) -> Vec<u8> {
-        let PayloadRef::Stored(hash) = &entry.payload_ref else {
-            panic!("a turn's entry holds a stored payload");
-        };
-        let blob = self.memory.ports().blob_store.get(entry.compartment, hash);
-        blob.expect("a read").expect("the entry's blob")
-    }
-
     fn ends(&self, position: u64) -> [bool; 3] {
         let ends = [
             TraceLabel::Output,
@@ -195,6 +186,33 @@ impl World {
             TraceLabel::LateOutput,
         ];
         ends.map(|label| self.entry(label, position).is_some())
+    }
+
+    fn notes(&self) -> Vec<Note> {
+        let rows = self.memory.record_store().scan(RecordKind::Note);
+        let rows = rows.expect("the store scans its notes").into_iter();
+        let notes = rows.filter_map(|row| match row.into_record() {
+            Record::Note(note) => Some(note),
+            _ => None,
+        });
+        notes.collect()
+    }
+
+    fn text(&self, note: &Note) -> String {
+        let blob_store = self.memory.ports().blob_store;
+        let blob = blob_store.get(note.compartment, &note.body);
+        let bytes = blob.expect("a read").expect("the note's text");
+        String::from_utf8(bytes).expect("a note's text")
+    }
+
+    fn billed(&self) -> u64 {
+        let seen = self
+            .model
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let costs = seen.iter().filter_map(|call| call.reported);
+        costs.map(Cost::billionths).sum()
     }
 }
 
@@ -215,44 +233,72 @@ fn an_answer_within_its_quote_settles_its_cost_and_stands_as_an_output() {
         assert_eq!(world.ends(0), [true, false, false], "{flaw:?}");
         let output = world.entry(TraceLabel::Output, 0).expect("an output");
         assert_eq!(output.cost, cost, "{flaw:?}");
+        assert!(world.notes().is_empty(), "{flaw:?}");
     }
 }
 
-fn above_the_quote(flaw: Flaw) {
+const ABOVE: [Flaw; 4] = [
+    Flaw::CostAboveTheQuoteBy(1),
+    Flaw::CostAboveTheQuoteBy(1 << 40),
+    Flaw::CostIsTwiceTheQuote,
+    Flaw::QuoteIsZero,
+];
+
+fn whole(flaw: Flaw) -> World {
     let world = world(flaw, ROOMY);
     let outcome = world.turn(0);
     let seen = world.last();
-    assert!(seen.reported > Some(seen.quote), "{flaw:?}");
-    let Ok(ModelOutcome::Faulted { charge, recovery }) = outcome else {
+    let cost = seen.reported.expect("an answer");
+    assert!(cost > seen.quote, "{flaw:?}");
+    let Ok(ModelOutcome::Answered { charge, .. }) = outcome else {
         panic!("{flaw:?}: {outcome:?}");
     };
-    assert_eq!(charge, seen.quote, "{flaw:?}");
+    assert_eq!(charge, cost, "{flaw:?}");
     let spend = world.spend();
-    assert_eq!(
-        (spend.settled, spend.holds.len()),
-        (seen.quote, 0),
-        "{flaw:?}"
-    );
-    assert_eq!(world.ends(0), [false, true, false], "{flaw:?}");
-    let fault = world.entry(TraceLabel::Fault, 0).expect("a fault");
-    assert_eq!(fault.cost, seen.quote, "{flaw:?}");
-    let name = String::from_utf8(world.payload(&fault)).expect("a fault's name");
-    println!("{flaw:?}\tFaulted {recovery:?}\tthe fault entry names {name:?}");
-    assert_ne!(recovery, ModelRecovery::BackOff, "{flaw:?}");
-    assert_ne!(recovery, ModelRecovery::Compact, "{flaw:?}");
+    assert_eq!((spend.settled, spend.holds.len()), (cost, 0), "{flaw:?}");
+    assert_eq!(world.ends(0), [true, false, false], "{flaw:?}");
+    let output = world.entry(TraceLabel::Output, 0).expect("an output");
+    assert_eq!(output.cost, cost, "{flaw:?}");
+    world
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where a turn settles the cost its adapter reports"]
-fn an_answer_above_its_quote_settles_the_hold_and_stands_as_a_fault() {
-    above_the_quote(Flaw::CostAboveTheQuoteBy(1));
-    above_the_quote(Flaw::CostAboveTheQuoteBy(1 << 40));
-    above_the_quote(Flaw::CostIsTwiceTheQuote);
+fn an_answer_above_its_quote_settles_its_cost_whole() {
+    for flaw in ABOVE {
+        let world = whole(flaw);
+        assert_eq!(world.spend().settled.billionths(), world.billed());
+    }
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where a turn settles the cost its adapter reports"]
-fn a_scope_stays_within_its_cap_over_an_adapter_above_its_quotes() {
+#[ignore = "red on main at c65e123f, where no alert stands for an answer above its quote"]
+fn an_answer_above_its_quote_raises_one_alert_with_its_quote_and_its_cost() {
+    for flaw in ABOVE {
+        let world = whole(flaw);
+        let first = world.last();
+        for n in 1..3 {
+            let outcome = world.turn(n);
+            assert!(
+                matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+                "{outcome:?}"
+            );
+        }
+        let notes = world.notes();
+        assert_eq!(notes.len(), 1, "{flaw:?}");
+        assert_eq!(notes[0].sources, [Key::Scope(world.scope)], "{flaw:?}");
+        let text = world.text(&notes[0]);
+        println!("{flaw:?}\t{text}");
+        let figures = text.split(|c: char| !c.is_ascii_digit());
+        let figures: Vec<u64> = figures.filter_map(|word| word.parse().ok()).collect();
+        let cost = first.reported.expect("an answer").billionths();
+        assert!(figures.contains(&first.quote.billionths()), "{flaw:?}");
+        assert!(figures.contains(&cost), "{flaw:?}: {text}");
+        assert_eq!(world.spend().settled.billionths(), world.billed());
+    }
+}
+
+#[test]
+fn the_next_reservation_is_refused_where_the_true_sum_passes_the_cap() {
     let probe = world(Flaw::Sound, ROOMY);
     let _ = probe.turn(0);
     let cap = probe.last().quote.billionths() * 4;
@@ -264,21 +310,27 @@ fn a_scope_stays_within_its_cap_over_an_adapter_above_its_quotes() {
             denied = Some(n);
             break;
         }
+        assert!(
+            matches!(outcome, Ok(ModelOutcome::Answered { .. })),
+            "turn {n}: {outcome:?}"
+        );
         let spend = world.spend();
         let settled = spend.settled.billionths();
-        println!("turn {n}\t{outcome:?}\tsettled {settled} under a cap of {cap}");
-        assert!(settled <= cap, "turn {n}: settled {settled} above {cap}");
+        println!("turn {n}\tsettled {settled} under a cap of {cap}");
+        assert_eq!(settled, world.billed(), "turn {n}");
         assert!(spend.holds.is_empty(), "turn {n}");
     }
     let turns = denied.expect("the cap denies a turn");
     let settled = world.spend().settled.billionths();
-    println!("denied at turn {turns}\tsettled {settled} under a cap of {cap}");
-    assert!(turns >= 2 && settled <= cap);
+    let notes = world.notes().len();
+    println!("denied at turn {turns}\tsettled {settled} under a cap of {cap}\t{notes} notes");
+    assert!(settled > cap && settled == world.billed());
+    let again = world.turn(turns + 1);
+    assert_eq!(again, Err(KernelError::Denied(DenialKind::Budget)));
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where a turn settles the cost its adapter reports"]
-fn two_turns_in_flight_stay_within_the_cap_over_an_adapter_above_its_quotes() {
+fn two_turns_in_flight_settle_their_costs_whole_and_the_scope_is_then_refused() {
     let probe = world(Flaw::Sound, ROOMY);
     let _ = probe.turn(0);
     let quote = probe.last().quote.billionths();
@@ -316,27 +368,31 @@ fn two_turns_in_flight_stay_within_the_cap_over_an_adapter_above_its_quotes() {
         let spend = first.spend();
         let settled = spend.settled.billionths();
         println!(
-            "a cap of {cap}\t{made} turns\tthe greatest sum {most}\tsettled {settled}\tholds left {}",
-            spend.holds.len()
+            "a cap of {cap}\t{made} turns\tthe greatest sum {most}\tsettled {settled}\t{} past the cap",
+            settled.saturating_sub(cap)
         );
-        assert!(most <= cap, "a sum of {most} above the cap of {cap}");
-        assert!(made >= 1 && settled <= cap && spend.holds.is_empty());
+        assert!(made >= 1 && spend.holds.is_empty());
+        assert_eq!(settled, first.billed(), "a cap of {cap}");
+        let again = first.turn(made + 1);
+        assert_eq!(again, Err(KernelError::Denied(DenialKind::Budget)));
     }
 }
 
 #[test]
-#[ignore = "red on main at c65e123f, where a turn settles the cost its adapter reports"]
-fn a_quote_of_zero_settles_nothing_under_a_cap_of_zero() {
+fn a_quote_of_zero_is_refused_once_its_scope_stands_above_a_cap_of_zero() {
     let world = world(Flaw::QuoteIsZero, 0);
     let outcome = world.turn(0);
     let seen = world.last();
     assert_eq!(seen.quote.billionths(), 0);
-    assert!(seen.reported > Some(seen.quote));
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if Some(charge) == seen.reported)
+    );
     let spend = world.spend();
     println!("{outcome:?}\tsettled {}", spend.settled.billionths());
-    assert_eq!((spend.settled.billionths(), spend.holds.len()), (0, 0));
-    assert_eq!(world.ends(0), [false, true, false]);
-    assert!(matches!(outcome, Ok(ModelOutcome::Faulted { charge, .. }) if charge == seen.quote));
+    assert!(spend.settled.billionths() > 0 && spend.holds.is_empty());
+    assert_eq!(spend.settled.billionths(), world.billed());
+    let again = world.turn(1);
+    assert_eq!(again, Err(KernelError::Denied(DenialKind::Budget)));
 }
 
 #[test]

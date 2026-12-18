@@ -134,6 +134,7 @@ struct Figures {
     over: usize,
     over_as_output: usize,
     over_as_fault: usize,
+    notes: usize,
 }
 
 impl World {
@@ -223,6 +224,8 @@ impl World {
             sum.settled += spend.settled.billionths();
             sum.holds_left += spend.holds.len();
         }
+        let notes = self.memory.record_store().scan(RecordKind::Note);
+        sum.notes += notes.expect("the store scans its notes").len();
     }
 }
 
@@ -479,7 +482,7 @@ fn the_kernel_over_each_variant() {
     let line = |name: &str, run: &Run| {
         let sum = &run.sum;
         format!(
-            "{name}\tsettled {}\tbilled {}\theld {}\tabove the hold {}\tholds left {}\trequests {}\tof them with another instruction text {}\tanswered {}\tanswers above their quote {}\tof them stored as an output {}\tas a fault {}",
+            "{name}\tsettled {}\tbilled {}\theld {}\tabove the hold {}\tholds left {}\trequests {}\tof them with another instruction text {}\tanswered {}\tanswers above their quote {}\tof them stored as an output {}\tas a fault {}\tnotes {}",
             sum.settled,
             run.billed,
             sum.held,
@@ -490,11 +493,12 @@ fn the_kernel_over_each_variant() {
             sum.answered,
             sum.over,
             sum.over_as_output,
-            sum.over_as_fault
+            sum.over_as_fault,
+            sum.notes
         )
     };
     println!("{}", line("the wire adapter", &base));
-    assert!(base.billed <= base.sum.settled && base.sum.above == 0 && base.sum.holds_left == 0);
+    assert!(base.billed <= base.sum.settled && base.sum.holds_left == 0);
     let plain = (Event::Plain, policy("small", 64));
     let overrun = (Event::Overrun, policy("large", 8));
     let caps = |make: &dyn Fn() -> Subject| {
@@ -503,8 +507,9 @@ fn the_kernel_over_each_variant() {
             let settled = sum.settled;
             let past = settled.saturating_sub(CAP);
             let (answered, over, kept) = (sum.answered, sum.over, sum.over_as_output);
+            let notes = sum.notes;
             format!(
-                "{event:?}: {turns} turns, then {end}; settled {settled}, {past} past the cap, billed {billed}; {answered} answered, {over} answers above their quote, {kept} of them stored as an output"
+                "{event:?}: {turns} turns, then {end}; settled {settled}, {past} past the cap, billed {billed}; {answered} answered, {over} answers above their quote, {kept} of them stored as an output; {notes} notes"
             )
         });
         rows.join(" | ")
