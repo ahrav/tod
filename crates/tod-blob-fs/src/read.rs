@@ -6,8 +6,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::error::{Failure, read_failure, settle};
-use crate::write::{STEPS, quarantined};
+use crate::error::{Failure, Fault, read_failure, settle};
+use crate::write::{RETIRE, STEPS, quarantined, retire};
 use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
@@ -70,15 +70,15 @@ impl FsBlobStore {
         {
             return Err(quarantined(fault));
         }
-        let read = match self.opened(&mut state, compartment) {
+        let mut read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
                 let full = self.durability == Durability::Full;
-                let used = if full && !entry.used && self.rooted().is_ok() {
+                let ready = if full && !entry.used && self.rooted().is_ok() {
                     self.first_use(entry, compartment, &File::sync_all)
                 } else {
                     Ok(())
                 };
-                used.and_then(|()| {
+                ready.and_then(|()| {
                     let found = entry.connection.query_row(sql, params, map_row);
                     found
                         .optional()
@@ -88,6 +88,11 @@ impl FsBlobStore {
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
+        if let Err(failure) = &mut read
+            && retire(&mut state, compartment)
+        {
+            failure.fault.get_or_insert(Fault::other(RETIRE));
+        }
         settle(&mut state, read)
     }
 }

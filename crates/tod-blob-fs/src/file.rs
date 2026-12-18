@@ -641,13 +641,14 @@ pub(crate) fn scalar<T: FromSql>(
 
 pub(crate) static INDEXES: Mutex<BTreeMap<(u64, u64), Index>> = Mutex::new(BTreeMap::new());
 
+#[derive(Default)]
 pub(crate) struct Index {
     pub(crate) shares: usize,
     pub(crate) file: Option<File>,
 }
 
 pub(crate) struct Share {
-    pub(crate) key: (u64, u64),
+    key: (u64, u64),
     index: PathBuf,
 }
 
@@ -659,13 +660,7 @@ impl Share {
     pub(crate) fn take(path: &Path) -> Option<Self> {
         let found = fs::symlink_metadata(path).ok()?;
         let key = (found.dev(), found.ino());
-        let mut list = indexes();
-        list.entry(key)
-            .or_insert(Index {
-                shares: 0,
-                file: None,
-            })
-            .shares += 1;
+        indexes().entry(key).or_default().shares += 1;
         Some(Self {
             key,
             index: sidecar(path, "-shm"),

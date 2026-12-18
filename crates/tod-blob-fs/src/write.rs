@@ -23,7 +23,7 @@ const UPSERT: &str = "INSERT INTO blob(hash,data) VALUES(?1,?2) ON CONFLICT(hash
 const BEGIN: &str = "begin the write";
 const COMMIT: &str = "commit the payload";
 const CHECK: &str = "check the written payload";
-const RETIRE: &str = "close a connection left inside its transaction";
+pub(crate) const RETIRE: &str = "close a connection left inside its transaction";
 const EMPTY: &str = "empty the compartment's log";
 const SYNC: &str = "sync the compartment's log";
 const COMPARE: &str = "compare the log with the engine's index";
@@ -419,16 +419,14 @@ fn compare(
     let mut sum = summed(big, &head[..24], (0, 0));
     let whole = usize::try_from(frame).map_err(|_| refused())?;
     let mut buffer = vec![0; (PIECE / whole).max(1) * whole];
-    let mut at = 32;
-    while at < end {
+    for at in (32..end).step_by(buffer.len()) {
         let left = usize::try_from(end - at).map_or(buffer.len(), |left| left.min(buffer.len()));
         let piece = &mut buffer[..left];
         log.read_exact_at(piece, at).map_err(&failed)?;
-        for frame in piece.chunks(whole) {
-            sum = summed(big, &frame[24..], summed(big, &frame[..8], sum));
+        for each in piece.chunks(whole) {
+            sum = summed(big, &each[24..], summed(big, &each[..8], sum));
         }
         log.write_all_at(piece, at).map_err(&failed)?;
-        at += u64::try_from(left).map_err(|_| refused())?;
     }
     if sum != (word(24), word(28)) {
         return Err(refused());
@@ -469,7 +467,7 @@ fn empty(connection: &mut Connection) -> Result<(), Failure> {
     }
 }
 
-fn retire(state: &mut State, compartment: CompartmentId) -> bool {
+pub(crate) fn retire(state: &mut State, compartment: CompartmentId) -> bool {
     let Some(entry) = state.open.get(&compartment) else {
         return false;
     };

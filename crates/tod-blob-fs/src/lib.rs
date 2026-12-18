@@ -180,7 +180,7 @@
 //! a failed sync that the adapter runs or that an engine call reports, by a connection closed inside its
 //! transaction, by a `BEGIN` that leaves the connection outside a transaction, by a second probe that finds the
 //! payload unwritten, as behind a hash index that names a row of another stored hash, and by the engine's
-//! corruption error on a payload read. A probe reads the row the hash index names and compares that row's stored
+//! corruption error on a payload read, and by a first use that `compare` refuses at `COMPARE`. A probe reads the row the hash index names and compares that row's stored
 //! hash and bytes, while `get` reads the same row and returns its bytes where they hash to the key, so over a hash
 //! index that names a row of another stored hash whose bytes are the payload's, `get` answers the bytes and a put or
 //! a batch of that payload fails. A sync inside the engine's
@@ -295,6 +295,7 @@ struct Compartment {
     /// checkpoint.
     close: Option<bool>,
     used: bool,
+    /// Keep `share` after `connection` in declaration order so Rust drops `connection` first.
     share: Option<file::Share>,
 }
 
