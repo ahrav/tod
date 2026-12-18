@@ -1534,6 +1534,42 @@ mod gt_5_no_bypass {
     }
 
     #[test]
+    fn the_sources_read_a_heads_headers_by_three_names_alone() {
+        let mut files = Vec::new();
+        sources(&crate_dir().join("src"), &mut files);
+        let texts: Vec<String> = files
+            .iter()
+            .map(|file| std::fs::read_to_string(file).expect("a source file reads"))
+            .collect();
+        let reads = |line: &str| line.contains("values(") || line.contains("headers");
+        assert_eq!(
+            code_lines(&texts, &reads),
+            [
+                ".headers",
+                "headers: Vec<(String, Vec<u8>)>,",
+                "headers: request",
+                "if head.values(\"transfer-encoding\").next().is_some() {",
+                "let declared = head.values(\"content-length\").next().is_some();",
+                "let mut lengths = head.values(\"content-length\");",
+                "let mut values = head.values(PRINCIPAL_HEADER);",
+                "let named = self.headers.iter();",
+            ],
+            "each line of code that reads a head's headers"
+        );
+        let planted = [concat!(
+            "if connection == Connection::Direct && head.values(\"x-verified\").next().is_none() {\n",
+            "    return Err(Cause::Direct);\n",
+            "}\n"
+        )
+        .to_owned()];
+        assert_eq!(
+            code_lines(&planted, &reads).len(),
+            1,
+            "the control: a verdict read from a fourth header is one more line"
+        );
+    }
+
+    #[test]
     fn child() {
         let Ok(role) = std::env::var(ROLE) else {
             return;
@@ -2852,6 +2888,55 @@ mod gt_6_verified_connection_only {
         assert_eq!(served.refusals.read(), direct);
     }
 
+    fn issued(key: &KeyPair, serial: u64) -> Front {
+        let mut params = named("case front");
+        params.serial_number = Some(serial.into());
+        let cert = params.self_signed(key).expect("the front's certificate");
+        Front {
+            pem: cert.pem(),
+            der: cert.der().clone(),
+            key: key.serialize_der(),
+        }
+    }
+
+    #[test]
+    fn a_certificate_issued_again_for_the_fronts_key_and_name_reads_the_refusal_as_direct() {
+        let keys = keys();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("a key");
+        let (anchor, again) = (issued(&key, 1), issued(&key, 2));
+        assert_eq!(
+            (again.der.len(), again.der == anchor.der),
+            (anchor.der.len(), false),
+            "the second certificate has the first one's length and other bytes"
+        );
+        let served = serve_wired(&keys, &anchor.pem);
+        let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        for version in VERSIONS {
+            let first = talk(served.address, &presenting(&keys, version, &anchor), &probe);
+            assert_eq!(
+                first,
+                (answered(), Ok(())),
+                "{version:?}: the certificate in the bundle"
+            );
+            let second = talk(served.address, &presenting(&keys, version, &again), &probe);
+            assert_eq!(
+                second,
+                (REFUSAL.to_vec(), Ok(())),
+                "{version:?}: the library verifies the second certificate, and its bytes equal none of the bundle's"
+            );
+        }
+        assert_eq!(
+            seen(&served.log).len(),
+            2,
+            "the two admissions of the certificate in the bundle"
+        );
+        let direct = Refused {
+            direct: 2,
+            verified: 0,
+        };
+        assert_eq!(served.refusals.read(), direct);
+    }
+
     /// `shaken` returns `(false, error)` for a handshake error, or `(true, error)` for a read error after the
     /// handshake completed.
     fn shaken(stream: &mut StreamOwned<ClientConnection, Tape>) -> (bool, io::Error) {
@@ -2943,31 +3028,43 @@ mod gt_8_principal_on_verified_only {
                 ("verified", presenting(&keys, version, &front)),
                 ("direct", client(&keys, version)),
             ];
-            let mut admitted = Vec::new();
-            for (connection, config) in &connections {
-                for (row, lines) in ROWS {
-                    let probe = request("GET", "/v1/health", lines, b"");
-                    let (answer, read) = talk(served.address, config, &probe);
-                    assert_eq!(read, Ok(()), "{version:?} {connection} {row}");
-                    if answer == answered() {
-                        admitted.push((*connection, row));
-                    } else {
-                        assert_eq!(answer, REFUSAL, "{version:?} {connection} {row}");
+            for (method, target, action) in PAIRS {
+                let length = if action.bound() > 0 {
+                    "Content-Length: 0\r\n"
+                } else {
+                    ""
+                };
+                let mut admitted = Vec::new();
+                for (connection, config) in &connections {
+                    for (row, lines) in ROWS {
+                        let probe = request(method, target, &format!("{lines}{length}"), b"");
+                        let (answer, read) = talk(served.address, config, &probe);
+                        assert_eq!(read, Ok(()), "{version:?} {target} {connection} {row}");
+                        if answer == answered() {
+                            admitted.push((*connection, row));
+                        } else {
+                            assert_eq!(answer, REFUSAL, "{version:?} {target} {connection} {row}");
+                        }
                     }
                 }
+                assert_eq!(
+                    admitted,
+                    [("verified", "one value")],
+                    "{version:?} {target}"
+                );
             }
-            assert_eq!(admitted, [("verified", "one value")], "{version:?}");
         }
         let counts = Refused {
-            direct: 12,
-            verified: 10,
+            direct: 48,
+            verified: 40,
         };
         assert_eq!(served.refusals.read(), counts);
-        let principals: Vec<String> = seen(&served.log)
+        let admissions: Vec<(Action, String)> = seen(&served.log)
             .into_iter()
-            .map(|seen| seen.principal)
+            .map(|seen| (seen.action, seen.principal))
             .collect();
-        assert_eq!(principals, ["arn:case:role/front"; 2]);
+        let each = PAIRS.map(|(_, _, action)| (action, "arn:case:role/front".to_owned()));
+        assert_eq!(admissions, [each.clone(), each].concat());
     }
 
     fn with_value(name: &str, value: &[u8]) -> Vec<u8> {
@@ -3655,6 +3752,41 @@ mod ls_6_the_pool_and_the_bodys_deadline {
     }
 
     #[test]
+    fn an_admitted_requests_answer_is_written_in_the_time_left_to_the_answers_deadline() {
+        let keys = keys();
+        let front = front("case front");
+        for version in VERSIONS {
+            let config = presenting(&keys, version, &front);
+            let head = principal("GET", "/v1/health", "arn:case:role/front", b"");
+            let duplex = Duplex::new(&config, &head, usize::MAX, Duration::from_millis(5));
+            duplex.script().per_write = 16;
+            duplex.script().write_step = Duration::from_millis(250);
+            let (listener, _) = wired(&keys, &front.pem);
+            let (handler, log) = recording();
+            assert_eq!(
+                duplex.handled(&listener, &handler),
+                Outcome::Answered(Code::Ok),
+                "{version:?}"
+            );
+            let script = duplex.script();
+            assert_eq!(script.received, answered(), "{version:?}");
+            let writes = &script.answer_limits;
+            assert!(
+                writes.len() >= 5,
+                "{version:?}: the answer in short writes: {writes:?}"
+            );
+            for (at, left) in writes {
+                assert_eq!(*at + *left, ANSWER, "{version:?}: {writes:?}");
+            }
+            assert!(
+                writes[0].0 < writes[1].0,
+                "{version:?}: the writes at distinct times"
+            );
+            assert_eq!(seen(&log).len(), 1, "{version:?}");
+        }
+    }
+
+    #[test]
     fn a_body_that_stops_short_fails_at_the_bodys_deadline_under_the_injected_clock() {
         let keys = keys();
         let front = front("case front");
@@ -3937,6 +4069,33 @@ mod ls_7_an_admitted_requests_outcomes {
             principals, ["arn:case:role/first"; 2],
             "one run of the handler a connection"
         );
+    }
+
+    #[test]
+    fn each_code_a_handler_answers_is_the_outcomes_code_and_the_answers_status_line() {
+        let keys = keys();
+        let front = front("case front");
+        let config = presenting(&keys, &TLS13, &front);
+        let codes = [
+            (Code::Ok, "200 OK"),
+            (Code::Accepted, "202 Accepted"),
+            (Code::BadRequest, "400 Bad Request"),
+            (Code::Unavailable, "503 Service Unavailable"),
+        ];
+        for (code, line) in codes {
+            let handler: Handler = Box::new(move |_, _| Answer {
+                code,
+                body: Vec::new(),
+            });
+            let head = probe("arn:case:role/front");
+            let duplex = Duplex::new(&config, &head, usize::MAX, Duration::ZERO);
+            let (listener, _) = wired(&keys, &front.pem);
+            let outcome = duplex.handled(&listener, &handler);
+            assert_eq!(outcome, Outcome::Answered(code), "{line}");
+            let answer =
+                format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            assert_eq!(duplex.script().received, answer.as_bytes(), "{line}");
+        }
     }
 
     fn panicking() -> Handler {

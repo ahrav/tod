@@ -1146,6 +1146,10 @@ pub fn give(command: &mut Command, stand_in: &StandIn, references: &References) 
         .env(REFERENCES, names);
 }
 
+pub fn give_client(command: &mut Command, client: &Path) {
+    command.env(CLIENT, client);
+}
+
 pub fn given() -> (References, PathBuf) {
     let client = std::env::var_os(CLIENT).expect("the parent names the stand-in");
     let names = std::env::var(REFERENCES).expect("the parent names the references");

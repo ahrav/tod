@@ -212,11 +212,15 @@ impl Key {
     }
 
     fn needles(&self) -> Vec<Vec<u8>> {
-        let (body, hex) = (base64(&self.raw), hex(&self.raw));
+        let body = base64(&self.raw);
+        let lines: Vec<&[u8]> = body.as_bytes().chunks(64).collect();
         let mut needles = vec![self.pem.clone().into_bytes(), body.clone().into_bytes()];
-        needles.extend(body.as_bytes().chunks(64).map(<[u8]>::to_vec));
-        needles.push(hex.to_ascii_uppercase().into_bytes());
-        needles.push(hex.into_bytes());
+        needles.extend(lines.iter().map(|line| line.to_vec()));
+        let digits = lines.iter().map(|line| hex(line));
+        for digits in digits.chain([hex(&self.raw)]) {
+            needles.push(digits.to_ascii_uppercase().into_bytes());
+            needles.push(digits.into_bytes());
+        }
         needles.push(self.raw.clone());
         needles
     }
@@ -533,6 +537,30 @@ fn a_passed_deadline_gives_late_and_the_reader_kills_the_child() {
 }
 
 #[test]
+fn a_wait_that_reports_the_deadline_as_passed_over_an_output_it_holds_gives_late() {
+    let scratch = Scratch::new("held");
+    let client = scratch.client("client", PRINT);
+    let writer = answer(&scratch.pipe("tls-key"), parameter(SECURE, "value"));
+    let held = Arc::new(Mutex::new(None));
+    let wait: Wait = {
+        let held = Arc::clone(&held);
+        Box::new(move |ended: &Ended, _: Duration| {
+            *held.lock().expect("the record") = Some(ended.within(GUARD));
+            false
+        })
+    };
+    let deadline = Duration::from_millis(1);
+    let reader = Reader::new(client, REGION.to_owned(), scratch.home(), deadline, wait);
+    fault(reader.read("tls-key", Kind::Sealed), Fault::Late);
+    written(writer);
+    assert_eq!(
+        *held.lock().expect("the record"),
+        Some(true),
+        "the wait held the child's whole output"
+    );
+}
+
+#[test]
 fn a_child_that_closes_its_output_and_runs_on_gives_late_and_is_killed() {
     let scratch = Scratch::new("closed");
     fifo(&scratch.path("hold"));
@@ -770,10 +798,25 @@ fn a_reference_outside_the_grammar_starts_no_child_and_one_inside_it_reaches_the
         fault(reader.read(reference, Kind::Plain), Fault::Reference);
         assert!(!marker.exists(), "no child started for {reference:?}");
     }
+    let inside = |byte: &u8| byte.is_ascii_alphanumeric() || b"_./-".contains(byte);
+    for other in (0..=0x7F_u8).filter(|byte| !inside(byte)).map(char::from) {
+        for reference in [
+            format!("{other}ab"),
+            format!("a{other}b"),
+            format!("ab{other}"),
+        ] {
+            fault(reader.read(&reference, Kind::Plain), Fault::Reference);
+            assert!(!marker.exists(), "no child started for {reference:?}");
+        }
+    }
+    let every: String = (0..=0x7F_u8).filter(inside).map(char::from).collect();
+    let every = format!("a{every}");
+    assert_eq!(every.len(), 67, "each byte of the grammar behind a letter");
     for (reference, value) in [
         ("a_b.c/d-e", "nested"),
         ("/tod/tls-key", "rooted"),
         ("Tod/TLS-Key_2.pem", "mixed"),
+        (every.as_str(), "every"),
     ] {
         let writer = answer(&scratch.pipe(reference), parameter("String", value));
         let read = reader

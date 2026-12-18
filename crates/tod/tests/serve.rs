@@ -2668,6 +2668,32 @@ mod sv_05_the_start_reads_what_it_set_up {
     }
 
     #[test]
+    fn a_relative_clients_path_names_the_program_from_the_first_directory() {
+        let case = Case::new("serve-relative-client");
+        std::fs::create_dir(case.root().join("elsewhere")).expect("a second directory");
+        let stand_in = support::StandIn::serving(&support::keys());
+        let program = stand_in.program();
+        let scratch = program.parent().expect("the stand-in's directory");
+        assert_eq!(
+            scratch.parent(),
+            case.root().parent(),
+            "the stand-in's directory stands beside the case's"
+        );
+        let relative = Path::new("..")
+            .join(scratch.file_name().expect("the directory's name"))
+            .join(program.file_name().expect("the program's name"));
+        let mut command = support::rerun("child", "relative", case.root(), &LINE);
+        support::give(&mut command, &stand_in, &support::references());
+        support::give_client(&mut command, &relative);
+        let output = support::ran_with(command, "relative", "");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        let order = [support::KEY, support::CHAIN, support::ANCHOR].map(str::to_owned);
+        assert_eq!(stand_in.order(), order, "each read started the program");
+        case.finish();
+    }
+
+    #[test]
     fn an_empty_root_names_the_working_directory() {
         let case = Case::new("serve-empty-root");
         let output = support::spawn("child", "empty", case.root(), &LINE);
@@ -4034,6 +4060,74 @@ mod sv_27_the_listeners_rows {
     }
 
     #[test]
+    fn a_reference_that_is_set_and_names_no_value_settles_in_its_row_with_no_child_started_for_it()
+    {
+        let keys = support::keys();
+        let rows = [
+            ("key", "listener", Vec::new()),
+            ("chain", "listener", vec![support::KEY]),
+            ("anchor", "gate", vec![support::KEY, support::CHAIN]),
+        ];
+        for (set, reason, started) in rows {
+            for name in ["", "--version"] {
+                let case = Case::new("serve-row-unnamed");
+                let stand_in = StandIn::serving(&keys);
+                let mut references = support::references();
+                let name = Some(name.to_owned());
+                match set {
+                    "key" => references.key = name,
+                    "chain" => references.chain = name,
+                    _ => references.anchor = name,
+                }
+                let wait = support::guarded_read();
+                let outcome = through(&case, &LINE, &stand_in, references, wait);
+                settled(&case, outcome, reason);
+                assert_eq!(
+                    stand_in.order(),
+                    started,
+                    "{set}: a reference outside the grammar starts no child"
+                );
+                case.finish();
+            }
+        }
+    }
+
+    #[test]
+    fn a_var_tod_that_others_can_write_behind_the_open_of_data_starts_no_child() {
+        let case = Case::new("serve-row-home-parent");
+        let stand_in = StandIn::serving(&support::keys());
+        let (inner, written) = support::written();
+        let tod = case.layout().tod().to_path_buf();
+        let stops = support::stops(move |stop| {
+            if matches!(stop, Stop::Registered) {
+                let open = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+                std::fs::set_permissions(&tod, open).expect("a mode");
+            }
+            inner(stop);
+        });
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        let status = tod::serve::entry(
+            support::words(&LINE),
+            case.root(),
+            host,
+            support::references(),
+            stand_in.program(),
+        );
+        assert_eq!(
+            (status, support::words_of(&written)),
+            (1, vec!["starting"]),
+            "no version reads healthy"
+        );
+        assert_eq!(
+            stand_in.order(),
+            Vec::<String>::new(),
+            "no child runs in a home below a directory that others can write"
+        );
+        case.finish();
+    }
+
+    #[test]
     fn a_key_held_in_clear_ends_unhealthy_with_listener() {
         let keys = support::keys();
         let case = Case::new("serve-row-clear");
@@ -4466,10 +4560,11 @@ mod ep_14_no_request_text_and_no_key {
         needles.push(hex(&der).into_bytes());
         needles.push(hex(&der).to_ascii_uppercase().into_bytes());
         let body = key_pem.lines().filter(|line| !line.starts_with("-----"));
-        needles.extend(
-            body.filter(|line| line.len() >= 16)
-                .map(|line| line.as_bytes().to_vec()),
-        );
+        for line in body.filter(|line| line.len() >= 16) {
+            needles.push(line.as_bytes().to_vec());
+            needles.push(hex(line.as_bytes()).into_bytes());
+            needles.push(hex(line.as_bytes()).to_ascii_uppercase().into_bytes());
+        }
         needles
     }
 
@@ -4632,6 +4727,55 @@ mod ep_14_no_request_text_and_no_key {
             Vec::<std::path::PathBuf>::new()
         );
 
+        let quoted = serde_json::Value::from(other.key_pem.as_str()).to_string();
+        let faults = [
+            ("clear", support::answer("String", &other.key_pem)),
+            (
+                "twice",
+                format!(
+                    "{{\"Parameter\":{{\"Type\":\"SecureString\",\"Value\":{quoted},\"Value\":{quoted}}}}}"
+                ),
+            ),
+            ("text", quoted.clone()),
+            (
+                "long",
+                support::answer(
+                    "SecureString",
+                    &format!("{}{}", other.key_pem, "x".repeat(16 * 1024)),
+                ),
+            ),
+        ];
+        for (row, text) in faults {
+            let faulted = Case::new(&format!("serve-marker-{row}"));
+            let mut failing = support::StandIn::new();
+            failing.answer(support::KEY, &text);
+            let mut command = support::rerun(CHILD, CHILD, faulted.root(), &LINE);
+            support::give(&mut command, &failing, &support::references());
+            let output = support::ran_with(command, CHILD, "");
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{row}: a key's read that fails"
+            );
+            assert_eq!(
+                support::status(&faulted.layout()),
+                support::unhealthy("listener"),
+                "{row}"
+            );
+            assert_eq!(
+                failing.order(),
+                [support::KEY],
+                "{row}: the start ends at the key's read"
+            );
+            assert_eq!(leaking_stream(&output, &searched), None, "{row}");
+            assert_eq!(
+                files_holding(faulted.root(), &searched),
+                Vec::<std::path::PathBuf>::new(),
+                "{row}"
+            );
+            faulted.finish();
+        }
+
         let control = case.layout().tod().join("control");
         std::fs::write(&control, MARKER).expect("the control's file");
         assert_eq!(
@@ -4643,6 +4787,15 @@ mod ep_14_no_request_text_and_no_key {
             found(line.as_bytes(), &searched),
             "the control: the key's base64 is found"
         );
+        for digits in [
+            hex(line.as_bytes()),
+            hex(line.as_bytes()).to_ascii_uppercase(),
+        ] {
+            assert!(
+                found(digits.as_bytes(), &searched),
+                "the control: the hexadecimal digits of a line of the key's text are found"
+            );
+        }
         for lead in 0..3 {
             let note = format!("{}{MARKER}\r\n\r\n", "x".repeat(lead));
             let shown = hex(note.as_bytes());
