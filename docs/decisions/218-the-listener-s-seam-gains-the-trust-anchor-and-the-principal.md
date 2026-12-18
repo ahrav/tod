@@ -1,8 +1,10 @@
 # The listener's seam gains the trust anchor and the principal
 Area: Listener and gate
 
-This entry ends two sentences of `217-the-seam-between-the-listener-and-the-package-tod.md` on the point each
-names, and the rest of that file stands.
+This entry supersedes the following statement in `217-the-seam-between-the-listener-and-the-package-tod.md`:
+"The seam below is the one the wired gate's and the endpoints' changes build on, and neither changes it:"
+The wired gate adds an anchor error to listener construction and a principal to each admission. The clauses
+quoted below give the rest of the changes to that interface.
 
 "`Listener::new(key, chain, gate)` ... answers `ListenerError::Chain` where ..., and `ListenerError::Key` for every
 other refusal": from this change it answers `ListenerError::Anchor` where the TLS library builds no client

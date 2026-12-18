@@ -137,8 +137,7 @@ impl Listener {
         Self::new_on(key, chain, gate, &SystemTime::now)
     }
 
-    /// `new_on` builds the listener as `new` does. A wired gate uses a single `clock` reading for each pinned
-    /// certificate it checks.
+    /// When configured, the gate uses one `clock` reading to check all pinned certificates.
     ///
     /// # Errors
     ///

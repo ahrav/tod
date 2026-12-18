@@ -60,3 +60,8 @@ with `unhealthy` and `listener`; no head builds a wired gate before PR4". The th
 service starts the output thread before publishing `healthy`", "A thread creation error therefore cannot leave a
 healthy service with no writer" and "Only a successful health-file write releases the output thread". The rest of
 that paragraph of the listener's entry stands.
+
+This entry narrows a statement in `216-the-service-s-cases-remove-their-case-directory-whole.md`: "Each child
+process of these cases runs under one guard of the fixture, `support::Child`." The service fixture uses that
+guard for the service process. `StandIn` owns its FIFO writer processes and kills and reaps them on drop, so
+writers waiting on a reference that the service never requested also exit.
