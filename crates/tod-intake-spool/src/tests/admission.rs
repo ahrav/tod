@@ -579,6 +579,11 @@ fn the_repair_sets_0600_on_an_empty_file_of_one_name_that_both_reads_show() {
 const VIEW: &str = "an extra view that calls the size check";
 const LONG: &str = "an extra table with a cell of 2,000 bytes";
 const NULLABLE: &str = "delivery made again with a position that may be NULL";
+const FORGED: [&str; 3] = [
+    "the index's entry with its type in capitals",
+    "a table's entry with its name in capitals",
+    "the index's entry with its table name in capitals",
+];
 
 fn changes() -> Vec<(&'static str, String)> {
     let long = format!(
@@ -623,6 +628,20 @@ fn changes() -> Vec<(&'static str, String)> {
         (
             "every table dropped",
             "DROP TABLE delivery; DROP TABLE source; DROP TABLE base",
+        ),
+        (
+            FORGED[0],
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET type = 'INDEX' WHERE name = 'delivery_position'",
+        ),
+        (
+            FORGED[1],
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET name = 'BASE' WHERE name = 'base'",
+        ),
+        (
+            FORGED[2],
+            "PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET tbl_name = 'DELIVERY' WHERE name = 'delivery_position'",
         ),
     ];
     let delivery = crate::layout::STEP_1
@@ -675,6 +694,9 @@ fn open_answers_schema_for_a_missing_a_changed_or_an_extra_entry() {
                     )
                     .expect("read the column's constraint");
                 assert_eq!(required, 0, "the position column takes NULL");
+            }
+            if FORGED.contains(&what) {
+                assert_eq!(edit.changes(), 1, "{what}: one cell of one entry changes");
             }
             drop(edit);
             let log = fs::symlink_metadata(sidecar(&dir.join(FILE_NAME), "-wal"));
@@ -1169,6 +1191,24 @@ fn driven(named: &std::ffi::OsStr) {
         .filter(|case| *case != root && case.starts_with(&root))
         .unwrap_or_else(|| panic!("refused drive: the case directory {named:?} beneath {root:?}"));
     let binary = std::env::current_exe().expect("the test binary's path");
+    let control = case.join("control");
+    let descriptors = || {
+        fs::read_dir("/proc/self/fd")
+            .expect("list this process's descriptors")
+            .count()
+    };
+    drop(IntakeSpool::open(&control).expect("the control opens in the driver"));
+    let before = descriptors();
+    for _ in 0..2 {
+        let handle = IntakeSpool::open(&control).expect("the control opens in the driver");
+        reads(&handle, &["a"]);
+        drop(handle);
+    }
+    assert_eq!(
+        descriptors(),
+        before,
+        "two opens and their closes leave the driver, which runs this case alone, its count of descriptors"
+    );
     let refused = launched(&case, std::process::Command::new(&binary))
         .expect("run the child in this mount namespace");
     assert!(
