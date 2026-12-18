@@ -799,6 +799,7 @@ mod tests {
     #[test]
     fn the_settling_pass_names_what_stands_at_an_outcome_id_with_no_request_entry() {
         use TraceLabel::{Fault, LateOutput, Output};
+        use tod_core::ports::record_store::Record;
         use tod_core::records::{Cost, RunId};
         use tod_core::trace::{TraceContext, TraceLabel, run_entry_id};
 
@@ -859,11 +860,23 @@ mod tests {
                     .unwrap();
             }
             let spend = || kernel.ports.record_store.get(&Key::Spend(scope)).unwrap();
-            let before = spend();
+            let before = spend().expect("a spend row");
             let answer = kernel.settle_left_holds(&Lease::new(id, token, at), &task);
             assert_eq!(answer, want, "{name}: the pass's answer");
-            let rule = "the hold stands where the pass refuses the position, and only there";
-            assert_eq!(spend() == before, want.is_err(), "{name}: {rule}");
+            let stands = spend().expect("a spend row");
+            if want.is_err() {
+                let rule = "the versioned row stands where the pass refuses the position";
+                assert_eq!(stands, before, "{name}: {rule}");
+                continue;
+            }
+            let Record::Spend(mut row) = before.clone().into_record() else {
+                panic!("a spend row under a spend key");
+            };
+            row.holds.remove(0);
+            let released = (before.version() + 1, Record::Spend(row));
+            let rule = "one put removes the one hold and leaves the settled amount";
+            let stands = (stands.version(), stands.into_record());
+            assert_eq!(stands, released, "{name}: {rule}");
         }
     }
 
