@@ -9202,8 +9202,10 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         let (dir, _) = two_commits(&mut case, false);
         let before = files(&dir);
         let peer = std::cell::RefCell::new(None);
+        let statements = Arc::new(AtomicU64::new(0));
+        let counted = counting(&statements, false);
         let started = |at: &Path| {
-            let kept = pragmas(at, |_, _| Authorization::Allow)?;
+            let kept = counted(at)?;
             let other = other(&dir, Duration::ZERO);
             other
                 .set_db_config(super::HOLD, true)
@@ -9240,6 +9242,11 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
             code: 5,
         };
         assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
+        assert_eq!(
+            statements.load(Ordering::Relaxed),
+            if writer { 1 } else { 2 },
+            "{leg}: the refused open compiles the reading, and the truncating statement where it took the write lock alone"
+        );
         let length = u64::try_from(before.1.len()).expect("a length");
         let synced = if writer {
             &[][..]
@@ -9635,9 +9642,12 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     let key = DeliveryKey::new("large").expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
     let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
-    let peer = short(&dir);
-    peer.append(&source("producer"), &large)
-        .expect("append a delivery longer than a piece");
+    let mut peer = short(&dir);
+    peer.threshold = u64::MAX;
+    for _ in 0..5 {
+        peer.append(&source("producer"), &large)
+            .expect("append a delivery longer than a piece");
+    }
     let held = peer
         .lock()
         .as_ref()
@@ -9651,8 +9661,8 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     let found = log_length(&dir);
     let planted = std::fs::read(&log).expect("read the log");
     assert!(
-        frames > 1 << 20,
-        "the log's frames span more than one piece"
+        frames > 5 << 20,
+        "the log's frames span more than five pieces"
     );
     let written = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -9838,6 +9848,7 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
 
 #[test]
 fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_calls() {
+    use std::os::unix::fs::FileExt;
     let key = DeliveryKey::new("large").expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
     let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
@@ -9868,6 +9879,30 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         code: 5,
     };
     let memory = Connection::open_in_memory().expect("open a connection with no log");
+    let single = case.path().join("single.db");
+    let single = case.database(single);
+    let one = Connection::open(&single).expect("open a database of one table");
+    one.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); \
+         PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (1)",
+    )
+    .expect("commit one frame into an emptied log");
+    let single_log = super::sidecar(&single, "-wal");
+    let whole = std::fs::metadata(&single_log)
+        .expect("read the one-frame log")
+        .len();
+    assert_eq!(
+        whole,
+        32 + 24 + 4096,
+        "the log holds its header and one frame"
+    );
+    set_len(&single_log, whole - 100);
+    let cut = usize::try_from(whole - 100).expect("a length");
+    let short = OpenError::Failed {
+        step: super::LOG_SYNC,
+        code: 0,
+    };
+    let one_frame = File::options().read(true).write(true).open(&single_log);
     for (on, descriptor, answer, synced, after, leg) in [
         (
             &connection,
@@ -9901,6 +9936,18 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             vec![],
             "a reading with no frame count",
         ),
+        (
+            &one,
+            one_frame.expect("open the one-frame log"),
+            Err(short),
+            vec![],
+            vec![
+                ("read", 0, cut),
+                ("write", 0, cut),
+                ("read", whole - 100, 0),
+            ],
+            "a log cut short of its one counted frame",
+        ),
     ] {
         drop(positioned());
         assert_eq!(
@@ -9914,8 +9961,47 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         );
         assert!(on.is_autocommit(), "{leg}: no transaction stays open");
     }
+    let writer = other(&dir, Duration::ZERO);
+    writer
+        .set_db_config(super::HOLD, true)
+        .expect("keep the log at the writer's close");
+    writer
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("take the write lock");
+    let index = File::options()
+        .read(true)
+        .write(true)
+        .open(super::sidecar(&dir.join(FILE_NAME), "-shm"))
+        .expect("open the log's index");
+    let mut copy = [0];
+    index
+        .read_exact_at(&mut copy, 8)
+        .expect("read a byte of the index header's first copy");
+    let set = |byte: u8| index.write_all_at(&[byte], 8);
+    set(!copy[0]).expect("change a byte of the index header's first copy");
+    let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+    });
+    drop(positioned());
+    let refused = super::rewrite(&connection, &opened(true, true), &sync);
+    set(copy[0]).expect("put the byte back");
+    let busy = OpenError::Failed {
+        step: super::EMPTY,
+        code: 5,
+    };
+    assert_eq!(
+        (reading, refused, calls.take(), positioned()),
+        (Ok((1, -1)), Err(busy), vec![], vec![]),
+        "beside a writer and an index header whose two copies differ, the engine's reading answers busy with no \
+         frame count, and the write answers busy ahead of any read, write or sync"
+    );
+    assert!(
+        connection.is_autocommit(),
+        "a busy reading: no transaction stays open"
+    );
+    drop(writer);
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
-    drop(connection);
+    drop((connection, one));
     case.remove();
 }
 
@@ -9979,6 +10065,68 @@ fn a_writer_that_takes_the_lock_behind_the_write_holds_the_checkpoint_back() {
 }
 
 #[test]
+fn the_write_waits_for_a_writer_under_the_kept_connections_busy_handler() {
+    use std::sync::Mutex;
+    let mut case = case("write-waits");
+    let (dir, _) = two_commits(&mut case, false);
+    let found = log_length(&dir);
+    let held = Arc::new(AtomicU64::new(0));
+    let writer = Arc::new(Mutex::new(None));
+    let (seen, slot, at_dir) = (Arc::clone(&held), Arc::clone(&writer), dir.clone());
+    let started = move |at: &Path| {
+        let (seen, read, leaving) = (Arc::clone(&seen), Arc::clone(&slot), Arc::clone(&slot));
+        let mut kept = pragmas(at, move |pragma, value| {
+            let holds = read.lock().expect("the writer's lock").is_some();
+            if checkpoint_mode(pragma, value, "noop") && holds {
+                seen.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        })?;
+        let leaves = move |_| leaving.lock().expect("the writer's lock").take().is_some();
+        kept.busy_handler(Some(leaves))
+            .expect("install the busy handler");
+        let writer = other(&at_dir, Duration::ZERO);
+        writer
+            .set_db_config(super::HOLD, true)
+            .expect("keep the log at the writer's close");
+        writer
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("take the write lock");
+        *slot.lock().expect("the writer's lock") = Some(writer);
+        Ok(kept)
+    };
+    let calls = Calls::default();
+    let sync = recording(&calls, &dir);
+    settled(&dir);
+    let opened = IntakeSpool::enter(&dir, started, |at: &Path| File::open(at), &sync);
+    let left = writer.lock().expect("the writer's lock").is_none();
+    assert_eq!(
+        (
+            opened.as_ref().map(drop),
+            held.load(Ordering::Relaxed),
+            left,
+            calls.take()
+        ),
+        (
+            Ok(()),
+            1,
+            true,
+            vec![("directory", found), ("log", found), ("log", 0)]
+        ),
+        "beside a writer that holds the write lock at the reading, BEGIN IMMEDIATE runs under the kept \
+         connection's busy handler, the writer leaves inside it, and the open writes, syncs and empties the log"
+    );
+    let handle = opened.expect("the open beside a writer that leaves");
+    assert_eq!(
+        account(&handle),
+        second_commit(false),
+        "the deliveries read back"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
 fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
     #[derive(Clone, Copy, PartialEq)]
     enum Plant {
@@ -9986,6 +10134,7 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         SecondName,
         Moved,
         LogsSecondName,
+        Absent,
     }
     for (plant, length, leg) in [
         (Plant::Link, 4096, "a link to another file"),
@@ -9993,6 +10142,7 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         (Plant::Moved, 4096, "another file moved to the log's name"),
         (Plant::Moved, 0, "an empty file moved to the log's name"),
         (Plant::LogsSecondName, 0, "a second name of the log"),
+        (Plant::Absent, 4096, "no entry at the log's name"),
     ] {
         let mut case = case("step-swapped");
         let (dir, _) = two_commits(&mut case, false);
@@ -10027,6 +10177,7 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
                         _ => std::fs::rename(&at, &moved).and_then(|()| match plant {
                             Plant::Link => std::os::unix::fs::symlink(&target, &at),
                             Plant::SecondName => std::fs::hard_link(&target, &at),
+                            Plant::Absent => Ok(()),
                             _ => std::fs::rename(&target, &at),
                         }),
                     };
@@ -10039,14 +10190,20 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         settled(&dir);
         let hold = |at: &Path| File::open(at);
         let refused = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync);
-        let entry = OpenError::Failed {
-            step: super::LOG,
-            code: 0,
+        let entry = match plant {
+            Plant::Absent => OpenError::Failed {
+                step: super::LOG_SYNC,
+                code: 2,
+            },
+            _ => OpenError::Failed {
+                step: super::LOG,
+                code: 0,
+            },
         };
         assert_eq!(
             (refused.map(drop), count.load(Ordering::Relaxed)),
             (Err(entry), 0),
-            "{leg}: refused at the log's entry with no checkpoint statement"
+            "{leg}: refused at the log's entry, or at its open where the entry left, with no checkpoint statement"
         );
         assert!(
             AFTER_METADATA.with_borrow(Option::is_none),
@@ -10058,7 +10215,7 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
             "{leg}: the directory's sync alone"
         );
         let (kept, bytes) = match plant {
-            Plant::Link | Plant::SecondName => (&target, vec![9; length]),
+            Plant::Link | Plant::SecondName | Plant::Absent => (&target, vec![9; length]),
             Plant::Moved => (&log, vec![9; length]),
             Plant::LogsSecondName => (&log, planted),
         };
@@ -10077,6 +10234,12 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         );
         if plant == Plant::LogsSecondName {
             std::fs::remove_file(&named).expect("remove the log's second name");
+        } else if plant == Plant::Absent {
+            assert!(
+                super::absent(&log),
+                "{leg}: the step's open made no file at the log's name"
+            );
+            std::fs::rename(&moved, &log).expect("put the log back");
         } else {
             std::fs::remove_file(&log).expect("remove the planted name");
             std::fs::rename(&moved, &log).expect("put the log back");
