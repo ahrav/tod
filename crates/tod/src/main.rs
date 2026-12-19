@@ -7,6 +7,7 @@ use tod::cli::{self, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::serve::layout::Layout;
 use tod::stores::{self, Lock, Stores, Unlocked};
 
 fn parent() -> PathBuf {
@@ -64,7 +65,23 @@ fn main() -> ExitCode {
                 Exit::Held
             }
             Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                let data = command.root();
+                let beside = || {
+                    let layout = Layout::new(data.ancestors().nth(3)?).ok()?;
+                    let absolute = std::path::absolute(data).ok()?;
+                    let same = absolute.components().eq(layout.data().components());
+                    let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+                    (same && std::fs::symlink_metadata(data).is_err_and(gone)).then_some(())?;
+                    let text = layout.crowded().ok()??;
+                    Some(format!(": {}: {text}", layout.tod().display()))
+                };
+                let clause = (command.word() == "status").then(beside).flatten();
+                let clause = clause.unwrap_or_default();
+                let _ = writeln!(
+                    err,
+                    "tod {}: the stores did not open{clause}",
+                    command.word()
+                );
                 Exit::Failed
             }
             Ok((stores, _lease)) => {
