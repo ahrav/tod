@@ -1,8 +1,9 @@
 # A start drops the logs' cached pages under a sole write lease
 Area: Service
 
-A start asks the kernel to drop each store's cached log pages itself, and only while no other process holds that
-store's main file or log open. The step guards a process that breaks constraint C6 of the specification of
+A start obtains write leases before it asks the kernel to drop cached log pages. After it advises the logs,
+it opens the stores only if every lease still reports a write lease. The step guards a process that breaks
+constraint C6 of the specification of
 package 1 (#19), which says that only the engine compiled into the workspace opens a live store: an engine's
 shell, or a tool that copies
 or hashes a file. It covers the record store, each compartment of the blob store and the spool of the durable
@@ -29,21 +30,24 @@ main files in their order (each compartment by name, the record store, the spool
 store whose log (`-wal`) is absent or holds no byte, with no file opened; a log whose length does not read goes
 on to `sole`. For every other store it calls `sole` on the main file and then on the log and keeps both
 descriptors: an error ends the step with `stores::Error::Held`, and `Ok(None)` ends it with `Ok`, since nothing
-was proven. With every store's two leases held, it calls `advise` on each log's descriptor in the same order, and
+was proven. After obtaining both leases for every nonempty log, it calls `advise` on each log's descriptor in the same order, and
 an error ends it with `stores::Error::Log`. Then it calls `leased` on every descriptor it keeps, and `Ok(false)` or
 an error ends it with `Held`. Every descriptor closes at the step's return. So a start that the proof refuses has
 advised no log, and a refused advice or a lost lease ends a start behind one or more advices. Every advice runs
 while the step holds every descriptor it leased, and no descriptor of the step outlives the step. The step reads no
 byte of a file, calls no sync and waits for no write.
 
-A write lease of the kernel (`fcntl` with `F_SETLEASE` and `F_WRLCK`) is granted only where the file has no other
-open descriptor in any process, with or without a lock, and answers `EAGAIN` otherwise. While it stands, every
-other open of the file waits in the kernel until the holder releases it or `/proc/sys/fs/lease-break-time`
-seconds pass, and an open with `O_NONBLOCK` fails at once with `EWOULDBLOCK`. Each open marks the lease as
+A write lease of the kernel (`fcntl` with `F_SETLEASE` and `F_WRLCK`) conflicts with another open for reading
+or writing, with or without a lock. Linux does not count an `O_PATH` descriptor as a reader or writer: it can
+coexist with the lease and cannot read or write the file's contents. While the write lease stands, a conflicting
+open waits for release or a forced lease break; a nonblocking conflicting open fails at once with `EWOULDBLOCK`.
+Each conflicting open marks the lease as
 breaking, so its read back (`F_GETLEASE`) no longer answers a write lease: on Linux 6.18 over XFS a nonblocking
 open of the leased file by the holder's own process, or by another, turns the read back to `F_RDLCK`. The read
 back behind the last advice ends the start with the store's reason where any open met a lease during the step,
-and where the break time passed and the kernel removed a lease. The kernel tells a lease's holder of a waiting
+and where the break time passed and the kernel removed or downgraded a lease. If the starting process stalls
+past the break timeout, a waiting reader can enter before an advice. Readback then prevents Tod from opening
+the stores; it cannot undo advice already issued. The kernel tells a lease's holder of a waiting
 open by a signal, `SIGIO` by default, whose default action ends the process; `sole` sets the descriptor's signal
 to `SIGURG` (`F_SETSIG`), whose default action ignores it, ahead of the lease. The setting changes no signal's
 action and ends with the descriptor. No crate of the workspace installs a handler for `SIGURG`.
@@ -110,8 +114,8 @@ only where the store's log holds bytes; the first three hold for as long as the 
 2. Beside a live handle of the spool's own crate in another process, which `IntakeSpool::open` joins without the
    step. A deployment with a producer in a process of its own has that producer close its handle across the
    service's start; the first deployment has no such producer, and a producer that opens behind the start joins.
-3. Beside any other process that holds the main file or the log open or mapped, a copy or a hash among them.
-4. Behind any open of a leased main file or log between the grant of its lease and its read back, by any process
+3. Beside any other process that holds the main file or the log open for I/O or mapped, a copy or a hash among them.
+4. Behind any conflicting open of a leased main file or log between the grant of its lease and its read back, by any process
    and the start's own among them, a nonblocking open that failed included: the read back then answers no write
    lease, and the start ends behind its advices.
 
@@ -122,7 +126,7 @@ What no case shows. No case reads the cached pages of a store's log, and no case
 kill rows of the
 first deployment's chaos stage (#223) show on a host that a kill behind a refused sync ends whole. No case sees a
 read or a sync inside the step, which passes no seam. The cases reach the kernel's calls through `HostFns`, the
-process's own descriptors, its lock lines and `/proc/locks`, and a child of the test binary as a holder and as a
+process's own descriptors and their `lock:` lines in `/proc/self/fdinfo`, and a child of the test binary as a holder and as a
 killed owner; they do not reach a file system without leases or a file of another owner. One case of the host
 adapter reads the page cache, `drop_cached_leaves_no_page_of_a_synced_file_resident`: over a synced file of its
 own, `mincore` counts resident pages above 0 ahead of `drop_cached` and 0 behind it.
@@ -151,8 +155,10 @@ Limits:
 4. A reader with no engine is refused like an engine: a copy or a hash of a store's file at a start, where the log
    holds bytes, ends the start with the store's reason, and a handle of the spool's own crate in another process
    alike. The first deployment takes its copies with the service stopped.
-5. Where the kernel grants no lease (a file of another owner, a file system without leases,
-   `/proc/sys/fs/leases-enable` at 0, another system), nothing is proven, nothing is dropped and the start goes on.
+5. A refusal other than `EAGAIN` during acquisition leaves all logs untouched and the start goes on. On Linux
+   6.18, `generic_add_lease` checks conflicting opens before checking `/proc/sys/fs/leases-enable`. Even with
+   leases disabled, a conflicting reader can therefore produce `EAGAIN` and a refused start. With no conflict,
+   a disabled lease request returns `EINVAL`, so the start skips advice and proceeds.
    A condition of the step on a host is that `/proc/sys/fs/leases-enable` reads 1; the host-run lines of the first
    deployment (#223) are where a host shows it. Beside an absent or an empty log the step asks nothing.
 6. The step holds two descriptors for each store whose log holds bytes, all at once. Where the process's limit of

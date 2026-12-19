@@ -109,6 +109,17 @@ fn a_write_lease_stands_alone_is_refused_beside_another_descriptor_and_ends_no_p
         "beside a second descriptor"
     );
     drop(plain);
+    #[cfg(target_os = "linux")]
+    {
+        let path_only = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(&file)
+            .expect("a path-only descriptor");
+        let held = sole(&file).expect("lease beside a path-only descriptor");
+        assert_eq!(held.as_ref().map(leased).transpose().unwrap(), Some(true));
+        drop((held, path_only));
+    }
     for path in [&dir, &link] {
         let answer = sole(path).map(|held| held.is_some());
         assert_eq!(answer.ok(), Some(false), "{path:?}: nothing proven");
