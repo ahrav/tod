@@ -30,6 +30,8 @@ use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores};
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+/// When `try_lock` on the data directory returns `WouldBlock`, `set_up` calls `HostFns::pause` with `LEASE_PAUSE`
+/// and retries `try_lock`, at most `LEASE_TRIES` times.
 pub const LEASE_TRIES: u32 = 2_000;
 pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
