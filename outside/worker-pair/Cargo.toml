@@ -1,0 +1,25 @@
+[package]
+name = "worker-pair"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A driver that steps one or two kernel workers over one store and one runner, in a seeded order or on two threads, over the model-wire and job-wire adapters."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "tool"
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+tod-kernel = { path = "../../crates/tod-kernel" }
+
+[dev-dependencies]
+model-wire = { path = "../model-wire", features = ["mutants"] }
+job-wire = { path = "../job-wire" }
+
+[profile.dev]
+opt-level = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(billed_cost)', 'cfg(note_in_settle)'] }

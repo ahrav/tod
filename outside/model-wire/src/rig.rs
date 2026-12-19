@@ -44,9 +44,18 @@ pub fn rules() -> InstructionVersion {
 
 pub fn arm(provider: &Provider, event: Event) {
     provider.clear();
-    let outcome = match event {
-        Event::Plain => return,
-        Event::Closed => return provider.close(),
+    if event == Event::Closed {
+        return provider.close();
+    }
+    if let Some(outcome) = outcome(event) {
+        provider.next(outcome);
+    }
+}
+
+#[must_use]
+pub const fn outcome(event: Event) -> Option<Outcome> {
+    Some(match event {
+        Event::Plain | Event::Closed => return None,
         Event::RateLimited => Outcome::Status(429),
         Event::Capacity => Outcome::Status(529),
         Event::TooLong => Outcome::Status(413),
@@ -60,8 +69,7 @@ pub fn arm(provider: &Provider, event: Event) {
         Event::Late(millis) => Outcome::Late(millis),
         Event::OddStop => Outcome::OddStop,
         Event::Overrun => Outcome::Overrun,
-    };
-    provider.next(outcome);
+    })
 }
 
 pub fn judge(subject: &Subject, case: Case, run: u64) -> Verdict {

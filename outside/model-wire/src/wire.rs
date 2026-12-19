@@ -110,6 +110,7 @@ pub enum Outcome {
     Silent,
     OddStop,
     Overrun,
+    Fixed(usize),
 }
 
 pub struct Job {
@@ -119,9 +120,12 @@ pub struct Job {
 
 pub type Line = Sender<Job>;
 
+pub type Rule = Arc<dyn Fn(&WireRequest) -> Option<Outcome> + Send + Sync>;
+
 #[derive(Default)]
 struct Desk {
     script: VecDeque<Outcome>,
+    rule: Option<Rule>,
     requests: Vec<WireRequest>,
     billed: Vec<u64>,
     cache: HashSet<ContentHash>,
@@ -161,6 +165,16 @@ impl Provider {
         self.desk().script.clear();
     }
 
+    /// A request that finds the script empty takes the outcome `rule` returns for it, and `Outcome::Answer`
+    /// where `rule` returns `None`.
+    pub fn rule(&self, rule: Rule) {
+        self.desk().rule = Some(rule);
+    }
+
+    pub fn warm(&self, prefix: &[u8]) {
+        self.desk().cache.insert(ContentHash::of(prefix));
+    }
+
     /// `close` returns once the provider's thread has dropped its receiver, so a later send on a `Line` fails.
     pub fn close(&self) {
         self.desk().closed = true;
@@ -187,7 +201,9 @@ impl Provider {
                 Err(_) => break,
             };
             let mut desk = self.desk();
-            let outcome = desk.script.pop_front().unwrap_or(Outcome::Answer);
+            let scripted = desk.script.pop_front();
+            let ruled = || desk.rule.as_ref().and_then(|rule| rule(&job.request));
+            let outcome = scripted.or_else(ruled).unwrap_or(Outcome::Answer);
             desk.requests.push(job.request.clone());
             let (reply, bill) = self.reply(&mut desk, &job.request, &outcome);
             desk.billed.push(bill);
@@ -250,6 +266,7 @@ impl Provider {
                 bytes.take(1 << 20).collect()
             }
             Outcome::Overrun => vec![b'x'; usize::try_from(limit * 2 + 8).unwrap_or(usize::MAX)],
+            Outcome::Fixed(len) => vec![b'y'; *len],
             _ => seeded.to_vec(),
         };
         if *outcome != Outcome::Overrun && output.len() as u64 > limit {
