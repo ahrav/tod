@@ -7979,6 +7979,7 @@ mod first_use {
             marks.lock().expect("lock the marks").clear();
             calls.lock().expect("lock the calls").clear();
             assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let end = written();
             let marks = marks.lock().expect("lock the marks").clone();
             assert_eq!(
                 marks
@@ -7988,6 +7989,7 @@ mod first_use {
                 Some(log),
                 "between BEGIN and ROLLBACK the thread writes as many bytes as the log holds: {marks:?}"
             );
+            let checkpoint_bytes = end - marks[1];
             let calls = calls.lock().expect("lock the calls").clone();
             let pieces = calls
                 .get(1)
@@ -8010,6 +8012,46 @@ mod first_use {
             }
             drop(reader);
             peer.dir.finish();
+
+            let lazy = super::peer("beside_a_log_past_one_piece_lazily", 133, Durability::Full);
+            lazy.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let large: Vec<Vec<u8>> = (0..3).map(|n| numbered(n, 400 << 10)).collect();
+            for payload in &large {
+                insert(&lazy.connection, payload);
+            }
+            let log = log_len(&lazy.path);
+            assert!(
+                log > 1 << 20,
+                "the log runs past one piece of 1 MiB ahead of the lazy open's first use"
+            );
+            let store = open(&lazy.root);
+            let start = written();
+            assert_eq!(store.put(lazy.at, B), Ok(ContentHash::of(B)));
+            let wrote = written() - start;
+            assert_eq!(store.fault(), None);
+            assert_eq!(
+                log_len(&lazy.path),
+                0,
+                "the first use of the lazy open empties the log"
+            );
+            assert_eq!(
+                wrote,
+                log + checkpoint_bytes,
+                "the lazy put rewrites the whole log and checkpoints the same pages as the adopted put"
+            );
+            drop((store, lazy.connection));
+            let reader = open(&lazy.root);
+            for payload in [A.to_vec(), B.to_vec()].into_iter().chain(large) {
+                assert_eq!(
+                    reader.get(lazy.at, &ContentHash::of(&payload)),
+                    Ok(Some(payload.clone())),
+                    "the file holds every payload of the log behind the lazy open"
+                );
+            }
+            drop(reader);
+            lazy.dir.finish();
         }
 
         #[test]
