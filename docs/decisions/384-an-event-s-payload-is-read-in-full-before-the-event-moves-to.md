@@ -135,7 +135,25 @@ heading names (seeds 0 to 63, 177, 199, 1351 and 1497).
 - Nothing brings a payload back but the root restored as one unit; a repeat of a delivery puts nothing, and the
   three sentences of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` on a chunk with no pending
   payload (its lines 132 to 133, 215 to 216 and 333 to 334) stand.
-- A wait beside a lost completion stays `Open` past its deadline, until a restore or a cancel of its task.
+- A wait beside a lost completion stays `Open` past its deadline under the worker's take-in, until a restore or a
+  cancel of its task.
+- `next_work` reads the due index with no cursor and offers a due wait's first pending completion with no read of
+  its payload. A wait whose first completion is lost is listed with that completion at each call, and
+  `settle_wait` answers that offer `PayloadMissing`; where each of the first `limit` due waits stands so, the waits
+  behind them are listed at no call of that `limit`. A `Settlement::Timeout` offered to such a wait at its deadline
+  still settles it `TimedOut`; whether a host offers one in place of the listed completion is the host's rule. A
+  host keeps the fallback to a timeout where no completion is found or the offer answers `NotFound`,
+  `NotCorrelated` or `WrongTask`.
+- A wait is born `Completed` by the first pending completion of its correlation id in key order. Where that
+  completion's payload is lost, `register_wait` and a step's wait request answer `PayloadMissing` and store no
+  wait, even where a later completion of the same id reads whole.
+- A lost `Pending` completion beside a wait that stands `Completed`, `TimedOut` or `Cancelled` stays `Pending`:
+  each settlement that offers it reads its payload again and answers `PayloadMissing`, each take-in whose scan
+  reaches it names it in `lost` again, and the source's pending count keeps it. A cancel ends the wait and leaves
+  the event as it stands; a restore of the root ends it.
+- The guard reads by `get`, and the port sets no bound of its own on a payload's size (entry 313, item 6), so each
+  move reads its payload whole at its stored length. A bound of the guard's read waits for a payload bound that
+  intake enforces, so that a legitimate long payload is never answered as lost.
 - A parked call whose stored command is absent is named and not ended: the walk makes no cancel beside a
   standing instance, and the wait ends at its deadline.
 - The list is the last take-in's alone, and a run's road carries no id.

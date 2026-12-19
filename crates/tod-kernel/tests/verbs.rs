@@ -5064,6 +5064,32 @@ fn an_event_that_stands_handled_moves_with_no_read_of_its_payload() {
         "a pending completion of the settled wait is read"
     );
     assert_eq!(rig.row(&Key::Event(late)), row);
+
+    let other = rig.leased_task("other").task;
+    let foreign = lost_completion(&rig, "foreign", rig.correlation(), Some(other));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![foreign], vec![], vec![], StepEnd::Continue);
+    assert_eq!(
+        kernel.commit_step(&lease, step),
+        Err(KernelError::WrongTask)
+    );
+    assert_eq!(gets(), 1, "an event of another task is refused unread");
+    assert_eq!(snapshot(rig.observer()), before);
+
+    let open = rig.correlation();
+    let request = wait_on(open, START + 50);
+    assert_eq!(kernel.register_wait(&lease, request), Ok(WaitState::Open));
+    let beside = lost_completion(&rig, "beside", open, Some(lease.task));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![beside], vec![], vec![], StepEnd::Continue);
+    let answer = kernel.commit_step(&lease, step);
+    assert_eq!(answer, Err(KernelError::IllegalTransition));
+    assert_eq!(
+        gets(),
+        1,
+        "a completion beside its open wait is refused unread"
+    );
+    assert_eq!(snapshot(rig.observer()), before);
 }
 
 #[test]

@@ -2621,19 +2621,12 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         } = support::wired(case, &clock);
         support::append(&layout, &["a"]);
         let scope = support::registered(&*opened.records);
-        let compartment = tod_core::records::CompartmentId::of(scope);
-        let hex: String = compartment
-            .scope()
-            .to_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
         let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let at = tod_core::records::Timestamp::from_millis(START);
         let worker = tod_core::records::WorkerId::mint(at, 2).expect("a worker id");
         let took = tod_kernel::Kernel::new(ports, worker).intake(&support::source(), 8);
         assert_eq!(took.map(|took| took.stored.len()), Ok(1));
-        layout.data().join("blobs").join(format!("{hex}.db"))
+        layout.data().join("blobs").join(format!("{scope}.db"))
     }
 
     fn change(file: &Path, sql: &str) {

@@ -5916,6 +5916,8 @@ mod acceptance {
             );
         }
 
+        /// When the parked call's stored command reads absent, `take_in()` reports `[Key::Wait(job)]` in `lost`
+        /// and the wait stays `WaitState::Open`.
         #[test]
         fn a_parked_call_whose_stored_command_reads_absent_does_not_stay_open_and_unmade() {
             let seed = tod_seed();
@@ -7088,6 +7090,63 @@ mod acceptance {
             assert_eq!(seeker.worker.take_lost(), []);
             assert_eq!(world.rig.wait(job).state, WaitState::Open);
             assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+
+            let mut failing = world.plain(64);
+            failing.puts.fail_get.store(true, Ordering::SeqCst);
+            let took = failing.worker.take_in();
+            let mut want = TakeIn::default();
+            want.offered = 1;
+            assert_eq!(took, want, "a failed read names no key");
+            assert_eq!(failing.puts.gets(), [hash]);
+            assert!(
+                !failing.puts.fail_get.load(Ordering::SeqCst),
+                "the read met the fault"
+            );
+            assert_eq!(failing.worker.take_lost(), []);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            (want.offered, want.settled) = (1, 1);
+            assert_eq!(took, want, "a whole read settles the wait");
+            assert_eq!(
+                walker.worker.take_lost(),
+                [],
+                "the loss-free take-in replaced the list"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+            assert_eq!(world.rig.event_status(event), EventStatus::Handled);
+
+            let world = World::new();
+            let (task, job, _) = parked_call(&world, "due", &input, false);
+            let finished = world.rig.ports.sandbox().finish(job, &result);
+            peer_arrival(&world, finished, None)();
+            let store = world.rig.observer();
+            let rows = store.pending_events_by_correlation(job, None, PageLimit::MAX);
+            let rows = rows.unwrap();
+            let [row] = &rows[..] else {
+                panic!("one pending completion: {rows:?}");
+            };
+            let Record::Event(completion) = row.record() else {
+                panic!("an event under the correlation: {row:?}");
+            };
+            let (event, hash) = (completion.id, completion.payload_hash);
+            world.at(world.rig.wait(job).deadline.as_millis());
+            let mut due = world.plain(64);
+            due.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = due.worker.take_in();
+            let mut want = TakeIn::default();
+            (want.bound, want.offered) = (1, 1);
+            want.lost = vec![Key::Event(event)];
+            assert_eq!(
+                took, want,
+                "the due page offers the deferred completion no second time"
+            );
+            assert_eq!(due.puts.gets(), [hash]);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
         }
 
         #[test]

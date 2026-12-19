@@ -129,7 +129,9 @@ impl Kernel {
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
     /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
     /// The plan moves a listed `Pending` event or a new wait's `Pending` completion to `Handled` only after
-    /// `payload_stands` returns `Ok`; its error ends the call with the store unchanged.
+    /// `payload_stands` returns `Ok(())`. If `blobs.get` returns `Ok(None)` or bytes whose `ContentHash::of`
+    /// differs from `event.payload_hash`, the call answers `PayloadMissing`; if `blobs.get` returns an error, the
+    /// call answers `Unavailable`; either answer leaves the plan uncommitted.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, false)
     }
@@ -435,7 +437,7 @@ impl Kernel {
     /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
     /// A new wait needs a `Running` task.
     /// A new wait born `Completed` moves its `Pending` completion to `Handled` only after `payload_stands`
-    /// returns `Ok`; its error ends the call with the store unchanged.
+    /// returns `Ok(())`; `PayloadMissing` or `Unavailable` from `payload_stands` ends the call with no wait stored.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -524,8 +526,8 @@ impl Kernel {
     }
 
     /// When `completion_of` finds a completion, `settle_under` guards the settlement commit with the lease fence.
-    /// `look_again` returns the settlement state on success, and `Open` where `completion_of` finds no completion
-    /// or the read or the commit fails.
+    /// `look_again` returns the settled or previously stored state. It returns `Open` if `completion_of` finds no
+    /// completion or fails, or if `settle_under` fails.
     /// Lease loss aborts the settlement transaction.
     fn look_again(&self, lease: &Lease, wait: &Wait) -> WaitState {
         let Ok(Some((event, _))) = self.completion_of(wait, Reach::ToEnd) else {
@@ -623,8 +625,9 @@ impl Kernel {
     /// `Handled` and bound to the wait's task, in a commit of the event alone, and the call returns
     /// `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its record and its
     /// store version, and a timeout offered to it answers `AlreadySettled` at any store time.
-    /// A `Pending` completion moves to `Handled` after `payload_stands` returns `Ok`; its error ends the call
-    /// with the store unchanged and the event still `Pending`.
+    /// A `Pending` completion moves to `Handled` after `payload_stands` returns `Ok(())`. Its `PayloadMissing` or
+    /// `Unavailable` ends the call with the store unchanged and the event still `Pending`. A
+    /// `Settlement::Timeout` offered to the `Open` wait at or past `wait.deadline` settles it `TimedOut`.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -726,7 +729,8 @@ impl Kernel {
         })
     }
 
-    /// Each move of a `Pending` event to `Handled` calls this first, so a lost payload leaves its event `Pending`.
+    /// `plan_leased`, `new_wait` and `settle_under` call this ahead of each move of a `Pending` event to `Handled`,
+    /// so a lost payload leaves its event `Pending`.
     fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
         let blobs = &self.ports.blob_store;
         match blobs.get(event.compartment, &event.payload_hash) {
