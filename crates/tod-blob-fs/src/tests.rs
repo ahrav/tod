@@ -1087,13 +1087,18 @@ fn a_read_within_a_bound_judges_the_cell_it_is_handed_under_a_replaced_byte_coun
     let (dir, root) = stored("a_read_within_under_a_replaced_byte_count", at, &payload);
     let store = open(&root);
     assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())));
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&calls);
     store.lock().open[&at]
         .connection
         .create_scalar_function(
             "octet_length",
             1,
             rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-            |_| Ok(0_i64),
+            move |_| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(0_i64)
+            },
         )
         .expect("replace the byte count behind the admission");
     let replaced =
@@ -1106,15 +1111,25 @@ fn a_read_within_a_bound_judges_the_cell_it_is_handed_under_a_replaced_byte_coun
         "the handle's connection answers the replaced byte count"
     );
     for bound in [31, 0] {
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             store.get_within(at, &hash, bound),
             Ok(BoundedBlob::Longer(32)),
             "a read within {bound} answers the length of the cell it is handed"
         );
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) > before,
+            "a read within {bound} calls the replaced byte count on the handle's connection"
+        );
     }
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         store.get_within(at, &hash, 32),
         Ok(BoundedBlob::Within(payload.clone()))
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) > before,
+        "a read within 32 calls the replaced byte count on the handle's connection"
     );
     assert_eq!(store.fault(), None, "no read quarantines the handle");
     drop(store);
@@ -2161,7 +2176,8 @@ fn a_released_close_copies_no_frame_and_removes_only_an_idle_log() {
 const PEER: &str = "tod-blob-fs-lock-peer=";
 
 /// `peer_path` returns the path named by the first `PEER`-prefixed argument, or `None` if no argument has
-/// that prefix. The path must resolve beneath the unit tests' scratch base before the engine opens it.
+/// that prefix. A child opens the path as a peer file with `Connection::open_with_flags` or as a store root
+/// with `open`. The path must resolve beneath the unit tests' scratch base before the engine opens it.
 fn peer_path() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     let argument =
@@ -3663,14 +3679,21 @@ mod directory_sync {
         use std::os::unix::fs::MetadataExt;
         let file = fs::metadata(path).expect("read the file's metadata");
         let mut found = Vec::new();
+        let mut matched = 0;
         for entry in fs::read_dir("/proc/self/fd").expect("list the process's descriptors") {
             let entry = entry.expect("a descriptor's entry");
-            let Ok(open) = fs::metadata(entry.path()) else {
-                continue;
+            let open = match fs::metadata(entry.path()) {
+                Ok(open) => open,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!(
+                    "read the file of descriptor {:?}: {error}",
+                    entry.file_name()
+                ),
             };
             if (open.dev(), open.ino()) != (file.dev(), file.ino()) {
                 continue;
             }
+            matched += 1;
             let info = fs::read_to_string(Path::new("/proc/self/fdinfo").join(entry.file_name()))
                 .expect("read the descriptor's lock lines");
             for line in info.lines() {
@@ -3680,6 +3703,11 @@ mod directory_sync {
                 }
             }
         }
+        assert!(
+            matched > 0,
+            "no descriptor of this process holds {}",
+            path.display()
+        );
         found.sort();
         found
     }
@@ -7966,14 +7994,15 @@ mod first_use {
             if let Some(root) = peer_path() {
                 let store = open(&root);
                 let result = store.put(compartment(133), B);
-                let fault = store
-                    .fault()
-                    .map(|f| (f.step, std::io::Error::from_raw_os_error(f.code).kind()));
                 assert_eq!(
-                    fault,
-                    Some(("sync the compartment's log", ErrorKind::FileTooLarge))
+                    store.fault().map(|f| (f.step, f.class, f.code)),
+                    Some(("sync the compartment's log", ErrorClass::Io, 27)),
+                    "the limited put fails with EFBIG, errno 27 on Linux, at the log's sync"
                 );
-                assert_eq!(result.unwrap_err().kind(), PortErrorKind::Unavailable);
+                assert_eq!(
+                    result.expect_err("the limited put fails").kind(),
+                    PortErrorKind::Unavailable
+                );
                 return;
             }
             let peer = peer("beside_a_log_past_one_piece", 133, Durability::Full);
@@ -8081,14 +8110,22 @@ mod first_use {
             }
             drop(reader);
             let writer = open_file(&lazy.path).expect("open the peer for the limited put");
-            writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            writer
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the writer's automatic checkpoint off");
             insert(&writer, &numbered(3, 2400 << 10));
-            assert!(log_len(&lazy.path) > 2 << 20);
+            let limited = log_len(&lazy.path);
+            assert!(
+                limited > 2 << 20,
+                "the log holds {limited} bytes and must pass 2 MiB, the limit of `ulimit -f 2048` where sh \
+                 counts 1,024-byte blocks (1 MiB where it counts 512-byte blocks)"
+            );
             let mut tagged = std::ffi::OsString::from(PEER);
             tagged.push(&lazy.root);
+            // Ignoring SIGXFSZ lets the child observe EFBIG when it writes at the file size limit.
             let child = std::process::Command::new("sh")
                 .args(["-c", "trap '' XFSZ && ulimit -f 2048 && exec \"$0\" \"$@\""])
-                .arg(std::env::current_exe().unwrap())
+                .arg(std::env::current_exe().expect("the test binary"))
                 .args([
                     "--exact",
                     "tests::first_use::passes::beside_a_log_past_one_piece_the_first_use_writes_every_byte_back",
