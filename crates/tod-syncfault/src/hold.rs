@@ -72,8 +72,9 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: tod-solehold make STORE DIR COUNT | holder FILE STATE | prove CANDIDATE FILE \
-                 [--self] [--hold] [--gate PATH] [--open STORE DIR] | cached FILE | fill FILE BYTES \
-                 clean|dirty | advise FILE ROUNDS clean|dirty | locks FILE | watch DIR STOP"
+                 [--self] [--hold all|files] [--through] [--gate PATH] [--open STORE DIR] | cached FILE | \
+                 fill FILE BYTES clean|dirty | advise FILE ROUNDS clean|dirty | locks FILE | check FILE | \
+                 watch DIR STOP"
             );
             ExitCode::from(2)
         }
