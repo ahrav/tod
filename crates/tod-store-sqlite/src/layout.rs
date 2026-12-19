@@ -61,10 +61,39 @@ CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE
 
 /// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`.
 const STEP_3: &str = "\
-ALTER TABLE record ADD COLUMN pending_compartment BLOB;
-DROP INDEX record_pending_source;
-CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since, pending_event_task,
-  pending_correlation, pending_compartment) WHERE pending_source IS NOT NULL;
+CREATE TABLE record_rows (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB, wait_task BLOB,
+  claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT;
+INSERT INTO record_rows (kind, key, version, delivery, pending_source, pending_since, pending_correlation,
+  open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
+  open_wait_deadline, body)
+SELECT kind, key, version, delivery, pending_source, pending_since, pending_correlation, open_wait_task,
+  operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
+  open_wait_deadline, body FROM record ORDER BY kind, key;
+DROP TABLE record;
+ALTER TABLE record_rows RENAME TO record;
+CREATE INDEX record_delivery ON record (delivery, kind, key) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since)
+  WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation, kind, key)
+  WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task, kind, key) WHERE open_wait_task IS NOT NULL;
+CREATE INDEX record_operation_task ON record (operation_task, kind, key) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to, kind, key) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of, kind, key) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of, kind, key) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task, kind, key)
+  WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task, kind, key) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key, kind) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
+  WHERE open_wait_deadline IS NOT NULL;
 ";
 
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
