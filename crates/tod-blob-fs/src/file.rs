@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
@@ -117,6 +119,10 @@ impl FsBlobStore {
     /// handle holds its lock during the checks and throughout `put`, `put_batch`, `get`, and `get_within`.
     /// A connection hook that calls or waits on this handle deadlocks, even for `fault` or another compartment.
     /// Hooks on two handles that call each other can form a lock cycle.
+    /// `INDEXES` holds at most one descriptor per index file, which `Share::header` opens and the last `Share` of that
+    /// file closes when it drops behind its `connection`. That close releases the POSIX locks of every connection of
+    /// this process on the index, so a connection that the caller keeps open on the file past the store's last
+    /// connection there loses its locks on the index.
     ///
     /// # Errors
     ///
@@ -143,17 +149,20 @@ impl FsBlobStore {
         compartment: CompartmentId,
         connection: Connection,
     ) -> Result<(), OpenError> {
-        let saved = connection
+        let entry = Compartment::new(connection, Share::take(&self.path(compartment)));
+        let saved = entry
+            .connection
             .db_config(NO_CHECKPOINT_ON_CLOSE)
             .map_err(OpenError::engine(GUARD))?;
-        connection
+        entry
+            .connection
             .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
             .map_err(OpenError::engine(GUARD))?;
         let mut state = self.lock();
         if state.open.contains_key(&compartment) {
             return Err(OpenError::AlreadyOpen);
         }
-        self.install(&mut state, compartment, connection, Some(saved))
+        self.install(&mut state, compartment, entry, Some(saved))
     }
 
     /// Before the engine opens a compartment's file, the lazy open refuses, in this order, engine files beside
@@ -207,11 +216,13 @@ impl FsBlobStore {
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
-            let connection = open_file(&path)?;
-            connection
+            let share = Some(Share::keyed(&file, &path));
+            let entry = Compartment::new(open_file(&path)?, share);
+            entry
+                .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, true)
                 .map_err(OpenError::engine(GUARD))?;
-            self.install(state, compartment, connection, None)?;
+            self.install(state, compartment, entry, None)?;
         }
         Ok(state.open.get_mut(&compartment))
     }
@@ -228,13 +239,13 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
-        connection: Connection,
+        mut entry: Compartment,
         saved: Option<bool>,
     ) -> Result<(), OpenError> {
         let mut made = false;
-        let checked = self.admit(&connection, compartment, saved.is_some(), &mut made);
+        let checked = self.admit(&entry.connection, compartment, saved.is_some(), &mut made);
         if checked.is_err() && made {
-            release(&connection);
+            release(&entry.connection);
         }
         checked?;
         let close = saved.unwrap_or(false);
@@ -242,18 +253,13 @@ impl FsBlobStore {
             && fs::symlink_metadata(sidecar(&self.path(compartment), "-wal"))
                 .is_ok_and(|log| log.len() > 0);
         if !deferred {
-            connection
+            entry
+                .connection
                 .set_db_config(NO_CHECKPOINT_ON_CLOSE, close)
                 .map_err(OpenError::engine(GUARD))?;
         }
-        state.open.insert(
-            compartment,
-            Compartment {
-                connection,
-                synced: false,
-                close: deferred.then_some(close),
-            },
-        );
+        entry.close = deferred.then_some(close);
+        state.open.insert(compartment, entry);
         Ok(())
     }
 
@@ -635,4 +641,72 @@ pub(crate) fn scalar<T: FromSql>(
     connection
         .query_row(sql, [], |row| row.get(0))
         .map_err(OpenError::engine(step))
+}
+
+pub(crate) static INDEXES: Mutex<BTreeMap<(u64, u64), Index>> = Mutex::new(BTreeMap::new());
+
+#[derive(Default)]
+pub(crate) struct Index {
+    pub(crate) shares: usize,
+    pub(crate) file: Option<File>,
+}
+
+pub(crate) struct Share {
+    key: (u64, u64),
+    index: PathBuf,
+}
+
+fn indexes() -> MutexGuard<'static, BTreeMap<(u64, u64), Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Share {
+    pub(crate) fn take(path: &Path) -> Option<Self> {
+        Some(Self::keyed(&fs::symlink_metadata(path).ok()?, path))
+    }
+
+    pub(crate) fn keyed(found: &Metadata, path: &Path) -> Self {
+        let key = (found.dev(), found.ino());
+        indexes().entry(key).or_default().shares += 1;
+        Self {
+            key,
+            index: sidecar(path, "-shm"),
+        }
+    }
+
+    pub(crate) fn header(&self) -> Option<[u8; 100]> {
+        let mut list = indexes();
+        let entry = list.get_mut(&self.key)?;
+        let named = fs::symlink_metadata(&self.index).ok()?;
+        match entry.file.as_ref().map(File::metadata).transpose().ok()? {
+            Some(held) if (held.dev(), held.ino()) == (named.dev(), named.ino()) => {}
+            Some(held) if held.nlink() > 0 => return None,
+            _ => entry.file = Some(File::open(&self.index).ok()?),
+        }
+        let file = entry.file.as_ref()?;
+        Self::read(|bytes, at| file.read_exact_at(bytes, at).ok())
+    }
+
+    pub(crate) fn read(mut at: impl FnMut(&mut [u8], u64) -> Option<()>) -> Option<[u8; 100]> {
+        let mut header = [0; 100];
+        at(&mut header[..96], 0)?;
+        // The reader reads the copied count from most to least significant byte, so a peer's checkpoint that
+        // raises the count during the read leaves a value at or under the raised count.
+        for byte in 0x0001_0203_u32.to_ne_bytes().map(|at| 96 + usize::from(at)) {
+            at(&mut header[byte..=byte], byte as u64)?;
+        }
+        Some(header)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(entry) = list.get_mut(&self.key) {
+            entry.shares = entry.shares.saturating_sub(1);
+            if entry.shares == 0 {
+                list.remove(&self.key);
+            }
+        }
+    }
 }

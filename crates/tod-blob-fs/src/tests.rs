@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
 
@@ -14,18 +14,6 @@ use crate::{Durability, FsBlobStore, OpenError};
 mod scratch;
 
 use scratch::Scratch;
-
-thread_local! {
-    static FAIL_FINAL_LOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn final_sync_file(log: fs::File) -> fs::File {
-    if FAIL_FINAL_LOG_SYNC.replace(false) {
-        fs::File::open("/dev/null").expect("open a device that refuses fsync")
-    } else {
-        log
-    }
-}
 
 /// The unit tests' scratch base, found at compile time.
 const SCRATCH_BASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp");
@@ -70,6 +58,13 @@ fn synchronous(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
 
 fn busy_timeout(store: &FsBlobStore, compartment: CompartmentId) -> i64 {
     pragma(store, compartment, "busy_timeout")
+}
+
+fn quarantine(fault: crate::Fault) -> PortError {
+    PortError::new(
+        PortErrorKind::Unavailable,
+        &format!("the handle is quarantined by its first fault: {fault}"),
+    )
 }
 
 #[test]
@@ -498,10 +493,8 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
         assert_eq!(created.put(at, b"w"), Ok(ContentHash::of(b"w")));
         drop(created);
         let store = open(&root);
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"w")),
-            Ok(Some(b"w".to_vec()))
-        );
+        let connection = open_file(&store.path(at)).expect("open the handle's connection");
+        store.adopt(at, connection).expect("adopt the connection");
         let log = crate::file::sidecar(&store.path(at), "-wal");
         let aside = dir.made_file(dir.join("log-aside"));
         fs::rename(&log, &aside).expect("move the log's name aside");
@@ -517,14 +510,22 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
                 .expect("a failed log sync quarantines the handle");
             assert_eq!(fault.step, "sync the compartment's log", "{fault}");
             assert_eq!(fault.code, 22, "{fault}");
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"w")),
+                Err(quarantine(fault))
+            );
+            assert_eq!(
+                first_use::held(&store, at, &ContentHash::of(b"w")),
+                Some(b"w".to_vec())
+            );
         } else {
             assert_eq!(put, Ok(ContentHash::of(b"w")), "NoSync runs no log sync");
             assert_eq!(store.fault(), None);
+            assert_eq!(
+                store.get(at, &ContentHash::of(b"w")),
+                Ok(Some(b"w".to_vec()))
+            );
         }
-        assert_eq!(
-            store.get(at, &ContentHash::of(b"w")),
-            Ok(Some(b"w".to_vec()))
-        );
         drop(store);
         dir.finish();
     }
@@ -542,10 +543,8 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
         b"w",
     );
     let store = open(&root);
-    assert_eq!(
-        store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
-    );
+    let connection = open_file(&store.path(at)).expect("open the handle's connection");
+    store.adopt(at, connection).expect("adopt the connection");
     let log = crate::file::sidecar(&store.path(at), "-wal");
     let aside = dir.made_file(dir.join("log-aside"));
     fs::rename(&log, &aside).expect("move the log's name aside");
@@ -571,7 +570,11 @@ fn the_first_put_answers_a_log_that_cannot_be_opened() {
     );
     assert_eq!(
         store.get(at, &ContentHash::of(b"w")),
-        Ok(Some(b"w".to_vec()))
+        Err(quarantine(fault))
+    );
+    assert_eq!(
+        first_use::held(&store, at, &ContentHash::of(b"w")),
+        Some(b"w".to_vec())
     );
     drop(store);
     dir.finish();
@@ -3587,7 +3590,7 @@ mod directory_sync {
     /// from two reads of `/proc/locks` in a row that list the same locks, each once. `posix_locks` panics when
     /// `READS` reads hold no such pair.
     #[cfg(target_os = "linux")]
-    fn posix_locks(path: &Path) -> Vec<String> {
+    pub(super) fn posix_locks(path: &Path) -> Vec<String> {
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         const READS: usize = 32;
@@ -3627,8 +3630,33 @@ mod directory_sync {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_put_refused_under_a_replaced_root_returns_ahead_of_the_logs_sync() {
-        let (_, target) = pair();
-        let (dir, root, store) = moved("replaced-root-log", Durability::Full, true);
+        let (synced, target) = pair();
+        let dir = fresh("replaced-root-log");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[synced, target]);
+        let creator = created(&dir, &root, Durability::Full);
+        assert_eq!(creator.put(synced, b"a"), Ok(ContentHash::of(b"a")));
+        assert_eq!(creator.put(target, b"t"), Ok(ContentHash::of(b"t")));
+        drop(creator);
+        let store = open(&root);
+        assert_eq!(
+            store.put(synced, b"a"),
+            Ok(ContentHash::of(b"a")),
+            "the root is synced"
+        );
+        let connection =
+            crate::file::open_file(&store.path(target)).expect("open the target's connection");
+        store
+            .adopt(target, connection)
+            .expect("adopt the target's connection");
+        let away = dir.join("away");
+        made_store(&dir, &away, &[synced, target]);
+        fs::rename(&root, &away).expect("move the root away");
+        dir.made_dir(&away);
+        assert!(
+            !store.lock().open[&target].used,
+            "the put that the case judges is the target's first use"
+        );
         dir.owner_dir(&root);
         let log = root.join(crate::hex(target) + ".db-wal");
         let planted = rusqlite::Connection::open(&log).expect("make a database at the log's name");
@@ -3767,7 +3795,7 @@ mod first_use {
     use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::limits::Limit;
-    use rusqlite::{Connection, OpenFlags};
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
     use tod_core::port_error::PortErrorKind;
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::records::{CompartmentId, ContentHash};
@@ -4038,6 +4066,65 @@ mod first_use {
             .expect("set the automatic checkpoint's threshold");
     }
 
+    /// `held` reads the row of `hash` through the handle's own connection, which runs no first use.
+    pub(super) fn held(
+        store: &FsBlobStore,
+        at: CompartmentId,
+        hash: &ContentHash,
+    ) -> Option<Vec<u8>> {
+        store.lock().open[&at]
+            .connection
+            .query_row(
+                "SELECT data FROM blob WHERE hash = ?1",
+                [&hash.as_bytes()[..]],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("read a row through the handle's connection")
+    }
+
+    /// `summed` changes the bytes of `payload` in its first frame of the log beside `path` past `cut`, so that the
+    /// engine's sum over the frame holds: from the first pair of the page at or behind the payload's start, 1 more in
+    /// the first word and 1 less in each of the two words behind it, in the byte order that the log header's magic
+    /// number names. It answers the payload's changed bytes.
+    pub(super) fn summed(path: &Path, cut: usize, payload: &[u8]) -> Vec<u8> {
+        let name = sidecar(path, "-wal");
+        let mut bytes = bounded(&name).expect("the log stands");
+        let found = bytes
+            .get(cut..)
+            .expect("the log reaches the cut")
+            .windows(payload.len())
+            .position(|window| window == payload)
+            .expect("a frame holds the payload")
+            + cut;
+        let page = u32::from_be_bytes(bytes[8..12].try_into().expect("four bytes"));
+        let frame = usize::try_from(page).expect("a page fits usize") + 24;
+        let start = 32 + (found - 32) / frame * frame + 24;
+        let at = start + (found - start).div_ceil(8) * 8;
+        assert!(
+            at + 12 <= found + payload.len(),
+            "three words of the payload's bytes start at a pair of its page"
+        );
+        let big = bytes[3] & 1 == 1;
+        for (offset, step) in [(0, 1), (4, u32::MAX), (8, u32::MAX)] {
+            let place = at + offset..at + offset + 4;
+            let word: [u8; 4] = bytes[place.clone()].try_into().expect("four bytes");
+            let word = if big {
+                u32::from_be_bytes(word).wrapping_add(step).to_be_bytes()
+            } else {
+                u32::from_le_bytes(word).wrapping_add(step).to_le_bytes()
+            };
+            bytes[place].copy_from_slice(&word);
+        }
+        let offset = u64::try_from(at).expect("an offset fits u64");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&name)
+            .and_then(|log| log.write_all_at(&bytes[at..at + 12], offset))
+            .expect("change the payload's bytes in its frame");
+        bytes[found..found + payload.len()].to_vec()
+    }
+
     #[test]
     fn a_first_repeat_rests_on_rows_that_the_image_holds_and_commits_nothing() {
         let peer = peer(
@@ -4115,13 +4202,13 @@ mod first_use {
     #[test]
     fn a_busy_step_answers_unavailable_leaves_the_handle_usable_and_runs_again() {
         let legs = [
-            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK", (1, 0)),
+            ("writer", 71, "BEGIN IMMEDIATE", "ROLLBACK", (0, 0)),
             (
                 "reader",
                 72,
                 "BEGIN; SELECT count(*) FROM blob;",
                 "COMMIT",
-                (2, 2),
+                (1, 2),
             ),
         ];
         for (leg, draw, begin, end, (runs, reads)) in legs {
@@ -4146,7 +4233,7 @@ mod first_use {
             assert_eq!(
                 counts.read(),
                 (checkpoints + runs, timeouts + reads),
-                "{leg}: a busy answer runs the reading, and the pass where the write lock was free, which reads the timeout ahead of it and behind its restore"
+                "{leg}: a busy answer runs the pass where the write lock was free, which reads the timeout ahead of it and behind its restore"
             );
             assert_eq!(super::busy_timeout(&store, peer.at), 0);
             assert_eq!(
@@ -4411,19 +4498,37 @@ mod first_use {
         let runs = Arc::new(AtomicUsize::new(0));
         let timeouts = Arc::new(AtomicUsize::new(0));
         let second_leg = Arc::new(AtomicBool::new(false));
+        let by_checkpoint = Arc::new(AtomicBool::new(false));
+        let by_begin = Arc::new(AtomicBool::new(false));
         let (counted, read, sender) = (Arc::clone(&runs), Arc::clone(&timeouts), release.clone());
-        let armed = Arc::clone(&second_leg);
+        let (armed, early, begun) = (
+            Arc::clone(&second_leg),
+            Arc::clone(&by_checkpoint),
+            Arc::clone(&by_begin),
+        );
         let store = adopted(&peer, |connection| {
             no_wait(connection);
             connection
                 .authorizer(Some(move |context: AuthContext<'_>| {
-                    if checkpoint_statement(&context.action)
-                        && counted.fetch_add(1, Ordering::SeqCst) == 1
+                    let checkpoint = checkpoint_statement(&context.action);
+                    if (checkpoint || matches!(context.action, AuthAction::Transaction { .. }))
+                        && armed.swap(false, Ordering::SeqCst)
                     {
+                        early.store(checkpoint, Ordering::SeqCst);
+                        begun.store(
+                            matches!(
+                                context.action,
+                                AuthAction::Transaction {
+                                    operation: rusqlite::hooks::TransactionOperation::Begin
+                                }
+                            ),
+                            Ordering::SeqCst,
+                        );
                         let _ = sender.send(());
-                        if armed.swap(false, Ordering::SeqCst) {
-                            let _ = ended.recv();
-                        }
+                        let _ = ended.recv();
+                    }
+                    if checkpoint {
+                        counted.fetch_add(1, Ordering::SeqCst);
                     }
                     if matches!(context.action, AuthAction::Pragma { pragma_name, .. } if pragma_name.eq_ignore_ascii_case("busy_timeout"))
                     {
@@ -4485,7 +4590,10 @@ mod first_use {
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         assert_eq!(error.detail(), BUSY);
         assert_eq!(first_fault, None, "a busy step quarantines nothing");
-        assert_eq!(first_runs, 1, "a zero timeout runs the statement once");
+        assert_eq!(
+            first_runs, 0,
+            "a zero timeout answers busy at BEGIN IMMEDIATE ahead of any checkpoint statement"
+        );
         assert_eq!(
             first_reads, 0,
             "the step waits at BEGIN IMMEDIATE ahead of its checkpoint and reads no timeout"
@@ -4496,13 +4604,21 @@ mod first_use {
             "behind the peer's end the second leg's step empties the log"
         );
         assert!(
-            runs.load(Ordering::SeqCst) > 2,
-            "the second leg compiles the reading and the pass"
+            runs.load(Ordering::SeqCst) > 0,
+            "the second leg compiles the pass"
         );
-        assert!(!unsignalled, "the second leg's reading released the peer");
+        assert!(!unsignalled, "the second leg's BEGIN released the peer");
+        assert!(
+            !by_checkpoint.load(Ordering::SeqCst),
+            "the second leg released the peer at its BEGIN, ahead of any checkpoint statement"
+        );
+        assert!(
+            by_begin.load(Ordering::SeqCst),
+            "the statement that released the peer is the step's BEGIN"
+        );
         assert_eq!(
             runs.load(Ordering::SeqCst),
-            3,
+            1,
             "the second leg's pass empties the log at its first run"
         );
         assert_eq!(
@@ -4572,33 +4688,11 @@ mod first_use {
         let store = adopted(&peer, no_wait);
         let hash = ContentHash::of(B);
         assert_eq!(
-            store.get(peer.at, &hash),
-            Ok(Some(B.to_vec())),
-            "a get warms the cache"
+            held(&store, peer.at, &hash),
+            Some(B.to_vec()),
+            "a read through the handle's connection warms the cache"
         );
-        let name = sidecar(&peer.path, "-wal");
-        let log = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&name)
-            .expect("open the log");
-        let len = log.metadata().expect("read the log's length").len();
-        assert!(
-            len <= FILE,
-            "{name:?} holds {len} bytes: a case reads a log of at most {FILE} bytes"
-        );
-        let mut bytes = vec![0; usize::try_from(len).expect("a log's length fits usize")];
-        log.read_exact_at(&mut bytes, 0).expect("read the log");
-        let at = bytes
-            .get(peer.cut..)
-            .expect("the log reaches the cut")
-            .windows(B.len())
-            .position(|window| window == B)
-            .expect("B's frame holds B")
-            + peer.cut;
-        let changed = b"the peer's payload X";
-        log.write_all_at(changed, u64::try_from(at).expect("an offset fits u64"))
-            .expect("change B's bytes in its frame");
+        let changed = summed(&peer.path, peer.cut, B);
         let row = |connection: &Connection| -> Vec<u8> {
             connection
                 .query_row(
@@ -4622,7 +4716,7 @@ mod first_use {
             B,
             "a fresh connection reads the acknowledged bytes"
         );
-        drop((log, fresh, store, peer.connection));
+        drop((fresh, store, peer.connection));
         peer.dir.finish();
     }
 
@@ -4671,12 +4765,16 @@ mod first_use {
         armed.store(false, Ordering::SeqCst);
         assert_eq!(
             *record.lock().expect("lock the record"),
-            ["NOOP"],
-            "the reading returns no row, and the first use compiles no BEGIN and no pass behind it"
+            ["Begin", "Rollback", "TRUNCATE"],
+            "the first use writes the log under the write lock, and its truncating statement returns no row"
         );
         assert!(
             !store.lock().open[&peer.at].synced,
             "the mark of the first use stays unset"
+        );
+        assert!(
+            !store.lock().open[&peer.at].used,
+            "the first use stays owed"
         );
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
         let fault = store.fault().expect("the handle is quarantined");
@@ -4684,6 +4782,11 @@ mod first_use {
             (fault.step, fault.class, fault.code),
             ("empty the compartment's log", ErrorClass::Other, 0),
             "{fault}"
+        );
+        assert_eq!(
+            store.get(peer.at, &ContentHash::of(A)),
+            Err(super::quarantine(fault)),
+            "a get behind the block's quarantine at that step answers the quarantine"
         );
         assert!(
             snapshot(&peer.path) == before,
@@ -4763,8 +4866,8 @@ mod first_use {
         assert_eq!(store.fault(), None, "a busy step quarantines nothing");
         assert_eq!(
             counts.read(),
-            (checkpoints + 2, timeouts + 2),
-            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
         );
         let (after, mark) = marks();
         assert_eq!(after, frames, "the log keeps its frames");
@@ -5065,8 +5168,8 @@ mod first_use {
         let (runs, reads) = counts.read();
         let (runs, reads) = (runs - checkpoints, reads - timeouts);
         assert_eq!(
-            runs, 1,
-            "the step compiles the reading alone and waits out its busy timeout at BEGIN IMMEDIATE"
+            runs, 0,
+            "the step compiles no checkpoint statement and waits out its busy timeout at BEGIN IMMEDIATE"
         );
         assert_eq!(
             steps.ran() - ran,
@@ -5166,50 +5269,91 @@ mod first_use {
 
     #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
-        let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
-        let store = adopted(&peer, |connection| {
-            no_wait(connection);
-            threshold(connection);
-        });
-        let log = sidecar(&peer.path, "-wal");
-        let held = log_len(&peer.path);
-        let before = snapshot(&peer.path);
-        let aside = peer.dir.made_file(peer.dir.join("aside"));
-        fs::rename(&log, &aside).expect("move the log's name aside");
-        std::os::unix::fs::symlink("/dev/zero", &log)
-            .expect("link the log's name to a device that reads a byte");
-        let put = store.put(peer.at, B);
-        fs::remove_file(&log).expect("remove the link");
-        let left = fs::symlink_metadata(&aside)
-            .expect("read the log at its new name")
-            .len();
-        let behind = [bounded(&peer.path), bounded(&aside)];
-        fs::rename(&aside, &log).expect("restore the log's name");
-        let error = put.expect_err("a device refuses the sync");
-        assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
-        let fault = store
-            .fault()
-            .expect("a failed log sync quarantines the handle");
-        assert_eq!(
-            (fault.step, fault.class, fault.code),
-            ("sync the compartment's log", ErrorClass::Io, 22),
-            "{fault}"
-        );
-        assert_eq!(
-            left, held,
-            "the second write's sync fails ahead of the pass, and the log keeps its bytes"
-        );
-        assert!(
-            behind == before,
-            "behind the refused sync the compartment's file and the log hold the bytes they held ahead of the put: no checkpoint copies a frame ahead of the sync"
-        );
-        assert_eq!(
-            settings(&store, peer.at),
-            (77, true),
-            "a quarantining sync turns the checkpoint on close off"
-        );
-        drop((store, peer.connection));
-        peer.dir.finish();
+        let legs = [
+            (
+                "comparison",
+                87,
+                (
+                    "compare the log with the engine's index",
+                    ErrorClass::Other,
+                    0,
+                ),
+                0,
+            ),
+            (
+                "sync",
+                156,
+                ("sync the compartment's log", ErrorClass::Io, 22),
+                1,
+            ),
+        ];
+        for (leg, draw, expected, passes) in legs {
+            let peer = peer(
+                &format!("a_failed_sync_behind_the_checkpoint_{leg}"),
+                draw,
+                Durability::Full,
+            );
+            let counts = Arc::new(Counts::default());
+            let store = adopted(&peer, |connection| {
+                no_wait(connection);
+                threshold(connection);
+                counting(connection, &counts);
+            });
+            if leg == "sync" {
+                assert_eq!(
+                    peer.connection
+                        .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        })
+                        .expect("run the peer's truncating checkpoint"),
+                    (0, 0, 0),
+                    "{leg}: the peer's checkpoint leaves no frame admitted"
+                );
+            }
+            let log = sidecar(&peer.path, "-wal");
+            let held = log_len(&peer.path);
+            let before = snapshot(&peer.path);
+            let aside = peer.dir.made_file(peer.dir.join("aside"));
+            fs::rename(&log, &aside).expect("move the log's name aside");
+            std::os::unix::fs::symlink("/dev/zero", &log)
+                .expect("link the log's name to a device that reads a byte");
+            let (checkpoints, _) = counts.read();
+            let put = store.put(peer.at, B);
+            let ran = counts.read().0 - checkpoints;
+            fs::remove_file(&log).expect("remove the link");
+            let left = fs::symlink_metadata(&aside)
+                .expect("read the log at its new name")
+                .len();
+            let behind = [bounded(&peer.path), bounded(&aside)];
+            fs::rename(&aside, &log).expect("restore the log's name");
+            let error = put.expect_err("the first use fails");
+            assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
+            let fault = store.fault().expect("the failure quarantines the handle");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                expected,
+                "{leg}: {fault}"
+            );
+            assert_eq!(
+                ran, passes,
+                "{leg}: the checkpoint statements that the first use compiled"
+            );
+            assert_eq!(
+                left, held,
+                "{leg}: the first use fails ahead of any write that changes the log's length"
+            );
+            assert!(
+                behind == before,
+                "{leg}: behind the failure the compartment's file and the log hold the bytes they held ahead of the put"
+            );
+            assert_eq!(
+                settings(&store, peer.at),
+                (77, true),
+                "{leg}: a quarantining failure turns the checkpoint on close off"
+            );
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
     }
 
     #[test]
@@ -5217,9 +5361,23 @@ mod first_use {
         let peer = peer("failed_final_sync_after_truncation", 155, Durability::Full);
         let store = adopted(&peer, no_wait);
         assert!(log_len(&peer.path) > 0);
-        super::FAIL_FINAL_LOG_SYNC.set(true);
-        let answer = store.put(peer.at, B);
-        super::FAIL_FINAL_LOG_SYNC.set(false);
+        let calls = AtomicUsize::new(0);
+        let sync = |log: &File| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                log.sync_all()
+            } else {
+                Err(std::io::Error::from_raw_os_error(22))
+            }
+        };
+        let answer = {
+            let mut state = store.lock();
+            let entry = state
+                .open
+                .get_mut(&peer.at)
+                .expect("the compartment is open");
+            let answer = store.first_use(entry, peer.at, &sync);
+            crate::error::settle(&mut state, answer)
+        };
         assert_eq!(log_len(&peer.path), 0);
         let error = answer.expect_err("the final sync fails after the pass empties the log");
         assert_eq!(error.kind(), PortErrorKind::Unavailable);
@@ -5230,7 +5388,13 @@ mod first_use {
             (fault.step, fault.class),
             ("sync the compartment's log", ErrorClass::Io)
         );
-        assert!(!store.lock().open[&peer.at].synced);
+        assert_eq!(
+            (
+                calls.load(Ordering::SeqCst),
+                store.lock().open[&peer.at].used
+            ),
+            (2, false)
+        );
         assert!(settings(&store, peer.at).1);
         drop((store, peer.connection));
         peer.dir.finish();
@@ -5334,11 +5498,11 @@ mod first_use {
                 ("empty the compartment's log", ErrorClass::Other, 9),
                 "{leg}"
             );
-            let ran = (checkpoints + 1, 1);
+            let ran = (checkpoints, 1);
             assert_eq!(
                 counts.read(),
                 ran,
-                "{leg}: the reading runs, the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
+                "{leg}: the read of the timeout ahead of the checkpoint statement fails, and no checkpoint statement runs"
             );
             assert!(
                 log_len(&peer.path) > 0,
@@ -5347,6 +5511,10 @@ mod first_use {
             assert!(
                 !store.lock().open[&peer.at].synced,
                 "{leg}: the mark of the first use stays unset"
+            );
+            assert!(
+                !store.lock().open[&peer.at].used,
+                "{leg}: the first use stays owed"
             );
             let refused = store
                 .put(peer.at, B)
@@ -5459,8 +5627,8 @@ mod first_use {
         );
         assert_eq!(
             counts.read(),
-            (checkpoints + 2, timeouts + 2),
-            "the step runs the reading and one checkpoint, and reads the timeout ahead of the checkpoint and behind its restore"
+            (checkpoints + 1, timeouts + 2),
+            "the step runs one checkpoint and reads the timeout ahead of it and behind its restore"
         );
         assert_eq!(
             log_len(&peer.path),
@@ -5470,6 +5638,10 @@ mod first_use {
         assert!(
             !store.lock().open[&peer.at].synced,
             "the mark of the first use stays unset"
+        );
+        assert!(
+            !store.lock().open[&peer.at].used,
+            "the first use stays owed"
         );
         assert_eq!(
             settings(&store, peer.at),
@@ -5484,6 +5656,10 @@ mod first_use {
         assert!(
             store.lock().open[&peer.at].synced,
             "the next put ends the first use"
+        );
+        assert!(
+            store.lock().open[&peer.at].used,
+            "the next put passes the first use"
         );
         assert_eq!(store.fault(), None);
         drop((store, peer.connection));
@@ -5611,7 +5787,7 @@ mod first_use {
     mod passes {
         use std::fs::{self, File, OpenOptions};
         use std::io::{ErrorKind, Read, Write};
-        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
         use std::path::Path;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex, mpsc};
@@ -5621,7 +5797,7 @@ mod first_use {
         use rusqlite::config::DbConfig;
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use rusqlite::{Connection, ErrorCode, OpenFlags};
-        use tod_core::port_error::PortErrorKind;
+        use tod_core::port_error::{PortError, PortErrorKind};
         use tod_core::ports::blob_store::BlobStore;
         use tod_core::records::{CompartmentId, ContentHash};
 
@@ -5629,8 +5805,8 @@ mod first_use {
         use super::super::{busy_timeout, numbered, stored};
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
-            insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
-            snapshot, truncating_statement,
+            held, insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
+            snapshot, summed, truncating_statement,
         };
         use crate::file::{open_file, sidecar};
         use crate::{Durability, ErrorClass, FsBlobStore};
@@ -6295,26 +6471,11 @@ mod first_use {
             });
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
-            let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let changed = b"the peer's payload X";
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(changed, u64::try_from(at).expect("an offset fits u64"))
-                .expect("change B's bytes in its frame");
+            let changed = summed(&peer.path, peer.cut, B);
             let row = |connection: &Connection| -> Vec<u8> {
                 connection
                     .query_row(
@@ -6359,7 +6520,7 @@ mod first_use {
                 B,
                 "a fresh connection reads the acknowledged bytes"
             );
-            drop((log, fresh, store, peer.connection));
+            drop((fresh, store, peer.connection));
             peer.dir.finish();
         }
 
@@ -7325,31 +7486,14 @@ mod first_use {
                 .expect("adopt the connection");
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
-            let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(
-                b"the peer's payload X",
-                u64::try_from(at).expect("an offset fits u64"),
-            )
-            .expect("change B's bytes in its frame");
+            let frame = summed(&peer.path, peer.cut, B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
                 "the cache answers B beside the changed frame"
             );
             let sibling = Connection::open_with_flags(&peer.path, flags)
@@ -7365,21 +7509,15 @@ mod first_use {
                 (PortErrorKind::Unavailable, LOCKED)
             );
             assert_eq!(store.fault(), None, "a locked step quarantines nothing");
-            let read = store.get(peer.at, &hash).expect_err(
-                "behind the locked step the handle reads B's frame as the log holds it",
-            );
             assert_eq!(
-                (read.kind(), read.detail()),
-                (
-                    PortErrorKind::Refused,
-                    "the stored bytes do not match their hash"
-                ),
-                "a locked step releases the cached pages"
+                held(&store, peer.at, &hash),
+                Some(frame),
+                "behind the locked step the handle reads B's frame as the log holds it: a locked step releases the cached pages"
             );
             sibling
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
-            drop((log, store, sibling, peer.connection));
+            drop((store, sibling, peer.connection));
             peer.dir.finish();
         }
 
@@ -7410,32 +7548,16 @@ mod first_use {
                 .expect("adopt the connection");
             let hash = ContentHash::of(B);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
-                "a get warms the cache"
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
+                "a read through the handle's connection warms the cache"
             );
+            let frame = summed(&peer.path, peer.cut, B);
             let name = sidecar(&peer.path, "-wal");
-            let bytes = saved(&name);
-            let at = bytes
-                .get(peer.cut..)
-                .expect("the log reaches the cut")
-                .windows(B.len())
-                .position(|window| window == B)
-                .expect("B's frame holds B")
-                + peer.cut;
-            let log = OpenOptions::new()
-                .write(true)
-                .open(&name)
-                .expect("open the log");
-            log.write_all_at(
-                b"the peer's payload X",
-                u64::try_from(at).expect("an offset fits u64"),
-            )
-            .expect("change B's bytes in its frame");
             let changed = saved(&name);
             assert_eq!(
-                store.get(peer.at, &hash),
-                Ok(Some(B.to_vec())),
+                held(&store, peer.at, &hash),
+                Some(B.to_vec()),
                 "the cache answers B beside the changed frame"
             );
             armed.store(true, Ordering::SeqCst);
@@ -7457,23 +7579,17 @@ mod first_use {
             );
             assert_eq!(store.fault(), None, "a locked pass quarantines nothing");
             assert_eq!(saved(&name), changed, "the locked pass copies no frame");
-            let read = store.get(peer.at, &hash).expect_err(
-                "behind the locked pass the handle reads B's frame as the log holds it",
-            );
             assert_eq!(
-                (read.kind(), read.detail()),
-                (
-                    PortErrorKind::Refused,
-                    "the stored bytes do not match their hash"
-                ),
-                "a locked pass releases the cached pages"
+                held(&store, peer.at, &hash),
+                Some(frame),
+                "behind the locked pass the handle reads B's frame as the log holds it: a locked pass releases the cached pages"
             );
             sibling
                 .lock()
                 .expect("take the sibling")
                 .execute_batch("COMMIT")
                 .expect("the sibling ends its read");
-            drop((log, store, sibling, peer.connection));
+            drop((store, sibling, peer.connection));
             peer.dir.finish();
         }
 
@@ -7519,13 +7635,8 @@ mod first_use {
             );
             assert_eq!(
                 *record.lock().expect("lock the record"),
-                [
-                    "NOOP false",
-                    "Begin false",
-                    "Rollback true",
-                    "TRUNCATE true"
-                ],
-                "the first use reads the frame count, writes the log under the write lock, and then runs its pass"
+                ["Begin false", "Rollback true", "TRUNCATE true"],
+                "the first use writes the log under the write lock, and then runs its pass"
             );
             assert_eq!(log_len(&peer.path), 0, "the log holds no byte");
             drop((store, peer.connection));
@@ -7548,15 +7659,14 @@ mod first_use {
                 before[1].as_ref().is_some_and(|log| !log.is_empty()),
                 "the log holds bytes and no connection is on the file"
             );
-            let reader = open(&peer.root);
-            assert_eq!(
-                reader.get(peer.at, &ContentHash::of(A)),
-                Ok(Some(A.to_vec()))
-            );
-            drop(reader);
+            let idle = open(&peer.root);
+            let connection = open_file(&peer.path).expect("open the handle's connection");
+            idle.adopt(peer.at, connection)
+                .expect("adopt the connection");
+            drop(idle);
             assert!(
                 snapshot(&peer.path) == before,
-                "a handle that only read closes with the file's and the log's bytes as they were"
+                "a handle that adopted and made no call closes with the file's and the log's bytes as they were"
             );
             let writer = open(&peer.root);
             assert_eq!(writer.put(peer.at, B), Ok(ContentHash::of(B)));
@@ -7577,11 +7687,8 @@ mod first_use {
                 149,
                 Durability::Full,
             );
-            let store = open(&peer.root);
-            assert_eq!(
-                store.get(peer.at, &ContentHash::of(A)),
-                Ok(Some(A.to_vec()))
-            );
+            let store = adopted(&peer, |_| {});
+            assert_eq!(held(&store, peer.at, &ContentHash::of(A)), Some(A.to_vec()));
             assert!(
                 settings(&store, peer.at).1,
                 "admitted beside a log that holds bytes, the connection holds its close checkpoint"
@@ -7847,8 +7954,8 @@ mod first_use {
                     .get(1)
                     .zip(marks.first())
                     .map(|(end, start)| (end.0 - start.0, end.1 - start.1)),
-                Some((log, 3)),
-                "between BEGIN and ROLLBACK the thread writes {log} bytes in three calls: {marks:?}"
+                Some((log, 4)),
+                "between BEGIN and ROLLBACK the thread writes {log} bytes in four calls, the header and then whole frames in three pieces: {marks:?}"
             );
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
@@ -8178,7 +8285,11 @@ mod first_use {
                 assert_eq!(error.kind(), PortErrorKind::Unavailable, "{leg}: {error}");
                 let fault = store.fault().expect("the handle is quarantined");
                 let expected = if leg == "sync" {
-                    ("sync the compartment's log", ErrorClass::Io, 22)
+                    (
+                        "compare the log with the engine's index",
+                        ErrorClass::Other,
+                        0,
+                    )
                 } else {
                     ("empty the compartment's log", ErrorClass::Other, 23)
                 };
@@ -8326,106 +8437,6 @@ mod first_use {
                 "the pass copies no frame, and the handle's close as the file's last connection keeps the log"
             );
             peer.dir.finish();
-        }
-
-        #[cfg(target_os = "linux")]
-        #[test]
-        fn a_reading_with_no_frame_count_answers_busy_and_compiles_no_begin() {
-            let peer = peer("a_reading_with_no_frame_count", 148, Durability::Full);
-            let record = Arc::new(Mutex::new(Vec::new()));
-            let seen = Arc::clone(&record);
-            let store = adopted(&peer, |connection| {
-                no_wait(connection);
-                connection
-                    .authorizer(Some(move |context: AuthContext<'_>| {
-                        let entry = match context.action {
-                            AuthAction::Pragma {
-                                pragma_name,
-                                pragma_value,
-                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
-                                Some(pragma_value.unwrap_or_default().to_owned())
-                            }
-                            AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
-                            _ => None,
-                        };
-                        seen.lock().expect("lock the record").extend(entry);
-                        Authorization::Allow
-                    }))
-                    .expect("install the authorizer");
-            });
-            let witness = open_file(&peer.path).expect("open the witness");
-            assert_eq!(reading(&witness).0, 0, "the witness reads a frame count");
-            let index = File::options()
-                .read(true)
-                .write(true)
-                .open(sidecar(&peer.path, "-shm"))
-                .expect("open the index");
-            let mut copy = [0; 1];
-            index
-                .read_exact_at(&mut copy, 48)
-                .expect("read the first byte of the header's second copy");
-            peer.connection
-                .execute_batch("BEGIN IMMEDIATE")
-                .expect("the peer takes the write lock");
-            index
-                .write_all_at(&[!copy[0]], 48)
-                .expect("change the byte, as a writer inside its update of the header leaves it");
-            assert_eq!(
-                reading(&witness),
-                (1, -1, -1),
-                "beside the changed header and the peer's write lock a reading answers no frame count"
-            );
-            let before = snapshot(&peer.path);
-            record.lock().expect("lock the record").clear();
-            let answer = store.put(peer.at, B);
-            index.write_all_at(&copy, 48).expect("put the byte back");
-            peer.connection
-                .execute_batch("ROLLBACK")
-                .expect("the peer ends");
-            let error = answer.expect_err("a reading with no frame count holds the first use back");
-            assert_eq!(
-                (error.kind(), error.detail()),
-                (PortErrorKind::Unavailable, BUSY)
-            );
-            assert_eq!(
-                *record.lock().expect("lock the record"),
-                ["NOOP"],
-                "the first use compiles no BEGIN and no pass behind a reading with no frame count"
-            );
-            assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
-            assert!(
-                !store.lock().open[&peer.at].synced,
-                "the first use stays owed"
-            );
-            assert!(
-                snapshot(&peer.path) == before,
-                "the first use copies no frame"
-            );
-            assert_eq!(
-                store.put(peer.at, B),
-                Ok(ContentHash::of(B)),
-                "the next put runs the first use again"
-            );
-            assert_eq!(log_len(&peer.path), 0, "the first use empties the log");
-            drop((store, witness, peer.connection));
-            peer.dir.finish();
-        }
-
-        #[test]
-        fn a_reading_gives_the_engines_32_bit_frame_count() {
-            for (row, count) in [
-                ((0, 0, 0), Some(0)),
-                ((0, 7, 3), Some(7)),
-                ((0, i64::from(i32::MAX), 0), Some(2_147_483_647)),
-                ((0, i64::from(i32::MIN), 0), Some(2_147_483_648)),
-                ((0, i64::from(i32::MIN) + 1, 0), Some(2_147_483_649)),
-                ((0, -2, 0), Some(4_294_967_294)),
-                ((0, -1, -1), None),
-                ((1, -1, -1), None),
-                ((1, 5, 5), None),
-            ] {
-                assert_eq!(crate::write::counted(row), count, "{row:?}");
-            }
         }
 
         #[test]
@@ -8585,6 +8596,1800 @@ mod first_use {
             assert_eq!(store.fault(), None);
             assert_eq!(log_len(&path), 0, "the first use empties the log");
             drop((store, peer));
+            dir.finish();
+        }
+
+        const REFUSAL: &str = "compare the log with the engine's index failed: other error, code 0";
+        const C: &[u8] = b"the handle's payload C";
+
+        type Stop = Arc<Mutex<Option<(&'static str, Box<dyn FnOnce() + Send>)>>>;
+
+        struct Rig {
+            dir: Scratch,
+            root: std::path::PathBuf,
+            at: CompartmentId,
+            path: std::path::PathBuf,
+            cut: usize,
+            store: FsBlobStore,
+            record: Arc<Mutex<Vec<String>>>,
+            stop: Stop,
+            calls: Arc<AtomicUsize>,
+        }
+
+        fn rig(name: &str, draw: u128) -> Rig {
+            rigged(peer(name, draw, Durability::Full))
+        }
+
+        fn rigged(peer: super::Peer) -> Rig {
+            peer.connection
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the peer's close checkpoint");
+            let super::Peer {
+                dir,
+                root,
+                at,
+                path,
+                connection,
+                cut,
+            } = peer;
+            drop(connection);
+            let record = Arc::new(Mutex::new(Vec::new()));
+            let stop: Stop = Arc::default();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (seen, due, counted) = (Arc::clone(&record), Arc::clone(&stop), Arc::clone(&calls));
+            let store = open(&root);
+            let mut connection = open_file(&path).expect("open the handle's connection");
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let entry = match context.action {
+                        AuthAction::Transaction { operation } => Some(format!("{operation:?}")),
+                        AuthAction::Pragma {
+                            pragma_name,
+                            pragma_value,
+                        } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                            Some(pragma_value.unwrap_or_default().to_owned())
+                        }
+                        _ => None,
+                    };
+                    if let Some(entry) = &entry {
+                        let mut armed = due.lock().expect("lock the stop");
+                        if armed.as_ref().is_some_and(|(at, _)| at == entry)
+                            && let Some((_, stop)) = armed.take()
+                        {
+                            stop();
+                        }
+                    }
+                    seen.lock().expect("lock the record").extend(entry);
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+            store.adopt(at, connection).expect("adopt the connection");
+            record.lock().expect("lock the record").clear();
+            Rig {
+                dir,
+                root,
+                at,
+                path,
+                cut,
+                store,
+                record,
+                stop,
+                calls,
+            }
+        }
+
+        fn compared() -> crate::Fault {
+            crate::Fault {
+                step: "compare the log with the engine's index",
+                class: ErrorClass::Other,
+                code: 0,
+            }
+        }
+
+        fn quarantine(fault: crate::Fault) -> PortError {
+            super::super::quarantine(fault)
+        }
+
+        fn key(path: &Path) -> (u64, u64) {
+            let found = fs::metadata(path).expect("read the file's metadata");
+            (found.dev(), found.ino())
+        }
+
+        fn listed(key: (u64, u64)) -> Option<(usize, bool)> {
+            let list = crate::file::INDEXES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            list.get(&key)
+                .map(|entry| (entry.shares, entry.file.is_some()))
+        }
+
+        #[cfg(target_os = "linux")]
+        fn links(index: (u64, u64), path: &Path) -> usize {
+            let dir = path.parent().expect("the index stands in a directory");
+            let named = fs::canonicalize(dir)
+                .expect("resolve the index's directory")
+                .join(path.file_name().expect("the index has a name"));
+            let deleted = format!("{} (deleted)", named.display());
+            fs::read_dir("/proc/self/fd")
+                .expect("list the process's descriptors")
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .filter(|link| {
+                    fs::read_link(link)
+                        .is_ok_and(|text| text == named || text.as_os_str() == deleted.as_str())
+                })
+                .filter_map(|link| fs::metadata(link).ok())
+                .filter(|found| (found.dev(), found.ino()) == index)
+                .count()
+        }
+
+        #[test]
+        fn the_header_read_takes_the_copied_count_from_its_most_significant_byte() {
+            let offsets = [0x0100_0000_u32, 0x0001_0000, 0x0000_0100, 0x0000_0001].map(|bit| {
+                let at = bit.to_ne_bytes().iter().position(|&byte| byte == 1);
+                96 + u64::try_from(at.expect("one byte holds the bit")).expect("an offset fits u64")
+            });
+            let rises: [(u32, u32, [u32; 5]); 4] = [
+                (255, 256, [256, 256, 256, 0, 255]),
+                (0xffff, 0x1_0000, [0x1_0000, 0x1_0000, 0, 0xff00, 0xffff]),
+                (
+                    0xff_ffff,
+                    0x100_0000,
+                    [0x100_0000, 0, 0xff_0000, 0xff_ff00, 0xff_ffff],
+                ),
+                (257, 257, [257; 5]),
+            ];
+            for (old, new, expected) in rises {
+                for (switch, count) in expected.into_iter().enumerate() {
+                    let (mut seen, mut reads) = (Vec::new(), 0);
+                    let header = crate::file::Share::read(|bytes, at| {
+                        seen.push((at, bytes.len()));
+                        if at == 0 {
+                            bytes.fill(7);
+                        } else {
+                            let value = if reads < switch { old } else { new };
+                            reads += 1;
+                            let byte = usize::try_from(at - 96).expect("an offset fits usize");
+                            bytes[0] = value.to_ne_bytes()[byte];
+                        }
+                        Some(())
+                    })
+                    .expect("every read passes");
+                    let found = u32::from_ne_bytes(header[96..100].try_into().expect("four bytes"));
+                    assert_eq!(
+                        (found, header[..96].to_vec()),
+                        (count, vec![7; 96]),
+                        "{old} rising to {new} behind {switch} byte reads"
+                    );
+                    assert_eq!(
+                        seen,
+                        [
+                            (0, 96),
+                            (offsets[0], 1),
+                            (offsets[1], 1),
+                            (offsets[2], 1),
+                            (offsets[3], 1)
+                        ],
+                        "one read of bytes 0 to 95, then the count's bytes from the most significant"
+                    );
+                }
+            }
+            assert_eq!(
+                crate::file::Share::read(|_, at| (at != offsets[2]).then_some(())),
+                None
+            );
+            assert_eq!(
+                crate::file::Share::read(|_, at| (at != 0).then_some(())),
+                None
+            );
+        }
+
+        impl Rig {
+            fn log(&self) -> std::path::PathBuf {
+                sidecar(&self.path, "-wal")
+            }
+
+            fn stopped(
+                &self,
+                statement: &'static str,
+                mut copy: Vec<u8>,
+            ) -> (Option<Vec<u8>>, Vec<u8>) {
+                let log = self.log();
+                let len = usize::try_from(log_len(&self.path)).expect("a log's length fits usize");
+                copy.resize(len, 0);
+                let written = copy.clone();
+                *self.stop.lock().expect("lock the stop") = Some((
+                    statement,
+                    Box::new(move || {
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&log)
+                            .and_then(|file| file.write_all_at(&written, 0))
+                            .expect("write the device's copy over the log");
+                    }),
+                ));
+                (bounded(&self.path), copy)
+            }
+
+            fn dropped(&self, kept: usize) -> (Option<Vec<u8>>, Vec<u8>) {
+                let mut copy = saved(&self.log());
+                copy.truncate(kept);
+                self.stopped("Begin", copy)
+            }
+
+            fn armed(&self, statement: &'static str, stop: impl FnOnce() + Send + 'static) {
+                *self.stop.lock().expect("lock the stop") = Some((statement, Box::new(stop)));
+            }
+
+            fn recorded(&self) -> Vec<String> {
+                self.record.lock().expect("lock the record").clone()
+            }
+
+            fn refused<T: std::fmt::Debug + PartialEq>(
+                &self,
+                answer: Result<T, PortError>,
+                file: &Option<Vec<u8>>,
+                copy: &[u8],
+            ) {
+                assert_eq!(
+                    answer,
+                    Err(PortError::new(PortErrorKind::Unavailable, REFUSAL)),
+                    "the call answers the comparison's refusal"
+                );
+                assert_eq!(self.store.fault(), Some(compared()));
+                assert!(
+                    settings(&self.store, self.at).1,
+                    "the refusal holds the close checkpoint"
+                );
+                assert_eq!(
+                    self.recorded(),
+                    ["Begin", "Rollback"],
+                    "behind the stop the call compiles no checkpoint statement"
+                );
+                assert!(
+                    (bounded(&self.path), saved(&self.log())) == (file.clone(), copy.to_vec()),
+                    "the file keeps its bytes and the log holds the device's copy"
+                );
+            }
+
+            fn later(self, file: &Option<Vec<u8>>, copy: &[u8], present: &[&[u8]], lost: &[&[u8]]) {
+                let Self {
+                    dir,
+                    root,
+                    at,
+                    path,
+                    store,
+                    ..
+                } = self;
+                drop(store);
+                assert!(
+                    (bounded(&path), saved(&sidecar(&path, "-wal")))
+                        == (file.clone(), copy.to_vec()),
+                    "behind the handle's drop the file keeps its bytes and the log holds the device's copy"
+                );
+                reads(dir, &root, at, present, lost);
+            }
+        }
+
+        fn reads(dir: Scratch, root: &Path, at: CompartmentId, present: &[&[u8]], lost: &[&[u8]]) {
+            let reader = open(root);
+            for payload in present {
+                let hash = ContentHash::of(payload);
+                assert_eq!(reader.get(at, &hash), Ok(Some(payload.to_vec())));
+            }
+            for payload in lost {
+                assert_eq!(reader.get(at, &ContentHash::of(payload)), Ok(None));
+            }
+            drop(reader);
+            dir.finish();
+        }
+
+        #[test]
+        fn a_drop_ahead_of_the_steps_read_refuses_a_first_put() {
+            let rig = rig("a_drop_ahead_of_the_steps_read_at_a_put", 160);
+            let (file, copy) = rig.dropped(rig.cut);
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Err(quarantine(compared()))
+            );
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn with_no_drop_the_stop_of_a_first_put_empties_the_log() {
+            let rig = rig("with_no_drop_the_stop_of_a_first_put", 161);
+            drop(rig.dropped(usize::MAX));
+            assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
+            assert!(
+                rig.stop.lock().expect("lock the stop").is_none(),
+                "the stop ran at the step's BEGIN"
+            );
+            assert_eq!(rig.store.fault(), None);
+            assert_eq!(log_len(&rig.path), 0, "the first use empties the log");
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            reads(dir, &root, at, &[STORED, A, B], &[]);
+        }
+
+        fn long(name: &str, draw: u128) -> (Rig, Vec<Vec<u8>>) {
+            let mut peer = peer(name, draw, Durability::Full);
+            peer.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let large: Vec<Vec<u8>> = (0..4).map(|n| numbered(n, 1 << 20)).collect();
+            for payload in &large[..3] {
+                insert(&peer.connection, payload);
+            }
+            peer.cut = usize::try_from(log_len(&peer.path)).expect("a log's length fits usize");
+            insert(&peer.connection, &large[3]);
+            let rig = rigged(peer);
+            let len = log_len(&rig.path);
+            assert!(
+                rig.cut > 2 << 20 && len > 4 << 20,
+                "the cut stands past 2 MiB, and the log runs past four pieces: {} of {len} bytes",
+                rig.cut
+            );
+            (rig, large)
+        }
+
+        #[test]
+        fn a_drop_behind_the_steps_second_piece_refuses_a_first_put() {
+            let (rig, large) = long("a_drop_behind_the_steps_second_piece", 162);
+            let (file, copy) = rig.dropped(rig.cut);
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Err(quarantine(compared()))
+            );
+            let mut present: Vec<&[u8]> = vec![STORED, A, B];
+            present.extend(large[..3].iter().map(Vec::as_slice));
+            rig.later(&file, &copy, &present, &[&large[3]]);
+        }
+
+        #[test]
+        fn with_no_drop_a_long_log_lets_a_first_put_empty_it() {
+            let (rig, large) = long("with_no_drop_a_long_log", 163);
+            drop(rig.dropped(usize::MAX));
+            assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
+            assert!(
+                rig.stop.lock().expect("lock the stop").is_none(),
+                "the stop ran at the step's BEGIN"
+            );
+            assert_eq!(rig.store.fault(), None);
+            assert_eq!(log_len(&rig.path), 0, "the first use empties the log");
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            let mut present: Vec<&[u8]> = vec![STORED, A, B];
+            present.extend(large.iter().map(Vec::as_slice));
+            reads(dir, &root, at, &present, &[]);
+        }
+
+        #[test]
+        fn a_drop_ahead_of_the_steps_read_refuses_a_first_get() {
+            let rig = rig("a_drop_ahead_of_the_steps_read_at_a_get", 164);
+            let (file, copy) = rig.dropped(rig.cut);
+            let answer = rig.store.get(rig.at, &ContentHash::of(A));
+            rig.refused(answer, &file, &copy);
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Err(quarantine(compared())),
+                "a second get answers the quarantine"
+            );
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn with_no_drop_a_first_get_runs_the_step() {
+            let rig = rig("with_no_drop_a_first_get_runs_the_step", 165);
+            drop(rig.dropped(usize::MAX));
+            assert!(
+                rig.stop
+                    .lock()
+                    .expect("lock the stop")
+                    .as_ref()
+                    .is_some_and(|(at, _)| *at == "Begin"),
+                "the stop is armed at the step's BEGIN"
+            );
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            assert!(
+                rig.stop.lock().expect("lock the stop").is_none(),
+                "the stop ran at the step's BEGIN"
+            );
+            assert_eq!(
+                rig.recorded(),
+                ["Begin", "Rollback", "TRUNCATE"],
+                "the first get runs the step"
+            );
+            assert_eq!(log_len(&rig.path), 0, "the first get empties the log");
+            let later: &[u8] = b"a payload a second connection commits";
+            let second = open_file(&rig.path).expect("open a second connection");
+            insert(&second, later);
+            drop(second);
+            let held = saved(&rig.log());
+            assert!(
+                !held.is_empty(),
+                "the second connection's commit fills the log"
+            );
+            rig.record.lock().expect("lock the record").clear();
+            assert_eq!(rig.store.put(rig.at, C), Ok(ContentHash::of(C)));
+            assert_eq!(
+                rig.recorded(),
+                ["Begin", "Unknown"],
+                "behind a get that ran the block, the first put runs no second block"
+            );
+            let after = saved(&rig.log());
+            assert_eq!(
+                after.get(..held.len()),
+                Some(held.as_slice()),
+                "the put leaves the second connection's frames in the log, byte for byte"
+            );
+            assert_eq!(
+                after[held.len()..]
+                    .windows(C.len())
+                    .position(|window| window == C)
+                    .map(|_| ()),
+                Some(()),
+                "the put's frames behind the second connection's hold its payload"
+            );
+            assert_eq!(rig.store.fault(), None);
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            reads(dir, &root, at, &[STORED, A, B, later, C], &[]);
+        }
+
+        #[test]
+        fn behind_a_first_get_the_first_put_syncs_the_root() {
+            let mut rig = rig("behind_a_first_get_the_first_put_syncs_the_root", 197);
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            assert_eq!(
+                rig.store
+                    .lock()
+                    .open
+                    .get(&rig.at)
+                    .map(|entry| (entry.used, entry.synced)),
+                Some((true, false)),
+                "the get passed the block and left the root's sync to the first put"
+            );
+            let (kept, _peer) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+            rig.store.root_handle = Ok(File::from(std::os::fd::OwnedFd::from(kept)));
+            rig.record.lock().expect("lock the record").clear();
+            assert_eq!(
+                rig.store.put(rig.at, C),
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the root failed: I/O error, code 22"
+                )),
+                "the compartment's first put behind the get syncs the root"
+            );
+            assert_eq!(
+                rig.store.fault(),
+                Some(crate::Fault {
+                    step: "sync the root",
+                    class: ErrorClass::Io,
+                    code: 22,
+                })
+            );
+            assert_eq!(
+                rig.recorded(),
+                Vec::<String>::new(),
+                "the refused put begins no transaction"
+            );
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(C)),
+                Ok(None),
+                "the refused put stored nothing"
+            );
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            reads(dir, &root, at, &[STORED, A, B], &[C]);
+        }
+
+        fn chained(big: bool, bytes: &[u8], (mut first, mut second): (u32, u32)) -> (u32, u32) {
+            for pair in bytes.as_chunks::<8>().0 {
+                let word = |at: usize| {
+                    let four: [u8; 4] = pair[at..at + 4].try_into().expect("four bytes");
+                    if big {
+                        u32::from_be_bytes(four)
+                    } else {
+                        u32::from_le_bytes(four)
+                    }
+                };
+                first = first.wrapping_add(word(0)).wrapping_add(second);
+                second = second.wrapping_add(word(4)).wrapping_add(first);
+            }
+            (first, second)
+        }
+
+        #[test]
+        fn a_turned_back_transactions_frames_in_a_puts_place_are_refused() {
+            let turned: Vec<u8> = numbered(7, 8 << 10);
+            let kept = Arc::new(Mutex::new(Vec::new()));
+            let (spilled, held) = (turned.clone(), Arc::clone(&kept));
+            let peer = peer_between(
+                "a_turned_back_transactions_frames",
+                166,
+                Durability::Full,
+                move |path| {
+                    let before = log_len(path);
+                    let second = open_file(path).expect("open the second peer");
+                    second
+                        .pragma_update(None, "cache_size", 1)
+                        .expect("give the second peer a cache of one page");
+                    second
+                        .execute_batch("BEGIN")
+                        .expect("begin the turned-back transaction");
+                    insert(&second, &spilled);
+                    assert!(
+                        log_len(path) > before,
+                        "the turned-back transaction spills its frames into the log"
+                    );
+                    second
+                        .execute_batch("ROLLBACK")
+                        .expect("turn the transaction back");
+                    *held.lock().expect("lock the copy") = saved(&sidecar(path, "-wal"));
+                },
+            );
+            let rig = rigged(peer);
+            let copy = kept.lock().expect("lock the copy").clone();
+            let log = saved(&rig.log());
+            let page = u32::from_be_bytes(log[8..12].try_into().expect("four bytes"));
+            let mut header = [0; 32];
+            let index = File::open(sidecar(&rig.path, "-shm")).expect("open the index");
+            index
+                .read_exact_at(&mut header, 0)
+                .expect("read the index header");
+            let frames = u32::from_ne_bytes(header[16..20].try_into().expect("four bytes"));
+            let size = usize::try_from(page).expect("a page fits usize") + 24;
+            let end = 32 + usize::try_from(frames).expect("a count fits usize") * size;
+            assert!(
+                frames > 0
+                    && copy.len() >= end
+                    && log.len() >= end
+                    && copy[32..end] != log[32..end]
+                    && (32..end).step_by(size).all(|at| copy[at..at + 4] != [0; 4]),
+                "the copy holds a frame at each of the {frames} admitted frames' places, and other bytes there"
+            );
+            assert!(
+                copy[..32] == log[..32]
+                    && (32..end)
+                        .step_by(size)
+                        .all(|at| copy[at + 8..at + 16] == log[16..24]),
+                "the copy holds the live log's header, and each frame at an admitted place carries its salts"
+            );
+            let big = copy[3] & 1 == 1;
+            let stored = |at: usize| {
+                let word = |at: usize| {
+                    u32::from_be_bytes(copy[at..at + 4].try_into().expect("four bytes"))
+                };
+                (word(at), word(at + 4))
+            };
+            let mut sum = chained(big, &copy[..24], (0, 0));
+            assert_eq!(
+                sum,
+                stored(24),
+                "the copy's log header carries its own checksum"
+            );
+            for at in (32..end).step_by(size) {
+                sum = chained(
+                    big,
+                    &copy[at + 24..at + size],
+                    chained(big, &copy[at..at + 8], sum),
+                );
+                assert_eq!(
+                    sum,
+                    stored(at + 16),
+                    "the copy's frame at byte {at} carries the running checksum"
+                );
+            }
+            let admitted =
+                |at: usize| u32::from_ne_bytes(header[at..at + 4].try_into().expect("four bytes"));
+            assert_ne!(
+                sum,
+                (admitted(24), admitted(28)),
+                "the copy's chain ends at a checksum other than the one the index admitted"
+            );
+            let (file, copy) = rig.stopped("Begin", copy);
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A], &[B, &turned]);
+            drop(index);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_engines_locks_on_the_index_stand_through_the_first_use() {
+            let rig = rig("the_engines_locks_on_the_index_stand", 167);
+            let index = sidecar(&rig.path, "-shm");
+            let sorted = |path: &Path| {
+                let mut locks = super::super::directory_sync::posix_locks(path);
+                locks.sort();
+                locks
+            };
+            let ahead = sorted(&index);
+            assert_eq!(ahead, ["READ 128 128"], "the handle holds its shared byte");
+            let at_rollback = Arc::new(Mutex::new(Vec::new()));
+            let (seen, named) = (Arc::clone(&at_rollback), index.clone());
+            rig.armed("Rollback", move || {
+                *seen.lock().expect("lock the locks") = sorted(&named);
+            });
+            assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
+            assert_eq!(
+                *at_rollback.lock().expect("lock the locks"),
+                ["READ 124 124", "READ 128 128", "WRITE 120 120"],
+                "at the step's ROLLBACK the connection holds the write lock and two read locks"
+            );
+            assert_eq!(
+                sorted(&index),
+                ahead,
+                "behind the first use the process holds the locks it held ahead of it"
+            );
+            drop(rig.store);
+            rig.dir.finish();
+        }
+
+        #[test]
+        fn a_first_get_beside_a_writer_answers_busy() {
+            let peer = peer("a_first_get_beside_a_writer", 168, Durability::Full);
+            let store = adopted(&peer, no_wait);
+            peer.connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("the peer takes the write lock");
+            let before = snapshot(&peer.path);
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(A)),
+                Err(PortError::new(PortErrorKind::Unavailable, BUSY))
+            );
+            assert_eq!(store.fault(), None, "a busy first use quarantines nothing");
+            assert!(
+                snapshot(&peer.path) == before,
+                "both files keep their bytes"
+            );
+            peer.connection
+                .execute_batch("ROLLBACK")
+                .expect("the peer ends its write");
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            assert_eq!(log_len(&peer.path), 0, "the next get empties the log");
+            let later: &[u8] = b"the peer's payload C";
+            insert(&peer.connection, later);
+            let held = log_len(&peer.path);
+            peer.connection
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("the peer takes the write lock again");
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(later)),
+                Ok(Some(later.to_vec())),
+                "behind a first use that passed a get runs no step"
+            );
+            assert_eq!(log_len(&peer.path), held, "the log keeps its bytes");
+            peer.connection
+                .execute_batch("ROLLBACK")
+                .expect("the peer ends its write");
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        #[test]
+        fn an_index_whose_name_is_gone_at_the_step_is_refused() {
+            let rig = rig("an_index_whose_name_is_gone", 169);
+            let index = sidecar(&rig.path, "-shm");
+            let (file, copy) = rig.dropped(usize::MAX);
+            let removed = index.clone();
+            let write = rig.stop.lock().expect("lock the stop").take();
+            rig.armed("Begin", move || {
+                if let Some((_, write)) = write {
+                    write();
+                }
+                fs::remove_file(&removed).expect("remove the index's name");
+            });
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A, B], &[]);
+        }
+
+        #[test]
+        fn other_salts_are_refused_ahead_of_any_write() {
+            let rig = rig("other_salts_are_refused", 170);
+            let log = rig.log();
+            let zeros = vec![0; saved(&log).len()];
+            let (file, copy) = rig.stopped("Begin", zeros);
+            let write = rig.stop.lock().expect("lock the stop").take();
+            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let timed = log.clone();
+            rig.armed("Begin", move || {
+                if let Some((_, write)) = write {
+                    write();
+                }
+                File::open(&timed)
+                    .and_then(|file| file.set_modified(past))
+                    .expect("set the log's modification time to a fixed instant");
+            });
+            let answer = rig.store.put(rig.at, STORED);
+            assert_eq!(
+                fs::metadata(&log)
+                    .and_then(|found| found.modified())
+                    .expect("read the log's modification time"),
+                past,
+                "the step writes nothing beside other salts"
+            );
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED], &[A, B]);
+        }
+
+        #[test]
+        fn a_first_get_under_a_replaced_root_runs_no_block() {
+            let rig = rig("a_first_get_under_a_replaced_root", 171);
+            let away = rig.dir.join("away");
+            made_store(&rig.dir, &away, &[rig.at]);
+            let before = snapshot(&rig.path);
+            fs::rename(&rig.root, &away).expect("move the root away");
+            rig.dir.made_dir(&away);
+            rig.dir.owner_dir(&rig.root);
+            let moved = away.join(crate::hex(rig.at) + ".db");
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            assert!(snapshot(&moved) == before, "both files keep their bytes");
+            assert_eq!(
+                fs::read_dir(&rig.root).expect("list the new root").count(),
+                0,
+                "the directory at the root's path stays empty"
+            );
+            assert_eq!(
+                rig.store.put(rig.at, STORED),
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the root failed: other error, code 0"
+                ))
+            );
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            drop(rig.store);
+            rig.dir.finish();
+        }
+
+        #[test]
+        fn a_copied_count_above_the_admitted_count_is_refused() {
+            let rig = rig("a_copied_count_above_the_admitted_count", 172);
+            let index = sidecar(&rig.path, "-shm");
+            let (file, copy) = rig.dropped(usize::MAX);
+            let kept = Arc::new(Mutex::new(None));
+            let (write, held) = (
+                rig.stop.lock().expect("lock the stop").take(),
+                Arc::clone(&kept),
+            );
+            rig.armed("Begin", move || {
+                if let Some((_, write)) = write {
+                    write();
+                }
+                let shared = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&index)
+                    .expect("open the index");
+                let mut count = [0; 4];
+                shared
+                    .read_exact_at(&mut count, 16)
+                    .expect("read the admitted count");
+                let above = u32::from_ne_bytes(count) + 1;
+                shared
+                    .write_all_at(&above.to_ne_bytes(), 96)
+                    .expect("write the copied count");
+                *held.lock().expect("keep the descriptor") = Some(shared);
+            });
+            let answer = rig.store.put(rig.at, STORED);
+            assert!(
+                kept.lock().expect("keep the descriptor").is_some(),
+                "the stop wrote the copied count"
+            );
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A, B], &[]);
+            drop(kept);
+        }
+
+        #[test]
+        fn a_log_cut_inside_its_last_admitted_frame_is_refused() {
+            let rig = rig("a_log_cut_inside_its_last_admitted_frame", 173);
+            let log = rig.log();
+            let held = saved(&log);
+            assert_eq!(held.len(), 4_224, "the log holds four frames");
+            let copy = held[..3_712].to_vec();
+            let file = bounded(&rig.path);
+            let cut = log.clone();
+            rig.armed("Begin", move || {
+                OpenOptions::new()
+                    .write(true)
+                    .open(&cut)
+                    .and_then(|file| file.set_len(3_712))
+                    .expect("cut 512 bytes off the log");
+            });
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn an_index_that_admits_no_frame_under_other_salts_lets_the_first_use_pass() {
+            let peer = peer("an_index_that_admits_no_frame", 174, Durability::Full);
+            let log = sidecar(&peer.path, "-wal");
+            let record = Arc::new(Mutex::new(Vec::new()));
+            let (seen, timed) = (Arc::clone(&record), log.clone());
+            let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        let moved = || match fs::metadata(&timed).and_then(|found| found.modified())
+                        {
+                            Ok(at) => (at != past).to_string(),
+                            Err(error) => format!("unread: {error}"),
+                        };
+                        let entry = match context.action {
+                            AuthAction::Pragma {
+                                pragma_name,
+                                pragma_value,
+                            } if pragma_name.eq_ignore_ascii_case("wal_checkpoint") => {
+                                Some(format!("{} {}", pragma_value.unwrap_or_default(), moved()))
+                            }
+                            AuthAction::Transaction { operation } => {
+                                Some(format!("{operation:?} {}", moved()))
+                            }
+                            _ => None,
+                        };
+                        seen.lock().expect("lock the record").extend(entry);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            let old = saved(&log);
+            assert_eq!(
+                peer.connection
+                    .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .expect("run the peer's truncating checkpoint"),
+                (0, 0, 0)
+            );
+            OpenOptions::new()
+                .write(true)
+                .open(&log)
+                .and_then(|file| file.write_all_at(&old, 0))
+                .expect("write the log's old bytes back");
+            let mut header = [0; 40];
+            let index = File::open(sidecar(&peer.path, "-shm")).expect("open the index");
+            index
+                .read_exact_at(&mut header, 0)
+                .expect("read the index header");
+            assert_eq!(
+                u32::from_ne_bytes(header[16..20].try_into().expect("four bytes")),
+                0,
+                "the index admits no frame"
+            );
+            assert_ne!(
+                header[32..40],
+                old[16..24],
+                "the index's salts differ from the log header's"
+            );
+            File::open(&log)
+                .and_then(|file| file.set_modified(past))
+                .expect("set the log's modification time to a fixed instant");
+            record.lock().expect("lock the record").clear();
+            assert_eq!(store.put(peer.at, STORED), Ok(ContentHash::of(STORED)));
+            assert_eq!(
+                *record.lock().expect("lock the record"),
+                ["Begin false", "Rollback false", "TRUNCATE false"],
+                "the step reads and writes no byte of the log ahead of its pass"
+            );
+            assert_eq!(log_len(&peer.path), 0, "the pass empties the log");
+            assert_eq!(store.fault(), None);
+            drop((store, peer.connection));
+            reads(peer.dir, &peer.root, peer.at, &[STORED, A, B], &[]);
+            drop(index);
+        }
+
+        #[test]
+        fn a_handles_drop_closes_the_shared_descriptor() {
+            let rig = rig("a_handles_drop_closes_the_shared_descriptor", 175);
+            let (key, index) = (key(&rig.path), key(&sidecar(&rig.path, "-shm")));
+            assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
+            assert_eq!(
+                listed(key),
+                Some((1, true)),
+                "behind the step the list holds one share and one descriptor"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                links(index, &sidecar(&rig.path, "-shm")),
+                2,
+                "the engine's descriptor and the share's"
+            );
+            drop(rig.store);
+            assert_eq!(listed(key), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(index, &sidecar(&rig.path, "-shm")), 0);
+            let _ = index;
+            rig.dir.finish();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_compartment_opened_with_no_step_keeps_its_locks() {
+            let at = compartment(176);
+            let (dir, root) = stored("a_compartment_opened_with_no_step", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let (key, index) = (key(&path), sidecar(&path, "-shm"));
+            let first = open(&root);
+            assert_eq!(first.put(at, A), Ok(ContentHash::of(A)));
+            assert!(log_len(&path) > 0, "the first handle's put fills the log");
+            assert_eq!(
+                listed(key),
+                Some((1, false)),
+                "the first handle holds a share and ran no step"
+            );
+            let ahead = super::super::directory_sync::posix_locks(&index);
+            assert_eq!(
+                ahead,
+                ["READ 128 128"],
+                "the first handle holds its shared byte"
+            );
+            let second = open(&root);
+            assert_eq!(second.get(at, &ContentHash::of(A)), Ok(Some(A.to_vec())));
+            assert_eq!(
+                listed(key),
+                Some((2, true)),
+                "the second handle's get ran the step"
+            );
+            drop(second);
+            assert_eq!(
+                super::super::directory_sync::posix_locks(&index),
+                ahead,
+                "the second handle's drop leaves the first handle's lock"
+            );
+            assert_eq!(first.put(at, B), Ok(ContentHash::of(B)));
+            assert_eq!(first.get(at, &ContentHash::of(B)), Ok(Some(B.to_vec())));
+            assert!(
+                log_len(&path) > 0,
+                "the first handle's put fills the log again"
+            );
+            let named = self::key(&index);
+            let third = open(&root);
+            assert_eq!(third.get(at, &ContentHash::of(B)), Ok(Some(B.to_vec())));
+            assert_eq!(log_len(&path), 0, "the third handle's get ran the step");
+            assert_eq!(
+                (listed(key), links(named, &index)),
+                (Some((2, true)), 2),
+                "the third handle's step reads through the descriptor the entry holds"
+            );
+            assert_eq!(
+                super::super::directory_sync::posix_locks(&index),
+                ahead,
+                "a step through the kept descriptor leaves the first handle's lock"
+            );
+            drop(third);
+            drop(first);
+            assert_eq!((listed(key), links(named, &index)), (None, 0));
+            dir.finish();
+        }
+
+        #[test]
+        fn a_refused_first_use_and_a_refused_adopt_leave_no_entry() {
+            let rig = rig("a_refused_first_use_leaves_no_entry", 177);
+            let (key, index) = (key(&rig.path), key(&sidecar(&rig.path, "-shm")));
+            drop(rig.dropped(rig.cut));
+            let answer = rig.store.put(rig.at, STORED);
+            assert_eq!(
+                answer,
+                Err(PortError::new(PortErrorKind::Unavailable, REFUSAL))
+            );
+            assert_eq!(
+                listed(key),
+                Some((1, true)),
+                "the quarantined handle keeps its share"
+            );
+            let Rig {
+                dir,
+                root,
+                at,
+                path,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            assert_eq!(listed(key), None);
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(index, &sidecar(&path, "-shm")), 0);
+            let _ = index;
+            let refused = open(&root);
+            let connection = open_file(&path).expect("open a connection");
+            connection
+                .execute_batch("BEGIN; SELECT count(*) FROM blob;")
+                .expect("open a transaction");
+            assert_eq!(
+                refused.adopt(at, connection),
+                Err(crate::OpenError::InTransaction)
+            );
+            assert_eq!(listed(key), None, "the refused adopt leaves no entry");
+            drop(refused);
+            dir.finish();
+        }
+
+        #[test]
+        fn a_get_on_a_handle_that_the_block_quarantined_runs_nothing() {
+            let rig = rig("a_get_on_a_quarantined_handle_runs_nothing", 178);
+            let (file, copy) = rig.dropped(rig.cut);
+            let answer = rig.store.put(rig.at, STORED);
+            let calls = rig.calls.load(Ordering::SeqCst);
+            for payload in [STORED, A, B] {
+                assert_eq!(
+                    rig.store.get(rig.at, &ContentHash::of(payload)),
+                    Err(quarantine(compared()))
+                );
+            }
+            assert_eq!(
+                rig.calls.load(Ordering::SeqCst),
+                calls,
+                "a get on the quarantined handle compiles no statement"
+            );
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+            let within = self::rig("a_first_get_within_on_a_quarantined_handle", 179);
+            let (file, copy) = within.dropped(within.cut);
+            let answer = within
+                .store
+                .get_within(within.at, &ContentHash::of(A), 1 << 10);
+            within.refused(answer, &file, &copy);
+            for _ in 0..3 {
+                assert_eq!(
+                    within
+                        .store
+                        .get_within(within.at, &ContentHash::of(A), 1 << 10),
+                    Err(quarantine(compared()))
+                );
+            }
+            within.later(&file, &copy, &[STORED, A], &[B]);
+            let peer = peer(
+                "a_get_behind_a_probe_that_quarantined",
+                180,
+                Durability::Full,
+            );
+            let denied = Arc::new(AtomicBool::new(false));
+            let deny = Arc::clone(&denied);
+            let store = adopted(&peer, |connection| {
+                connection
+                    .authorizer(Some(move |context: AuthContext<'_>| {
+                        if deny.load(Ordering::SeqCst)
+                            && matches!(context.action, AuthAction::Select)
+                        {
+                            return Authorization::Deny;
+                        }
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+            });
+            assert_eq!(
+                store.get(peer.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            denied.store(true, Ordering::SeqCst);
+            let probed = store.put(peer.at, b"a payload the file lacks");
+            denied.store(false, Ordering::SeqCst);
+            assert_eq!(
+                probed,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "probe for the payload failed: other error, code 23"
+                ))
+            );
+            assert_eq!(
+                store.fault(),
+                Some(crate::Fault {
+                    step: "probe for the payload",
+                    class: ErrorClass::Other,
+                    code: 23,
+                })
+            );
+            for payload in [STORED, A, B] {
+                assert_eq!(
+                    store.get(peer.at, &ContentHash::of(payload)),
+                    Ok(Some(payload.to_vec()))
+                );
+            }
+            drop((store, peer.connection));
+            peer.dir.finish();
+        }
+
+        fn first_use(
+            rig: &Rig,
+            sync: &dyn Fn(&File) -> std::io::Result<()>,
+        ) -> Result<(), PortError> {
+            let mut state = rig.store.lock();
+            let entry = state
+                .open
+                .get_mut(&rig.at)
+                .expect("the compartment is open");
+            let answer = rig.store.first_use(entry, rig.at, sync);
+            crate::error::settle(&mut state, answer)
+        }
+
+        #[test]
+        fn a_failed_sync_of_the_written_log_quarantines_ahead_of_the_pass() {
+            let rig = rig("a_failed_sync_of_the_written_log", 181);
+            let before = snapshot(&rig.path);
+            let log = key(&rig.log());
+            let calls = AtomicUsize::new(0);
+            let at_sync = Mutex::new(Vec::new());
+            #[cfg(target_os = "linux")]
+            let (admitted, rewritten, start) =
+                (log_len(&rig.path), Mutex::new(Vec::new()), written());
+            let sync = |file: &File| {
+                #[cfg(target_os = "linux")]
+                rewritten
+                    .lock()
+                    .expect("lock the bytes written at the sync")
+                    .push(written() - start);
+                calls.fetch_add(1, Ordering::SeqCst);
+                let found = file.metadata().map(|found| (found.dev(), found.ino()));
+                at_sync
+                    .lock()
+                    .expect("lock the record at the sync")
+                    .push((rig.recorded(), found.ok()));
+                Err(std::io::Error::from_raw_os_error(22))
+            };
+            assert_eq!(
+                first_use(&rig, &sync),
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the compartment's log failed: I/O error, code 22"
+                ))
+            );
+            let fault = rig
+                .store
+                .fault()
+                .expect("the failed sync quarantines the handle");
+            assert_eq!(
+                (fault.step, fault.class, fault.code),
+                ("sync the compartment's log", ErrorClass::Io, 22)
+            );
+            assert_eq!(
+                (calls.load(Ordering::SeqCst), rig.recorded()),
+                (1, vec!["Begin".to_owned(), "Rollback".to_owned()]),
+                "the step tries one sync and compiles no checkpoint statement"
+            );
+            assert_eq!(
+                *at_sync.lock().expect("lock the record at the sync"),
+                [(vec!["Begin".to_owned()], Some(log))],
+                "the step syncs the log's descriptor between its BEGIN and its ROLLBACK"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                *rewritten
+                    .lock()
+                    .expect("lock the bytes written at the sync"),
+                [admitted],
+                "ahead of its sync the step writes the log's header and every admitted frame back"
+            );
+            assert!(
+                settings(&rig.store, rig.at).1,
+                "the failure holds the close checkpoint"
+            );
+            assert!(snapshot(&rig.path) == before, "both files keep their bytes");
+            drop(rig.store);
+            assert!(
+                snapshot(&rig.path) == before,
+                "behind the close both files keep their bytes"
+            );
+            rig.dir.finish();
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_failed_sync_of_a_long_written_log_follows_its_last_piece() {
+            let (rig, _) = long("a_failed_sync_of_a_long_written_log", 198);
+            let admitted = log_len(&rig.path);
+            let rewritten = Mutex::new(Vec::new());
+            let start = written();
+            let sync = |_: &File| {
+                rewritten
+                    .lock()
+                    .expect("lock the bytes written at the sync")
+                    .push(written() - start);
+                Err(std::io::Error::from_raw_os_error(22))
+            };
+            assert_eq!(
+                first_use(&rig, &sync),
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the compartment's log failed: I/O error, code 22"
+                ))
+            );
+            assert_eq!(
+                *rewritten
+                    .lock()
+                    .expect("lock the bytes written at the sync"),
+                [admitted],
+                "ahead of its one sync the step writes the header and every piece of the admitted log back"
+            );
+            assert!(
+                settings(&rig.store, rig.at).1,
+                "the failure holds the close checkpoint"
+            );
+            drop(rig.store);
+            rig.dir.finish();
+        }
+
+        #[test]
+        fn a_refusal_by_the_checksum_tries_no_sync() {
+            let rig = rig("a_refusal_by_the_checksum_tries_no_sync", 182);
+            let live = saved(&rig.log());
+            let (file, copy) = rig.dropped(rig.cut);
+            assert_eq!(
+                (copy.len(), &copy[..rig.cut]),
+                (live.len(), &live[..rig.cut]),
+                "the copy keeps the live log's length, its header and every byte ahead of the cut"
+            );
+            assert_eq!(
+                copy[rig.cut..],
+                vec![0; live.len() - rig.cut],
+                "the copy holds zeros behind the cut"
+            );
+            assert_eq!(
+                live[rig.cut..]
+                    .windows(B.len())
+                    .position(|window| window == B)
+                    .map(|_| ()),
+                Some(()),
+                "behind the cut the live log holds the peer's second payload"
+            );
+            let write = rig.stop.lock().expect("lock the stop").take();
+            let marks = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&marks);
+            rig.armed("Begin", move || {
+                if let Some((_, write)) = write {
+                    write();
+                }
+                #[cfg(target_os = "linux")]
+                seen.lock().expect("lock the marks").push(written());
+                let _ = &seen;
+            });
+            let calls = AtomicUsize::new(0);
+            let sync = |_: &File| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            };
+            let answer = first_use(&rig, &sync);
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "the refusal tries no sync");
+            #[cfg(target_os = "linux")]
+            {
+                let end = written();
+                let marks = marks.lock().expect("lock the marks").clone();
+                assert_eq!(
+                    marks.into_iter().map(|mark| end - mark).collect::<Vec<_>>(),
+                    [u64::try_from(live.len()).expect("a length fits u64")],
+                    "behind the stop the step writes the header and every admitted frame back ahead of its refusal"
+                );
+            }
+            rig.refused(answer, &file, &copy);
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn a_get_behind_an_ignored_rollback_of_the_second_write_ends_its_transaction() {
+            use rusqlite::hooks::TransactionOperation;
+            for (ignored, draw) in [(1, 183), (2, 184)] {
+                let peer = peer(
+                    &format!("a_get_behind_{ignored}_ignored_rollbacks"),
+                    draw,
+                    Durability::Full,
+                );
+                let armed = Arc::new(AtomicUsize::new(0));
+                let due = Arc::clone(&armed);
+                let store = adopted(&peer, |connection| {
+                    connection
+                        .authorizer(Some(move |context: AuthContext<'_>| {
+                            if matches!(
+                                context.action,
+                                AuthAction::Transaction {
+                                    operation: TransactionOperation::Rollback
+                                }
+                            ) && due
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                                    left.checked_sub(1)
+                                })
+                                .is_ok()
+                            {
+                                return Authorization::Ignore;
+                            }
+                            Authorization::Allow
+                        }))
+                        .expect("install the authorizer");
+                });
+                armed.store(ignored, Ordering::SeqCst);
+                assert_eq!(
+                    store.get(peer.at, &ContentHash::of(A)),
+                    Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "empty the compartment's log failed: busy error, code 6"
+                    )),
+                    "{ignored}: the pass meets the handle's own transaction"
+                );
+                assert_eq!(
+                    armed.load(Ordering::SeqCst),
+                    0,
+                    "{ignored}: the authorizer ignored each ROLLBACK it was armed for"
+                );
+                let left = {
+                    let state = store.lock();
+                    state
+                        .open
+                        .get(&peer.at)
+                        .map(|entry| (entry.used, entry.connection.is_autocommit()))
+                };
+                if ignored == 1 {
+                    assert_eq!(store.fault(), None, "the busy answer quarantines nothing");
+                    assert_eq!(
+                        left,
+                        Some((false, true)),
+                        "the cleanup behind the failed get ends the transaction, and the first use stays owed"
+                    );
+                } else {
+                    assert_eq!(
+                        store.fault(),
+                        Some(crate::Fault {
+                            step: "close a connection left inside its transaction",
+                            class: ErrorClass::Other,
+                            code: 0,
+                        })
+                    );
+                    assert_eq!(
+                        left, None,
+                        "the cleanup closes a connection that stays inside its transaction"
+                    );
+                }
+                assert_eq!(
+                    store.get(peer.at, &ContentHash::of(A)),
+                    Ok(Some(A.to_vec())),
+                    "{ignored}: the next get runs the first use again"
+                );
+                assert_eq!(
+                    log_len(&peer.path),
+                    0,
+                    "{ignored}: the first use empties the log"
+                );
+                drop((store, peer.connection));
+                peer.dir.finish();
+            }
+        }
+
+        #[test]
+        fn a_first_get_syncs_the_compartments_log_under_full() {
+            let at = compartment(185);
+            let (dir, root) = stored("a_first_get_syncs_the_log", at, STORED);
+            let store = open(&root);
+            let connection = open_file(&store.path(at)).expect("open the handle's connection");
+            store.adopt(at, connection).expect("adopt the connection");
+            let log = sidecar(&store.path(at), "-wal");
+            let aside = dir.made_file(dir.join("log-aside"));
+            fs::rename(&log, &aside).expect("move the log's name aside");
+            std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+            let got = store.get(at, &ContentHash::of(STORED));
+            fs::remove_file(&log).expect("remove the link");
+            fs::rename(&aside, &log).expect("restore the log's name");
+            assert_eq!(
+                got,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the compartment's log failed: I/O error, code 22"
+                )),
+                "the first get syncs the log through the function it passes"
+            );
+            assert_eq!(
+                store.fault(),
+                Some(crate::Fault {
+                    step: "sync the compartment's log",
+                    class: ErrorClass::Io,
+                    code: 22,
+                })
+            );
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn a_first_get_under_nosync_runs_no_block() {
+            let rig = rigged(peer("a_first_get_under_nosync", 186, Durability::NoSync));
+            let before = snapshot(&rig.path);
+            assert_eq!(
+                rig.store.get(rig.at, &ContentHash::of(A)),
+                Ok(Some(A.to_vec()))
+            );
+            assert_eq!(
+                rig.recorded(),
+                Vec::<String>::new(),
+                "a get under NoSync compiles no transaction statement and no checkpoint statement"
+            );
+            assert!(
+                snapshot(&rig.path) == before,
+                "both files keep their bytes while the handle is open"
+            );
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            reads(dir, &root, at, &[STORED, A, B], &[]);
+            let device = rigged(peer(
+                "a_first_get_under_nosync_beside_a_device",
+                199,
+                Durability::NoSync,
+            ));
+            let log = device.log();
+            let aside = device.dir.made_file(device.dir.join("log-aside"));
+            fs::rename(&log, &aside).expect("move the log's name aside");
+            std::os::unix::fs::symlink("/dev/null", &log).expect("link the log's name to a device");
+            let got = device.store.get(device.at, &ContentHash::of(A));
+            fs::remove_file(&log).expect("remove the link");
+            fs::rename(&aside, &log).expect("restore the log's name");
+            assert_eq!(
+                got,
+                Ok(Some(A.to_vec())),
+                "a first get under NoSync syncs no log by its name"
+            );
+            assert_eq!(device.store.fault(), None);
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = device;
+            drop(store);
+            reads(dir, &root, at, &[STORED, A, B], &[]);
+        }
+
+        #[test]
+        fn an_index_header_that_the_engine_did_not_write_is_refused() {
+            for (leg, draw) in [("zeros", 189), ("checksum", 195), ("copies", 196)] {
+                let rig = rig(
+                    &format!("an_index_header_the_engine_did_not_write_{leg}"),
+                    draw,
+                );
+                let (index, kept) = (sidecar(&rig.path, "-shm"), sidecar(&rig.path, "-shm-kept"));
+                let live = File::open(&index).expect("open the live index");
+                let mut planted = [0; 136];
+                if leg != "zeros" {
+                    live.read_exact_at(&mut planted, 0)
+                        .expect("read the live index's header");
+                    assert_eq!(
+                        (&planted[..48], planted[12]),
+                        (&planted[48..96], 1),
+                        "{leg}: the live header's two copies are equal and initialized"
+                    );
+                    planted[56] ^= 1;
+                    if leg == "checksum" {
+                        planted[8] ^= 1;
+                    }
+                }
+                let (file, copy) = rig.dropped(usize::MAX);
+                let write = rig.stop.lock().expect("lock the stop").take();
+                let (named, aside) = (index.clone(), kept.clone());
+                rig.armed("Begin", move || {
+                    if let Some((_, write)) = write {
+                        write();
+                    }
+                    fs::rename(&named, &aside).expect("move the index's name aside");
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&named)
+                        .and_then(|planted_file| planted_file.write_all_at(&planted, 0))
+                        .expect("write the planted header at the index's name");
+                });
+                let answer = rig.store.put(rig.at, STORED);
+                fs::remove_file(&index).expect("remove the planted header");
+                fs::rename(&kept, &index).expect("give the index its name back");
+                rig.refused(answer, &file, &copy);
+                rig.later(&file, &copy, &[STORED, A, B], &[]);
+                drop(live);
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_new_index_behind_the_engines_removal_replaces_the_entrys_descriptor() {
+            let rig = rig("a_new_index_replaces_the_entrys_descriptor", 187);
+            let (key, index) = (key(&rig.path), sidecar(&rig.path, "-shm"));
+            assert_eq!(rig.store.put(rig.at, STORED), Ok(ContentHash::of(STORED)));
+            let old = self::key(&index);
+            let kept = crate::file::Share::take(&rig.path).expect("take a share of the file");
+            assert_eq!(listed(key), Some((2, true)));
+            let Rig {
+                dir,
+                root,
+                at,
+                path,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            assert!(
+                fs::symlink_metadata(&index).is_err(),
+                "the engine removes the index at the last connection's close"
+            );
+            assert_eq!(
+                (listed(key), links(old, &index)),
+                (Some((1, true)), 1),
+                "the kept share holds the entry and its descriptor on the removed index"
+            );
+            let writer = open_file(&path).expect("open a writer");
+            insert(&writer, C);
+            let new = self::key(&index);
+            assert_ne!(new, old, "the writer's connection made a new index");
+            let locks = super::super::directory_sync::posix_locks(&index);
+            assert_eq!(
+                locks,
+                ["READ 128 128"],
+                "the idle writer holds its lock on the new index"
+            );
+            let counted = log_len(&path);
+            let marks = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&marks);
+            let second = open(&root);
+            let mut connection = open_file(&path).expect("open the second handle's connection");
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if matches!(context.action, AuthAction::Transaction { .. }) {
+                        seen.lock().expect("lock the marks").push(written());
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+            second
+                .adopt(at, connection)
+                .expect("adopt the second handle's connection");
+            marks.lock().expect("lock the marks").clear();
+            assert_eq!(second.get(at, &ContentHash::of(C)), Ok(Some(C.to_vec())));
+            let marks = marks.lock().expect("lock the marks").clone();
+            assert_eq!(
+                marks
+                    .get(1)
+                    .zip(marks.first())
+                    .map(|(end, start)| end - start),
+                Some(counted),
+                "between BEGIN and ROLLBACK the step writes back the new log's header and the frames the new index admits"
+            );
+            assert_eq!(
+                super::super::directory_sync::posix_locks(&index),
+                locks,
+                "the step through the new index's descriptor leaves the writer's lock"
+            );
+            assert_eq!(second.fault(), None);
+            assert_eq!(log_len(&path), 0, "the second handle's get ran the step");
+            assert_eq!(
+                (listed(key), links(old, &index), links(new, &index)),
+                (Some((2, true)), 0, 2),
+                "the step opened the new index into the entry and closed the descriptor on the removed one"
+            );
+            drop((second, writer, kept));
+            assert_eq!((listed(key), links(new, &index)), (None, 0));
+            reads(dir, &root, at, &[STORED, A, B, C], &[]);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_index_named_apart_from_the_entrys_live_descriptor_is_refused() {
+            let rig = rig("an_index_named_apart_from_the_live_descriptor", 188);
+            let (key, index) = (key(&rig.path), sidecar(&rig.path, "-shm"));
+            assert_eq!(rig.store.put(rig.at, C), Ok(ContentHash::of(C)));
+            assert!(
+                log_len(&rig.path) > 0,
+                "the put leaves its frames in the log"
+            );
+            let old = self::key(&index);
+            let kept = sidecar(&rig.path, "-shm-kept");
+            fs::rename(&index, &kept).expect("move the index's name aside");
+            let mut bytes = [0; 136];
+            crate::file::INDEXES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .and_then(|entry| entry.file.as_ref())
+                .expect("the entry holds the step's descriptor")
+                .read_exact_at(&mut bytes, 0)
+                .expect("read the index's header through the entry's descriptor");
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&index)
+                .and_then(|copy| copy.write_all_at(&bytes, 0))
+                .expect("write a copy of the index at its name");
+            let locks = super::super::directory_sync::posix_locks(&kept);
+            assert!(
+                !locks.is_empty(),
+                "the process holds locks on the index the engine maps"
+            );
+            let second = open(&rig.root);
+            let answer = second.get(rig.at, &ContentHash::of(A));
+            let held = super::super::directory_sync::posix_locks(&kept);
+            fs::remove_file(&index).expect("remove the copy");
+            fs::rename(&kept, &index).expect("give the index its name back");
+            assert_eq!(
+                answer,
+                Err(PortError::new(PortErrorKind::Unavailable, REFUSAL))
+            );
+            assert_eq!(second.fault(), Some(compared()));
+            assert_eq!(
+                (held, listed(key), links(old, &index)),
+                (locks, Some((2, true)), 2),
+                "the refusal keeps the share's descriptor beside the engine's on the index that the engine maps, and the process's locks there"
+            );
+            drop(second);
+            let Rig {
+                dir,
+                root,
+                at,
+                store,
+                ..
+            } = rig;
+            drop(store);
+            assert_eq!(listed(key), None);
+            reads(dir, &root, at, &[STORED, A, B, C], &[]);
+        }
+
+        #[test]
+        fn a_get_behind_the_blocks_quarantine_answers_by_each_compartments_mark() {
+            use tod_core::ports::blob_store::BoundedBlob;
+            let rig = rig("a_get_behind_the_blocks_quarantine_by_compartment", 190);
+            let (ready, cold, missing) = (compartment(191), compartment(192), compartment(193));
+            let (x, y): (&[u8], &[u8]) = (
+                b"the ready compartment's payload",
+                b"the cold one's payload",
+            );
+            for made in [ready, cold] {
+                rig.dir
+                    .made_database(rig.root.join(crate::hex(made) + ".db"));
+            }
+            let maker = open(&rig.root);
+            assert_eq!(maker.put(ready, x), Ok(ContentHash::of(x)));
+            assert_eq!(maker.put(cold, y), Ok(ContentHash::of(y)));
+            drop(maker);
+            let cold_log = sidecar(&rig.root.join(crate::hex(cold) + ".db"), "-wal");
+            assert!(
+                fs::symlink_metadata(&cold_log).is_err(),
+                "the cold compartment holds no log"
+            );
+            assert_eq!(
+                rig.store.get(ready, &ContentHash::of(x)),
+                Ok(Some(x.to_vec()))
+            );
+            assert!(
+                rig.store.lock().open[&ready].used,
+                "the ready compartment's block passed on the handle"
+            );
+            let (file, copy) = rig.dropped(rig.cut);
+            let answer = rig.store.put(rig.at, STORED);
+            rig.refused(answer, &file, &copy);
+            assert_eq!(
+                (
+                    rig.store.get(ready, &ContentHash::of(x)),
+                    rig.store.get_within(ready, &ContentHash::of(x), 1 << 10)
+                ),
+                (Ok(Some(x.to_vec())), Ok(BoundedBlob::Within(x.to_vec()))),
+                "a compartment whose block passed on the handle answers from its connection"
+            );
+            for blocked in [cold, missing] {
+                assert_eq!(
+                    (
+                        rig.store.get(blocked, &ContentHash::of(y)),
+                        rig.store.get_within(blocked, &ContentHash::of(y), 1 << 10)
+                    ),
+                    (Err(quarantine(compared())), Err(quarantine(compared()))),
+                    "a compartment whose block has not passed answers the quarantine"
+                );
+            }
+            assert!(
+                [cold, missing]
+                    .iter()
+                    .all(|blocked| !rig.store.lock().open.contains_key(blocked)),
+                "the blocked gets open no compartment"
+            );
+            assert!(
+                fs::symlink_metadata(&cold_log).is_err(),
+                "the blocked gets make no log"
+            );
+            rig.later(&file, &copy, &[STORED, A], &[B]);
+        }
+
+        #[test]
+        fn beside_an_empty_log_at_admission_a_failed_sync_of_the_written_log_holds_the_close_checkpoint()
+         {
+            let at = compartment(194);
+            let (dir, root) = stored("an_empty_log_at_admission_a_failed_sync", at, STORED);
+            let path = root.join(crate::hex(at) + ".db");
+            let store = open(&root);
+            let connection = open_file(&path).expect("open the handle's connection");
+            store.adopt(at, connection).expect("adopt the connection");
+            assert!(
+                !settings(&store, at).1,
+                "admission beside an empty log gives the close checkpoint back"
+            );
+            let peer = open_file(&path).expect("open a peer");
+            insert(&peer, A);
+            peer.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the peer's close checkpoint");
+            drop(peer);
+            assert!(log_len(&path) > 0, "the peer's commit fills the log");
+            let before = snapshot(&path);
+            let sync = |_: &File| Err(std::io::Error::from_raw_os_error(22));
+            let answer = {
+                let mut state = store.lock();
+                let entry = state.open.get_mut(&at).expect("the compartment is open");
+                let answer = store.first_use(entry, at, &sync);
+                crate::error::settle(&mut state, answer)
+            };
+            assert_eq!(
+                answer,
+                Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "sync the compartment's log failed: I/O error, code 22"
+                ))
+            );
+            assert_eq!(
+                store
+                    .fault()
+                    .map(|fault| (fault.step, fault.class, fault.code)),
+                Some(("sync the compartment's log", ErrorClass::Io, 22))
+            );
+            assert!(
+                settings(&store, at).1,
+                "the failed sync of the written log holds the close checkpoint"
+            );
+            drop(store);
+            assert!(
+                snapshot(&path) == before,
+                "behind the last connection's close both files keep their bytes"
+            );
             dir.finish();
         }
 
@@ -9020,10 +10825,8 @@ mod batch {
             let (dir, root) = stored(&name, at, b"w");
             assert_eq!(open(&root).put(at, b"x"), Ok(ContentHash::of(b"x")));
             let store = open(&root);
-            assert_eq!(
-                store.get(at, &ContentHash::of(b"w")),
-                Ok(Some(b"w".to_vec()))
-            );
+            let connection = open_file(&store.path(at)).expect("open the handle's connection");
+            store.adopt(at, connection).expect("adopt the connection");
             let log = crate::file::sidecar(&store.path(at), "-wal");
             let aside = dir.made_file(dir.join("log-aside"));
             fs::rename(&log, &aside).expect("move the log's name aside");
@@ -9407,7 +11210,6 @@ mod batch {
 
     #[test]
     fn a_batchs_commit_runs_one_pass_and_a_failed_pass_is_the_batchs_answer() {
-        use std::os::unix::fs::FileExt;
         use std::sync::atomic::AtomicBool;
 
         use crate::ErrorClass;
@@ -9631,22 +11433,14 @@ mod batch {
             "a fourth batch commits two rows into the log, which the open handle keeps in place"
         );
         let retry = open(&root);
+        let connection = open_file(&path).expect("open the handle's connection");
+        retry.adopt(at, connection).expect("adopt the connection");
         assert_eq!(
-            retry.get(at, &ContentHash::of(&later[0])),
-            Ok(Some(later[0].clone())),
-            "a get through a third handle caches the page of the fourth batch's first row"
+            super::first_use::held(&retry, at, &ContentHash::of(&later[0])),
+            Some(later[0].clone()),
+            "a read through the connection of a handle that adopts it caches the page of the fourth batch's first row"
         );
-        let place = whole(&log)
-            .windows(later[0].len())
-            .position(|window| window == later[0])
-            .expect("a frame of the log holds the fourth batch's first payload");
-        let changed = numbered(11, 24);
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&log)
-            .expect("open the log")
-            .write_all_at(&changed, u64::try_from(place).expect("an offset fits u64"))
-            .expect("change the payload's bytes in its frame");
+        let changed = super::first_use::summed(&path, 0, &later[0]);
         let fresh = open_file(&path).expect("open a fresh connection");
         let row = |connection: &rusqlite::Connection| -> Vec<u8> {
             connection
