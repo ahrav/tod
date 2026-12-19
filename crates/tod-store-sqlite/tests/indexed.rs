@@ -340,15 +340,18 @@ fn same_answers(
             }
         }
     }
-    let events = afters(RecordKind::Event)
-        .into_iter()
-        .filter_map(|key| match key {
-            Key::Event(id) => Some(Some(id)),
-            _ => None,
-        });
-    let events: Vec<Option<EventId>> = std::iter::once(None).chain(events).collect();
+    let event_afters: Vec<Option<EventId>> = std::iter::once(None)
+        .chain(
+            afters(RecordKind::Event)
+                .into_iter()
+                .filter_map(|key| match key {
+                    Key::Event(id) => Some(Some(id)),
+                    _ => None,
+                }),
+        )
+        .collect();
     for source in &sources {
-        for after in &events {
+        for after in &event_afters {
             for limit in limits() {
                 assert_eq!(
                     sqlite.pending_of(source, *after, limit),

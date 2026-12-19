@@ -72,7 +72,9 @@ The rules stand in the second suite, `conformance_indexed`, as one function that
 adapter that calls the suite runs them with no change of its own tests, and each rule and control that stands meets
 its own text first. The function holds nine rules, each text behind the prefix `pending events of a source: `: the
 order, the cursor, the limit, the task, the correlation id, the compartment, an event that leaves the read between
-two pages, the equality with `records_with`, and the handles. Thirteen wrong stores, each a variant of `Fault`
+two pages, the equality with `records_with`, and the handles; one more assertion under the same prefix holds the
+fixture itself to events with a task and with none, with a correlation id and with none, in more than one
+compartment. Thirteen wrong stores, each a variant of `Fault`
 under the test wrapper `Faulty` with a row of the table case `the_second_suite_catches_a_wrong_pending_of`, are
 each rejected by the rule text they aim at; three of them are wrong `records_with` answers that the default body
 follows. The case `the_default_pending_of_refuses_a_row_outside_its_entry` hands the default body a page that holds
@@ -84,6 +86,10 @@ that holds nothing, with every event cursor it uses, at each limit and each poin
 ## What stays as it was
 
 No caller changes with this entry: the take-in and the host verb `pending_events` list by `records_with` until the
-kernel's own ticket moves them. The in-memory adapter, the SQLite adapter, the simulator's wrapper and every test
-store answer by the default body. The SQLite adapter's own body, by its index of pending events with no event body
+kernel's own ticket moves them. The in-memory adapter, the SQLite adapter and the simulator's wrapper answer by
+the default body, and so does every test store but two: the suite's wrapper `Faulty` answers its wrong stores by a
+body of its own, and `GetOnly` of the kernel's test support fails the case that calls the read. A wrapper that
+forwards each read to an inner store, such as the simulator's wrapper, answers `pending_of` by the default body over
+the inner store's `records_with`; once an adapter holds a body of its own, such a wrapper forwards `pending_of` to
+reach it. The SQLite adapter's own body, by its index of pending events with no event body
 read, is the next ticket's (#364), which uses this read and runs it under the same rules.

@@ -5615,7 +5615,7 @@ fn walk_pending(
     unreachable!("the page budget ends the walk")
 }
 
-fn rows_past(rows: &[PendingEvent], cursor: EventId) -> Vec<PendingEvent> {
+fn max_page_past(rows: &[PendingEvent], cursor: EventId) -> Vec<PendingEvent> {
     let past = rows.iter().filter(|row| row.id > cursor);
     past.take(PAGE_BOUND).copied().collect()
 }
@@ -5627,21 +5627,7 @@ fn event_id(key: &Key) -> EventId {
     }
 }
 
-fn pending_of_holds_its_rules(
-    store: &dyn RecordStore,
-    other: &dyn RecordStore,
-    stopped: &dyn RecordStore,
-    mint: &mut Mint,
-    events: &Paged,
-) {
-    let Record::Event(first) = events.rows[0].record() else {
-        unreachable!("the correlation fixture holds events")
-    };
-    let source = first.delivery_id.source().clone();
-    let mut plain = mint.event();
-    let key = DeliveryKey::new(&mint.text()).expect("a valid key");
-    plain.delivery_id = DeliveryId::new(source.clone(), key);
-    put_new(store, &Record::Event(plain.clone()));
+fn pending_fixture(store: &dyn RecordStore, mint: &mut Mint, events: &Paged) -> Vec<Event> {
     let mut fixture: Vec<Event> = events
         .rows
         .iter()
@@ -5650,36 +5636,79 @@ fn pending_of_holds_its_rules(
             other => unreachable!("the correlation fixture holds no {:?}", other.kind()),
         })
         .collect();
+    let source = fixture[0].delivery_id.source().clone();
+    let mut plain = mint.event();
+    plain.delivery_id = delivery(source.as_str(), &mint.text());
+    put_new(store, &Record::Event(plain.clone()));
     fixture.push(plain);
     fixture.sort_by_key(|event| event.id);
-    let expected: Vec<PendingEvent> = fixture.iter().map(PendingEvent::of).collect();
     let compartments: BTreeSet<CompartmentId> =
-        expected.iter().map(|row| row.compartment).collect();
+        fixture.iter().map(|event| event.compartment).collect();
     let held = [
-        expected.iter().any(|row| row.task.is_some()),
-        expected.iter().any(|row| row.task.is_none()),
-        expected.iter().any(|row| row.correlation_id.is_some()),
-        expected.iter().any(|row| row.correlation_id.is_none()),
+        fixture.iter().any(|event| event.task.is_some()),
+        fixture.iter().any(|event| event.task.is_none()),
+        fixture.iter().any(|event| event.correlation_id.is_some()),
+        fixture.iter().any(|event| event.correlation_id.is_none()),
         compartments.len() > 1,
     ];
     let rule = "pending events of a source: the fixture holds events with a task and with none, with a \
         correlation id and with none, in more than one compartment";
     assert_eq!(held, [true; 5], "{rule}");
+    fixture
+}
+
+#[track_caller]
+fn walk_alike(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    source: &SourceId,
+) -> Vec<PendingEvent> {
+    let pages = |after| {
+        let page = pending_page(store, source, after, PageLimit::MAX);
+        for handle in [other, stopped] {
+            let answer = pending_page(handle, source, after, PageLimit::MAX);
+            assert_eq!(answer, page, "{PENDING_HANDLES}");
+        }
+        page
+    };
+    walk_pending(store, PageLimit::MAX, pages, || {})
+}
+
+fn pending_of_holds_its_rules(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    mint: &mut Mint,
+    events: &Paged,
+) {
+    let fixture = pending_fixture(store, mint, events);
+    let source = fixture[0].delivery_id.source().clone();
+    let expected: Vec<PendingEvent> = fixture.iter().map(PendingEvent::of).collect();
     for size in [PAGE_BOUND, PAGE_BOUND / 2 + 1, 2, 1] {
         let limit = PageLimit::new(size).expect("a limit from 1 to the page bound");
         let judged = |after| judged_pending_page(store, &source, after, limit);
         let walked = walk_pending(store, limit, judged, || {});
         assert_eq!(walked, expected, "{PENDING_LIMIT}");
     }
+    let first = judged_pending_page(store, &source, None, PageLimit::MAX);
+    assert_eq!(
+        first.as_slice(),
+        &expected[..PAGE_BOUND],
+        "{PENDING_CURSOR}"
+    );
     let last = expected.last().expect("the fixture's last event").id;
     let cursors = [&events.gap, &events.past, &events.foreign].map(event_id);
     for cursor in cursors.into_iter().chain([last]) {
         let page = judged_pending_page(store, &source, Some(cursor), PageLimit::MAX);
-        assert_eq!(page, rows_past(&expected, cursor), "{PENDING_CURSOR}");
+        assert_eq!(page, max_page_past(&expected, cursor), "{PENDING_CURSOR}");
     }
-    let marked = fixture[PAGE_BOUND].clone();
-    let key = Key::Event(marked.id);
-    let version = get(store, &key).expect("the marked event").version();
+    let first_of_page_two = Key::Event(fixture[PAGE_BOUND].id);
+    let held = get(store, &first_of_page_two).expect("the event to mark");
+    let (version, pending) = (held.version(), held.into_record());
+    let Record::Event(marked) = pending.clone() else {
+        unreachable!("an event key holds an event")
+    };
     let handled = Record::Event(Event {
         status: EventStatus::Handled,
         ..marked.clone()
@@ -5700,35 +5729,30 @@ fn pending_of_holds_its_rules(
     assert!(mark.is_none(), "{PENDING_LEFT}");
     assert_eq!(walked, left, "{PENDING_LEFT}");
     let page = judged_pending_page(store, &source, Some(marked.id), PageLimit::MAX);
-    assert_eq!(page, rows_past(&left, marked.id), "{PENDING_CURSOR}");
-    let alike = || {
-        let pages = |after| {
-            let page = pending_page(store, &source, after, PageLimit::MAX);
-            for handle in [other, stopped] {
-                let answer = pending_page(handle, &source, after, PageLimit::MAX);
-                assert_eq!(answer, page, "{PENDING_HANDLES}");
-            }
-            page
-        };
-        walk_pending(store, PageLimit::MAX, pages, || {})
-    };
-    let before = alike();
-    let back = Record::Event(marked);
+    assert_eq!(page, max_page_past(&left, marked.id), "{PENDING_CURSOR}");
+    let before = walk_alike(store, other, stopped, &source);
     let rule = "a put back under the version before the mark conflicts";
-    let failure = CommitError::Conflict(key);
-    refused(store, put(&back, Expect::Version(version)), failure, rule);
+    let failure = CommitError::Conflict(first_of_page_two);
+    refused(
+        store,
+        put(&pending, Expect::Version(version)),
+        failure,
+        rule,
+    );
     let rule = "the stopped handle refuses the put back with Unavailable";
     let failure = CommitError::Unavailable;
     refused(
         stopped,
-        put(&back, Expect::Version(version + 1)),
+        put(&pending, Expect::Version(version + 1)),
         failure,
         rule,
     );
-    assert_eq!(alike(), before, "{PENDING_HANDLES}");
+    let refusals = walk_alike(store, other, stopped, &source);
+    assert_eq!(refusals, before, "{PENDING_HANDLES}");
     let rule = "the live handle puts the event back";
-    lands(store, put(&back, Expect::Version(version + 1)), rule);
-    assert_eq!(alike(), expected, "{PENDING_HANDLES}");
+    lands(store, put(&pending, Expect::Version(version + 1)), rule);
+    let landed = walk_alike(store, other, stopped, &source);
+    assert_eq!(landed, expected, "{PENDING_HANDLES}");
 }
 
 fn equal_read_holds_its_rules(
@@ -6467,7 +6491,7 @@ mod tests {
         PENDING_HANDLES, PENDING_LEFT, PENDING_LIMIT, PENDING_ORDER, PENDING_TASK, PageLimit,
         PagedRead, PendingEvent, PendingSummary, Put, Record, RecordKind, RecordStore,
         TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
-        conformance_max_version, correlation_id, equal_read_holds_its_rules, equal_reads,
+        conformance_max_version, correlation_id, delivery, equal_read_holds_its_rules, equal_reads,
         exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
         leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
         source_pages_are_slices, touched, wait_of, waits_of_a_task, with_schema,
@@ -6475,9 +6499,9 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
         Cause, ClaimState, CompartmentId, Connection, ConnectionState, ConnectorName,
-        ConnectorVersion, CorrelationId, CredentialRef, DeliveredBy, DeliveryId, DeliveryKey,
-        EventId, EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin,
-        Outcome, SourceId, TaskId, TaskState, Timestamp, WaitState,
+        ConnectorVersion, CorrelationId, CredentialRef, DeliveredBy, DeliveryId, EventId,
+        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, Outcome,
+        SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -7516,6 +7540,67 @@ mod tests {
                 stray: Some(stray),
                 ..Self::new(inner, Fault::PagesReturnAStrayRow)
             }
+        }
+
+        fn wrong_pending_rows(
+            &self,
+            source: &SourceId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<PendingEvent>, PortError> {
+            let entry = IndexEntry::PendingSource(source.clone());
+            let every = self.fault == Fault::PendingKeepsEveryStatusPastACursor && after.is_some();
+            let ghosts = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let stored = self.inner.scan(RecordKind::Event)?.into_iter();
+            let (mut events, mut others) = (BTreeMap::new(), Vec::new());
+            for record in stored.map(Versioned::into_record).chain(ghosts) {
+                let ours = index_entries(&record).contains(&entry);
+                let Record::Event(event) = record else {
+                    continue;
+                };
+                if ours || (every && event.delivery_id.source() == source) {
+                    events.insert(event.id, event);
+                } else if event.status == EventStatus::Pending {
+                    others.push(event);
+                }
+            }
+            let mut rows: Vec<PendingEvent> = events.values().map(PendingEvent::of).collect();
+            if self.fault == Fault::PendingAddsAnotherSource {
+                let past = |event: &&super::Event| after.is_none_or(|after| event.id > after);
+                let least = others.iter().filter(past).min_by_key(|event| event.id);
+                rows.extend(least.map(PendingEvent::of));
+                rows.sort_by_key(|row| row.id);
+            }
+            if self.fault == Fault::PendingKeepsTheCursorRow {
+                rows.retain(|row| after.is_none_or(|after| row.id >= after));
+            } else {
+                rows.retain(|row| after.is_none_or(|after| row.id > after));
+            }
+            if self.fault == Fault::PendingSortsDownward {
+                rows.reverse();
+            }
+            let mut most = limit.get();
+            if self.fault == Fault::PendingPassesTheLimit {
+                most += 1;
+            }
+            rows.truncate(most);
+            let first = rows.first().map(|row| row.compartment);
+            if self.fault == Fault::PendingTakesTheFirstCompartment
+                && let Some(first) = first
+            {
+                rows.iter_mut().for_each(|row| row.compartment = first);
+            }
+            if self.fault == Fault::PendingLosesTheTask {
+                rows.iter_mut().for_each(|row| row.task = None);
+            }
+            if self.fault == Fault::PendingLosesTheCorrelation {
+                rows.iter_mut().for_each(|row| row.correlation_id = None);
+            }
+            Ok(rows)
         }
 
         fn matching_events(&self, entry: &IndexEntry) -> Result<Vec<Versioned>, PortError> {
@@ -8859,77 +8944,23 @@ mod tests {
             after: Option<EventId>,
             limit: PageLimit,
         ) -> Result<Vec<PendingEvent>, PortError> {
-            let own = matches!(
-                self.fault,
+            match self.fault {
+                Fault::StoppedKeepsItsFirstPendingPage => {
+                    let query = format!("pending_of {source:?} {after:?} {}", limit.get());
+                    let read = || self.inner.pending_of(source, after, limit);
+                    self.remembered(query, Vec::is_empty, read)
+                }
                 Fault::PendingSortsDownward
-                    | Fault::PendingKeepsTheCursorRow
-                    | Fault::PendingPassesTheLimit
-                    | Fault::PendingLosesTheTask
-                    | Fault::PendingLosesTheCorrelation
-                    | Fault::PendingTakesTheFirstCompartment
-                    | Fault::PendingKeepsEveryStatusPastACursor
-                    | Fault::PendingAddsAnotherSource
-                    | Fault::PendingTakesARefusedPut
-            );
-            if self.fault == Fault::StoppedKeepsItsFirstPendingPage {
-                let read = || Defaulted::new(self).pending_of(source, after, limit);
-                return self.remembered("pending_of".to_owned(), Vec::is_empty, read);
+                | Fault::PendingKeepsTheCursorRow
+                | Fault::PendingPassesTheLimit
+                | Fault::PendingLosesTheTask
+                | Fault::PendingLosesTheCorrelation
+                | Fault::PendingTakesTheFirstCompartment
+                | Fault::PendingKeepsEveryStatusPastACursor
+                | Fault::PendingAddsAnotherSource
+                | Fault::PendingTakesARefusedPut => self.wrong_pending_rows(source, after, limit),
+                _ => Defaulted::new(self).pending_of(source, after, limit),
             }
-            if !own {
-                return Defaulted::new(self).pending_of(source, after, limit);
-            }
-            let entry = IndexEntry::PendingSource(source.clone());
-            let every = self.fault == Fault::PendingKeepsEveryStatusPastACursor && after.is_some();
-            let ghosts = self
-                .ghosts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            let taken = ghosts
-                .into_iter()
-                .filter(|_| self.fault == Fault::PendingTakesARefusedPut);
-            let stored = self.inner.scan(RecordKind::Event)?.into_iter();
-            let mut events = BTreeMap::new();
-            let mut others = Vec::new();
-            for record in stored.map(Versioned::into_record).chain(taken) {
-                let ours = index_entries(&record).contains(&entry);
-                let Record::Event(event) = record else {
-                    continue;
-                };
-                if ours || (every && event.delivery_id.source() == source) {
-                    events.insert(event.id, event);
-                } else if event.status == EventStatus::Pending {
-                    others.push(event);
-                }
-            }
-            let floor = after.filter(|_| self.fault == Fault::PendingKeepsTheCursorRow);
-            let past = |id: EventId| after.is_none_or(|after| id > after) || Some(id) == floor;
-            let mut rows: Vec<PendingEvent> = events.values().map(PendingEvent::of).collect();
-            if self.fault == Fault::PendingAddsAnotherSource {
-                let least = others
-                    .iter()
-                    .filter(|event| past(event.id))
-                    .min_by_key(|event| event.id);
-                rows.extend(least.map(PendingEvent::of));
-                rows.sort_by_key(|row| row.id);
-            }
-            rows.retain(|row| past(row.id));
-            if self.fault == Fault::PendingSortsDownward {
-                rows.reverse();
-            }
-            rows.truncate(limit.get() + usize::from(self.fault == Fault::PendingPassesTheLimit));
-            let first = rows.first().map(|row| row.compartment);
-            for row in &mut rows {
-                match self.fault {
-                    Fault::PendingLosesTheTask => row.task = None,
-                    Fault::PendingLosesTheCorrelation => row.correlation_id = None,
-                    Fault::PendingTakesTheFirstCompartment => {
-                        row.compartment = first.unwrap_or(row.compartment);
-                    }
-                    _ => {}
-                }
-            }
-            Ok(rows)
         }
 
         fn records_due(
@@ -10344,8 +10375,7 @@ mod tests {
         let source = SourceId::new(&mint.text()).expect("a valid source");
         let mut of_source = || {
             let mut event = mint.event();
-            let key = DeliveryKey::new(&mint.text()).expect("a valid key");
-            event.delivery_id = DeliveryId::new(source.clone(), key);
+            event.delivery_id = delivery(source.as_str(), &mint.text());
             event
         };
         let mut events: Vec<super::Event> = (0..3).map(|_| of_source()).collect();
