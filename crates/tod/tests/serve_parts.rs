@@ -156,6 +156,7 @@ fn fns() -> HostFns {
     HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
+        file_limit: || Some(u64::MAX),
         sync: fs::File::sync_all,
     }
 }
@@ -3006,6 +3007,38 @@ mod the_host_reads {
     }
 
     #[test]
+    fn the_limits_files_max_file_size_line_gives_the_soft_limit() {
+        use tod::serve::host::limit;
+        let limits = |soft: &str, hard: &str| {
+            let head =
+                "Limit                     Soft Limit           Hard Limit           Units     \n";
+            let cpu =
+                "Max cpu time              unlimited            unlimited            seconds   \n";
+            let size = format!("Max file size             {soft:<21}{hard:<21}bytes     \n");
+            let data =
+                "Max data size             unlimited            unlimited            bytes     \n";
+            format!("{head}{cpu}{size}{data}")
+        };
+        let rows = [
+            (limits("unlimited", "unlimited"), Some(u64::MAX), "no limit"),
+            (limits("0", "0"), Some(0), "a limit of 0"),
+            (limits("4096", "4096"), Some(4096), "a limit of 4096"),
+            (
+                limits("18446744073709551616", "unlimited"),
+                None,
+                "a value past u64",
+            ),
+            (limits("4096", "unlimited"), Some(4096), "the soft limit"),
+        ];
+        for (text, answer, row) in &rows {
+            assert_eq!(limit(text.as_bytes()), *answer, "{row}");
+        }
+        let none = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                    Max cpu time              unlimited            unlimited            seconds   \n";
+        assert_eq!(limit(none.as_bytes()), None, "no line of the file size");
+    }
+
+    #[test]
     fn the_status_files_umask_line_gives_the_mask() {
         let status = |value: &str| format!("Name:\ttod\nUmask:\t{value}\nState:\tR (running)\n");
         let read = [
@@ -3172,6 +3205,54 @@ mod the_mask_at_the_set_up {
             assert_eq!(listing(case.dir()), Vec::new(), "{mask:?}: no var");
             case.finish(&[], &[]);
         }
+    }
+}
+
+mod the_file_limit_at_the_set_up {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    fn answered() -> Option<u64> {
+        LIMIT.get()
+    }
+
+    fn set_up_under(case: &Case, limit: Option<u64>) -> Result<Opened, Reason> {
+        LIMIT.set(limit);
+        let fns = HostFns {
+            file_limit: answered,
+            ..fns()
+        };
+        set_up_with(case, START, fns, &no_stops())
+    }
+
+    #[test]
+    fn a_finite_limit_or_one_that_does_not_read_is_refused_ahead_of_every_open() {
+        for limit in [Some(4096), None] {
+            let case = Case::new("setup-file-limit");
+            let refused = set_up_under(&case, limit).err();
+            assert_eq!(
+                refused,
+                Some(Reason::Stores),
+                "{limit:?} on a root with no data"
+            );
+            assert_eq!(listing(case.dir()), Vec::new(), "{limit:?}: no var");
+            drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+            let data = case.data();
+            let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
+            let watched = [&[case.tod(), data.clone()][..], &parts[..]].concat();
+            let (refused, used) = uses(&case, &watched, || set_up_under(&case, limit).err());
+            assert_eq!(refused, Some(Reason::Stores), "{limit:?} on a built root");
+            assert_eq!(used, Vec::new(), "{limit:?}: no adapter opens");
+            case.finish(&[], &[]);
+        }
+        let case = Case::new("setup-file-limit-none");
+        drop(set_up_under(&case, Some(u64::MAX)).expect("the set-up builds"));
+        drop(set_up_under(&case, Some(u64::MAX)).expect("the parts open again"));
+        case.finish(&[], &[]);
     }
 }
 

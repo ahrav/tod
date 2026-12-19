@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 
 pub const XFS: &str = "xfs";
 
+pub const UNLIMITED: u64 = u64::MAX;
+
 #[derive(Debug, Clone, Copy)]
 pub struct HostFns {
     pub file_system: fn(&Path) -> Option<String>,
     pub umask: fn() -> Option<u32>,
+    pub file_limit: fn() -> Option<u64>,
     pub sync: fn(&File) -> io::Result<()>,
 }
 
@@ -18,6 +21,7 @@ impl HostFns {
         Self {
             file_system,
             umask,
+            file_limit,
             sync: File::sync_all,
         }
     }
@@ -78,4 +82,20 @@ pub fn mask(status: &[u8]) -> Option<u32> {
     let value = std::str::from_utf8(value).ok()?.trim();
     let octal = value.bytes().all(|digit| matches!(digit, b'0'..=b'7'));
     octal.then(|| u32::from_str_radix(value, 8).ok()).flatten()
+}
+
+#[must_use]
+pub fn file_limit() -> Option<u64> {
+    limit(&fs::read("/proc/self/limits").ok()?)
+}
+
+#[must_use]
+pub fn limit(limits: &[u8]) -> Option<u64> {
+    let row = lines(limits).find_map(|line| line.strip_prefix(b"Max file size"))?;
+    let soft = std::str::from_utf8(row).ok()?.split_whitespace().next()?;
+    if soft == "unlimited" {
+        return Some(UNLIMITED);
+    }
+    let decimal = soft.bytes().all(|digit| digit.is_ascii_digit());
+    decimal.then(|| soft.parse().ok()).flatten()
 }

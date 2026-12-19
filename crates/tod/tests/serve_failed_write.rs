@@ -561,6 +561,38 @@ fn a_spool_write_past_a_file_size_limit_ends_the_host_and_the_next_host_binds_ea
     case.finish();
 }
 
+#[test]
+fn limited_child() {
+    if support::role().is_none() {
+        return;
+    }
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let clock = StoreClock::at(START);
+    let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
+    host.fns = tod::serve::host::HostFns {
+        file_limit: tod::serve::host::file_limit,
+        ..support::fns()
+    };
+    let status = support::entry(support::line(), &dir, host);
+    std::process::exit(i32::from(status));
+}
+
+#[test]
+fn a_start_under_a_file_size_limit_is_refused_with_stores_and_builds_no_data() {
+    let case = Case::new("serve-limit-start");
+    let layout = case.layout();
+    let script = limited(1 << 30);
+    let command = support::rerun("limited_child", "limited start", case.root(), &LINE);
+    let ran = support::ran(shelled(&[], &script, &command), "limited start");
+    assert_eq!(ran.status.code(), Some(1), "{}", text(&ran));
+    assert_eq!(support::status(&layout), support::unhealthy("stores"));
+    let data = fs::symlink_metadata(layout.data()).map_err(|error| error.kind());
+    assert_eq!(data.err(), Some(std::io::ErrorKind::NotFound), "no data");
+    let line = "tod serve: stores: the process's file size limit: 1073742336 bytes\n";
+    assert_eq!(String::from_utf8_lossy(&ran.stderr), line);
+    case.finish();
+}
+
 const RECORDS_ON_DISK: &str =
     "a_record_store_write_on_a_full_file_system_ends_the_host_and_the_next_host_settles_the_rest";
 const BLOBS_ON_DISK: &str =
