@@ -120,6 +120,13 @@
 //! With `SUFFIX` set to `NAME@OFFSET`, the count covers the calls at byte `OFFSET` through descriptors whose
 //! path ends with `NAME`. A `read` through a seekable descriptor counts as a `pread` at the descriptor's
 //! position.
+//!
+//! A `KIND` that starts with `w:` selects `pwrite` calls through the matching descriptors, numbered in a
+//! count of their own. `w:eio` sets `errno` to `EIO` and returns -1. `w:drop` returns the requested byte
+//! count and leaves the file unchanged. `w:short` writes the first half of the bytes and returns the
+//! underlying result. `w:other` writes the bytes at the offset one count below the call's offset, or one
+//! count above it for a call whose offset is smaller than the count, and returns the underlying result.
+//! `w:flip:K` writes the bytes with bit 1 of byte `K` inverted and returns the underlying result.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -780,6 +787,9 @@ fn selected_read(
     };
     let mut words = text.split_whitespace();
     let (suffix, kind) = (words.next()?, words.next()?);
+    if kind.starts_with("w:") {
+        return None;
+    }
     let nth: usize = words.next()?.parse().ok()?;
     let rest = words.next()? == "rest";
     let path = fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
@@ -1160,6 +1170,109 @@ type WriteFn = unsafe extern "C" fn(c_int, *const c_void, size_t) -> ssize_t;
 type WriteAt = unsafe extern "C" fn(c_int, *const c_void, size_t, off_t) -> ssize_t;
 type Truncate = unsafe extern "C" fn(c_int, off_t) -> c_int;
 
+static WRITES: Mutex<(String, usize)> = Mutex::new((String::new(), 0));
+
+fn changed_write(
+    fd: c_int,
+    bytes: &[u8],
+    at: off_t,
+    write: &dyn Fn(&[u8], off_t) -> ssize_t,
+) -> Option<ssize_t> {
+    let dir = READS_DIR
+        .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
+        .as_ref()?;
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return None;
+    }
+    let answer = selected_write(dir, fd, bytes, at, write);
+    let _ = BUSY.try_with(|busy| busy.set(false));
+    let (done, errno) = answer?;
+    if done < 0 {
+        unsafe { *libc::__errno_location() = errno };
+    }
+    Some(done)
+}
+
+fn selected_write(
+    dir: &Path,
+    fd: c_int,
+    bytes: &[u8],
+    at: off_t,
+    write: &dyn Fn(&[u8], off_t) -> ssize_t,
+) -> Option<(ssize_t, c_int)> {
+    let mut state = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let text = fs::read_to_string(dir.join("arm")).ok()?;
+    let mut words = text.split_whitespace();
+    let (suffix, kind) = (words.next()?, words.next()?);
+    let kind = kind.strip_prefix("w:")?;
+    let nth: usize = words.next()?.parse().ok()?;
+    let rest = words.next()? == "rest";
+    let path = fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    let (suffix, offset) = match suffix.split_once('@') {
+        Some((suffix, offset)) => (suffix, Some(offset.parse::<off_t>().ok()?)),
+        None => (suffix, None),
+    };
+    if !path.to_string_lossy().ends_with(suffix) || offset.is_some_and(|offset| offset != at) {
+        return None;
+    }
+    if state.0 != text {
+        state.0.clone_from(&text);
+        state.1 = 0;
+    }
+    state.1 += 1;
+    let (number, count) = (state.1, bytes.len());
+    let note = |answer: &str| {
+        let (own, name) = (std::process::id(), descriptor_name(fd));
+        let line = format!("{own}\t{name}\t{at}\t{count}\t{number}\t{answer}\n");
+        let log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("log"));
+        let wrote = log.and_then(|mut log| log.write_all(line.as_bytes()));
+        wrote.unwrap_or_else(fatal("append to the write fault's log"));
+    };
+    if number < nth || (number > nth && !rest) {
+        if words.next() == Some("trace") {
+            note("pass");
+        }
+        return None;
+    }
+    if !rest {
+        fs::rename(dir.join("arm"), dir.join("spent"))
+            .unwrap_or_else(fatal("rename the write fault's arm"));
+    }
+    let through = |bytes: &[u8], to: off_t, word: &str| {
+        let got = write(bytes, to);
+        let errno = unsafe { *libc::__errno_location() };
+        note(&format!("{word} {got}"));
+        Some((got, errno))
+    };
+    match kind {
+        "eio" => {
+            note("errno 5");
+            Some((-1, libc::EIO))
+        }
+        "drop" => {
+            note("drop");
+            Some((ssize_t::try_from(count).ok()?, 0))
+        }
+        "short" => through(&bytes[..count / 2], at, "short"),
+        "other" => {
+            let span = off_t::try_from(count).ok()?;
+            let to = if at >= span { at - span } else { at + span };
+            through(bytes, to, "other")
+        }
+        flip => {
+            let index: usize = flip.strip_prefix("flip:")?.parse().ok()?;
+            let mut changed = bytes.to_vec();
+            if let Some(byte) = changed.get_mut(index) {
+                *byte ^= 2;
+            }
+            through(&changed, at, "flip")
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: size_t) -> ssize_t {
     let _ = event(fd, "write", -1, count as u64);
@@ -1197,6 +1310,16 @@ pub unsafe extern "C" fn pwrite(
     gate(fd, "touch");
     gate(fd, "spool");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
+    if count > 0 {
+        let call = real!("pwrite", WriteAt);
+        // SAFETY: The caller supplies `buffer` as `count` readable bytes, and `count` is above 0.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), count) };
+        let part =
+            |bytes: &[u8], to: off_t| unsafe { call(fd, bytes.as_ptr().cast(), bytes.len(), to) };
+        if let Some(done) = changed_write(fd, bytes, at, &part) {
+            return done;
+        }
+    }
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }
@@ -1228,6 +1351,16 @@ pub unsafe extern "C" fn pwrite64(
     gate(fd, "touch");
     gate(fd, "spool");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
+    if count > 0 {
+        let call = real!("pwrite64", WriteAt);
+        // SAFETY: The caller supplies `buffer` as `count` readable bytes, and `count` is above 0.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), count) };
+        let part =
+            |bytes: &[u8], to: off_t| unsafe { call(fd, bytes.as_ptr().cast(), bytes.len(), to) };
+        if let Some(done) = changed_write(fd, bytes, at, &part) {
+            return done;
+        }
+    }
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
     }

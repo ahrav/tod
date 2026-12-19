@@ -461,9 +461,27 @@ fn faults(opened: &Opened) -> String {
 /// The loop takes `feed` deliveries of `size` letters at its second idle wait and ends at its tenth. With
 /// `armed_first` the fault stands ahead of the appends, and behind them otherwise.
 /// Makes the row's fault. A line `tail STORE BYTES` shortens that store's main file by `BYTES` through the
-/// `truncate` command, and every other line becomes the file `arm` of the read fault.
+/// `truncate` command, a line `page STORE FROM TO` writes the 4,096 bytes at offset `FROM` of that store's
+/// main file over the bytes at offset `TO`, and every other line becomes the file `arm` of the read fault.
 fn strike(dir: &Path, root: &Root, line: &str) {
     let words: Vec<&str> = line.split(' ').collect();
+    if let ["page", store, from, to] = words[..] {
+        use std::os::unix::fs::FileExt;
+        let offset = |word: &str| word.parse::<u64>().expect("a byte offset");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.file(store));
+        let file = file.expect("open the store's file");
+        let mut page = [0_u8; 4096];
+        file.read_exact_at(&mut page, offset(from))
+            .expect("read the page");
+        file.write_all_at(&page, offset(to))
+            .expect("write the page");
+        file.sync_all().expect("sync the store's file");
+        say(dir, &format!("page\t{store} {from} over {to}"));
+        return;
+    }
     let ["tail", store, bytes] = words[..] else {
         fs::write(dir.join("reads/arm"), line).expect("arm the fault");
         return;
