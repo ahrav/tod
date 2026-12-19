@@ -98,6 +98,28 @@ pub trait RecordStore: Send + Sync {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError>;
 
+    fn pending_of(
+        &self,
+        source: &SourceId,
+        after: Option<EventId>,
+        limit: PageLimit,
+    ) -> Result<Vec<PendingEvent>, PortError> {
+        let entry = IndexEntry::PendingSource(source.clone());
+        let after = after.map(Key::Event);
+        let rows = self.records_with(&entry, after.as_ref(), limit)?;
+        rows.iter()
+            .map(|row| match row.record() {
+                Record::Event(event) if index_entries(row.record()).contains(&entry) => {
+                    Ok(PendingEvent::of(event))
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::OutcomeUnknown,
+                    "a row of a source's pending events lies outside the source's entry",
+                )),
+            })
+            .collect()
+    }
+
     /// The records of [`DueIndex::kind`] whose time under `index` ([`DueIndex::time_of`]) is at or before
     /// `through` and whose pair of that time and their key is greater than `after`, in that order, at most
     /// `limit` of them. The store reads no clock for the answer: `through` alone bounds the times. `after` is an
@@ -440,6 +462,27 @@ impl PageLimit {
     #[must_use]
     pub const fn get(self) -> usize {
         self.0
+    }
+}
+
+/// One row of a listing of a source's pending events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingEvent {
+    pub id: EventId,
+    pub task: Option<TaskId>,
+    pub correlation_id: Option<CorrelationId>,
+    pub compartment: CompartmentId,
+}
+
+impl PendingEvent {
+    #[must_use]
+    pub const fn of(event: &Event) -> Self {
+        Self {
+            id: event.id,
+            task: event.task,
+            correlation_id: event.correlation_id,
+            compartment: event.compartment,
+        }
     }
 }
 
@@ -2815,6 +2858,7 @@ pub fn conformance_indexed(
     scan_orders_ids_of_two_times(store, &mut mint);
     now_after_a_commit_on_another_handle(store, other, &mut mint);
     source_holds_its_rules(store, other, stopped, &mut mint);
+    pending_of_holds_its_rules(store, other, stopped, &mut mint, &events);
 }
 
 fn delivery(source: &str, key: &str) -> DeliveryId {
@@ -5483,6 +5527,210 @@ fn source_pages_are_slices(store: &dyn RecordStore, read: &PagedRead, expected: 
     }
 }
 
+const PENDING_ORDER: &str = "pending events of a source: a page holds its events in key order";
+const PENDING_CURSOR: &str = "pending events of a source: a page starts past `after`, at the least id with no \
+    cursor, and a cursor may name an event that left the read or an id that was never stored";
+const PENDING_LIMIT: &str = "pending events of a source: a page holds at most its limit, and a page shorter \
+    than its limit is the last";
+const PENDING_TASK: &str = "pending events of a source: a row answers its event's task, and none for an event with no task";
+const PENDING_CORRELATION: &str = "pending events of a source: a row answers its event's correlation id, and \
+    none for an event with none";
+const PENDING_COMPARTMENT: &str =
+    "pending events of a source: a row answers its own event's compartment";
+const PENDING_LEFT: &str = "pending events of a source: an event marked Handled between two pages is in no \
+    later page, and the walk holds every other event once";
+const PENDING_EQUAL: &str = "pending events of a source: a page holds the ids of records_with under the \
+    source's entry, cursor and limit, in its order, and each row equals PendingEvent::of of that record's event";
+const PENDING_HANDLES: &str = "pending events of a source: the other handle and the stopped handle answer as \
+    the live handle does, and a refused commit changes no answer";
+
+#[track_caller]
+fn pending_page(
+    store: &dyn RecordStore,
+    source: &SourceId,
+    after: Option<EventId>,
+    limit: PageLimit,
+) -> Vec<PendingEvent> {
+    store
+        .pending_of(source, after, limit)
+        .expect("the pending read answers")
+}
+
+#[track_caller]
+fn judged_pending_page(
+    store: &dyn RecordStore,
+    source: &SourceId,
+    after: Option<EventId>,
+    limit: PageLimit,
+) -> Vec<PendingEvent> {
+    let page = pending_page(store, source, after, limit);
+    assert!(page.len() <= limit.get(), "{PENDING_LIMIT}");
+    let ascending = page.windows(2).all(|pair| pair[0].id < pair[1].id);
+    assert!(ascending, "{PENDING_ORDER}");
+    let past = page
+        .iter()
+        .all(|row| after.is_none_or(|after| row.id > after));
+    assert!(past, "{PENDING_CURSOR}");
+    let entry = IndexEntry::PendingSource(source.clone());
+    let cursor = after.map(Key::Event);
+    let with = store
+        .records_with(&entry, cursor.as_ref(), limit)
+        .expect("records_with answers");
+    let keys: Vec<Key> = with.iter().map(|row| row.record().key()).collect();
+    let ids: Vec<Key> = page.iter().map(|row| Key::Event(row.id)).collect();
+    assert_eq!(ids, keys, "{PENDING_EQUAL}");
+    for (row, held) in page.iter().zip(&with) {
+        let Record::Event(event) = held.record() else {
+            unreachable!("an event key holds an event")
+        };
+        assert_eq!(row.task, event.task, "{PENDING_TASK}");
+        assert_eq!(
+            row.correlation_id, event.correlation_id,
+            "{PENDING_CORRELATION}"
+        );
+        assert_eq!(row.compartment, event.compartment, "{PENDING_COMPARTMENT}");
+        assert_eq!(*row, PendingEvent::of(event), "{PENDING_EQUAL}");
+    }
+    page
+}
+
+#[track_caller]
+fn walk_pending(
+    store: &dyn RecordStore,
+    limit: PageLimit,
+    mut page: impl FnMut(Option<EventId>) -> Vec<PendingEvent>,
+    mut between: impl FnMut(),
+) -> Vec<PendingEvent> {
+    let (mut rows, mut after, mut budget) = (Vec::new(), None, PageBudget::new());
+    for pages in 0.. {
+        budget.admit(pages, store, RecordKind::Event, limit, PENDING_LIMIT);
+        let next = page(after);
+        rows.extend(next.iter().copied());
+        let Some(last) = next.last().filter(|_| next.len() == limit.get()) else {
+            return rows;
+        };
+        after = Some(last.id);
+        between();
+    }
+    unreachable!("the page budget ends the walk")
+}
+
+fn rows_past(rows: &[PendingEvent], cursor: EventId) -> Vec<PendingEvent> {
+    let past = rows.iter().filter(|row| row.id > cursor);
+    past.take(PAGE_BOUND).copied().collect()
+}
+
+fn event_id(key: &Key) -> EventId {
+    match key {
+        Key::Event(id) => *id,
+        other => unreachable!("an event fixture's cursor is no {:?}", other.kind()),
+    }
+}
+
+fn pending_of_holds_its_rules(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    stopped: &dyn RecordStore,
+    mint: &mut Mint,
+    events: &Paged,
+) {
+    let Record::Event(first) = events.rows[0].record() else {
+        unreachable!("the correlation fixture holds events")
+    };
+    let source = first.delivery_id.source().clone();
+    let mut plain = mint.event();
+    let key = DeliveryKey::new(&mint.text()).expect("a valid key");
+    plain.delivery_id = DeliveryId::new(source.clone(), key);
+    put_new(store, &Record::Event(plain.clone()));
+    let mut fixture: Vec<Event> = events
+        .rows
+        .iter()
+        .map(|row| match row.record() {
+            Record::Event(event) => event.clone(),
+            other => unreachable!("the correlation fixture holds no {:?}", other.kind()),
+        })
+        .collect();
+    fixture.push(plain);
+    fixture.sort_by_key(|event| event.id);
+    let expected: Vec<PendingEvent> = fixture.iter().map(PendingEvent::of).collect();
+    let compartments: BTreeSet<CompartmentId> =
+        expected.iter().map(|row| row.compartment).collect();
+    let held = [
+        expected.iter().any(|row| row.task.is_some()),
+        expected.iter().any(|row| row.task.is_none()),
+        expected.iter().any(|row| row.correlation_id.is_some()),
+        expected.iter().any(|row| row.correlation_id.is_none()),
+        compartments.len() > 1,
+    ];
+    let rule = "pending events of a source: the fixture holds events with a task and with none, with a \
+        correlation id and with none, in more than one compartment";
+    assert_eq!(held, [true; 5], "{rule}");
+    for size in [PAGE_BOUND, PAGE_BOUND / 2 + 1, 2, 1] {
+        let limit = PageLimit::new(size).expect("a limit from 1 to the page bound");
+        let judged = |after| judged_pending_page(store, &source, after, limit);
+        let walked = walk_pending(store, limit, judged, || {});
+        assert_eq!(walked, expected, "{PENDING_LIMIT}");
+    }
+    let last = expected.last().expect("the fixture's last event").id;
+    let cursors = [&events.gap, &events.past, &events.foreign].map(event_id);
+    for cursor in cursors.into_iter().chain([last]) {
+        let page = judged_pending_page(store, &source, Some(cursor), PageLimit::MAX);
+        assert_eq!(page, rows_past(&expected, cursor), "{PENDING_CURSOR}");
+    }
+    let marked = fixture[PAGE_BOUND].clone();
+    let key = Key::Event(marked.id);
+    let version = get(store, &key).expect("the marked event").version();
+    let handled = Record::Event(Event {
+        status: EventStatus::Handled,
+        ..marked.clone()
+    });
+    let mut mark = Some(put(&handled, Expect::Version(version)));
+    let unjudged = |after| pending_page(store, &source, after, PageLimit::MAX);
+    let walked = walk_pending(store, PageLimit::MAX, unjudged, || {
+        if let Some(transaction) = mark.take() {
+            let rule = "the other handle marks an event past the cursor Handled between two pages";
+            lands(other, transaction, rule);
+        }
+    });
+    let left: Vec<PendingEvent> = expected
+        .iter()
+        .filter(|row| row.id != marked.id)
+        .copied()
+        .collect();
+    assert!(mark.is_none(), "{PENDING_LEFT}");
+    assert_eq!(walked, left, "{PENDING_LEFT}");
+    let page = judged_pending_page(store, &source, Some(marked.id), PageLimit::MAX);
+    assert_eq!(page, rows_past(&left, marked.id), "{PENDING_CURSOR}");
+    let alike = || {
+        let pages = |after| {
+            let page = pending_page(store, &source, after, PageLimit::MAX);
+            for handle in [other, stopped] {
+                let answer = pending_page(handle, &source, after, PageLimit::MAX);
+                assert_eq!(answer, page, "{PENDING_HANDLES}");
+            }
+            page
+        };
+        walk_pending(store, PageLimit::MAX, pages, || {})
+    };
+    let before = alike();
+    let back = Record::Event(marked);
+    let rule = "a put back under the version before the mark conflicts";
+    let failure = CommitError::Conflict(key);
+    refused(store, put(&back, Expect::Version(version)), failure, rule);
+    let rule = "the stopped handle refuses the put back with Unavailable";
+    let failure = CommitError::Unavailable;
+    refused(
+        stopped,
+        put(&back, Expect::Version(version + 1)),
+        failure,
+        rule,
+    );
+    assert_eq!(alike(), before, "{PENDING_HANDLES}");
+    let rule = "the live handle puts the event back";
+    lands(store, put(&back, Expect::Version(version + 1)), rule);
+    assert_eq!(alike(), expected, "{PENDING_HANDLES}");
+}
+
 fn equal_read_holds_its_rules(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -6215,8 +6463,10 @@ mod tests {
 
     use super::{
         CommitError, DueIndex, EqualRead, Expect, Guard, InMemoryRecordStore, IndexEntry, Key,
-        Mint, PAGE_BOUND, PageLimit, PagedRead, PendingSummary, Put, Record, RecordKind,
-        RecordStore, TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
+        Mint, PAGE_BOUND, PENDING_COMPARTMENT, PENDING_CORRELATION, PENDING_CURSOR, PENDING_EQUAL,
+        PENDING_HANDLES, PENDING_LEFT, PENDING_LIMIT, PENDING_ORDER, PENDING_TASK, PageLimit,
+        PagedRead, PendingEvent, PendingSummary, Put, Record, RecordKind, RecordStore,
+        TRANSACTION_BOUND, Transaction, Versioned, conformance, conformance_indexed,
         conformance_max_version, correlation_id, equal_read_holds_its_rules, equal_reads,
         exact_time_reads, filtered_scan, holds, index_entries, judge, land_paged,
         leaves_in_the_commit_that_changes_it, put_new, read_in_pages, scan, source_holds_its_rules,
@@ -6225,9 +6475,9 @@ mod tests {
     use crate::port_error::{PortError, PortErrorKind};
     use crate::records::{
         Cause, ClaimState, CompartmentId, Connection, ConnectionState, ConnectorName,
-        ConnectorVersion, CorrelationId, CredentialRef, DeliveredBy, DeliveryId, EventId,
-        EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin, Outcome,
-        SourceId, TaskId, TaskState, Timestamp, WaitState,
+        ConnectorVersion, CorrelationId, CredentialRef, DeliveredBy, DeliveryId, DeliveryKey,
+        EventId, EventStatus, FormError, IntakeFailure, MAX_BODY_LEN, OperationState, Origin,
+        Outcome, SourceId, TaskId, TaskState, Timestamp, WaitState,
     };
 
     /// Across both handles, `now` returns 1,001 ms for the first `drop_at` calls and 1,000 ms after them.
@@ -7078,6 +7328,19 @@ mod tests {
         LandsOneUnderItsBound,
         PastTheBoundAppliesTheRest,
         PastTheBoundStoresItsBody,
+        PendingSortsDownward,
+        PendingKeepsTheCursorRow,
+        WithEndsPastAnUnstoredKey,
+        PendingPassesTheLimit,
+        WithHalvesAPendingPageUnderTheLargestLimit,
+        PendingLosesTheTask,
+        PendingLosesTheCorrelation,
+        PendingTakesTheFirstCompartment,
+        PendingKeepsEveryStatusPastACursor,
+        PendingAddsAnotherSource,
+        StoppedKeepsItsFirstPendingPage,
+        WithEndsPastALeftEvent,
+        PendingTakesARefusedPut,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7489,7 +7752,8 @@ mod tests {
                 | Fault::DueContinuationDropsAMovedRecord
                 | Fault::DueKeepsItsViewUntilAScan
                 | Fault::WithKeepsFirstPagesUntilAScan
-                | Fault::StoppedFreezesSourceKeysAtItsStop => true,
+                | Fault::StoppedFreezesSourceKeysAtItsStop
+                | Fault::StoppedKeepsItsFirstPendingPage => true,
                 _ => false,
             };
             if self.fault == Fault::CachesLastMiss {
@@ -7647,7 +7911,7 @@ mod tests {
                     }
                     Some(outcome)
                 }
-                Fault::RefusedPutsScan => {
+                Fault::RefusedPutsScan | Fault::PendingTakesARefusedPut => {
                     let outcome = commit(guards, puts);
                     if outcome.is_err() {
                         let mut ghosts = self.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -8342,6 +8606,27 @@ mod tests {
                     | IndexEntry::OpenWaitTask(_)
             );
             match (self.fault, after) {
+                (Fault::WithEndsPastAnUnstoredKey, Some(key))
+                    if matches!(entry, IndexEntry::PendingSource(_))
+                        && self.inner.get(key)?.is_none() =>
+                {
+                    return Ok(Vec::new());
+                }
+                (Fault::WithEndsPastALeftEvent, Some(key))
+                    if matches!(entry, IndexEntry::PendingSource(_))
+                        && matches!(
+                            self.inner.get(key)?.map(Versioned::into_record),
+                            Some(Record::Event(event)) if event.status != EventStatus::Pending
+                        ) =>
+                {
+                    return Ok(Vec::new());
+                }
+                (Fault::WithHalvesAPendingPageUnderTheLargestLimit, _)
+                    if matches!(entry, IndexEntry::PendingSource(_)) && limit != PageLimit::MAX =>
+                {
+                    let rows = self.inner.records_with(entry, after, limit)?;
+                    return Ok(rows.into_iter().take(PAGE_BOUND / 2).collect());
+                }
                 (Fault::StoppedLosesTheNewReads, _) if *entry != IndexEntry::Source => {
                     return Ok(Vec::new());
                 }
@@ -8566,6 +8851,85 @@ mod tests {
             let rows = self.inner.scan(entry.kind())?.into_iter();
             let rows = rows.filter(|row| after.is_none_or(|after| row.record().key() > *after));
             Ok(rows.filter(held).take(limit.get()).collect())
+        }
+
+        fn pending_of(
+            &self,
+            source: &SourceId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<PendingEvent>, PortError> {
+            let own = matches!(
+                self.fault,
+                Fault::PendingSortsDownward
+                    | Fault::PendingKeepsTheCursorRow
+                    | Fault::PendingPassesTheLimit
+                    | Fault::PendingLosesTheTask
+                    | Fault::PendingLosesTheCorrelation
+                    | Fault::PendingTakesTheFirstCompartment
+                    | Fault::PendingKeepsEveryStatusPastACursor
+                    | Fault::PendingAddsAnotherSource
+                    | Fault::PendingTakesARefusedPut
+            );
+            if self.fault == Fault::StoppedKeepsItsFirstPendingPage {
+                let read = || Defaulted::new(self).pending_of(source, after, limit);
+                return self.remembered("pending_of".to_owned(), Vec::is_empty, read);
+            }
+            if !own {
+                return Defaulted::new(self).pending_of(source, after, limit);
+            }
+            let entry = IndexEntry::PendingSource(source.clone());
+            let every = self.fault == Fault::PendingKeepsEveryStatusPastACursor && after.is_some();
+            let ghosts = self
+                .ghosts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let taken = ghosts
+                .into_iter()
+                .filter(|_| self.fault == Fault::PendingTakesARefusedPut);
+            let stored = self.inner.scan(RecordKind::Event)?.into_iter();
+            let mut events = BTreeMap::new();
+            let mut others = Vec::new();
+            for record in stored.map(Versioned::into_record).chain(taken) {
+                let ours = index_entries(&record).contains(&entry);
+                let Record::Event(event) = record else {
+                    continue;
+                };
+                if ours || (every && event.delivery_id.source() == source) {
+                    events.insert(event.id, event);
+                } else if event.status == EventStatus::Pending {
+                    others.push(event);
+                }
+            }
+            let floor = after.filter(|_| self.fault == Fault::PendingKeepsTheCursorRow);
+            let past = |id: EventId| after.is_none_or(|after| id > after) || Some(id) == floor;
+            let mut rows: Vec<PendingEvent> = events.values().map(PendingEvent::of).collect();
+            if self.fault == Fault::PendingAddsAnotherSource {
+                let least = others
+                    .iter()
+                    .filter(|event| past(event.id))
+                    .min_by_key(|event| event.id);
+                rows.extend(least.map(PendingEvent::of));
+                rows.sort_by_key(|row| row.id);
+            }
+            rows.retain(|row| past(row.id));
+            if self.fault == Fault::PendingSortsDownward {
+                rows.reverse();
+            }
+            rows.truncate(limit.get() + usize::from(self.fault == Fault::PendingPassesTheLimit));
+            let first = rows.first().map(|row| row.compartment);
+            for row in &mut rows {
+                match self.fault {
+                    Fault::PendingLosesTheTask => row.task = None,
+                    Fault::PendingLosesTheCorrelation => row.correlation_id = None,
+                    Fault::PendingTakesTheFirstCompartment => {
+                        row.compartment = first.unwrap_or(row.compartment);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(rows)
         }
 
         fn records_due(
@@ -8910,6 +9274,93 @@ mod tests {
         }
     }
 
+    /// `Defaulted` uses the `RecordStore` default implementation of `pending_of`.
+    struct Defaulted<'a> {
+        inner: &'a dyn RecordStore,
+        planted: Option<Record>,
+    }
+
+    impl<'a> Defaulted<'a> {
+        const fn new(inner: &'a dyn RecordStore) -> Self {
+            Self {
+                inner,
+                planted: None,
+            }
+        }
+    }
+
+    impl RecordStore for Defaulted<'_> {
+        fn max_version(&self) -> u64 {
+            self.inner.max_version()
+        }
+
+        fn now(&self) -> Result<Timestamp, PortError> {
+            self.inner.now()
+        }
+
+        fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            self.inner.get(key)
+        }
+
+        fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
+            self.inner.scan(kind)
+        }
+
+        fn event_by_delivery(&self, delivery: &DeliveryId) -> Result<Option<Versioned>, PortError> {
+            self.inner.event_by_delivery(delivery)
+        }
+
+        fn pending_event_summary(&self, source: &SourceId) -> Result<PendingSummary, PortError> {
+            self.inner.pending_event_summary(source)
+        }
+
+        fn pending_events_by_correlation(
+            &self,
+            correlation: CorrelationId,
+            after: Option<EventId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner
+                .pending_events_by_correlation(correlation, after, limit)
+        }
+
+        fn open_waits_of_task(
+            &self,
+            task: TaskId,
+            after: Option<CorrelationId>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.open_waits_of_task(task, after, limit)
+        }
+
+        fn records_with(
+            &self,
+            entry: &IndexEntry,
+            after: Option<&Key>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            let mut page = self.inner.records_with(entry, after, limit)?;
+            if let Some(record) = &self.planted {
+                page.insert(page.len() / 2, Versioned::new(record.clone(), 1));
+            }
+            Ok(page)
+        }
+
+        fn records_due(
+            &self,
+            index: DueIndex,
+            through: Timestamp,
+            after: Option<&(Timestamp, Key)>,
+            limit: PageLimit,
+        ) -> Result<Vec<Versioned>, PortError> {
+            self.inner.records_due(index, through, after, limit)
+        }
+
+        fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+            self.inner.commit(transaction)
+        }
+    }
+
     fn run_faulty(fault: Fault) {
         let inner = InMemoryRecordStore::new();
         inner.set(Timestamp::from_millis(1_000));
@@ -8939,7 +9390,8 @@ mod tests {
             | Fault::StoppedEndsSourceAtItsFirstPage
             | Fault::StoppedEndsSourceAtTheLargestLimit
             | Fault::StoppedFreezesSourceKeysAtItsStop
-            | Fault::SourceHalvesAPageUnderTheLargestLimit => {
+            | Fault::SourceHalvesAPageUnderTheLargestLimit
+            | Fault::StoppedKeepsItsFirstPendingPage => {
                 conformance_indexed(&inner, &worker, &Faulty::new(&stopped, fault), 1);
             }
             Fault::StoppedReadsAPositionOnceItsPeerHas => {
@@ -9853,6 +10305,75 @@ mod tests {
                 text.contains(rule),
                 "the refusal of {fault:?} names the rule: {text}"
             );
+        }
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_wrong_pending_of() {
+        let cases = [
+            (Fault::PendingSortsDownward, PENDING_ORDER),
+            (Fault::PendingKeepsTheCursorRow, PENDING_CURSOR),
+            (Fault::WithEndsPastAnUnstoredKey, PENDING_CURSOR),
+            (Fault::PendingPassesTheLimit, PENDING_LIMIT),
+            (
+                Fault::WithHalvesAPendingPageUnderTheLargestLimit,
+                PENDING_LIMIT,
+            ),
+            (Fault::PendingLosesTheTask, PENDING_TASK),
+            (Fault::PendingLosesTheCorrelation, PENDING_CORRELATION),
+            (Fault::PendingTakesTheFirstCompartment, PENDING_COMPARTMENT),
+            (Fault::PendingKeepsEveryStatusPastACursor, PENDING_LEFT),
+            (Fault::PendingAddsAnotherSource, PENDING_EQUAL),
+            (Fault::StoppedKeepsItsFirstPendingPage, PENDING_HANDLES),
+            (Fault::WithEndsPastALeftEvent, PENDING_CURSOR),
+            (Fault::PendingTakesARefusedPut, PENDING_HANDLES),
+        ];
+        for (fault, rule) in cases {
+            let text = refusal_of(fault);
+            assert!(
+                text.contains(rule),
+                "the refusal of {fault:?} names the rule: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_pending_of_refuses_a_row_outside_its_entry() {
+        let store = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        let source = SourceId::new(&mint.text()).expect("a valid source");
+        let mut of_source = || {
+            let mut event = mint.event();
+            let key = DeliveryKey::new(&mint.text()).expect("a valid key");
+            event.delivery_id = DeliveryId::new(source.clone(), key);
+            event
+        };
+        let mut events: Vec<super::Event> = (0..3).map(|_| of_source()).collect();
+        let mut handled = of_source();
+        handled.status = EventStatus::Handled;
+        for event in &events {
+            put_new(&store, &Record::Event(event.clone()));
+        }
+        events.sort_by_key(|event| event.id);
+        let read = |planted| {
+            let defaulted = Defaulted {
+                inner: &store,
+                planted,
+            };
+            defaulted.pending_of(&source, None, PageLimit::MAX)
+        };
+        let rows = events.iter().map(PendingEvent::of).collect();
+        let rule = "the default body answers a page inside the entry as its rows";
+        assert_eq!(read(None), Ok(rows), "{rule}");
+        let outside = [
+            Record::Event(mint.event()),
+            Record::Event(handled),
+            Record::Task(mint.task()),
+        ];
+        for planted in outside {
+            let kind = read(Some(planted)).map_err(|error| error.kind());
+            let rule = "the default body fails a page that holds a row outside the entry";
+            assert_eq!(kind, Err(PortErrorKind::OutcomeUnknown), "{rule}");
         }
     }
 

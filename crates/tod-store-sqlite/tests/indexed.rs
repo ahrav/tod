@@ -1,9 +1,11 @@
 //! Tests of the SQLite store's `records_with` and `records_due`: a comparison with the in-memory store over
 //! seeded fixtures, the index columns each put writes, each read's engine work after N and 10 N commits of
 //! history under other tasks and findings, and a page's engine work with N and 10 N records under its own entry.
+//! The comparison with the in-memory store also covers `pending_of`.
 
 mod scratch;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -215,6 +217,8 @@ fn fixture(draws: &mut Draws, mint: &mut Mint) -> Vec<Record> {
     let subjects: Vec<SubjectId> = (0..3).map(|_| mint.subject_id()).collect();
     let correlations: Vec<CorrelationId> = (0..2).map(|_| mint.correlation_id()).collect();
     let sources = ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let second = ScopeId::mint(at(AT), 2).expect("an id time inside the id range");
+    let mut events = 0;
     (0..48)
         .map(|_| match draws.below(6) {
             0 => {
@@ -234,6 +238,10 @@ fn fixture(draws: &mut Draws, mint: &mut Mint) -> Vec<Record> {
                 let task = (draws.below(3) > 0).then(|| draws.pick(&tasks));
                 let mut event = mint.event(&source, task, status);
                 event.correlation_id = (draws.below(3) > 0).then(|| draws.pick(&correlations));
+                if events % 2 == 1 {
+                    event.compartment = CompartmentId::of(second);
+                }
+                events += 1;
                 Record::Event(event)
             }
             3 => Record::Operation(mint.operation(draws.pick(&tasks), OperationState::Intended)),
@@ -290,6 +298,7 @@ fn limits() -> [PageLimit; 3] {
 
 /// Compares every answer of `records_with` and `records_due` on the two stores over the entries `records` hold
 /// and `misses`, with every cursor of `cursors` and of the stored keys, at limits 1, 3 and the bound.
+/// The stores must also agree on `pending_of` for each source of the events of `records` and for `source-none`.
 fn same_answers(
     sqlite: &dyn RecordStore,
     memory: &dyn RecordStore,
@@ -298,6 +307,14 @@ fn same_answers(
     cursors: &[Key],
 ) {
     let mut entries: Vec<IndexEntry> = misses.to_vec();
+    let mut sources = vec![SourceId::new("source-none").expect("a source")];
+    for record in records {
+        if let Record::Event(event) = record
+            && !sources.contains(event.delivery_id.source())
+        {
+            sources.push(event.delivery_id.source().clone());
+        }
+    }
     for entry in records.iter().flat_map(index_entries) {
         if !entries.contains(&entry) {
             entries.push(entry);
@@ -318,6 +335,25 @@ fn same_answers(
                     sqlite.records_with(entry, after, limit),
                     memory.records_with(entry, after, limit),
                     "{entry:?} after {after:?} at limit {}",
+                    limit.get()
+                );
+            }
+        }
+    }
+    let events = afters(RecordKind::Event)
+        .into_iter()
+        .filter_map(|key| match key {
+            Key::Event(id) => Some(Some(id)),
+            _ => None,
+        });
+    let events: Vec<Option<EventId>> = std::iter::once(None).chain(events).collect();
+    for source in &sources {
+        for after in &events {
+            for limit in limits() {
+                assert_eq!(
+                    sqlite.pending_of(source, *after, limit),
+                    memory.pending_of(source, *after, limit),
+                    "pending events of {source:?} after {after:?} at limit {}",
                     limit.get()
                 );
             }
@@ -361,7 +397,8 @@ fn commit_both(stores: [&dyn RecordStore; 2], records: &[Record]) {
 }
 
 /// Over seeded fixtures, before and after a commit that moves or removes the entries of half the records, the
-/// SQLite store answers both reads as the in-memory store does, on a live handle and on a reopened one.
+/// SQLite store answers `records_with`, `records_due` and `pending_of` as the in-memory store does, on a live handle
+/// and on a reopened one.
 #[test]
 fn both_reads_answer_as_the_in_memory_store() {
     for seed in 0..4 {
@@ -374,6 +411,15 @@ fn both_reads_answer_as_the_in_memory_store() {
         let memory = InMemoryRecordStore::new();
         let (mut draws, mut mint) = (Draws(seed), Mint::new());
         let mut records = fixture(&mut draws, &mut mint);
+        let compartments: BTreeSet<CompartmentId> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Event(event) => Some(event.compartment),
+                _ => None,
+            })
+            .collect();
+        let rule = "the fixture's events stand in two compartments";
+        assert_eq!(compartments.len(), 2, "{rule}");
         let cursors = mint.cursors();
         let misses = [
             IndexEntry::ClaimableFrom(at(7)),
