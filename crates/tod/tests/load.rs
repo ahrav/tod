@@ -1644,7 +1644,7 @@ mod ld_5_concurrent_ends_300_runs {
             let serve = || {
                 let wait = done_behind_the_start_line();
                 let host = support::host(&clock, wait, support::no_stops());
-                tod::serve::entry(support::line(), case.root(), host, support::tls())
+                support::entry(support::line(), case.root(), host)
             };
             assert_eq!(serve(), 0, "the service sets the root up and steps");
             if !ids.is_empty() {
@@ -1656,6 +1656,7 @@ mod ld_5_concurrent_ends_300_runs {
             assert_eq!(before.0, before.1, "{ids:?}: the spool is drained");
             let opened = load::set_up(case.root(), &clock.host()).expect("the root opens");
             case.stores(case.root(), &*opened.records);
+            case.keep(case.layout().client(), true);
             let (figures, calls) = watched(&opened, false);
             drop(opened);
             assert_eq!(figures, Err(Word::Workload), "{ids:?}");
@@ -1786,13 +1787,14 @@ mod ld_5_concurrent_ends_300_runs {
         let serve = || {
             let wait = done_behind_the_start_line();
             let host = support::host(&clock, wait, support::no_stops());
-            tod::serve::entry(support::line(), donor.root(), host, support::tls())
+            support::entry(support::line(), donor.root(), host)
         };
         assert_eq!(serve(), 0, "the service sets the donor's root up");
         support::append(&donor.layout(), &["a"]);
         assert_eq!(serve(), 0, "the service handles one arrival");
         let records = support::open_records(&donor.layout(), &clock);
         donor.stores(donor.root(), &records);
+        donor.keep(donor.layout().client(), true);
         let (events, tasks) = (
             support::rows(&records, RecordKind::Event),
             support::rows(&records, RecordKind::Task),

@@ -16,7 +16,7 @@ use tod::serve::setup::Opened;
 #[cfg(feature = "listener-https")]
 use tod::serve::wire::{self, Wired};
 #[cfg(feature = "listener-https")]
-use tod::serve::{Stops, Tls, stop::Stop};
+use tod::serve::{Stops, stop::Stop};
 #[cfg(not(feature = "listener-https"))]
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::records::Timestamp;
@@ -26,6 +26,12 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use rustls::pki_types::CertificateDer;
 
 use super::{Case, LINE};
+
+#[cfg(feature = "listener-https")]
+#[path = "stand_in.rs"]
+mod stand_in;
+#[cfg(feature = "listener-https")]
+pub use stand_in::*;
 
 #[derive(Clone)]
 pub struct StoreClock(Arc<AtomicU64>);
@@ -49,27 +55,15 @@ impl StoreClock {
     }
 }
 
-/// `keys()` generates the listener credentials in memory. `chain_pem` holds the leaf and the intermediate that
-/// signs it, and `authority` is the root that signs the intermediate.
+/// `keys()` generates the listener credentials and the front's certificate in memory. `chain_pem` holds the leaf
+/// and the intermediate that signs it, and `authority` is the root that signs the intermediate. `front_pem` holds
+/// the front's self-signed certificate, and `front_key_pem` holds its private key.
 pub struct Keys {
     pub key_pem: String,
     pub chain_pem: String,
     pub authority: CertificateDer<'static>,
-}
-
-impl Keys {
-    #[cfg(feature = "listener-https")]
-    pub fn tls(&self) -> Tls {
-        Tls {
-            key_pem: self.key_pem.clone(),
-            chain_pem: self.chain_pem.clone(),
-        }
-    }
-
-    /// `text` terminates `key_pem` and `chain_pem` with blank lines for `read_tls`.
-    pub fn text(&self) -> String {
-        format!("{}\n{}\n", self.key_pem, self.chain_pem)
-    }
+    pub front_key_pem: String,
+    pub front_pem: String,
 }
 
 pub fn keys() -> Keys {
@@ -92,16 +86,26 @@ pub fn keys() -> Keys {
     let leaf = leaf
         .signed_by(&leaf_key, &Issuer::new(middle, middle_key))
         .expect("the leaf");
+    let (front_pem, front_key_pem) = front("case front");
     Keys {
         key_pem: leaf_key.serialize_pem(),
         chain_pem: leaf.pem() + &middle_cert.pem(),
         authority: root_cert.der().clone(),
+        front_key_pem,
+        front_pem,
     }
 }
 
-#[cfg(feature = "listener-https")]
-pub fn tls() -> Tls {
-    keys().tls()
+/// `front` returns a self-signed certificate with common name `name`, followed by its private key, both
+/// in PEM text.
+pub fn front(name: &str) -> (String, String) {
+    let key = KeyPair::generate().expect("a key");
+    let mut params = CertificateParams::new(Vec::new()).expect("parameters");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, name);
+    let certificate = params.self_signed(&key).expect("the front's certificate");
+    (certificate.pem(), key.serialize_pem())
 }
 
 pub fn fns() -> HostFns {
@@ -120,8 +124,10 @@ pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
 #[cfg(feature = "listener-https")]
 pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
     let args = tod::serve::args::parse(LINE.map(Into::into)).expect("the deployment's line");
+    let stand_in = StandIn::serving(&keys());
     let stops: Stops = Arc::new(|_: Stop<'_>| {});
-    let wired = wire::wire(&args, root, &clock.host(), &stops, tls(), fns());
+    let reads = reads(&stand_in);
+    let wired = wire::wire(&args, root, &clock.host(), &stops, reads, fns());
     wired.expect("the root wires")
 }
 

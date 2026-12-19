@@ -1,17 +1,19 @@
-use std::io::{self, Read, Write};
+use std::any::Any;
+use std::io::{self, BufRead, Read, Write};
+use std::mem;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{NoServerSessionStorage, ParsedCertificate};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::{NoServerSessionStorage, ParsedCertificate, WebPkiClientVerifier};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
-use crate::gate::{Admission, Connection, Gate, Refusals, refusal};
+use crate::gate::{Admission, Gate, Refusals, refusal};
 use crate::http::{self, HeadError};
 
 /// The count of worker threads that accept on the listening socket.
@@ -30,6 +32,9 @@ pub const ANSWER: Duration = Duration::from_secs(40);
 /// returns after `PAUSE` and `work` reads the stop flag. After an `accept` that fails for another cause, `work`
 /// sleeps `PAUSE` before its next `accept`, which limits retries while the descriptor table is full.
 pub const PAUSE: Duration = Duration::from_millis(100);
+
+/// The greatest length in bytes of the chain's PEM text.
+pub const CHAIN_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Code {
@@ -88,6 +93,7 @@ impl Transport for TcpStream {
 pub enum ListenerError {
     Key,
     Chain,
+    Anchor,
     Address,
     Bind(io::ErrorKind),
     Spawn(io::ErrorKind),
@@ -128,6 +134,28 @@ impl Listener {
     /// `new` panics when the process installs no default TLS provider and the TLS library's features enable
     /// more than one provider.
     pub fn new(key: &str, chain: &str, gate: Gate) -> Result<Self, ListenerError> {
+        Self::new_on(key, chain, gate, &SystemTime::now)
+    }
+
+    /// A wired gate uses one `clock` reading to find a possible client leaf among its pins.
+    ///
+    /// # Errors
+    ///
+    /// `new_on` returns the errors of [`Listener::new`], and [`ListenerError::Anchor`] when a wired gate's
+    /// reading of `clock` precedes the Unix epoch.
+    ///
+    /// # Panics
+    ///
+    /// The TLS provider requirements are the same as for [`Listener::new`].
+    pub fn new_on(
+        key: &str,
+        chain: &str,
+        gate: Gate,
+        clock: &dyn Fn() -> SystemTime,
+    ) -> Result<Self, ListenerError> {
+        if chain.len() > CHAIN_BYTES || crate::gate::nested(chain) {
+            return Err(ListenerError::Chain);
+        }
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>();
         let chain = chain.ok().filter(|chain| !chain.is_empty());
         let chain = chain.ok_or(ListenerError::Chain)?;
@@ -141,7 +169,24 @@ impl Listener {
             reason = "the process-default provider is `ring`, the one provider that the crate's features enable"
         )]
         let builder = ServerConfig::builder();
-        let single = builder.with_no_client_auth().with_single_cert(chain, key);
+        let builder = if gate.wired() {
+            #[expect(
+                deprecated,
+                reason = "the process-default provider is `ring`, the one provider that the crate's features enable"
+            )]
+            let verifier = WebPkiClientVerifier::builder(gate.roots());
+            let verifier = verifier.allow_unauthenticated().build();
+            let verifier = verifier.map_err(|_| ListenerError::Anchor)?;
+            let now = clock().duration_since(UNIX_EPOCH);
+            let now = UnixTime::since_unix_epoch(now.map_err(|_| ListenerError::Anchor)?);
+            if !gate.presentable(|pinned| verifier.verify_client_cert(pinned, &[], now)) {
+                return Err(ListenerError::Anchor);
+            }
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let single = builder.with_single_cert(chain, key);
         let mut tls = single.map_err(|_| ListenerError::Key)?;
         tls.session_storage = Arc::new(NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
@@ -203,7 +248,7 @@ impl Listener {
         if let Err(error) = handshake(&mut stream) {
             return Outcome::Closed(closed(&error, Closed::Handshake));
         }
-        let connection = Connection::Direct;
+        let connection = self.gate.connection(stream.conn.peer_certificates());
         let head = match http::read_head(&mut stream) {
             Ok(read) => read,
             Err(HeadError::Stream(kind)) if late(kind) => return Outcome::Closed(Closed::Deadline),
@@ -286,6 +331,7 @@ impl Bound {
         let mut serving = Serving {
             shared,
             workers: Vec::with_capacity(WORKERS),
+            owner: std::marker::PhantomData,
         };
         let mut stop = serving.shared.stop();
         for _ in 0..WORKERS {
@@ -304,17 +350,32 @@ impl Bound {
 /// `accept` ends at the socket's receive timeout of `PAUSE`. A worker inside `Listener::connection` returns
 /// when that call returns, under the connection's own deadlines. The listening socket closes when the last
 /// worker has returned and the `Serving` is dropped.
+///
+/// Only the thread that creates a `Serving` can drop it to stop its workers.
+///
+/// ```compile_fail
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Serving>();
+/// ```
+///
+/// ```
+/// fn sent<T: Send>() {}
+/// sent::<tod_listener_https::Bound>();
+/// ```
 #[must_use = "dropping the `Serving` stops its workers"]
 pub struct Serving {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    owner: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl Drop for Serving {
     fn drop(&mut self) {
         *self.shared.stop() = true;
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            if let Err(payload) = worker.join() {
+                discard(payload);
+            }
         }
     }
 }
@@ -349,7 +410,17 @@ fn work(shared: &Shared) {
         };
         let (listener, now) = (&shared.bound.listener, &*shared.clock);
         let serve = || listener.connection(stream, now(), now, &shared.handler);
-        let _ = panic::catch_unwind(AssertUnwindSafe(serve));
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(serve)) {
+            discard(payload);
+        }
+    }
+}
+
+fn discard(payload: Box<dyn Any + Send>) {
+    if payload.is::<String>() || payload.is::<&'static str>() {
+        drop(payload);
+    } else {
+        mem::forget(payload);
     }
 }
 
@@ -426,19 +497,48 @@ fn drain<T: Transport>(stream: &mut Stream<'_, T>) -> io::Result<()> {
     stream.sock.flush()
 }
 
-struct Body<R> {
-    take: io::Take<R>,
+/// `Body::read` returns `TimedOut` if the deadline has arrived when a nonempty buffer requests remaining body
+/// bytes or when the underlying read returns bytes.
+struct Body<'s, 'a, T: Transport> {
+    take: io::Take<&'s mut Stream<'a, T>>,
     late: bool,
 }
 
-impl<R: Read> Read for Body<R> {
+impl<T: Transport> Read for Body<'_, '_, T> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.take.read(buf);
-        let read = read.inspect_err(|error| self.late |= late(error.kind()))?;
-        if read == 0 && !buf.is_empty() && self.take.limit() > 0 {
+        let wanted = !buf.is_empty() && self.take.limit() > 0;
+        if !wanted {
+            return Ok(0);
+        }
+        let (now, deadline) = {
+            let timed = &self.take.get_ref().sock;
+            (timed.now, timed.deadline)
+        };
+        if now() >= deadline {
+            self.late = true;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let filled = self.take.fill_buf();
+        let passed = now() >= deadline;
+        let held = match filled {
+            Err(error) if late(error.kind()) => {
+                self.late = true;
+                return Err(error);
+            }
+            Ok(_) | Err(_) if passed => {
+                self.late = true;
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(error) => return Err(error),
+            Ok(held) => held,
+        };
+        if held.is_empty() {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        Ok(read)
+        let taken = held.len().min(buf.len());
+        buf[..taken].copy_from_slice(&held[..taken]);
+        self.take.consume(taken);
+        Ok(taken)
     }
 }
 

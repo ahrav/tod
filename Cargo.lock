@@ -615,6 +615,7 @@ dependencies = [
  "tod-intake-spool",
  "tod-kernel",
  "tod-listener-https",
+ "tod-reference-reader",
  "tod-runner-child",
  "tod-sim",
  "tod-store-sqlite",
@@ -677,6 +678,15 @@ dependencies = [
  "httparse",
  "rcgen",
  "rustls",
+]
+
+[[package]]
+name = "tod-reference-reader"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "zeroize",
 ]
 
 [[package]]
