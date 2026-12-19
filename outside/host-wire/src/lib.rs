@@ -10,7 +10,7 @@ use model_wire::wire::{Outcome, Provider, Rule, WireRequest};
 use tod::serve::Stops;
 use tod::serve::args;
 use tod::serve::health::HealthFile;
-use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
+use tod::serve::run::{self, Board, Faults, GateCounts, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
 use tod_core::ports::compute::Compute;
 use tod_core::ports::intake::Arrival;
@@ -271,8 +271,10 @@ pub fn service_loop(site: &Arc<Site>, made: &Made) -> Drive {
         }
     });
     let started = Instant::now();
-    let faults = Faults::of(&disk.opened);
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let faults = Faults::of(&disk.opened, &disk.opened.spool);
+    let spool = Arc::clone(&disk.opened.spool);
+    let board = Board::new(&stepper, &health, spool, Box::new(GateCounts::default));
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     let passes = passes
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

@@ -132,6 +132,7 @@ impl Case {
         Host {
             store_clock: clock(&self.millis),
             wait,
+            wake: Arc::new(|| {}),
             stops,
             fns: HostFns::system(),
             read_deadline: READ_DEADLINE,

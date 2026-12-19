@@ -241,7 +241,7 @@ impl Site {
     pub fn faults(&self) -> bool {
         match &self.stores {
             Stores::Memory(_) => false,
-            Stores::Disk(disk) => Faults::of(&disk.opened).any(),
+            Stores::Disk(disk) => Faults::of(&disk.opened, &disk.opened.spool).any(),
         }
     }
 

@@ -632,6 +632,8 @@ dependencies = [
 name = "tod"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tod-blob-fs",
  "tod-core",
  "tod-destination-file",
