@@ -107,7 +107,8 @@ refused cell. The case of a cell of another storage class at layout 2 pins it, w
 
 ## What a caller sees
 
-A store of layout 2 takes the step at its next `open` or `from_connection`. Once the step commits, a binary whose
+A store of layout 2 takes the step at its next `open` or `from_connection`, unless the step's log budget passes the
+frame guard, where that call answers `OpenError::LogBudget` and the store stays at layout 2. Once the step commits, a binary whose
 steps end at layout 2 refuses a fresh open of the store with `OpenError::NewerLayout { found: 3, known: 2 }`:
 putting the earlier binary back does not undo the step. A service that goes back to an earlier binary restores
 the spool, the record store and the blob store as one unit
@@ -132,7 +133,6 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 | `36-one-table-for-all-kinds-with-index-columns.md`, lines 4 to 5 and 9 to 10 | "keyed by `(kind, key)`, `STRICT` and `WITHOUT ROWID`" and "One table keeps a transaction over records of several kinds one engine transaction over one b-tree" | The table is a rowid table with the primary key `(kind, key)` in its own index, `sqlite_autoindex_record_1`; a transaction over records of several kinds stays one engine transaction over that table and its indexes. |
 | `293-the-first-use-step-writes-the-log-again-before-it-copies-a-f.md`, lines 349 to 352 | "a cleanly closed store whose log holds one more commit, 4,152 bytes" and "the log's sync at 4,152 bytes" | At layout 3 that fixture's log holds 8,272 bytes, the header and two frames, since one put writes a page of the table and a page of `sqlite_autoindex_record_1`; the figure is this fixture's reading, and the sync's order stands as the entry states it. |
 | `363-the-record-store-port-lists-a-source-s-pending-events.md`, lines 98 and 99 | "The in-memory adapter, the SQLite adapter and the simulator's wrapper answer by the default body" | The SQLite adapter answers `pending_of` by a body of its own, the statement pair of this entry; the port's default body stays as it is, and the in-memory adapter and the simulator's wrapper answer by it. |
-| `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md`, lines 189 to 191 | "No writer of this store makes a log of that length." | The third step writes a log of about the store's length in one transaction, so on a store above about 133 GiB of 4,096-byte pages it makes a log of that length; the section "What the step costs on a store that stands" states what `open` and `from_connection` then answer. |
 
 ## What the step costs on a store that stands
 
@@ -149,17 +149,25 @@ binary's step will meet stores that stand, and this step is the first that chang
   store's length, and the file doubles and stays doubled. A start that ends inside the step leaves layout 2; where
   the engine's cache spilled frames ahead of the end, the log holds them, up to about the store's length, and a
   killed step on a store that fits the cache can leave the log empty. An `open` that finds a log that holds bytes
-  runs the step again and then, before it returns the handle, writes the log's committed frames again under the
+  on a store of layout 2 empties it first with one truncating checkpoint, runs the step again and then,
+  before it returns the handle, writes the log's committed frames again under the
   write lock, syncs the log and empties it with one truncating checkpoint: that `open` pays the copy of the log
   into the file, which the outside measurement read at 7.99 s for 1,075 MB, and it can fail busy at "empty the
   store's log" with the step already committed. The write and sync ahead of that checkpoint are unmeasured.
-- The log the step writes is about the store's length, and `open` and `from_connection` refuse a log that holds
-  more than `MAX_FRAMES` frames counted at 536 bytes, about 143.9 GB. At 4,096-byte pages the step's log passes
-  that guard on a store above about 133 GiB. There, an `open` that found the log empty returns with the step's
-  frames in the log, and until that handle's commits checkpoint them every other `open` and `from_connection`
-  is refused at "check the log's length"; a start killed inside the step after the engine spilled that much, or
-  killed behind the step's commit and ahead of a checkpoint, leaves a log that every later `open` refuses until
-  the engine's own tools checkpoint it. Below that size the next `open` runs the step again as stated above.
+- The log's budget. `open` and `from_connection` refuse a log that holds more than `MAX_FRAMES` frames counted at
+  536 bytes behind its 32-byte header, about 143.9 GB. Ahead of the third step's copy, under the write lock,
+  `migrate` budgets the step's log as the log's bytes at that moment, a 32-byte header and two frames of the
+  store's page size and their 24-byte headers for each page of the store and one more, and where the budget passes
+  the bytes the guard admits it refuses the step with `OpenError::LogBudget`, which names the step, the budget
+  and the guard's bytes; the store stays at layout 2 with every byte of its file as it was, and a second `open`
+  is refused the same way. Below the budget the step runs as stated above, and the log it leaves passes the guard
+  at the next `open`; the log that a killed step left counts at nothing there, since that `open` checks the budget
+  without the log, empties the log, and checks the budget again under the write lock ahead of the step. The factor rests on one run on one host: a store of layout 2 of 2,000 subjects, 73 pages of
+  4,096 bytes, whose step left a log of 84 frames, 1.15 frames a page, where the budget counts 147. At 4,096-byte
+  pages the refusal begins at a store of about 66.6 GiB; at that run's 1.15 frames a page the step's log would
+  pass the guard only from about 115 GiB, so the budget can refuse a store up to about 1.7 times smaller than one
+  that would have passed, and other record mixes can read another ratio. A store too large to move in one step
+  waits for a later step that moves it in parts.
 - The step's index builds sort through the engine's temporary files once an index's entries pass the sorter's
   share of the cache, about 2 MB at the default cache size. On Unix the engine takes the first usable directory
   of the configured temporary directory, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the working

@@ -1678,8 +1678,180 @@ mod adapter {
         }
     }
 
-    type Plant<'a> = &'a dyn Fn(&Path);
+    fn layout_2_subjects(name: &str, count: u128) -> std::path::PathBuf {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+        use rusqlite::TransactionBehavior;
+        use tod_core::records::encode;
+
+        use crate::{OpenError, layout, transaction};
+
+        let dir = fresh(name);
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("make the store directory");
+        let file = dir.join(FILE_NAME);
+        let connection = Connection::open(&file).expect("create the store file");
+        super::record_file(
+            &dir,
+            std::fs::canonicalize(&file).expect("resolve the store file"),
+            std::fs::symlink_metadata(&file).expect("stat the store file"),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL")
+            .expect("switch to the log");
+        let second = transaction(
+            &connection,
+            TransactionBehavior::Immediate,
+            "layout 2",
+            |guard| {
+                layout::apply(guard, &layout::STEPS[..2], 0)
+                    .map_err(OpenError::engine("layout 2"))?;
+                for draw in 1..=count {
+                    let held = subject(draw);
+                    let row = (held.key().kind().code(), held.key().to_bytes());
+                    let body = encode(&held).expect("the subject encodes");
+                    guard
+                        .execute(
+                            "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, ?3)",
+                            rusqlite::params![row.0, row.1, body],
+                        )
+                        .map_err(OpenError::engine("a row of layout 2"))?;
+                }
+                Ok(())
+            },
+        );
+        second.expect("write layout 2");
+        connection
+            .close()
+            .map_err(|(_, error)| error)
+            .expect("close");
+        dir
+    }
+
+    fn step_budget(dir: &Path) -> u64 {
+        let reader = connect(dir);
+        let read = |pragma: &str| -> u64 {
+            let found: i64 = reader
+                .query_row(pragma, [], |row| row.get(0))
+                .expect("read the store's pages");
+            found.cast_unsigned()
+        };
+        let (pages, size) = (read("PRAGMA page_count"), read("PRAGMA page_size"));
+        32 + (2 * pages + 1) * (size + 24)
+    }
+
+    fn log_bytes(dir: &Path) -> u64 {
+        let log = dir.join(format!("{FILE_NAME}-wal"));
+        std::fs::metadata(log).map_or(0, |found| found.len())
+    }
+
+    #[test]
+    fn the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens() {
+        let dir = layout_2_subjects("budget-fits", 2_000);
+        let budget = step_budget(&dir);
+        let frames = (budget - 32).div_ceil(536);
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let store = SqliteStore::open(&dir, clock()).expect("the step's budget fits");
+        let log = log_bytes(&dir);
+        eprintln!("the step's budget {budget} bytes; the log it left {log} bytes");
+        assert!(
+            log > 32 && log <= 32 + 536 * frames,
+            "the step's log stands under the guard: {log}"
+        );
+        let again = SqliteStore::open(&dir, clock()).expect("the next open takes the log");
+        assert_eq!(log_bytes(&dir), 0, "the next open emptied the log");
+        let layout = super::state(&connect(&dir));
+        assert_eq!(
+            (layout.1, (layout.2).1),
+            (3, 3),
+            "the store stands at layout 3"
+        );
+        assert!(again.get(&subject(2_000).key()).expect("get").is_some());
+        drop((store, again));
+        remove(&dir);
+    }
+
+    #[test]
+    fn the_third_step_is_refused_where_its_log_budget_passes_the_frame_guard() {
+        use crate::OpenError;
+
+        let dir = layout_2_subjects("budget-passes", 2_000);
+        let budget = step_budget(&dir);
+        let frames = (budget - 32).div_ceil(536) - 1;
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let file = dir.join(FILE_NAME);
+        let bytes = std::fs::read(&file).expect("read the store file");
+        let refused = OpenError::LogBudget {
+            step: "budget the third step's log",
+            budget,
+            admitted: 32 + 536 * frames,
+        };
+        for open in ["the first open", "a second open"] {
+            let answer = SqliteStore::open(&dir, clock()).map(drop);
+            assert_eq!(answer, Err(refused.clone()), "{open}");
+            let read = std::fs::read(&file).expect("read the store file");
+            assert!(read == bytes, "{open}: the store file keeps its bytes");
+            let layout = super::state(&connect(&dir));
+            assert_eq!((layout.1, (layout.2).1), (2, 2), "{open}: layout 2");
+        }
+        remove(&dir);
+    }
+
+    #[test]
+    fn a_start_killed_inside_the_third_step_under_its_budget_leaves_a_log_the_next_open_takes() {
+        const CASE: &str = "tests::adapter::\
+            a_start_killed_inside_the_third_step_under_its_budget_leaves_a_log_the_next_open_takes";
+        const KILLED: &str = "TOD_STORE_STEP_KILLED";
+        const FRAMES: &str = "TOD_STORE_STEP_FRAMES";
+        const EXIT: i32 = 71;
+        if let Some(dir) = std::env::var_os(KILLED) {
+            let frames = std::env::var(FRAMES).expect("the parent names the bound");
+            let frames = frames.parse().expect("a count of frames");
+            crate::FRAMES.with(|bound| bound.set(frames));
+            let file = Path::new(&dir).join(FILE_NAME);
+            let mut connection = Connection::open(file).expect("open the store file");
+            connection
+                .execute_batch("PRAGMA cache_size = 10")
+                .expect("a small cache");
+            connection
+                .commit_hook(Some(|| std::process::exit(EXIT)))
+                .expect("set the commit hook");
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            panic!("the step's commit ran: {answer:?}");
+        }
+        let dir = layout_2_subjects("budget-killed", 2_000);
+        let frames = (step_budget(&dir) - 32).div_ceil(536);
+        let child =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", CASE, "--test-threads", "1", "--nocapture"])
+                .env(KILLED, &dir)
+                .env(FRAMES, frames.to_string())
+                .output()
+                .expect("run the start that ends inside the step");
+        assert_eq!(
+            child.status.code(),
+            Some(EXIT),
+            "the start ended at the step's commit: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let log = log_bytes(&dir);
+        assert!(
+            log > 32 + 10 * 4_120,
+            "the ended step left frames in the log: {log}"
+        );
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let store = SqliteStore::open(&dir, clock()).expect("the next open takes the log");
+        let layout = super::state(&connect(&dir));
+        assert_eq!((layout.1, (layout.2).1), (3, 3), "the step ran again");
+        assert!(store.get(&subject(2_000).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
+    type Plant<'a> = &'a dyn Fn(&Path);
     fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
         store
             .fault()

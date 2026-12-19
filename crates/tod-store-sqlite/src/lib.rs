@@ -84,6 +84,12 @@ const LOG_MODE: &str = "set the log's mode";
 /// The first region fits 4,062 frames beside the 136-byte index header; each later region fits 4,096.
 /// `MAX_FRAMES` in `crates/tod-intake-spool/src/lib.rs` uses the same bound.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
+const BUDGET: &str = "budget the third step's log";
+const PEAK: &str = "SELECT (2 * page_count + 1) * (page_size + 24) \
+    FROM pragma_page_count(), pragma_page_size()";
+thread_local! {
+    pub(crate) static FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FRAMES) };
+}
 const PENDING_STEPS: &str = "run the pending layout steps";
 const POPULATED: &str = "SELECT EXISTS (SELECT 1 FROM main.record)";
 const POPULATED_STEP: &str = "check for stored records";
@@ -696,6 +702,11 @@ fn validate(
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
     if !up_to_date(current, steps, meta) {
+        let third = steps[current..].contains(&layout::STEPS[2]);
+        if filled && third && meta.layout >= layout::LEAST_POPULATED {
+            room(connection, 0)?;
+            empty_log(connection, main, sync)?;
+        }
         (meta, schema) = migrate(connection, steps, main)?;
     }
     if filled {
@@ -802,6 +813,9 @@ fn migrate(
                         found: meta.layout,
                         least: layout::LEAST_POPULATED,
                     });
+                }
+                if steps[current..].contains(&layout::STEPS[2]) {
+                    room(guard, log_len(main).map_err(OpenError::io(BUDGET))?)?;
                 }
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
@@ -1252,8 +1266,22 @@ fn run_user() -> std::io::Result<u32> {
 /// after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its 24-byte
 /// header, so the count is never below the engine's.
 fn bounded(log: &fs::Metadata) -> Result<(), OpenError> {
-    if log.len().saturating_sub(32) / 536 > MAX_FRAMES {
+    if log.len().saturating_sub(32) / 536 > FRAMES.with(std::cell::Cell::get) {
         return Err(OpenError::setting(LOG_LENGTH));
+    }
+    Ok(())
+}
+
+fn room(connection: &Connection, log: u64) -> Result<(), OpenError> {
+    let peak: i64 = scalar(connection, PEAK, BUDGET)?;
+    let budget = log + 32 + peak.cast_unsigned();
+    let admitted = FRAMES.with(std::cell::Cell::get) * 536 + 32;
+    if budget > admitted {
+        return Err(OpenError::LogBudget {
+            step: BUDGET,
+            budget,
+            admitted,
+        });
     }
     Ok(())
 }

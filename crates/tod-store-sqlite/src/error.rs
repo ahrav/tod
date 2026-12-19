@@ -100,6 +100,15 @@ pub enum OpenError {
     },
     /// `from_connection` received a connection inside a transaction or with an active statement.
     InTransaction,
+    /// A pending step's log budget exceeds the bytes the frame guard admits.
+    LogBudget {
+        /// `step` names the pending step whose log budget exceeds the guard's limit.
+        step: &'static str,
+        /// The step's log budget in bytes.
+        budget: u64,
+        /// The bytes of log the frame guard admits.
+        admitted: u64,
+    },
     /// Any other engine or filesystem error, at a named step.
     Failed {
         /// The name of the step that failed.
@@ -178,6 +187,10 @@ impl fmt::Display for OpenError {
                 "the store file's layout {found} is below layout {least} and the store holds records"
             ),
             Self::InTransaction => f.write_str("the connection has a transaction or an active statement"),
+            Self::LogBudget { step, budget, admitted } => write!(
+                f,
+                "{step}: the step's log could reach {budget} bytes, above the {admitted} bytes the frame guard admits"
+            ),
             Self::Failed { step, class, code } => f.write_str(&failed(step, *class, *code)),
         }
     }
