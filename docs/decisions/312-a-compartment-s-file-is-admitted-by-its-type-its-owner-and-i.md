@@ -164,9 +164,11 @@ refusal ahead of the open opens nothing and replaces the entry inside the open.
 
 The acceptance case `acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused` plants a file
 of another owner by binding `/etc/passwd`, a regular file of the host's root with group and other read bits,
-over a compartment's file and over an empty log, in a child run of the test binary under
+over a compartment's file and over an empty log, and then `/proc/version`, a file of the host's root with the
+same bits that counts 0 bytes, over the same two names, in a child run of the test binary under
 `unshare --user --map-root-user --mount`. Where the host gives the process no user namespace with a mount, or
-`/etc/passwd` is no file of another owner than the case's directory (as for a run as the host's root), the case
+`/etc/passwd` or `/proc/version` is no such file of another owner than the case's directory (as for a run as
+the host's root), the case
 fails with `TOD_P1_WAIVED_ARMS does not list the key other-owner: <arm>` unless `TOD_P1_WAIVED_ARMS` lists
 `other-owner`; with the key it writes `passed over: <arm>` to standard error, runs its controls and passes. The
 record store's ticket of the same checks landed first, and its entry
@@ -242,9 +244,9 @@ Each runs while no handle is open on the root.
     comes back when a deployment names two processes, or two handles, that build in one root, or when a run
     shows a compartment's file admitted beside a second name.
 11. A file of the host's root with no group or other bit, such as `/proc/kmsg` at mode 0400, binds in a user
-    namespace as a file of another owner with the source's mode; the cases bind `/etc/passwd`, whose group and
-    other bits show the owner's refusal ahead of `ModeBits`, and no case binds a file of another owner that the
-    process cannot read.
+    namespace as a file of another owner with the source's mode; the case binds `/etc/passwd` and
+    `/proc/version`, whose group and other bits show the owner's refusal ahead of `ModeBits`, and no case binds
+    a file of another owner that the process cannot read.
 12. The lazy open counts a log's length at the engine's smallest frame, a page of 512 bytes and its header of
     24 bytes, so its count is never below the engine's. A sound log of pages larger than 512 bytes is refused
     from the same length on, although the engine counts fewer frames in it. A log's length up to 535 bytes past
@@ -257,6 +259,7 @@ Each runs while no handle is open on the root.
     the file's metadata once more. An installed compartment and a file of one name make none of these reads, and
     a repair of the root is met at the next call. A memo of the refused file by its device, inode, count of
     names and change time comes back when a run shows that listing in a call's cost.
-14. No case makes the root's listing fail, makes a private name's metadata read fail, or removes a private name
-    between the listing and its metadata read; those three answers of the sweep's listing rest on a read of the
-    code. A case of them needs a seam on the listing or on the metadata read beside the handle's two seams.
+14. The case `a_root_that_cannot_be_listed_fails_the_count_and_a_file_of_one_name_lists_nothing` fails the
+    root's listing by a root at mode 0300 and reads the answer at `read the root`. A private name's metadata
+    read that fails, and a private name removed between the listing and its metadata read, rest on a read of
+    the code: a case of those two answers needs a seam on the metadata read beside the handle's two seams.

@@ -4184,6 +4184,7 @@ mod acceptance {
             const PARENT_MOUNTS: &str = "TOD_BLOB_FS_OTHER_OWNER_PARENT_MOUNTS";
             const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
             const OTHER: &str = "/etc/passwd";
+            const EMPTY: &str = "/proc/version";
             const PAYLOAD: &[u8] = b"the payload of a compartment of this process's user";
             const OWNER: &str = "refuse a file of another owner";
 
@@ -4236,12 +4237,12 @@ mod acceptance {
                 found.is_file() && found.uid() != own && found.mode() & 0o077 != 0
             }
 
-            fn bind(target: &Path) {
+            fn bind(source: &str, target: &Path) {
                 let bound = ran(
                     "mount",
-                    &["--bind".as_ref(), OTHER.as_ref(), target.as_ref()],
+                    &["--bind".as_ref(), source.as_ref(), target.as_ref()],
                 );
-                assert!(bound, "bind {OTHER} over {}", target.display());
+                assert!(bound, "bind {source} over {}", target.display());
             }
 
             fn unmount(target: &Path) {
@@ -4278,7 +4279,7 @@ mod acceptance {
                 let store = FsBlobStore::open(root).expect("open the store in the namespace");
                 let own = fs::symlink_metadata(root).expect("read the root").uid();
                 let main = file_of(root, file);
-                bind(&main);
+                bind(OTHER, &main);
                 let found = fs::symlink_metadata(&main).expect("read the bound file");
                 assert!(
                     foreign(&found, own),
@@ -4307,7 +4308,7 @@ mod acceptance {
                     .mode(0o600)
                     .open(&log)
                     .expect("make an empty log");
-                bind(&log);
+                bind(OTHER, &log);
                 let found = fs::symlink_metadata(&log).expect("read the bound log");
                 assert!(
                     foreign(&found, own),
@@ -4319,6 +4320,61 @@ mod acceptance {
                 assert!(
                     listing(root) == bound,
                     "the root as found behind the log's refusals"
+                );
+                unmount(&log);
+                reads(&store, logged);
+                drop(store);
+                let store = FsBlobStore::open(root).expect("open a second handle in the namespace");
+                bind(EMPTY, &main);
+                let found = fs::symlink_metadata(&main).expect("read the bound empty file");
+                assert!(
+                    foreign(&found, own) && found.len() == 0,
+                    "an empty file of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(
+                    store.get(file, &ContentHash::of(PAYLOAD)),
+                    Err(refused()),
+                    "the owner answers ahead of the file's length"
+                );
+                let caller = Connection::open_with_flags(&main, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .expect("open the caller's connection on the empty file");
+                assert_eq!(
+                    store.adopt(file, caller),
+                    Err(OpenError::Unsupported { check: OWNER }),
+                    "on adopt the owner answers ahead of the length bound"
+                );
+                assert_eq!(store.fault(), None);
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the empty file's refusals"
+                );
+                unmount(&main);
+                reads(&store, file);
+                if fs::symlink_metadata(&log).is_err() {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&log)
+                        .expect("make an empty log again");
+                }
+                bind(EMPTY, &log);
+                let found = fs::symlink_metadata(&log).expect("read the bound empty log");
+                assert!(
+                    foreign(&found, own) && found.len() == 0,
+                    "an empty log of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(
+                    store.get(logged, &ContentHash::of(PAYLOAD)),
+                    Err(refused()),
+                    "an empty log of another owner"
+                );
+                assert_eq!(store.put(logged, b"refused"), Err(refused()));
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the empty log's refusals"
                 );
                 unmount(&log);
                 reads(&store, logged);
@@ -4352,7 +4408,11 @@ mod acceptance {
                 let own = fs::symlink_metadata(&*dir)
                     .expect("read the case's directory")
                     .uid();
-                let other = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
+                let other = [OTHER, EMPTY].into_iter().all(|path| {
+                    fs::symlink_metadata(path).is_ok_and(|found| {
+                        foreign(&found, own) && (path == OTHER || found.len() == 0)
+                    })
+                });
                 let probe = [
                     NAMESPACE.map(std::ffi::OsStr::new).as_slice(),
                     &["true".as_ref()],

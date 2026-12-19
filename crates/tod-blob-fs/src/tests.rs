@@ -10365,17 +10365,19 @@ mod admission {
         Outside,
         Linked(&'static str),
         Pointing(&'static str),
+        MaskedLog,
     }
 
     #[test]
     fn a_second_name_of_a_compartments_file_is_refused_and_every_name_stays() {
-        let rows: [&[Plant]; 6] = [
+        let rows: [&[Plant]; 7] = [
             &[Plant::Outside],
             &[Plant::Linked("alias.db")],
             &[Plant::Linked(".new-x.db")],
             &[Plant::Linked(".new-1-2.db-wal")],
             &[Plant::Linked(".new-1-2.db"), Plant::Linked("alias.db")],
             &[Plant::Pointing(".new-3-4.db"), Plant::Linked("alias.db")],
+            &[Plant::Linked("alias.db"), Plant::MaskedLog],
         ];
         for (row, plants) in rows.into_iter().enumerate() {
             let (dir, root, at, file) = fixture(&format!("a_second_name_is_refused_{row}"), 300);
@@ -10389,6 +10391,12 @@ mod admission {
                         let name = dir.made_file(root.join(name));
                         std::os::unix::fs::symlink(&file, &name).expect("link the private form");
                         name
+                    }
+                    Plant::MaskedLog => {
+                        let log = sidecar(&file, "-wal");
+                        owner_file(&log, b"");
+                        mode(&log, 0o400);
+                        log
                     }
                 })
                 .collect();
@@ -10781,9 +10789,10 @@ mod admission {
         for name in [".new-1-0.db", ".new-12345-67.db"] {
             assert!(private(OsStr::new(name)), "{name} has the form");
         }
-        let unformed: [&[u8]; 13] = [
+        let unformed: [&[u8]; 14] = [
             b".new-x-0.db",
             b".new-1-y.db",
+            b".new-\xd9\xa1-0.db",
             b".new-1-0.db-wal",
             b".new-1-0.db.old",
             b".new--0.db",
@@ -10847,6 +10856,23 @@ mod admission {
             frames,
             "the log keeps its frames"
         );
+        let index = sidecar(&file, "-shm");
+        let held = fs::symlink_metadata(&index).expect("read the index").len();
+        assert!(held > 0, "the index holds bytes");
+        mode(&index, 0o200);
+        let unreadable = listing(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Err(answer(OpenError::Failed {
+                step: "set the synchronous level",
+                class: ErrorClass::Other,
+                code: 14,
+            })),
+            "an index without its read bit reaches the engine, whose open fails"
+        );
+        assert_eq!(store.fault(), None);
+        assert!(listing(&root) == unreadable, "the files stay as found");
+        mode(&index, 0o600);
         reads(&store, at, LATER);
         reads(&store, at, PAYLOAD);
         drop(store);
@@ -11008,7 +11034,12 @@ mod admission {
             reads(&store, at, PAYLOAD);
             let (refusal, held, second) = plant(&dir, &log, &aside, row);
             let before = (listing(&root), listing(&dir));
-            assert_eq!(store.put(at, LATER), Err(answer(refusal)), "{row}");
+            assert_eq!(store.put(at, LATER), Err(answer(refusal.clone())), "{row}");
+            assert_eq!(
+                store.put(at, LATER),
+                Err(answer(refusal)),
+                "{row}: the next put judges the entry again"
+            );
             assert_eq!(store.fault(), None, "{row}: the refusal sets no fault");
             assert!(
                 (listing(&root), listing(&dir)) == before,
@@ -11019,6 +11050,17 @@ mod admission {
             unplant(&log, &aside, row, second);
             assert_eq!(store.put(at, LATER), Ok(ContentHash::of(LATER)), "{row}");
             reads(&store, at, LATER);
+            if row == "second name" {
+                let behind: &[u8] = b"a payload put behind the first use";
+                let second = linked_to(&dir, &log, dir.join("second"));
+                assert_eq!(
+                    store.put(at, behind),
+                    Ok(ContentHash::of(behind)),
+                    "a put behind the first use judges no entry at the log's name"
+                );
+                fs::remove_file(second).expect("remove the second name");
+                reads(&store, at, behind);
+            }
             drop(store);
         }
         dir.finish();
@@ -11147,6 +11189,18 @@ mod admission {
         );
         assert!(listing(&root) == journaled, "the files stay as found");
         fs::remove_file(&journal).expect("remove the journal");
+        let len = fs::symlink_metadata(&file).expect("read the file").len();
+        let mut short = open(&root);
+        short.bound = crate::file::Bound {
+            longest: len - 1,
+            most: crate::file::BOUND.most,
+        };
+        assert_eq!(
+            short.get(at, &ContentHash::of(PAYLOAD)),
+            Err(answer(OpenError::Length { found: len })),
+            "the file's length answers ahead of the log's length"
+        );
+        drop(short);
         assert_eq!(store.fault(), None);
         sparse.set_len(BOUND).expect("set the log to the bound");
         drop(sparse);
@@ -11240,6 +11294,125 @@ mod admission {
         assert!(gone(&leftover), "the lazy open sweeps the leftover");
         assert_eq!(links(&file), 1);
         drop(next);
+        dir.finish();
+    }
+
+    #[test]
+    fn adopt_counts_the_names_ahead_of_its_first_statement_on_the_callers_connection() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, Mutex};
+        let (dir, root, at, file) = fixture("adopt_counts_ahead_of_its_first_statement", 314);
+        let len = fs::symlink_metadata(&file).expect("read the file").len();
+        let watched = || {
+            let pragmas = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&pragmas);
+            let mut connection = open_file(&file).expect("open the caller's connection");
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if let AuthAction::Pragma { pragma_name, .. } = context.action {
+                        let mut seen = seen.lock().expect("lock the record");
+                        seen.push(pragma_name.to_ascii_lowercase());
+                    }
+                    Authorization::Allow
+                }))
+                .expect("install the authorizer");
+            (connection, pragmas)
+        };
+        let taken = |pragmas: &Mutex<Vec<String>>| {
+            std::mem::take(&mut *pragmas.lock().expect("lock the record"))
+        };
+        let mut short = open(&root);
+        short.bound = crate::file::Bound {
+            longest: len - 1,
+            most: crate::file::BOUND.most,
+        };
+        let (connection, pragmas) = watched();
+        assert_eq!(
+            short.adopt(at, connection),
+            Err(OpenError::Length { found: len })
+        );
+        let ahead = taken(&pragmas);
+        drop(short);
+        let alias = linked_to(&dir, &file, root.join("alias.db"));
+        let before = listing(&root);
+        let store = open(&root);
+        let (connection, pragmas) = watched();
+        assert_eq!(
+            store.adopt(at, connection),
+            Err(OpenError::Unsupported { check: LINKED_FILE })
+        );
+        assert_eq!(
+            taken(&pragmas),
+            ahead,
+            "the count of names answers where the length bound does, ahead of the first statement"
+        );
+        assert!(listing(&root) == before, "every name and byte as found");
+        fs::remove_file(&alias).expect("remove the second name");
+        let (connection, pragmas) = watched();
+        assert_eq!(store.adopt(at, connection), Ok(()));
+        let admitted = taken(&pragmas);
+        assert!(
+            admitted.starts_with(&ahead) && admitted[ahead.len()..].contains(&"mmap_size".into()),
+            "an admitted connection runs the admission's statements behind the count: {admitted:?}"
+        );
+        reads(&store, at, PAYLOAD);
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_root_that_cannot_be_listed_fails_the_count_and_a_file_of_one_name_lists_nothing() {
+        macro_rules! arm {
+            () => {
+                "tests::admission::a_root_that_cannot_be_listed_fails_the_count_and_a_file_of_one_name_lists_nothing: the count beside a root without its read bit: the process lists a directory without its read bit"
+            };
+        }
+        let (dir, root, at, file) = fixture("a_root_that_cannot_be_listed", 313);
+        let leftover = linked_to(&dir, &file, root.join(".new-5-0.db"));
+        let before = listing(&root);
+        let store = open(&root);
+        mode(&root, 0o300);
+        let lists_unreadable = fs::read_dir(&root).is_ok();
+        let answered = store.get(at, &ContentHash::of(PAYLOAD));
+        mode(&root, 0o700);
+        if lists_unreadable {
+            let waived = std::env::var("TOD_P1_WAIVED_ARMS")
+                .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "denied-open"));
+            assert!(
+                waived,
+                concat!(
+                    "TOD_P1_WAIVED_ARMS does not list the key denied-open: ",
+                    arm!()
+                )
+            );
+            eprintln!(concat!("passed over: ", arm!()));
+            reads(&store, at, PAYLOAD);
+            drop(store);
+            dir.finish();
+            return;
+        }
+        assert_eq!(
+            answered,
+            Err(answer(OpenError::Failed {
+                step: "read the root",
+                class: ErrorClass::Io,
+                code: 13,
+            })),
+            "a listing of the root that fails"
+        );
+        assert_eq!(store.fault(), None, "a failed listing sets no fault");
+        assert!(listing(&root) == before, "the leftover and every byte stay");
+        fs::remove_file(&leftover).expect("remove the leftover");
+        mode(&root, 0o300);
+        let answered = store.get(at, &ContentHash::of(PAYLOAD));
+        mode(&root, 0o700);
+        assert_eq!(
+            answered,
+            Ok(Some(PAYLOAD.to_vec())),
+            "a file of one name is admitted with no listing of the root"
+        );
+        assert_eq!(store.fault(), None);
+        drop(store);
         dir.finish();
     }
 }
