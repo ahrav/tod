@@ -65,6 +65,14 @@ mod conformance {
                 [1_000, 1_001, 1_002].map(Timestamp::from_millis),
                 "a ticking clock reads its start, then one millisecond more at each reading"
             );
+            clock.set(Timestamp::from_millis(1_002));
+            let after_set = clock.now();
+            clock.advance(5);
+            assert_eq!(
+                [after_set, clock.now()],
+                [1_003, 1_009].map(Timestamp::from_millis),
+                "a set to a returned reading repeats no millisecond, and an advance moves the next reading"
+            );
             conformance(&clock);
             clock.set(Timestamp::from_millis(u64::MAX - 1));
             assert_eq!(

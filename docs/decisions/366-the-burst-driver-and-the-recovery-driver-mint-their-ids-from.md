@@ -34,11 +34,24 @@ change, and a value typed `InMemoryClock` holds either form.
 
 ## What the three time measures read from now on
 
-`burst_intake`, `oldest_pending_age` and `recovery_throughput` read a store whose ids arrive in the order of time,
-as a served store's ids do, with the burst's delivery keys in no order. Before this change every id that the kernel
-minted in one driver's run held one millisecond, so those ids sorted by their random bits and the record table and
-each index took each new row at a random place among the keys of its kind. From this change's landing the measure
-gate reads a pull request's base and its head under these drivers.
+`burst_intake`, `oldest_pending_age` and `recovery_throughput` read a store whose ids rise in the order that the
+kernel mints them, each id one millisecond above the one before, from the one worker clock of a driver's run, with
+the burst's delivery keys in no order. A served store's ids follow the host's clock, which reads whole milliseconds
+and is nondecreasing within one start: the ids that one chunk mints inside one millisecond sort by their random
+bits, a chunk's ids can span several milliseconds, and a later start reads a clock of its own. These readings do
+not measure the difference between the two orders.
+
+Before this change every id that the kernel minted in one driver's run held one millisecond, so those ids sorted by
+their random bits. The record table, keyed by kind and key, took each new row at a random place among the keys of
+its kind. An index orders its entries by its own columns and then by the key, so a minted id placed an entry at a
+random place where the index's leading column holds a minted id, and otherwise only among the entries that share
+its leading columns. Four indexes lead with a column that the worker clock does not give: `record_delivery` with
+the delivery, whose key the burst draws in no order under either clock, and `record_pending_source`,
+`record_claimable_from` and `record_open_wait_deadline` with a source and a store time or with a store time, which
+the store's clock gives. Their entries follow those columns under either clock, and the minted id orders them only
+among equal leading columns, such as the pending events of one chunk in `record_pending_source`, which share one
+store time. From this change's landing the measure gate reads a pull request's base and its head under these
+drivers.
 
 ## The readings
 
@@ -52,7 +65,8 @@ head `f0777ddb`:
 | `recovery_throughput` | 396.011538 items/s | 395.122909 items/s | same (-0.2 percent) |
 
 The gate read the three other measures `same`, each at one value on both sides: `bytes_per_event` 3828.57216
-bytes, `hot_bytes` 382857216 bytes and `cost_per_accepted_report` 15.54 usd. No reading of the head against itself
+bytes, `hot_bytes` 382857216 bytes and `cost_per_accepted_report` the budget that `BUDGETS` in
+`crates/tod/src/lib.rs` holds, which this change leaves as it is. No reading of the head against itself
 was taken.
 
 No line of the kernel, of a store or of the spool changed, so the two `better` readings are a change of what is
@@ -73,8 +87,9 @@ the limit is 240,484 / 2942.408293 = 81.7 times the head's `burst_intake`, and t
 "Recovery's derived limit is 384 synced commits" (`224-recovery-s-derived-limit-is-384-synced-commits.md`): its
 derived limit, 3,000 items/s, and its count of 384 stand. Its reading, 362.33 items/s at `ee1c63a`, and its
 distance, 8.28, are those of the still clock, as are recovery's latest reading and distance in
-`225-the-compiled-in-engine-is-built-to-call-fdatasync.md`: 399.580 items/s at `0cbc4c39`, 7.51. Under these
-drivers the distance is 3,000 / 396.011538 = 7.58 at the base and 3,000 / 395.122909 = 7.59 at the head, and the gate
-reads the measure `same`.
+`225-the-compiled-in-engine-is-built-to-call-fdatasync.md`: 399.580 items/s at `0cbc4c39`, 7.51. The base's
+reading, 396.011538 items/s at `da761b47`, is the still clock's too, at a distance of 3,000 / 396.011538 = 7.58.
+Under these drivers the head's distance is 3,000 / 395.122909 = 7.59. The gate read the measure `same` for a base
+under the still clock against a head under these drivers.
 
 Both subjects keep the word `owed`. Every entry that this one names keeps its bytes.
