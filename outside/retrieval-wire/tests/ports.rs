@@ -8,6 +8,8 @@ type Ports = (ClockKind, DrawKind);
 
 const SOUND: Ports = (ClockKind::Host, DrawKind::Shared);
 const SOUND_OUTSIDE: Ports = (ClockKind::Wall, DrawKind::Device);
+const HOST_OS: Ports = (ClockKind::Os, DrawKind::Os);
+const SYSTEM: Ports = (ClockKind::System, DrawKind::System);
 const CLOCK_ALONE: Ports = (ClockKind::Broken(ClockFault::SinceStart), DrawKind::Device);
 const SOURCE_ALONE: Ports = (
     ClockKind::Wall,
@@ -31,9 +33,19 @@ const GREEN: [(bool, usize); 3] = [(true, 0), (true, 0), (true, 0)];
 
 #[test]
 fn sound_ports_and_each_made_port_alone_repeat_no_id_and_leave_both_consumers_green() {
-    for ports in [SOUND, SOUND_OUTSIDE, CLOCK_ALONE, SOURCE_ALONE] {
+    for ports in [SOUND, SOUND_OUTSIDE, HOST_OS, CLOCK_ALONE, SOURCE_ALONE] {
         for player in [PORTED, BY_ID_ALONE] {
             assert_eq!(row(ports, Sides::FIRST, player), GREEN, "{ports:?}");
+        }
+    }
+}
+
+#[test]
+fn the_host_s_clock_and_random_device_repeat_no_id_and_serve_the_five_records() {
+    for player in [PORTED, BY_ID_ALONE] {
+        for at in FORMS {
+            let cell = cell(SYSTEM.0, SYSTEM.1, Sides::FIRST, player, at);
+            assert_eq!((cell.items, cell.twice), (5, 0), "{at:?}");
         }
     }
 }

@@ -25,9 +25,11 @@ const BOTH: Ports = (
     DrawKind::Broken(DrawFault::SameSeedEveryValue),
 );
 const OWN_ANEW: Ports = (ClockKind::Unmoved, DrawKind::SameSeed);
+const HOST_OS: Ports = (ClockKind::Os, DrawKind::Os);
 
-const PAIRS: [(&str, Ports); 5] = [
+const PAIRS: [(&str, Ports); 6] = [
     ("sound", SOUND),
+    ("tod-host-os over the made time and device", HOST_OS),
     ("the made clock alone", CLOCK_ALONE),
     ("the made source alone", SOURCE_ALONE),
     ("both made ports", BOTH),
@@ -40,6 +42,7 @@ const PAIRS: [(&str, Ports); 5] = [
 fn clocks() -> Vec<(String, ClockKind)> {
     let mut clocks = vec![
         ("tod-core, one for every life".to_owned(), ClockKind::Host),
+        ("tod-host-os".to_owned(), ClockKind::Os),
         ("wall-clock-urandom".to_owned(), ClockKind::Wall),
         (
             "tod-core, a new one at each start, never moved".to_owned(),
@@ -55,6 +58,7 @@ fn clocks() -> Vec<(String, ClockKind)> {
 fn sources() -> Vec<(String, DrawKind)> {
     let mut sources = vec![
         ("tod-core, one for every life".to_owned(), DrawKind::Shared),
+        ("tod-host-os, the device".to_owned(), DrawKind::Os),
         (
             "wall-clock-urandom, the device".to_owned(),
             DrawKind::Device,

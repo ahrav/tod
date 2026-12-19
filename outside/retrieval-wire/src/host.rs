@@ -40,6 +40,10 @@ pub enum ClockKind {
     #[cfg(feature = "mutants")]
     Wall,
     #[cfg(feature = "mutants")]
+    Os,
+    #[cfg(feature = "mutants")]
+    System,
+    #[cfg(feature = "mutants")]
     Broken(ClockFault),
 }
 
@@ -50,6 +54,10 @@ pub enum DrawKind {
     SameSeed,
     #[cfg(feature = "mutants")]
     Device,
+    #[cfg(feature = "mutants")]
+    Os,
+    #[cfg(feature = "mutants")]
+    System,
     #[cfg(feature = "mutants")]
     Broken(DrawFault),
 }
@@ -140,6 +148,10 @@ impl Host {
                 time.now().as_millis()
             })),
             #[cfg(feature = "mutants")]
+            ClockKind::Os => Arc::new(tod_host_os::OsClock::new(move || time.now())),
+            #[cfg(feature = "mutants")]
+            ClockKind::System => Arc::new(tod_host_os::OsClock::system()),
+            #[cfg(feature = "mutants")]
             ClockKind::Broken(fault) => {
                 Arc::new(BrokenClock::over(fault, move || time.now().as_millis()))
             }
@@ -151,6 +163,13 @@ impl Host {
             DrawKind::Device => Arc::new(wall_clock_urandom::DeviceDraws::over(Device(
                 self.device.clone(),
             ))),
+            #[cfg(feature = "mutants")]
+            DrawKind::Os => Arc::new(tod_host_os::OsEntropy::new(Device(self.device.clone()))),
+            #[cfg(feature = "mutants")]
+            DrawKind::System => match tod_host_os::OsEntropy::system() {
+                Ok(source) => Arc::new(source),
+                Err(error) => panic!("the random device does not open: {error}"),
+            },
             #[cfg(feature = "mutants")]
             DrawKind::Broken(fault) => {
                 Arc::new(BrokenDraws::over(fault, Device(self.device.clone())))

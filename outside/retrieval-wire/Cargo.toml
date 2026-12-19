@@ -11,11 +11,12 @@ description = "A consumer of Bind, Find and Read over a scripted provider with a
 layer = "adapter"
 
 [features]
-mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants"]
+mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants", "dep:tod-host-os"]
 
 [dependencies]
 tod-core = { path = "../../crates/tod-core" }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
+tod-host-os = { path = "../../crates/tod-host-os", optional = true }
 
 [dev-dependencies]
 # The self-dependency exposes the wrong variants to the crate's tests.
