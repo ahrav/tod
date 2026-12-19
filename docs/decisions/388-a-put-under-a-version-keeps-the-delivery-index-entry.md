@@ -18,8 +18,8 @@ changes a row, the put is done. Where it changes none, `version_of` reads the ro
 version answer `Conflict`, and a cell that holds no integer of 1 or more answers damage at `Phase::Put`, the
 answers and the two statements of the put before this decision. Where `version_of` reads version `n`, the row
 holds another delivery, and `UPDATE` runs and writes every column. Every put under a version that the kernel
-makes meets a row of its own delivery, so it lands by the first statement alone or conflicts behind the first
-two. An engine error of each statement is a fault at `Phase::Put`.
+makes meets a row of its own delivery, so it lands by the first statement alone, or conflicts or answers damage
+behind the first two. An engine error of each statement is a fault at `Phase::Put`.
 
 | The row the put meets | Statements before | Statements now |
 |---|---|---|
