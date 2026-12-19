@@ -99,7 +99,10 @@ commit of its own, every other assertion kept.
   than 450, so 1026 joins it. This narrows the case's claim by one seed, and the landed case names that seed. By
   the lead's answer to request `384-restart-bound-seed`, the move stands and the rig's taskless budget keeps its
   bytes in this ticket; at that lap the liveness phase makes 23 counted port calls for the one arrival, of which
-  one is the guard's read, against 22 on the base.
+  one is the guard's read, against 22 on the base. The case names the seed in the constant `AT_THE_BOUND` and
+  asserts its lap as it stands under the guard, at each of the three counts: the failure `LivenessBound` with the
+  judge's text at its bound of 24 port calls, and `liveness_calls` 23. The pin turns red where the rig's budget
+  or its schedule moves, and the rig's own cycle then brings seed 450 back into the walk.
 - `engine::tests::waves::a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound`: the passing
   leg makes 124 liveness calls where it made 123, `PLANNED + INTAKE - 2` in place of `- 3`; the failing leg's
   text stands.
@@ -120,7 +123,9 @@ liveness phase. Those entries keep their bytes.
 In `sim/seeds.txt` K02 reads red at its 44 lines and the plant of line 4 at 4. K03 passes 34 and 42 and the
 further look without its fence passes 1351, each as at the base without the guard; their searches give 68 and
 10115, which join the list. The lines 34 and 42 stay for K02, and 1351 for the replay set that the list's K02
-heading names (seeds 0 to 63, 177, 199, 1351 and 1497).
+heading names (seeds 0 to 63, 177, 199, 1351 and 1497). The line of seed 68 is held by no searched test: such a
+test's premise would read an applied put of an operation in the state `Unknown`, and the rig's own cycle takes
+that test.
 
 **Limits.**
 
