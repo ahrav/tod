@@ -1592,6 +1592,9 @@ fn main() {
             Some("soak-backup") => std::process::exit(copy::backup(&root)),
             Some("soak-check") => std::process::exit(copy::check(&root)),
             Some("soak-word") => std::process::exit(word::word(&root)),
+            Some("soak-goals") => soak::goals(&root)
+                .iter()
+                .for_each(|line| println!("{line}")),
             Some("soak-report") => soak::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

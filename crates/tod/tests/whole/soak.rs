@@ -48,6 +48,11 @@ const UNREAD: &str = "TOD_WHOLE_SOAK_UNREAD";
 const CLOCK_PLAN: &str = "TOD_WHOLE_SOAK_CLOCK_PLAN";
 const ANY_FS: &str = "TOD_WHOLE_SOAK_ANY_FS";
 const DOWN_MS: &str = "TOD_WHOLE_SOAK_DOWN_MS";
+const APPENDS: &str = "TOD_WHOLE_SOAK_APPENDS";
+const REOPEN: &str = "TOD_WHOLE_SOAK_REOPEN";
+const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
+const AGAIN: &str = "soak.again";
+const FEED_STOP: &str = "soak.feed.stop";
 const DOWN: &str = "soak.down";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
@@ -337,14 +342,39 @@ fn spool_of(root: &Path, limit: Duration) -> IntakeSpool {
     }
 }
 
+fn spool_file(root: &Path) -> u64 {
+    let path = layout(root).data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    fs::metadata(path).map_or(0, |found| found.ino())
+}
+
+fn order(root: &Path) -> Option<(u64, bool)> {
+    let path = root.join(AGAIN);
+    let text = fs::read_to_string(&path).ok()?;
+    let mut words = text.split_whitespace();
+    let from = words.next()?.parse().ok()?;
+    let open = words.next() == Some("open");
+    fs::rename(&path, root.join("soak.again.read")).ok()?;
+    Some((from, open))
+}
+
 pub fn feed(root: &Path) {
     let (steady, ceil) = (millis(STEADY_MS, 60_000), millis(CEIL_MS, 20_000));
     let rate = number(RATE).unwrap_or(10) as u128;
     let ahead = number(AHEAD).unwrap_or(64) as u64;
     let (hold, finished) = (root.join(HOLD), root.join(FINISHED));
-    let mut spool = spool_of(root, Duration::from_secs(180));
+    let limit = Duration::from_secs(180);
+    let mut spool = spool_of(root, limit);
     let count = counter(&root.join(APPENDED));
     let mut log = append_to(&root.join("soak-feed.log"));
+    let mut lines = number(APPENDS).map(|_| append_to(&root.join("soak-appends.log")));
+    let mut line = |text: String| {
+        if let Some(lines) = lines.as_mut() {
+            writeln!(lines, "{text}").expect("the appends' log takes a line");
+        }
+    };
+    line(format!("o t_ms={} ino={} why=start", unix_ms(), spool_file(root)));
+    let reopen = number(REOPEN).map(|every| every as u64);
+    let stop = root.join(FEED_STOP);
     let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
     let mut noted = Instant::now();
     let bytes = number(PAYLOAD);
@@ -353,8 +383,17 @@ pub fn feed(root: &Path) {
     let most = number(GOALS).map_or(u64::MAX, |goals| goals as u64);
     loop {
         let at = began.elapsed();
-        if at >= steady + ceil || appended >= most {
+        if at >= steady + ceil || appended >= most || stop.exists() {
             break;
+        }
+        if let Some((from, open)) = order(root) {
+            line(format!("g t_ms={} again from={from} had={appended} open={open}", unix_ms()));
+            appended = from;
+            keep(&count, appended);
+            if open {
+                spool = spool_of(root, limit);
+                line(format!("o t_ms={} ino={} why=order", unix_ms(), spool_file(root)));
+            }
         }
         let phase = if at < steady { "steady" } else { "ceiling" };
         if noted.elapsed() >= Duration::from_secs(10) {
@@ -379,19 +418,28 @@ pub fn feed(root: &Path) {
             appended + 1
         };
         let goal = usize::try_from(number).expect("a goal's number");
+        if reopen.is_some_and(|every| calls % every == 0) {
+            spool = spool_of(root, limit);
+        }
         match spool.append(&source(), &arrival(goal, bytes)) {
-            Ok(_) if again => repeats += 1,
-            Ok(_) => {
-                appended += 1;
-                keep(&count, appended);
+            Ok(at) => {
+                line(format!("a t_ms={} goal={goal} ok={}", unix_ms(), at.get()));
+                if again {
+                    repeats += 1;
+                } else {
+                    appended += 1;
+                    keep(&count, appended);
+                }
             }
             Err(error) => {
                 refused += 1;
+                line(format!("a t_ms={} goal={goal} err={:?}", unix_ms(), error.kind()));
                 if refused <= 20 || refused % 1_000 == 0 {
                     eprintln!("soak-feed: goal {goal}: {:?} {}", error.kind(), error.detail());
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                spool = spool_of(root, Duration::from_secs(180));
+                spool = spool_of(root, limit);
+                line(format!("o t_ms={} ino={} why=refused", unix_ms(), spool_file(root)));
             }
         }
     }
@@ -794,5 +842,43 @@ pub fn report(root: &Path) -> Vec<String> {
     let counted = [tasks, done, events, handled].iter().all(|count| *count == appended);
     let settled = counted && missing == 0 && drained;
     lines.push(format!("soak settled={settled}"));
+    lines
+}
+
+pub fn goals(root: &Path) -> Vec<String> {
+    let data = layout(root).data().to_path_buf();
+    let opened = match stores::open(&data) {
+        Ok(opened) => opened,
+        Err(error) => return vec![format!("stores refused={error:?}")],
+    };
+    let to = number(GOALS_TO).map_or_else(|| count_of(&root.join(APPENDED)), |to| to as u64);
+    let mut stored: BTreeSet<String> = BTreeSet::new();
+    let spool = IntakeSpool::open(&data.join(SPOOL));
+    if let Ok(spool) = &spool {
+        let mut after = Position::START;
+        while let Ok(batch) = spool.read(&source(), after, 64) {
+            if batch.arrivals().is_empty() {
+                break;
+            }
+            stored.extend(batch.arrivals().iter().map(|arrival| format!("{:?}", arrival.key())));
+            after = batch.position();
+        }
+    }
+    let (mut events, mut deliveries) = (0_u64, 0_u64);
+    let mut lines = Vec::new();
+    for goal in 1..=to {
+        let key = goal_key(usize::try_from(goal).expect("a goal's number"));
+        let delivery = DeliveryId::new(source(), key.clone());
+        if matches!(opened.records.event_by_delivery(&delivery), Ok(Some(_))) {
+            events += 1;
+        } else if stored.contains(&format!("{key:?}")) {
+            deliveries += 1;
+        } else {
+            lines.push(format!("absent {goal}"));
+        }
+    }
+    let absent = lines.len();
+    let read = spool.is_ok();
+    lines.push(format!("goals to={to} events={events} deliveries={deliveries} absent={absent} spool_read={read}"));
     lines
 }
