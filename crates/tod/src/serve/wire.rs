@@ -303,34 +303,33 @@ fn registered_in(
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), data)?;
+    held(opened, &source, (acked, stored), (&spool, &at(RECORDS)))?;
     Ok(compartment)
 }
 
 const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
-    cursor >= acked || (acked.is_multiple_of(POSITIONS) && !(acked == last && left == 0))
+    let full_and_drained = acked == last && left == 0;
+    let acknowledged_nothing = acked.is_multiple_of(POSITIONS) && !full_and_drained;
+    cursor >= acked || acknowledged_nothing
 }
 
 fn held(
     opened: &Opened,
     source: &SourceId,
     (acked, cursor): (u64, u64),
-    data: &Path,
+    (spool, records): (&Path, &Path),
 ) -> Result<(), super::health::Refusal> {
     use super::health::{Reason, Refusal, refused};
-    let (spool, records) = (
-        data.join(super::layout::SPOOL),
-        data.join(crate::stores::RECORDS),
-    );
     let (mut after, mut at) = (Position::START, acked);
     while at < cursor {
         let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
         let batch = opened.spool.read(source, after, count);
         let batch = batch.map_err(refused(Reason::Spool, spool.display()))?;
-        let read = batch.arrivals().len();
-        if read != count || batch.position().get().checked_sub(at) != u64::try_from(count).ok() {
-            let found =
-                format!("the read behind position {at} answers {read} of {count} deliveries");
+        let (read, end) = (batch.arrivals().len(), batch.position().get());
+        if read != count || end.checked_sub(at) != u64::try_from(count).ok() {
+            let found = format!(
+                "the read behind position {at} answers {read} of {count} deliveries and ends at position {end}"
+            );
             return Err(Refusal::new(Reason::Spool, spool.display(), found));
         }
         for arrival in batch.arrivals() {

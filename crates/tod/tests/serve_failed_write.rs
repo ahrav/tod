@@ -570,7 +570,7 @@ fn limited_child() {
     let clock = StoreClock::at(START);
     let mut host = support::host(&clock, support::done_at_first_wait(), support::no_stops());
     host.fns = tod::serve::host::HostFns {
-        file_limit: tod::serve::host::file_limit,
+        file_limit: tod::serve::host::HostFns::system().file_limit,
         ..support::fns()
     };
     let status = support::entry(support::line(), &dir, host);

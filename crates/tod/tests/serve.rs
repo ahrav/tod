@@ -4247,6 +4247,165 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         case.finish();
     }
 
+    fn admitted(case: &Case, clock: &StoreClock, appended: &[&str], taken: &[&str]) -> Position {
+        drop(support::wired(case, clock));
+        support::append(&case.layout(), appended);
+        let copies = kept(case, tod::serve::layout::SPOOL);
+        assert_eq!(start(case), 0);
+        support::delivered(&case.layout(), clock, taken);
+        put_back(&copies);
+        let cursor = stored(case, clock);
+        let gap = u64::try_from(appended.len()).expect("a count of keys");
+        assert_eq!(
+            acked(case).get() + gap,
+            cursor.get(),
+            "the gap under the cursor"
+        );
+        cursor
+    }
+
+    const KEYS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+
+    fn cycled(count: usize) -> Vec<&'static str> {
+        KEYS.into_iter().cycle().take(count).collect()
+    }
+
+    #[test]
+    fn a_check_of_more_deliveries_than_one_read_holds_reads_on_from_the_first_reads_position() {
+        use tod_core::ports::intake::{COMMIT_BOUND, Intake};
+        use tod_core::records::{DeliveryId, DeliveryKey};
+        let (clock, source) = (StoreClock::at(START), support::source());
+        let bound = u64::try_from(COMMIT_BOUND).expect("the bound");
+        let names = cycled(COMMIT_BOUND + 2);
+
+        let case = Case::new("serve-held-two-reads-admitted");
+        let cursor = admitted(&case, &clock, &names[..=COMMIT_BOUND], &KEYS);
+        assert_eq!(acked(&case).get() + bound + 1, cursor.get(), "two reads");
+        assert_eq!(start(&case), 0, "each delivery of both reads has its event");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
+        case.finish();
+
+        let case = Case::new("serve-held-two-reads");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &names);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &KEYS);
+        put_back(&copies);
+        support::append(&case.layout(), &names[..=COMMIT_BOUND]);
+        support::append(&case.layout(), &["new"]);
+        let (cursor, before) = (stored(&case, &clock), acked(&case));
+        assert_eq!(before.get() + bound + 2, cursor.get(), "two reads");
+        let last = spool_handle(&case).last(&source);
+        assert_eq!(last.expect("the last position"), cursor);
+        refused_with(&case, "spool");
+        let stood = cursor.get();
+        let found = format!(
+            "the delivery at position {stood}, under the stored cursor {stood}, has no event"
+        );
+        refused_line(&case, &found);
+        assert_eq!(
+            acked(&case),
+            before,
+            "the acknowledged position stands where it stood"
+        );
+        let spool = spool_handle(&case);
+        let first = spool.read(&source, Position::START, COMMIT_BOUND);
+        let first = first.expect("the first read of the spool");
+        let second = spool.read(&source, first.position(), COMMIT_BOUND);
+        let second = second.expect("the second read of the spool");
+        let read: Vec<&str> = second
+            .arrivals()
+            .iter()
+            .map(|arrival| arrival.key().as_str())
+            .collect();
+        assert_eq!(
+            read,
+            [names[COMMIT_BOUND], "new"],
+            "a delivery with its event ahead"
+        );
+        let records = support::open_records(&case.layout(), &clock);
+        let new = DeliveryKey::new("new").expect("a delivery key");
+        let found = records.event_by_delivery(&DeliveryId::new(source, new));
+        assert_eq!(
+            found.expect("a lookup"),
+            None,
+            "no event holds the delivery"
+        );
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_deliveries_under_the_cursor_ends_the_start_unhealthy_with_spool() {
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-unread");
+        let cursor = admitted(&case, &clock, &["a", "b"], &["a", "b"]);
+        let below = i64::try_from(cursor.get() - 1).expect("a position");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [below]);
+        assert_eq!(removed.expect("the delete"), 1, "the first delivery's row");
+        let (spool, source) = (spool_handle(&case), support::source());
+        assert_eq!(spool.last(&source).expect("the last position"), cursor);
+        assert_eq!(
+            spool
+                .acked(&source)
+                .expect("the acknowledged position")
+                .get()
+                + 2,
+            cursor.get()
+        );
+        assert!(
+            spool.left(&source).is_ok(),
+            "the count of positions left reads"
+        );
+        drop(spool);
+        refused_with(&case, "spool");
+        refused_line(
+            &case,
+            "unavailable: the source's stored deliveries are damaged",
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_lookup_of_an_event_under_the_cursor_ends_the_start_unhealthy_with_stores() {
+        use tod_core::ports::record_store::RecordKind;
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-lookup");
+        admitted(&case, &clock, &["a", "b"], &["a", "b"]);
+        let records = case.layout().data().join(tod::stores::RECORDS);
+        let file = records.join(tod_store_sqlite::FILE_NAME);
+        let connection = rusqlite::Connection::open(file).expect("a connection of the case");
+        let damaged = connection.execute(
+            "UPDATE record SET body = x'00' WHERE kind = ?1",
+            [RecordKind::Event.code()],
+        );
+        assert_eq!(damaged.expect("the update"), 2, "the two events' bodies");
+        drop(connection);
+        let (stops, written) = support::written();
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!(
+            "tod serve: stores: {}: unavailable: a stored record is damaged\n",
+            records.display()
+        );
+        assert_eq!(stderr(&ran), line);
+        case.finish();
+    }
+
     #[test]
     fn a_registered_scope_with_no_read_grant_ends_the_start_unhealthy() {
         let case = Case::new("serve-scope-grant");

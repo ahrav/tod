@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub const XFS: &str = "xfs";
 
+/// `limit` returns `Some(UNLIMITED)` for the soft `Max file size` value `unlimited`.
 pub const UNLIMITED: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
@@ -89,6 +90,8 @@ pub fn file_limit() -> Option<u64> {
     limit(&fs::read("/proc/self/limits").ok()?)
 }
 
+/// `limit` reads the first field after the `Max file size` prefix on the first matching line. `unlimited`
+/// answers `UNLIMITED`, and one or more decimal digits that fit in a `u64` answer their value.
 #[must_use]
 pub fn limit(limits: &[u8]) -> Option<u64> {
     let row = lines(limits).find_map(|line| line.strip_prefix(b"Max file size"))?;

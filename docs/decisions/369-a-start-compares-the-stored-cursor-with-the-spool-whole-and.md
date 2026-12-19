@@ -30,38 +30,54 @@ of the first step:
 3. Each delivery between the acknowledged position and the cursor has an event. `held` reads the `cursor - acked`
    deliveries behind the acknowledged position through the port's own read, at most `COMMIT_BOUND` at a time,
    and asks the record store for each one's event by `event_by_delivery`. A delivery with no event ends the start
-   with `spool` and the check reads no further; a read that answers another count of deliveries than the
-   positions between hold ends it with `spool`; a failed lookup ends it with `stores`. Positions of one spool are
+   with `spool` and the check reads no further; a read that answers another count of deliveries than it asked for,
+   or a batch that ends at another position than the read's start plus that count, ends it with `spool`; a failed
+   lookup ends it with `stores`. Positions of one spool are
    consecutive, one for each append, so these deliveries are those at or under the cursor, and no delivery above
    the cursor is read.
 
-The two positions alone delay a loss and do not stop it. Where a spool was put back from an earlier copy beside a
-kept record store, the cursor stands above the last position and the first test refuses the start. A producer
+The two positions alone delay a loss and do not stop it. Where a spool was put back beside a kept record store from
+an earlier copy whose last position stands under the cursor, the cursor stands above the last position and the
+first test refuses the start. A producer
 then appends while the service is down, the last position reaches the cursor, a test of positions passes, and the
 take-in acknowledges, and so deletes, every delivery up to the cursor, deliveries that no event holds. The third
 test refuses that root at its first delivery with no event.
 
 The lines: `tod serve: spool: <data>/spool: the acknowledged position <acked> stands above the stored cursor
 <cursor>`; `tod serve: spool: <data>/spool: the delivery at position <n>, under the stored cursor <cursor>, has no
-event`; a failed read of the spool prints the line of a failed read of `last`, and a failed lookup
-`tod serve: stores: <data>/records: <the error>`. No line holds a delivery's key or a payload byte.
+event`; `tod serve: spool: <data>/spool: the read behind position <at> answers <read> of <count> deliveries and ends
+at position <end>`, for a read that answers another count than `<count>` or a batch that ends at another position
+than `<at> + <count>`; a failed read of the spool prints the line of a failed read of `last`, and a failed lookup
+`tod serve: stores: <data>/records: <the error>`. No line holds a delivery's key or a payload byte. `IntakeSpool`
+answers a short batch or a shifted window as damage, which is a failed read, so the line of the read behind a
+position stands for a reader of the port that answers such a batch as a success.
 
 **The bound of the lookup and its cost on a sound root.** The check reads `cursor - acked` deliveries, makes one
-lookup by delivery for each and stops at the first that has no event. It holds no cap of its own. The worker
+lookup by delivery for each and stops at the first that has no event. It holds no cap of its own: the count is
+`cursor - acked` on every admitted root, at most `last - acked` and so at most 2^20, and on a root whose spool was
+put back from an earlier copy it is the copy's count of deliveries under the cursor. The worker
 acknowledges behind each commit of at most `COMMIT_BOUND` (30) events, so on a sound root the count is 0 behind a
 pass whose acknowledgement landed, and one commit's deliveries, at most 30, for each commit whose acknowledgement
 did not land: a kill between the commit and the acknowledgement, or a spool that was busy. A cap at one commit
 was weighed and set aside, since a spool busy at two acknowledgements in a row leaves a sound root with more. A
 start costs two more reads of the reader handle and, in that case, one read of the spool and at most 30 indexed
 reads of the record store for each such commit. A read holds at most 30 arrivals with payloads of at most 1 MiB
-each, as the worker's own chunk does. The check writes nothing.
+each, as the worker's own chunk does. The check writes nothing. The six benches of the measure gate call
+`tod::burst::bench`, `tod::footprint::bench`, `tod::recovery::bench` and `tod::print_budget_line`, and none of
+them runs a start, so the measure gate's readings hold no figure of this cost. The figure this check feeds is the
+start's time to `healthy` under R5 of issue 209's specification, which the first deployment's stages read; this
+change measured no start.
 
 **What a start detects of a restore that broke the three stores' unit.** `67-one-host-one-user-the-three-stores-restore-as-one-unit.md`
 has the three stores restored as one unit. A start now refuses a record store put back from a copy older than the
-spool's acknowledged position, and a spool put back from an earlier copy, with or without appends past the
-cursor, where a delivery under the cursor has no event. Two restores pass the check: a record store put back from
-a copy that holds the same cursor, whose later records of other kinds are gone with no position to show it, and
-an older blob store, whose missing payloads the registration's check does not read.
+spool's acknowledged position, where the spool has acknowledged past its base, and a spool put back from an
+earlier copy, with or without appends past the cursor, where a delivery under the cursor has no event. Three
+restores pass the check: a record store put back from a copy that holds the same cursor, whose later records of
+other kinds are gone with no position to show it; an older blob store, whose missing payloads the registration's
+check does not read; and a spool put back from an earlier copy whose last position stands at or above the stored
+cursor while each delivery under the cursor has its event, where the deliveries appended after the copy and not
+yet taken in are gone with no position to show it. A start that passes the check leaves the rule of entry 67 as it
+stands: the three stores restore as one unit.
 
 ## A start reads the process's file size limit
 
@@ -70,7 +86,8 @@ later start opens that root. `tod::serve::host::HostFns` gains a fourth function
 and `HostFns::system` names the host's own, `host::file_limit`, which reads `/proc/self/limits` through the pure
 parser `host::limit`. The parser reads the soft limit of the first line that opens with `Max file size`: the first
 field behind the name. `unlimited` answers `UNLIMITED` (`u64::MAX`), one or more decimal digits that fit a `u64`
-answer their value in bytes, and every other form answers `None`. The limit is a function of the host's functions
+answer their value in bytes, and every other form answers `None`. The digits of `u64::MAX` answer `UNLIMITED` too,
+and the set-up admits them as no limit. The limit is a function of the host's functions
 because a read with no seam would refuse the landed cases that wire a host under a limit on purpose, and the
 set-up's cases need an answer they choose.
 
@@ -86,6 +103,10 @@ where `cargo nextest run --workspace` passes holds the same condition.
 What the check leaves: a limit that is set on a running service from outside, and a limit under the length of the
 health file's line, at which the write of `starting` meets the limit ahead of the set-up. In both a write past the
 limit sends the process the signal whose default action ends it. Ignoring that signal stays with a later ticket.
+A process that writes the root's stores with no set-up reads no limit: the operator commands `status`, `pause`,
+`resume` and `cancel` on a free data lease open the stores through `leased` in `crates/tod/src/main.rs`, so a
+limit in the operator's shell can cut a page where a write of such a command reaches it. A command sent to the
+running service through `/v1/operator` runs in the service's own process, which read its limit at its start.
 
 ## The table of a start's states
 

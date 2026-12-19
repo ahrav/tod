@@ -3034,6 +3034,11 @@ mod the_host_reads {
                 None,
                 "a sign ahead of the digits",
             ),
+            (
+                limits("18446744073709551615", "unlimited"),
+                Some(u64::MAX),
+                "the largest u64 reads as no limit",
+            ),
         ];
         for (text, answer, row) in &rows {
             assert_eq!(limit(text.as_bytes()), *answer, "{row}");
@@ -3041,6 +3046,27 @@ mod the_host_reads {
         let none = "Limit                     Soft Limit           Hard Limit           Units     \n\
                     Max cpu time              unlimited            unlimited            seconds   \n";
         assert_eq!(limit(none.as_bytes()), None, "no line of the file size");
+        let unlimited =
+            "Max file size             unlimited            unlimited            bytes     \n";
+        let twice = format!("{}{unlimited}", limits("4096", "unlimited"));
+        assert_eq!(
+            limit(twice.as_bytes()),
+            Some(4096),
+            "the first line of the file size"
+        );
+        let bare = format!("Max file size\n{}", limits("4096", "unlimited"));
+        assert_eq!(
+            limit(bare.as_bytes()),
+            None,
+            "a first line with no soft field"
+        );
+        let mut torn = limits("4096", "unlimited").into_bytes();
+        let at = torn
+            .windows(4)
+            .position(|window| window == b"4096")
+            .expect("the soft field");
+        torn[at + 1] = 0xff;
+        assert_eq!(limit(&torn), None, "a soft field with a byte of no UTF-8");
     }
 
     #[test]
@@ -3268,6 +3294,31 @@ mod the_file_limit_at_the_set_up {
         let case = Case::new("setup-file-limit-none");
         drop(set_up_under(&case, Some(u64::MAX)).expect("the set-up builds"));
         drop(set_up_under(&case, Some(u64::MAX)).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_refused_mask_is_named_ahead_of_a_refused_limit_and_the_limit_stays_unread() {
+        thread_local! {
+            static READ: Cell<bool> = const { Cell::new(false) };
+        }
+        fn read() -> Option<u64> {
+            READ.set(true);
+            Some(4096)
+        }
+        let case = Case::new("setup-file-limit-behind-mask");
+        let fns = HostFns {
+            umask: || Some(0o277),
+            file_limit: read,
+            ..fns()
+        };
+        let line = "stores: the process's mask: 0277".to_owned();
+        assert_eq!(named(&case, fns), Some(line));
+        assert!(
+            !READ.get(),
+            "the set-up reads no limit behind a refused mask"
+        );
+        assert_eq!(listing(case.dir()), Vec::new(), "no var");
         case.finish(&[], &[]);
     }
 }
