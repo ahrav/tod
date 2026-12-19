@@ -5637,10 +5637,13 @@ fn pending_fixture(store: &dyn RecordStore, mint: &mut Mint, events: &Paged) -> 
         })
         .collect();
     let source = fixture[0].delivery_id.source().clone();
-    let mut plain = mint.event();
-    plain.delivery_id = delivery(source.as_str(), &mint.text());
-    put_new(store, &Record::Event(plain.clone()));
-    fixture.push(plain);
+    let plain = mint.event();
+    let bound = mint.event();
+    for mut event in [plain, claimed(mint, bound)] {
+        event.delivery_id = delivery(source.as_str(), &mint.text());
+        put_new(store, &Record::Event(event.clone()));
+        fixture.push(event);
+    }
     fixture.sort_by_key(|event| event.id);
     let compartments: BTreeSet<CompartmentId> =
         fixture.iter().map(|event| event.compartment).collect();
@@ -5650,10 +5653,14 @@ fn pending_fixture(store: &dyn RecordStore, mint: &mut Mint, events: &Paged) -> 
         fixture.iter().any(|event| event.correlation_id.is_some()),
         fixture.iter().any(|event| event.correlation_id.is_none()),
         compartments.len() > 1,
+        fixture
+            .iter()
+            .any(|event| event.task.is_some() && event.correlation_id.is_none()),
     ];
     let rule = "pending events of a source: the fixture holds events with a task and with none, with a \
-        correlation id and with none, in more than one compartment";
-    assert_eq!(held, [true; 5], "{rule}");
+        correlation id and with none, in more than one compartment, and an event with a task and no \
+        correlation id";
+    assert_eq!(held, [true; 6], "{rule}");
     fixture
 }
 
@@ -5766,8 +5773,8 @@ fn pending_of_holds_its_rules(
     }
     let plain = fixture
         .iter()
-        .position(|event| event.correlation_id.is_none())
-        .expect("the fixture's event with no correlation id");
+        .position(|event| event.task.is_none() && event.correlation_id.is_none())
+        .expect("the fixture's event with no task and no correlation id");
     let lent = fixture
         .iter()
         .find(|event| event.task.is_some() && event.compartment != fixture[plain].compartment)
@@ -5789,6 +5796,31 @@ fn pending_of_holds_its_rules(
     rows[plain] = PendingEvent::of(&changed);
     let walked = walk_pending(store, PageLimit::MAX, judged, || {});
     assert_eq!(walked, rows, "{PENDING_EQUAL}");
+    let mut strays = Vec::new();
+    for twin in &twins[..4] {
+        let mut stray = mint.event();
+        stray.delivery_id = delivery(twin.as_str(), &mint.text());
+        put_new(store, &Record::Event(stray.clone()));
+        strays.push(PendingEvent::of(&stray));
+    }
+    let moved = Event {
+        delivery_id: delivery(twins[4].as_str(), &mint.text()),
+        ..changed
+    };
+    let rule = "the live handle puts a pending event back under another source";
+    let transaction = put(
+        &Record::Event(moved.clone()),
+        Expect::Version(held.version() + 1),
+    );
+    lands(store, transaction, rule);
+    strays.push(PendingEvent::of(&moved));
+    rows.remove(plain);
+    let walked = walk_pending(store, PageLimit::MAX, judged, || {});
+    assert_eq!(walked, rows, "{PENDING_EQUAL}");
+    for (twin, stray) in twins.iter().zip(strays) {
+        let page = judged_pending_page(store, twin, None, PageLimit::MAX);
+        assert_eq!(page, [stray], "{PENDING_EQUAL}");
+    }
 }
 
 fn equal_read_holds_its_rules(
@@ -7406,6 +7438,9 @@ mod tests {
         OtherKeepsItsFirstPendingPage,
         PendingFoldsTheSourceCase,
         PendingKeepsItsFirstFields,
+        PendingLosesATaskWithNoCorrelation,
+        PendingMatchesASourcePrefix,
+        PendingKeepsItsFirstSource,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7546,6 +7581,9 @@ mod tests {
         stopped: Mutex<bool>,
         /// `first_rows` retains the first row `pending_of` returns for each `EventId`.
         first_rows: Mutex<BTreeMap<EventId, PendingEvent>>,
+        /// `first_sources` retains the source `pending_of` first reads for each `EventId` under the fault
+        /// `PendingKeepsItsFirstSource`.
+        first_sources: Mutex<BTreeMap<EventId, SourceId>>,
         /// The handle whose `sources` the fault `StoppedReadsAPositionOnceItsPeerHas` reads.
         peer: Option<&'a Self>,
     }
@@ -7574,6 +7612,7 @@ mod tests {
                 sources: Mutex::new(BTreeMap::new()),
                 stopped: Mutex::new(false),
                 first_rows: Mutex::new(BTreeMap::new()),
+                first_sources: Mutex::new(BTreeMap::new()),
                 peer: None,
             }
         }
@@ -7598,7 +7637,10 @@ mod tests {
                 Fault::PendingKeepsEveryStatusOnAFirstPage => after.is_none(),
                 _ => false,
             };
-            let folds = self.fault == Fault::PendingFoldsTheSourceCase;
+            let mut firsts = self
+                .first_sources
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let mut ghosts = self
                 .ghosts
                 .lock()
@@ -7618,9 +7660,19 @@ mod tests {
                     continue;
                 };
                 let held = event.delivery_id.source();
-                let folded = folds
-                    && event.status == EventStatus::Pending
-                    && held.as_str().eq_ignore_ascii_case(source.as_str());
+                let alike = match self.fault {
+                    Fault::PendingFoldsTheSourceCase => {
+                        held.as_str().eq_ignore_ascii_case(source.as_str())
+                    }
+                    Fault::PendingMatchesASourcePrefix => {
+                        held.as_str().starts_with(source.as_str())
+                    }
+                    Fault::PendingKeepsItsFirstSource => {
+                        firsts.entry(event.id).or_insert_with(|| held.clone()) == source
+                    }
+                    _ => false,
+                };
+                let folded = alike && event.status == EventStatus::Pending;
                 if ours || folded || (every && held == source) {
                     events.insert(event.id, event);
                 } else if event.status == EventStatus::Pending {
@@ -7655,6 +7707,10 @@ mod tests {
             }
             if self.fault == Fault::PendingLosesTheTask {
                 rows.iter_mut().for_each(|row| row.task = None);
+            }
+            if self.fault == Fault::PendingLosesATaskWithNoCorrelation {
+                let bare = rows.iter_mut().filter(|row| row.correlation_id.is_none());
+                bare.for_each(|row| row.task = None);
             }
             if self.fault == Fault::PendingLosesTheCorrelation {
                 rows.iter_mut().for_each(|row| row.correlation_id = None);
@@ -9033,6 +9089,9 @@ mod tests {
                 | Fault::PendingKeepsEveryStatusOnAFirstPage
                 | Fault::PendingAddsAnotherSource
                 | Fault::PendingFoldsTheSourceCase
+                | Fault::PendingLosesATaskWithNoCorrelation
+                | Fault::PendingMatchesASourcePrefix
+                | Fault::PendingKeepsItsFirstSource
                 | Fault::PendingTakesARefusedPut
                 | Fault::PendingTakesARefusedPutOnEveryHandle => {
                     self.wrong_pending_rows(source, after, limit)
@@ -10459,6 +10518,9 @@ mod tests {
             (Fault::OtherKeepsItsFirstPendingPage, PENDING_HANDLES),
             (Fault::PendingFoldsTheSourceCase, PENDING_EQUAL),
             (Fault::PendingKeepsItsFirstFields, PENDING_TASK),
+            (Fault::PendingLosesATaskWithNoCorrelation, PENDING_TASK),
+            (Fault::PendingMatchesASourcePrefix, PENDING_EQUAL),
+            (Fault::PendingKeepsItsFirstSource, PENDING_EQUAL),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);

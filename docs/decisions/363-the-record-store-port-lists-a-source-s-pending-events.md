@@ -75,9 +75,12 @@ its own text first. The function holds nine rules, each text behind the prefix `
 order, the cursor, the limit, the task, the correlation id, the compartment, an event that leaves the read between
 two pages, the equality with `records_with`, and the handles; one more assertion under the same prefix holds the
 fixture itself to events with a task and with none, with a correlation id and with none, in more than one
-compartment. The rules also read the source in upper case, with a trailing space, with a trailing NUL and with its
-accent decomposed, and a source with no event, and each answers an empty page; and they put one event back with
-another task, correlation id and compartment, and its row answers the new fields. Eighteen wrong stores, each a
+compartment, and to an event with a task and no correlation id. The rules also read the source in upper case, with
+a trailing space, with a trailing NUL and with its accent decomposed, and a source with no event, and each answers
+an empty page; and they put one event back with another task, correlation id and compartment, and its row answers
+the new fields. They then land one pending event under each of the four changed names and put that event back
+under the source with no event: the first source answers its other events, and each of the five sources answers
+its one event. Twenty-one wrong stores, each a
 variant of `Fault` under the test wrapper `Faulty` with a row of the table case
 `the_second_suite_catches_a_wrong_pending_of`, are each rejected by the rule text they aim at; three of them are
 wrong `records_with` answers that the default body follows. The case
