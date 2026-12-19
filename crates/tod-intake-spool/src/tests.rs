@@ -1395,6 +1395,12 @@ fn invalid_source_positions_are_damage_in_every_call() {
     drop(created);
     let edit = unchecked(&dir);
     let base = i64::try_from(BASE).expect("fits");
+    let stored: i64 = edit
+        .query_row("SELECT position FROM base WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read the base");
+    assert_eq!(stored, base, "the base that create stored");
     let rows = [
         ("zero", 0, 0),
         ("negative", -5, -5),

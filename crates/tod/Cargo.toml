@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 publish = false
 autobenches = false
-description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the command load, the wiring of the two stores, the fixed event mix, the footprint it takes in, the recovery driver, the burst driver, the service's parts and entry with its listener, and the bench targets of the six measures."
+description = "Tod's binary and library: the operator's commands status, pause, resume and cancel, the commands load and drill, the wiring of the two stores, the fixed event mix, the footprint it takes in, the recovery driver, the burst driver, the service's parts and entry with its listener, and the bench targets of the six measures."
 
 [package.metadata.tod]
 layer = "bin"
@@ -20,6 +20,10 @@ required-features = ["intake-spool", "host-os", "destination-file"]
 [[test]]
 name = "load"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
+
+[[test]]
+name = "drill"
+required-features = ["intake-spool", "host-os", "destination-file"]
 
 [[test]]
 name = "start"
@@ -75,14 +79,15 @@ name = "cost_per_accepted_report"
 harness = false
 
 [features]
-default = ["store-sqlite", "blob-fs", "intake-spool", "host-os", "destination-file", "listener-https"]
+default = ["store-sqlite", "blob-fs", "intake-spool", "host-os", "destination-file", "listener-https", "reference-reader"]
 store-sqlite = ["dep:tod-store-sqlite"]
 blob-fs = ["dep:tod-blob-fs"]
 intake-spool = ["dep:tod-intake-spool", "store-sqlite", "blob-fs"]
 runner-child = ["dep:tod-runner-child"]
 host-os = ["dep:tod-host-os"]
 destination-file = ["dep:tod-destination-file"]
-listener-https = ["dep:tod-listener-https"]
+listener-https = ["dep:tod-listener-https", "reference-reader"]
+reference-reader = ["dep:tod-reference-reader"]
 
 [dependencies]
 tod-core = { path = "../tod-core" }
@@ -94,6 +99,7 @@ tod-runner-child = { path = "../tod-runner-child", optional = true }
 tod-host-os = { path = "../tod-host-os", optional = true }
 tod-destination-file = { path = "../tod-destination-file", optional = true }
 tod-listener-https = { path = "../tod-listener-https", optional = true }
+tod-reference-reader = { path = "../tod-reference-reader", optional = true }
 
 [dev-dependencies]
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
