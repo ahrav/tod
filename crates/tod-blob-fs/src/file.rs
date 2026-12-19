@@ -613,7 +613,11 @@ fn run_user() -> std::io::Result<u32> {
 }
 
 impl FsBlobStore {
-    pub(crate) fn leftovers(&self, path: &Path, file: &Metadata) -> Result<Vec<PathBuf>, OpenError> {
+    pub(crate) fn leftovers(
+        &self,
+        path: &Path,
+        file: &Metadata,
+    ) -> Result<Vec<PathBuf>, OpenError> {
         let mut found = Vec::new();
         for entry in fs::read_dir(&self.root).map_err(OpenError::io("read the root"))? {
             let name = entry.map_err(OpenError::io("read the root"))?.file_name();

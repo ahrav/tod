@@ -112,7 +112,9 @@ impl FsBlobStore {
                         .quarantine(PortErrorKind::Unavailable)
                 };
                 let path = sidecar(&self.path(compartment), "-wal");
-                let log = log_entry(&path, |path| File::options().read(true).write(true).open(path))?;
+                let log = log_entry(&path, |path| {
+                    File::options().read(true).write(true).open(path)
+                })?;
                 let log = log.map_err(failed)?;
                 let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
                 let step = if held {
