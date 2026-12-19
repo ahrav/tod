@@ -251,7 +251,8 @@ pub struct Lock {
 pub enum Unlocked {
     /// Another open of the directory holds its lock.
     Held,
-    /// Resolving or opening the directory, or the lock call, failed with this kind.
+    /// The directory or lock operation failed with this kind. `NotFound` also means that a retry acquired the
+    /// lock on a directory whose path now names a different directory.
     Failed(ErrorKind),
 }
 
