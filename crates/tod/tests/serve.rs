@@ -4076,6 +4076,11 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let above = Position::new(last.get() + 1).expect("a position");
         recursored(&case, &clock, |cursor| cursor.position = above);
         refused_with(&case, "spool");
+        let (stood, at) = (above.get(), last.get());
+        refused_line(
+            &case,
+            &format!("the stored cursor {stood} stands past the last position {at}"),
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(
             sv_27_the_listeners_rows::watched(
@@ -4198,6 +4203,15 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
         put_back(&copies);
         refused_with(&case, "spool");
+        let stood = stored(&case, &clock).get();
+        let at = spool_handle(&case)
+            .last(&source)
+            .expect("the last position");
+        let at = at.get();
+        refused_line(
+            &case,
+            &format!("the stored cursor {stood} stands past the last position {at}"),
+        );
         let later = ["d", "e", "f", "g"];
         support::append(&case.layout(), &later);
         let (cursor, before) = (stored(&case, &clock), acked(&case));
