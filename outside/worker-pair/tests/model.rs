@@ -678,3 +678,43 @@ fn two_workers_with_two_turns_in_flight() {
         );
     }
 }
+
+const MANY: Play = Play {
+    arrivals: 48,
+    ..ALIKE
+};
+const MANY_MET: Play = Play { meet: true, ..MANY };
+
+#[test]
+fn many_workers_in_one_scope() {
+    let runs = count("PAIR_THREAD_RUNS", 4);
+    let workers = count("PAIR_WORKERS", 8) as usize;
+    for (name, play) in [("many", MANY), ("many, met", MANY_MET)] {
+        let (mut busy, mut left, mut held, mut short) = (0, 0, 0, 0);
+        for run in 1..=runs {
+            let mut crew = Crew::new(workers, Order::Threads);
+            crew.rest = 10;
+            let (rows, _) = played(&play, crew);
+            assert_eq!(
+                rows.tasks.get("Done"),
+                Some(&play.arrivals),
+                "{name} run {run}"
+            );
+            let refused = |line: &&String| line.as_str() == "Refused(Busy)";
+            busy += rows.heard.values().flatten().filter(refused).count();
+            if rows.spent.holds > 0 {
+                left += 1;
+                held += rows.spent.held;
+                short += rows.billed.saturating_sub(rows.spent.settled);
+                println!(
+                    "{name}\t{workers} workers, run {run}\t{:?}\tbilled {} for {} requests\tnotes {:?}",
+                    rows.spent, rows.billed, rows.requests, rows.notes
+                );
+            }
+        }
+        println!(
+            "{name}: {workers} workers, {runs} runs: {busy} model calls refused as Busy; {left} runs with a hold \
+             left, {held} held in all, the made provider's bills {short} above the settled sums of those runs"
+        );
+    }
+}
