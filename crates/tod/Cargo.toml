@@ -55,7 +55,7 @@ required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[test]]
 name = "take_in_pages"
-required-features = ["store-sqlite", "blob-fs"]
+required-features = ["blob-fs", "store-sqlite"]
 
 [[test]]
 name = "serve_taken"
