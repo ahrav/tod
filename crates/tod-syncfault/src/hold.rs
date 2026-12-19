@@ -72,9 +72,9 @@ fn main() -> ExitCode {
         _ => {
             eprintln!(
                 "usage: tod-solehold make STORE DIR COUNT | holder FILE STATE | prove CANDIDATE FILE \
-                 [--self] [--hold all|files] [--through] [--gate PATH] [--open STORE DIR] | cached FILE | \
-                 fill FILE BYTES clean|dirty | advise FILE ROUNDS clean|dirty | locks FILE | check FILE | \
-                 watch DIR STOP"
+                 [--self] [--hold all|files] [--through] [--leased-open] [--gate PATH] [--open STORE DIR] | \
+                 cached FILE | fill FILE BYTES clean|dirty | advise FILE ROUNDS clean|dirty | locks FILE | \
+                 check FILE | watch DIR STOP"
             );
             ExitCode::from(2)
         }
@@ -658,8 +658,10 @@ fn lease_form(main: &Path) -> Proof {
         ("log", sidecar(main, "-wal")),
         ("index", sidecar(main, "-shm")),
     ] {
-        let Ok(file) = writable(&path) else {
-            continue;
+        let file = match writable(&path).or_else(|_| File::open(&path)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return refuse(format!("{name}: {error}")),
         };
         if let Err(error) = set_lease(&file, libc::F_WRLCK) {
             return refuse(format!("{name}: {error}"));
@@ -791,6 +793,7 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
         hold.engine.is_some()
     ));
     gate(gate_path.as_deref(), "proved");
+    say(&format!("LEASES behind-the-gate {}", own_leases()));
     evict(main, &hold);
     say(&format!("ADVISED t={}", now()));
     gate(gate_path.as_deref(), "advised");
@@ -806,7 +809,9 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
             }
         }
     }
-    hold.leased.clear();
+    if !has("--leased-open") {
+        hold.leased.clear();
+    }
     say(&format!("RELEASED t={}", now()));
     if let Some((store, dir)) = open {
         let begun = Instant::now();
@@ -817,6 +822,8 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
                     begun.elapsed().as_nanos(),
                     now()
                 ));
+                say(&format!("LEASES behind-the-open {}", own_leases()));
+                hold.leased.clear();
                 if has("--through") && candidate.ends_with("locks") {
                     // The engine's shared lock replaced this process's write lock on the shared range and
                     // on the index's open byte. The bytes the idle connection does not hold are released.
@@ -948,6 +955,13 @@ fn locks(main: &Path) -> String {
         }
     }
     lines
+}
+
+fn own_leases() -> usize {
+    let table = fs::read_to_string("/proc/locks").unwrap_or_default();
+    let owner = format!(" {} ", std::process::id());
+    let leased = |line: &&str| line.contains(" LEASE ") && line.contains(&owner);
+    table.lines().filter(leased).count()
 }
 
 fn logs_under(dir: &Path, into: &mut Vec<PathBuf>) {
