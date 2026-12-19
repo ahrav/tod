@@ -34,7 +34,9 @@
 //!
 //! When `SYNCFAULT_SELFKILL` is nonempty, the library uses the normal sync result for the selected fault:
 //! the kernel's own, or 0 where `SYNCFAULT_KERNEL` is `skip`. The library appends that result to the sync
-//! log and raises `SIGKILL` on its own process, which ends inside the selected sync call.
+//! log and raises `SIGKILL` on its own process, which ends inside the selected sync call. With
+//! `SYNCFAULT_SELFKILL` set to `ahead`, the library sends `SIGKILL` before the underlying sync, so pages the
+//! process wrote may still be dirty at exit.
 //!
 //! The gate stops one thread inside one call. `hold.arm` of the shadow directory names a thread id and a
 //! kind. With `read`, the thread stops ahead of its next `pread` of a tracked file. With `copy`, it stops
@@ -175,6 +177,9 @@ struct Config {
     /// When `selfkill` is true, the library uses the normal sync result for the selected fault, logs that
     /// result, and ends the process by `SIGKILL` inside the call.
     selfkill: bool,
+    /// When `selfkill_ahead` is true, the library sends `SIGKILL` before the underlying sync of the selected
+    /// fault.
+    selfkill_ahead: bool,
     full: usize,
     full_name: usize,
     full_rest: bool,
@@ -253,6 +258,7 @@ fn load() -> Option<Config> {
             .zip(std::env::var_os("SYNCFAULT_AFTER"))
             .map(|(before, after)| (PathBuf::from(before), PathBuf::from(after))),
         selfkill: !text("SYNCFAULT_SELFKILL").is_empty(),
+        selfkill_ahead: text("SYNCFAULT_SELFKILL") == "ahead",
         page: u64::try_from(page)
             .ok()
             .filter(|&page| page > 0)
@@ -575,6 +581,13 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
         let skipped = !failed && hit(config.skip);
         if let Some((before, _)) = around {
             run(before);
+        }
+        if selfkill && config.selfkill_ahead {
+            record("SIGKILL on itself ahead of the sync");
+            unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         }
         let answer = match (failed, skipped || !config.kernel) {
             (true, _) => -1,
