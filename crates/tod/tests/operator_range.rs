@@ -2820,24 +2820,49 @@ fn a_start_at_the_ranges_end_reads_well_until_the_first_post_is_refused() {
     side_case.finish();
 }
 
+fn drain_read(side: &Side, label: &str) {
+    let accepted = health_through(side).ok().and_then(|read| read.accepted);
+    let said = word_through(side, "status", None);
+    let source = source_line(&said.map(|said| said.out).unwrap_or_default());
+    let words = source.split_whitespace();
+    let position = words
+        .filter_map(|word| word.strip_prefix("position="))
+        .next();
+    let position = position.and_then(|position| position.parse::<u64>().ok());
+    println!(
+        "{label}: the document's accepted={accepted:?} and the low 20 bits of the status's \
+         position={:?}",
+        position.map(|position| position % RANGE)
+    );
+}
+
 fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
+    let quiet = std::env::var_os("TOD_EARLY_QUIET").is_some();
     let (case, side_case) = (Case::new("early-root"), Case::new("early-side"));
     let (root, side) = (case.root(), Side::new(side_case.root(), case.root()));
     build(root, &side);
-    let process = start(root, &side);
+    let mut process = Some(start(root, &side));
     let posts = Posts::new(u64::MAX, 1);
     let sent: Vec<Sent> = std::thread::scope(|scope| {
         let running: Vec<_> = (0..senders)
             .map(|_| scope.spawn(|| range_sender(&side, &posts)))
             .collect();
         std::thread::sleep(Duration::from_millis(feed_ms));
-        ended_by_term(process);
+        if !quiet {
+            ended_by_term(process.take().expect("the service runs"));
+        }
         posts.halt.store(true, Ordering::SeqCst);
         let ended = running
             .into_iter()
             .map(|sender| sender.join().expect("a sender ends"));
         ended.collect()
     });
+    if let Some(process) = process {
+        drain_read(&side, "early: the feed has stopped");
+        assert!(rests(&side, Duration::from_secs(120)), "the service rests");
+        drain_read(&side, "early: the service rests");
+        ended_by_term(process);
+    }
     let id = |nth: &u64| format!("range-{nth}");
     let took: Vec<String> = sent.iter().flat_map(|sent| &sent.took).map(id).collect();
     let held: Vec<String> = sent.iter().flat_map(|sent| &sent.held).map(id).collect();
