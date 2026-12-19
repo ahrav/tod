@@ -111,7 +111,9 @@
 //! With `rest`, call `NTH` and every later call take it. `eio` sets `errno` to `EIO` and returns -1, and
 //! `errno:N` sets `errno` to `N` and returns -1. `short` requests half the byte count and returns the
 //! underlying `pread` result. `zero` returns 0. `cut` answers as `short`, and the next `pread` through that
-//! descriptor at the offset where that result ended returns 0. `log` in the directory holds one line for
+//! descriptor at the offset where that result ended returns 0. `other` requests the byte count at the
+//! offset one count below the call's offset, or one count above it for a call whose offset is smaller than
+//! the count, and returns the underlying read result. `log` in the directory holds one line for
 //! each changed call: the process id, the file's name, the offset, the requested count, the call's number
 //! and the answer. A fifth word `trace` in `arm` adds a line for each counted call that passes.
 //! With `SUFFIX` set to `NAME@OFFSET`, the count covers the calls at byte `OFFSET` through descriptors whose
@@ -727,7 +729,7 @@ fn changed_read(
     fd: c_int,
     count: size_t,
     at: off_t,
-    read: &dyn Fn(size_t) -> ssize_t,
+    read: &dyn Fn(size_t, off_t) -> ssize_t,
 ) -> Option<ssize_t> {
     let dir = READS_DIR
         .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
@@ -749,7 +751,7 @@ fn selected_read(
     fd: c_int,
     count: size_t,
     at: off_t,
-    read: &dyn Fn(size_t) -> ssize_t,
+    read: &dyn Fn(size_t, off_t) -> ssize_t,
 ) -> Option<(ssize_t, c_int)> {
     let mut state = READS.lock().unwrap_or_else(PoisonError::into_inner);
     let own = std::process::id();
@@ -813,13 +815,21 @@ fn selected_read(
             Some((0, 0))
         }
         "short" | "cut" => {
-            let got = read(count / 2);
+            let got = read(count / 2, at);
             let errno = unsafe { *libc::__errno_location() };
             if kind == "cut" && got >= 0 {
                 let read = off_t::try_from(got).unwrap_or(0);
                 state.tail = Some((fd, at.saturating_add(read)));
             }
             note(number, &format!("{kind} {got}"));
+            Some((got, errno))
+        }
+        "other" => {
+            let span = off_t::try_from(count).ok()?;
+            let from = if at >= span { at - span } else { at + span };
+            let got = read(count, from);
+            let errno = unsafe { *libc::__errno_location() };
+            note(number, &format!("other {got}"));
             Some((got, errno))
         }
         other => {
@@ -861,7 +871,7 @@ pub unsafe extern "C" fn pread(
     }
     let call = real!("pread", ReadAt);
     // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
-    let part = |part: size_t| unsafe { call(fd, buffer, part, at) };
+    let part = |part: size_t, from: off_t| unsafe { call(fd, buffer, part, from) };
     if let Some(done) = changed_read(fd, count, at, &part) {
         return done;
     }
@@ -884,7 +894,7 @@ pub unsafe extern "C" fn pread64(
     }
     let call = real!("pread64", ReadAt);
     // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
-    let part = |part: size_t| unsafe { call(fd, buffer, part, at) };
+    let part = |part: size_t, from: off_t| unsafe { call(fd, buffer, part, from) };
     if let Some(done) = changed_read(fd, count, at, &part) {
         return done;
     }
@@ -904,8 +914,18 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: size_t) -> 
         .is_some()
     {
         let at = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        let at_offset = real!("pread64", ReadAt);
         // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
-        let part = |part: size_t| unsafe { call(fd, buffer, part) };
+        let part = |part: size_t, from: off_t| unsafe {
+            if from == at {
+                return call(fd, buffer, part);
+            }
+            let got = at_offset(fd, buffer, part, from);
+            if got > 0 {
+                libc::lseek(fd, off_t::try_from(got).unwrap_or(0), libc::SEEK_CUR);
+            }
+            got
+        };
         if at >= 0
             && let Some(done) = changed_read(fd, count, at, &part)
         {

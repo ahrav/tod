@@ -994,6 +994,38 @@ fn a_read_of_the_record_stores_file_that_ends_short_is_told_or_leaves_the_store_
     );
 }
 
+/// The `DELIVERY_INDEX` read returns another page's bytes. After the loop, the index by delivery lacks
+/// entries for deliveries the loop accepted, so redelivery produces duplicate stores.
+#[test]
+fn the_index_by_delivery_loses_entries_where_a_read_of_the_record_stores_file_answers_another_pages_bytes()
+ {
+    let row = Row::looped(
+        "read-faults-records-other",
+        &format!("{DELIVERY_INDEX} other 1 once"),
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let judged = row.judged();
+    assert_ne!(judged.integrity[0], "ok", "{}", judged.line());
+    let stored: usize = judged
+        .repeated
+        .trim_end_matches('!')
+        .parse()
+        .expect("a count");
+    assert!(stored > ALL, "{}", judged.line());
+}
+
+#[test]
+#[ignore = "fails on main at 97f853ec: a whole read of the record store's file that returns another page's bytes leaves the index by delivery without the entries of the deliveries taken in behind it"]
+fn a_read_of_the_record_stores_file_that_answers_another_pages_bytes_leaves_the_store_whole() {
+    let row = Row::looped(
+        "read-faults-records-other-red",
+        &format!("{DELIVERY_INDEX} other 1 once"),
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let judged = row.judged();
+    assert!(judged.whole(ALL), "{:?} {}", row.lines, judged.line());
+}
+
 /// Reads that fail for good with an error number other than `EIO` leave the loop idle and `healthy`: no
 /// delivery is taken in, and a later start over whole reads takes both in.
 #[test]
@@ -1072,6 +1104,21 @@ fn a_read_of_the_compartments_file_that_ends_short_is_told_or_leaves_the_store_w
         row.lines,
         judged.line()
     );
+}
+
+/// The full 512-byte read of `PAYLOAD_TABLE` (page 2) returns page 1's bytes. The put fails with the
+/// engine's `Corrupt` code 11, the loop ends with `stores`, and the root remains whole after restart.
+#[test]
+fn the_loop_ends_with_stores_where_a_read_of_the_compartments_file_answers_another_pages_bytes() {
+    let row = Row::looped(
+        "read-faults-blobs-other",
+        &format!("{PAYLOAD_TABLE} other 1 once"),
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    assert!(row.ended_with_stores(), "{:?}", row.lines);
+    assert!(row.said("faults\t").contains("class: Corrupt, code: 11"));
+    let judged = row.judged();
+    assert!(judged.whole(ALL), "{}", judged.line());
 }
 
 /// Reads that fail for good from the open of the compartment's connection leave the loop idle: the health
