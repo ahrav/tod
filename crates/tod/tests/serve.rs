@@ -833,7 +833,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         let tod = case.layout().tod().to_path_buf();
         support::private_dirs(&tod);
         for at in 0..count {
-            std::fs::create_dir(tod.join(format!("setup-cut-{at}"))).expect("a leftover");
+            std::fs::create_dir(tod.join(format!("setup-{at:032x}"))).expect("a leftover");
         }
         support::listing(&tod)
     }
@@ -865,7 +865,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             let after = support::listing(case.layout().tod());
             let kept: Vec<_> = after
                 .iter()
-                .filter(|(name, _)| name.starts_with("setup-cut-"))
+                .filter(|(name, _)| name.starts_with("setup-") && name.len() == 38)
                 .cloned()
                 .collect();
             assert_eq!(kept, before, "each leftover keeps its inode");
@@ -883,7 +883,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             let after = support::listing(case.layout().tod());
             let kept: Vec<_> = after
                 .iter()
-                .filter(|(name, _)| name.starts_with("setup-cut-"))
+                .filter(|(name, _)| name.starts_with("setup-") && name.len() == 38)
                 .cloned()
                 .collect();
             assert_eq!(kept, before, "each leftover keeps its inode");
@@ -964,7 +964,7 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert!(ran.stdout.is_empty(), "{ran:?}");
         let line = format!("tod status: the stores did not open: {named}\n");
         assert_eq!(stderr(&ran), line);
-        let ninth = layout.tod().join("setup-cut-8");
+        let ninth = layout.tod().join(format!("setup-{:032x}", 8));
         std::fs::create_dir(&ninth).expect("a ninth leftover");
         let nine = format!("{tod}: 9 entries beside data, at the bound of 8");
         let again = support::spawn("child", CHILD, case.root(), &LINE);
@@ -994,7 +994,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         std::fs::create_dir(layout.data()).expect("an empty data directory");
         fixed("status", layout.data(), &[]);
         std::fs::remove_dir(layout.data()).expect("the empty data directory is removed");
-        std::fs::remove_dir(layout.tod().join("setup-cut-7")).expect("a leftover is removed");
+        std::fs::remove_dir(layout.tod().join(format!("setup-{:032x}", 7)))
+            .expect("a leftover is removed");
         let ran = status();
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         assert!(ran.stdout.is_empty(), "{ran:?}");
