@@ -6419,7 +6419,14 @@ mod cq_17_a_root_has_one_owning_process {
             })
         });
         assert_eq!(beside.status.code(), Some(1), "{beside:?}");
-        assert!(beside.stderr.is_empty(), "{beside:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&beside.stderr),
+            format!(
+                "tod serve: stores: {}: another process holds the lease\n",
+                layout.data().display()
+            ),
+            "{beside:?}"
+        );
         let out = String::from_utf8_lossy(&beside.stdout);
         let written: Vec<&str> = out
             .lines()
