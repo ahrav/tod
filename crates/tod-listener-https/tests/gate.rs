@@ -11,19 +11,25 @@ const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnecti
 fn causes() -> Vec<Cause> {
     let all = [
         Cause::Unwired,
+        Cause::Direct,
         Cause::Framing(Framing::Target),
         Cause::Framing(Framing::TransferEncoding),
         Cause::Framing(Framing::RepeatedLength),
         Cause::Framing(Framing::Length),
         Cause::Pair,
+        Cause::Principal,
+        Cause::Bound,
     ];
     let listed = |cause: Cause| match cause {
         Cause::Unwired => 0,
-        Cause::Framing(Framing::Target) => 1,
-        Cause::Framing(Framing::TransferEncoding) => 2,
-        Cause::Framing(Framing::RepeatedLength) => 3,
-        Cause::Framing(Framing::Length) => 4,
-        Cause::Pair => 5,
+        Cause::Direct => 1,
+        Cause::Framing(Framing::Target) => 2,
+        Cause::Framing(Framing::TransferEncoding) => 3,
+        Cause::Framing(Framing::RepeatedLength) => 4,
+        Cause::Framing(Framing::Length) => 5,
+        Cause::Pair => 6,
+        Cause::Principal => 7,
+        Cause::Bound => 8,
     };
     for (at, cause) in all.iter().enumerate() {
         assert_eq!(listed(*cause), at, "{cause:?} stands once, in its place");
@@ -84,6 +90,42 @@ mod gt_2_one_refusal {
     use super::*;
 
     #[test]
+    fn the_gate_source_returns_on_direct_before_looking_up_the_principal() {
+        let source = include_str!("../src/gate.rs");
+        let guards = "if !self.wired() { return Err(Cause::Unwired); } if connection == Connection::Direct { return Err(Cause::Direct); }";
+        let lookup = "let principal = principal(head).ok_or(Cause::Principal)?;";
+        let check = |source: &str| {
+            let code = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.starts_with("//"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let Some((_, body)) = code.split_once("fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> { ") else { return false; };
+            body.starts_with(guards)
+                && body.split_once("Ok(Admission {").is_some_and(|(decision, _)| decision.contains(lookup))
+                && code.matches("principal(").count() == 3 // The accessor, the lookup function and its call.
+                && code.matches("PRINCIPAL_HEADER").count() == 2
+                && code.to_ascii_lowercase().matches("x-tod-principal").count() == 1
+                && code.contains("fn principal(head: &Head) -> Option<String> { let mut values = head.values(PRINCIPAL_HEADER);")
+        };
+        assert!(check(source));
+        let early = source.replace(lookup, "").replace(
+            "if connection == Connection::Direct",
+            &format!("{lookup} if connection == Connection::Direct"),
+        );
+        assert!(
+            !check(&early),
+            "moving the lookup before the return must fail"
+        );
+        let extra = source.replace(
+            lookup,
+            &format!("let _ = head.values(PRINCIPAL_HEADER); {lookup}"),
+        );
+        assert!(!check(&extra), "a second principal header access must fail");
+    }
+
+    #[test]
     fn every_cause_on_either_connection_gives_the_one_refusal() {
         for cause in causes() {
             for connection in [Connection::Direct, Connection::Verified] {
@@ -127,54 +169,55 @@ mod gt_3_action_by_exact_pair {
         }
     }
 
+    const MISSES: [(&str, &str); 43] = [
+        ("GET", "/v1/health/"),
+        ("GET", "/v1/health?x=1"),
+        ("GET", "//v1/health"),
+        ("GET", "/v1//health"),
+        ("GET", "/v1/h%65alth"),
+        ("GET", "/V1/HEALTH"),
+        ("GET", "/v1/Health"),
+        ("get", "/v1/health"),
+        ("post", "/v1/intake"),
+        ("HEAD", "/v1/health"),
+        ("OPTIONS", "/v1/health"),
+        ("OPTIONS", "*"),
+        ("POST", "/v1/health"),
+        ("POST", "/v1/reports"),
+        ("GET", "/v1/intake"),
+        ("GET", "/v1/operator"),
+        ("PUT", "/v1/intake"),
+        ("GET", "http://localhost/v1/health"),
+        ("GET", "https://localhost/v1/health"),
+        ("GET", "/v1/health#x"),
+        ("GET", "/v1/health "),
+        ("GET", ""),
+        ("", "/v1/health"),
+        ("GET", "/v1/%68ealth"),
+        ("GET", "/v1/healt%68"),
+        ("GET", "/%76%31/health"),
+        ("GET", "/v1%2Fhealth"),
+        ("GET", "/v1%2fhealth"),
+        ("GET", "/v1/health%00"),
+        ("GET", "/v1/health%20"),
+        ("GET", "/v1/./health"),
+        ("GET", "/./v1/health"),
+        ("GET", "/v1/health/."),
+        ("GET", "/v1/../v1/health"),
+        ("GET", "/v1/health;x=1"),
+        ("GET", "/v1;x/health"),
+        ("GET", "/v1/health&x=1"),
+        ("GET", " /v1/health"),
+        ("GET ", "/v1/health"),
+        (" GET", "/v1/health"),
+        ("GET", "v1/health"),
+        ("GET", "/v1/health\t"),
+        ("GET", "/v1\\health"),
+    ];
+
     #[test]
     fn each_near_miss_selects_no_action() {
-        let misses = [
-            ("GET", "/v1/health/"),
-            ("GET", "/v1/health?x=1"),
-            ("GET", "//v1/health"),
-            ("GET", "/v1//health"),
-            ("GET", "/v1/h%65alth"),
-            ("GET", "/V1/HEALTH"),
-            ("GET", "/v1/Health"),
-            ("get", "/v1/health"),
-            ("post", "/v1/intake"),
-            ("HEAD", "/v1/health"),
-            ("OPTIONS", "/v1/health"),
-            ("OPTIONS", "*"),
-            ("POST", "/v1/health"),
-            ("POST", "/v1/reports"),
-            ("GET", "/v1/intake"),
-            ("GET", "/v1/operator"),
-            ("PUT", "/v1/intake"),
-            ("GET", "http://localhost/v1/health"),
-            ("GET", "https://localhost/v1/health"),
-            ("GET", "/v1/health#x"),
-            ("GET", "/v1/health "),
-            ("GET", ""),
-            ("", "/v1/health"),
-            ("GET", "/v1/%68ealth"),
-            ("GET", "/v1/healt%68"),
-            ("GET", "/%76%31/health"),
-            ("GET", "/v1%2Fhealth"),
-            ("GET", "/v1%2fhealth"),
-            ("GET", "/v1/health%00"),
-            ("GET", "/v1/health%20"),
-            ("GET", "/v1/./health"),
-            ("GET", "/./v1/health"),
-            ("GET", "/v1/health/."),
-            ("GET", "/v1/../v1/health"),
-            ("GET", "/v1/health;x=1"),
-            ("GET", "/v1;x/health"),
-            ("GET", "/v1/health&x=1"),
-            ("GET", " /v1/health"),
-            ("GET ", "/v1/health"),
-            (" GET", "/v1/health"),
-            ("GET", "v1/health"),
-            ("GET", "/v1/health\t"),
-            ("GET", "/v1\\health"),
-        ];
-        for (method, target) in misses {
+        for (method, target) in MISSES {
             assert_eq!(
                 Action::select(method, target),
                 None,
@@ -210,6 +253,123 @@ mod gt_3_action_by_exact_pair {
                 "{method} {target}"
             );
         }
+    }
+
+    #[test]
+    fn each_near_miss_reads_the_refusal_through_a_wired_listener_on_a_verified_connection() {
+        use tod_listener_https::{Closed, Code, Outcome};
+        let served = super::wired::served();
+        let line = |method: &str, target: &str| {
+            let lines =
+                "Host: localhost\r\nx-tod-principal: arn:case:role/front\r\nContent-Length: 0";
+            format!("{method} {target} HTTP/1.1\r\n{lines}\r\n\r\n").into_bytes()
+        };
+        let admitted = tod_listener_https::Answer {
+            code: tod_listener_https::Code::Ok,
+            body: b"{}".to_vec(),
+        };
+        let pairs = [
+            ("POST", "/v1/intake"),
+            ("GET", "/v1/health"),
+            ("GET", "/v1/reports"),
+            ("POST", "/v1/operator"),
+        ];
+        for (method, target) in pairs {
+            let (outcome, answer) = super::wired::exchange(&served, &line(method, target));
+            assert_eq!(outcome, Outcome::Answered(Code::Ok), "{method} {target}");
+            assert_eq!(answer, admitted.bytes(), "the control: {method} {target}");
+        }
+        let mut unparsed = Vec::new();
+        for (method, target) in MISSES {
+            let request = line(method, target);
+            let (outcome, answer) = super::wired::exchange(&served, &request);
+            match outcome {
+                Outcome::Refused => assert_eq!(answer, REFUSAL, "{method:?} {target:?}"),
+                Outcome::Closed(Closed::Head(HeadError::Malformed)) => {
+                    assert!(answer.is_empty(), "{method:?} {target:?}: no HTTP byte");
+                    unparsed.push((method, target));
+                }
+                other => panic!("{method:?} {target:?}: unexpected listener outcome {other:?}"),
+            }
+        }
+        let spaced = [
+            ("GET", "/v1/health "),
+            ("GET", ""),
+            ("", "/v1/health"),
+            ("GET", " /v1/health"),
+            ("GET ", "/v1/health"),
+            (" GET", "/v1/health"),
+            ("GET", "/v1/health\t"),
+        ];
+        assert_eq!(
+            unparsed, spaced,
+            "the near misses whose request line no head holds"
+        );
+        let refused = u64::try_from(MISSES.len() - unparsed.len()).expect("a count");
+        let read = served.refusals.read();
+        assert_eq!((read.direct, read.verified), (0, refused));
+        let calls = served.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls, 4, "the handler ran for the four pairs alone");
+    }
+
+    #[test]
+    fn each_near_miss_reads_the_refusal_from_the_bound_workers_of_a_wired_listener() {
+        let served = super::wired::workers();
+        let line = |method: &str, target: &str| {
+            let lines =
+                "Host: localhost\r\nx-tod-principal: arn:case:role/front\r\nContent-Length: 0";
+            format!("{method} {target} HTTP/1.1\r\n{lines}\r\n\r\n").into_bytes()
+        };
+        let admitted = tod_listener_https::Answer {
+            code: tod_listener_https::Code::Ok,
+            body: b"{}".to_vec(),
+        };
+        let pairs = [
+            ("POST", "/v1/intake"),
+            ("GET", "/v1/health"),
+            ("GET", "/v1/reports"),
+            ("POST", "/v1/operator"),
+        ];
+        for (method, target) in pairs {
+            let answer = super::wired::answer(&served, &line(method, target));
+            assert_eq!(answer, admitted.bytes(), "the control: {method} {target}");
+        }
+        let mut unparsed = Vec::new();
+        for (method, target) in MISSES {
+            let request = line(method, target);
+            let answer = super::wired::answer(&served, &request);
+            match read_head(&mut &request[..]) {
+                Ok(_) => assert_eq!(answer, REFUSAL, "{method:?} {target:?}"),
+                Err(error) => {
+                    let closed = (error, answer.as_slice());
+                    let shown = format!("{method:?} {target:?}");
+                    assert_eq!(
+                        closed,
+                        (HeadError::Malformed, &b""[..]),
+                        "{shown}: no HTTP byte"
+                    );
+                    unparsed.push((method, target));
+                }
+            }
+        }
+        let spaced = [
+            ("GET", "/v1/health "),
+            ("GET", ""),
+            ("", "/v1/health"),
+            ("GET", " /v1/health"),
+            ("GET ", "/v1/health"),
+            (" GET", "/v1/health"),
+            ("GET", "/v1/health\t"),
+        ];
+        assert_eq!(
+            unparsed, spaced,
+            "the near misses whose request line no head holds"
+        );
+        let refused = u64::try_from(MISSES.len() - unparsed.len()).expect("a count");
+        let read = served.refusals.read();
+        assert_eq!((read.direct, read.verified), (0, refused));
+        let calls = served.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls, 4, "the handler ran for the four pairs alone");
     }
 }
 
@@ -540,5 +700,215 @@ mod ls_3_head_bounds_and_framing {
         }
         let cut = b"GET /v1/health HTTP/1.1\r\nHost: h\r\n";
         assert_eq!(read_head(&mut &cut[..]).err(), Some(HeadError::Ended));
+    }
+}
+
+mod wired {
+    use std::io::{self, Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
+    use rustls::version::TLS13;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+    use tod_listener_https::{Answer, Code, Gate, Handler, Listener, Outcome, Refusals, Serving};
+
+    /// `GUARD` bounds each wait of `exchange`: the connect, the accept, each read and write of the probe, and the
+    /// receipt of the listener's outcome.
+    const GUARD: Duration = Duration::from_secs(60);
+
+    pub(super) struct Served {
+        listener: Arc<Listener>,
+        socket: TcpListener,
+        handler: Arc<Handler>,
+        config: Arc<ClientConfig>,
+        pub(super) refusals: Refusals,
+        pub(super) calls: Arc<AtomicUsize>,
+    }
+
+    /// The gate trusts the client's self-signed `front` certificate.
+    pub(super) fn served() -> Served {
+        let authority_key = KeyPair::generate().expect("a key");
+        let mut authority = CertificateParams::new(Vec::new()).expect("parameters");
+        authority.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let authority_cert = authority
+            .self_signed(&authority_key)
+            .expect("the authority");
+        let leaf_key = KeyPair::generate().expect("a key");
+        let leaf = CertificateParams::new(vec!["localhost".to_owned()]).expect("parameters");
+        let leaf = leaf
+            .signed_by(&leaf_key, &Issuer::new(authority, authority_key))
+            .expect("the leaf");
+        let front_key = KeyPair::generate().expect("a key");
+        let front = CertificateParams::default()
+            .self_signed(&front_key)
+            .expect("the front");
+        let gate = Gate::anchored(&front.pem()).expect("the trust anchor");
+        let refusals = gate.refusals();
+        let chain = leaf.pem() + &authority_cert.pem();
+        let listener =
+            Listener::new(&leaf_key.serialize_pem(), &chain, gate).expect("the listener");
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a bind on loopback");
+        socket
+            .set_nonblocking(true)
+            .expect("an accept that returns at once");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let handler: Handler = Box::new(move |admission, _| {
+            assert_eq!(admission.principal(), "arn:case:role/front");
+            counted.fetch_add(1, Ordering::SeqCst);
+            Answer {
+                code: Code::Ok,
+                body: b"{}".to_vec(),
+            }
+        });
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(authority_cert.der().clone())
+            .expect("the authority");
+        #[expect(
+            deprecated,
+            reason = "the case's client runs on the listener's one provider"
+        )]
+        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let key = PrivatePkcs8KeyDer::from(front_key.serialize_der());
+        let config = ClientConfig::builder_with_provider(ring)
+            .with_protocol_versions(&[&TLS13])
+            .expect("the version")
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![front.der().clone()], key.into())
+            .expect("the client's certificate");
+        Served {
+            listener: Arc::new(listener),
+            socket,
+            handler: Arc::new(handler),
+            config: Arc::new(config),
+            refusals,
+            calls,
+        }
+    }
+
+    /// `accepted` relies on `served` setting the listener to nonblocking mode so it can check the accept deadline.
+    fn accepted(socket: &TcpListener) -> TcpStream {
+        let deadline = Instant::now() + GUARD;
+        loop {
+            match socket.accept() {
+                Ok((peer, _)) => {
+                    peer.set_nonblocking(false).expect("a blocking peer");
+                    return peer;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no probe connection reached the accept inside the guard"
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("the probe connection: {error}"),
+            }
+        }
+    }
+
+    /// `exchange` runs `Listener::connection` on a detached thread and waits up to `GUARD` for its outcome. A
+    /// receive timeout fails the case.
+    pub(super) fn exchange(served: &Served, request: &[u8]) -> (Outcome, Vec<u8>) {
+        let name = ServerName::try_from("localhost").expect("a name");
+        let tls = ClientConnection::new(Arc::clone(&served.config), name).expect("a client");
+        let address = served.socket.local_addr().expect("the bound address");
+        let socket = TcpStream::connect_timeout(&address, GUARD).expect("a connection");
+        let peer = accepted(&served.socket);
+        let guard = Some(GUARD);
+        socket
+            .set_read_timeout(guard)
+            .expect("the probe's hang guard");
+        socket
+            .set_write_timeout(guard)
+            .expect("the probe's hang guard");
+        let (listener, handler) = (Arc::clone(&served.listener), Arc::clone(&served.handler));
+        let (sender, outcome) = mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = listener.connection(peer, Instant::now(), &Instant::now, &handler);
+            let _ = sender.send(outcome);
+        });
+        let mut stream = StreamOwned::new(tls, socket);
+        stream.write_all(request).expect("write request");
+        stream.flush().expect("flush request");
+        let mut answer = Vec::new();
+        let read = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        let late = matches!(
+            read,
+            Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        );
+        assert!(!late, "the probe ran past its hang guard");
+        let outcome = outcome.recv_timeout(GUARD);
+        (
+            outcome.expect("the listener returned inside the guard"),
+            answer,
+        )
+    }
+
+    pub(super) struct Workers {
+        _serving: Serving,
+        address: SocketAddr,
+        config: Arc<ClientConfig>,
+        pub(super) refusals: Refusals,
+        pub(super) calls: Arc<AtomicUsize>,
+    }
+
+    pub(super) fn workers() -> Workers {
+        let Served {
+            listener,
+            socket,
+            handler,
+            config,
+            refusals,
+            calls,
+        } = served();
+        drop(socket);
+        let listener = Arc::into_inner(listener).expect("the listener's one holder");
+        let handler = Arc::into_inner(handler).expect("the handler's one holder");
+        let bound = listener
+            .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .expect("a bind on loopback");
+        let address = bound.address();
+        let serving = bound.serve(handler).expect("the workers start");
+        Workers {
+            _serving: serving,
+            address,
+            config,
+            refusals,
+            calls,
+        }
+    }
+
+    pub(super) fn answer(served: &Workers, request: &[u8]) -> Vec<u8> {
+        let name = ServerName::try_from("localhost").expect("a name");
+        let tls = ClientConnection::new(Arc::clone(&served.config), name).expect("a client");
+        let socket = TcpStream::connect_timeout(&served.address, GUARD).expect("a connection");
+        let guard = Some(GUARD);
+        socket
+            .set_read_timeout(guard)
+            .expect("the probe's hang guard");
+        socket
+            .set_write_timeout(guard)
+            .expect("the probe's hang guard");
+        let mut stream = StreamOwned::new(tls, socket);
+        stream.write_all(request).expect("write request");
+        stream.flush().expect("flush request");
+        let mut answer = Vec::new();
+        let read = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        let late = matches!(
+            read,
+            Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        );
+        assert!(!late, "the probe ran past its hang guard");
+        answer
     }
 }
