@@ -145,7 +145,16 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
-        "fault" => {
+        #[cfg(target_os = "linux")]
+        "stalled shared" => {
+            support::fill(std::io::stdout());
+            (dir.clone(), support::no_stops())
+        }
+        "fault" | "fault shared" => {
+            #[cfg(target_os = "linux")]
+            if role == "fault shared" {
+                support::fill(std::io::stdout());
+            }
             let mut waits = 0;
             wait = Box::new(move |_| {
                 waits += 1;
@@ -944,6 +953,27 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert!(ran.stdout.is_empty(), "{ran:?}");
         let line = format!("tod status: the stores did not open: {named}\n");
         assert_eq!(stderr(&ran), line);
+        let fixed = |word: &str, path: &Path, task: &[&str]| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg(word).arg(path).args(task);
+            let ran = support::ran(command, word);
+            let row = format!("{word} {}", path.display());
+            assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{row}: {ran:?}");
+            let line = format!("tod {word}: the stores did not open\n");
+            assert_eq!(stderr(&ran), line, "{row}");
+        };
+        fixed("pause", layout.data(), &[]);
+        fixed("resume", layout.data(), &[]);
+        fixed(
+            "cancel",
+            layout.data(),
+            &["0123456789abcdef0123456789abcdef"],
+        );
+        fixed("status", &layout.tod().join("elsewhere"), &[]);
+        std::fs::create_dir(layout.data()).expect("an empty data directory");
+        fixed("status", layout.data(), &[]);
+        std::fs::remove_dir(layout.data()).expect("the empty data directory is removed");
         std::fs::remove_dir(layout.tod().join("setup-cut-7")).expect("a leftover is removed");
         let ran = status();
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
@@ -3827,6 +3857,24 @@ mod sv_27_the_start_line_follows_the_settled_start {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_late_line_on_one_blocked_stream_of_both_outputs_ends_the_child_at_status_1() {
+        for role in ["stalled shared", "fault shared"] {
+            let case = Case::new("serve-stalled-shared");
+            let (reader, writer) = std::io::pipe().expect("a pipe");
+            let shared = writer.try_clone().expect("a second handle of the pipe");
+            let mut command = support::rerun("child", role, case.root(), &LINE);
+            command.stdout(writer).stderr(shared);
+            let stand_in = support::StandIn::serving(&support::keys());
+            support::give(&mut command, &stand_in, &support::references());
+            let ran = support::Child::start(command, role).ended();
+            assert_eq!(ran.status.code(), Some(1), "{role}: {ran:?}");
+            drop(reader);
+            case.finish();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_standard_output_that_blocks_holds_the_start_line_and_not_the_worker() {
         use support::OUT;
         let case = Case::new("serve-stalled-out");
@@ -5274,6 +5322,29 @@ mod sv_27_the_listeners_rows {
         let port = taken.local_addr().expect("the port").port().to_string();
         let words = line_with("--port", &port);
         let ran = support::spawn(CHILD, CHILD, case.root(), &words);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!("tod serve: listener: 127.0.0.1:{port}: Bind(AddrInUse)\n");
+        assert_eq!(stderr(&ran), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        drop(taken);
+        case.finish();
+    }
+
+    #[test]
+    fn an_unwired_gate_s_taken_port_is_named_at_the_address_of_its_bind() {
+        let case = Case::new("serve-row-bind-unwired");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
+        let port = taken.local_addr().expect("the port").port().to_string();
+        let mut words = line_with("--port", &port);
+        let at = words.iter().position(|word| *word == "--bind");
+        words[at.expect("the option's word") + 1] = "127.0.0.2";
+        let mut command = support::rerun(CHILD, CHILD, case.root(), &words);
+        let stand_in = support::StandIn::serving(&support::keys());
+        support::give(&mut command, &stand_in, &support::unwired());
+        let ran = support::ran_with(command, CHILD, "");
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         let line = format!("tod serve: listener: 127.0.0.1:{port}: Bind(AddrInUse)\n");
         assert_eq!(stderr(&ran), line);
@@ -7068,7 +7139,17 @@ mod the_state_directories_at_the_entry {
                 "no var" => {
                     set(case.root(), 0o500);
                     let absent = std::fs::symlink_metadata(&var).expect_err("no var");
-                    let refused = std::fs::create_dir(&var).expect_err("the root takes no var");
+                    let refused = match std::fs::create_dir(&var) {
+                        Err(refused) => refused,
+                        Ok(()) => {
+                            std::fs::remove_dir(&var).expect("the probe's var is removed");
+                            set(case.root(), 0o700);
+                            let arm = "no var: the process makes var under a root of mode 0500";
+                            support::waived("serve-state-dirs-no-var", arm);
+                            case.finish();
+                            continue;
+                        }
+                    };
                     (var.clone(), format!("{absent}: {refused}"))
                 }
                 _ => {
@@ -7085,11 +7166,13 @@ mod the_state_directories_at_the_entry {
             assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
             let line = format!("tod serve: root: {}: {found}\n", dir.display());
             assert_eq!(stderr(&ran), line, "{row}");
-            assert!(!case.layout().health().exists(), "{row}: no health file");
             set(case.root(), 0o700);
             if dir.is_dir() {
                 set(&dir, 0o700);
             }
+            let health = std::fs::symlink_metadata(case.layout().health());
+            let absent = health.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            assert!(absent, "{row}: no health file");
             case.finish();
         }
     }

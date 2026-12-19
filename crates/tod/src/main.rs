@@ -65,23 +65,15 @@ fn main() -> ExitCode {
                 Exit::Held
             }
             Err(_) => {
-                let data = command.root();
-                let beside = || {
-                    let layout = Layout::new(data.ancestors().nth(3)?).ok()?;
-                    let absolute = std::path::absolute(data).ok()?;
-                    let same = absolute.components().eq(layout.data().components());
-                    let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
-                    (same && std::fs::symlink_metadata(data).is_err_and(gone)).then_some(())?;
-                    let text = layout.crowded().ok()??;
-                    Some(format!(": {}: {text}", layout.tod().display()))
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
                 };
-                let clause = (command.word() == "status").then(beside).flatten();
-                let clause = clause.unwrap_or_default();
-                let _ = writeln!(
-                    err,
-                    "tod {}: the stores did not open{clause}",
-                    command.word()
-                );
+                let clause = beside.map(|text| format!(": {text}")).unwrap_or_default();
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok((stores, _lease)) => {

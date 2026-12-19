@@ -1,7 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "listener-https")]
-use std::{collections::BTreeSet, fmt::Display, io::Write, net::IpAddr, net::SocketAddrV4};
+use std::{
+    collections::BTreeSet,
+    fmt::Display,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -118,7 +123,8 @@ pub fn wire(
     };
     let clock = Arc::new(OsClock::system());
     if let Err((dir, error)) = layout.made() {
-        return said(dir.display(), setup::unmade(dir, &error));
+        let (entry, found) = setup::unmade(dir, &error);
+        return said(entry, found);
     }
     let lock = match stores::lock(layout.tod()) {
         Ok(lock) => lock,
@@ -162,7 +168,7 @@ pub fn wire(
         }),
         Err(refusal) => {
             let _ = health.write(Status::Unhealthy(refusal.reason()));
-            let _ = writeln!(std::io::stderr(), "tod serve: {refusal}");
+            super::said(refusal);
             None
         }
     }
@@ -170,7 +176,7 @@ pub fn wire(
 
 #[cfg(feature = "listener-https")]
 fn said(entry: impl Display, found: impl Display) -> Option<Wired> {
-    let _ = writeln!(std::io::stderr(), "tod serve: root: {entry}: {found}");
+    super::said(super::rooted(entry, found));
     None
 }
 
@@ -190,19 +196,35 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
         None => Gate::unwired(),
         Some(anchor) => {
             let bundle = read(anchor, Kind::Plain, Reason::Gate, "the anchor reference")?;
-            let refused =
-                |error| Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"));
-            Gate::anchored(&bundle).map_err(refused)?
+            Gate::anchored(&bundle).map_err(|error| {
+                Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"))
+            })?
         }
     };
-    let address = SocketAddrV4::new(args.bind(), args.port());
-    let refusal = |error| match error {
-        ListenerError::Anchor => Refusal::new(Reason::Gate, address, format!("{error:?}")),
-        _ => Refusal::new(Reason::Listener, address, format!("{error:?}")),
+    let asked = SocketAddrV4::new(args.bind(), args.port());
+    let host = if gate.wired() {
+        args.bind()
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let tried = SocketAddrV4::new(host, args.port());
+    let failed = |error| {
+        let anchor = matches!(error, ListenerError::Anchor);
+        let reason = if anchor {
+            Reason::Gate
+        } else {
+            Reason::Listener
+        };
+        let at = if matches!(error, ListenerError::Bind(_)) {
+            tried
+        } else {
+            asked
+        };
+        Refusal::new(reason, at, format!("{error:?}"))
     };
     Listener::new(&key, &chain, gate)
         .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
-        .map_err(refusal)
+        .map_err(failed)
 }
 
 #[cfg(feature = "listener-https")]
@@ -227,6 +249,7 @@ fn open(
         std::fs::File::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     producer_directory
         .try_lock_shared()
+        .map_err(std::io::Error::from)
         .map_err(refused(Reason::Spool, spool.display()))?;
     drop(producer_directory);
     let producer = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
@@ -283,12 +306,14 @@ fn registered_in(
         let found = format!("the blob of no bytes does not read back: {found}");
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
-    let spool = at(super::layout::SPOOL);
     let last = opened.spool.last(&setup::source());
-    let last = last.map_err(super::health::refused(Reason::Spool, spool.display()))?;
+    let spool =
+        |error| super::health::refused(Reason::Spool, at(super::layout::SPOOL).display())(error);
+    let last = last.map_err(spool)?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
+        let spool = at(super::layout::SPOOL);
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     Ok(compartment)

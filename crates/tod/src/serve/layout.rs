@@ -63,16 +63,16 @@ impl Layout {
         self.made().map_err(|(_, error)| error)
     }
 
-    /// `made` pairs a missing-parent error with `self.tod()`, a `run_user` error with `var`, and a
+    /// `made` pairs a missing-parent error with `self.tod()`, a `run_user` error with `None`, and a
     /// `make_owned_dir` error with its target path.
-    pub fn made(&self) -> Result<(), (&Path, io::Error)> {
+    pub fn made(&self) -> Result<(), (Option<&Path>, io::Error)> {
         let var = self
             .tod
             .parent()
-            .ok_or((self.tod(), io::ErrorKind::InvalidInput.into()))?;
-        let uid = stores::run_user().map_err(|error| (var, error))?;
-        stores::make_owned_dir(var, uid).map_err(|error| (var, error))?;
-        stores::make_owned_dir(&self.tod, uid).map_err(|error| (self.tod(), error))
+            .ok_or((Some(self.tod()), io::ErrorKind::InvalidInput.into()))?;
+        let uid = stores::run_user().map_err(|error| (None, error))?;
+        stores::make_owned_dir(var, uid).map_err(|error| (Some(var), error))?;
+        stores::make_owned_dir(&self.tod, uid).map_err(|error| (Some(self.tod()), error))
     }
 
     pub fn make_client(&self) -> io::Result<()> {
@@ -91,10 +91,22 @@ impl Layout {
     }
 
     /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
-    /// `LEFTOVERS`.
+    /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
+    /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {
         let count = self.leftovers()?;
         let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
         Ok((count >= LEFTOVERS).then(text))
+    }
+
+    #[must_use]
+    pub fn beside(data: &Path) -> Option<String> {
+        let layout = Self::new(data.ancestors().nth(3)?).ok()?;
+        let absolute = std::path::absolute(data).ok()?;
+        let same = absolute.components().eq(layout.data().components());
+        let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+        (same && fs::symlink_metadata(data).is_err_and(gone)).then_some(())?;
+        let text = layout.crowded().ok()??;
+        Some(format!("{}: {text}", layout.tod().display()))
     }
 }

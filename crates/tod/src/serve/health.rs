@@ -63,6 +63,8 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl Error for Refusal {}
+
 /// For `map_err`, `refused` produces a `Refusal` whose `found` text joins the error's text and the text of each
 /// `source` behind it with `: `.
 pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnce(E) -> Refusal {

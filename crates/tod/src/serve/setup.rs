@@ -102,9 +102,10 @@ pub fn set_up_named(
         let found = mask.map_or_else(|| "unreadable".to_owned(), |mask| format!("{mask:04o}"));
         return Err(Refusal::new(Reason::Stores, "the process's mask", found));
     }
-    layout
-        .made()
-        .map_err(|(dir, error)| Refusal::new(Reason::Stores, dir.display(), unmade(dir, &error)))?;
+    layout.made().map_err(|(dir, error)| {
+        let (entry, found) = unmade(dir, &error);
+        Refusal::new(Reason::Stores, entry, found)
+    })?;
     let (tod, data) = (layout.tod(), layout.data());
     let lease = match fs::symlink_metadata(data) {
         Ok(found) if found.is_dir() => stores::lock(data)
@@ -122,7 +123,8 @@ pub fn set_up_named(
     open(layout, store_clock, lease, fns)
 }
 
-pub(super) fn described(path: &Path) -> String {
+#[cfg(test)]
+fn described(path: &Path) -> String {
     stated(fs::symlink_metadata(path))
 }
 
@@ -147,8 +149,18 @@ fn state(found: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn unmade(dir: &Path, error: &io::Error) -> String {
-    format!("{}: {error}", described(dir))
+pub(super) fn unmade(dir: Option<&Path>, error: &io::Error) -> (String, String) {
+    let Some(dir) = dir else {
+        return ("the run's user".to_owned(), error.to_string());
+    };
+    let found = fs::symlink_metadata(dir);
+    let text = error.to_string();
+    let found = if found.as_ref().is_err_and(|read| read.to_string() == text) {
+        text
+    } else {
+        format!("{}: {text}", stated(found))
+    };
+    (dir.display().to_string(), found)
 }
 
 fn locked(unlocked: Unlocked, dir: &Path, held: &str) -> Refusal {
@@ -236,12 +248,15 @@ fn unclosed(staging: &Path) -> io::Result<Option<(Reason, PathBuf)>> {
 }
 
 pub(crate) fn private(path: &Path, dir: bool, uid: u32) -> bool {
-    let kind = |found: &fs::Metadata| match dir {
+    fs::symlink_metadata(path).is_ok_and(|found| kept(&found, dir, uid))
+}
+
+fn kept(found: &fs::Metadata, dir: bool, uid: u32) -> bool {
+    let kind = match dir {
         true => found.is_dir() && found.mode() & 0o700 == 0o700,
         false => found.is_file() && found.nlink() == 1,
     };
-    let owned = |found: fs::Metadata| found.uid() == uid && found.mode() & 0o077 == 0;
-    fs::symlink_metadata(path).is_ok_and(|found| kind(&found) && owned(found))
+    kind && found.uid() == uid && found.mode() & 0o077 == 0
 }
 
 #[cfg(test)]
@@ -275,25 +290,21 @@ fn register(
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     stops: &Stops,
 ) -> Result<(), Refusal> {
-    let (records, blobs) = (staging.join(RECORDS), staging.join(BLOBS));
-    let now = made
-        .records
-        .now()
-        .map_err(refused(Reason::Stores, records.display()))?;
+    let records = |error| refused(Reason::Stores, staging.join(RECORDS).display())(error);
+    let now = made.records.now().map_err(records)?;
     let scope = ScopeId::mint(clock.now(), entropy.next_u128())
         .filter(|scope| *scope != ScopeId::STORE)
         .ok_or_else(|| {
             let found = "the minted scope id is absent or the store's own";
-            Refusal::new(Reason::Stores, records.display(), found)
+            Refusal::new(Reason::Stores, staging.join(RECORDS).display(), found)
         })?;
     let compartment = CompartmentId::of(scope);
     let authority = publish.iter().fold(
         Authority::empty().with_read(compartment),
         |authority, destination| authority.with_publish(destination.clone()),
     );
-    made.blobs
-        .put(compartment, &[])
-        .map_err(refused(Reason::Stores, blobs.display()))?;
+    let blobs = |error| refused(Reason::Stores, staging.join(BLOBS).display())(error);
+    made.blobs.put(compartment, &[]).map_err(blobs)?;
     stops(Stop::BlobPut);
     let record = Scope::new(
         scope,
@@ -306,9 +317,8 @@ fn register(
     let registration = Transaction::new()
         .put(Record::Scope(record), Expect::Absent)
         .put(Record::SourceCursor(cursor), Expect::Absent);
-    made.records
-        .commit(registration)
-        .map_err(refused(Reason::Stores, records.display()))?;
+    let records = |error| refused(Reason::Stores, staging.join(RECORDS).display())(error);
+    made.records.commit(registration).map_err(records)?;
     stops(Stop::Registered);
     Ok(())
 }
@@ -339,11 +349,11 @@ fn open(
         on_xfs(fns, path, *reason)?;
     }
     let uid = stores::run_user().map_err(refused(Reason::Stores, "the run's user"))?;
-    if let Some((path, _, reason)) = parts
-        .iter()
-        .find(|(path, dir, _)| !private(path, *dir, uid))
-    {
-        return Err(Refusal::new(*reason, path.display(), described(path)));
+    for (path, dir, reason) in &parts {
+        let found = fs::symlink_metadata(path);
+        if !found.as_ref().is_ok_and(|found| kept(found, *dir, uid)) {
+            return Err(Refusal::new(*reason, path.display(), stated(found)));
+        }
     }
     let main = spool.join(tod_intake_spool::FILE_NAME);
     let found = fs::symlink_metadata(&main);
@@ -402,9 +412,33 @@ mod tests {
     use std::fs::{self, DirBuilder, Permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
-    use super::{compartments, described, private};
+    use super::{compartments, described, private, unmade};
     use crate::stores::{self, Scratch};
 
+    #[test]
+    fn an_unmade_directory_s_read_error_equal_to_its_making_s_error_is_named_once() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-unmade").expect("a new scratch directory");
+        let var = case.path().join("absent").join("var");
+        let read = fs::symlink_metadata(&var).expect_err("no var");
+        let making = fs::create_dir(&var).expect_err("no parent of var");
+        assert_eq!(read.to_string(), making.to_string());
+        let named = var.display().to_string();
+        assert_eq!(
+            unmade(Some(&var), &making),
+            (named.clone(), read.to_string())
+        );
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            unmade(Some(&var), &denied),
+            (named, format!("{read}: {denied}"))
+        );
+        let user = ("the run's user".to_owned(), denied.to_string());
+        assert_eq!(unmade(None, &denied), user);
+        case.remove(&[], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
     #[test]
     fn an_entry_is_described_by_its_kind_its_mode_its_user_and_its_names() {
         let binary = std::env::current_exe().expect("the test binary");

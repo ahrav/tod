@@ -236,27 +236,44 @@ impl Faults {
     /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.records.fault().is_some()
-            || self.blobs.fault().is_some()
-            || self.spool.is_dead()
-            || self.producer.is_dead()
+        self.first().is_some()
     }
 
     /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
     #[must_use]
     pub fn named(&self, data: &Path) -> Option<Refusal> {
-        let at =
-            |part, found: String| Refusal::new(Reason::Stores, data.join(part).display(), found);
-        let (records, blobs) = (self.records.fault(), self.blobs.fault());
-        let dead =
-            |handle: &IntakeSpool, found: &str| handle.is_dead().then(|| at(SPOOL, found.into()));
-        records
-            .map(|fault| at(RECORDS, fault.to_string()))
-            .or_else(|| blobs.map(|fault| at(BLOBS, fault.to_string())))
-            .or_else(|| dead(&self.spool, "the spool's handle is dead"))
-            .or_else(|| dead(&self.producer, "the producer's handle is dead"))
+        let (part, found) = match self.first()? {
+            Faulted::Records(fault) => (RECORDS, fault.to_string()),
+            Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
+            Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
+            Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+        };
+        Some(Refusal::new(FAULTED, data.join(part).display(), found))
+    }
+
+    fn first(&self) -> Option<Faulted> {
+        if let Some(fault) = self.records.fault() {
+            return Some(Faulted::Records(fault));
+        }
+        if let Some(fault) = self.blobs.fault() {
+            return Some(Faulted::Blobs(fault));
+        }
+        if self.spool.is_dead() {
+            return Some(Faulted::Spool);
+        }
+        self.producer.is_dead().then_some(Faulted::Producer)
     }
 }
+
+enum Faulted {
+    Records(tod_store_sqlite::Fault),
+    Blobs(tod_blob_fs::Fault),
+    Spool,
+    Producer,
+}
+
+/// The health status and the refusal returned by `named` share the same fault reason.
+const FAULTED: Reason = Reason::Stores;
 
 #[must_use]
 pub fn run(
@@ -318,7 +335,7 @@ fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
 /// Writes `unhealthy` with the reason `stores` and answers 1, whatever the write answers.
 #[must_use]
 pub fn unhealthy(health: &mut HealthFile) -> u8 {
-    let _ = health.write(Status::Unhealthy(Reason::Stores));
+    let _ = health.write(Status::Unhealthy(FAULTED));
     1
 }
 
