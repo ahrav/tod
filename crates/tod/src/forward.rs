@@ -39,13 +39,11 @@ pub struct Front {
 /// only if `stores::resolve` resolves both `TOD_FRONT_FOR` and `root` to the same path.
 pub fn named(root: &Path, values: [Option<OsString>; 3]) -> Option<Front> {
     let [served, address, region] = values;
-    let served = stores::resolve(Path::new(&served?)).ok()?;
-    if served != stores::resolve(root).ok()? {
-        return None;
-    }
+    let same_root = stores::resolve(Path::new(&served?)).ok()? == stores::resolve(root).ok()?;
     let (address, region) = (address?.into_string().ok()?, region?.into_string().ok()?);
     let visible = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic());
-    let sound = address.starts_with("https://")
+    let sound = same_root
+        && address.starts_with("https://")
         && visible(&address)
         && !address.contains('@')
         && visible(&region)
@@ -101,12 +99,16 @@ pub fn held(
         _ => format!(r#"{{"v":1,"command":"{word}"}}"#),
     };
     let mut ended = None;
-    let _ = load::within(&client.scratch, |home| {
-        let (home, region) = (home.to_path_buf(), front.region);
-        let reader = Reader::new(client.program, region, home, client.deadline, client.wait);
-        ended = Some(reader.operate(&front.address, &request));
-        Ok::<(), io::Error>(())
-    });
+    if let (Ok(scratch), Ok(root)) = (client.scratch.canonicalize(), command.root().canonicalize())
+        && !scratch.starts_with(root)
+    {
+        let _ = load::within(&client.scratch, |home| {
+            let (home, region) = (home.to_path_buf(), front.region);
+            let reader = Reader::new(client.program, region, home, client.deadline, client.wait);
+            ended = Some(reader.operate(&front.address, &request));
+            Ok::<(), io::Error>(())
+        });
+    }
     let (exit, line) = match ended {
         None | Some(Err(Fault::Start | Fault::Home)) => (Exit::Held, UNSENT),
         Some(Ok((Some(0), output))) => match answer(&output) {
@@ -123,9 +125,8 @@ pub fn held(
 fn answer(output: &[u8]) -> Option<Answer> {
     let answer: Answer = serde_json::from_slice(output).ok()?;
     let clean = |lines: &[String]| lines.iter().all(|line| !line.contains(char::is_control));
-    let object = output.trim_ascii_start().starts_with(b"{");
-    let sound = object && clean(&answer.out) && clean(&answer.err) && answer.v == 1;
-    (sound && answer.exit <= 1).then_some(answer)
+    let valid = answer.v == 1 && answer.exit <= 1 && clean(&answer.out) && clean(&answer.err);
+    (valid && output.trim_ascii_start().starts_with(b"{")).then_some(answer)
 }
 
 fn printed(word: &str, answer: &Answer, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
@@ -138,9 +139,8 @@ fn printed(word: &str, answer: &Answer, out: &mut dyn Write, err: &mut dyn Write
     for line in &answer.err {
         let _ = writeln!(err, "{line}");
     }
-    if answer.exit == 0 {
-        Exit::Ran
-    } else {
-        Exit::Failed
+    match answer.exit {
+        0 => Exit::Ran,
+        _ => Exit::Failed,
     }
 }

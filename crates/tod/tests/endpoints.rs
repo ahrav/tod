@@ -3013,7 +3013,7 @@ mod held_words_go_through_the_front {
     #[test]
     fn an_output_that_is_no_answer_reads_as_no_answer() {
         let front = Front::new();
-        let root = front.scratch.root().to_path_buf();
+        let root = front.dir.root().to_path_buf();
         let mut padded = br#"{"v":1,"exit":0,"out":[],"err":[]}"#.to_vec();
         padded.resize(OPERATOR_BOUND + 1, b' ');
         let whole = br#"{"v":1,"exit":0,"out":["x"],"err":[]}"#.to_vec();
@@ -3057,7 +3057,7 @@ mod held_words_go_through_the_front {
     #[test]
     fn nothing_sent_keeps_status_3() {
         let front = Front::new();
-        let root = front.scratch.root().to_path_buf();
+        let root = front.dir.root().to_path_buf();
         let held = |client: Client| {
             let given = (named(&root), client);
             front.ran(
@@ -3149,6 +3149,20 @@ mod held_words_go_through_the_front {
             );
             assert_eq!(ran, due);
         }
+        let starts = front.starts();
+        for scratch in [&data, &data.join("records")] {
+            let mut client = front.client();
+            client.scratch = scratch.clone();
+            let ran = front.ran(&word(&["status", &root]), (named(&data), client), |_| {
+                Some((0, document.to_vec()))
+            });
+            assert_eq!(queue.drain(), Vec::new(), "scratch under the held root");
+            assert_eq!(
+                ran,
+                (Exit::Held, String::new(), format!("tod status: {UNSENT}\n"))
+            );
+        }
+        assert_eq!(front.starts(), starts, "no client for overlapping scratch");
         drop(tod::stores::open(&data).expect("the stores open on the root"));
         assert_ne!(
             queue.drain(),
@@ -3226,7 +3240,7 @@ mod held_words_go_through_the_front {
     #[test]
     fn a_failed_write_of_standard_output_is_one_line_at_status_1() {
         let front = Front::new();
-        let root = front.scratch.root().to_path_buf();
+        let root = front.dir.root().to_path_buf();
         let document = br#"{"v":1,"exit":0,"out":["a line"],"err":["kept back"]}"#;
         let command = word(&["status", &root.display().to_string()]);
         for flush in [false, true] {
@@ -3275,21 +3289,21 @@ mod ep_8_the_wake_follows_each_command {
             operator("cancel", Some(&id)),
             post("/v1/operator", br#"{"v":1,"command":"stat"}"#),
         ];
-        let mut rows = Vec::new();
-        for body in &bodies {
+        for (index, body) in bodies.iter().enumerate() {
             let ahead = support::versioned(&*records);
             let _ = served.exchange(body);
-            rows.push((ahead, support::versioned(&*records)));
+            let behind = support::versioned(&*records);
+            let mut woken = woken.lock().unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                woken.as_slice(),
+                std::slice::from_ref(&behind),
+                "request {index}"
+            );
+            woken.clear();
+            if index == 1 {
+                assert_ne!(ahead, behind, "pause changes the rows");
+            }
         }
-        let woken = woken.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        assert_eq!(woken.len(), bodies.len(), "one wake for each request");
-        for (at, (woke, (_, behind))) in woken.iter().zip(&rows).enumerate() {
-            assert_eq!(woke, behind, "wake {at} reads the rows behind its answer");
-        }
-        assert_ne!(
-            rows[1].0, rows[1].1,
-            "the rows behind pause differ from those ahead of it"
-        );
         served.close();
         case.finish();
     }

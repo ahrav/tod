@@ -1351,6 +1351,23 @@ fn operated(read: Result<Operated, Fault>) -> Operated {
     read.expect("the operator child's end")
 }
 
+fn operator_reader(client: &Path, home: &Path) -> Reader {
+    Reader::new(
+        client.into(),
+        REGION.into(),
+        home.into(),
+        Duration::MAX,
+        Box::new(Ended::within),
+    )
+}
+
+impl Writer {
+    fn finished(self) -> io::Result<()> {
+        self.thread.join().expect("the writer");
+        self.result.recv().expect("the writer's result")
+    }
+}
+
 #[test]
 fn operate_hands_the_child_its_fixed_words_and_the_fixed_environment() {
     const CASE: &str = "operate_hands_the_child_its_fixed_words_and_the_fixed_environment";
@@ -1373,8 +1390,8 @@ fn operate_hands_the_child_its_fixed_words_and_the_fixed_environment() {
     let client = scratch.client("client", &[report, CALL].concat());
     let home = scratch.home();
     let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
-    let ended = operated(guarded(&client, &home).operate(FRONT, REQUEST));
-    written(writer);
+    let ended = operated(operator_reader(&client, &home).operate(FRONT, REQUEST));
+    writer.finished().expect("the answer written");
     assert_eq!(ended.0, Some(0));
     assert_eq!(&**ended.1, b"the answer");
 
@@ -1420,8 +1437,8 @@ fn operate_writes_the_model_where_the_client_looks_and_removes_it() {
     let client = scratch.client("client", &[report, CALL].concat());
     let home = scratch.home();
     let writer = answer(&scratch.pipe("operator"), Vec::new());
-    let ended = operated(guarded(&client, &home).operate(FRONT, REQUEST));
-    written(writer);
+    let ended = operated(operator_reader(&client, &home).operate(FRONT, REQUEST));
+    writer.finished().expect("the answer written");
     assert_eq!(ended.0, Some(0));
     assert_eq!(
         MODEL_PATH,
@@ -1487,7 +1504,7 @@ fn operate_refuses_a_home_that_holds_an_alias_a_model_or_a_link() {
     let scratch = Scratch::new("operator-steered");
     let client = scratch.client("client", &[MARK, CALL].concat());
     let (home, marker) = (scratch.home(), scratch.path("marker"));
-    let reader = guarded(&client, &home);
+    let reader = operator_reader(&client, &home);
     for tail in [
         "home/.aws",
         "home/.aws/cli",
@@ -1547,7 +1564,7 @@ fn operate_refuses_a_home_that_holds_an_alias_a_model_or_a_link() {
     let linked = scratch.own("linked");
     std::os::unix::fs::symlink(&elsewhere, &linked).expect("a link to a directory");
     fault_of(
-        guarded(&client, &linked).operate(FRONT, REQUEST),
+        operator_reader(&client, &linked).operate(FRONT, REQUEST),
         Fault::Home,
     );
     assert!(
@@ -1562,7 +1579,7 @@ fn operate_refuses_a_home_that_holds_an_alias_a_model_or_a_link() {
 
     let writer = answer(&scratch.pipe("operator"), Vec::new());
     let control = reader.operate(FRONT, REQUEST);
-    written(writer);
+    writer.finished().expect("the answer written");
     assert_eq!(operated(control).0, Some(0), "the control: an empty home");
     assert!(marker.exists(), "the control's child started");
 }
@@ -1595,8 +1612,8 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
         let client = exits(status);
         let length = output.len();
         let writer = answer(&pipe, output);
-        let read = guarded(&client, &home).operate(FRONT, REQUEST);
-        let _ = writer.ended();
+        let read = operator_reader(&client, &home).operate(FRONT, REQUEST);
+        let _ = writer.finished();
         assert!(read == due, "status {status} behind {length} bytes");
         assert!(gone(scratch.pid()), "the reader reaped the stand-in");
         assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
@@ -1606,7 +1623,7 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
         "client-killed",
         &[PID, "printf signalled\nkill -9 $$\n"].concat(),
     );
-    let read = guarded(&killed, &home).operate(FRONT, REQUEST);
+    let read = operator_reader(&killed, &home).operate(FRONT, REQUEST);
     assert!(
         read == Ok(ended(None, b"signalled")),
         "a signal reads no status"
@@ -1615,13 +1632,13 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
 
     let absent = scratch.path("absent");
     fault_of(
-        guarded(&absent, &home).operate(FRONT, REQUEST),
+        operator_reader(&absent, &home).operate(FRONT, REQUEST),
         Fault::Start,
     );
     assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
     let unrunnable = scratch.client("client-unrunnable", CALL);
     fs::set_permissions(&unrunnable, fs::Permissions::from_mode(0o600)).expect("the mode");
-    let read = guarded(&unrunnable, &home).operate(FRONT, REQUEST);
+    let read = operator_reader(&unrunnable, &home).operate(FRONT, REQUEST);
     fault_of(read, Fault::Start);
     assert_eq!(
         fs::read_dir(&home).expect("the home").count(),
@@ -1632,8 +1649,8 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
     let kept = "/bin/mkdir -p \"$HOME/.aws/cli/cache\" \"$HOME/own\"\n";
     let keeps = scratch.client("client-keeps", &[kept, CALL].concat());
     let writer = answer(&pipe, b"kept".to_vec());
-    let read = guarded(&keeps, &home).operate(FRONT, REQUEST);
-    written(writer);
+    let read = operator_reader(&keeps, &home).operate(FRONT, REQUEST);
+    writer.finished().expect("the answer written");
     assert!(
         read == Ok(ended(Some(0), b"kept")),
         "a client's own entries leave the end"

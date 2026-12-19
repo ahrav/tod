@@ -105,7 +105,9 @@ read timeout of 30 s; where the reader kills the child ahead of the answer, the 
 at status 1.
 
 **What a forwarded command touches.** Ahead of the forwarding the command asks the lease once, as before: one open of
-the root, one refused lock, one close. It then reads the three names, makes one directory of mode 0700 under
+the root, one refused lock, one close. It then reads the three names. Before creating the client's home it resolves
+the root and the scratch directory with `canonicalize`. If either lookup fails or the scratch directory is the root
+or a descendant of it, the command prints the line of nothing sent at status 3. Otherwise it makes one directory of mode 0700 under
 `/var/tmp` through `load::within`, the rule of a load's directory, in which the reader writes the model, and starts
 one child. The model and the directory are removed by name behind the call, and the removal's result is not read. The
 call's home is that new directory and never the service's client home. The command opens no entry of its root, keeps
