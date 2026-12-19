@@ -8,6 +8,7 @@ use tod_core::ports::search::Search;
 use tod_core::records::{CompartmentId, Key};
 
 use crate::flaw::Flaw;
+use crate::ids;
 use crate::provider::{Exchange, Provider};
 use crate::wire::{Reply, Request};
 
@@ -96,14 +97,14 @@ impl WireSearch {
         if self.is(Flaw::OneSpace) {
             return vec![0];
         }
-        compartment.scope().to_bytes().to_vec()
+        ids::space(compartment)
     }
 
     fn doc(&self, key: &Key) -> Vec<u8> {
         if self.is(Flaw::KeyBytesAlone) {
             return key.to_bytes();
         }
-        let mut doc = [&[key.kind().code()][..], &key.to_bytes()].concat();
+        let mut doc = ids::doc(key);
         if self.is(Flaw::KeepsOldText) {
             doc.extend(self.puts.fetch_add(1, Ordering::SeqCst).to_be_bytes());
         }
@@ -115,11 +116,7 @@ impl WireSearch {
             return Key::from_bytes(RecordKind::Subject, doc).ok();
         }
         let cut = if self.is(Flaw::KeepsOldText) { 8 } else { 0 };
-        let (code, bytes) = doc.get(..doc.len().checked_sub(cut)?)?.split_first()?;
-        let kind = RecordKind::ALL
-            .into_iter()
-            .find(|kind| kind.code() == *code)?;
-        Key::from_bytes(kind, bytes).ok()
+        ids::key(doc.get(..doc.len().checked_sub(cut)?)?)
     }
 
     fn send(&self, request: &Request) -> Result<Reply, Failed> {

@@ -84,7 +84,7 @@ impl State {
             return Reply::status(400);
         }
         if !self.log.iter().any(|(held, ..)| held == space) {
-            return Reply::status(404);
+            return self.reply(404);
         }
         let mut view = BTreeMap::new();
         for (held, doc, indexed) in &self.log[..self.seen] {
