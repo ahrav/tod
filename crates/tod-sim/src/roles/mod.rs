@@ -441,6 +441,12 @@ pub(crate) fn found(ctx: &mut SlotContext, answer: Found) -> Result<(), Failure>
     if window.refused && !window.fresh.held {
         ctx.count(FOUND_STALE);
     }
+    stands(answer, window)
+}
+
+/// For `FOUNDS` values other than `0` and `1`, `stands` requires the answer's row to have held at the call's
+/// last new read. A stale row triggers `answer.found`.
+pub(crate) fn stands(answer: Found, window: Window) -> Result<(), Failure> {
     let held = match FOUNDS {
         0 => true,
         1 => window.refused,
@@ -2190,6 +2196,35 @@ mod tests {
         }
         let contended = windowed(&KernelError::Contended, stands, stands);
         assert_eq!(contended, Ok(Class::Contended));
+    }
+
+    #[test]
+    fn a_found_answer_stands_where_its_row_held_at_the_last_new_read_of_the_call() {
+        use super::stands;
+        use crate::ports::{Cut, Window};
+        use crate::slot::Found;
+        let at = |held| Cut {
+            held,
+            repeated: true,
+        };
+        let window = |refused, fresh: bool| Window {
+            passed: !fresh,
+            refused,
+            fresh: at(fresh),
+            ahead: at(fresh),
+        };
+        let open = Found::Stored(tod_core::records::WaitState::Open);
+        for answer in [Found::Sent, open] {
+            assert_eq!(stands(answer, window(true, true)), Ok(()));
+            for stale in [window(true, false), window(false, false)] {
+                let failure = stands(answer, stale).expect_err("a stale answer");
+                let clause = FailureId::Clause("answer.found".to_owned());
+                assert_eq!(
+                    (failure.id, failure.detail),
+                    (clause, format!("{answer:?}"))
+                );
+            }
+        }
     }
 
     #[test]
