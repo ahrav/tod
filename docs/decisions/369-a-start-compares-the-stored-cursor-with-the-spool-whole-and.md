@@ -25,9 +25,10 @@ of the first step:
    multiple of 2^20 and the acknowledged position lies in B to B + 2^20, so it equals B exactly where it is a
    multiple of 2^20 and the source is not at its ceiling with everything acknowledged (`acked == last` and
    `left == 0`). `run.rs` rests on the same fact for its count of appends, and its `POSITIONS` is the 2^20 of
-   both. A later spool beside a kept cursor of an earlier range is admitted, as
+   both. The check reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.
+   A later spool beside a kept cursor of an earlier range is admitted, as
    `67-a-stored-source-row-stands-above-its-base-and-at-or-below-it.md` has it.
-3. Each delivery between the acknowledged position and the cursor has an event. `held` reads the `cursor - acked`
+3. Each delivery between the acknowledged position and the cursor has an event. `held` reads the `cursor.saturating_sub(acked)`
    deliveries behind the acknowledged position through the port's own read, at most `COMMIT_BOUND` at a time,
    and asks the record store for each one's event by `event_by_delivery`. A delivery with no event ends the start
    with `spool` and the check reads no further; a read that answers another count of deliveries than it asked for,
@@ -55,9 +56,10 @@ the port that answers a short batch or a shifted window as a success. `IntakeSpo
 more deliveries than stand up to its last position with a short batch, which the first test keeps out of the
 check.
 
-**The bound of the lookup and its cost on a sound root.** The check reads `cursor - acked` deliveries, makes one
-lookup by delivery for each and stops at the first that has no event. It holds no cap of its own: the count is
-`cursor - acked` on every admitted root, at most `last - acked` and so at most 2^20, and on a root whose spool was
+**The bound of the lookup and its cost on a sound root.** The check reads no deliveries when `cursor <= acked`.
+Otherwise it reads up to `cursor - acked` deliveries, makes one lookup per delivery examined and stops at the
+first that has no event. On every admitted root the count is `cursor.saturating_sub(acked)`, at most
+`last - acked` and so at most 2^20, and on a root whose spool was
 put back from an earlier copy it is the copy's count of deliveries under the cursor. The worker
 acknowledges behind each commit of at most `COMMIT_BOUND` (30) events, so on a sound root the count is 0 behind a
 pass whose acknowledgement landed, and one commit's deliveries, at most 30, for each commit whose acknowledgement

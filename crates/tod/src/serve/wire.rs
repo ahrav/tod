@@ -306,7 +306,8 @@ fn registered_in(
     let spool = at(super::layout::SPOOL);
     let source = setup::source();
     let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
-    let last = opened.spool.last(&source).map_err(unread())?;
+    let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
+        .map_err(unread())?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
@@ -314,7 +315,6 @@ fn registered_in(
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     let acked = opened.spool.acked(&source).map_err(unread())?.get();
-    let left = opened.spool.left(&source).map_err(unread())?;
     let stored = cursor.position.get();
     if !covered(stored, acked, last.get(), left) {
         let found =
@@ -323,6 +323,14 @@ fn registered_in(
     }
     held(opened, &source, (acked, stored), data)?;
     Ok(compartment)
+}
+
+fn spool_extent<E>(
+    last: impl FnOnce() -> Result<Position, E>,
+    left: impl FnOnce() -> Result<u64, E>,
+) -> Result<(Position, u64), E> {
+    let left = left()?;
+    Ok((last()?, left))
 }
 
 const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
@@ -373,6 +381,20 @@ fn held(
 #[cfg(test)]
 mod tests {
     use super::covered;
+
+    #[test]
+    fn appends_between_extent_reads_do_not_turn_an_unacknowledged_spool_into_a_drained_one() {
+        use super::{POSITIONS, Position, spool_extent};
+        use std::cell::Cell;
+        let base = 5 * POSITIONS;
+        let appended = Cell::new(0);
+        let (last, left) = spool_extent(
+            || Ok::<_, ()>(Position::new(base + appended.replace(POSITIONS)).unwrap()),
+            || Ok(POSITIONS - appended.replace(POSITIONS)),
+        )
+        .unwrap();
+        assert!(covered(0, base, last.get(), left));
+    }
 
     #[test]
     fn the_cursor_covers_the_acknowledged_position_or_the_spool_acknowledged_nothing() {

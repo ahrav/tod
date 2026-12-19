@@ -3067,6 +3067,7 @@ mod the_host_reads {
             .expect("the soft field");
         torn[at + 1] = 0xff;
         assert_eq!(limit(&torn), None, "a soft field with a byte of no UTF-8");
+        assert_eq!(limit(b"Max file size   4096   \xff   bytes\n"), Some(4096));
     }
 
     #[test]

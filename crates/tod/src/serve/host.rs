@@ -95,7 +95,10 @@ pub fn file_limit() -> Option<u64> {
 #[must_use]
 pub fn limit(limits: &[u8]) -> Option<u64> {
     let row = lines(limits).find_map(|line| line.strip_prefix(b"Max file size"))?;
-    let soft = std::str::from_utf8(row).ok()?.split_whitespace().next()?;
+    let field = row
+        .split(u8::is_ascii_whitespace)
+        .find(|field| !field.is_empty())?;
+    let soft = std::str::from_utf8(field).ok()?;
     if soft == "unlimited" {
         return Some(UNLIMITED);
     }
