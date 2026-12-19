@@ -5,13 +5,15 @@ use std::time::{Duration, Instant};
 use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::runner::{InMemoryRunner, Runner};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
-use tod_core::records::{Cost, SourceId, Timestamp};
+use tod_core::records::{Cost, SourceId};
 use tod_core::verbs::ModelPolicy;
 use tod_kernel::{PassKind, RunLimits, Worker};
 
 pub mod rows;
+pub mod shelf;
 pub mod watch;
 
+use shelf::Shelf;
 use watch::{Ledger, Watch};
 
 pub const START: u64 = 1_800_000_000_000;
@@ -20,6 +22,7 @@ pub type Wire = Arc<dyn Fn(&mut Ports) + Send + Sync>;
 
 pub struct Site {
     pub memory: InMemoryPorts,
+    pub shelf: Shelf,
     pub runner: Arc<InMemoryRunner>,
     pub sources: Vec<SourceId>,
     pub limits: RunLimits,
@@ -56,6 +59,8 @@ pub struct Crew {
     pub rest: usize,
     pub coarse: u64,
     pub passes: usize,
+    pub disk: bool,
+    pub late: bool,
 }
 
 impl Crew {
@@ -68,6 +73,8 @@ impl Crew {
             rest: 100,
             coarse: 120_000,
             passes: 200_000,
+            disk: false,
+            late: false,
         }
     }
 
@@ -76,6 +83,28 @@ impl Crew {
         self.upset = upset;
         self
     }
+
+    #[must_use]
+    pub const fn on(mut self, disk: bool) -> Self {
+        self.disk = disk;
+        self
+    }
+}
+
+#[must_use]
+pub fn on_disk() -> bool {
+    std::env::var("PAIR_STORE").is_ok_and(|name| name == "sqlite")
+}
+
+#[must_use]
+pub fn crews(one: Crew, others: Vec<(String, Crew)>) -> Vec<(String, Crew)> {
+    if !on_disk() {
+        return others;
+    }
+    let mut all = vec![("SQLite, one worker".to_owned(), one.on(true))];
+    let moved = others.into_iter();
+    all.extend(moved.map(|(label, crew)| (format!("SQLite, {label}"), crew.on(true))));
+    all
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,6 +115,7 @@ pub struct Trace {
     pub now: u64,
     pub ledger: Ledger,
     pub upsets: usize,
+    pub unavailable: usize,
 }
 
 #[must_use]
@@ -112,6 +142,7 @@ fn hire(site: &Site, index: usize, fresh: bool, ledger: &Shared) -> Worker {
     } else {
         site.memory.worker().ports()
     };
+    site.shelf.hand(&mut ports);
     (site.wire)(&mut ports);
     let runner: Arc<dyn Runner> = Arc::new(Watch {
         worker: index,
@@ -134,6 +165,7 @@ struct Hand {
     idle: bool,
     asleep_until: Option<u64>,
     upset: bool,
+    unavailable: usize,
     runs: Vec<String>,
     current: Vec<String>,
 }
@@ -148,6 +180,7 @@ impl Hand {
             idle: false,
             asleep_until: None,
             upset: false,
+            unavailable: 0,
             runs: Vec::new(),
             current: Vec::new(),
         }
@@ -166,7 +199,11 @@ impl Hand {
         self.stuck = matches!(did, PassKind::Idle | PassKind::Quiet);
         if !self.idle {
             self.streak = 0;
-            self.current.push(name(&did));
+            let name = name(&did);
+            if name.contains("Unavailable") || name.contains("Unsettled") {
+                self.unavailable += 1;
+            }
+            self.current.push(name);
         }
         if matches!(did, PassKind::Relayed(_)) {
             self.relayed += 1;
@@ -226,12 +263,11 @@ impl Draws {
 }
 
 fn store_now(site: &Site) -> u64 {
-    let read = site.memory.ports().record_store.now();
-    read.map_or(START, |now| now.as_millis())
+    site.shelf.now().max(START)
 }
 
 pub struct Gate {
-    pub ports: InMemoryPorts,
+    pub shelf: Shelf,
     pub fired: AtomicBool,
     pub jump_ms: u64,
     pub until: Box<dyn Fn() -> bool + Send + Sync>,
@@ -243,7 +279,7 @@ impl Gate {
         if self.fired.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.ports.record_store().advance(self.jump_ms);
+        self.shelf.advance(self.jump_ms);
         let started = Instant::now();
         while !(self.until)() && started.elapsed() < self.bound {
             std::thread::sleep(Duration::from_micros(200));
@@ -286,7 +322,7 @@ fn seeded(site: &Site, crew: Crew, seed: u64, tick: &mut Tick<'_>) -> Trace {
             }
             let quiet = hands.iter().all(|hand| hand.streak >= 40);
             now = store_now(site).max(now) + if quiet { crew.coarse } else { 1_000 };
-            site.memory.record_store().set(Timestamp::from_millis(now));
+            site.shelf.set(now);
             tick(now);
             steps += 1;
             continue;
@@ -305,6 +341,7 @@ fn seeded(site: &Site, crew: Crew, seed: u64, tick: &mut Tick<'_>) -> Trace {
         passes += 1;
     }
     let upsets = hands.iter().filter(|hand| hand.upset).count();
+    let unavailable = hands.iter().map(|hand| hand.unavailable).sum();
     let runs = hands.into_iter().map(Hand::lines).collect();
     let ledger = ledger
         .lock()
@@ -317,12 +354,13 @@ fn seeded(site: &Site, crew: Crew, seed: u64, tick: &mut Tick<'_>) -> Trace {
         now,
         ledger,
         upsets,
+        unavailable,
     }
 }
 
 #[derive(Default)]
 struct Flags {
-    stuck: AtomicBool,
+    stuck_in: AtomicU64,
     idle: AtomicBool,
     asleep: AtomicBool,
     upset: AtomicBool,
@@ -332,35 +370,46 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
     const BOUND: Duration = Duration::from_secs(180);
     let ledger = Shared::default();
     let clock = AtomicU64::new(START);
+    let round = AtomicU64::new(1);
     let done = AtomicBool::new(false);
     let passes = AtomicUsize::new(0);
+    let unavailable = AtomicUsize::new(0);
     let flags: Vec<Flags> = (0..crew.workers).map(|_| Flags::default()).collect();
     let lines: Mutex<Vec<(usize, Vec<String>)>> = Mutex::default();
     let started = Instant::now();
     let (mut now, mut steps) = (START, 0);
+    let mut early: Vec<Option<Hand>> = (0..crew.workers)
+        .map(|index| (!crew.late).then(|| Hand::new(hire(site, index, false, &ledger))))
+        .collect();
     std::thread::scope(|scope| {
         for (index, mine) in flags.iter().enumerate() {
             let (ledger, clock, done, passes, lines) = (&ledger, &clock, &done, &passes, &lines);
+            let unavailable = &unavailable;
+            let round = &round;
+            let early = early[index].take();
             scope.spawn(move || {
-                let mut hand = Hand::new(hire(site, index, false, ledger));
+                let mut hand = early.unwrap_or_else(|| Hand::new(hire(site, index, false, ledger)));
                 while !done.load(Ordering::SeqCst) {
+                    let began_in = round.load(Ordering::SeqCst);
                     let now = clock.load(Ordering::SeqCst);
                     mine.asleep.store(!hand.awake(now), Ordering::SeqCst);
                     if !hand.awake(now) {
                         std::thread::sleep(Duration::from_micros(100));
                         continue;
                     }
-                    mine.stuck.store(false, Ordering::SeqCst);
                     hand.step(site, crew, index, now, ledger);
                     passes.fetch_add(1, Ordering::SeqCst);
                     mine.idle.store(hand.idle, Ordering::SeqCst);
                     mine.upset.store(hand.upset, Ordering::SeqCst);
                     mine.asleep.store(!hand.awake(now), Ordering::SeqCst);
                     if hand.stuck {
-                        mine.stuck.store(true, Ordering::SeqCst);
+                        mine.stuck_in.store(began_in, Ordering::SeqCst);
                         std::thread::sleep(Duration::from_micros(100));
+                    } else {
+                        mine.stuck_in.store(0, Ordering::SeqCst);
                     }
                 }
+                unavailable.fetch_add(hand.unavailable, Ordering::SeqCst);
                 let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
                 lines.push((index, hand.lines()));
             });
@@ -368,9 +417,10 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
         let mut streaks = vec![0_usize; crew.workers];
         while passes.load(Ordering::SeqCst) < crew.passes && started.elapsed() < BOUND {
             let asleep = |mine: &Flags| mine.asleep.load(Ordering::SeqCst);
+            let current = round.load(Ordering::SeqCst);
             if !flags
                 .iter()
-                .all(|mine| asleep(mine) || mine.stuck.load(Ordering::SeqCst))
+                .all(|mine| asleep(mine) || mine.stuck_in.load(Ordering::SeqCst) == current)
             {
                 std::thread::yield_now();
                 continue;
@@ -381,16 +431,16 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
                 }
                 let idle = mine.idle.load(Ordering::SeqCst);
                 *streak = if idle { *streak + 1 } else { 0 };
-                mine.stuck.store(false, Ordering::SeqCst);
             }
             if streaks.iter().all(|&streak| streak >= crew.rest) && !flags.iter().any(asleep) {
                 break;
             }
             let quiet = streaks.iter().all(|&streak| streak >= 40);
             now = store_now(site).max(now) + if quiet { crew.coarse } else { 1_000 };
-            site.memory.record_store().set(Timestamp::from_millis(now));
+            site.shelf.set(now);
             clock.store(now, Ordering::SeqCst);
             tick(now);
+            round.fetch_add(1, Ordering::SeqCst);
             steps += 1;
         }
         done.store(true, Ordering::SeqCst);
@@ -410,5 +460,6 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
             .unwrap_or_else(PoisonError::into_inner)
             .clone(),
         upsets: upsets.count(),
+        unavailable: unavailable.load(Ordering::SeqCst),
     }
 }

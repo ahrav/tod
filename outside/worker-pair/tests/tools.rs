@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use job_wire::rig::{self, Controls, Event, Figures};
 use tod_core::port_error::PortError;
 use tod_core::ports::compute::{Compute, Instance, LiveInstance};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::sandbox::{
     JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
@@ -19,7 +20,9 @@ use tod_core::records::{
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{SANDBOX_TERM_MS, Step, StepEnd, ToolRequest};
-use worker_pair::{Crew, Gate, Order, START, Site, Trace, Upset, drive, limits, rows};
+use worker_pair::rows::{self, Kept};
+use worker_pair::shelf::Shelf;
+use worker_pair::{Crew, Gate, Order, START, Site, Trace, Upset, crews as stores, drive, limits};
 
 const TASKS: usize = 6;
 const OUTPUT: usize = 5_000;
@@ -267,10 +270,11 @@ fn hook(plan: Plan, controls: &Arc<dyn Controls>) -> Option<Hook> {
     }
 }
 
-fn stage(plan: Plan) -> Stage {
+fn stage(plan: Plan, disk: bool) -> Stage {
     let memory = InMemoryPorts::new(7);
+    let shelf = Shelf::of(disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
-    memory.record_store().set(at);
+    shelf.set(START);
     let feed = SourceId::new("feed").expect("a valid source");
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
     let home = CompartmentId::of(scope);
@@ -282,7 +286,7 @@ fn stage(plan: Plan) -> Stage {
         Record::SourceCursor(cursor),
     ] {
         let put = Transaction::new().put(record, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
+        assert_eq!(shelf.store().commit(put), Ok(()));
     }
     for place in 0..TASKS {
         let key = DeliveryKey::new(&format!("k-{place}")).expect("a valid key");
@@ -299,7 +303,7 @@ fn stage(plan: Plan) -> Stage {
     let heard = Heard::default();
     let hook = hook(plan, &subject.controls);
     let fired = AtomicBool::new(false);
-    let (store, notes) = (memory.ports().record_store, Arc::clone(&heard));
+    let (store, notes) = (shelf.store(), Arc::clone(&heard));
     runner.on_submit(Box::new(move |task| {
         let place = rows::place_of(&*store, task, TASKS).unwrap_or(usize::MAX);
         let first = !fired.swap(true, Ordering::SeqCst);
@@ -328,7 +332,7 @@ fn stage(plan: Plan) -> Stage {
         sandbox: Arc::clone(&subject.sandbox),
         plan,
         gate: Gate {
-            ports: memory.worker(),
+            shelf: shelf.clone(),
             fired: AtomicBool::new(false),
             jump_ms: 35_000,
             until: Box::new(taken_over),
@@ -337,6 +341,7 @@ fn stage(plan: Plan) -> Stage {
     });
     let site = Site {
         memory,
+        shelf,
         runner,
         sources: vec![feed.clone()],
         limits: limits(300, 600_000),
@@ -363,6 +368,7 @@ struct Rows {
     backend: Figures,
     heard: Vec<Vec<String>>,
     runner: BTreeMap<String, usize>,
+    kept: Kept,
 }
 
 fn named(record: &Record) -> Option<String> {
@@ -389,7 +395,7 @@ fn named(record: &Record) -> Option<String> {
 }
 
 fn played(plan: Plan, crew: Crew) -> (Rows, Trace) {
-    let stage = stage(plan);
+    let stage = stage(plan, crew.disk);
     let output: Vec<u8> = (0..OUTPUT).map(|n| b"<ok>\xff\n"[n % 6]).collect();
     let controls = Arc::clone(&stage.subject.controls);
     let intake = stage.site.memory.intake();
@@ -420,8 +426,11 @@ fn played(plan: Plan, crew: Crew) -> (Rows, Trace) {
             controls.cut(false);
         }
     };
+    let started = Instant::now();
     let trace = drive(&stage.site, crew, &mut tick);
-    let ports = stage.site.memory.ports();
+    let kept = rows::kept(&stage.site.shelf, &trace, started);
+    let mut ports = stage.site.memory.ports();
+    ports.record_store = stage.site.shelf.store();
     let store = &*ports.record_store;
     let heard = stage.heard.lock().unwrap_or_else(PoisonError::into_inner);
     let mut heard: Vec<Vec<String>> = heard.values().cloned().collect();
@@ -434,6 +443,7 @@ fn played(plan: Plan, crew: Crew) -> (Rows, Trace) {
         backend: stage.subject.controls.figures(),
         heard,
         runner: rows::runner_rows(&stage.site.runner, &trace.ledger),
+        kept,
     };
     (rows, trace)
 }
@@ -441,7 +451,7 @@ fn played(plan: Plan, crew: Crew) -> (Rows, Trace) {
 fn line(rows: &Rows, trace: &Trace) -> String {
     format!(
         "tasks {:?} | waits {:?} | events {:?} | notes {} | backend {:?} | runner {:?} | passes {} | clock \
-         steps {} | upsets {}",
+         steps {} | upsets {} | {:?}",
         rows.tasks,
         rows.waits,
         rows.events,
@@ -450,7 +460,8 @@ fn line(rows: &Rows, trace: &Trace) -> String {
         rows.runner,
         trace.passes,
         trace.steps,
-        trace.upsets
+        trace.upsets,
+        rows.kept
     )
 }
 
@@ -474,6 +485,9 @@ fn differences(base: &Rows, other: &Rows) -> Vec<String> {
     if base.runner != other.runner {
         fields.push(format!("runner {:?}", other.runner));
     }
+    if !other.kept.faults.is_empty() || base.kept.unavailable != other.kept.unavailable {
+        fields.push(format!("the store: {:?}", other.kept));
+    }
     if base.heard != other.heard {
         let unseen = other
             .heard
@@ -491,6 +505,7 @@ fn count(name: &str, default: u64) -> u64 {
 }
 
 fn compare(name: &str, plan: Plan, base: Crew, others: &[(String, Crew)]) -> usize {
+    let others = &stores(base, others.to_vec());
     let (one, trace) = played(plan, base);
     println!("{name} one worker\t{}", line(&one, &trace));
     for lines in &one.heard {
@@ -514,8 +529,8 @@ fn compare(name: &str, plan: Plan, base: Crew, others: &[(String, Crew)]) -> usi
         );
         if differ.is_empty() {
             println!(
-                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}",
-                trace.passes, trace.steps
+                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}\t{:?}",
+                trace.passes, trace.steps, two.kept
             );
             continue;
         }

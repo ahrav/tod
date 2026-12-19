@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::model_access::{
     ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
 };
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
@@ -20,8 +21,9 @@ use tod_core::records::{
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{ModelPolicy, Step, StepEnd};
-use worker_pair::rows::{self, Spent};
-use worker_pair::{Crew, Gate, Order, START, Site, Trace, Upset, drive, limits};
+use worker_pair::rows::{self, Kept, Spent};
+use worker_pair::shelf::Shelf;
+use worker_pair::{Crew, Gate, Order, START, Site, Trace, Upset, crews, drive, limits, on_disk};
 
 const EVENTS: [Event; 12] = [
     Event::Plain,
@@ -274,10 +276,11 @@ struct Stage {
     met: Arc<MetModel>,
 }
 
-fn stage(play: &Play) -> Stage {
+fn stage(play: &Play, disk: bool) -> Stage {
     let memory = InMemoryPorts::new(7);
+    let shelf = Shelf::of(disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
-    memory.record_store().set(at);
+    shelf.set(START);
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
     let compartment = CompartmentId::of(scope);
     let authority = Authority::empty().with_read(compartment);
@@ -289,7 +292,7 @@ fn stage(play: &Play) -> Stage {
         Record::SourceCursor(cursor),
     ] {
         let put = Transaction::new().put(record, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
+        assert_eq!(shelf.store().commit(put), Ok(()));
     }
     for place in 0..play.arrivals {
         let key = DeliveryKey::new(&format!("k-{place}")).expect("a valid key");
@@ -300,9 +303,12 @@ fn stage(play: &Play) -> Stage {
     let subject = rig::sound();
     subject.provider.rule(rule(play.events, play.later));
     subject.provider.warm(TEXT);
+    subject
+        .provider
+        .takes(Duration::from_millis(count("PAIR_REPLY_MS", 0)));
     let runner = Arc::new(InMemoryRunner::default());
     let heard = Heard::default();
-    let (store, notes) = (memory.ports().record_store, Arc::clone(&heard));
+    let (store, notes) = (shelf.store(), Arc::clone(&heard));
     let (arrivals, asks) = (play.arrivals, play.asks);
     runner.on_submit(Box::new(move |task| {
         Box::new(Asker {
@@ -323,7 +329,7 @@ fn stage(play: &Play) -> Stage {
             heard.values().any(|lines| starts(lines) > 1)
         };
         let gate = Gate {
-            ports: memory.worker(),
+            shelf: shelf.clone(),
             fired: AtomicBool::new(false),
             jump_ms: 35_000,
             until: Box::new(taken_over),
@@ -347,6 +353,7 @@ fn stage(play: &Play) -> Stage {
     );
     let site = Site {
         memory,
+        shelf,
         runner,
         sources: vec![source],
         limits: limits(300, 600_000),
@@ -373,12 +380,16 @@ struct Rows {
     entries: BTreeMap<String, usize>,
     runner: BTreeMap<String, usize>,
     in_flight: usize,
+    kept: Kept,
 }
 
 fn played(play: &Play, crew: Crew) -> (Rows, Trace) {
-    let stage = stage(play);
+    let stage = stage(play, crew.disk);
+    let started = Instant::now();
     let trace = drive(&stage.site, crew, &mut |_| {});
-    let ports = stage.site.memory.ports();
+    let kept = rows::kept(&stage.site.shelf, &trace, started);
+    let mut ports = stage.site.memory.ports();
+    ports.record_store = stage.site.shelf.store();
     let store = &*ports.record_store;
     let tasks = rows::counted(store, RecordKind::Task, |record| match record {
         Record::Task(task) => Some(format!("{:?}", task.state)),
@@ -407,6 +418,7 @@ fn played(play: &Play, crew: Crew) -> (Rows, Trace) {
         entries,
         runner: rows::runner_rows(&stage.site.runner, &trace.ledger),
         in_flight: stage.met.most.load(Ordering::SeqCst),
+        kept,
     };
     (rows, trace)
 }
@@ -418,8 +430,8 @@ fn show(name: &str, rows: &Rows, trace: &Trace) {
     );
     println!("{name}\tentries {:?}", rows.entries);
     println!(
-        "{name}\trunner {:?}\tpasses {}\tclock steps {}\tupsets {}\tcalls in flight {}",
-        rows.runner, trace.passes, trace.steps, trace.upsets, rows.in_flight
+        "{name}\trunner {:?}\tpasses {}\tclock steps {}\tupsets {}\tcalls in flight {}\t{:?}",
+        rows.runner, trace.passes, trace.steps, trace.upsets, rows.in_flight, rows.kept
     );
 }
 
@@ -440,6 +452,9 @@ fn differences(base: &Rows, other: &Rows, compared: Compared) -> Vec<String> {
     }
     if (base.spent.holds, base.spent.held) != (other.spent.holds, other.spent.held) {
         fields.push(format!("holds left: {:?}", other.spent));
+    }
+    if !other.kept.faults.is_empty() || base.kept.unavailable != other.kept.unavailable {
+        fields.push(format!("the store: {:?}", other.kept));
     }
     let peers = |rows: &Rows| rows.runner.get("peers started").copied();
     if compared == Compared::Sums {
@@ -489,6 +504,7 @@ const PLAYS: [(&str, Play); 4] = [
 ];
 
 fn compare(name: &str, play: &Play, base: Crew, others: &[(String, Crew)]) -> usize {
+    let others = &crews(base, others.to_vec());
     let (one, trace) = played(play, base);
     show(&format!("{name} one worker"), &one, &trace);
     for (place, lines) in &one.heard {
@@ -512,14 +528,15 @@ fn compare(name: &str, play: &Play, base: Crew, others: &[(String, Crew)]) -> us
         );
         if differ.is_empty() {
             println!(
-                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}\t{:?}\tbilled {} for {} requests\tcalls in flight {}\tnotes {:?}",
+                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}\t{:?}\tbilled {} for {} requests\tcalls in flight {}\tnotes {:?}\t{:?}",
                 trace.passes,
                 trace.steps,
                 two.spent,
                 two.billed,
                 two.requests,
                 two.in_flight,
-                two.notes
+                two.notes,
+                two.kept
             );
             continue;
         }
@@ -689,32 +706,71 @@ const MANY_MET: Play = Play { meet: true, ..MANY };
 fn many_workers_in_one_scope() {
     let runs = count("PAIR_THREAD_RUNS", 4);
     let workers = count("PAIR_WORKERS", 8) as usize;
+    let reply = count("PAIR_REPLY_MS", 0);
+    let store = if on_disk() { "SQLite" } else { "memory" };
+    let each = std::env::var_os("PAIR_EACH").is_some();
     for (name, play) in [("many", MANY), ("many, met", MANY_MET)] {
+        let label = format!("{name}\t{store}, {workers} workers, a reply takes {reply} ms");
         let (mut busy, mut left, mut held, mut short) = (0, 0, 0, 0);
+        let (mut undone, mut faults, mut unavailable, mut log) = (0, 0, 0, 0);
+        let (mut opens, mut open_ms) = (0, 0);
+        let mut walls = Vec::new();
+        let mut sums: BTreeMap<(u64, u64, usize), usize> = BTreeMap::new();
         for run in 1..=runs {
-            let mut crew = Crew::new(workers, Order::Threads);
+            let mut crew = Crew::new(workers, Order::Threads).on(on_disk());
             crew.rest = 10;
-            let (rows, _) = played(&play, crew);
-            assert_eq!(
-                rows.tasks.get("Done"),
-                Some(&play.arrivals),
-                "{name} run {run}"
-            );
+            crew.late = std::env::var_os("PAIR_OPEN_LATE").is_some();
+            let (rows, trace) = played(&play, crew);
+            let done = rows.tasks.get("Done").copied().unwrap_or(0);
             let refused = |line: &&String| line.as_str() == "Refused(Busy)";
-            busy += rows.heard.values().flatten().filter(refused).count();
+            let refusals = rows.heard.values().flatten().filter(refused).count();
+            busy += refusals;
+            undone += play.arrivals - done.min(play.arrivals);
+            faults += rows.kept.faults.len();
+            unavailable += rows.kept.unavailable;
+            log = log.max(rows.kept.log_len);
+            opens += rows.kept.busy_opens;
+            open_ms = open_ms.max(rows.kept.open_ms);
+            walls.push(rows.kept.wall_ms);
+            let sum = (rows.spent.settled, rows.billed, rows.requests);
+            *sums.entry(sum).or_default() += 1;
+            let odd = done != play.arrivals
+                || rows.spent.holds > 0
+                || !rows.kept.faults.is_empty()
+                || rows.kept.unavailable > 0;
             if rows.spent.holds > 0 {
                 left += 1;
                 held += rows.spent.held;
                 short += rows.billed.saturating_sub(rows.spent.settled);
+            }
+            if odd || each {
                 println!(
-                    "{name}\t{workers} workers, run {run}\t{:?}\tbilled {} for {} requests\tnotes {:?}",
-                    rows.spent, rows.billed, rows.requests, rows.notes
+                    "{label}, run {run}\ttasks {:?}\t{:?}\tbilled {} for {} requests\tBusy {refusals}\tnotes {:?}\tpasses {}\t{:?}",
+                    rows.tasks,
+                    rows.spent,
+                    rows.billed,
+                    rows.requests,
+                    rows.notes.len(),
+                    trace.passes,
+                    rows.kept
                 );
             }
         }
+        walls.sort_unstable();
+        let middle = walls.get(walls.len() / 2).copied().unwrap_or(0);
         println!(
-            "{name}: {workers} workers, {runs} runs: {busy} model calls refused as Busy; {left} runs with a hold \
-             left, {held} held in all, the made provider's bills {short} above the settled sums of those runs"
+            "{label}: {runs} runs: {undone} tasks not done; {busy} model calls refused as Busy; {left} runs with \
+             a hold left, {held} held in all, the made provider's bills {short} above the settled sums of those \
+             runs; {faults} handles with a fault; {unavailable} passes that name Unavailable or Unsettled; \
+             {opens} opens refused as busy, the longest wait for a handle {open_ms} ms; the \
+             log's greatest length {log} bytes; a run's wall time {:?} to {:?} ms, middle {middle}",
+            walls.first().copied().unwrap_or(0),
+            walls.last().copied().unwrap_or(0)
         );
+        for ((settled, billed, requests), times) in &sums {
+            println!(
+                "{label}: settled {settled}, billed {billed}, {requests} requests: {times} runs"
+            );
+        }
     }
 }

@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::runner::{InMemoryRunner, RunEvent};
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{ContentHash, Key, ScopeId, TaskId};
 
+use crate::Trace;
+use crate::shelf::Shelf;
 use crate::watch::Ledger;
 
 #[must_use]
@@ -111,4 +114,30 @@ pub fn runner_rows(runner: &InMemoryRunner, ledger: &Ledger) -> BTreeMap<String,
         }
     }
     counts
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub handles: usize,
+    pub faults: Vec<String>,
+    pub log_len: u64,
+    pub unavailable: usize,
+    pub wall_ms: u64,
+    pub busy_opens: u64,
+    pub open_ms: u64,
+}
+
+#[must_use]
+pub fn kept(shelf: &Shelf, trace: &Trace, started: Instant) -> Kept {
+    let (handles, faults) = shelf.faults();
+    let (busy_opens, open_ms) = shelf.opens();
+    Kept {
+        handles,
+        faults,
+        log_len: shelf.log_len(),
+        unavailable: trace.unavailable,
+        wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        busy_opens,
+        open_ms,
+    }
 }

@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use job_wire::rig::{self as jobs, Figures};
 use model_wire::further::Event;
 use model_wire::rig as models;
 use model_wire::wire::{Outcome, Rule, WireRequest};
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Expect, Record, RecordKind, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordKind, Transaction};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
@@ -15,8 +17,9 @@ use tod_core::records::{
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::verbs::{ModelPolicy, Step, StepEnd, ToolRequest};
-use worker_pair::rows::{self, Spent};
-use worker_pair::{Crew, Order, START, Site, Trace, Upset, drive, limits};
+use worker_pair::rows::{self, Kept, Spent};
+use worker_pair::shelf::Shelf;
+use worker_pair::{Crew, Order, START, Site, Trace, Upset, crews as stores, drive, limits};
 
 const TASKS: usize = 8;
 const OUTPUT: usize = 5_000;
@@ -193,6 +196,7 @@ struct Rows {
     backend: Figures,
     heard: Vec<Vec<String>>,
     runner: BTreeMap<String, usize>,
+    kept: Kept,
 }
 
 fn named(record: &Record) -> Option<String> {
@@ -206,8 +210,9 @@ fn named(record: &Record) -> Option<String> {
 
 fn played(crew: Crew) -> (Rows, Trace) {
     let memory = InMemoryPorts::new(7);
+    let shelf = Shelf::of(crew.disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
-    memory.record_store().set(at);
+    shelf.set(START);
     let feed = SourceId::new("feed").expect("a valid source");
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
     let home = CompartmentId::of(scope);
@@ -219,7 +224,7 @@ fn played(crew: Crew) -> (Rows, Trace) {
         Record::SourceCursor(cursor),
     ] {
         let put = Transaction::new().put(record, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
+        assert_eq!(shelf.store().commit(put), Ok(()));
     }
     for place in 0..TASKS {
         let key = DeliveryKey::new(&format!("k-{place}")).expect("a valid key");
@@ -233,7 +238,7 @@ fn played(crew: Crew) -> (Rows, Trace) {
     pair.controls.set_clock(START);
     let runner = Arc::new(InMemoryRunner::default());
     let heard = Heard::default();
-    let (store, notes) = (memory.ports().record_store, Arc::clone(&heard));
+    let (store, notes) = (shelf.store(), Arc::clone(&heard));
     runner.on_submit(Box::new(move |task| {
         Box::new(Both {
             place: rows::place_of(&*store, task, TASKS).unwrap_or(usize::MAX),
@@ -254,6 +259,7 @@ fn played(crew: Crew) -> (Rows, Trace) {
     );
     let site = Site {
         memory,
+        shelf,
         runner,
         sources: vec![feed.clone()],
         limits: limits(300, 600_000),
@@ -281,8 +287,11 @@ fn played(crew: Crew) -> (Rows, Trace) {
             }
         }
     };
+    let started = Instant::now();
     let trace = drive(&site, crew, &mut tick);
-    let ports = site.memory.ports();
+    let kept = rows::kept(&site.shelf, &trace, started);
+    let mut ports = site.memory.ports();
+    ports.record_store = site.shelf.store();
     let store = &*ports.record_store;
     let heard = heard.lock().unwrap_or_else(PoisonError::into_inner);
     let mut heard: Vec<Vec<String>> = heard.values().cloned().collect();
@@ -302,6 +311,7 @@ fn played(crew: Crew) -> (Rows, Trace) {
         backend: pair.controls.figures(),
         heard,
         runner: rows::runner_rows(&site.runner, &trace.ledger),
+        kept,
     };
     (rows, trace)
 }
@@ -309,7 +319,7 @@ fn played(crew: Crew) -> (Rows, Trace) {
 fn line(rows: &Rows, trace: &Trace) -> String {
     format!(
         "tasks {:?} | waits {:?} | events {:?} | notes {:?} | {:?} | billed {} for {} requests | backend \
-         {:?} | runner {:?} | passes {} | clock steps {} | upsets {}",
+         {:?} | runner {:?} | passes {} | clock steps {} | upsets {} | {:?}",
         rows.tasks,
         rows.waits,
         rows.events,
@@ -321,7 +331,8 @@ fn line(rows: &Rows, trace: &Trace) -> String {
         rows.runner,
         trace.passes,
         trace.steps,
-        trace.upsets
+        trace.upsets,
+        rows.kept
     )
 }
 
@@ -331,6 +342,7 @@ fn count(name: &str, default: u64) -> u64 {
 }
 
 fn compare(name: &str, base: Crew, others: &[(String, Crew)]) -> usize {
+    let others = &stores(base, others.to_vec());
     let (one, trace) = played(base);
     println!("{name} one worker\t{}", line(&one, &trace));
     for lines in &one.heard {
@@ -353,10 +365,19 @@ fn compare(name: &str, base: Crew, others: &[(String, Crew)]) -> usize {
             Some(&0),
             "{name} {label}: runs that two workers called"
         );
-        if one == two {
+        let store = Kept {
+            unavailable: two.kept.unavailable,
+            faults: two.kept.faults.clone(),
+            ..one.kept.clone()
+        };
+        let rest = Rows {
+            kept: store,
+            ..two.clone()
+        };
+        if one == rest {
             println!(
-                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}",
-                trace.passes, trace.steps
+                "{name} {label}\tthe rows of one worker\tpasses {}\tclock steps {}\t{:?}",
+                trace.passes, trace.steps, two.kept
             );
             continue;
         }

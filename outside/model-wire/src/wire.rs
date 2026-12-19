@@ -130,6 +130,7 @@ struct Desk {
     billed: Vec<u64>,
     cache: HashSet<ContentHash>,
     kept: Vec<Sender<WireReply>>,
+    takes: Duration,
     closed: bool,
     gone: bool,
 }
@@ -175,6 +176,12 @@ impl Provider {
         self.desk().cache.insert(ContentHash::of(prefix));
     }
 
+    /// After billing, the provider uses `time` as the default reply delay. `Outcome::Late(millis)` uses `millis`
+    /// milliseconds instead.
+    pub fn takes(&self, time: Duration) {
+        self.desk().takes = time;
+    }
+
     /// `close` returns once the provider's thread has dropped its receiver, so a later send on a `Line` fails.
     pub fn close(&self) {
         self.desk().closed = true;
@@ -207,12 +214,19 @@ impl Provider {
             desk.requests.push(job.request.clone());
             let (reply, bill) = self.reply(&mut desk, &job.request, &outcome);
             desk.billed.push(bill);
+            let takes = desk.takes;
             match outcome {
                 Outcome::Silent => desk.kept.push(job.reply),
                 Outcome::HangUp => {}
                 Outcome::Late(millis) => {
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(millis));
+                        let _ = job.reply.send(reply);
+                    });
+                }
+                _ if !takes.is_zero() => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(takes);
                         let _ = job.reply.send(reply);
                     });
                 }

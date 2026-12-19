@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -18,7 +19,8 @@ use tod_core::records::{
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{ModelPolicy, Step, StepEnd};
 use worker_pair::rows::{self, Spent};
-use worker_pair::{Crew, Order, START, Site, drive, limits};
+use worker_pair::shelf::Shelf;
+use worker_pair::{Crew, Order, START, Site, drive, limits, on_disk};
 
 const TEXT: &[u8] = b"Answer in one line.\n";
 
@@ -143,10 +145,11 @@ impl ScriptedPeer for Asker {
     }
 }
 
-fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
+fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
     let memory = InMemoryPorts::new(7);
+    let shelf = Shelf::of(disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
-    memory.record_store().set(at);
+    shelf.set(START);
     let scope = ScopeId::mint(at, 1).expect("a time inside the id range");
     let home = CompartmentId::of(scope);
     let authority = Authority::empty().with_read(home);
@@ -158,7 +161,7 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
         Record::SourceCursor(cursor),
     ] {
         let put = Transaction::new().put(record, Expect::Absent);
-        assert_eq!(memory.record_store().commit(put), Ok(()));
+        assert_eq!(shelf.store().commit(put), Ok(()));
     }
     let key = DeliveryKey::new("k-0").expect("a valid key");
     let kind = EventKind::new("feed.a").expect("a valid label");
@@ -185,7 +188,7 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
         })
     }));
     let losing = Arc::new(Losing {
-        inner: memory.ports().record_store,
+        inner: shelf.store(),
         from: 2,
         streak,
         spend_commits: AtomicUsize::new(0),
@@ -195,6 +198,7 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
     let policy = ModelPolicy::new(rig::model("large"), rig::rules(), TEXT.to_vec(), 8);
     let site = Site {
         memory,
+        shelf,
         runner,
         sources: vec![feed],
         limits: limits(300, 600_000),
@@ -204,13 +208,13 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
             ports.record_store = store.clone();
         }),
     };
-    drive(&site, Crew::new(1, Order::Seeded(0)), &mut |_| {});
-    let ports = site.memory.ports();
-    let spent = rows::spent(&*ports.record_store, scope);
+    drive(&site, Crew::new(1, Order::Seeded(0)).on(disk), &mut |_| {});
+    let store = site.shelf.store();
+    let spent = rows::spent(&*store, scope);
     let billed = subject.provider.billed().iter().sum();
     let heard = heard.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let mut entries = Vec::new();
-    for record in rows::records(&*ports.record_store, RecordKind::TraceEntry) {
+    for record in rows::records(&*store, RecordKind::TraceEntry) {
         let Record::TraceEntry(entry) = record else {
             continue;
         };
@@ -229,13 +233,18 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
 
 #[test]
 fn a_settle_that_loses_eight_commits_in_a_row_leaves_its_hold() {
-    for streak in [7, 8] {
-        let (spent, billed, heard, lost, entries) = played(streak);
-        println!(
-            "{streak} conflicts in a row at the first turn's settle\t{spent:?}\tbilled {billed}\tcommits lost \
-             {lost}\theard {heard:?}\tthe costs the entries hold {entries:?}"
-        );
-        assert_eq!(lost, streak, "the made store refused that many commits");
-        assert_eq!(spent.holds, usize::from(streak == 8), "holds left");
+    for (store, disk) in [("memory", false), ("SQLite", true)] {
+        if disk && !on_disk() {
+            continue;
+        }
+        for streak in [7, 8] {
+            let (spent, billed, heard, lost, entries) = played(streak, disk);
+            println!(
+                "{store}: {streak} conflicts in a row at the first turn's settle\t{spent:?}\tbilled {billed}\t\
+                 commits lost {lost}\theard {heard:?}\tthe costs the entries hold {entries:?}"
+            );
+            assert_eq!(lost, streak, "the made store refused that many commits");
+            assert_eq!(spent.holds, usize::from(streak == 8), "holds left");
+        }
     }
 }

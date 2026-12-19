@@ -13,6 +13,7 @@ layer = "tool"
 [dependencies]
 tod-core = { path = "../../crates/tod-core" }
 tod-kernel = { path = "../../crates/tod-kernel" }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
 
 [dev-dependencies]
 model-wire = { path = "../model-wire", features = ["mutants"] }
