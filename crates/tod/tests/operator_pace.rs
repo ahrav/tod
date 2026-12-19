@@ -4373,6 +4373,7 @@ fn a_kept_root_replays_and_serves_at_its_depth() {
             replay(copy.root(), replayed, &label, appends);
         }
         engine_steps(copy.root(), &label);
+        status_alone(copy.root(), 3, &label);
         copy.finish();
     }
     let window_tasks = knob("TOD_PACE_WINDOW", 30);
@@ -4401,5 +4402,317 @@ fn a_kept_root_replays_and_serves_at_its_depth() {
         copy.finish();
         side_case.finish();
     }
+    scratch.finish();
+}
+
+fn pending_counted(store: &dyn RecordStore) -> (usize, Option<u64>) {
+    use tod_core::ports::record_store::{IndexEntry, PageLimit, Record};
+    let entry = IndexEntry::PendingSource(support::source());
+    let (mut count, mut oldest, mut after) = (0_usize, None::<u64>, None);
+    loop {
+        let page = store.records_with(&entry, after.as_ref(), PageLimit::MAX);
+        let page = page.expect("a page of the pending events");
+        let short = page.len() < PageLimit::MAX.get();
+        for row in &page {
+            if let Record::Event(event) = row.record() {
+                let at = event.created_at.as_millis();
+                oldest = Some(oldest.map_or(at, |least| least.min(at)));
+                count += 1;
+            }
+        }
+        after = page.last().map(|row| row.record().key()).or(after);
+        if short {
+            return (count, oldest);
+        }
+    }
+}
+
+fn agree(label: &str, stores: &[&dyn RecordStore]) -> usize {
+    let counted = pending_counted(stores[0]);
+    for (nth, store) in stores.iter().enumerate() {
+        let summary = store.pending_event_summary(&support::source());
+        let summary = summary.expect("the pending summary");
+        let said = (summary.count(), summary.oldest().map(|at| at.as_millis()));
+        assert_eq!(said, counted, "{label}: the summary of handle {nth}");
+    }
+    counted.0
+}
+
+#[test]
+fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit() {
+    use tod_core::ports::record_store::{
+        CommitError, Expect, IndexEntry, PageLimit, Record, Transaction, Versioned,
+    };
+    use tod_core::records::{DeliveryId, DeliveryKey, EventId, TaskId, Timestamp};
+    let scratch = Case::new("summary-root");
+    let depth = knob("TOD_PACE_DEPTH", 600);
+    let (kept, _) = kept_roots(&[depth], scratch.root()).remove(0);
+    let opened = tod::load::set_up(&kept, &tod::load::host_clock());
+    let opened = opened.unwrap_or_else(|word| panic!("the stores open: {word:?}"));
+    let dir = data(&kept).join(tod::stores::RECORDS);
+    let second = tod_store_sqlite::SqliteStore::open(&dir, tod::load::host_clock());
+    let second = second.expect("a second handle of the record store");
+    let first: &dyn RecordStore = &*opened.records;
+    let both: [&dyn RecordStore; 2] = [first, &second];
+    let entry = IndexEntry::PendingSource(support::source());
+    let page = |store: &dyn RecordStore| -> Vec<Versioned> {
+        let page = store.records_with(&entry, None, PageLimit::MAX);
+        page.expect("a page of the pending events")
+    };
+    let handled = |store: &dyn RecordStore, row: Versioned| {
+        let version = row.version();
+        let Record::Event(mut event) = row.into_record() else {
+            panic!("a pending row is an event");
+        };
+        event.status = EventStatus::Handled;
+        let put = Transaction::new().put(Record::Event(event), Expect::Version(version));
+        store.commit(put)
+    };
+    let start = agree("at the start", &both);
+    assert!(start >= 10, "the root holds pending events: {start}");
+    for row in page(first).into_iter().take(5) {
+        handled(first, row).expect("a handling commits");
+        agree("a handling by the first handle", &both);
+    }
+    let Some(Record::Event(template)) = page(&second).pop().map(Versioned::into_record) else {
+        panic!("a pending event to copy");
+    };
+    for nth in 0..5_u64 {
+        let mut event = template.clone();
+        let at = Timestamp::from_millis(now_ms());
+        event.id = EventId::mint(at, u128::from(nth) + 1).expect("an event id");
+        let key = DeliveryKey::new(&format!("made-{nth}")).expect("a delivery key");
+        event.delivery_id = DeliveryId::new(support::source(), key);
+        event.task = None;
+        event.created_at = Timestamp::from_millis(1_000 + nth);
+        let put = Transaction::new().put(Record::Event(event), Expect::Absent);
+        second.commit(put).expect("a new pending event commits");
+        agree("a new pending event by the second handle", &both);
+    }
+    assert_eq!(agree("five handled and five new", &both), start);
+    let row = page(first).pop().expect("a pending event to bind again");
+    let version = row.version();
+    let Record::Event(mut event) = row.into_record() else {
+        panic!("a pending row is an event");
+    };
+    event.task = TaskId::mint(Timestamp::from_millis(now_ms()), 7);
+    let key = Record::Event(event.clone()).key();
+    let put = Transaction::new().put(Record::Event(event.clone()), Expect::Version(version));
+    first
+        .commit(put)
+        .expect("a put that keeps the event pending commits");
+    assert_eq!(agree("a put that keeps an event pending", &both), start);
+    let stale = Transaction::new().put(Record::Event(event), Expect::Version(version));
+    let refused = first.commit(stale);
+    assert_eq!(refused, Err(CommitError::Conflict(key)), "a stale put");
+    assert_eq!(agree("a refused commit", &both), start);
+    let mut left = start;
+    while left > 0 {
+        let rows = page(first);
+        for (nth, row) in rows.into_iter().enumerate() {
+            let store = both[nth % 2];
+            handled(store, row).expect("a handling commits");
+            left -= 1;
+            if nth % 7 == 0 || left < 3 {
+                assert_eq!(agree("a handling by either handle", &both), left);
+            }
+        }
+    }
+    assert_eq!(agree("each event handled", &both), 0);
+    drop(second);
+    drop(opened);
+    scratch.finish();
+}
+
+#[test]
+fn a_take_in_stops_at_64_deliveries_with_nothing_claimable_and_a_claim_follows_its_chunks() {
+    let expected_of_the_take_in = std::env::var("TOD_FORM_TAKEIN").unwrap_or_default();
+    let (behind, claimable) = match expected_of_the_take_in.as_str() {
+        "one" => ((3, 64), (1, 30)),
+        "claim" => ((2, 60), (1, 30)),
+        _ => ((3, 64), (3, 64)),
+    };
+    let scratch = Case::new("take-in-root");
+    let (kept, _) = kept_roots(&[0], scratch.root()).remove(0);
+    let opened = tod::load::set_up(&kept, &tod::load::host_clock());
+    let opened = opened.unwrap_or_else(|word| panic!("the stores open: {word:?}"));
+    let spool = data(&kept).join(tod::serve::layout::SPOOL);
+    let producer = tod_intake_spool::IntakeSpool::open(&spool).expect("a producer's handle");
+    let fixed = wire::Fixed::default();
+    let entropy = OsEntropy::system().expect("the random device opens");
+    let clock = Arc::new(OsClock::system());
+    let mut ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+    let spent: Arc<[std::sync::atomic::AtomicU64; 4]> = Arc::default();
+    ports.intake = Arc::new(TimedIntake {
+        inner: ports.intake.clone(),
+        spent: Arc::clone(&spent),
+    });
+    let store = ports.record_store.clone();
+    let mut stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let append = |id: &str, count: usize| {
+        for _ in 0..count {
+            let appended = producer.append(&support::source(), &support::arrival(id));
+            appended.expect("the append returns");
+        }
+    };
+    let position = || {
+        let root = setup::intake_root(&*store).expect("the intake's root reads");
+        root.0.position.get()
+    };
+    let reads = || spent[0].load(Ordering::Relaxed);
+    let mut seek = |label: &str| {
+        let (read, stood) = (reads(), position());
+        let kind = kind_of(&stepper.step());
+        let seen = (reads() - read, position() - stood, kind);
+        println!(
+            "{label}: spool reads={} deliveries={} pass={}",
+            seen.0, seen.1, seen.2
+        );
+        seen
+    };
+    let rest = |seek: &mut dyn FnMut(&str) -> (u64, u64, usize)| {
+        for _ in 0..64 {
+            if seek("toward rest") == (1, 0, 0) {
+                return;
+            }
+        }
+        panic!("the loop does not come to rest");
+    };
+    append("take-in-old", 1);
+    assert_eq!(seek("the first key").2, 1, "the first key is claimed");
+    rest(&mut seek);
+    append("take-in-old", 100);
+    let level = seek("100 repeats with nothing claimable");
+    assert_eq!(level, (3, 64, 0), "a take-in with nothing claimable");
+    rest(&mut seek);
+    append("take-in-old", 40);
+    append("take-in-new", 1);
+    append("take-in-old", 60);
+    let found = seek("a new key behind 40 repeats");
+    assert_eq!(found, (behind.0, behind.1, 1), "a new key behind repeats");
+    rest(&mut seek);
+    append("take-in-a", 1);
+    append("take-in-b", 1);
+    assert_eq!(
+        seek("two new keys").2,
+        1,
+        "the first of two keys is claimed"
+    );
+    for _ in 0..3 {
+        seek("the first of two keys runs");
+    }
+    append("take-in-old", 100);
+    let held = seek("100 repeats with a task claimable");
+    assert_eq!(
+        held,
+        (claimable.0, claimable.1, 1),
+        "a take-in with a task claimable"
+    );
+    rest(&mut seek);
+    drop(stepper);
+    drop(producer);
+    drop(opened);
+    scratch.finish();
+}
+
+fn restart_subjects(lines: &str) -> Vec<String> {
+    let alerts = lines
+        .lines()
+        .filter(|line| line.starts_with("alert kind=restarts "));
+    let subjects = alerts.filter_map(|line| {
+        let words = line.split_whitespace();
+        words
+            .filter_map(|word| word.strip_prefix("subject="))
+            .next()
+    });
+    let mut subjects: Vec<String> = subjects.map(str::to_owned).collect();
+    subjects.sort();
+    subjects
+}
+
+fn status_alone(root: &Path, rounds: u64, label: &str) -> Vec<String> {
+    let opened = tod::load::set_up(root, &tod::load::host_clock());
+    let opened = opened.unwrap_or_else(|word| panic!("{label}: the stores open: {word:?}"));
+    let fixed = wire::Fixed::default();
+    let entropy = OsEntropy::system().expect("the random device opens");
+    let clock = Arc::new(OsClock::system());
+    let ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+    let words = vec![OsString::from("status"), data(root).into_os_string()];
+    let command = tod::cli::parse(words).expect("the status command parses");
+    let mut subjects = Vec::new();
+    for round in 0..rounds {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let began = Instant::now();
+        let exit = tod::operator::run(&command, &ports, &mut out, &mut err);
+        let took = began.elapsed().as_micros();
+        let out = String::from_utf8_lossy(&out).into_owned();
+        subjects = restart_subjects(&out);
+        println!(
+            "{label}: a status alone on the store's own handle, round {round}: exit={} micros={took} \
+             lines={} restart alerts={}",
+            exit as u8,
+            out.lines().count(),
+            subjects.len()
+        );
+    }
+    subjects
+}
+
+#[test]
+fn a_status_names_each_task_at_the_restart_bound_among_the_claimable_tasks() {
+    use tod_core::ports::record_store::{DueIndex, PageLimit, Record};
+    use tod_core::records::WorkerId;
+    let scratch = Case::new("bound-root");
+    let depth = knob("TOD_PACE_DEPTH", 600);
+    let (kept, _) = kept_roots(&[depth], scratch.root()).remove(0);
+    let opened = tod::load::set_up(&kept, &tod::load::host_clock());
+    let opened = opened.unwrap_or_else(|word| panic!("the stores open: {word:?}"));
+    let fixed = wire::Fixed::default();
+    let entropy = OsEntropy::system().expect("the random device opens");
+    let clock = Arc::new(OsClock::system());
+    let ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+    let store = ports.record_store.clone();
+    let now = store.now().expect("the store's time");
+    let listed = store.records_due(DueIndex::ClaimableFrom, now, None, PageLimit::MAX);
+    let listed = listed.expect("a page of the claimable tasks");
+    assert!(
+        listed.len() >= 3,
+        "the root holds claimable tasks: {}",
+        listed.len()
+    );
+    let picked = [0, listed.len() / 2, listed.len() - 1].map(|nth| match listed[nth].record() {
+        Record::Task(task) => task.id,
+        other => panic!("a claimable row is a task: {:?}", other.key()),
+    });
+    let worker = WorkerId::mint(now, 17).expect("a worker id");
+    let kernel = tod_kernel::Kernel::new(ports.clone(), worker);
+    let mut expiry = now;
+    for task in picked {
+        let mut grants = 0;
+        let refused = loop {
+            match kernel.claim(task) {
+                Ok(lease) => {
+                    grants += 1;
+                    expiry = expiry.max(lease.expires_at);
+                    assert!(grants <= 8, "the ninth grant of {task} is refused");
+                }
+                Err(refused) => break refused,
+            }
+        };
+        assert_eq!(refused, tod_kernel::KernelError::RestartBound, "{task}");
+    }
+    drop(kernel);
+    drop(store);
+    drop(ports);
+    drop(opened);
+    let wait = expiry.as_millis().saturating_sub(now.as_millis()) + 1_000;
+    std::thread::sleep(Duration::from_millis(wait));
+    let mut wanted: Vec<String> = picked.iter().map(ToString::to_string).collect();
+    wanted.sort();
+    let named = status_alone(&kept, 2, "three tasks at the bound");
+    assert_eq!(
+        named, wanted,
+        "the restart alerts name the tasks at the bound"
+    );
     scratch.finish();
 }
