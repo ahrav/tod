@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use tod_core::ports::clock::Clock;
 use tod_core::ports::entropy::Entropy;
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DestinationId, Scope, ScopeId, SourceCursor, SourceId,
+    Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
+    SourceId,
 };
 use tod_destination_file::FileDestination;
 use tod_intake_spool::IntakeSpool;
@@ -28,9 +30,41 @@ pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
 
+pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
+    None
+} else if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    Some(0o4000 | 0o100000)
+} else if cfg!(any(
+    target_arch = "x86",
+    target_arch = "x86_64",
+    target_arch = "riscv64"
+)) {
+    Some(0o4000 | 0o400000)
+} else {
+    None
+};
+
 #[must_use]
 pub fn source() -> SourceId {
     SourceId::new(SOURCE).expect("the source's name is valid")
+}
+
+/// `intake_root` returns the pair only when `scope.id` matches `cursor.scope`, differs from `ScopeId::STORE`, and
+/// `scope` is a well-formed root. Failed lookups also yield `None`.
+pub fn intake_root(store: &dyn RecordStore) -> Option<(SourceCursor, Scope)> {
+    let cursor = store.get(&Key::SourceCursor(source())).ok()??;
+    let Record::SourceCursor(cursor) = cursor.into_record() else {
+        return None;
+    };
+    let scope = store.get(&Key::Scope(cursor.scope)).ok()??;
+    let Record::Scope(scope) = scope.into_record() else {
+        return None;
+    };
+    let root = scope.id == cursor.scope
+        && scope.id != ScopeId::STORE
+        && scope.is_well_formed()
+        && scope.parent.is_none();
+    root.then_some((cursor, scope))
 }
 
 pub struct Opened {
@@ -38,6 +72,7 @@ pub struct Opened {
     pub blobs: Arc<FsBlobStore>,
     pub spool: Arc<IntakeSpool>,
     pub sink: Arc<FileDestination>,
+    pub sink_identity: (u64, u64, u32),
     /// Keeping `lease` last holds the data directory's lock while `Opened` drops its four handles. Callers must
     /// keep `Opened` alive until all cloned handles drop.
     pub lease: Lock,
@@ -136,7 +171,7 @@ fn unclosed(staging: &Path) -> io::Result<Option<Reason>> {
     Ok(None)
 }
 
-fn private(path: &Path, dir: bool, uid: u32) -> bool {
+pub(crate) fn private(path: &Path, dir: bool, uid: u32) -> bool {
     let kind = |found: &fs::Metadata| match dir {
         true => found.is_dir() && found.mode() & 0o700 == 0o700,
         false => found.is_file() && found.nlink() == 1,
@@ -240,12 +275,23 @@ fn open(
         return Err(Reason::Stores);
     }
     let spool = IntakeSpool::open(&spool).map_err(|_| Reason::Spool)?;
+    let pin = OpenOptions::new()
+        .read(true)
+        .custom_flags(SINK_FLAGS.ok_or(Reason::Sink)?)
+        .open(&sink)
+        .map_err(|_| Reason::Sink)?;
+    let found = pin.metadata().map_err(|_| Reason::Sink)?;
+    if !found.is_file() || found.nlink() != 1 || found.uid() != uid || found.mode() & 0o077 != 0 {
+        return Err(Reason::Sink);
+    }
+    let sink = std::path::PathBuf::from(format!("/proc/self/fd/{}", pin.as_raw_fd()));
     let sink = FileDestination::open(&sink).map_err(|_| Reason::Sink)?;
     Ok(Opened {
         records: Arc::new(opened.records),
         blobs: Arc::new(opened.blobs),
         spool: Arc::new(spool),
         sink: Arc::new(sink),
+        sink_identity: (found.dev(), found.ino(), uid),
         lease,
     })
 }

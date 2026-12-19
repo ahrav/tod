@@ -145,8 +145,7 @@ impl SqliteStore {
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
-    /// `user_version`, and syncs `dir`, then its
-    /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
+    /// `user_version`. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
     /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
@@ -168,10 +167,9 @@ impl SqliteStore {
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
-    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
-    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
-    /// caller has had exclusive access since, and creates again; the layout can already stand.
+    /// caller has had exclusive access since, and creates again.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
@@ -230,17 +228,19 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
+        // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
+        scalar::<i64>(&connection, "SELECT count(*) FROM main.sqlite_schema", WAL)?;
+        held.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        held.and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory"))?;
-        above
-            .and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
@@ -374,6 +374,7 @@ impl SqliteStore {
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         let mut masked = None;
+        let mut masked_index = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 let log = suffix == "-wal";
@@ -387,6 +388,8 @@ impl SqliteStore {
                 mode |= bits;
                 if log && found.len() == 0 && bits & 0o777 != OWNER_FILE {
                     masked = Some(found);
+                } else if suffix == "-shm" && found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                    masked_index = Some(found);
                 } else {
                     let needed = if log { OWNER_FILE } else { 0o200 };
                     protected |= bits & needed != needed;
@@ -409,6 +412,10 @@ impl SqliteStore {
         compared?;
         if let Some(found) = masked {
             owner_only(&sidecar(&path, "-wal"), &found)?;
+        }
+        // An empty index at a mode other than 0600 skips the owner-write check above and gets 0600 by path here.
+        if let Some(found) = masked_index {
+            index_owner_only(&sidecar(&path, "-shm"), &found, file.uid())?;
         }
         let held = open(dir);
         let mut connection = open_file(&path)?;
@@ -1273,6 +1280,34 @@ fn owner_only(path: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
         return Err(OpenError::setting(OPEN_FILE));
     }
     Ok(())
+}
+
+fn index_owner_only(index: &Path, found: &fs::Metadata, owner: u32) -> Result<(), OpenError> {
+    #[cfg(test)]
+    tests::INDEX_REPAIR_CALLS.set(tests::INDEX_REPAIR_CALLS.get() + 1);
+    let held = match fs::symlink_metadata(index) {
+        Ok(held) => held,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(OpenError::io("read a store file's metadata")(error)),
+    };
+    if repair_mode(found, &held, owner)? {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set the index's mode"))?;
+    }
+    Ok(())
+}
+
+fn repair_mode(found: &fs::Metadata, held: &fs::Metadata, owner: u32) -> Result<bool, OpenError> {
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if !same || !held.is_file() || held.uid() != owner || found.uid() != owner {
+        Err(OpenError::setting(OPEN_FILE))
+    } else if held.len() == 0 {
+        Ok(true)
+    } else if held.permissions().mode() & 0o777 == OWNER_FILE {
+        Ok(false)
+    } else {
+        Err(OpenError::setting(OPEN_FILE))
+    }
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

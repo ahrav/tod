@@ -11,6 +11,12 @@ pub mod cancel_wait;
     feature = "host-os",
     feature = "destination-file"
 ))]
+pub mod kill;
+#[cfg(all(
+    feature = "intake-spool",
+    feature = "host-os",
+    feature = "destination-file"
+))]
 pub mod stop_intake;
 #[cfg(all(
     feature = "intake-spool",
@@ -19,7 +25,7 @@ pub mod stop_intake;
 ))]
 pub mod world;
 
-use tod_core::predicates::{Snapshot, Tally, end_intake, end_waits};
+use tod_core::predicates::{ExpectedWork, Snapshot, Tally, end_intake, end_operations, end_waits};
 
 pub const DESTINATION: &str = "test";
 
@@ -30,15 +36,17 @@ pub const SEED_BOUND: u64 = (1 << 53) - 1;
 pub enum Drill {
     StopIntake,
     CancelWait,
+    KillAfterAccept,
 }
 
 impl Drill {
-    pub const ALL: [Self; 2] = [Self::StopIntake, Self::CancelWait];
+    pub const ALL: [Self; 3] = [Self::StopIntake, Self::CancelWait, Self::KillAfterAccept];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::StopIntake => "stop-intake",
             Self::CancelWait => "cancel-wait",
+            Self::KillAfterAccept => "kill-after-accept",
         }
     }
 
@@ -50,6 +58,7 @@ impl Drill {
         match self {
             Self::StopIntake => &["I5"],
             Self::CancelWait => &["I3"],
+            Self::KillAfterAccept => &["I2"],
         }
     }
 
@@ -57,6 +66,7 @@ impl Drill {
         match self {
             Self::StopIntake => &["delay"],
             Self::CancelWait => &["reorder"],
+            Self::KillAfterAccept => &["crash", "duplicate"],
         }
     }
 
@@ -64,6 +74,7 @@ impl Drill {
         match self {
             Self::StopIntake => ["i5_e", "end_intake"],
             Self::CancelWait => ["i3_c", "end_waits"],
+            Self::KillAfterAccept => ["i2_a", "end_operations"],
         }
     }
 
@@ -71,6 +82,7 @@ impl Drill {
         match self {
             Self::StopIntake => end_intake,
             Self::CancelWait => end_waits,
+            Self::KillAfterAccept => |last| end_operations(last, &ExpectedWork::default()),
         }
     }
 }

@@ -5,7 +5,8 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,25 +15,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use tod::operator;
-use tod::serve::Tls;
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::stop::Stop;
-use tod::serve::{Host, Stops};
+use tod::serve::{Host, References, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::InMemoryCompute;
-use tod_core::ports::destination::InMemoryDestination;
-use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::intake::{Arrival, InMemoryIntake};
-use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
-    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
@@ -42,8 +35,6 @@ mod case;
 pub use case::*;
 
 pub const START: u64 = 1_750_000_000_000;
-
-pub const DEADLINE: Duration = Duration::from_secs(60);
 
 pub fn words(line: &[&str]) -> Vec<OsString> {
     line.iter().map(OsString::from).collect()
@@ -103,16 +94,6 @@ pub fn guarded(mut wait: Wait, stops: Stops) -> (Wait, Stops) {
         woke
     });
     (reset, guarded)
-}
-
-pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
-    let (wait, stops) = guarded(wait, stops);
-    Host {
-        store_clock: clock.host(),
-        wait,
-        stops,
-        fns: fns(),
-    }
 }
 
 pub fn private_dirs(dir: &Path) {
@@ -320,18 +301,7 @@ pub fn source() -> SourceId {
 
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    let compute = Arc::new(InMemoryCompute::default());
-    Ports {
-        record_store: Arc::new(opened.records),
-        blob_store: Arc::new(opened.blobs),
-        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
-        entropy: Arc::new(InMemoryEntropy::new(0)),
-        intake: Arc::new(InMemoryIntake::new()),
-        destination: Arc::new(InMemoryDestination::new()),
-        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
-        compute,
-        model_access: Arc::new(InMemoryModelAccess::default()),
-    }
+    tod::operator::ports(Arc::new(opened.records), Arc::new(opened.blobs))
 }
 
 pub fn pause(layout: &Layout, clock: &StoreClock) {
@@ -340,6 +310,16 @@ pub fn pause(layout: &Layout, clock: &StoreClock) {
 
 pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
+}
+
+/// `board` shows the loop's documents in a slot of its own, with the gate's counts at 0.
+pub fn board(
+    stepper: &tod::serve::run::Stepper,
+    health: &tod::serve::health::HealthFile,
+    spool: &Arc<IntakeSpool>,
+) -> tod::serve::run::Board {
+    let counts = Box::new(tod::serve::run::GateCounts::default);
+    tod::serve::run::Board::new(stepper, health, Arc::clone(spool), counts)
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -405,10 +385,6 @@ pub fn spawn(test: &str, role: &str, dir: &Path, words: &[&str]) -> Ran {
     ran(rerun(test, role, dir, words), role)
 }
 
-pub fn spawn_with(test: &str, role: &str, dir: &Path, words: &[&str], input: &str) -> Ran {
-    ran_with(rerun(test, role, dir, words), role, input)
-}
-
 pub fn rerun(test: &str, role: &str, dir: &Path, words: &[&str]) -> Command {
     let mut command = command(test, role, words);
     command
@@ -432,8 +408,10 @@ pub fn command(test: &str, role: &str, words: &[&str]) -> Command {
     command
 }
 
-pub fn ran(command: Command, role: &str) -> Ran {
-    ran_with(command, role, &keys().text())
+pub fn ran(mut command: Command, role: &str) -> Ran {
+    let stand_in = StandIn::serving(&keys());
+    give(&mut command, &stand_in, &references());
+    ran_with(command, role, "")
 }
 
 pub fn ran_with(mut command: Command, role: &str, input: &str) -> Ran {
@@ -479,6 +457,8 @@ pub struct Stopped {
 
 /// `Child` guards one child process of a case. `attach` gives each pipe it reads a bound in bytes, and `within`
 /// sets the child's deadline after `spawn` returns. When the guard stops the child, it waits for the exit status.
+/// A child started by `grouped` leads a process group. On stop, the guard signals that group if `try_wait`
+/// returns `Ok(None)`.
 pub struct Child {
     process: std::process::Child,
     role: String,
@@ -486,11 +466,32 @@ pub struct Child {
     sender: Sender<Piped>,
     events: Receiver<Piped>,
     pipes: [Pipe; 2],
+    grouped: bool,
+    kept: Vec<Box<dyn Send>>,
 }
 
 impl Child {
     pub fn start(command: Command, role: &str) -> Self {
         Self::within(command, role, DEADLINE)
+    }
+
+    /// `grouped` starts the child as the leader of a new process group, so the processes that the child starts
+    /// inherit that group by default. `halt` sends SIGKILL to the group if `try_wait` returns `Ok(None)`.
+    pub fn grouped(mut command: Command, role: &str) -> Self {
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = Self::start(command, role);
+        child.grouped = true;
+        child
+    }
+
+    /// For a child started by `grouped`, the PID is also the process group ID. The system reserves the PID until a
+    /// wait reaps the child, so after `try_wait` returns `Ok(None)`, `halt` targets the original process group.
+    fn halt(&mut self) {
+        if self.grouped && matches!(self.process.try_wait(), Ok(None)) {
+            let group = i32::try_from(self.process.id()).expect("a process id");
+            let _ = kill(-group, SIGKILL);
+        }
+        let _ = self.process.kill();
     }
 
     pub fn within(mut command: Command, role: &str, deadline: Duration) -> Self {
@@ -504,6 +505,8 @@ impl Child {
             sender,
             events,
             pipes: Default::default(),
+            grouped: false,
+            kept: Vec::new(),
         };
         if let Some(out) = out {
             child.attach(OUT, out, CAPTURE);
@@ -544,7 +547,7 @@ impl Child {
     }
 
     fn stop(&mut self, why: &str) -> Stopped {
-        let _ = self.process.kill();
+        self.halt();
         let status = self.process.wait().expect("the child is reaped");
         let why = format!("the child of the role {} {why}", self.role);
         Stopped { why, status }
@@ -686,6 +689,12 @@ impl Child {
         self.end = Instant::now() + left;
     }
 
+    /// `kept` stays alive throughout the guard's destructor.
+    pub fn keeping(mut self, kept: impl Send + 'static) -> Self {
+        self.kept.push(Box::new(kept));
+        self
+    }
+
     pub fn feed(&mut self, input: &[u8]) {
         self.write_input(input)
             .unwrap_or_else(|stopped| panic!("{}", stopped.why));
@@ -758,7 +767,7 @@ impl Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        let _ = self.process.kill();
+        self.halt();
         let _ = self.process.wait();
     }
 }
@@ -805,6 +814,7 @@ pub fn fill_within(pipe: std::os::fd::BorrowedFd<'_>, budget: usize) -> usize {
 }
 
 pub const SIGTERM: i32 = 15;
+const SIGKILL: i32 = 9;
 
 #[cfg(target_os = "linux")]
 pub fn process_state(pid: u32) -> char {
@@ -814,9 +824,9 @@ pub fn process_state(pid: u32) -> char {
 }
 
 unsafe extern "C" {
-    /// For `pid > 0`, POSIX `kill` targets one process. The declaration is `safe`: the call takes two integers by
-    /// value, reads no memory of the caller and reports a refusal through its return value. `pid_t` and `int`
-    /// must be ABI-compatible with `i32`.
+    /// For `pid > 0`, POSIX `kill` targets one process, and for `pid < -1` each process of the group `-pid`. The
+    /// declaration is `safe`: the call takes two integers by value, reads no memory of the caller and reports a
+    /// refusal through its return value. `pid_t` and `int` must be ABI-compatible with `i32`.
     safe fn kill(pid: i32, signal: i32) -> i32;
 }
 
@@ -838,6 +848,35 @@ pub fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
             found.push(path);
         }
     }
+}
+
+/// `listening` returns the local address when `/proc/self/net/tcp` lists the socket inode of the descriptor
+/// target `target` in the state LISTEN.
+#[cfg(target_os = "linux")]
+pub fn listening(target: &Path) -> Option<std::net::SocketAddrV4> {
+    let inode = target
+        .to_str()
+        .and_then(|target| target.strip_prefix("socket:["));
+    let inode = inode.and_then(|inode| inode.strip_suffix(']'))?;
+    let table = fs::read_to_string("/proc/self/net/tcp").expect("the TCP table");
+    table.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(3) != Some(&"0A") || fields.get(9) != Some(&inode) {
+            return None;
+        }
+        let (host, port) = fields.get(1)?.split_once(':')?;
+        let host = u32::from_str_radix(host, 16).expect("the table's address");
+        let port = u16::from_str_radix(port, 16).expect("the table's port");
+        Some(std::net::SocketAddrV4::new(host.to_ne_bytes().into(), port))
+    })
+}
+
+/// Descriptors that share a listening socket contribute one copy of its address each.
+#[cfg(target_os = "linux")]
+pub fn listeners() -> Vec<std::net::SocketAddrV4> {
+    let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+    let targets = table.filter_map(|entry| fs::read_link(entry.expect("an entry").path()).ok());
+    targets.filter_map(|target| listening(&target)).collect()
 }
 
 pub fn registered(records: &dyn RecordStore) -> tod_core::records::ScopeId {
@@ -887,105 +926,47 @@ pub fn idle(stepped: &Stepped) -> bool {
     }
 }
 
-/// A section of a test child's input holds at most `SECTION` bytes, its closing empty line among them.
-pub const SECTION: usize = 16 * 1024;
-
-/// # Panics
-///
-/// `read_tls` panics with the error message if `tls_from` returns `Err` while reading standard input.
-pub fn read_tls() -> Tls {
-    let read = tls_from(&mut std::io::stdin().lock());
-    read.unwrap_or_else(|refused| panic!("{refused}"))
-}
-
-/// `tls_from` reads the key's section and then the chain's section, each up to its empty line.
-///
-/// # Errors
-///
-/// `tls_from` returns `Err` if `input` ends before a section's empty line or a section reaches `SECTION`
-/// bytes before its empty line. Each error names the section being read: `key` or `chain`.
-pub fn tls_from(input: &mut impl BufRead) -> Result<Tls, String> {
-    let mut section = |name: &str| {
-        let mut text = String::new();
-        loop {
-            let left = SECTION - text.len();
-            let mut line = String::new();
-            let read = input.by_ref().take(left as u64).read_line(&mut line);
-            let read = read.map_err(|error| format!("the {name}'s section: {error}"))?;
-            if line == "\n" {
-                return Ok(text);
-            }
-            if !line.ends_with('\n') {
-                return Err(if read < left {
-                    format!("the input ends inside the {name}'s section, before its empty line")
-                } else {
-                    format!("the {name}'s section passes the bound of {SECTION} bytes")
-                });
-            }
-            text.push_str(&line);
-        }
-    };
-    let key_pem = section("key")?;
-    let chain_pem = section("chain")?;
-    Ok(Tls { key_pem, chain_pem })
-}
-
-const READER: &str = "support::reader";
-/// The parent tests use `READ` as the child's signal that `read_tls` completed.
-const READ: &str = "@read";
-
-#[test]
-fn reader() {
-    if matches!(role(), Some((role, _)) if role == "reader") {
-        let tls = read_tls();
-        let certificates = tls.chain_pem.matches("BEGIN CERTIFICATE").count();
-        println!("{READ} {certificates}");
+pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
+    let (wait, stops) = guarded(wait, stops);
+    Host {
+        store_clock: clock.host(),
+        wait,
+        wake: Arc::new(|| {}),
+        stops,
+        fns: fns(),
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: guarded_read(),
     }
 }
 
-fn read_by_a_child(name: &str, input: &str) -> (Option<i32>, String, String) {
-    let case = Case::new(name);
-    let ran = spawn_with(READER, "reader", case.root(), &[], input);
-    case.finish();
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    (ran.status.code(), text(&ran.stdout), text(&ran.stderr))
+pub fn entry(words: Vec<OsString>, root: &Path, host: Host) -> u8 {
+    let stand_in = StandIn::serving(&keys());
+    tod::serve::entry(words, root, host, references(), stand_in.program())
 }
 
-#[test]
-fn an_input_cut_between_the_two_certificates_fails_the_childs_start() {
-    let text = keys().text();
-    let (status, out, _) = read_by_a_child("reader-whole", &text);
-    assert_eq!(status, Some(0), "the control: the whole input reads");
-    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
-    let end = "-----END CERTIFICATE-----";
-    let leaf = text.find(end).expect("the leaf's last line") + end.len();
-    let cut = leaf + text[leaf..].find('\n').expect("the line's end") + 1;
-    assert!(
-        text[cut..].contains(end),
-        "the cut precedes the second certificate"
-    );
-    let (status, out, err) = read_by_a_child("reader-cut", &text[..cut]);
-    assert_eq!(status, Some(101), "{err}");
-    let ended = "the input ends inside the chain's section, before its empty line";
-    assert!(err.contains(ended), "{err}");
-    assert!(!out.contains(READ), "{out}");
+const CLIENT: &str = "TOD_SERVE_CLIENT";
+const REFERENCES: &str = "TOD_SERVE_REFERENCES";
+
+/// The parent calls `give` before spawning `command` so the child can retrieve the stand-in path and references
+/// with `given`.
+pub fn give(command: &mut Command, stand_in: &StandIn, references: &References) {
+    let names = [&references.key, &references.chain, &references.anchor];
+    let names = serde_json::to_string(&names).expect("the references encode");
+    command
+        .env(CLIENT, stand_in.program())
+        .env(REFERENCES, names);
 }
 
-#[test]
-fn a_section_past_its_bound_fails_the_childs_start() {
-    let chain = keys().chain_pem;
-    let line = format!("{}\n", "A".repeat(63));
-    let long = line.repeat(SECTION / line.len());
-    assert_eq!(long.len(), SECTION);
-    let (status, out, err) = read_by_a_child("reader-bound", &format!("{long}\n{chain}\n"));
-    assert_eq!(status, Some(101), "{err}");
-    let passed = format!("the key's section passes the bound of {SECTION} bytes");
-    assert!(err.contains(&passed), "{err}");
-    assert!(!out.contains(READ), "{out}");
-    let fits = &long[line.len()..];
-    let (status, out, _) = read_by_a_child("reader-fits", &format!("{fits}\n{chain}\n"));
-    assert_eq!(status, Some(0), "the control: a shorter section reads");
-    assert!(out.contains(&format!("{READ} 2")), "the control: {out}");
+pub fn give_client(command: &mut Command, client: &Path) {
+    command.env(CLIENT, client);
+}
+
+pub fn given() -> (References, PathBuf) {
+    let client = std::env::var_os(CLIENT).expect("the parent names the stand-in");
+    let names = std::env::var(REFERENCES).expect("the parent names the references");
+    let [key, chain, anchor]: [Option<String>; 3] =
+        serde_json::from_str(&names).expect("three references");
+    (References { key, chain, anchor }, PathBuf::from(client))
 }
 
 pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
@@ -994,6 +975,20 @@ pub fn unhealthy(reason: &str) -> (String, serde_json::Value) {
 
 pub fn gate() -> (String, serde_json::Value) {
     unhealthy("gate")
+}
+
+pub const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+pub fn healthy() -> (String, serde_json::Value) {
+    ("healthy".to_owned(), serde_json::Value::Null)
+}
+
+/// `admitted` is a request that the wired gate admits: an exact pair, one principal and no body.
+pub fn admitted() -> Vec<u8> {
+    let principal = "case-front-caller";
+    format!("GET /v1/health HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {principal}\r\n\r\n")
+        .into_bytes()
 }
 
 pub const PATHS: [&str; 4] = ["/v1/intake", "/v1/health", "/v1/reports", "/v1/operator"];
@@ -1012,6 +1007,11 @@ pub fn probes() -> Vec<Vec<u8>> {
 }
 
 pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
+    presenting(keys, certified.then_some(keys))
+}
+
+/// `presenting` trusts the listener's authority of `keys` and presents the front's certificate of `presented`.
+pub fn presenting(keys: &Keys, presented: Option<&Keys>) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(keys.authority.clone()).expect("the authority");
     #[expect(
@@ -1023,10 +1023,11 @@ pub fn client(keys: &Keys, certified: bool) -> Arc<rustls::ClientConfig> {
         .with_safe_default_protocol_versions()
         .expect("the versions")
         .with_root_certificates(roots);
-    let config = if certified {
-        let own = self::keys();
-        let chain = rustls::pki_types::CertificateDer::from_pem_slice(own.chain_pem.as_bytes());
-        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(own.key_pem.as_bytes());
+    let config = if let Some(presented) = presented {
+        let chain = presented.front_pem.as_bytes();
+        let chain = rustls::pki_types::CertificateDer::from_pem_slice(chain);
+        let key = presented.front_key_pem.as_bytes();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key);
         config
             .with_client_auth_cert(vec![chain.expect("a certificate")], key.expect("a key"))
             .expect("the client's certificate")
@@ -1076,6 +1077,64 @@ pub fn exchange(
     answer
 }
 
+/// `ended_by` returns the plaintext of one exchange with the error that ended it, where one did.
+pub fn ended_by(
+    at: std::net::SocketAddr,
+    config: &Arc<rustls::ClientConfig>,
+    request: &[u8],
+) -> (Vec<u8>, Option<std::io::Error>) {
+    let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+    let tls = rustls::ClientConnection::new(Arc::clone(config), name).expect("a client");
+    let socket = std::net::TcpStream::connect(at).expect("a connection");
+    socket
+        .set_read_timeout(Some(DEADLINE))
+        .expect("the probe's hang guard");
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    let mut answer = Vec::new();
+    while stream.conn.is_handshaking() {
+        if let Err(error) = stream.conn.complete_io(&mut stream.sock) {
+            return (answer, Some(error));
+        }
+    }
+    if let Err(error) = stream.write_all(request).and_then(|()| stream.flush()) {
+        return (answer, Some(error));
+    }
+    let read = std::io::Read::read_to_end(&mut stream, &mut answer);
+    (answer, read.err())
+}
+
+/// `parts` splits an answer into its status line, its header lines in order and its body.
+pub fn parts(answer: &[u8]) -> (String, Vec<String>, Vec<u8>) {
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "an answer with a head: {:?}",
+                String::from_utf8_lossy(answer)
+            )
+        });
+    let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+    let mut lines = head.split("\r\n").map(str::to_owned);
+    let status = lines.next().unwrap_or_default();
+    (status, lines.collect(), answer[end + 4..].to_vec())
+}
+
+/// `document` returns the body of a 200 that holds `Content-Type: application/json` and a `Content-Length` equal
+/// to its bytes, parsed as one JSON document.
+pub fn document(answer: &[u8]) -> serde_json::Value {
+    let (status, headers, body) = parts(answer);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{headers:?}");
+    let length = format!("Content-Length: {}", body.len());
+    let set = [
+        length.as_str(),
+        "Content-Type: application/json",
+        "Connection: close",
+    ];
+    assert_eq!(headers, set, "the header set of a 200");
+    serde_json::from_slice(&body).expect("one JSON document")
+}
+
 pub fn refused(answer: &[u8]) -> bool {
     let Some(end) = answer.windows(4).position(|window| window == b"\r\n\r\n") else {
         return false;
@@ -1100,8 +1159,20 @@ pub fn started(line: &str) -> Option<std::net::SocketAddr> {
 pub struct Up(Child);
 
 impl Up {
-    pub fn start(test: &str, dir: &Path, words: &[&str], input: &str) -> Self {
-        Self::guard(rerun(test, "up", dir, words), "up", input)
+    pub fn start(test: &str, dir: &Path, words: &[&str], stand_in: &StandIn) -> Self {
+        Self::given(test, dir, words, stand_in, &references())
+    }
+
+    pub fn given(
+        test: &str,
+        dir: &Path,
+        words: &[&str],
+        stand_in: &StandIn,
+        references: &References,
+    ) -> Self {
+        let mut command = rerun(test, "up", dir, words);
+        give(&mut command, stand_in, references);
+        Self::guard(command, "up", "")
     }
 
     pub fn guard(mut command: Command, role: &str, input: &str) -> Self {
@@ -1138,6 +1209,140 @@ impl Up {
         self.0.close_input();
         self.0.ended()
     }
+}
+
+pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
+    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")
+}
+
+/// When `spool.last(&source())` encounters the orphaned delivery, it returns an error and leaves the spool handle
+/// dead.
+pub fn orphan(layout: &Layout) -> rusqlite::Connection {
+    let connection = spool_file(layout);
+    connection
+        .execute(
+            "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+             VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+            [source().as_str().as_bytes()],
+        )
+        .expect("a delivery with no source row");
+    connection
+}
+
+pub fn repaired(layout: &Layout) {
+    let connection = spool_file(layout);
+    connection
+        .execute("DELETE FROM delivery WHERE position = 1", [])
+        .expect("the damage goes");
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digit = |word: u32, at: u32| char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize]);
+    let (groups, _) = bytes.as_chunks::<3>();
+    let words = groups
+        .iter()
+        .map(|[a, b, c]| u32::from_be_bytes([0, *a, *b, *c]));
+    words
+        .flat_map(|word| (0..4).map(move |at| digit(word, at)))
+        .collect()
+}
+
+pub fn spellings(marker: &[u8]) -> Vec<Vec<u8>> {
+    let mut spellings = vec![marker.to_vec(), hex(marker).into_bytes()];
+    spellings.push(hex(marker).to_ascii_uppercase().into_bytes());
+    for lead in 0..3 {
+        let led = [&[0_u8; 2][..lead], marker].concat();
+        let text = base64(&led[..led.len() / 3 * 3]);
+        spellings.push(text.as_bytes()[4 * lead.min(1)..].to_vec());
+    }
+    spellings
+}
+
+pub fn found(bytes: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles.iter().any(|needle| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    })
+}
+
+/// The scan accepts files up to `SCANNED` bytes and reads one extra byte to detect an oversized file.
+pub const SCANNED: u64 = 16 * 1024 * 1024;
+
+fn kind(kind: fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if kind.is_symlink() {
+        "a link"
+    } else if kind.is_fifo() {
+        "a FIFO"
+    } else if kind.is_socket() {
+        "a socket"
+    } else if kind.is_block_device() || kind.is_char_device() {
+        "a device"
+    } else {
+        "an entry of another kind"
+    }
+}
+
+/// `scanned` returns the files that `files_under` lists under `root` and that hold a needle.
+///
+/// # Errors
+///
+/// `scanned` returns the path and the kind of a listed entry that `symlink_metadata` reports as other than a
+/// regular file, the path of a file whose open handle differs in device or inode from the listed entry, and
+/// the path of a file longer than `SCANNED`.
+pub fn scanned(root: &Path, needles: &[Vec<u8>]) -> Result<Vec<PathBuf>, String> {
+    scanned_beside(root, needles, |_| false)
+}
+
+/// # Errors
+///
+/// `scanned_beside` applies the error checks documented for `scanned` even to paths that `kept` matches.
+pub fn scanned_beside(
+    root: &Path,
+    needles: &[Vec<u8>],
+    kept: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>, String> {
+    const NONBLOCK: i32 = 0o4000;
+    let mut files = Vec::new();
+    files_under(root, &mut files);
+    let mut held = Vec::new();
+    for file in files {
+        let (at, listed) = (
+            file.display(),
+            fs::symlink_metadata(&file).expect("an entry under the root"),
+        );
+        if !listed.is_file() {
+            let kind = kind(listed.file_type());
+            return Err(format!(
+                "{at}: {kind}, where the scan reads regular files alone"
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::custom_flags(options.read(true), NONBLOCK);
+        let opened = options.open(&file).expect("a file under the root");
+        let read = opened.metadata().expect("the open file");
+        if (read.dev(), read.ino()) != (listed.dev(), listed.ino()) {
+            return Err(format!("{at}: another file than the listed one opened"));
+        }
+        let mut bytes = Vec::new();
+        let taken = opened.take(SCANNED + 1).read_to_end(&mut bytes);
+        if taken.expect("a file under the root") as u64 > SCANNED {
+            return Err(format!("{at}: longer than the scan's {SCANNED} bytes"));
+        }
+        if !kept(&file) && found(&bytes, needles) {
+            held.push(file);
+        }
+    }
+    Ok(held)
 }
 
 #[path = "watch.rs"]

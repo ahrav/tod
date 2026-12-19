@@ -1081,43 +1081,53 @@ fn a_read_within_a_bound_checks_the_bytes_it_returns_against_the_key() {
 
 #[test]
 fn a_read_within_less_than_a_payload_on_its_rows_page_projects_no_byte() {
-    let at = compartment(75);
-    let short = [0x3e_u8; 500];
-    let (dir, root) = stored("a_read_within_less_projects_no_byte", at, &short);
-    let store = open(&root);
-    let connection = open_file(&store.path(at)).expect("open the compartment's file");
-    store.adopt(at, connection).expect("adopt the connection");
-    let state = store.lock();
-    let connection = &state.open[&at].connection;
-    let page: i64 = connection
-        .query_row("PRAGMA page_size", [], |row| row.get(0))
-        .expect("read the page size");
-    assert_eq!(
-        page, 1024,
-        "the payload of 500 bytes lies on its row's page"
-    );
-    let hash = ContentHash::of(&short);
-    let key = &hash.as_bytes()[..];
-    let projected = |bound: i64| {
-        connection
-            .query_row(&crate::read::read_within(bound), [key], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
-            })
-            .expect("the statement reads the row")
-    };
-    assert_eq!(
-        projected(499),
-        (500, None),
-        "a read within 499 projects no byte of the payload"
-    );
-    assert_eq!(
-        projected(500),
-        (500, Some(short.to_vec())),
-        "a read within 500 projects the payload"
-    );
-    drop(state);
-    drop(store);
-    dir.finish();
+    for (page, len) in [(1024, 500), (512, 400)] {
+        let at = compartment(75);
+        let short = vec![0x3e_u8; usize::try_from(len).expect("a length fits usize")];
+        let (dir, root) = stored(
+            &format!("a_read_within_less_projects_no_byte_{page}"),
+            at,
+            &short,
+        );
+        if page != 512 {
+            repaged(&root.join(crate::hex(at) + ".db"), page);
+        }
+        let store = open(&root);
+        let connection = open_file(&store.path(at)).expect("open the compartment's file");
+        store.adopt(at, connection).expect("adopt the connection");
+        let state = store.lock();
+        let connection = &state.open[&at].connection;
+        let found: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .expect("read the page size");
+        assert_eq!(
+            found, page,
+            "the payload of {len} bytes lies on its row's page"
+        );
+        let hash = ContentHash::of(&short);
+        let key = &hash.as_bytes()[..];
+        let projected = |bound: i64| {
+            connection
+                .query_row(&crate::read::read_within(bound), [key], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+                })
+                .expect("the statement reads the row")
+        };
+        assert_eq!(
+            projected(len - 1),
+            (len, None),
+            "a read within {} projects no byte of the payload",
+            len - 1
+        );
+        assert_eq!(
+            projected(len),
+            (len, Some(short.clone())),
+            "a read within {len} projects the payload"
+        );
+        drop(state);
+        drop(store);
+        dir.finish();
+    }
 }
 
 const TEXT_LIMIT: Option<(rusqlite::limits::Limit, i32)> =
@@ -1487,7 +1497,7 @@ fn a_built_file_holds_the_tickets_layout() {
     };
     assert_eq!(pragma("application_id"), 1_416_586_306);
     assert_eq!(pragma("user_version"), 1);
-    assert_eq!(pragma("page_size"), 1024);
+    assert_eq!(pragma("page_size"), 512);
     let mode: String = connection
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .expect("read the journal mode");
@@ -2561,11 +2571,17 @@ fn a_second_chunked_connection_that_takes_no_page_keeps_the_file_under_the_bound
     assert_eq!(made.put(home, &first), Ok(ContentHash::of(&first)));
     let path = made.path(home);
     drop(made);
+    repaged(&path, 1024);
     let mut acknowledged = vec![first];
     let store = bounded(&root);
     store
         .adopt(home, chunked(&path, 40 << 10))
         .expect("adopt the first chunked connection");
+    assert_eq!(
+        pragma(&store, home, "page_size"),
+        1024,
+        "the case's file has 1,024-byte pages"
+    );
     while pragma(&store, home, "page_count") <= 160 {
         let payload = numbered(acknowledged.len(), 4000);
         assert_eq!(store.put(home, &payload), Ok(ContentHash::of(&payload)));
@@ -2883,6 +2899,40 @@ fn plain_file(path: &Path, home: CompartmentId, page: i64) -> rusqlite::Connecti
         ))
         .expect("write the layout");
     plain
+}
+
+/// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+/// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at that
+/// page size.
+fn repaged(path: &Path, page: i64) {
+    let plain = rusqlite::Connection::open(path).expect("open the closed file");
+    let mode: String = plain
+        .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+        .expect("leave the write-ahead log");
+    assert_eq!(mode, "delete", "the file leaves the write-ahead log");
+    plain
+        .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
+        .expect("rewrite the file's pages");
+    let mode: String = plain
+        .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+        .expect("return to the write-ahead log");
+    let found: i64 = plain
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .expect("read the page size back");
+    assert_eq!(
+        (found, mode.as_str()),
+        (page, "wal"),
+        "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
+    );
+    let mode: String = plain
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode back");
+    assert_eq!(
+        (found, mode.as_str()),
+        (page, "wal"),
+        "the file is rewritten at {page}-byte pages in the write-ahead log's mode"
+    );
+    plain.close().expect("close the plain connection");
 }
 
 /// `owner_only_files` gives mode 0600 to the compartment's file at `path` and to each engine file beside it.
@@ -5626,7 +5676,7 @@ mod first_use {
         use tod_core::records::{CompartmentId, ContentHash};
 
         use super::super::scratch::Scratch;
-        use super::super::{busy_timeout, numbered, stored};
+        use super::super::{busy_timeout, numbered, owner_only_files, plain_file, repaged, stored};
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
             insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
@@ -5815,6 +5865,11 @@ mod first_use {
                 !sidecar(&path, "-wal").exists(),
                 "the last close left no log"
             );
+            repaged(&path, 1024);
+            assert!(
+                !sidecar(&path, "-wal").exists(),
+                "the rewrite's close left no log"
+            );
             let file = saved(&path);
             let store = open(&root);
             let mut acknowledged = vec![STORED.to_vec()];
@@ -5828,6 +5883,11 @@ mod first_use {
                 acknowledged.push(bytes);
             };
             (0..3).for_each(&mut put);
+            assert_eq!(
+                pragma(&store, at, "page_size"),
+                1024,
+                "the case's file has 1,024-byte pages"
+            );
             assert_eq!(
                 pragma(&store, at, "wal_autocheckpoint"),
                 0,
@@ -5925,9 +5985,15 @@ mod first_use {
             let at = compartment(96);
             let (dir, root) = stored("a_failed_pass_is_the_answer_of_its_put", at, STORED);
             let path = root.join(crate::hex(at) + ".db");
+            repaged(&path, 1024);
             let store = open(&root);
             let large = numbered(0, 600 << 10);
             assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)));
+            assert_eq!(
+                pragma(&store, at, "page_size"),
+                1024,
+                "the case's file has 1,024-byte pages"
+            );
             let third = open_file(&path).expect("open a third connection");
             let (_, frames, mark) = reading(&third);
             assert!(
@@ -7031,6 +7097,7 @@ mod first_use {
             assert_eq!(made.put(at, STORED), Ok(ContentHash::of(STORED)));
             drop(made);
             let path = root.join(crate::hex(at) + ".db");
+            repaged(&path, 1024);
             let store = open(&root);
             let put = |n: usize| {
                 let bytes = numbered(n, 260 << 10);
@@ -7090,6 +7157,223 @@ mod first_use {
             dir.finish();
         }
 
+        const LARGE: usize = 260 << 10;
+        const MARGIN: i64 = 600;
+
+        fn admits(
+            store: &FsBlobStore,
+            at: CompartmentId,
+            durability: Durability,
+            page: i64,
+            automatic: i64,
+            count: u64,
+        ) {
+            let payload = numbered(0, 3_000);
+            let hash = ContentHash::of(&payload);
+            assert_eq!(store.put(at, &payload), Ok(hash), "{page}");
+            assert_eq!(store.get(at, &hash), Ok(Some(payload.clone())), "{page}");
+            let level = match durability {
+                Durability::Full => 2,
+                Durability::NoSync => 1,
+            };
+            assert_eq!(store.durability(), durability, "{page}");
+            assert_eq!(
+                [
+                    pragma(store, at, "page_size"),
+                    pragma(store, at, "synchronous"),
+                    pragma(store, at, "wal_autocheckpoint"),
+                ],
+                [page, level, automatic],
+                "the file keeps its pages, and the connection its level and threshold"
+            );
+            let state = store.lock();
+            assert_eq!(
+                state.open[&at].pass_at(state.threshold),
+                count,
+                "a pass at 1,024,000 bytes of {page}-byte pages"
+            );
+        }
+
+        fn crosses(store: &FsBlobStore, at: CompartmentId, page: i64, count: u64) {
+            let durability = store.durability();
+            let counts = compiled(store, at);
+            let third = open_file(&store.path(at)).expect("open a third connection");
+            let count = i64::try_from(count).expect("a count fits i64");
+            let mut log = reading(&third).1;
+            for n in 1.. {
+                assert!(n < 1_000, "puts reach {count} frames of {page} bytes");
+                let small = count - log <= MARGIN;
+                let bytes = numbered(n, if small { 100 } else { LARGE });
+                assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)), "{page}");
+                let (busy, frames, mark) = reading(&third);
+                let ([_, full, ..], _) = counts.taken();
+                if frames >= count {
+                    assert!(
+                        small,
+                        "the put that first reaches {count} frames of {page} bytes is one of 100 bytes"
+                    );
+                    assert_eq!(
+                        (full, busy, mark),
+                        (1, 0, frames),
+                        "{durability:?}: the put that leaves {frames} frames of {page} bytes runs one full pass, and it is whole"
+                    );
+                    return;
+                }
+                assert_eq!(
+                    (full, mark),
+                    (0, 0),
+                    "{durability:?}: a log of {frames} frames of {page} bytes stands uncopied"
+                );
+                log = frames;
+            }
+        }
+
+        #[test]
+        fn a_file_keeps_its_page_size_and_counts_its_threshold_in_its_pages() {
+            // On a new handle, the first admission counts the 1,024,000-byte threshold in the file's own pages.
+            for (draw, page, count) in [(124, 512, 2_000), (125, 1024, 1_000), (126, 4096, 250)] {
+                let at = compartment(draw);
+                let dir = fresh(&format!("a_file_keeps_its_page_size_{draw}"));
+                let root = dir.join("root");
+                made_store(&dir, &root, &[at]);
+                drop(created(&dir, &root, Durability::Full));
+                let path = root.join(crate::hex(at) + ".db");
+                if page != 512 {
+                    plain_file(&path, at, page)
+                        .close()
+                        .expect("close the plain connection");
+                    owner_only_files(&path);
+                }
+                let store = open(&root);
+                admits(&store, at, Durability::Full, page, 0, count);
+                crosses(&store, at, page, count);
+                drop(store);
+                dir.finish();
+            }
+            let full = [
+                (compartment(124), 512, 2_000, None),
+                (compartment(125), 1024, 1_000, None),
+                (compartment(126), 4096, 250, None),
+                (compartment(128), 4096, 250, Some(1_000)),
+            ];
+            let dir = fresh("a_file_keeps_its_page_size");
+            let root = dir.join("root");
+            made_store(&dir, &root, &full.map(|(at, ..)| at));
+            drop(created(&dir, &root, Durability::Full));
+            for (at, page, ..) in full {
+                if page != 512 {
+                    let path = root.join(crate::hex(at) + ".db");
+                    plain_file(&path, at, page)
+                        .close()
+                        .expect("close the plain connection");
+                    owner_only_files(&path);
+                }
+            }
+            let store = open(&root);
+            for (at, page, count, caller) in full {
+                if caller.is_some() {
+                    let connection =
+                        open_file(&store.path(at)).expect("open the caller's connection");
+                    store
+                        .adopt(at, connection)
+                        .expect("adopt the caller's connection");
+                }
+                admits(
+                    &store,
+                    at,
+                    Durability::Full,
+                    page,
+                    caller.unwrap_or(0),
+                    count,
+                );
+            }
+            for (at, page, count, _) in full {
+                crosses(&store, at, page, count);
+            }
+            drop(store);
+            let (built, ..) = full[0];
+            let store = open(&root);
+            let caller = open_file(&store.path(built)).expect("open the caller's connection");
+            let untouched: i64 = caller
+                .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                .expect("read the caller's threshold");
+            store
+                .adopt(built, caller)
+                .expect("adopt the caller's connection");
+            assert_eq!(
+                [
+                    untouched,
+                    pragma(&store, built, "wal_autocheckpoint"),
+                    pragma(&store, built, "page_size"),
+                ],
+                [1_000, 1_000, 512],
+                "adopt keeps the caller's default threshold on a file the store built"
+            );
+            {
+                let state = store.lock();
+                assert_eq!(state.open[&built].pass_at(state.threshold), 2_000);
+            }
+            drop(store);
+            dir.finish();
+            let at = compartment(127);
+            let dir = fresh("a_file_keeps_its_page_size_under_nosync");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[at]);
+            drop(created(&dir, &root, Durability::NoSync));
+            let store = open(&root);
+            admits(&store, at, Durability::NoSync, 512, 0, 2_000);
+            crosses(&store, at, 512, 2_000);
+            let path = store.path(at);
+            let length = log_len(&path);
+            store.lock().bound = length;
+            let counts = compiled(&store, at);
+            let bytes = numbered(1_000, 100);
+            assert_eq!(store.put(at, &bytes), Ok(ContentHash::of(&bytes)));
+            assert_eq!(
+                counts.taken().0[2],
+                1,
+                "under NoSync the put beside a log at the bound runs one truncating pass"
+            );
+            assert!(
+                log_len(&path) < length,
+                "under NoSync the truncating pass leaves a log shorter than the bound of {length} bytes"
+            );
+            drop(store);
+            dir.finish();
+        }
+
+        #[test]
+        fn the_count_is_1_024_000_bytes_of_the_files_pages_rounded_down() {
+            use crate::write::{SMALLEST_FRAME, THRESHOLD, pass_at};
+            for (page, count) in [
+                (512, 2_000),
+                (1_024, 1_000),
+                (2_048, 500),
+                (4_096, 250),
+                (8_192, 125),
+                (16_384, 62),
+                (32_768, 31),
+                (65_536, 15),
+            ] {
+                assert_eq!(pass_at(THRESHOLD, page), count, "{page}");
+                let entry = crate::Compartment {
+                    connection: Connection::open_in_memory().expect("open a connection"),
+                    synced: false,
+                    page,
+                    close: None,
+                };
+                assert_eq!(entry.pass_at(crate::write::THRESHOLD), count, "{page}");
+                assert!(
+                    32 + count * (page + 24) > THRESHOLD * SMALLEST_FRAME,
+                    "a log of {count} frames of {page} bytes is longer than the byte gate"
+                );
+                assert!(
+                    32 + count * (page + 24) > crate::write::THRESHOLD * 536,
+                    "a log of {count} frames of {page} bytes is longer than the byte gate"
+                );
+            }
+        }
+
         #[test]
         fn a_pass_runs_at_a_reading_of_exactly_the_thresholds_frames() {
             let (large, small) = (numbered(0, 4_000), numbered(1, 1_000));
@@ -7098,6 +7382,7 @@ mod first_use {
                 let at = compartment(draw);
                 let (dir, root) = stored(&format!("a_pass_runs_{leg}_the_threshold"), at, STORED);
                 let path = root.join(crate::hex(at) + ".db");
+                repaged(&path, 1024);
                 let store = open(&root);
                 assert_eq!(store.put(at, &large), Ok(ContentHash::of(&large)), "{leg}");
                 if let Some(frames) = counted {
@@ -7694,6 +7979,7 @@ mod first_use {
             marks.lock().expect("lock the marks").clear();
             calls.lock().expect("lock the calls").clear();
             assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let end = written();
             let marks = marks.lock().expect("lock the marks").clone();
             assert_eq!(
                 marks
@@ -7703,6 +7989,7 @@ mod first_use {
                 Some(log),
                 "between BEGIN and ROLLBACK the thread writes as many bytes as the log holds: {marks:?}"
             );
+            let checkpoint_bytes = end - marks[1];
             let calls = calls.lock().expect("lock the calls").clone();
             let pieces = calls
                 .get(1)
@@ -7725,6 +8012,46 @@ mod first_use {
             }
             drop(reader);
             peer.dir.finish();
+
+            let lazy = super::peer("beside_a_log_past_one_piece_lazily", 133, Durability::Full);
+            lazy.connection
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("turn the peer's automatic checkpoint off");
+            let large: Vec<Vec<u8>> = (0..3).map(|n| numbered(n, 400 << 10)).collect();
+            for payload in &large {
+                insert(&lazy.connection, payload);
+            }
+            let log = log_len(&lazy.path);
+            assert!(
+                log > 1 << 20,
+                "the log runs past one piece of 1 MiB ahead of the lazy open's first use"
+            );
+            let store = open(&lazy.root);
+            let start = written();
+            assert_eq!(store.put(lazy.at, B), Ok(ContentHash::of(B)));
+            let wrote = written() - start;
+            assert_eq!(store.fault(), None);
+            assert_eq!(
+                log_len(&lazy.path),
+                0,
+                "the first use of the lazy open empties the log"
+            );
+            assert_eq!(
+                wrote,
+                log + checkpoint_bytes,
+                "the lazy put rewrites the whole log and checkpoints the same pages as the adopted put"
+            );
+            drop((store, lazy.connection));
+            let reader = open(&lazy.root);
+            for payload in [A.to_vec(), B.to_vec()].into_iter().chain(large) {
+                assert_eq!(
+                    reader.get(lazy.at, &ContentHash::of(&payload)),
+                    Ok(Some(payload.clone())),
+                    "the file holds every payload of the log behind the lazy open"
+                );
+            }
+            drop(reader);
+            lazy.dir.finish();
         }
 
         #[test]

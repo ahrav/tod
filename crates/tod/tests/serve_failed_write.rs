@@ -81,6 +81,7 @@ fn first_host(
         clock: host_clock,
         entropy,
         listener,
+        producer,
         ..
     } = support::wired_at(root, clock);
     let settled = if listener.wired() {
@@ -94,9 +95,10 @@ fn first_host(
         blobs: Arc::clone(&opened.blobs),
         spool: Arc::clone(&opened.spool),
     };
-    let faults = Faults::of(&opened);
+    let faults = Faults::of(&opened, &producer);
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
     let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let failed = Arc::new(AtomicBool::new(false));
     let (seen, behind) = (reads.clone(), Arc::clone(&failed));
     let stops = support::stops(move |stop| {
@@ -119,7 +121,7 @@ fn first_host(
         wait(period)
     });
     let (wait, stops) = support::guarded(wait, stops);
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     let line = reads.line();
     println!("{line}");
     (status, line)
@@ -243,7 +245,7 @@ fn done_behind_the_start_line() -> Woke {
 fn set_up(root: &Path, clock: &StoreClock) {
     let wait: Wait = Box::new(|_| done_behind_the_start_line());
     let host = support::host(clock, wait, support::no_stops());
-    let status = tod::serve::entry(support::line(), root, host, support::tls());
+    let status = support::entry(support::line(), root, host);
     assert_eq!(status, 0, "the set-up start");
 }
 
@@ -272,7 +274,7 @@ fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
         }
     });
     let host = support::host(clock, wait, stops);
-    tod::serve::entry(support::line(), root, host, support::tls())
+    support::entry(support::line(), root, host)
 }
 
 fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
@@ -430,7 +432,7 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
     );
     assert_eq!(
         support::status(&layout),
-        support::gate(),
+        support::healthy(),
         "the line of a start whose parts open"
     );
     for kind in [RecordKind::Event, RecordKind::Task] {

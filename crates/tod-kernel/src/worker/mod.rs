@@ -1,9 +1,3 @@
-//! The caller steps `Worker` one pass at a time for one untrusted run. Each pass seeks work, follows the wake
-//! path (`claim`, `reconcile_task`, `wake_context`, `begin_run`, `submit`), or relays at most one request of the
-//! run under the worker's lease, acting as the lease's task. Each pass judges time by one reading of the store's
-//! clock at its top. Every seeking pass runs the take-in. A running pass whose renewal is not due runs it when
-//! `TAKE_IN_MS` of store time have passed since the last pass that ran it.
-
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -23,6 +17,8 @@ use crate::{Kernel, KernelError, Plan, unpack};
 
 mod inbox;
 mod relay;
+
+const SEEK_PAGES: usize = 4;
 
 /// Renewal becomes due when the store's clock reaches the lease's expiry minus `RENEW_AHEAD_MS`.
 const RENEW_AHEAD_MS: u64 = LEASE_TERM_MS / 3 * 2;
@@ -321,22 +317,32 @@ impl Worker {
         self.take_in();
         let page = self.limits.page;
         // If `claim_kept` ends the pass, `self.claim_after` stays `None`; otherwise the page read uses `after`.
-        let after = self.claim_after.take();
+        let mut after = self.claim_after.take();
         if let Some(ended) = self.claim_kept(now) {
             return ended;
         }
-        let Ok(listed) = self.claimable_page(after.as_ref()) else {
-            return (Phase::Seeking, PassKind::Idle);
-        };
-        for &(task, _) in &listed {
-            match self.kernel.claim(task) {
-                Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
-                Err(KernelError::Unavailable) => return (Phase::Seeking, PassKind::Idle),
-                Err(_) => {}
+        for _ in 0..SEEK_PAGES {
+            let Ok(listed) = self.claimable_page(after.as_ref()) else {
+                return (Phase::Seeking, PassKind::Idle);
+            };
+            let mut all_bound = true;
+            for &(task, _) in &listed {
+                match self.kernel.claim(task) {
+                    Ok(lease) => return (Phase::Waking { lease, retry: None }, PassKind::Claimed),
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return (Phase::Seeking, PassKind::Idle);
+                    }
+                    Err(KernelError::RestartBound) => {}
+                    Err(_) => all_bound = false,
+                }
+            }
+            let last = listed.last().filter(|_| listed.len() == page.get());
+            after = last.map(|&(task, at)| (at, Key::Task(task)));
+            if after.is_none() || !all_bound {
+                break;
             }
         }
-        let last = listed.last().filter(|_| listed.len() == page.get());
-        self.claim_after = last.map(|&(task, at)| (at, Key::Task(task)));
+        self.claim_after = after;
         (Phase::Seeking, PassKind::Idle)
     }
 
@@ -357,7 +363,9 @@ impl Worker {
                         self.kept.remove(at);
                         return Some((Phase::Waking { lease, retry: None }, PassKind::Claimed));
                     }
-                    Err(KernelError::Unavailable) => return Some((Phase::Seeking, PassKind::Idle)),
+                    Err(KernelError::Unavailable | KernelError::Paused) => {
+                        return Some((Phase::Seeking, PassKind::Idle));
+                    }
                     Err(_) => at += 1,
                 },
                 None | Some(TaskState::Running | TaskState::Done | TaskState::Cancelled) => {
@@ -368,8 +376,7 @@ impl Worker {
         None
     }
 
-    /// `seek` takes its cursor from the `ClaimableFrom` time listed here, so a renewal of the page's last task
-    /// that commits inside the pass leaves the cursor at the page's end.
+    /// When `seek` keeps a cursor, it uses the listed `ClaimableFrom` time even if the last task's lease has since been renewed.
     fn claimable_page(
         &self,
         after: Option<&(Timestamp, Key)>,

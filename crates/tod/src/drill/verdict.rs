@@ -1,4 +1,4 @@
-use tod_core::predicates::{Snapshot, Tally, check_state, check_step, i5_e};
+use tod_core::predicates::{Snapshot, Tally, check_state, check_step, i1_a, i5_e};
 use tod_core::records::SourceId;
 use tod_core::verbs::IntakeHealth;
 
@@ -93,6 +93,8 @@ pub struct Judge {
     last: Option<Snapshot>,
     tally: Tally,
     asked: Option<(SourceId, IntakeHealth)>,
+    /// `true` while the latest snapshot that `World::observe` tried for this judge failed.
+    pub(super) unread: bool,
 }
 
 fn join(tally: &mut Tally, more: Tally) {
@@ -100,6 +102,14 @@ fn join(tally: &mut Tally, more: Tally) {
 }
 
 impl Judge {
+    pub(super) fn source_overrun(&mut self, evidence: &Snapshot) {
+        let mut checked = i1_a(evidence);
+        checked
+            .violations
+            .retain(|v| !self.tally.violations.contains(v));
+        join(&mut self.tally, checked);
+    }
+
     pub fn step(&mut self, after: Snapshot) {
         join(&mut self.tally, check_state(&after));
         if let Some(before) = &self.last {
