@@ -17,7 +17,8 @@
 //! off the damage, and its reads and `now` return what other handles commit later. Where a `ROLLBACK` left the
 //! transaction open, the handle closed its connection, and every later read and `now` on it returns
 //! `Unavailable`; a caller reads through another handle. A malformed key is damage even when the body is above
-//! its kind's level. With a valid key, a body above its kind's level returns `Refused` and leaves the handle usable.
+//! its kind's level. With a valid key, a read that decodes a body above its kind's level returns `Refused` and
+//! leaves the handle usable.
 //! `put` refuses bodies longer than `MAX_BODY_LEN`. SQLite can load an oversized cell from an external writer
 //! up to the engine's own size limit before the adapter refuses it.
 //! See "SQLite record store" and "Tasks, ledger and gate" in `docs/decisions/` for the storage contracts.

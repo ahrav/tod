@@ -59,7 +59,8 @@ CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimab
 CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
 ";
 
-/// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`.
+/// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`. The
+/// `SELECT` casts non-null, non-integer `kind` and `version` values to BLOBs, which the `STRICT` table refuses.
 const STEP_3: &str = "\
 CREATE TABLE record_rows (
   kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
@@ -73,9 +74,11 @@ CREATE TABLE record_rows (
 INSERT INTO record_rows (kind, key, version, delivery, pending_source, pending_since, pending_correlation,
   open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
   open_wait_deadline, body)
-SELECT kind, key, version, delivery, pending_source, pending_since, pending_correlation, open_wait_task,
-  operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
-  open_wait_deadline, body FROM record ORDER BY kind, key;
+SELECT CASE WHEN typeof(kind) = 'integer' THEN kind ELSE CAST(kind AS BLOB) END, key,
+  CASE WHEN typeof(version) = 'integer' THEN version ELSE CAST(version AS BLOB) END, delivery, pending_source,
+  CASE WHEN typeof(pending_since) IN ('integer', 'null') THEN pending_since ELSE CAST(pending_since AS BLOB) END,
+  pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task,
+  wait_task, claimable_from, open_wait_deadline, body FROM record ORDER BY kind, key;
 DROP TABLE record;
 ALTER TABLE record_rows RENAME TO record;
 CREATE INDEX record_delivery ON record (delivery, kind, key) WHERE delivery IS NOT NULL;
@@ -201,37 +204,56 @@ pub(crate) fn apply(
 }
 
 /// `fill` writes the decoded event's compartment scope to `pending_compartment` only when the event ID matches
-/// `key` and a `PendingSource` entry matches `pending_source`.
+/// `key` and a `PendingSource` entry matches `pending_source`. It reads `record_pending_source` in pages of up to
+/// `FILL_PAGE` rows. `fill` updates matching rows before reading the next page, which starts strictly after the
+/// previous page's last `(pending_source, key)` pair.
 fn fill(connection: &Transaction<'_>) -> rusqlite::Result<()> {
-    const PENDING: &str = "SELECT key, pending_source, body FROM main.record \
-        WHERE kind = ?1 AND pending_source IS NOT NULL";
+    const FILL_PAGE: i64 = 64;
+    const PENDING: [&str; 2] = [
+        "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+         WHERE pending_source IS NOT NULL AND kind = ?1 ORDER BY pending_source, kind, key LIMIT ?2",
+        "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+         WHERE pending_source IS NOT NULL AND kind = ?1 AND (pending_source, kind, key) > (?3, ?1, ?4) \
+         ORDER BY pending_source, kind, key LIMIT ?2",
+    ];
     const FILL: &str =
         "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
     let kind = RecordKind::Event;
-    let mut filled = Vec::new();
-    let mut read = connection.prepare(PENDING)?;
-    let mut rows = read.query([kind.code()])?;
-    while let Some(row) = rows.next()? {
-        let (ValueRef::Blob(key), ValueRef::Blob(source), ValueRef::Blob(body)) =
-            (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?)
-        else {
-            continue;
+    let (mut first, mut next) = (
+        connection.prepare(PENDING[0])?,
+        connection.prepare(PENDING[1])?,
+    );
+    let mut write = connection.prepare(FILL)?;
+    let mut after: Option<(Vec<u8>, Vec<u8>)> = None;
+    loop {
+        let mut filled = Vec::new();
+        let mut read = 0;
+        let mut rows = match &after {
+            None => first.query(params![kind.code(), FILL_PAGE])?,
+            Some((source, key)) => next.query(params![kind.code(), FILL_PAGE, source, key])?,
         };
-        let Ok(record @ Record::Event(event)) = &decode(kind, body) else {
-            continue;
-        };
-        let pending = index_entries(record).into_iter().any(|entry| {
-            matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
-        });
-        if pending && event.id.to_bytes()[..] == *key {
-            filled.push((key.to_vec(), event.compartment.scope().to_bytes()));
+        while let Some(row) = rows.next()? {
+            read += 1;
+            let (source, key): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            if let ValueRef::Blob(body) = row.get_ref(2)?
+                && let Ok(record @ Record::Event(event)) = &decode(kind, body)
+                && event.id.to_bytes()[..] == key[..]
+                && index_entries(record).into_iter().any(|entry| {
+                    matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
+                })
+            {
+                filled.push((event.id.to_bytes(), event.compartment.scope().to_bytes()));
+            }
+            after = Some((source, key));
+        }
+        drop(rows);
+        for (key, compartment) in filled {
+            write.execute(params![compartment, kind.code(), key])?;
+        }
+        if read < FILL_PAGE {
+            return Ok(());
         }
     }
-    let mut write = connection.prepare(FILL)?;
-    for (key, compartment) in filled {
-        write.execute(params![compartment, kind.code(), key])?;
-    }
-    Ok(())
 }
 
 pub(crate) const RAISE: &str =

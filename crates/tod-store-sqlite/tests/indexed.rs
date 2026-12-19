@@ -1358,10 +1358,7 @@ fn a_store_of_layout_2_reads_equal_behind_the_third_step() {
         assert_eq!(summary, memory.pending_event_summary(source), "{source:?}");
     }
     let late = mint.event(&sources[1], None, EventStatus::Pending);
-    for target in [&store as &dyn RecordStore, &memory] {
-        let put = Transaction::new().put(Record::Event(late.clone()), Expect::Absent);
-        target.commit(put).expect("a later pending event lands");
-    }
+    commit_both([&store, &memory], &[Record::Event(late.clone())]);
     let listed = store.pending_of(&sources[1], None, PageLimit::MAX);
     assert_eq!(listed, memory.pending_of(&sources[1], None, PageLimit::MAX));
     let listed = listed.expect("the listing answers");
@@ -1467,6 +1464,110 @@ fn a_body_that_does_not_decode_at_the_third_step_reads_as_damage_by_both_reads()
     case.remove();
 }
 
+#[test]
+fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_event() {
+    const CUT: usize = 70;
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-fill");
+    let dir = case.store("store");
+    let mut mint = Mint::new();
+    let [source, other] =
+        ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let events: Vec<Event> = (0..2 * CUT)
+        .map(|_| mint.event(&source, None, EventStatus::Pending))
+        .collect();
+    assert!(
+        events.is_sorted_by_key(|event| event.id),
+        "the events stand in key order"
+    );
+    let rows: Vec<(Record, u64)> = events
+        .iter()
+        .map(|event| (Record::Event(event.clone()), 1))
+        .collect();
+    layout_2(&dir, &rows);
+    let (by_key, by_status, by_source) = (CUT + 10, CUT + 20, CUT + 30);
+    let mut handled = events[by_status].clone();
+    handled.status = EventStatus::Handled;
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    let first = Key::Event(events[CUT].id);
+    let cut =
+        "UPDATE record SET body = substr(body, 1, length(body) / 2) WHERE kind = ?1 AND key < ?2";
+    let changed = writer.execute(cut, params![first.kind().code(), first.to_bytes()]);
+    assert_eq!(
+        changed.expect("cut the bodies"),
+        CUT,
+        "the first {CUT} bodies are cut"
+    );
+    let edits = [
+        (
+            by_key,
+            "body",
+            encode(&Record::Event(events[0].clone())).expect("the event encodes"),
+        ),
+        (
+            by_status,
+            "body",
+            encode(&Record::Event(handled)).expect("the event encodes"),
+        ),
+        (
+            by_source,
+            "pending_source",
+            other.as_str().as_bytes().to_vec(),
+        ),
+    ];
+    for (at, column, cell) in edits {
+        let key = Key::Event(events[at].id);
+        let sql = format!("UPDATE record SET {column} = ?1 WHERE kind = ?2 AND key = ?3");
+        let changed = writer.execute(&sql, params![cell, key.kind().code(), key.to_bytes()]);
+        assert_eq!(changed.expect("edit a row"), 1, "{column} of row {at}");
+    }
+    drop(writer);
+    drop(SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step"));
+    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    let cells: Vec<Value> = events
+        .iter()
+        .map(|event| compartment_cell(&reader, event.id))
+        .collect();
+    drop(reader);
+    let expected: Vec<Value> = events
+        .iter()
+        .enumerate()
+        .map(|(at, event)| {
+            if at < CUT || [by_key, by_status, by_source].contains(&at) {
+                Value::Null
+            } else {
+                id(event.compartment.scope().to_bytes())
+            }
+        })
+        .collect();
+    assert_eq!(cells, expected, "the compartment cells");
+    let damaged = PortError::new(PortErrorKind::Unavailable, "a stored record is damaged");
+    let fault = Some((Phase::Read, ErrorClass::Corrupt, 0));
+    let one = PageLimit::new(1).expect("a limit in range");
+    let legs = [
+        (&source, Some(events[by_key - 1].id)),
+        (&source, Some(events[by_status - 1].id)),
+        (&other, None),
+    ];
+    for (listed, after) in legs {
+        let leg = format!("{listed:?} after {after:?}");
+        let entry = IndexEntry::PendingSource(listed.clone());
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let cursor = after.map(Key::Event);
+        let rows = store
+            .records_with(&entry, cursor.as_ref(), one)
+            .map(|rows| rows.len());
+        let answer = (rows, fault_of(&store));
+        assert_eq!(answer, (Err(damaged.clone()), fault), "records_with {leg}");
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let answer = (store.pending_of(listed, after, one), fault_of(&store));
+        assert_eq!(answer, (Err(damaged.clone()), fault), "pending_of {leg}");
+        drop(store);
+    }
+    case.remove();
+}
+
 const PENDING: usize = 70;
 
 #[test]
@@ -1488,14 +1589,7 @@ fn a_page_of_pending_events_costs_alike_after_ten_times_the_pending_events() {
         let memory = InMemoryRecordStore::new();
         let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
         for chunk in events.chunks(PageLimit::MAX.get()) {
-            for target in [&memory as &dyn RecordStore, &store] {
-                let transaction = chunk
-                    .iter()
-                    .fold(Transaction::new(), |transaction, record| {
-                        transaction.put(record.clone(), Expect::Absent)
-                    });
-                target.commit(transaction).expect("the events land");
-            }
+            commit_both([&memory, &store], chunk);
         }
         drop(store);
         let keys = keys_under(&memory, &entry);
@@ -1584,7 +1678,21 @@ fn a_page_of_pending_events_reads_no_body() {
         let listed = store.pending_of(&source, None, page);
         let listing = read_bytes() - before;
         let expected: Vec<PendingEvent> = events.iter().map(PendingEvent::of).collect();
-        assert_eq!(listed, Ok(expected), "the {name} store lists its events");
+        assert_eq!(
+            listed,
+            Ok(expected.clone()),
+            "the {name} store lists its events"
+        );
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let before = read_bytes();
+        let listed = store.pending_of(&source, Some(events[0].id), page);
+        let continued = read_bytes() - before;
+        let suffix = Ok(expected[1..].to_vec());
+        assert_eq!(
+            listed, suffix,
+            "the {name} store lists the events behind the first"
+        );
         drop(store);
         let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
         let before = read_bytes();
@@ -1596,10 +1704,14 @@ fn a_page_of_pending_events_reads_no_body() {
             "the {name} store answers its page"
         );
         drop(store);
-        counts.push((body.len(), listing, by_entry));
+        counts.push((body.len(), listing, continued, by_entry));
     }
-    eprintln!("bodies, bytes read by pending_of and by records_with: {counts:?}");
-    let [(_, small, small_rows), (large_body, large, large_rows)] = counts[..] else {
+    eprintln!("bodies, bytes read by the two pending_of pages and by records_with: {counts:?}");
+    let [
+        (_, small, small_continued, small_rows),
+        (large_body, large, large_continued, large_rows),
+    ] = counts[..]
+    else {
         panic!("two stores");
     };
     let five = u64::try_from(TAIL * large_body).expect("a small count");
@@ -1610,6 +1722,10 @@ fn a_page_of_pending_events_reads_no_body() {
     assert!(
         large <= small + 64 * 1024,
         "pending_of reads no large body: {large} against {small}"
+    );
+    assert!(
+        large_continued <= small_continued + 64 * 1024,
+        "pending_of behind a cursor reads no large body: {large_continued} against {small_continued}"
     );
     case.remove();
 }

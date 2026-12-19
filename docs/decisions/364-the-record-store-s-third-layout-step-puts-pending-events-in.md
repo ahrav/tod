@@ -16,7 +16,9 @@ record table becomes a rowid table whose last column is the body.
 The step makes `record_rows` with the columns of `record` as steps 1 and 2 leave them, in their order with
 `body` taken out, then `pending_compartment`, then `body` as its last column, with `PRIMARY KEY (kind, key)` and
 the checks of step 1, `STRICT` and no `WITHOUT ROWID`; copies every row into it in key order, with
-`pending_compartment` null; drops `record`, which drops its indexes; renames `record_rows` to `record`; and makes
+`pending_compartment` null, passing a `kind` or `version` cell that holds no integer, and a `pending_since` cell
+that holds neither an integer nor null, as a BLOB, which the `STRICT` table refuses; drops `record`, which drops
+its indexes; renames `record_rows` to `record`; and makes
 each of the twelve indexes again under its own name with the key's columns behind its own: `(delivery, kind, key)`
 and the same for `pending_correlation`, `open_wait_task`, `operation_task`, `owner_link_to`, `result_of`,
 `child_of`, `pending_event_task` and `wait_task`; the two time indexes as `(claimable_from, key, kind)` and
@@ -42,7 +44,13 @@ from a body. So `layout::apply`, behind the step's text and inside the same writ
 ahead of the checks it runs before its `COMMIT`, reads the key, the source and the body of each row of the event
 kind whose `pending_source` holds a value, and writes the event's compartment into the new column where the body
 decodes to an event whose id is the row's key and whose entries hold the row's source. Every other such row keeps
-null, and the step commits: the fill adds no refusal of `open`. The fill is tied to the third step's text, so the
+null, and the step commits: the fill adds no refusal of `open`. The fill reads those rows through
+`record_pending_source` in pages of 64 in the index's order, each page behind the last source and key of the page
+before it, and writes a page's compartments before it reads the next page, so what it holds in memory is one
+page's pairs of 16-byte ids whatever the count of pending events; the engine's own cache and log are another
+matter, and the section on the step's cost gives them. The fill's update lengthens each pending row by the
+compartment's 16 bytes, so the engine writes that row again, its overflow pages with it. The fill is tied to the
+third step's text, so the
 test seam's step lists keep their meaning, `create` runs it over no row, and a store at layout 3 never meets it
 again.
 
@@ -51,31 +59,61 @@ behind an exclusive key, in the form of the adapter's other paged statements. It
 `pending_event_task`, `pending_correlation` and `pending_compartment` through `record_pending_source`, for
 `pending_source` equal to the source's bytes and the event kind, in key order, with the page's limit, and reads
 no body and no version of a listed row. The engine finds the page by the index and reads the task, the
-correlation id and the compartment from each listed row; the body is the row's last column, and a large body
-stands on overflow pages that this read does not follow: the case `a_page_of_pending_events_reads_no_body` holds
-the bytes that a page reads over large bodies within 64 KiB of the bytes it reads over small ones. Each id is
+correlation id and the compartment from each listed row; the body is the row's last column. The listing's cells
+stand in the row's part on its leaf page while the cells ahead of the body fit that part, which holds at least
+489 bytes of the row at 4,096-byte pages; with a long source and delivery key the read can follow the row's first
+overflow page, and the cells ahead of the body of a well-formed row fit that page, so no read of the listing
+follows a body's later overflow pages. The case `a_page_of_pending_events_reads_no_body` holds the bytes that a
+first page of 5 rows and a page behind a cursor read over large bodies within 64 KiB of the bytes they read over
+small ones; that allowance is sized for a page of 5 rows and shows that no read follows a body's overflow chain.
+Each id is
 built from its cell by `Key::from_bytes` of the kind whose key that id is, since the ids' constructors from bytes
-are private to the core crate. A row whose key,
-task or correlation cell holds no id, or whose compartment cell holds null or no 16 bytes, is damage: the whole
+are private to the core crate. A row whose key cell holds no id, whose task or correlation cell holds a value that
+is no id, or whose compartment cell holds null or no 16 bytes, is damage, where a null task or correlation cell
+answers no task or no correlation id: the whole
 read fails with `PortErrorKind::Unavailable` and the detail `a stored record is damaged`, no row of the page is
 returned, and the handle is quarantined with the read's damage fault, as `records_with` answers a row whose body
 does not decode or whose record does not hold the entry it was selected by. So over a store of layout 2 that held
 a pending event with a cut body, a page that ends ahead of that row answers its rows by both listings, and a page
 that reaches it fails by both with the same error and the same fault. The listing does not judge a row's columns
 against its body: it reads the columns, so a row whose columns disagree with its body is answered from the
-columns, where `records_with` answers it as damage. A put writes the columns and the body in one statement, so the
+columns. `records_with` compares two of those columns with the body, the key and the source, and answers a
+difference in either as damage; it answers the task, the correlation id and the compartment from the body, so a
+difference in those three columns of an otherwise valid row gives each listing its own answer with no fault. A
+put writes the columns and the body in one statement, so the
 two differ only in a file changed outside the adapter. One corner holds no case: a pending event whose body's
 level tag is above this binary's and whose compartment cell is null, which `records_with` answers `Refused` with no
-fault and the listing answers as damage with a fault. The fill leaves null only where the body does not decode as
-this binary's, a put of this binary writes this binary's level, and `open` refuses a store whose `meta` row holds
-a higher form level, so only a file changed outside the adapter holds such a row.
+fault and the listing answers as damage with a fault. The fill leaves null where the body does not decode as this
+binary's, a newer body among them, and where it decodes to an event whose id differs from the row's key or whose
+entries do not hold the row's source; a put of this binary writes this binary's level, and `open` refuses a store
+whose `meta` row holds a higher form level, so only a file changed outside the adapter holds such a row. Beside
+it, the listing reads no body, so it lists a row whose body stands above this binary's form level and whose
+compartment cell holds 16 bytes, where `records_with` answers `Refused`: a handle of this binary that stays open
+while a later binary raises the store's form level can meet such a row. A later layout step that changes what
+the four listed columns mean accounts for such readers.
 
-What the step does with a table the engine refuses. The step's own statements read every row of `record` (the
-copy into the new `STRICT` table reads and checks every row), so a store whose table holds a page or a cell that
-the engine refuses fails in `open` at "run the pending layout steps", and the store stays at layout 2, where the
+What the step does with a table the engine refuses. The step's own statements read every row of `record`: the
+copy into the new `STRICT` table reads every row and checks each cell's storage class, and it passes a `kind` or
+`version` cell that holds no integer, and a `pending_since` cell that holds neither an integer nor null, as a
+BLOB, so numeric text and an integral real in those columns fail the copy as a text body does, where the engine
+would otherwise turn them into integers. A cell the engine refuses fails `open` with `Failed` at "run the pending
+layout steps"; a page the engine reads as corrupt fails `open` with `Damaged`, which names no step, and an I/O
+error on a page fails it with `Failed` at the step with the class `Io`. Each of these fails ahead of the step's
+`COMMIT`, and the store stays at layout 2, where the
 earlier binary opened it and answered damage at the read. "A store that opened yesterday opens today" holds
 behind this step for every store that the engine reads whole; only a file changed outside the adapter holds a
-refused cell. The case of a cell of another storage class at layout 2 pins it.
+refused cell. The case of a cell of another storage class at layout 2 pins it, with a text body, numeric text in
+`version`, an integral real in `kind` and numeric text in `pending_since`.
+
+## What a caller sees
+
+A store of layout 2 takes the step at its next `open` or `from_connection`. Once the step commits, a binary whose
+steps end at layout 2 refuses a fresh open of the store with `OpenError::NewerLayout { found: 3, known: 2 }`:
+putting the earlier binary back does not undo the step. A service that goes back to an earlier binary restores
+the spool, the record store and the blob store as one unit
+(`67-one-host-one-user-the-three-stores-restore-as-one-unit.md`), from copies taken with every connection closed.
+A handle of the earlier binary that stays open across the step meets the moved `meta` row and schema at its next
+commit, which faults the handle at `Phase::Meta`.
 
 ## The sentences this entry amends
 
@@ -83,14 +121,18 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 
 | Landed entry and lines | The sentence | What stands in its place |
 |---|---|---|
-| `36-layout-steps-under-user-version.md`, lines 9 to 11 | "a step only adds a table, a column or an index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`." | The third step drops an index and makes it again, fills a column inside `open`'s write transaction and, in form Ln, moves every row into a rowid table. It loses no row, no column and no record. |
+| `36-layout-steps-under-user-version.md`, lines 9 to 11 | "a step only adds a table, a column or an index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`." | The third step moves every row into a new rowid table, drops the old table with its indexes, makes the twelve indexes again on the new table and fills a column inside `open`'s write transaction. It loses no row, no column and no record. |
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 93 and 94 | "the bounded backfill for a later projection (a populated older store is refused, and a backfill waits for the first deployed store)" | A store of layout 2 that holds records takes the third step in `open`, with its fill; a store of layout 1 that holds a record is refused as before. |
 | the same entry, lines 54 to 56 | "the measurement against the busy timeout that "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step that changes `record` on a store whose record table holds rows." | The third step is the first that changes `record` on a store whose table holds rows; the figures of the section "What the step costs on a store that stands" are that measurement. |
 | `37-index-columns-from-index-entries.md`, lines 4 to 6 | "Every put writes all five index columns, set or null: `delivery`, `pending_source`, `pending_correlation` and `open_wait_task` from `index_entries` of the record, and `pending_since` from the event's `created_at` beside its source entry" | A put also writes `pending_compartment` from the event's compartment beside its source entry; like `pending_since` it comes from the event itself and from no entry. |
-| `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 48 to 50 | "The landed entry of a source's pending events is answered by `records_with` through the landed index on `(pending_source, pending_since)`, so each page sorts that source's pending events" | The index stands in key order behind the source with `pending_since` among its columns: a page finds its own rows, and the summary reads the same index. |
+| `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 47 to 49 | "The landed entry of a source's pending events is answered by `records_with` through the landed index on `(pending_source, pending_since)`, so each page sorts that source's pending events" | The index stands in key order behind the source with `pending_since` among its columns: a page finds its own rows, and the summary reads the same index. |
+| the same entry, lines 41 to 43 | "The two time columns take partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group; the six equality columns take single-column partial indexes." | The two time indexes stand as `(column, key, kind)` and the six equality indexes of the second step as `(column, kind, key)`: a rowid table's index entry holds the row's number where the keyed table's held the key, so each index holds the key's columns behind its own, and each read still seeks its cursor with no sort. |
 | `82-a-page-of-new-events-ends-the-scan.md`, lines 13 to 15 | "SQLite's `(pending_source, pending_since)` index requires a sort for key-ordered pages, so their cost grows with the source's pending backlog. A key-ordered index would require a layout change" | The same: the third step is that layout change, and a page costs alike at 70 and 700 pending events. |
 | `171-pending-events-reads-the-ids-of-a-source-s-pending-events.md`, lines 35 to 40 | "On the SQLite adapter that read runs through the index on `(pending_source, pending_since)`, so each page of `PageLimit::MAX` rows visits the source's whole pending set in that index and sorts the rows past the page's cursor [...] the index on `(pending_source, pending_since)` stays for `pending_event_summary`." | The same: the read runs through `record_pending_source` in key order, and the summary reads that index. |
 | `36-one-table-for-all-kinds-with-index-columns.md`, lines 4 to 5 and 9 to 10 | "keyed by `(kind, key)`, `STRICT` and `WITHOUT ROWID`" and "One table keeps a transaction over records of several kinds one engine transaction over one b-tree" | The table is a rowid table with the primary key `(kind, key)` in its own index, `sqlite_autoindex_record_1`; a transaction over records of several kinds stays one engine transaction over that table and its indexes. |
+| `293-the-first-use-step-writes-the-log-again-before-it-copies-a-f.md`, lines 349 to 352 | "a cleanly closed store whose log holds one more commit, 4,152 bytes" and "the log's sync at 4,152 bytes" | At layout 3 that fixture's log holds 8,272 bytes, the header and two frames, since one put writes a page of the table and a page of `sqlite_autoindex_record_1`; the figure is this fixture's reading, and the sync's order stands as the entry states it. |
+| `363-the-record-store-port-lists-a-source-s-pending-events.md`, lines 98 and 99 | "The in-memory adapter, the SQLite adapter and the simulator's wrapper answer by the default body" | The SQLite adapter answers `pending_of` by a body of its own, the statement pair of this entry; the port's default body stays as it is, and the in-memory adapter and the simulator's wrapper answer by it. |
+| `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md`, lines 189 to 191 | "No writer of this store makes a log of that length." | The third step writes a log of about the store's length in one transaction, so on a store above about 133 GiB of 4,096-byte pages it makes a log of that length; the section "What the step costs on a store that stands" states what `open` and `from_connection` then answer. |
 
 ## What the step costs on a store that stands
 
@@ -99,23 +141,51 @@ binary's step will meet stores that stand, and this step is the first that chang
 `LEAST_POPULATED` at 2. The figures:
 
 - The step writes every row into the log and syncs it inside the one write transaction. The outside
-  measurement's rowid table on a store of 1,075 MB (1,024 events of 1 MiB), on one host's root volume: 15.4 s in
+  measurement's rowid table, a build with no compartment column and no fill, on a store of 1,075 MB (1,024 events
+  of 1 MiB), on one host's root volume: 15.4 s in
   each of three runs with the file out of the page cache, and 9.35 s warm. A second connection that asks for the
-  write lock is refused busy at 5.0 s there, and the lock is held 5 s from about 0.4 GB. The log peaks at the
-  store's length, and the file doubles and stays doubled. A start that ends inside the step leaves layout 2 and a
-  log of up to the store's length, and the next open runs the step again. The store's next commit then copies the
-  log into the file: 7.99 s for 1,075 MB.
+  write lock is refused busy at 5.0 s there, and the lock is held 5 s from about 0.4 GB on that build and
+  workload; the figure gives no bound for the step that lands, which adds the fill. The log peaks at about the
+  store's length, and the file doubles and stays doubled. A start that ends inside the step leaves layout 2; where
+  the engine's cache spilled frames ahead of the end, the log holds them, up to about the store's length, and a
+  killed step on a store that fits the cache can leave the log empty. An `open` that finds a log that holds bytes
+  runs the step again and then, before it returns the handle, writes the log's committed frames again under the
+  write lock, syncs the log and empties it with one truncating checkpoint: that `open` pays the copy of the log
+  into the file, which the outside measurement read at 7.99 s for 1,075 MB, and it can fail busy at "empty the
+  store's log" with the step already committed. The write and sync ahead of that checkpoint are unmeasured.
+- The log the step writes is about the store's length, and `open` and `from_connection` refuse a log that holds
+  more than `MAX_FRAMES` frames counted at 536 bytes, about 143.9 GB. At 4,096-byte pages the step's log passes
+  that guard on a store above about 133 GiB. There, an `open` that found the log empty returns with the step's
+  frames in the log, and until that handle's commits checkpoint them every other `open` and `from_connection`
+  is refused at "check the log's length"; a start killed inside the step after the engine spilled that much, or
+  killed behind the step's commit and ahead of a checkpoint, leaves a log that every later `open` refuses until
+  the engine's own tools checkpoint it. Below that size the next `open` runs the step again as stated above.
+- The step's index builds sort through the engine's temporary files once an index's entries pass the sorter's
+  share of the cache, about 2 MB at the default cache size. On Unix the engine takes the first usable directory
+  of the configured temporary directory, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the working
+  directory; that file system can differ from the store's, and the space is about the largest index's entries,
+  such as `record_delivery` with one entry an event. Where no directory
+  takes them, `open` fails at "run the pending layout steps" ahead of the step's `COMMIT` and the store stays at
+  layout 2; the log can already hold frames that the transaction spilled.
 - The fill and the whole step, measured on this ticket's builds with the file in the page cache, by `open` of a
   store of layout 2 built by SQL, three runs each, release build, host load 1.9 to 2.1: 12.2 to 14.5 ms at 1,000
   small pending events (a file of 389,120 bytes ahead of the step), 603.6 to 613.4 ms at 100,000 (32,841,728
   bytes) and 3,524 to 3,548 ms over 256 pending events of 1,044,602-byte bodies (268,668,928 bytes). Form S, the
-  form left, read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms on the same stores. The six measures
+  form left, read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms on the same stores. These times are
+  of the fill that held every pending event's pair ahead of its first write and walked the table's events; the
+  fill that lands reads the index in pages of 64, and its times are not read here. The times include the fill's
+  second write of each pending row. The six measures
   run on stores made at layout 3 and do not see the step.
 
 The limit for the step that comes next: a later layout step that makes an index anew on a standing store reads the
 whole table under the write lock, so its ticket weighs a read of the file ahead of the lock, or a form that walks
 the index's own entries. This step writes every row again, so an `open` that found the log empty leaves the
-step's frames in the log, and the adapter's checkpoints in the commits behind it copy them into the file.
+step's frames in the log, and the adapter's checkpoints in the commits behind it copy them into the file. `body`
+stands last in `record`, and a column that a later step adds by `ALTER TABLE ADD COLUMN` stands behind `body` in
+each row written after that step, so a read that takes such a column's value from the row follows the body's
+overflow pages; a read that reads no body takes such a column from an index that holds it, or its step rebuilds
+the table with `body` last. A null value, a row written before that step and a read that takes the column from
+an index that holds it read no overflow page for it.
 
 ## The form taken, and the readings
 
@@ -128,7 +198,9 @@ The rule by which the form was ruled (`ask:layout-record-table-form`, with the t
 than the default branch on one of the six measures at the judge's noise bound is out; of two left, the one that
 reads better on a measure and worse on none, and Ln at a tie; where both are out, the step goes back to the panel
 and the ticket says so." The judge is the measure gate's, and the panel is the campaign's decision panel. The
-rule also reads the two workloads that the ticket's decided entries name, which no id order moves.
+quoted rule reads the six measures and, among the forms left, the ten-times rows. A ruling of the lead of 19
+December 2026 (09:30 UTC, on the measure seat's findings) has the rule, read behind the landing of issue 366, also
+read two workloads of the service that no id order moves.
 
 The readings that rule are the measure gate's on the bench host: five runs a side, under drivers that mint every
 id from a clock that moves (issue 366), of two helper heads, each a draft merged with the head of issue 366's
@@ -145,13 +217,15 @@ inside the judge's noise bound of 2.0 percent. The two base figures are each rea
 | `hot_bytes`, bytes | 382,857,216 | 388,481,024 | +1.47 % | 386,842,624 | +1.04 % |
 | `cost_per_accepted_report` | budget | same | | same | |
 
-The rule, applied. No form reads worse on one of the six, so neither is out. Of the two, the one that reads
-better on a measure or on one of the two workloads and worse on none is taken. On the six both read the same. On
-the two workloads Ln reads better on both and S on neither, by the measure seat's readings on its host with the
-service's own wiring, so ids follow the host's clock: one start over 64 arrivals of 65,280 subjects takes 3.0 s
-under Ln against 5.6 to 6.4 s under S and 30.7 to 31.1 s on the default branch; 64 arrivals behind 64 handled
-events of that size take 0.81 s under Ln against 1.6 to 2.6 s under S and 1.8 to 3.3 s on the default branch. So
-Ln is taken by the rule, and not by its clause for a tie.
+The rule, applied. No form reads worse on one of the six, so neither is out. On the six both read the same, so
+the quoted rule alone takes Ln at its tie. On the two workloads that the lead's ruling adds, Ln reads better than
+S and than the default branch on both, and S better than the default branch on the first and within its range
+on the second, by the measure seat's readings on its host with the service's own wiring, so ids follow the
+host's clock, on scratch trees of each build at `50ee4aed`: one start over 64 arrivals of 65,280 subjects takes
+3.0 s under Ln against 5.6 to 6.4 s under S and 30.7 to 31.1 s on the default branch; 64 arrivals behind 64
+handled events of that size take 0.81 s under Ln against 1.6 to 2.6 s under S and 1.8 to 3.3 s on the default
+branch. The seat's findings give a range for S and the default branch and one figure for Ln, and they state no
+count of runs. So Ln is taken by the rule as the ruling reads it, and by the quoted rule's clause for a tie.
 
 The limits stated beside the choice, where Ln costs more than S, by the builder's own readings on its host in the
 implement step (the paragraphs below give each case): the file behind 10,000 small records is 12.0 percent

@@ -1519,68 +1519,163 @@ mod adapter {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         use rusqlite::TransactionBehavior;
+        use tod_core::records::encode;
 
         use crate::{OpenError, PENDING_STEPS, layout, transaction};
 
-        let dir = fresh("third-step-text-cell");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .expect("make the store directory");
-        let file = dir.join(FILE_NAME);
-        let connection = Connection::open(&file).expect("create the store file");
-        super::record_file(
-            &dir,
-            std::fs::canonicalize(&file).expect("resolve the store file"),
-            std::fs::symlink_metadata(&file).expect("stat the store file"),
-        );
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
-        connection
-            .execute_batch("PRAGMA journal_mode = WAL")
-            .expect("switch to the log");
-        let second = transaction(
-            &connection,
-            TransactionBehavior::Immediate,
-            "layout 2",
-            |guard| {
-                layout::apply(guard, &layout::STEPS[..2], 0).map_err(OpenError::engine("layout 2"))
-            },
-        );
-        second.expect("write layout 2");
-        drop(connection);
-        let edit = "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, 'text')";
-        unstrict(
-            &dir,
-            "record",
-            ") STRICT, WITHOUT ROWID",
-            ") WITHOUT ROWID",
-            edit,
-        );
-        let before = super::state(&connect(&dir));
-        assert_eq!(
-            (before.1, (before.2).1),
-            (2, 2),
-            "the store stands at layout 2"
-        );
-        let code = if layout::STEPS[2].contains("record_rows") {
-            rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE
-        } else {
-            rusqlite::ffi::SQLITE_ERROR
-        };
-        assert_eq!(
-            SqliteStore::open(&dir, clock()).expect_err("the step meets a text cell"),
-            OpenError::Failed {
-                step: PENDING_STEPS,
-                class: ErrorClass::Other,
-                code,
-            }
-        );
-        assert_eq!(
-            super::state(&connect(&dir)),
-            before,
-            "the store stays at layout 2"
-        );
-        remove(&dir);
+        let held = subject(1);
+        let (kind, key) = (held.key().kind().code(), hex(&held.key().to_bytes()));
+        let body = hex(&encode(&held).expect("the subject encodes"));
+        let arrival = event(1, "since");
+        let pending = Record::Event(arrival.clone());
+        let event_key = hex(&pending.key().to_bytes());
+        let event_body = hex(&encode(&pending).expect("the event encodes"));
+        let delivery = hex(&arrival.delivery_id.to_bytes());
+        let source = hex(arrival.delivery_id.source().as_str().as_bytes());
+        let since = arrival.created_at.as_millis();
+        let legs = [
+            (
+                "body",
+                "01".to_owned(),
+                ") STRICT, WITHOUT ROWID",
+                ") WITHOUT ROWID",
+                "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, 'text')"
+                    .to_owned(),
+                "text",
+            ),
+            (
+                "version",
+                key.clone(),
+                "version INTEGER NOT NULL",
+                "version ANY NOT NULL",
+                format!(
+                    "INSERT INTO record (kind, key, version, body) VALUES ({kind}, x'{key}', '2', x'{body}')"
+                ),
+                "text",
+            ),
+            (
+                "kind",
+                key.clone(),
+                "kind INTEGER NOT NULL",
+                "kind ANY NOT NULL",
+                format!(
+                    "INSERT INTO record (kind, key, version, body) VALUES ({kind}.0, x'{key}', 1, x'{body}')"
+                ),
+                "real",
+            ),
+            (
+                "pending_since",
+                event_key.clone(),
+                "pending_since INTEGER",
+                "pending_since ANY",
+                format!(
+                    "INSERT INTO record (kind, key, version, body, delivery, pending_source, pending_since) \
+                     VALUES (2, x'{event_key}', 1, x'{event_body}', x'{delivery}', x'{source}', '{since}')"
+                ),
+                "text",
+            ),
+        ];
+        for (column, row, from, to, edit, class) in legs {
+            let dir = fresh("third-step-cell-class");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("make the store directory");
+            let file = dir.join(FILE_NAME);
+            let connection = Connection::open(&file).expect("create the store file");
+            super::record_file(
+                &dir,
+                std::fs::canonicalize(&file).expect("resolve the store file"),
+                std::fs::symlink_metadata(&file).expect("stat the store file"),
+            );
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                .expect("set 0600");
+            connection
+                .execute_batch("PRAGMA journal_mode = WAL")
+                .expect("switch to the log");
+            let second = transaction(
+                &connection,
+                TransactionBehavior::Immediate,
+                "layout 2",
+                |guard| {
+                    layout::apply(guard, &layout::STEPS[..2], 0)
+                        .map_err(OpenError::engine("layout 2"))
+                },
+            );
+            second.expect("write layout 2");
+            drop(connection);
+            unstrict(&dir, "record", from, to, &edit);
+            let class_of = || -> String {
+                let sql = format!("SELECT typeof({column}) FROM record WHERE key = x'{row}'");
+                let found = connect(&dir).query_row(&sql, [], |found| found.get(0));
+                found.expect("read the cell's storage class")
+            };
+            assert_eq!(class_of(), class, "{column}: the planted cell's class");
+            let before = super::state(&connect(&dir));
+            assert_eq!(
+                (before.1, (before.2).1),
+                (2, 2),
+                "{column}: the store stands at layout 2"
+            );
+            assert_eq!(
+                SqliteStore::open(&dir, clock()).expect_err("the step meets the cell"),
+                OpenError::Failed {
+                    step: PENDING_STEPS,
+                    class: ErrorClass::Other,
+                    code: rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE,
+                },
+                "{column}"
+            );
+            assert_eq!(
+                super::state(&connect(&dir)),
+                before,
+                "{column}: the store stays at layout 2"
+            );
+            assert_eq!(class_of(), class, "{column}: the cell keeps its class");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn a_listed_cell_that_holds_no_id_is_damage() {
+        use tod_core::port_error::PortError;
+        use tod_core::ports::record_store::{PageLimit, PendingEvent};
+
+        let arrival = event(1, "listed");
+        let source = arrival.delivery_id.source().clone();
+        let key = hex(&Record::Event(arrival.clone()).key().to_bytes());
+        let damaged = Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "a stored record is damaged",
+        ));
+        for column in [
+            "key",
+            "pending_event_task",
+            "pending_correlation",
+            "pending_compartment",
+        ] {
+            let (dir, store) = store_with("listed-damage", Record::Event(arrival.clone()));
+            assert_eq!(
+                store.pending_of(&source, None, PageLimit::MAX),
+                Ok(vec![PendingEvent::of(&arrival)]),
+                "{column}: the row is listed ahead of the edit"
+            );
+            drop(store);
+            sql(
+                &dir,
+                &format!("UPDATE record SET {column} = x'01' WHERE key = x'{key}'"),
+            );
+            let store = SqliteStore::open(&dir, clock()).expect("open");
+            assert_eq!(fault_of(&store), None, "{column}: a handle with no fault");
+            let answer = store.pending_of(&source, None, PageLimit::MAX);
+            assert_eq!(
+                (answer, fault_of(&store)),
+                (damaged.clone(), Some((Phase::Read, ErrorClass::Corrupt, 0))),
+                "{column}"
+            );
+            drop(store);
+            remove(&dir);
+        }
     }
 
     type Plant<'a> = &'a dyn Fn(&Path);
