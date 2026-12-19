@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -400,11 +401,13 @@ pub fn run(root: &Path) -> i32 {
                     Err(_) => std::thread::sleep(Duration::from_millis(10)),
                 }
             };
+            let sink = std::fs::metadata(root.join(DESTINATION_FILE)).expect("the sink's file stands");
             let opened = tod::serve::setup::Opened {
                 records: store.clone(),
                 blobs: blobs.clone(),
                 spool: spool.clone(),
                 sink: file.clone(),
+                sink_identity: (sink.dev(), sink.ino(), sink.uid()),
                 lease,
             };
             let (ports, runner) = (ports.clone(), Arc::clone(&runner));

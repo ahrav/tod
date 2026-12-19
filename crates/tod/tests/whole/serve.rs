@@ -112,7 +112,7 @@ pub fn run(
         eprintln!("host: the health file refused: {error}");
         return NO_HEALTH;
     }
-    let faults = Faults::of(opened);
+    let faults = Faults::of(opened, &opened.spool);
     let stepper = match Stepper::new(ports, runner) {
         Ok(stepper) => stepper,
         Err(error) => {
@@ -173,7 +173,8 @@ pub fn run(
             Woke::Again
         })
     };
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let board = crate::support::board(&stepper, &health, &opened.spool);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     eprintln!("host: the service's loop returned {status}");
     if timed_out.load(Ordering::SeqCst) {
         TIMED_OUT

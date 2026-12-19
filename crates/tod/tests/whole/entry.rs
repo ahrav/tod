@@ -130,6 +130,7 @@ pub fn serve(root: &Path) -> i32 {
     let host = Host {
         store_clock: Arc::new(system_clock),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: HostFns::system(),
         read_deadline: tod::serve::READ_DEADLINE,

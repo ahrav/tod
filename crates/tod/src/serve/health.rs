@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use tod_core::ports::clock::Clock;
 
@@ -128,5 +129,137 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
         (None, Status::Healthy | Status::Unhealthy(_))
         | (Some(_), Status::Starting)
         | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
+    }
+}
+
+/// The figures of one pass of the loop that the health document holds beside the file's members.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Figures {
+    pub at_ms: Option<u64>,
+    pub paused: Option<bool>,
+    pub leases_held: u8,
+    pub state: &'static str,
+    pub accepted: Option<u64>,
+    pub pending: Option<u64>,
+    pub oldest_pending_age_ms: Option<u64>,
+    pub refused_direct: u64,
+    pub refused_verified: u64,
+}
+
+#[derive(serde::Serialize)]
+struct Document<'a> {
+    v: u8,
+    status: &'a str,
+    reason: Option<&'a str>,
+    at_ms: Option<u64>,
+    started_at_ms: u64,
+    pid: u32,
+    mode: &'a str,
+    region: &'a str,
+    paused: Option<bool>,
+    leases_held: u8,
+    sources: [Source<'a>; 1],
+    gate: Gate,
+}
+
+#[derive(serde::Serialize)]
+struct Source<'a> {
+    source: &'a str,
+    state: &'a str,
+    accepted: Option<u64>,
+    pending: Option<u64>,
+    oldest_pending_age_ms: Option<u64>,
+}
+
+#[derive(serde::Serialize)]
+struct Gate {
+    refused_direct: u64,
+    refused_verified: u64,
+}
+
+/// `HealthFile::document` produces the serialized JSON that `Shown` accepts.
+pub struct HealthDocument(Vec<u8>);
+
+impl HealthDocument {
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl HealthFile {
+    /// The document reports `starting` when `self.last` is `None`. Only `Status::Unhealthy` supplies a reason.
+    #[must_use]
+    pub fn document(&self, figures: &Figures) -> HealthDocument {
+        let status = self.last.unwrap_or(Status::Starting);
+        let reason = match status {
+            Status::Unhealthy(reason) => Some(reason.word()),
+            Status::Starting | Status::Healthy => None,
+        };
+        let document = Document {
+            v: 1,
+            status: status.word(),
+            reason,
+            at_ms: figures.at_ms,
+            started_at_ms: self.started_at_ms,
+            pid: std::process::id(),
+            mode: "shadow",
+            region: self.region.as_str(),
+            paused: figures.paused,
+            leases_held: figures.leases_held,
+            sources: [Source {
+                source: super::setup::SOURCE,
+                state: figures.state,
+                accepted: figures.accepted,
+                pending: figures.pending,
+                oldest_pending_age_ms: figures.oldest_pending_age_ms,
+            }],
+            gate: Gate {
+                refused_direct: figures.refused_direct,
+                refused_verified: figures.refused_verified,
+            },
+        };
+        HealthDocument(serde_json::to_vec(&document).expect("the document's members encode"))
+    }
+}
+
+#[derive(Clone)]
+pub struct Shown {
+    slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
+    pub(super) append_failed: Arc<AtomicBool>,
+    appending: Arc<std::sync::Mutex<()>>,
+}
+
+impl Shown {
+    #[must_use]
+    pub fn new(first: HealthDocument) -> Self {
+        Self {
+            slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
+            append_failed: Arc::default(),
+            appending: Arc::default(),
+        }
+    }
+
+    /// The intake's handler holds the guard of `appending` from its `append` through its store of
+    /// `append_failed`, so the stores of `append_failed` follow the order in which the appends end.
+    pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.appending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn show(&self, document: HealthDocument) {
+        *self.slot() = Arc::from(document.0);
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.slot())
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
