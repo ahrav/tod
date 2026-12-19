@@ -2652,7 +2652,7 @@ mod held_words_go_through_the_front {
             let marker = format!("caller-text-{}", task_id());
             let root = dir.root().display();
             let script = format!(
-                "#!/bin/sh\necho $$ >> \"{root}/starts\"\n[ \"$(/usr/bin/wc -l < \"{root}/starts\")\" -gt \"$(/bin/cat \"{root}/allowed\")\" ] && exit 98\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
+                "#!/bin/sh\necho $$ >> \"{root}/starts\"\nn=0\nwhile read -r line; do n=$((n+1)); done < \"{root}/starts\"\nread -r allowed < \"{root}/allowed\"\n[ \"$n\" -gt \"$allowed\" ] && exit 98\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
             );
             let program = dir.root().join("client");
             std::fs::write(&program, script).expect("the stand-in");
@@ -2727,6 +2727,8 @@ mod held_words_go_through_the_front {
                             {
                                 let status = format!("{status}\n").into_bytes();
                                 let _ = file.write_all(&[status, output].concat());
+                            } else {
+                                _reader = Some(file);
                             }
                         }
                         Seen::Ended(exit, err) => {
@@ -2938,12 +2940,10 @@ mod held_words_go_through_the_front {
         settle(&case);
         let served = Served::new(&case, &clock, quiet());
         let front = Front::new();
-        let kept = Arc::new(Mutex::new(None));
-        let (pipe, held) = (front.dir.root().join("answer"), Arc::clone(&kept));
+        let pipe = front.dir.root().join("answer");
         let mut client = front.client();
         client.wait = Box::new(move |_, _| {
-            *held.lock().expect("the writer") =
-                std::fs::File::options().write(true).open(&pipe).ok();
+            drop(std::fs::File::options().write(true).open(&pipe));
             false
         });
         let given = (named(case.root()), client);
@@ -2953,7 +2953,6 @@ mod held_words_go_through_the_front {
         let pid = std::fs::read_to_string(front.dir.root().join("starts")).expect("the start");
         let proc = Path::new("/proc").join(pid.trim());
         assert!(!proc.exists(), "the reader killed and reaped the stand-in");
-        drop(kept);
         assert!(served.reads.try_recv().is_err(), "no request");
         front.finish();
         served.close();
