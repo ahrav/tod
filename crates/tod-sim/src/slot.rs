@@ -2244,7 +2244,14 @@ mod tests {
                 scope: scope(),
                 least,
             };
-            assert_eq!(of(&mark), [Ground::Denied(operation().id), size(61)]);
+            let settled = Found::SETTLED.map(|answer| Ground::Found {
+                task: task(),
+                token: FencingToken::INITIAL,
+                verb: mark.verb.clone(),
+                answer,
+            });
+            let marked = [Ground::Denied(operation().id), size(61)];
+            assert_eq!(of(&mark), [&marked[..], &settled[..]].concat());
             assert_eq!(of(&bind), [size(61)]);
             assert_eq!(of(&step_mark(&[])), []);
             let finish = |handled: Vec<EventId>| Mark {
