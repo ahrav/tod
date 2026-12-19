@@ -126,6 +126,20 @@ fn rows_of(params: &InMemoryEntropy, count: u64) -> Vec<RowPlan> {
     (0..count).map(at).collect()
 }
 
+pub(crate) fn expected(tasks: &[PlanTask]) -> ExpectedWork {
+    let planned = tasks.iter().enumerate().map(|(at, task)| {
+        let rows = task.rows.iter().enumerate().map(|(row, kind)| {
+            let kind = match kind {
+                RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
+                RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
+            };
+            Row::new(delivery(at, row), kind)
+        });
+        PlannedTask::new(rows.collect(), task.cancelled)
+    });
+    ExpectedWork::new(planned.collect())
+}
+
 impl TaskPlan {
     /// Draws the plan of case `case` at `seed` from the params stream, within `shape`'s sizes and at most
     /// `MAX_ROWS` rows. A cancelled task's operations close by `record_receipt` in odd cohorts and by
@@ -173,21 +187,11 @@ impl TaskPlan {
                 cancelled: shape.cancel && finding == 0,
             });
         }
-        let planned = tasks.iter().enumerate().map(|(at, task)| {
-            let rows = task.rows.iter().enumerate().map(|(row, kind)| {
-                let kind = match kind {
-                    RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
-                    RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
-                };
-                Row::new(delivery(at, row), kind)
-            });
-            PlannedTask::new(rows.collect(), task.cancelled)
-        });
         let closing = [Closing::Reconcile, Closing::RecordReceipt][usize::from(cohort(seed) % 2)];
         Self {
             slots,
             findings: count,
-            expected: ExpectedWork::new(planned.collect()),
+            expected: expected(&tasks),
             tasks,
             closing,
             ahead: shape.waits.ahead,

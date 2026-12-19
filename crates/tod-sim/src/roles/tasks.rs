@@ -10,8 +10,8 @@ use TaskState::Running;
 use tod_core::ports::record_store::Record;
 use tod_core::predicates::{PlannedTask, Snapshot};
 use tod_core::records::{
-    CorrelationId, DeliveryId, Event, EventId, EventStatus, Key, Operation, OperationId,
-    OperationState, Receipt, Serves, Task, TaskId, TaskState, WaitState,
+    CorrelationId, DeliveryId, Event, EventId, EventStatus, FencingToken, Key, Operation,
+    OperationId, OperationState, Receipt, Serves, Task, TaskId, TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd, WaitRequest};
 use tod_kernel::{DenialKind, KernelError};
@@ -544,6 +544,8 @@ pub struct Run {
     parked_beside: BTreeSet<(usize, usize)>,
     /// Each slot selects a given operation for at most one `dispatch` retry after reading it as `Failed`.
     settled: BTreeSet<OperationId>,
+    /// `looked` caches, for one task and lease token, the first `Some` that `waits::first_look` returns.
+    looked: Option<((TaskId, FencingToken), bool)>,
 }
 
 /// The operations of planned-cancel tasks whose `dispatch` a slot holds in flight. The run roles of one
@@ -571,6 +573,7 @@ impl Run {
             bulk_named: true,
             parked_beside: BTreeSet::new(),
             settled: BTreeSet::new(),
+            looked: None,
         }
     }
 
@@ -596,6 +599,12 @@ impl Run {
             return Ok(Did::Idle);
         };
         let rows = &self.plan.tasks[held.at].rows;
+        let lease = (held.lease.task, held.lease.token);
+        if !matches!(self.looked, Some((at, _)) if at == lease) {
+            let look = waits::first_look(&held.view, rows);
+            self.looked = look.map(|ready| (lease, ready));
+        }
+        let ready = self.looked.is_some_and(|(_, ready)| ready);
         let Some(row) = (0..rows.len()).find(|&row| !Self::handled(&held, row)) else {
             let waits: Vec<CorrelationId> = rows
                 .iter()
@@ -612,6 +621,9 @@ impl Run {
             }
             return waits::park(ctx, &held, rows);
         };
+        if !ready && let Some(did) = waits::held_back(ctx, &held, rows, row) {
+            return did;
+        }
         let event = event_at(&held.view, &delivery(held.at, row));
         let Some(event) = event.filter(|event| {
             event.task == Some(held.lease.task) && event.status == EventStatus::Pending
