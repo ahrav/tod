@@ -692,17 +692,34 @@ impl Walk {
         run
     }
 
-    fn left_claimed(&mut self, count: usize) {
-        let before = self.side.noted("claimed");
-        self.nth += 1;
-        self.feed(count);
-        let run = self.up(HOLD_AT, 1);
+    fn stop_at_claim(&self, run: Run, before: usize) {
         let began = Instant::now();
         while self.side.noted("claimed") == before {
             assert!(began.elapsed() < LIMIT, "no claim within {LIMIT:?}");
             std::thread::sleep(Duration::from_millis(2));
         }
         run.stop();
+    }
+
+    fn left_claimed(&mut self, count: usize) {
+        let before = self.side.noted("claimed");
+        self.nth += 1;
+        self.feed(count);
+        let run = self.up(HOLD_AT, 1);
+        self.stop_at_claim(run, before);
+    }
+
+    fn stepped_and_left_claimed(&mut self, step: i64) {
+        let before = self.side.noted("claimed");
+        self.nth += 1;
+        self.feed(2);
+        let mut run = self.up(HOLD_AT, 3);
+        self.handled(&mut run);
+        self.side.clock(step);
+        std::thread::sleep(Duration::from_millis(6_000));
+        self.nth += 1;
+        self.feed(2);
+        self.stop_at_claim(run, before);
     }
 
     fn finished_within(&self, run: &mut Run, watch: Duration) -> Option<u128> {
@@ -1338,14 +1355,18 @@ fn cpu_ms(pid: u32) -> u64 {
     (ticks(11).unwrap_or(0) + ticks(12).unwrap_or(0)) * 10
 }
 
-type Arm = (&'static str, i64, i64, i64, bool);
+type Arm = (&'static str, i64, i64, i64, bool, bool);
 
-fn stood((name, at_claim, at_restart, at_release, word): Arm, watch: Duration) {
+fn stood((name, at_claim, at_restart, at_release, word, running): Arm, watch: Duration) {
     let (case, side) = (Case::new("clock-root"), Case::new("clock-side"));
     let mut walk = Walk::over(case.root(), side.root());
     walk.good_start();
-    walk.side.clock(at_claim);
-    walk.left_claimed(2);
+    if running {
+        walk.stepped_and_left_claimed(at_claim);
+    } else {
+        walk.side.clock(at_claim);
+        walk.left_claimed(2);
+    }
     println!("left: name={name} {}", rows(&walk.data, &walk.fed).line());
     if word {
         println!("stopped: name={name} {}", status_of(&walk.data));
@@ -1386,10 +1407,25 @@ fn stood((name, at_claim, at_restart, at_release, word): Arm, watch: Duration) {
 #[test]
 fn a_task_left_claimed_stands_while_the_clock_reads_behind_the_stores_time() {
     let watch = Duration::from_secs(knob("TOD_WALK_WATCH_S", 47));
-    let arms: [Arm; 3] = [
-        ("control", 0, 0, 0, true),
-        ("a-day-ahead-then-right", DAY, 0, DAY + 2 * 60_000, true),
-        ("an-hour-back", -HOUR, -HOUR, 0, false),
+    let arms: [Arm; 4] = [
+        ("control", 0, 0, 0, true, false),
+        (
+            "a-day-ahead-then-right",
+            DAY,
+            0,
+            DAY + 2 * 60_000,
+            true,
+            false,
+        ),
+        (
+            "a-day-ahead-under-a-running-service",
+            DAY,
+            0,
+            DAY + 2 * 60_000,
+            true,
+            true,
+        ),
+        ("an-hour-back", -HOUR, -HOUR, 0, false, false),
     ];
     let only = std::env::var("TOD_WALK_ONLY").unwrap_or_default();
     std::thread::scope(|scope| {
