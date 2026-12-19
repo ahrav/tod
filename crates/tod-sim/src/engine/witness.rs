@@ -36,6 +36,18 @@ pub const ROW_13_REGISTER_WAIT: &str = "row13.register_wait";
 pub const ROW_13_REQUEST_EFFECT: &str = "row13.request_effect";
 pub const ROW_13_DISPATCH: &str = "row13.dispatch";
 pub const ROW_14: &str = "row14";
+pub const MARK_REFUSED: &str = "authority.mark_refused";
+pub const BIND_REFUSED: &str = "authority.bind_refused";
+pub const FOUND_MOVED: &str = "intake.found_moved";
+pub const STEP_REFUSED: &str = "authority.step_refused";
+pub const FINISH_REFUSED: &str = "finish.result_refused";
+pub const FINISH_COUNTED: &str = "finish.counted";
+pub const FINISH_FULL: &str = "finish.full";
+/// A bind, a mark of a send or a step read the first rung of the fixture's last ladder. No one state of the
+/// store holds that rung in a chain, so the verb's walk read two rows that the operator moved in turn.
+pub const WALK_BIND: &str = "ladder.walk_bind";
+pub const WALK_MARK: &str = "ladder.walk_mark";
+pub const WALK_STEP: &str = "ladder.walk_step";
 pub const EPISODE_3: &str = "episode3";
 /// When `deliver` completes on the slot marked `lost_answer`, Episode 4 checks for the operation's write at the
 /// destination.
@@ -50,6 +62,12 @@ pub const FAILED_INTAKE_STORE_READ: &str = "fault.failed_store_read.intake";
 pub const FAILED_SOURCE_READ: &str = "fault.failed_source_read";
 pub const FAILED_ACK: &str = "fault.failed_ack";
 pub const ACK_AGAIN: &str = "fault.ack_again";
+pub const REFUSED_SEND: &str = "refusal.sent";
+pub const REFUSAL_FAILED: &str = "refusal.failed";
+pub const REFUSAL_NOT_FINAL: &str = "refusal.not_final";
+pub const REFUSAL_STOOD: &str = "refusal.stood";
+pub const REFUSAL_OVERTAKEN: &str = "refusal.overtaken";
+pub const REFUSAL_SENT_AGAIN: &str = "refusal.sent_again";
 /// An `intake` commit that moved its cursor after an earlier commit of the same verb took exactly
 /// `COMMIT_BOUND` deliveries out of a backlog of more than `COMMIT_BOUND` at its read; counted once a verb.
 pub const SPLIT_READ: &str = "workload.split_read";
@@ -58,6 +76,104 @@ pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
 /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
 /// commit.
 pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
+
+macro_rules! same_names {
+    ($($verb:literal),* $(,)?) => {
+        [$([
+            concat!("put.same.", $verb, ".scope"),
+            concat!("put.same.", $verb, ".event"),
+            concat!("put.same.", $verb, ".task"),
+            concat!("put.same.", $verb, ".wait"),
+            concat!("put.same.", $verb, ".operation"),
+            concat!("put.same.", $verb, ".trace_entry"),
+            concat!("put.same.", $verb, ".subject"),
+            concat!("put.same.", $verb, ".link"),
+            concat!("put.same.", $verb, ".claim"),
+            concat!("put.same.", $verb, ".source_cursor"),
+            concat!("put.same.", $verb, ".note"),
+            concat!("put.same.", $verb, ".spend"),
+            concat!("put.same.", $verb, ".connection"),
+        ]),*]
+    };
+}
+
+/// Each `Verb` variant has one row, in variant order. `None` selects the final `host` row.
+const SAME: [[&str; 13]; 13] = same_names!(
+    "intake",
+    "intake_health",
+    "bind",
+    "claim",
+    "commit_step",
+    "register_wait",
+    "request_effect",
+    "dispatch",
+    "settle_wait",
+    "record_receipt",
+    "reconcile",
+    "cancel_task",
+    "host",
+);
+
+/// `same` returns the counter name for puts that preserve the stored record.
+#[must_use]
+pub fn same(verb: Option<&Verb>, kind: RecordKind) -> &'static str {
+    let row = match verb {
+        Some(Verb::Intake(_)) => 0,
+        Some(Verb::IntakeHealth(_)) => 1,
+        Some(Verb::Bind(_)) => 2,
+        Some(Verb::Claim(_)) => 3,
+        Some(Verb::CommitStep { .. }) => 4,
+        Some(Verb::RegisterWait(_)) => 5,
+        Some(Verb::RequestEffect(_)) => 6,
+        Some(Verb::Dispatch(_)) => 7,
+        Some(Verb::SettleWait(..)) => 8,
+        Some(Verb::RecordReceipt(_)) => 9,
+        Some(Verb::Reconcile(_)) => 10,
+        Some(Verb::CancelTask(_)) => 11,
+        None => 12,
+    };
+    let column = RecordKind::ALL.iter().position(|held| *held == kind);
+    SAME[row][column.unwrap_or_default()]
+}
+
+macro_rules! slept_names {
+    ($($verb:literal),* $(,)?) => {
+        [$([
+            concat!("settle.", $verb, ".absent"),
+            concat!("settle.", $verb, ".pending"),
+            concat!("settle.", $verb, ".running"),
+            concat!("settle.", $verb, ".woken"),
+            concat!("settle.", $verb, ".waiting"),
+            concat!("settle.", $verb, ".done"),
+            concat!("settle.", $verb, ".cancelled"),
+        ]),*]
+    };
+}
+
+const SLEPT: [[&str; 7]; 4] = slept_names!("settle_wait", "register_wait", "commit_step", "other");
+
+/// `slept` returns the counter name of a settlement's commit: the verb of its mark and the state the wait's
+/// task held ahead of the commit. For a `Running` task, `task.woken` selects the counter suffix: `true`
+/// selects `woken`; `false` selects `running`.
+#[must_use]
+pub fn slept(verb: Option<&Verb>, ahead: Option<&Task>) -> &'static str {
+    let row = match verb {
+        Some(Verb::SettleWait(..)) => 0,
+        Some(Verb::RegisterWait(_)) => 1,
+        Some(Verb::CommitStep { .. }) => 2,
+        _ => 3,
+    };
+    let column = match ahead.map(|task| (task.state, task.woken)) {
+        None => 0,
+        Some((TaskState::Pending, _)) => 1,
+        Some((TaskState::Running, false)) => 2,
+        Some((TaskState::Running, true)) => 3,
+        Some((TaskState::Waiting, _)) => 4,
+        Some((TaskState::Done, _)) => 5,
+        Some((TaskState::Cancelled, _)) => 6,
+    };
+    SLEPT[row][column]
+}
 
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
@@ -242,6 +358,9 @@ pub(crate) struct Ahead {
     live: bool,
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
+    rows: Vec<(Key, Record)>,
+    /// The first `Open` wait among the commit's puts, with its task as the store holds it.
+    slept: Option<(CorrelationId, TaskId, Option<Task>)>,
 }
 
 impl Ahead {
@@ -271,6 +390,14 @@ impl Ahead {
                 _ => None,
             })
             .collect();
+        let held = |key: &Key| world.read(key).map(|record| (key.clone(), record));
+        ahead.rows = puts.iter().filter_map(held).collect();
+        ahead.slept = ahead.rows.iter().find_map(|(_, record)| match record {
+            Record::Wait(wait) if wait.state == WaitState::Open => {
+                Some((wait.correlation_id, wait.task, world.task(wait.task)))
+            }
+            _ => None,
+        });
         let Some(mark) = mark else {
             return ahead;
         };
@@ -323,6 +450,21 @@ pub(crate) struct Applied {
     pub(crate) lone: bool,
     pub(crate) step_work: bool,
     pub(crate) advanced: Vec<SourceId>,
+    /// When `acked` is true, `same` is empty. Otherwise, `same` holds the put keys whose records exist before
+    /// and after the commit and compare equal.
+    pub(crate) same: Vec<Key>,
+    /// The commit moved a wait from `Open` to `Completed` or `TimedOut`.
+    pub(crate) settled: Option<Settled>,
+}
+
+/// `ahead` and `behind` capture the wait's task before and after the settlement commit. `puts` holds the tasks
+/// the commit put.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) task: TaskId,
+    pub(crate) ahead: Option<Task>,
+    pub(crate) behind: Option<Task>,
+    pub(crate) puts: Vec<TaskId>,
 }
 
 impl Applied {
@@ -341,8 +483,34 @@ impl Applied {
                 acked || usize::try_from(now).is_ok_and(|n| n <= world.pushed_on(&source));
             (then < now && covered).then_some(source)
         };
+        let same = |(key, record): (Key, Record)| {
+            let stands = !acked && world.read(&key).is_some_and(|held| held == record);
+            stands.then_some(key)
+        };
+        let closed = |id: CorrelationId| match world.read(&Key::Wait(id)) {
+            Some(Record::Wait(wait)) => {
+                matches!(wait.state, WaitState::Completed | WaitState::TimedOut)
+            }
+            _ => false,
+        };
+        let put = |key: &Key| match key {
+            Key::Task(task) => Some(*task),
+            _ => None,
+        };
+        let tasks = |keys: &Keys| match keys {
+            Keys::Puts(puts) => puts.iter().filter_map(put).collect(),
+            _ => Vec::new(),
+        };
+        let settled = ahead.slept.filter(|(id, ..)| closed(*id));
         let mut shown = Self {
             advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
+            same: ahead.rows.into_iter().filter_map(same).collect(),
+            settled: settled.map(|(_, task, held)| Settled {
+                task,
+                ahead: held,
+                behind: world.task(task),
+                puts: tasks(&call.keys),
+            }),
             ..Self::default()
         };
         let (Some(mark), Keys::Puts(puts)) = (mark, &call.keys) else {
