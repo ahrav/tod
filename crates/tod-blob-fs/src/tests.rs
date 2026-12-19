@@ -5249,7 +5249,14 @@ mod first_use {
             "the log at its own name holds the peer's frames"
         );
         let before = snapshot(&peer.path);
+        let entry = super::entry_at(&log);
+        super::SYNCED.take();
         let put = store.put(peer.at, B);
+        assert_eq!(
+            super::SYNCED.take(),
+            entry.into_iter().collect::<Vec<_>>(),
+            "the failing sync is of the entry at the log's name, read ahead of the put"
+        );
         let left = log_len(&peer.path);
         let behind = [bounded(&peer.path), bounded(&log)];
         let error = put.expect_err("a device refuses the sync");
