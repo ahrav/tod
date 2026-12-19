@@ -4922,10 +4922,10 @@ fn slow_feed(
 
 #[test]
 fn a_peer_that_takes_its_time_bounds_each_take_in_ahead_of_a_claim_and_every_delivery_is_bound() {
-    let run_ms = knob("TOD_SLOW_PEER_MS", 500);
-    let a_second = knob("TOD_SLOW_RATE", 200).max(1);
-    let each = knob("TOD_SLOW_EACH", 50).max(1);
-    let seconds = knob("TOD_SLOW_SECONDS", 3);
+    let run_ms = knob("TOD_SLOW_PEER_MS", 300);
+    let a_second = knob("TOD_SLOW_RATE", 300).max(1);
+    let each = knob("TOD_SLOW_EACH", 30).max(1);
+    let seconds = knob("TOD_SLOW_SECONDS", 2);
     let limit = Duration::from_secs(knob("TOD_SLOW_DRAIN_S", 120));
     let form = std::env::var("TOD_FORM_TAKEIN").unwrap_or_default();
     let held = if matches!(form.as_str(), "one" | "claim") {
