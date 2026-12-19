@@ -935,22 +935,22 @@ fn registration_grants(seed: u64) -> (Report, Vec<Grant>) {
 fn a_lost_registration_reply_still_counts_the_durable_wait() {
     use crate::roles::waits::witness::ROW_5_REGISTER;
     use crate::scenarios::waits::{I3, I3_SHAPE};
-    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 278, oracle);
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 407, oracle);
     let (on, off) = (run(Oracle::On), run(Oracle::Off));
     passed(&on);
     passed(&off);
     assert_eq!(premises(&on, "registration"), 2);
     assert_eq!(count(&on, ROW_5_REGISTER), 2);
-    let (watched, grants) = registration_grants(278);
+    let (watched, grants) = registration_grants(407);
     assert_eq!(
         (watched.digest(), &watched.witnesses),
         (on.digest(), &on.witnesses),
-        "the watched run is the run of seed 278"
+        "the watched run is the run of seed 407"
     );
     assert_eq!(
         grants,
-        [Grant::Proceed, Grant::ApplyAndFail],
-        "of the two registrations that count the premise, the second's commit applies and loses its reply"
+        [Grant::ApplyAndFail, Grant::ApplyAndFail],
+        "of the two registrations that count the premise, each commit applies and loses its reply"
     );
     assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
 }
