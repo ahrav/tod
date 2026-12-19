@@ -3000,6 +3000,35 @@ mod the_host_reads {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn the_hosts_own_lease_and_advice_answer_for_a_file_of_the_case_and_a_pipe() {
+        let case = Case::new("host-leases");
+        let system = HostFns::system();
+        let path = case.dir().join("leased");
+        fs::write(&path, "x").expect("a file of the case");
+        let (read, _write) = std::io::pipe().expect("a pipe");
+        let pipe = fs::File::from(std::os::fd::OwnedFd::from(read));
+        let on_pipe = (system.advise)(&pipe).map_err(|error| error.raw_os_error());
+        let plain = fs::File::open(&path).expect("a plain descriptor");
+        let on_plain = (system.leased)(&plain).map_err(|error| error.raw_os_error());
+        drop(plain);
+        let held = (system.sole)(&path).expect("the lease's call");
+        let on_lease = held.as_ref().map(|file| {
+            let advice = (system.advise)(file).map_err(|error| error.raw_os_error());
+            let read_back = (system.leased)(file).map_err(|error| error.raw_os_error());
+            (advice, read_back)
+        });
+        drop(held);
+        #[cfg(feature = "host-os")]
+        let expected = (Err(Some(29)), Ok(false), Some((Ok(true), Ok(true))));
+        #[cfg(not(feature = "host-os"))]
+        let expected = (Ok(false), Ok(false), None);
+        assert_eq!((on_pipe, on_plain, on_lease), expected);
+        fs::remove_file(&path).expect("the file is removed");
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
     const MASKED: &str = "serve-parts-host-mask-child";
 
     #[cfg(target_os = "linux")]
@@ -3544,6 +3573,31 @@ mod the_set_ups_syncs {
         let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut rest);
     }
 
+    #[cfg(feature = "host-os")]
+    const ALONE: &str = "alone";
+
+    #[cfg(feature = "host-os")]
+    fn alone(test: &str) {
+        let ran = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                test,
+                "--nocapture",
+                "--test-threads=1",
+                ROLE,
+                ALONE,
+                "-",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("the case runs in a process of its own");
+        let mark = format!("{ROLE} {ALONE}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let marks = out.lines().filter(|line| *line == mark).count();
+        let err = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!((ran.status.code(), marks), (Some(0), 1), "{test}: {err}");
+    }
+
     fn hold_root(dir: &Path) {
         let layout = Layout::new(dir).expect("the case root resolves");
         let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
@@ -3641,9 +3695,8 @@ mod the_set_ups_syncs {
 
     fn files(case: &Case) -> [PathBuf; 6] {
         let data = case.data();
-        let bytes = CompartmentId::of(case.scope()).scope().to_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        let compartment = data.join("blobs").join(format!("{hex}.db"));
+        let name = format!("{}.db", CompartmentId::of(case.scope()).scope());
+        let compartment = data.join("blobs").join(name);
         let records = data.join("records").join("store.db");
         let spool = data.join("spool").join("spool.db");
         let log = |main: &PathBuf| PathBuf::from(format!("{}-wal", main.display()));
@@ -3803,9 +3856,10 @@ mod the_set_ups_syncs {
     #[test]
     fn beside_another_process_that_holds_a_file_of_a_store_the_start_advises_no_log_and_refuses() {
         const CASE: &str = "the_set_ups_syncs::beside_another_process_that_holds_a_file_of_a_store_the_start_advises_no_log_and_refuses";
-        if let Some((role, path)) = role() {
-            child(&role, &path);
-            return;
+        match role() {
+            Some((role, _)) if role == ALONE => {}
+            Some((role, path)) => return child(&role, &path),
+            None => return alone(CASE),
         }
         let legs = [
             ("file", 0, Reason::Stores),
@@ -3813,6 +3867,7 @@ mod the_set_ups_syncs {
             ("file", 4, Reason::Spool),
             ("connection", 2, Reason::Stores),
             ("file", 3, Reason::Stores),
+            ("file", 5, Reason::Spool),
         ];
         for (role, at, reason) in legs {
             let case = held_root(&format!("step-held-{role}-{at}"), CASE);
@@ -3844,15 +3899,17 @@ mod the_set_ups_syncs {
             drop(opened);
             case.finish(&[], &[]);
         }
+        announced(ALONE);
     }
     #[cfg(feature = "host-os")]
     #[test]
     fn alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open()
      {
         const CASE: &str = "the_set_ups_syncs::alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open";
-        if let Some((role, path)) = role() {
-            child(&role, &path);
-            return;
+        match role() {
+            Some((role, _)) if role == ALONE => {}
+            Some((role, path)) => return child(&role, &path),
+            None => return alone(CASE),
         }
         let case = held_root("step-alone", CASE);
         let files = files(&case);
@@ -3916,6 +3973,7 @@ mod the_set_ups_syncs {
         assert_eq!(seen, expected, "a later start: the compartment's log alone");
         drop(opened);
         case.finish(&[], &[]);
+        announced(ALONE);
     }
 
     thread_local! {
@@ -3955,6 +4013,11 @@ mod the_set_ups_syncs {
             }
         };
         let (standing, lost): (Asked, Asked) = (|_| Ok(true), |_| Ok(false));
+        let spool_lost: Asked = |file| {
+            use std::os::fd::AsRawFd;
+            let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            Ok(!target.ends_with("spool/spool.db"))
+        };
         let failed: Asked = |_| Err(std::io::ErrorKind::Other.into());
         let legs = [
             (unproven, taken, standing, None, 0),
@@ -3964,6 +4027,7 @@ mod the_set_ups_syncs {
             (plain, unasked, standing, None, 3),
             (plain, taken, lost, Some(Reason::Stores), 3),
             (plain, taken, failed, Some(Reason::Stores), 3),
+            (plain, taken, spool_lost, Some(Reason::Spool), 3),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
@@ -3980,5 +4044,20 @@ mod the_set_ups_syncs {
             drop(answer);
             case.finish(&[], &[]);
         }
+        let case = held_root("step-own-link", CASE);
+        let compartment = files(&case)[0].clone();
+        let aside = case.dir().join("aside.db");
+        fs::rename(&compartment, &aside).expect("the compartment's main file moves aside");
+        symlink(&aside, &compartment).expect("a link in its place");
+        let never: Sole = |path| panic!("{path:?}: the step runs ahead of the name checks");
+        let fns = HostFns {
+            sole: never,
+            ..fns()
+        };
+        let answer = set_up_with(&case, START, fns, &no_stops());
+        assert_eq!(answer.err(), Some(Reason::Stores), "a linked compartment");
+        fs::remove_file(&compartment).expect("the link is removed");
+        fs::rename(&aside, &compartment).expect("the main file moves back");
+        case.finish(&[], &[]);
     }
 }

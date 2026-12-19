@@ -90,7 +90,7 @@ fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
     })?;
     let fns = HostFns::system();
     let mains = stores::main_files(root).map_err(|_| Exit::Failed)?;
-    stores::drop_logs(&mains, fns.sole, fns.advise, fns.leased).map_err(|_| Exit::Failed)?;
+    fns.drop_logs(&mains).map_err(|_| Exit::Failed)?;
     let stores = stores::open(root).map_err(|_| Exit::Failed)?;
     Ok((stores, lease))
 }

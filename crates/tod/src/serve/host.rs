@@ -3,6 +3,8 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use crate::stores;
+
 pub const XFS: &str = "xfs";
 
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +37,10 @@ impl HostFns {
             #[cfg(not(feature = "host-os"))]
             leased: |_| Ok(false),
         }
+    }
+
+    pub fn drop_logs(&self, mains: &[PathBuf]) -> Result<(), stores::Error> {
+        stores::drop_logs(mains, self.sole, self.advise, self.leased)
     }
 }
 

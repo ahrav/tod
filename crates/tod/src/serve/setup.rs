@@ -246,7 +246,7 @@ fn open(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main, false, Reason::Spool),
+        (spool_main.clone(), false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
@@ -259,7 +259,7 @@ fn open(
     {
         return Err(*reason);
     }
-    let main = fs::symlink_metadata(spool.join(tod_intake_spool::FILE_NAME));
+    let main = fs::symlink_metadata(&spool_main);
     if main.map_or(true, |main| main.mode() & 0o200 == 0) {
         return Err(Reason::Spool);
     }
@@ -271,9 +271,8 @@ fn open(
         return Err(Reason::Stores);
     }
     let mut mains = stores::main_files(data).map_err(|_| Reason::Stores)?;
-    let spool_main = spool.join(tod_intake_spool::FILE_NAME);
     mains.push(spool_main.clone());
-    stores::drop_logs(&mains, fns.sole, fns.advise, fns.leased).map_err(|error| match error {
+    fns.drop_logs(&mains).map_err(|error| match error {
         stores::Error::Held(main) | stores::Error::Log(main, _) if main == spool_main => {
             Reason::Spool
         }

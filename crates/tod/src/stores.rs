@@ -161,6 +161,16 @@ pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
 }
 
 pub fn main_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let root = resolve(root)?;
+    check_private_root(&root)?;
+    for store in [RECORDS, BLOBS] {
+        match fs::symlink_metadata(root.join(store)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(found) if !found.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Ok(_) => {}
+        }
+    }
     let mut mains = Vec::new();
     match fs::read_dir(root.join(BLOBS)) {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -187,24 +197,24 @@ pub fn drop_logs(
     let mut held = Vec::new();
     for main in mains {
         let log = log_of(main);
-        if !fs::symlink_metadata(&log).is_ok_and(|found| found.len() > 0) {
-            continue;
+        match fs::symlink_metadata(&log) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Ok(found) if found.len() == 0 => continue,
+            _ => {}
         }
-        let mut pair = Vec::with_capacity(2);
-        for path in [main, &log] {
-            match sole(path) {
-                Ok(Some(file)) => pair.push(file),
-                Ok(None) => return Ok(()),
-                Err(_) => return Err(Error::Held(main.clone())),
-            }
-        }
-        held.push((main, pair));
+        let Some(main_lease) = sole(main).map_err(|_| Error::Held(main.clone()))? else {
+            return Ok(());
+        };
+        let Some(log_lease) = sole(&log).map_err(|_| Error::Held(main.clone()))? else {
+            return Ok(());
+        };
+        held.push((main, main_lease, log_lease));
     }
-    for (main, pair) in &held {
-        advise(&pair[1]).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+    for (main, _, log_lease) in &held {
+        advise(log_lease).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
     }
-    for (main, pair) in &held {
-        if !pair.iter().all(|file| leased(file).unwrap_or(false)) {
+    for (main, main_lease, log_lease) in &held {
+        if !(leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false)) {
             return Err(Error::Held((*main).clone()));
         }
     }
@@ -1194,5 +1204,100 @@ mod tests {
         }
         case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn main_files_refuses_a_linked_store_and_a_root_a_group_can_write() {
+        let case = scratch("mains");
+        let root = case.path().to_path_buf();
+        let (records, blobs) = (root.join(RECORDS), root.join(BLOBS));
+        let target = root.join("target");
+        let target_log = target.join("store.db-wal");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("a directory");
+        fs::write(&target_log, "x").expect("a log that holds bytes");
+        let refused = |path: &Path| super::main_files(path).map_err(|error| error.kind());
+        symlink(&target, &records).expect("a linked record store");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::NotADirectory),
+            "linked records"
+        );
+        fs::remove_file(&records).expect("the link is removed");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&records)
+            .expect("the record store's directory");
+        symlink(&target, &blobs).expect("a linked blob store");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::NotADirectory),
+            "linked blobs"
+        );
+        fs::remove_file(&blobs).expect("the link is removed");
+        let record_main = records.join(tod_store_sqlite::FILE_NAME);
+        assert_eq!(refused(&root), Ok(vec![record_main.clone()]), "no blobs");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&blobs)
+            .expect("the blob store's directory");
+        assert_eq!(refused(&root), Ok(vec![record_main]), "empty blobs");
+        fs::set_permissions(&root, Permissions::from_mode(0o770)).expect("a group bit");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::PermissionDenied),
+            "a group can write"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the owner's bits");
+        case.remove(&[target_log], &[target, records, blobs, root.clone()])
+            .expect("the case's names are removed");
+    }
+
+    static ADVISED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_log_whose_length_does_not_read_ends_the_step_with_no_advice() {
+        let case = scratch("unread-log");
+        let proven = case.path().join("a.db");
+        let proven_log = case.path().join("a.db-wal");
+        let long = case.path().join("b".repeat(252));
+        for file in [&proven, &long] {
+            fs::write(file, "").expect("a main file");
+        }
+        fs::write(&proven_log, "x").expect("a log that holds bytes");
+        let unread = fs::symlink_metadata(format!("{}-wal", long.display()));
+        assert_eq!(
+            unread.map(|_| ()).map_err(|error| error.kind()),
+            Err(ErrorKind::InvalidFilename),
+            "the long main file's log"
+        );
+        let answer = super::drop_logs(
+            &[proven.clone(), long.clone()],
+            |path| Ok(File::open(path).ok()),
+            |_| {
+                ADVISED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(true)
+            },
+            |_| Ok(true),
+        );
+        assert_eq!(answer, Ok(()));
+        assert_eq!(ADVISED.load(std::sync::atomic::Ordering::Relaxed), 0);
+        case.remove(&[proven, proven_log, long], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_steps_refusals_name_the_main_file() {
+        let main = Path::new("/root/records/store.db").to_path_buf();
+        assert_eq!(
+            Error::Held(main.clone()).to_string(),
+            "no sole lease stood on /root/records/store.db or its log"
+        );
+        assert_eq!(
+            Error::Log(main, ErrorKind::Other).to_string(),
+            "the advice on the log of /root/records/store.db: other error"
+        );
     }
 }

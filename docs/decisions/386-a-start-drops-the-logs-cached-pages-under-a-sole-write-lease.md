@@ -1,9 +1,10 @@
 # A start drops the logs' cached pages under a sole write lease
 Area: Service
 
-A start drops each store's cached log pages itself, and only while no other process holds that store's main file
-or log open. The step guards a process that breaks constraint C6 of the specification of package 1 (#19), which
-says that only the engine compiled into the workspace opens a live store: an engine's shell, or a tool that copies
+A start asks the kernel to drop each store's cached log pages itself, and only while no other process holds that
+store's main file or log open. The step guards a process that breaks constraint C6 of the specification of
+package 1 (#19), which says that only the engine compiled into the workspace opens a live store: an engine's
+shell, or a tool that copies
 or hashes a file. It covers the record store, each compartment of the blob store and the spool of the durable
 intake (#53).
 
@@ -16,19 +17,24 @@ of `crates/tod/src/main.rs` runs it between `stores::lock` and `stores::open`, o
 maps its error to `Exit::Failed`, as it maps the open's. The service's entry, `tod load concurrent` and
 `tod drill <name>` reach the first, and the four words the second; a word opens no spool. The step is no part of
 a store's `open` and no part of `stores::open_on`, since a host may hold many handles of one store in one
-process, and `wire::open`, the drill's `holder` and the recovery driver's `drive` do not run it: each is a second
-handle beside a live one.
+process. `wire::open` reaches the step through `setup::set_up`; the producer's `IntakeSpool::open` inside it, the
+drill's `holder` and the recovery driver's `drive` do not run it: each is a second handle beside a live one.
 
 The proof. `stores::drop_logs(mains, sole, advise, leased)` takes the host's functions as plain function
-pointers, so `crates/tod/src/stores.rs` names no host crate. Over the main files in their order (each compartment
-by name, the record store, the spool) it first passes by a store whose log (`-wal`) is absent or holds no byte,
-with no file opened. For every other store it calls `sole` on the main file and then on the log and keeps both
+pointers, so `crates/tod/src/stores.rs` names no host crate; both callers reach it through `HostFns::drop_logs`,
+which hands in the value's own three members. `stores::main_files` first judges the root as `stores::open` does:
+a root that is a link, another file or a directory a group or other user can write, and a `records` or `blobs`
+entry that is a link or another file, end it with an error, and it lists nothing beneath such a root. Over the
+main files in their order (each compartment by name, the record store, the spool) the step first passes by a
+store whose log (`-wal`) is absent or holds no byte, with no file opened; a log whose length does not read goes
+on to `sole`. For every other store it calls `sole` on the main file and then on the log and keeps both
 descriptors: an error ends the step with `stores::Error::Held`, and `Ok(None)` ends it with `Ok`, since nothing
 was proven. With every store's two leases held, it calls `advise` on each log's descriptor in the same order, and
 an error ends it with `stores::Error::Log`. Then it calls `leased` on every descriptor it keeps, and `Ok(false)` or
-an error ends it with `Held`. Every descriptor closes at the step's return. So a start that refuses has advised no
-log, every lease stands across every advice, and no descriptor of the step outlives the step. The step reads no
-byte of a file and syncs nothing.
+an error ends it with `Held`. Every descriptor closes at the step's return. So a start that the proof refuses has
+advised no log, and a refused advice or a lost lease ends a start behind one or more advices. Every advice runs
+while the step holds every descriptor it leased, and no descriptor of the step outlives the step. The step reads no
+byte of a file, calls no sync and waits for no write.
 
 A write lease of the kernel (`fcntl` with `F_SETLEASE` and `F_WRLCK`) is granted only where the file has no other
 open descriptor in any process, with or without a lock, and answers `EAGAIN` otherwise. While it stands, every
@@ -96,8 +102,8 @@ count of files that hold `unsafe` of `83-the-child-process-runner-reads-a-child-
 The refusal. A start that meets a main file or a log open elsewhere, where that store's log holds bytes, ends as a
 start ends where a store does not open: under the service's entry the health file reads `unhealthy` with `stores`
 (the record store, a compartment) or `spool` and the status is 1; under a word, `tod <word>: the stores did not
-open` and status 1. The health document keeps its members and its six reason words. Three refusals are new, each
-only where the store's log holds bytes and for as long as the other descriptor stays:
+open` and status 1. The health document keeps its members and its six reason words. Four refusals are new, each
+only where the store's log holds bytes; the first three hold for as long as the other descriptor stays:
 
 1. Beside another process's engine connection that has only read. The record store's open and a compartment's open
    go on beside it without the step, and the spool's open refuses it behind five seconds of retries.
@@ -105,6 +111,9 @@ only where the store's log holds bytes and for as long as the other descriptor s
    step. A deployment with a producer in a process of its own has that producer close its handle across the
    service's start; the first deployment has no such producer, and a producer that opens behind the start joins.
 3. Beside any other process that holds the main file or the log open or mapped, a copy or a hash among them.
+4. Behind any open of a leased main file or log between the grant of its lease and its read back, by any process
+   and the start's own among them, a nonblocking open that failed included: the read back then answers no write
+   lease, and the start ends behind its advices.
 
 A file that is a link or that the caller does not own answers "nothing proven", and the store's own open answers
 for it. An advice that answers an error ends the start with the store's reason.
@@ -122,12 +131,16 @@ behind a kill with frames in the log. The comparison of the log with the engine'
 Limits:
 
 1. The advice leaves a page that is dirty or mapped when it runs: in the first measurement every page of an
-   unsynced commit stayed cached in 71 rows of 95, with no row damaged. The step covers the kill inside or behind a
-   refused sync, and no other. It syncs no log ahead of the advice: such a sync shut the file system down in 12
-   rows of 12.
+   unsynced commit stayed cached in 71 rows of 95, with no row damaged. On Linux the advice itself starts the
+   writeback of the log's dirty pages and waits for none of it, and a page that is dirty, under writeback, locked
+   or held elsewhere by the kernel when the drop reaches it stays cached. `drop_cached` answers `Ok(true)` where
+   the call answered 0: the kernel took the advice, and the answer names no page that left the cache. The step
+   covers the kill inside or behind a refused sync, and no other. It syncs no log ahead of the advice: such a sync
+   shut the file system down in 12 rows of 12.
 2. The stretch behind the release. A process that waited in its open of a store's file opens it when the step
    releases, and may stand in the store ahead of the store's own open: in the second measurement it was in first in
-   20 runs of 30. It reads the log from the device, and the spool's own open refused beside it in 10 runs of 10, so
+   20 runs of 30. It reads the log, from the device where the advice dropped its pages, and the spool's own open
+   refused beside it in 10 runs of 10, so
    such a start may end with the store's reason. The waiting open also turns the read back to a refusal.
 3. A start that refuses does not make the other holder's quit safe: with no drop at all, a second process through
    the engine that holds a store while the refused commit's pages leave the cache costs the store at its quit, 28

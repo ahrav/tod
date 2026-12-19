@@ -117,6 +117,25 @@ fn a_write_lease_stands_alone_is_refused_beside_another_descriptor_and_ends_no_p
         .expect("the lease's call")
         .expect("a write lease");
     assert_eq!(leased(&again).ok(), Some(true), "the file alone again");
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&again);
+    let info =
+        fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).expect("the descriptor's info");
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+        .expect("the descriptor's flags");
+    assert_eq!(
+        flags & libc::O_NONBLOCK,
+        libc::O_NONBLOCK,
+        "the lease's descriptor"
+    );
+    let leased_elsewhere = sole(&file).map(|held| held.is_some());
+    assert_eq!(
+        leased_elsewhere.map_err(|error| error.kind()),
+        Err(ErrorKind::WouldBlock),
+        "beside a standing lease"
+    );
     drop(again);
     fs::remove_file(&link).expect("the link is removed");
     fs::remove_file(&file).expect("the file is removed");
