@@ -345,6 +345,8 @@ fn manager() -> bool {
         let answers = probe.status().is_ok_and(|status| status.success());
         if !answers {
             println!("unit: no user manager answers here, so the case did not run");
+        } else {
+            println!("unit: mask={}", mask());
         }
         answers
     })
@@ -380,6 +382,7 @@ impl Unit {
         let exe = std::env::current_exe().expect("the test binary's path");
         let mut command = Command::new("systemd-run");
         command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
+        command.args(["-p", &format!("UMask={}", mask())]);
         command.arg(format!("--unit={name}"));
         command.arg(format!("--working-directory={}", root.display()));
         for (stream, name) in [("StandardOutput", "out"), ("StandardError", "err")] {
@@ -408,7 +411,9 @@ impl Unit {
     ) -> (Self, std::process::Child) {
         let name = Self::named(hint, "scope");
         let exe = std::env::current_exe().expect("the test binary's path");
-        let mut command = Command::new("systemd-run");
+        let masked = format!("umask {} && exec \"$@\"", mask());
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", &masked, "sh", "systemd-run"]);
         command.args(["--user", "--scope", "--quiet"]);
         command.arg(format!("--unit={name}"));
         for bound in bounds {
@@ -667,6 +672,30 @@ fn status_of(root: &Path) -> String {
     )
 }
 
+fn mask() -> String {
+    std::env::var("TOD_UNIT_MASK").unwrap_or_else(|_| "0077".to_owned())
+}
+
+fn modes(root: &Path) -> String {
+    let mut found = Vec::new();
+    support::files_under(&root.join("var/tod"), &mut found);
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for path in &found {
+        if let Ok(held) = fs::symlink_metadata(path) {
+            *counts
+                .entry(held.permissions().mode() & 0o7777)
+                .or_default() += 1;
+        }
+    }
+    let health = fs::symlink_metadata(root.join("var/tod/health.json"));
+    let health = health.map_or(0, |held| held.permissions().mode() & 0o7777);
+    let counts: Vec<String> = counts
+        .iter()
+        .map(|(mode, count)| format!("{mode:04o}x{count}"))
+        .collect();
+    format!("files={} health={health:04o}", counts.join(","))
+}
+
 fn rss_kb(pid: &str) -> u64 {
     let text = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let line = text.lines().find_map(|line| line.strip_prefix("VmRSS:"));
@@ -826,11 +855,12 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     let stopped = unit.stop();
     println!(
         "life: lives={} lines={lines} unit={state} took_ms={} stop_ms={stopped} oom_lines={} \
-         health={health} status={}",
+         health={health} status={} modes {}",
         lives.len(),
         began.elapsed().as_millis(),
         unit.said("OOM killer"),
         status_of(root),
+        modes(root),
     );
     assert!(state.starts_with("active"), "the unit gave up: {state}");
     assert_eq!(lives.len(), lines, "each life printed its start line");
@@ -1017,10 +1047,11 @@ fn stop_in_a_drain() {
     let later = side.lives().len() - lives;
     println!(
         "stop: arm=drain ended={ended} rss_kb={rss} stop_ms={stopped} unit={} alive={alive} \
-         lives_behind_the_stop={later} health={} status={}",
+         lives_behind_the_stop={later} health={} status={} modes {}",
         unit.state(),
         health_of(root),
         status_of(root),
+        modes(root),
     );
     assert!(stopped < 5_000 && !alive, "the stop waited: {stopped} ms");
     assert_eq!(
@@ -1144,6 +1175,12 @@ const SPACED: [&str; 4] = [
     "RestartSec=3s",
     "StartLimitIntervalSec=10s",
     "StartLimitBurst=5",
+];
+
+const STEADY: [&str; 3] = [
+    "Restart=on-failure",
+    "RestartSec=5s",
+    "StartLimitIntervalSec=0",
 ];
 
 fn held_word(root: &Path) -> (std::process::Child, std::io::PipeReader) {
@@ -1275,5 +1312,9 @@ fn a_restart_loop_ends_the_unit_at_its_start_limit_and_a_spaced_one_comes_back()
         arms.spawn(|| a_loop("word-quick", &QUICK, "word", short, false));
         arms.spawn(|| a_loop("word-spaced", &SPACED, "word", long, true));
         arms.spawn(|| a_loop("bound-quick", &small, "bound", short, false));
+        let steady = Duration::from_secs(12);
+        let bound = [STEADY[0], STEADY[1], STEADY[2], "MemoryMax=2M"];
+        arms.spawn(move || a_loop("absent-steady", &STEADY, "absent", steady, true));
+        arms.spawn(move || a_loop("bound-steady", &bound, "bound", steady, true));
     });
 }
