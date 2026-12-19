@@ -729,6 +729,7 @@ dependencies = [
  "tod-destination-file",
  "tod-intake-spool",
  "tod-kernel",
+ "tod-reference-reader",
  "tod-store-sqlite",
 ]
 

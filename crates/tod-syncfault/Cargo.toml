@@ -36,6 +36,7 @@ tod-core = { path = "../tod-core" }
 tod-destination-file = { path = "../tod-destination-file" }
 tod-intake-spool = { path = "../tod-intake-spool" }
 tod-kernel = { path = "../tod-kernel" }
+tod-reference-reader = { path = "../tod-reference-reader" }
 tod-store-sqlite = { path = "../tod-store-sqlite" }
 
 [dev-dependencies]

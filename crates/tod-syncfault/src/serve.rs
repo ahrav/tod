@@ -15,7 +15,7 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::Woke;
 use tod::serve::setup::source;
 use tod::serve::stop::Stop;
-use tod::serve::{Host, Stops, Tls, entry};
+use tod::serve::{Host, READ_DEADLINE, References, Stops, entry};
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{DeliveryKey, EventKind};
 use tod_intake_spool::IntakeSpool;
@@ -61,11 +61,17 @@ pub fn serve(args: &[&str]) -> ExitCode {
         eprintln!("usage: tod-syncfault serve ROOT KEY_PEM CHAIN_PEM STOP NOTES [fixed]");
         return ExitCode::from(2);
     };
-    let read = |path: &str| fs::read_to_string(path).expect("a PEM file");
-    let tls = Tls {
-        key_pem: read(key),
-        chain_pem: read(chain),
+    let named = |path: &str| {
+        let path = std::path::absolute(path).expect("a PEM file's path");
+        Some(path.to_str().expect("a path in UTF-8").to_owned())
     };
+    let references = References {
+        key: named(key),
+        chain: named(chain),
+        anchor: None,
+    };
+    let program = std::env::var_os("SYNCFAULT_CLIENT").map(PathBuf::from);
+    let program = program.unwrap_or_else(|| std::env::current_exe().expect("this program's path"));
     let (stop, notes) = (PathBuf::from(stop), PathBuf::from(notes));
     let waits = Arc::new(AtomicUsize::new(0));
     let (counted, lines) = (Arc::clone(&waits), notes.clone());
@@ -95,11 +101,41 @@ pub fn serve(args: &[&str]) -> ExitCode {
         wait,
         stops,
         fns,
+        read_deadline: READ_DEADLINE,
+        read_wait: Box::new(tod_reference_reader::Ended::within),
     };
     let words: Vec<OsString> = LINE.iter().map(OsString::from).collect();
-    let status = entry(words, &PathBuf::from(root), host, tls);
+    let status = entry(words, &PathBuf::from(root), host, references, &program);
     note(&notes, &format!("end\t{status}"));
     ExitCode::from(status)
+}
+
+/// `client` emulates the platform client: it prints the file that `--name` names as the `Value` of a
+/// `SecureString` parameter. `SYNCFAULT_CLIENT_HOLD` is a count of bytes of anonymous memory that `client`
+/// allocates before replying. `client` writes one byte at each 4096-byte interval, starting at offset 0.
+pub fn client(args: &[&str]) -> ExitCode {
+    let named = args.iter().position(|word| *word == "--name");
+    let Some(path) = named.and_then(|at| args.get(at + 1)) else {
+        return ExitCode::from(2);
+    };
+    let held = std::env::var("SYNCFAULT_CLIENT_HOLD").ok();
+    let mut held = vec![0_u8; held.and_then(|text| text.parse().ok()).unwrap_or(0)];
+    held.iter_mut().step_by(4096).for_each(|byte| *byte = 1);
+    let Ok(text) = fs::read_to_string(path) else {
+        return ExitCode::FAILURE;
+    };
+    let mut value = String::new();
+    for letter in text.chars() {
+        match letter {
+            '"' => value.push_str("\\\""),
+            '\\' => value.push_str("\\\\"),
+            '\n' => value.push_str("\\n"),
+            other if other.is_control() => value.push_str(&format!("\\u{:04x}", u32::from(other))),
+            other => value.push(other),
+        }
+    }
+    println!(r#"{{"Parameter":{{"Type":"SecureString","Value":"{value}"}}}}"#);
+    ExitCode::from(u8::from(held.iter().step_by(4096).any(|byte| *byte != 1)))
 }
 
 /// `feed` uses each input ID as the delivery key for one arrival.

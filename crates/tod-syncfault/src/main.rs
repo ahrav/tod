@@ -84,6 +84,7 @@ fn main() -> ExitCode {
         ["setup", rest @ ..] => setup::run(rest),
         ["serve", rest @ ..] => serve::serve(rest),
         ["feed", rest @ ..] => serve::feed(rest),
+        ["ssm", "get-parameter", rest @ ..] => serve::client(rest),
         ["race", rest @ ..] => race::run(rest),
         _ => {
             eprintln!(
