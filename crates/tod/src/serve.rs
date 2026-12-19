@@ -16,6 +16,7 @@ use std::sync::Arc;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use std::{
     ffi::OsString,
+    fmt::Display,
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -31,7 +32,7 @@ use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
     endpoints::{Endpoints, Sink},
-    health::{HealthFile, Reason, Status},
+    health::{HealthFile, Reason, Refusal, Status},
     run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
@@ -119,8 +120,14 @@ impl Announcer {
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn listener_down(health: &mut HealthFile) -> u8 {
+fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
     let _ = health.write(Status::Unhealthy(Reason::Listener));
+    said(Refusal::new(Reason::Listener, address, found))
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn said(line: impl Display) -> u8 {
+    let _ = writeln!(std::io::stderr(), "tod serve: {line}");
     1
 }
 
@@ -160,8 +167,15 @@ pub fn entry(
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(stepper) = Stepper::new(ports.clone(), wired.fixed.runner.clone()) else {
-        return run::unhealthy(&mut health);
+    let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
+        Ok(stepper) => stepper,
+        Err(error) => {
+            let status = run::unhealthy(&mut health);
+            let records = wired.layout.data().join(crate::stores::RECORDS);
+            let found = format!("the worker was not built: {error}");
+            said(Refusal::new(Reason::Stores, records.display(), found));
+            return status;
+        }
     };
     let settled = if wired.listener.wired() {
         Status::Healthy
@@ -189,22 +203,33 @@ pub fn entry(
         settled: settled_flag.clone(),
     });
     let address = wired.listener.address();
-    let Ok(_serving) = wired.listener.serve(handler) else {
-        return listener_down(&mut health);
+    let _serving = match wired.listener.serve(handler) {
+        Ok(serving) => serving,
+        Err(error) => return listener_down(&mut health, address, format!("{error:?}")),
     };
-    let Ok(announcer) = announce(address) else {
-        return listener_down(&mut health);
+    let announcer = match announce(address) {
+        Ok(announcer) => announcer,
+        Err(error) => return listener_down(&mut health, address, error),
     };
-    if health.write(settled).is_err() {
-        return 1;
+    if let Err(error) = health.write(settled) {
+        return said(format_args!(
+            "root: {}: {error}",
+            wired.layout.health().display()
+        ));
     }
     settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
     let receipt = announcer.release();
     let wait = host.wait;
     let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
-    if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
-        return 1;
+    if status != 0 {
+        if let Some(refusal) = faults.named(wired.layout.data()) {
+            said(refusal);
+        }
+        return status;
+    }
+    if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
+        return said("root: standard output: the start line was not written inside 100 ms");
     }
     status
 }

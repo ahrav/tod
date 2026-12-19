@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,12 @@ use tod_kernel::{
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
-use super::health::{Figures, HealthFile, Reason, Shown, Status};
+use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
+use super::layout::SPOOL;
 use super::setup::{Opened, source};
 use super::stop::Stop;
 use crate::operator;
+use crate::stores::{BLOBS, RECORDS};
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -237,6 +240,21 @@ impl Faults {
             || self.blobs.fault().is_some()
             || self.spool.is_dead()
             || self.producer.is_dead()
+    }
+
+    /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
+    #[must_use]
+    pub fn named(&self, data: &Path) -> Option<Refusal> {
+        let at =
+            |part, found: String| Refusal::new(Reason::Stores, data.join(part).display(), found);
+        let (records, blobs) = (self.records.fault(), self.blobs.fault());
+        let dead =
+            |handle: &IntakeSpool, found: &str| handle.is_dead().then(|| at(SPOOL, found.into()));
+        records
+            .map(|fault| at(RECORDS, fault.to_string()))
+            .or_else(|| blobs.map(|fault| at(BLOBS, fault.to_string())))
+            .or_else(|| dead(&self.spool, "the spool's handle is dead"))
+            .or_else(|| dead(&self.producer, "the producer's handle is dead"))
     }
 }
 

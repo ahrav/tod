@@ -23,6 +23,15 @@ fn start(case: &Case) -> u8 {
     support::entry(support::line(), case.root(), host)
 }
 
+fn stderr(ran: &support::Ran) -> String {
+    String::from_utf8_lossy(&ran.stderr).into_owned()
+}
+
+fn user(case: &Case) -> u32 {
+    let found = std::fs::symlink_metadata(case.root()).expect("the case's directory");
+    std::os::unix::fs::MetadataExt::uid(&found)
+}
+
 fn claimed(stepped: &Stepped) -> bool {
     matches!(stepped, Stepped::Passed(pass) if pass.did == PassKind::Claimed)
 }
@@ -246,6 +255,22 @@ fn child() {
                 if point == at {
                     println!("\n@held {point}");
                     held();
+                }
+            });
+            (dir.clone(), stops)
+        }
+        "blocked 1" | "blocked 2" => {
+            let at: usize = role["blocked ".len()..]
+                .parse()
+                .expect("a clearing's count");
+            let cleared = std::sync::atomic::AtomicUsize::new(0);
+            let new = layout.health_new().to_path_buf();
+            let stops = support::stops(move |stop| {
+                let count = || cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if let Stop::Cleared = stop
+                    && count() == at
+                {
+                    std::fs::write(&new, "x").expect("a file at the temporary name");
                 }
             });
             (dir.clone(), stops)
@@ -895,6 +920,61 @@ mod sv_05_setup_acts_by_what_it_finds {
             (status.as_str(), reason.as_str()),
             ("unhealthy", Some("stores"))
         );
+        case.finish();
+    }
+
+    #[test]
+    fn eight_leftovers_are_named_with_their_count() {
+        let case = Case::new("serve-setup-eight-named");
+        leftovers(&case, 8);
+        let layout = case.layout();
+        let started = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(started.status.code(), Some(1), "{started:?}");
+        let tod = layout.tod().display();
+        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+        assert_eq!(stderr(&started), format!("tod serve: stores: {named}\n"));
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        let status = || {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(layout.data());
+            support::ran(command, "status")
+        };
+        let ran = status();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let line = format!("tod status: the stores did not open: {named}\n");
+        assert_eq!(stderr(&ran), line);
+        std::fs::remove_dir(layout.tod().join("setup-cut-7")).expect("a leftover is removed");
+        let ran = status();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        assert_eq!(stderr(&ran), "tod status: the stores did not open\n");
+        case.finish();
+    }
+
+    #[test]
+    fn a_refusal_of_the_set_up_reaches_standard_error_as_one_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let case = Case::new("serve-setup-named");
+        assert_eq!(start(&case), 0);
+        let main = case
+            .layout()
+            .data()
+            .join("records")
+            .join(tod_store_sqlite::FILE_NAME);
+        let mode = |bits| std::fs::set_permissions(&main, std::fs::Permissions::from_mode(bits));
+        mode(0o640).expect("a group bit on the record store's file");
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let (at, uid) = (main.display(), user(&case));
+        let line = format!("tod serve: stores: {at}: a file, mode 0640, user {uid}, 1 name\n");
+        assert_eq!(stderr(&ran), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        mode(0o600).expect("the record store's file at mode 0600");
+        assert_eq!(start(&case), 0);
         case.finish();
     }
 
@@ -2575,6 +2655,22 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn a_fault_of_the_record_store_ends_the_loop_with_one_line() {
+        let case = Case::new("serve-fault-named");
+        let output = support::spawn("child", "fault", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let records = case.layout().data().join("records");
+        let fault = "read failed: corrupt error, code 0";
+        let line = format!("tod serve: stores: {}: {fault}\n", records.display());
+        assert_eq!(stderr(&output), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        case.finish();
+    }
+
+    #[test]
     fn a_refused_blob_write_in_the_entry_ends_the_child_at_status_1() {
         let case = Case::new("serve-blob-fault-entry");
         let output = support::spawn("child", "blob fault", case.root(), &LINE);
@@ -2993,6 +3089,55 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         );
         assert_eq!(start(&case), 0, "the next start replaces the stale file");
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+    #[test]
+    fn a_failed_write_of_the_health_file_is_named_on_standard_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let refused = |case: &Case| {
+            let probe = case.root().join("probe");
+            std::fs::write(&probe, "x").expect("a file");
+            let create = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe);
+            std::fs::remove_file(&probe).expect("the probe is removed");
+            create.expect_err("the create is refused").to_string()
+        };
+        for (at, last) in [("blocked 1", None), ("blocked 2", Some("starting"))] {
+            let case = Case::new("serve-row-write-named");
+            let ran = support::spawn("child", at, case.root(), &LINE);
+            assert_eq!(ran.status.code(), Some(1), "{at}: {ran:?}");
+            let health = case.layout().health().display().to_string();
+            let line = format!("tod serve: root: {health}: {}\n", refused(&case));
+            assert_eq!(stderr(&ran), line, "{at}");
+            let stands = case.layout().health().exists();
+            let file = stands.then(|| support::health(&case.layout()));
+            let status = file.as_ref().and_then(|file| file["status"].as_str());
+            assert_eq!(status, last, "{at}");
+            case.finish();
+        }
+        let case = Case::new("serve-row-unhealthy-named");
+        assert_eq!(start(&case), 0);
+        let main = case
+            .layout()
+            .data()
+            .join("records")
+            .join(tod_store_sqlite::FILE_NAME);
+        let mode = |bits| std::fs::set_permissions(&main, std::fs::Permissions::from_mode(bits));
+        mode(0o640).expect("a group bit on the record store's file");
+        let ran = support::spawn("child", "blocked 2", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let (at, uid) = (main.display(), user(&case));
+        let line = format!("tod serve: stores: {at}: a file, mode 0640, user {uid}, 1 name\n");
+        assert_eq!(stderr(&ran), line);
+        let file = support::health(&case.layout());
+        assert_eq!(
+            file["status"].as_str(),
+            Some("starting"),
+            "the write of unhealthy failed"
+        );
+        mode(0o600).expect("the record store's file at mode 0600");
         case.finish();
     }
 }
@@ -3769,6 +3914,29 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         mode(0o600).expect("the compartment's file at mode 0600");
         assert_eq!(start(&case), 0);
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+
+    #[test]
+    fn a_compartment_file_with_a_group_bit_is_named_by_the_registration_s_read() {
+        let case = Case::new("serve-compartment-named");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let file = compartment_file(&case, &clock);
+        let mode = |bits| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits));
+        mode(0o640).expect("a group bit on the compartment's file");
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let blobs = case.layout().data().join("blobs");
+        let found =
+            "the blob of no bytes does not read back: refused: the compartment's file: ModeBits";
+        let line = format!("tod serve: stores: {}: {found}\n", blobs.display());
+        assert_eq!(stderr(&ran), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        mode(0o600).expect("the compartment's file at mode 0600");
         case.finish();
     }
 
@@ -5099,6 +5267,24 @@ mod sv_27_the_listeners_rows {
         case.finish();
     }
 
+    #[test]
+    fn a_taken_port_is_named_with_the_bind_s_error() {
+        let case = Case::new("serve-row-bind-named");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
+        let port = taken.local_addr().expect("the port").port().to_string();
+        let words = line_with("--port", &port);
+        let ran = support::spawn(CHILD, CHILD, case.root(), &words);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!("tod serve: listener: 127.0.0.1:{port}: Bind(AddrInUse)\n");
+        assert_eq!(stderr(&ran), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        drop(taken);
+        case.finish();
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn watched(
         case: &Case,
@@ -6419,7 +6605,14 @@ mod cq_17_a_root_has_one_owning_process {
             })
         });
         assert_eq!(beside.status.code(), Some(1), "{beside:?}");
-        assert!(beside.stderr.is_empty(), "{beside:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&beside.stderr),
+            format!(
+                "tod serve: stores: {}: another process holds the lease\n",
+                layout.data().display()
+            ),
+            "{beside:?}"
+        );
         let out = String::from_utf8_lossy(&beside.stdout);
         let written: Vec<&str> = out
             .lines()
@@ -6848,6 +7041,55 @@ mod the_state_directories_at_the_entry {
             set(&dir, 0o700);
             assert_eq!(start(&case), 0, "{at}: the control starts");
             assert_eq!(support::status(&case.layout()), support::healthy(), "{at}");
+            case.finish();
+        }
+    }
+
+    #[test]
+    fn a_refused_state_directory_is_named_on_standard_error() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        for row in [
+            "var 0750",
+            "var/tod 0705",
+            "var a link",
+            "no var",
+            "var 0055",
+        ] {
+            let case = Case::new("serve-state-dirs-named");
+            let (var, uid) = (case.root().join("var"), user(&case));
+            let (dir, found) = match row {
+                "var a link" => {
+                    let elsewhere = case.root().join("elsewhere");
+                    support::private_dirs(&elsewhere);
+                    std::os::unix::fs::symlink(&elsewhere, &var).expect("a link at var");
+                    let refused = std::io::Error::from(std::io::ErrorKind::NotADirectory);
+                    (var.clone(), format!("a link: {refused}"))
+                }
+                "no var" => {
+                    set(case.root(), 0o500);
+                    let absent = std::fs::symlink_metadata(&var).expect_err("no var");
+                    let refused = std::fs::create_dir(&var).expect_err("the root takes no var");
+                    (var.clone(), format!("{absent}: {refused}"))
+                }
+                _ => {
+                    let (at, opened) = row.split_once(' ').expect("a row");
+                    let opened = u32::from_str_radix(opened, 8).expect("a mode");
+                    let dir = case.root().join(at);
+                    support::private_dirs(&dir);
+                    set(&dir, opened);
+                    let state = format!("a directory, mode {opened:04o}, user {uid}");
+                    (dir, format!("{state}: {denied}"))
+                }
+            };
+            let ran = support::spawn("child", CHILD, case.root(), &LINE);
+            assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
+            let line = format!("tod serve: root: {}: {found}\n", dir.display());
+            assert_eq!(stderr(&ran), line, "{row}");
+            assert!(!case.layout().health().exists(), "{row}: no health file");
+            set(case.root(), 0o700);
+            if dir.is_dir() {
+                set(&dir, 0o700);
+            }
             case.finish();
         }
     }

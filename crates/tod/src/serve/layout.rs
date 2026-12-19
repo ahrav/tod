@@ -60,10 +60,19 @@ impl Layout {
     }
 
     pub fn make(&self) -> io::Result<()> {
-        let var = self.tod.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let uid = stores::run_user()?;
-        stores::make_owned_dir(var, uid)?;
-        stores::make_owned_dir(&self.tod, uid)
+        self.made().map_err(|(_, error)| error)
+    }
+
+    /// `made` pairs a missing-parent error with `self.tod()`, a `run_user` error with `var`, and a
+    /// `make_owned_dir` error with its target path.
+    pub fn made(&self) -> Result<(), (&Path, io::Error)> {
+        let var = self
+            .tod
+            .parent()
+            .ok_or((self.tod(), io::ErrorKind::InvalidInput.into()))?;
+        let uid = stores::run_user().map_err(|error| (var, error))?;
+        stores::make_owned_dir(var, uid).map_err(|error| (var, error))?;
+        stores::make_owned_dir(&self.tod, uid).map_err(|error| (self.tod(), error))
     }
 
     pub fn make_client(&self) -> io::Result<()> {
@@ -79,5 +88,13 @@ impl Layout {
             count += usize::from(!kept.iter().any(|kept| name == *kept));
         }
         Ok(count)
+    }
+
+    /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
+    /// `LEFTOVERS`.
+    pub fn crowded(&self) -> io::Result<Option<String>> {
+        let count = self.leftovers()?;
+        let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
+        Ok((count >= LEFTOVERS).then(text))
     }
 }

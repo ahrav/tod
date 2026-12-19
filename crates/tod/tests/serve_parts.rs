@@ -201,6 +201,30 @@ fn set_up_from(
     )
 }
 
+fn named(case: &Case, fns: HostFns) -> Option<String> {
+    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+    let entropy = InMemoryEntropy::new(SEED);
+    let ids = (
+        &clock as &dyn tod_core::ports::clock::Clock,
+        &entropy as &dyn Entropy,
+    );
+    let publish = BTreeSet::new();
+    let layout = case.layout();
+    let named = setup::set_up_named(
+        &layout,
+        &store_clock(START),
+        &publish,
+        ids,
+        &no_stops(),
+        fns,
+    );
+    named.err().map(|refusal| refusal.to_string())
+}
+
+fn user(case: &Case) -> u32 {
+    fs::symlink_metadata(case.dir()).expect("metadata").uid()
+}
+
 fn listing(dir: &Path) -> Vec<(String, u64)> {
     let mut names: Vec<(String, u64)> = fs::read_dir(dir)
         .expect("a listing")
@@ -1170,6 +1194,62 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     type Main = (&'static str, &'static str, Reason);
     const RECORDS_MAIN: Main = ("records", tod_store_sqlite::FILE_NAME, Reason::Stores);
+
+    #[test]
+    fn each_refused_part_is_named_with_what_stands_there() {
+        let case = Case::new("setup-parts-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (data, uid) = (case.data(), user(&case));
+        let (records, spool) = (data.join("records"), data.join("spool"));
+        let parts = [
+            ("stores", data.clone(), true),
+            ("stores", records.clone(), true),
+            ("stores", records.join(tod_store_sqlite::FILE_NAME), false),
+            ("stores", data.join("blobs"), true),
+            ("spool", spool.clone(), true),
+            ("spool", spool.join(tod_intake_spool::FILE_NAME), false),
+            ("sink", data.join("sink.jsonl"), false),
+        ];
+        for (word, part, dir) in &parts {
+            let at = part.display();
+            let (opened, kept, kind, names) = match dir {
+                true => (0o750, 0o700, "a directory", ""),
+                false => (0o640, 0o600, "a file", ", 1 name"),
+            };
+            fs::set_permissions(part, Permissions::from_mode(opened)).expect("a mode");
+            let line = format!("{word}: {at}: {kind}, mode {opened:04o}, user {uid}{names}");
+            assert_eq!(named(&case, fns()), Some(line), "a group bit");
+            fs::set_permissions(part, Permissions::from_mode(kept)).expect("a mode");
+            if !dir {
+                let second = case.dir().join("second");
+                fs::hard_link(part, &second).expect("a second name outside var/tod");
+                let line = format!("{word}: {at}: a file, mode 0600, user {uid}, 2 names");
+                assert_eq!(named(&case, fns()), Some(line), "a second name");
+                fs::remove_file(&second).expect("the second name is removed");
+            }
+        }
+        let away = case.dir().join("data-away");
+        fs::rename(&data, &away).expect("data moves away");
+        symlink(&away, &data).expect("a link at data");
+        let line = format!("stores: {}: a link", data.display());
+        assert_eq!(named(&case, fns()), Some(line), "a link at data");
+        fs::remove_file(&data).expect("the link is removed");
+        fs::rename(&away, &data).expect("data moves back");
+        let main = &parts[5].1;
+        fs::set_permissions(main, Permissions::from_mode(0o400)).expect("a mode");
+        let line = format!(
+            "spool: {}: a file, mode 0400, user {uid}, 1 name",
+            main.display()
+        );
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "the spool's main file at 0400"
+        );
+        fs::set_permissions(main, Permissions::from_mode(0o600)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
     const SPOOL_MAIN: Main = ("spool", tod_intake_spool::FILE_NAME, Reason::Spool);
 
     fn refusal(case: &Case, leg: &str) -> Option<Reason> {
@@ -3073,6 +3153,26 @@ mod the_mask_at_the_set_up {
             case.finish(&[], &[]);
         }
     }
+
+    #[test]
+    fn a_refused_mask_is_named_with_its_value() {
+        for (mask, found) in [
+            (Some(0o277), "0277"),
+            (Some(0o100), "0100"),
+            (None, "unreadable"),
+        ] {
+            let case = Case::new("setup-mask-named");
+            MASK.set(mask);
+            let fns = HostFns {
+                umask: answered,
+                ..fns()
+            };
+            let line = format!("stores: the process's mask: {found}");
+            assert_eq!(named(&case, fns), Some(line), "{mask:?}");
+            assert_eq!(listing(case.dir()), Vec::new(), "{mask:?}: no var");
+            case.finish(&[], &[]);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3267,6 +3367,36 @@ mod the_file_system_at_the_set_up {
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
     }
+
+    #[test]
+    fn a_refused_file_system_is_named_with_its_directory_and_type() {
+        let case = Case::new("setup-fs-named");
+        let fns = HostFns {
+            file_system: asked,
+            ..fns()
+        };
+        let tod = case.tod();
+        ANSWER.set(Some((tod.clone(), Some("tmpfs"))));
+        let line = format!("stores: {}: file system tmpfs", tod.display());
+        assert_eq!(
+            named(&case, fns),
+            Some(line),
+            "var/tod on a root with no data"
+        );
+        ANSWER.set(None);
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let words = ["stores", "stores", "stores", "spool"];
+        for (dir, word) in dirs(&case).iter().zip(words) {
+            for (answer, found) in [(Some("ext4"), "ext4"), (None, "unreadable")] {
+                ANSWER.set(Some((dir.clone(), answer)));
+                let line = format!("{word}: {}: file system {found}", dir.display());
+                assert_eq!(named(&case, fns), Some(line), "{}", dir.display());
+            }
+        }
+        ANSWER.set(None);
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
 }
 
 mod the_compartment_files_at_the_reopen {
@@ -3363,6 +3493,35 @@ mod the_compartment_files_at_the_reopen {
             "both names stay"
         );
         fs::remove_file(&private).expect("the private name is removed");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_refused_compartment_file_is_named() {
+        let case = Case::new("setup-compartments-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let registered = file_of(&case, case.scope());
+        let away = case.dir().join("away.db");
+        fs::rename(&registered, &away).expect("the file moves");
+        symlink(&away, &registered).expect("a link at the compartment's name");
+        let line = format!("stores: {}: a link", registered.display());
+        assert_eq!(named(&case, fns()), Some(line), "a link");
+        fs::remove_file(&registered).expect("the link is removed");
+        fs::rename(&away, &registered).expect("the file moves back");
+        let scope = ScopeId::mint(Timestamp::from_millis(IDS), 9).expect("an id");
+        let second = file_of(&case, scope);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&second)
+            .expect("a directory at a second compartment's name");
+        let uid = user(&case);
+        let line = format!(
+            "stores: {}: a directory, mode 0700, user {uid}",
+            second.display()
+        );
+        assert_eq!(named(&case, fns()), Some(line), "a directory");
+        fs::remove_dir(&second).expect("the directory is removed");
+        drop(set_up(&case, &no_stops()).expect("the untouched root opens"));
         case.finish(&[], &[]);
     }
 }
