@@ -115,7 +115,8 @@
 //! each changed call: the process id, the file's name, the offset, the requested count, the call's number
 //! and the answer. A fifth word `trace` in `arm` adds a line for each counted call that passes.
 //! With `SUFFIX` set to `NAME@OFFSET`, the count covers the calls at byte `OFFSET` through descriptors whose
-//! path ends with `NAME`.
+//! path ends with `NAME`. A `read` through a seekable descriptor counts as a `pread` at the descriptor's
+//! position.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -724,10 +725,9 @@ static READS_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 /// returned -1 leaves the fault's error number in `errno`.
 fn changed_read(
     fd: c_int,
-    buffer: *mut c_void,
     count: size_t,
     at: off_t,
-    call: ReadAt,
+    read: &dyn Fn(size_t) -> ssize_t,
 ) -> Option<ssize_t> {
     let dir = READS_DIR
         .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
@@ -735,7 +735,7 @@ fn changed_read(
     if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
         return None;
     }
-    let answer = selected_read(dir, fd, buffer, count, at, call);
+    let answer = selected_read(dir, fd, count, at, read);
     let _ = BUSY.try_with(|busy| busy.set(false));
     let (done, errno) = answer?;
     if done < 0 {
@@ -747,10 +747,9 @@ fn changed_read(
 fn selected_read(
     dir: &Path,
     fd: c_int,
-    buffer: *mut c_void,
     count: size_t,
     at: off_t,
-    call: ReadAt,
+    read: &dyn Fn(size_t) -> ssize_t,
 ) -> Option<(ssize_t, c_int)> {
     let mut state = READS.lock().unwrap_or_else(PoisonError::into_inner);
     let own = std::process::id();
@@ -814,8 +813,7 @@ fn selected_read(
             Some((0, 0))
         }
         "short" | "cut" => {
-            // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
-            let got = unsafe { call(fd, buffer, count / 2, at) };
+            let got = read(count / 2);
             let errno = unsafe { *libc::__errno_location() };
             if kind == "cut" && got >= 0 {
                 let read = off_t::try_from(got).unwrap_or(0);
@@ -862,7 +860,9 @@ pub unsafe extern "C" fn pread(
         gate(fd, "byte");
     }
     let call = real!("pread", ReadAt);
-    if let Some(done) = changed_read(fd, buffer, count, at, call) {
+    // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
+    let part = |part: size_t| unsafe { call(fd, buffer, part, at) };
+    if let Some(done) = changed_read(fd, count, at, &part) {
         return done;
     }
     if let Some(done) = direct_read(fd, buffer, count, at) {
@@ -883,13 +883,36 @@ pub unsafe extern "C" fn pread64(
         gate(fd, "byte");
     }
     let call = real!("pread64", ReadAt);
-    if let Some(done) = changed_read(fd, buffer, count, at, call) {
+    // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
+    let part = |part: size_t| unsafe { call(fd, buffer, part, at) };
+    if let Some(done) = changed_read(fd, count, at, &part) {
         return done;
     }
     if let Some(done) = direct_read(fd, buffer, count, at) {
         return done;
     }
     unsafe { call(fd, buffer, count, at) }
+}
+
+type ReadFn = unsafe extern "C" fn(c_int, *mut c_void, size_t) -> ssize_t;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: size_t) -> ssize_t {
+    let call = real!("read", ReadFn);
+    if READS_DIR
+        .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
+        .is_some()
+    {
+        let at = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+        // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
+        let part = |part: size_t| unsafe { call(fd, buffer, part) };
+        if at >= 0
+            && let Some(done) = changed_read(fd, count, at, &part)
+        {
+            return done;
+        }
+    }
+    unsafe { call(fd, buffer, count) }
 }
 
 /// Answers a `pread` through a descriptor that `opened` recorded as direct: the file's dirty pages go into
