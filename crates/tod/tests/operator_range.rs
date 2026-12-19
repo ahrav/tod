@@ -2851,6 +2851,33 @@ fn drain_read(side: &Side, label: &str) {
     );
 }
 
+fn carried(root: &Path) -> u64 {
+    use tod_core::ports::intake::Intake;
+    let old = tod_intake_spool::IntakeSpool::open(&root.join("spool-old"));
+    let old = old.expect("the old spool opens where it was kept");
+    let new = tod_intake_spool::IntakeSpool::open(&data(root).join("spool"));
+    let new = new.expect("the new spool opens");
+    let source = support::source();
+    let mut after = old
+        .acked(&source)
+        .expect("the old spool's acknowledged position");
+    let mut count = 0;
+    loop {
+        let batch = old
+            .read(&source, after, 256)
+            .expect("a read of the old spool");
+        if batch.arrivals().is_empty() {
+            return count;
+        }
+        for arrival in batch.arrivals() {
+            new.append(&source, arrival)
+                .expect("an append to the new spool");
+            count += 1;
+        }
+        after = batch.position();
+    }
+}
+
 fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
     let quiet = std::env::var_os("TOD_EARLY_QUIET").is_some();
     let (case, side_case) = (Case::new("early-root"), Case::new("early-side"));
@@ -2887,6 +2914,12 @@ fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
     let (_, unread, _) = spool_told(root, "early: at the stop");
     binary_at(&data(root), "early: the binary on the stopped root");
     replaced(root, "early");
+    if std::env::var_os("TOD_EARLY_CARRY").is_some() {
+        println!(
+            "early: {} deliveries read from the old spool and appended to the new one",
+            carried(root)
+        );
+    }
     let process = start(root, &side);
     let codes = posted(&side, &held);
     let rested = rests(&side, Duration::from_secs(120));
