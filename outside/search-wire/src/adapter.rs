@@ -18,6 +18,7 @@ pub struct WireSearch {
     provider: Arc<Provider>,
     floor: AtomicU64,
     flaw: Option<Flaw>,
+    strict: bool,
     puts: AtomicU64,
     cache: Mutex<Cache>,
 }
@@ -75,11 +76,21 @@ impl WireSearch {
         Self::with(provider, Some(flaw))
     }
 
+    /// A strict adapter answers a query only from a view that holds the provider's last write.
+    #[must_use]
+    pub fn strict(provider: Arc<Provider>) -> Self {
+        Self {
+            strict: true,
+            ..Self::with(provider, None)
+        }
+    }
+
     fn with(provider: Arc<Provider>, flaw: Option<Flaw>) -> Self {
         Self {
             provider,
             floor: AtomicU64::new(0),
             flaw,
+            strict: false,
             puts: AtomicU64::new(0),
             cache: Mutex::default(),
         }
@@ -185,7 +196,8 @@ impl WireSearch {
                 status => return Err(Failed::Status(status)),
             }
             let moved = *view.get_or_insert(reply.seen) != reply.seen;
-            let behind = reply.seen < self.floor.load(Ordering::SeqCst);
+            let floor = self.floor.load(Ordering::SeqCst);
+            let behind = reply.seen < floor || (self.strict && reply.seen < reply.seq);
             if (behind || moved) && !self.is(Flaw::StaleAsFresh) {
                 let detail = format!("the answer's view holds write {}", reply.seen);
                 return Err(Failed::Stale(detail));
