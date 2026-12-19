@@ -7067,6 +7067,215 @@ mod cq_17_a_root_has_one_owning_process {
     }
 }
 
+mod the_status_judges_a_root_as_a_start_does {
+    use super::*;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::process::{Command, Stdio};
+    use support::Ran;
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+    use tod_core::records::{CompartmentId, Key, Position, SourceCursor, SourceId};
+
+    const FAILED: &str = "tod status: the stores did not open: ";
+
+    fn status(case: &Case) -> Ran {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+        let data = case.layout().data().to_path_buf();
+        command.arg("status").arg(data).stdin(Stdio::null());
+        support::ran(command, "status")
+    }
+
+    fn refused(case: &Case, reason: &str) -> String {
+        let word = status(case);
+        assert_eq!(word.status.code(), Some(1), "{word:?}");
+        assert!(word.stdout.is_empty(), "{word:?}");
+        let err = stderr(&word);
+        let text = err
+            .strip_prefix(FAILED)
+            .and_then(|text| text.strip_suffix('\n'));
+        let text = text.unwrap_or_else(|| panic!("the word's line: {err:?}"));
+        assert!(!text.contains('\n'), "one line: {err:?}");
+        assert_eq!(start(case), 1, "{text}");
+        let unhealthy = support::unhealthy(reason);
+        assert_eq!(support::status(&case.layout()), unhealthy, "{text}");
+        let child = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(stderr(&child), format!("tod serve: {text}\n"), "{child:?}");
+        text.to_owned()
+    }
+
+    fn compartment(case: &Case) -> std::path::PathBuf {
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let compartment = CompartmentId::of(support::registered(&records));
+        let bytes = compartment.scope().to_bytes();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        case.layout().data().join("blobs").join(format!("{hex}.db"))
+    }
+
+    fn mode(path: &Path, bits: u32) {
+        fs::set_permissions(path, Permissions::from_mode(bits)).expect("a mode");
+    }
+
+    #[test]
+    fn tod_status_refuses_each_state_of_a_part_that_the_next_start_refuses() {
+        let case = Case::new("status-judged-parts");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        let (sink, file) = (data.join("sink.jsonl"), compartment(&case));
+        let described = |names: &str| {
+            let found = fs::symlink_metadata(&main).expect("the spool's file");
+            let (bits, uid) = (found.mode() & 0o7777, found.uid());
+            let main = main.display();
+            format!("spool: {main}: a file, mode {bits:04o}, user {uid}, {names}")
+        };
+        let second = data.join("spool").join("second");
+        fs::hard_link(&main, &second).expect("a second name of the spool's file");
+        assert_eq!(refused(&case, "spool"), described("2 names"));
+        fs::remove_file(&second).expect("the second name goes");
+        mode(&main, 0o400);
+        assert_eq!(refused(&case, "spool"), described("1 name"));
+        mode(&main, 0o600);
+        mode(&sink, 0o400);
+        refused(&case, "sink");
+        mode(&sink, 0o600);
+        mode(&file, 0o400);
+        refused(&case, "stores");
+        mode(&file, 0o600);
+        let word = status(&case);
+        assert_eq!(word.status.code(), Some(0), "{word:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn tod_status_refuses_a_root_whose_registration_a_start_refuses() {
+        let case = Case::new("status-judged-registration");
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let scope = support::registered(&records);
+        let name = SourceId::new("second").expect("a source's name");
+        let at = records.now().expect("the store's time");
+        let cursor = SourceCursor::new(name, 60_000, scope, CompartmentId::of(scope), at);
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Absent);
+        records.commit(put).expect("a second source cursor");
+        drop(records);
+        let word = status(&case);
+        let records = case.layout().data().join("records");
+        let found = "the store holds another count of source cursors than one";
+        let line = format!("{FAILED}stores: {}: {found}\n", records.display());
+        assert_eq!((word.status.code(), stderr(&word)), (Some(1), line));
+        assert!(word.stdout.is_empty(), "{word:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn tod_status_over_a_newer_record_store_prints_both_numbers_in_the_refusals_form() {
+        let case = Case::new("status-judged-newer");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let file = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let set = |level: i64| {
+            let connection = rusqlite::Connection::open(&file).expect("the store file");
+            let statement = "UPDATE meta SET form_level = ?1";
+            connection
+                .execute(statement, [level])
+                .expect("the planted level");
+        };
+        set(3);
+        let clause = "the record store's form level 3 is newer than this binary's form level 2";
+        let text = format!("stores: {}: {clause}", data.display());
+        let word = status(&case);
+        assert_eq!(
+            (word.status.code(), stderr(&word)),
+            (Some(1), format!("{FAILED}{text}\n"))
+        );
+        assert!(word.stdout.is_empty(), "{word:?}");
+        let child = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(stderr(&child), format!("tod serve: {text}\n"), "{child:?}");
+        set(2);
+        case.finish();
+    }
+
+    fn lines(case: &Case) -> (String, String) {
+        let word = status(case);
+        assert_eq!(word.status.code(), Some(0), "{word:?}");
+        let out = String::from_utf8_lossy(&word.stdout).into_owned();
+        let lines: Vec<&str> = out.lines().collect();
+        let at = |head: &str| {
+            let found: Vec<usize> = (0..lines.len())
+                .filter(|at| lines[*at].starts_with(head))
+                .collect();
+            let [at] = found[..] else {
+                panic!("one line opens with {head:?}: {out}")
+            };
+            at
+        };
+        let (spool, store, service) = (at("spool "), at("store "), at("service "));
+        assert_eq!((spool + 1, store + 1), (store, service), "{out}");
+        (lines[spool].to_owned(), lines[store].to_owned())
+    }
+
+    fn at_the_ceiling(case: &Case, ceiling: i64) {
+        let connection = support::spool_file(&case.layout());
+        connection
+            .execute("DELETE FROM delivery", [])
+            .expect("the deliveries go");
+        let name = support::source();
+        let statement = "UPDATE source SET last = ?2, acked = ?2 WHERE name = ?1";
+        let set = connection.execute(
+            statement,
+            rusqlite::params![name.as_str().as_bytes(), ceiling],
+        );
+        assert_eq!(
+            set.expect("the source's row"),
+            1,
+            "the source's row at its ceiling"
+        );
+        drop(connection);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let row = records
+            .get(&Key::SourceCursor(name))
+            .expect("a read")
+            .expect("the cursor");
+        let version = row.version();
+        let Record::SourceCursor(mut cursor) = row.into_record() else {
+            panic!("the cursor of intake");
+        };
+        let position = u64::try_from(ceiling).ok().and_then(Position::new);
+        cursor.position = position.expect("a position");
+        let put = Transaction::new().put(Record::SourceCursor(cursor), Expect::Version(version));
+        records
+            .commit(put)
+            .expect("the stored cursor at the ceiling");
+    }
+
+    #[test]
+    fn tod_status_counts_what_the_spool_holds_unread_and_tells_a_root_at_its_end_from_a_drained_one()
+     {
+        let case = Case::new("status-judged-spool");
+        assert_eq!(start(&case), 0);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        let line = |left: u64, unread: u64, range: &str| {
+            format!(
+                "spool source=intake layout=1 left={left} unread={unread} range={range} \
+                 append_failure_kind=- append_failure_age_ms=-"
+            )
+        };
+        let store = "store form_level=2 layout=2".to_owned();
+        assert_eq!(lines(&case), (line(1_048_573, 3, "open"), store.clone()));
+        assert_eq!(start(&case), 0);
+        let drained = (line(1_048_573, 0, "open"), store.clone());
+        assert_eq!(lines(&case), drained, "a drained root");
+        let base = i64::try_from(START << 20).expect("the spool's base");
+        at_the_ceiling(&case, base + (1 << 20));
+        assert_eq!(
+            lines(&case),
+            (line(0, 0, "ended"), store),
+            "a root at its end"
+        );
+        case.finish();
+    }
+}
+
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
     use super::*;
     use std::collections::BTreeSet;

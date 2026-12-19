@@ -2635,6 +2635,86 @@ mod figures_of_a_pass {
         case.finish();
     }
 
+    fn spool_line(served: &Served) -> String {
+        let ran = support::document(&served.exchange(&operator("status", None)));
+        let out = ran["out"].as_array().expect("the lines");
+        let spool = out.iter().filter_map(serde_json::Value::as_str);
+        let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
+        let [line] = found[..] else {
+            panic!("one spool line: {ran}")
+        };
+        line.to_owned()
+    }
+
+    fn posted(served: &Served) -> [serde_json::Value; 3] {
+        served.board.post(&served.stepper, &served.health);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        let source = intake(&document);
+        ["append_failure_kind", "append_failure_age_ms", "state"].map(|name| source[name].clone())
+    }
+
+    #[test]
+    fn a_busy_spool_names_the_failure_with_its_kind_and_its_age_in_the_document_and_the_status_line()
+     {
+        let case = Case::new("figures-append-busy");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let lock = support::spool_file(&served.layout);
+        lock.execute_batch("BEGIN IMMEDIATE")
+            .expect("the spool's write lock");
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        let failing = |age: u64| -> [serde_json::Value; 3] {
+            ["unavailable".into(), age.into(), "unreadable".into()]
+        };
+        assert_eq!(posted(&served), failing(0));
+        clock.advance(7_000);
+        assert_eq!(posted(&served), failing(7_000));
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=7000";
+        assert_eq!(spool_line(&served), line);
+        lock.execute_batch("ROLLBACK")
+            .expect("the lock is released");
+        drop(lock);
+        assert_eq!(served.exchange(&request), ACCEPTED);
+        let null = serde_json::Value::Null;
+        assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_refused_append_names_the_kind_refused() {
+        let case = Case::new("figures-append-refused");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let base = i64::try_from(START << 20).unwrap();
+        source_row(&served.layout, base + (1 << 20));
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        let refused: [serde_json::Value; 3] = ["refused".into(), 0.into(), "unreadable".into()];
+        assert_eq!(posted(&served), refused);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=0";
+        assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_counts_the_unread_deliveries_of_a_live_source() {
+        let case = Case::new("figures-unread");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        for id in ["one", "two"] {
+            let request = post("/v1/intake", &event("mail", id, "body"));
+            assert_eq!(served.exchange(&request), ACCEPTED, "{id}");
+        }
+        let line = "spool source=intake layout=1 left=1048574 unread=2 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
     #[test]
     fn health_distinguishes_an_append_failure_on_a_live_spool_from_quiet() {
         let case = Case::new("figures-append-failed");

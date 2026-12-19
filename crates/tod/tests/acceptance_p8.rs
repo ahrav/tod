@@ -2092,6 +2092,65 @@ mod acceptance {
         }
 
         #[test]
+        fn a_word_over_a_store_at_a_newer_form_level_prints_both_numbers() {
+            let mut case = Case::new("newer-level");
+            let (root, stores) = case.stores("newer");
+            drop(stores);
+            let file = root.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
+            let set = |statement: &str| {
+                let connection = rusqlite::Connection::open(&file).expect("the store file");
+                connection
+                    .execute_batch(statement)
+                    .expect("the planted number");
+            };
+            let task = "0123456789abcdef0123456789abcdef";
+            let rows = [
+                (
+                    "UPDATE meta SET form_level = 3",
+                    "form level",
+                    "UPDATE meta SET form_level = 2",
+                ),
+                (
+                    "PRAGMA user_version = 3",
+                    "layout",
+                    "PRAGMA user_version = 2",
+                ),
+            ];
+            for (plant, number, undo) in rows {
+                set(plant);
+                let clause =
+                    format!("the record store's {number} 3 is newer than this binary's {number} 2");
+                for (word, id) in [
+                    ("status", None),
+                    ("pause", None),
+                    ("resume", None),
+                    ("cancel", Some(task)),
+                ] {
+                    let line = format!("tod {word}: the stores did not open: {clause}\n");
+                    assert_eq!(
+                        Case::run(&root, word, id),
+                        (1, String::new(), line),
+                        "{word}"
+                    );
+                }
+                set(undo);
+            }
+            assert_eq!(Case::run(&root, "status", None).0, 0, "the undone store");
+            case.remove(&[]);
+        }
+
+        #[test]
+        fn tod_version_prints_the_build_and_the_levels() {
+            let line = "version build=0.1.0 form_level=2 records_layout=2 spool_layout=1\n";
+            assert_eq!(
+                tod(words(&["version"])),
+                (0, line.to_owned(), String::new())
+            );
+            let usage = "usage: tod version\n".to_owned();
+            assert_eq!(tod(words(&["version", "x"])), (2, String::new(), usage));
+        }
+
+        #[test]
         fn usage_errors_print_nothing() {
             let mut stream = Stream::new("usage_errors_print_nothing");
             let id = TaskId::mint(
