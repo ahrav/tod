@@ -56,6 +56,24 @@ mod conformance {
             );
             conformance(&clock);
         }
+
+        #[test]
+        fn ticking() {
+            let clock = InMemoryClock::ticking(Timestamp::from_millis(1_000));
+            assert_eq!(
+                [clock.now(), clock.now(), clock.now()],
+                [1_000, 1_001, 1_002].map(Timestamp::from_millis),
+                "a ticking clock reads its start, then one millisecond more at each reading"
+            );
+            conformance(&clock);
+            clock.set(Timestamp::from_millis(u64::MAX - 1));
+            assert_eq!(
+                [clock.now(), clock.now(), clock.now()],
+                [u64::MAX - 1, u64::MAX, u64::MAX].map(Timestamp::from_millis),
+                "a ticking clock saturates at the largest time"
+            );
+            conformance(&clock);
+        }
     }
 
     mod compute {
