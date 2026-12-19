@@ -1825,6 +1825,10 @@ const ENTRY_ROUNDS: &str = "TOD_TAKEN_ROUNDS";
 const ENTRY_FNS: &str = "TOD_TAKEN_ENTRY_FNS";
 const ENTRY_SECONDS: &str = "TOD_TAKEN_ENTRY_SECONDS";
 const ENTRY_LOG: &str = "TOD_TAKEN_ENTRY_LOG";
+const ENTRY_WIRED: &str = "TOD_TAKEN_ENTRY_WIRED";
+/// `Launch::command` runs the child under `chrt -b 0 taskset -c` with the processor number that follows this
+/// prefix.
+const ONE_CPU: &str = "--one-cpu=";
 
 /// A unit passes its standard output to its first process alone, so a restarted process reaches the parent
 /// through the file that `ENTRY_LOG` names.
@@ -1899,9 +1903,14 @@ impl Launch {
             Self::Process(words) => {
                 let sized = words.iter().any(|word| word.starts_with("--fsize"));
                 let trap = if sized { "trap '' XFSZ && " } else { "" };
+                let pinned = words.iter().find_map(|word| word.strip_prefix(ONE_CPU));
+                let pin =
+                    pinned.map_or_else(String::new, |cpu| format!("chrt -b 0 taskset -c {cpu} "));
+                let limits = words.iter().filter(|word| !word.starts_with(ONE_CPU));
+                let limits: Vec<&str> = limits.map(String::as_str).collect();
                 let limit = format!(
-                    "{trap}exec prlimit {} --core=0 \"$0\" \"$@\"",
-                    words.join(" ")
+                    "{trap}exec {pin}prlimit {} --core=0 \"$0\" \"$@\"",
+                    limits.join(" ")
                 );
                 let mut command = Process::new("sh");
                 command.args(["-c", &limit]);
@@ -2021,7 +2030,14 @@ fn entry_child(spec: &str) {
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: support::guarded_read(),
     };
-    let status = caught(|| Ok(unwired_entry(support::line(), &root, host)));
+    let wired = std::env::var_os(ENTRY_WIRED).is_some();
+    let status = caught(|| {
+        Ok(if wired {
+            support::entry(support::line(), &root, host)
+        } else {
+            unwired_entry(support::line(), &root, host)
+        })
+    });
     let ended = match &status {
         Ok(status) => format!("status {status}"),
         Err(panic) => format!("status none: {panic}"),
@@ -2052,12 +2068,20 @@ const LOUD: [&str; 5] = [
 ];
 
 fn entry_under(case: &Case, launch: &Launch, at: u64) -> (String, String) {
+    entry_with(case, launch, at, false)
+}
+
+/// When `wired` is true, the child calls `support::entry`; otherwise it calls `unwired_entry`.
+fn entry_with(case: &Case, launch: &Launch, at: u64, wired: bool) -> (String, String) {
     let exe = std::env::current_exe().expect("the test binary's path");
     let mut envs = vec![
         (ENTRY_CLOCK, at.to_string()),
         (UNIT_ROOT, case.root().display().to_string()),
     ];
-    for name in [ENTRY_ROUNDS, ENTRY_FNS, ENTRY_SECONDS] {
+    if wired {
+        envs.push((ENTRY_WIRED, "1".to_owned()));
+    }
+    for name in [ENTRY_ROUNDS, ENTRY_FNS, ENTRY_SECONDS, ENTRY_WIRED] {
         if let Ok(value) = std::env::var(name) {
             envs.push((name, value));
         }
@@ -2178,38 +2202,85 @@ fn health_word(layout: &Layout) -> String {
 }
 
 struct Walked {
-    limit: usize,
     ended: String,
     told: String,
     health: String,
 }
 
-fn one(case: &Case, clock: &StoreClock, limit: usize) -> Walked {
+/// `one` starts the wired service under descriptor limit `limit`. `Some(cpu)` pins the service to processor
+/// `cpu`.
+fn one(case: &Case, clock: &StoreClock, limit: usize, cpu: Option<usize>) -> Walked {
     clock.advance(TERM);
-    let launch = Launch::of("nofile", limit, &[]);
-    let (ended, told) = entry_under(case, &launch, clock.now());
+    let pin: Vec<String> = cpu.iter().map(|cpu| format!("{ONE_CPU}{cpu}")).collect();
+    let launch = Launch::of("nofile", limit, &pin);
+    let (ended, told) = entry_with(case, &launch, clock.now(), true);
     clock.advance(rounds() as u64 * TERM);
     let health = health_word(&case.layout());
-    eprintln!("taken: descriptors: {limit} {ended}; {told}; health {health}");
+    let held = if cpu.is_some() { "one" } else { "any" };
+    eprintln!("taken: descriptors: {limit} {held} {ended}; {told}; health {health}");
     Walked {
-        limit,
         ended,
         told,
         health,
     }
 }
 
-const WALK: (usize, usize) = (12, 64);
+fn first_cpu() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let list = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"));
+    let first = list.and_then(|list| list.trim().split([',', '-']).next()?.parse().ok());
+    first.expect("the first processor of this process's affinity list")
+}
+
 const SIZED: &str = "--fsize=115001";
 const STARTING: &str = "starting/-";
+const SETTLED: &str = "healthy/-";
 const SERVED: &str = "exit Some(0)";
 const FAILED: &str = "exit Some(1)";
+/// Each row pairs an inclusive descriptor-limit range with the expected first word of the health line after
+/// startup fails.
+const NAMED: [(usize, usize, &str); 3] = [
+    (12, 19, "unhealthy/spool"),
+    (20, 21, "unhealthy/stores"),
+    (22, 25, "unhealthy/listener"),
+];
+/// At descriptor limits in `RACED`, repeated starts can produce different `Course` values at the same limit.
+const RACED: (usize, usize) = (26, 32);
+/// A start under `SURE` serves.
+const SURE: usize = 33;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Course {
+    /// The child exits with status 1 after zero steps; the health file retains its `starting` line.
+    Unwritten,
+    /// The child exits with status 1 after one step; the health file retains its `healthy` line.
+    Settled,
+    Served,
+}
+
+fn course(limit: usize, row: &Walked) -> Course {
+    let read = (row.ended.as_str(), row.health.as_str());
+    let steps = |count: usize| {
+        let steps = format!("entry: status 1; steps {count},");
+        assert!(row.told.contains(&steps), "{limit}: {}", row.told);
+    };
+    match read {
+        (SERVED, SETTLED) => Course::Served,
+        (FAILED, STARTING) => {
+            steps(0);
+            Course::Unwritten
+        }
+        _ => {
+            assert_eq!(read, (FAILED, SETTLED), "{limit}: {}", row.told);
+            steps(1);
+            Course::Settled
+        }
+    }
+}
 
 #[test]
-#[ignore = "on the tip that holds the four endpoints the walk reads another course: under limits 12 to 25 \
-            a start ends at status 1 with an unhealthy line (spool, stores, listener), under 26 to 30 it \
-            ends at status 1 behind its settled line with one step, and from 31 it serves; the case \
-            expects a start that leaves its starting line"]
 fn a_descriptor_limit_under_the_listeners_waits_ends_a_start_with_no_unhealthy_line_and_heals_once_lifted()
  {
     let [count, threads, len] = LIMITED_SENDERS;
@@ -2218,29 +2289,35 @@ fn a_descriptor_limit_under_the_listeners_waits_ends_a_start_with_no_unhealthy_l
     let first = restarted(case.root(), &clock, &keys, 1);
     assert!(first[0].starts_with("status 0;"), "{first:?}");
     let sent = produce(&layout, "a", count, threads, len);
-    let mut walk = (WALK.0..=WALK.1).map(|limit| one(&case, &clock, limit));
-    let held = walk.find(|row| row.health == STARTING);
-    let held = held.expect("a start that leaves its starting line");
-    assert_eq!(held.ended, FAILED, "{}", held.told);
-    let named = ["unhealthy/stores", "unhealthy/spool", "unhealthy/listener"];
-    let mut unwritten = 1;
-    let floor = loop {
-        let row = walk.next().expect("a limit that serves");
-        if row.ended == SERVED {
-            break row;
+    for (from, to, reason) in NAMED {
+        for limit in from..=to {
+            let row = one(&case, &clock, limit, None);
+            let read = (row.ended.as_str(), row.health.as_str());
+            assert_eq!(read, (FAILED, reason), "{limit}: {}", row.told);
+            let unstepped = row.told.contains("entry: status 1; steps 0,");
+            assert!(unstepped, "{limit}: {}", row.told);
         }
-        let read = (row.ended.as_str(), row.health.as_str());
-        assert_eq!(read, (FAILED, STARTING), "{}", row.told);
-        unwritten += 1;
-    };
-    assert!(unwritten >= 2, "limits {} to {}", held.limit, floor.limit);
-    assert!(!named.contains(&floor.health.as_str()), "{}", floor.health);
+    }
+    let cpu = first_cpu();
+    let mut courses = Vec::new();
+    for limit in RACED.0..=RACED.1 {
+        let any = course(limit, &one(&case, &clock, limit, None));
+        let held = course(limit, &one(&case, &clock, limit, Some(cpu)));
+        courses.push((limit, any, held));
+    }
+    eprintln!("taken: descriptors: courses {courses:?}");
+    let dead_behind_healthy = courses.iter().any(|(_, _, held)| *held == Course::Settled);
+    assert!(dead_behind_healthy, "{courses:?}");
+    for cpu in [None, Some(cpu)] {
+        let sure = one(&case, &clock, SURE, cpu);
+        assert_eq!(course(SURE, &sure), Course::Served, "{}", sure.told);
+    }
     let end = lifted(&case, &clock, &keys, &sent, "lifted");
     whole_end(&end, "lifted", count);
     case.finish();
 
     let senders = [64, 8, 0];
-    let above = Launch::of("nofile", floor.limit + 2, &[SIZED.to_owned()]);
+    let above = Launch::of("nofile", SURE + 2, &[SIZED.to_owned()]);
     let lines = held_run(&above, senders, 1, 0);
     eprintln!("taken: descriptors: a refused write above the floor: {lines:#?}");
     let start = found(&lines, "start 0 under the limit: ");
