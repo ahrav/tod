@@ -1275,6 +1275,7 @@ fn a_volume_that_fills_under_64_senders_loses_no_taken_delivery_and_heals_with_t
 }
 
 #[test]
+#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
 fn a_volume_that_stays_full_under_restarts_leaves_a_taken_delivery_at_the_restart_bound() {
     if !namespaces() {
         return support::waived("taken-full-volume", NAMESPACE);

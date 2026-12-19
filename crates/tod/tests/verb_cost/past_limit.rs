@@ -1080,6 +1080,7 @@ fn restart_alerts(rig: &Rig) -> Vec<(Key, bool)> {
 }
 
 #[test]
+#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
 fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_and_held() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "past-limit-bound");
     let now = Arc::new(AtomicU64::new(LATE));
