@@ -47,6 +47,10 @@ fn main() -> ExitCode {
             root::payloads(&PathBuf::from(dir));
             ExitCode::SUCCESS
         }
+        ["compare", whole, damaged] => {
+            root::compare(&PathBuf::from(whole), &PathBuf::from(damaged));
+            ExitCode::SUCCESS
+        }
         ["dump", dir] => {
             root::dump(&PathBuf::from(dir));
             ExitCode::SUCCESS

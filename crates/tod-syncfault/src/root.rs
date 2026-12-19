@@ -34,7 +34,7 @@ use tod_core::records::{
 use tod_core::verbs::Settlement;
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
-use tod_store_sqlite::SqliteStore;
+use tod_store_sqlite::{HostClock, SqliteStore};
 
 const HOUR: u64 = 3_600_000;
 const SHOWN: u64 = 200;
@@ -374,4 +374,55 @@ pub fn payloads(root: &Path) {
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         println!("integrity\t{SPOOL}/{name}\t{}", integrity(&file));
     }
+}
+
+/// Prints what a reader of the record store under `damaged` gets for each record that the record store under
+/// `whole` holds: `same` for an equal record, `changed` for another record at the key, `absent`, `corrupt`
+/// for a read that the engine refuses as corrupt, and `other error`. The first `SHOWN` reads that are neither
+/// `same` nor `changed` are one line each. The last lines hold the count of each record kind's reads by
+/// their class and the fault of the handle on `damaged`.
+pub fn compare(whole: &Path, damaged: &Path) {
+    let open = |root: &Path| {
+        let clock: HostClock = Arc::new(tod_store_sqlite::system_clock);
+        SqliteStore::open(&root.join(tod::stores::RECORDS), clock)
+    };
+    let (whole, damaged) = match (open(whole), open(damaged)) {
+        (Ok(whole), Ok(damaged)) => (whole, damaged),
+        (first, second) => {
+            let answers = (first.map(|_| ()), second.map(|_| ()));
+            println!("open\tERR\t{answers:?}");
+            return;
+        }
+    };
+    println!("open\tOK");
+    let mut counts: BTreeMap<(String, &str), u64> = BTreeMap::new();
+    let mut shown = 0_u64;
+    for kind in RecordKind::ALL {
+        let rows = match whole.scan(kind) {
+            Ok(rows) => rows,
+            Err(error) => {
+                println!("scan\t{kind:?}\tERR\t{error:?}");
+                continue;
+            }
+        };
+        for row in &rows {
+            let key = row.record().key();
+            let class = match damaged.get(&key) {
+                Ok(Some(held)) if held.record() == row.record() => "same",
+                Ok(Some(_)) => "changed",
+                Ok(None) => "absent",
+                Err(error) if error.to_string().contains("corrupt") => "corrupt",
+                Err(_) => "other error",
+            };
+            *counts.entry((format!("{kind:?}"), class)).or_default() += 1;
+            if !matches!(class, "same" | "changed") && shown < SHOWN {
+                shown += 1;
+                println!("record\t{key:?}\t{class}");
+            }
+        }
+    }
+    for ((kind, class), count) in &counts {
+        println!("count\t{kind}\t{class}\t{count}");
+    }
+    println!("fault\trecords\t{:?}", damaged.fault());
 }
