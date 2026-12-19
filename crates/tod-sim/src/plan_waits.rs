@@ -5,11 +5,11 @@
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
 use tod_core::records::{
-    CorrelationId, DeliveryId, DeliveryKey, EventKind, Key, TaskState, Timestamp,
+    CorrelationId, DeliveryId, DeliveryKey, EventKind, EventStatus, Key, TaskState, Timestamp,
 };
 
 use crate::plan_tasks::{
-    Closing, DESTINATIONS, EFFECT_ROWS, MAX_ROWS, RowPlan, TaskPlan, source, stored_task,
+    Closing, DESTINATIONS, EFFECT_ROWS, MAX_ROWS, RowPlan, TaskPlan, delivery, source, stored_task,
 };
 use crate::scenarios::{Push, View};
 use crate::seed::{below, index};
@@ -35,6 +35,8 @@ pub const DEADLINES_MS: [u64; 4] = [0, 1, 20_000, 50_000];
 /// `Class` sets when the plan releases a wait row's completion relative to the wait's registration: `Early`
 /// once the task is stored, with the registration held back until the completion is stored; `Racing` while
 /// wait registration is in flight; `Late` once the wait is stored. A `Never` wait times out at its deadline.
+/// The plan releases a `Reply` wait's completion once the event for the next row of the same task is
+/// `Handled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Class {
@@ -42,6 +44,7 @@ pub enum Class {
     Racing = 1,
     Late = 2,
     Never = 3,
+    Reply = 4,
 }
 
 pub const CLASSES: [Class; 4] = [Class::Early, Class::Racing, Class::Late, Class::Never];
@@ -167,7 +170,14 @@ fn released(view: &View<'_>, task: usize, wait: WaitRow) -> bool {
         Class::Racing => view.registering(wait.correlation) || stored || cancelled,
         Class::Late => stored || cancelled,
         Class::Never => false,
+        Class::Reply => answered(view, task, wait),
     }
+}
+
+fn answered(view: &View<'_>, task: usize, wait: WaitRow) -> bool {
+    let row = (0..MAX_ROWS - 1).find(|&row| correlation(task, row) == wait.correlation);
+    let event = row.and_then(|row| view.world.unique_event(&delivery(task, row + 1)));
+    event.is_some_and(|event| event.status == EventStatus::Handled)
 }
 
 pub(crate) fn completions(task: usize, rows: &[RowPlan]) -> Vec<Push> {

@@ -14,9 +14,11 @@ use crate::plan_tasks::{MAX_ROWS, RowPlan};
 use crate::plan_waits::{Class, WaitRow, completion};
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId, Word};
-use crate::roles::tasks::{Held, Host, class_after, event_at, not_running, step_form};
-use crate::roles::{Class as Answer, Did, attempt, classify, fenced, step_verb};
-use crate::slot::{Attempt, Phase, SlotContext};
+use crate::roles::tasks::{Held, Host, class_of, event_at, not_running, step_form};
+use crate::roles::{
+    Class as Answer, Did, attempt, classify, fenced, found, planned, step_verb, unclassified,
+};
+use crate::slot::{Attempt, Found, Phase, SlotContext};
 
 /// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
 /// deadline, and 3 a due timeout to a completed wait.
@@ -31,6 +33,8 @@ pub mod witness {
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_SLOT_CLOCK: &str = "row12.slot_clock";
     pub const PARK_NO_OPEN_WAIT: &str = "park.no_open_wait";
+    pub const PARK_WOKEN: &str = "park.woken";
+    pub const PARK_ASLEEP: &str = "park.asleep";
     pub const WAIT_AGAIN: &str = "wait.again";
 }
 
@@ -170,7 +174,7 @@ fn answered(
     classify(&error, false).map(Some)
 }
 
-fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
+pub(crate) fn request(ctx: &SlotContext, wait: &WaitRow, again: bool) -> WaitRequest {
     let now = ctx.world().store_time().as_millis();
     let at = now
         .saturating_add(wait.deadline_ms)
@@ -237,7 +241,14 @@ pub(crate) fn register(
                 let answer = fenced(ctx, verb, |kernel, lease| {
                     kernel.register_wait(lease, request)
                 });
-                answer.map(|answer| answer.map(|_| ()))
+                match answer {
+                    Some(Ok(state)) => {
+                        found(ctx, Found::Stored(state))?;
+                        Some(Ok(()))
+                    }
+                    Some(Err(error)) => Some(Err(error)),
+                    None => None,
+                }
             }
         };
         match answer {
@@ -251,10 +262,63 @@ pub(crate) fn register(
                 }
                 Ok(None)
             }
-            Some(Err(error)) => class_after(ctx, &error, not_running(task)),
+            Some(Err(error)) => class_of(ctx, &error, true, not_running(task)),
             None => Ok(None),
         }
     })
+}
+
+/// `first_look` returns `Some(ahead_settled(view, rows))` when `view` contains every wait preceding the first
+/// `Reply` in `rows`, and `None` otherwise.
+pub(crate) fn first_look(view: &Snapshot, rows: &[RowPlan]) -> Option<bool> {
+    let stored = ahead(rows).iter().all(|kind| match kind {
+        RowPlan::Wait(wait) => view.wait(wait.correlation).is_some(),
+        RowPlan::Effect(_) => true,
+    });
+    stored.then(|| ahead_settled(view, rows))
+}
+
+fn ahead(rows: &[RowPlan]) -> &[RowPlan] {
+    let reply = |kind: &RowPlan| matches!(kind, RowPlan::Wait(wait) if wait.class == Class::Reply);
+    rows.iter()
+        .position(reply)
+        .map_or(&[][..], |at| &rows[..at])
+}
+
+/// `ahead_settled` is true when `rows` holds no `Reply` row, or when `view` holds every wait row before the
+/// first `Reply` row as settled.
+pub(crate) fn ahead_settled(view: &Snapshot, rows: &[RowPlan]) -> bool {
+    ahead(rows).iter().all(|kind| match kind {
+        RowPlan::Wait(wait) => view
+            .wait(wait.correlation)
+            .is_some_and(|wait| wait.state != WaitState::Open),
+        RowPlan::Effect(_) => true,
+    })
+}
+
+pub(crate) fn held_back(
+    ctx: &mut SlotContext,
+    held: &Held,
+    rows: &[RowPlan],
+    row: usize,
+) -> Option<Result<Did, Failure>> {
+    let reply = row.checked_sub(1)?;
+    if !matches!(rows[reply], RowPlan::Wait(wait) if wait.class == Class::Reply) {
+        return None;
+    }
+    let did = park(ctx, held, rows);
+    if did.is_ok() && ctx.lease().is_none() {
+        let stored = ctx.world().task(held.lease.task);
+        let token = held.lease.token;
+        match stored.map(|task| (task.state, task.fencing_token)) {
+            Some((TaskState::Pending, at)) if at == token => ctx.count(witness::PARK_WOKEN),
+            Some((TaskState::Waiting, _)) if ahead_settled(&ctx.world().snapshot(), rows) => {
+                ctx.count(witness::PARK_ASLEEP);
+            }
+            _ => {}
+        }
+    }
+    Some(did)
 }
 
 pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Result<Did, Failure> {
@@ -280,9 +344,9 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
                 ctx.drop_lease();
                 Ok(None)
             }
-            Some(Err(error)) => {
-                class_after(ctx, &error, |view| not_running(task)(view) || !open(view))
-            }
+            Some(Err(error)) => class_of(ctx, &error, true, |view| {
+                not_running(task)(view) || !open(view)
+            }),
             None => Ok(None),
         }
     })
@@ -313,6 +377,9 @@ fn refused(
     let illegal = matches!(error, KernelError::IllegalTransition);
     if illegal && state == Some(TaskState::Running) {
         ctx.count(witness::PARK_NO_OPEN_WAIT);
+    }
+    if planned(ctx, &error, true) == Some(false) {
+        return Err(unclassified(&error));
     }
     classify(&error, illegal).map(Some)
 }
@@ -371,6 +438,8 @@ mod tests {
             findings: 0,
             expected: ExpectedWork::new(vec![PlannedTask::new(vec![row], false)]),
             ahead: false,
+            bulk: false,
+            bulk_named: false,
         });
         (rig, slot, plan, task)
     }
