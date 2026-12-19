@@ -1655,8 +1655,10 @@ mod ep_11_health_is_the_last_pass {
         "store_ahead_ms",
         "v",
     ];
-    const SOURCE: [&str; 5] = [
+    const SOURCE: [&str; 7] = [
         "accepted",
+        "append_failure_age_ms",
+        "append_failure_kind",
         "oldest_pending_age_ms",
         "pending",
         "source",
