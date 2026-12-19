@@ -254,6 +254,12 @@ fn engine(file: &Path) -> rusqlite::Result<Connection> {
 /// `holder` opens `file` through the engine, reaches `state` and prints `READY`. Then each line of its
 /// input is one act: `read` runs a read, `touch` commits a write, `quit` closes the connection and ends.
 fn holder(file: &Path, state: &str) -> ExitCode {
+    if state == "reader" {
+        let _open = File::open(file).expect("open the file to read");
+        say(&format!("READY {}", now()));
+        let _ = wait_for_line();
+        return ExitCode::SUCCESS;
+    }
     let connection = engine(file).expect("open the file through the engine");
     let reached = match state {
         "unread" => Ok(()),
@@ -642,7 +648,9 @@ fn directory_form(main: &Path) -> Proof {
 
 /// A write lease on each of the store's files that stands.
 fn lease_form(main: &Path) -> Proof {
-    ignore_lease_breaks();
+    if std::env::var_os("SOLEHOLD_SIGIO").is_none() {
+        ignore_lease_breaks();
+    }
     let mut hold = Hold::default();
     for (name, path) in [
         ("main", main.to_path_buf()),
@@ -822,10 +830,9 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
                     say(&format!("HANDED main={freed:?} index={index:?}"));
                 }
                 print!("{}", locks(main));
-                say(&format!(
-                    "PUT {:?}",
-                    store.put(1_000_000 + u64::from(std::process::id()))
-                ));
+                let put = store.put(1_000_000 + u64::from(std::process::id()));
+                say(&format!("PUT {put:?}"));
+                print!("{}", locks(main));
                 gate(gate_path.as_deref(), "opened");
             }
             Err(error) => say(&format!(

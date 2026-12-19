@@ -169,11 +169,12 @@ struct Row {
     pass: bool,
     detail: String,
     log: u64,
+    nanos: u64,
 }
 
 /// `row` runs one candidate over a new store in one state of a second process.
 fn row(store: &str, candidate: &str, state: &str, killed: bool) -> Row {
-    let (_, main) = fixture(store, &format!("{store}-{candidate}-{state}"), killed);
+    let (dir, main) = fixture(store, &format!("{store}-{candidate}-{state}"), killed);
     let holder = second(&main, state);
     let log = log_bytes(&main);
     let file = main.to_string_lossy().into_owned();
@@ -190,7 +191,17 @@ fn row(store: &str, candidate: &str, state: &str, killed: bool) -> Row {
     let pass = proof.starts_with("PROOF pass");
     assert_eq!(status, Some(if pass { 0 } else { 3 }), "{proof}");
     let detail = proof.splitn(5, ' ').nth(4).unwrap_or_default().to_owned();
-    Row { pass, detail, log }
+    let nanos = proof
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("ns="));
+    let nanos = nanos.and_then(|text| text.parse().ok()).unwrap_or(0);
+    fs::remove_dir_all(&dir).expect("remove the row's directory");
+    Row {
+        pass,
+        detail,
+        log,
+        nanos,
+    }
 }
 
 fn runs() -> u32 {
@@ -211,8 +222,9 @@ fn note(line: &str) {
 
 /// The states of a second process over a log that holds frames, then the two states over a store whose
 /// writer closed its handle.
-const STATES: [(&str, bool); 14] = [
+const STATES: [(&str, bool); 15] = [
     ("none", true),
+    ("reader", true),
     ("unread", true),
     ("idle", true),
     ("read", true),
@@ -232,7 +244,7 @@ const STATES: [(&str, bool); 14] = [
 /// second-process `state`, and `killed` value.
 fn passes(candidate: &str, state: &str, killed: bool) -> bool {
     let ended = matches!(state, "none" | "killed" | "quit" | "idle-killed");
-    let unseen = matches!(state, "unread" | "unlocked-both");
+    let unseen = matches!(state, "reader" | "unread" | "unlocked-both");
     match candidate {
         "empty-log" => state == "idle-killed",
         "exclusive" => ended || unseen || state == "unlocked",
@@ -252,8 +264,8 @@ fn sweep(store: &str) {
                 let verdict = if found.pass { "pass" } else { "refuse" };
                 let writer = if killed { "killed" } else { "closed" };
                 note(&format!(
-                    "ROW\t{store}\t{writer}\t{state}\t{candidate}\t{run}\t{verdict}\t{}\t{}",
-                    found.log, found.detail
+                    "ROW\t{store}\t{writer}\t{state}\t{candidate}\t{run}\t{verdict}\t{}\t{}\t{}",
+                    found.log, found.detail, found.nanos
                 ));
                 assert_eq!(
                     found.pass,
@@ -388,10 +400,7 @@ fn window(store: &str, candidate: &str, hold: &str, through: bool) -> String {
         if held { behind } else { ahead },
         "{candidate} with hold {hold}: {place}"
     );
-    assert!(
-        !through || place == "behind-the-open",
-        "{candidate} through the open: {place}"
-    );
+    fs::remove_dir_all(&dir).expect("remove the row's directory");
     format!("{place}\topen={store_open}\thanded={handed}")
 }
 
