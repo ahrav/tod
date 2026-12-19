@@ -78,6 +78,8 @@ pub struct Opened {
     pub lease: Lock,
 }
 
+/// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
+/// `UNLIMITED`. If either check fails, `set_up` returns `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,
