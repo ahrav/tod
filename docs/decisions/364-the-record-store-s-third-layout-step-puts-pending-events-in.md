@@ -48,7 +48,10 @@ null, and the step commits: the fill adds no refusal of `open`. The fill reads t
 `record_pending_source` in pages of 64 in the index's order, each page behind the last source and key of the page
 before it, and writes a page's compartments before it reads the next page, so what it holds in memory is one
 page's pairs of 16-byte ids whatever the count of pending events; the engine's own cache and log are another
-matter, and the section on the step's cost gives them. The fill's update lengthens each pending row by the
+matter, and the section on the step's cost gives them. Both statements test the kind as `+kind`, so the engine
+takes each page's whole order from the index and ends the page at its 64th row, behind a cursor deep in a source's
+backlog as at its start; the case `the_fill_s_pages_read_the_index_in_its_order_with_no_sort` pins both plans on
+the bundled engine. The fill's update lengthens each pending row by the
 compartment's 16 bytes, so the engine writes that row again, its overflow pages with it. The fill is tied to the
 third step's text, so the
 test seam's step lists keep their meaning, `create` runs it over no row, and a store at layout 3 never meets it
@@ -101,14 +104,18 @@ layout steps"; a page the engine reads as corrupt fails `open` with `Damaged`, w
 error on a page fails it with `Failed` at the step with the class `Io`. Each of these fails ahead of the step's
 `COMMIT`, and the store stays at layout 2, where the
 earlier binary opened it and answered damage at the read. "A store that opened yesterday opens today" holds
-behind this step for every store that the engine reads whole; only a file changed outside the adapter holds a
-refused cell. The case of a cell of another storage class at layout 2 pins it, with a text body, numeric text in
-`version`, an integral real in `kind` and numeric text in `pending_since`.
+behind this step for every store that the engine reads whole, within the limit of the step's log budget and its
+pager modes in the section on the step's cost, where the store stays at layout 2 as it stood; only a file changed
+outside the adapter holds a refused cell. The case of a cell of another storage class at layout 2 pins it, with a
+text body, numeric text and an integral real in `version`, an integral real and numeric text in `kind`, and numeric
+text and an integral real in `pending_since`.
 
 ## What a caller sees
 
 A store of layout 2 takes the step at its next `open` or `from_connection`, unless the step's log budget passes the
-frame guard, where that call answers `OpenError::LogBudget` and the store stays at layout 2. Once the step commits, a binary whose
+frame guard, where that call answers `OpenError::LogBudget` and the store stays at layout 2, or the store runs
+under `secure_delete` at 1 or a nonzero `auto_vacuum`, where the call answers `Failed` at "budget the third step's
+log" and the store stays at layout 2. Once the step commits, a binary whose
 steps end at layout 2 refuses a fresh open of the store with `OpenError::NewerLayout { found: 3, known: 2 }`:
 putting the earlier binary back does not undo the step. A service that goes back to an earlier binary restores
 the spool, the record store and the blob store as one unit
@@ -124,7 +131,7 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 |---|---|---|
 | `36-layout-steps-under-user-version.md`, lines 9 to 11 | "a step only adds a table, a column or an index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`." | The third step moves every row into a new rowid table, drops the old table with its indexes, makes the twelve indexes again on the new table and fills a column inside `open`'s write transaction. It loses no row, no column and no record. |
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 93 and 94 | "the bounded backfill for a later projection (a populated older store is refused, and a backfill waits for the first deployed store)" | A store of layout 2 that holds records takes the third step in `open`, with its fill; a store of layout 1 that holds a record is refused as before. |
-| the same entry, lines 54 to 56 | "the measurement against the busy timeout that "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step that changes `record` on a store whose record table holds rows." | The third step is the first that changes `record` on a store whose table holds rows; the figures of the section "What the step costs on a store that stands" are that measurement. |
+| the same entry, lines 54 to 56 | "the measurement against the busy timeout that "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step that changes `record` on a store whose record table holds rows." | The third step is the first that changes `record` on a store whose table holds rows. The section "What the step costs on a store that stands" gives the figures read so far: the busy timeout and the whole step were read on earlier builds of the step, one with no fill and one whose fill held every pending event's pair, so the times of the step that lands are still to be read. |
 | `37-index-columns-from-index-entries.md`, lines 4 to 6 | "Every put writes all five index columns, set or null: `delivery`, `pending_source`, `pending_correlation` and `open_wait_task` from `index_entries` of the record, and `pending_since` from the event's `created_at` beside its source entry" | A put also writes `pending_compartment` from the event's compartment beside its source entry; like `pending_since` it comes from the event itself and from no entry. |
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 47 to 49 | "The landed entry of a source's pending events is answered by `records_with` through the landed index on `(pending_source, pending_since)`, so each page sorts that source's pending events" | The index stands in key order behind the source with `pending_since` among its columns: a page finds its own rows, and the summary reads the same index. |
 | the same entry, lines 41 to 43 | "The two time columns take partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group; the six equality columns take single-column partial indexes." | The two time indexes stand as `(column, key, kind)` and the six equality indexes of the second step as `(column, kind, key)`: a rowid table's index entry holds the row's number where the keyed table's held the key, so each index holds the key's columns behind its own, and each read still seeks its cursor with no sort. |
@@ -133,6 +140,11 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 | `36-one-table-for-all-kinds-with-index-columns.md`, lines 4 to 5 and 9 to 10 | "keyed by `(kind, key)`, `STRICT` and `WITHOUT ROWID`" and "One table keeps a transaction over records of several kinds one engine transaction over one b-tree" | The table is a rowid table with the primary key `(kind, key)` in its own index, `sqlite_autoindex_record_1`; a transaction over records of several kinds stays one engine transaction over that table and its indexes. |
 | `293-the-first-use-step-writes-the-log-again-before-it-copies-a-f.md`, lines 349 to 352 | "a cleanly closed store whose log holds one more commit, 4,152 bytes" and "the log's sync at 4,152 bytes" | At layout 3 that fixture's log holds 8,272 bytes, the header and two frames, since one put writes a page of the table and a page of `sqlite_autoindex_record_1`; the figure is this fixture's reading, and the sync's order stands as the entry states it. |
 | `363-the-record-store-port-lists-a-source-s-pending-events.md`, lines 98 and 99 | "The in-memory adapter, the SQLite adapter and the simulator's wrapper answer by the default body" | The SQLite adapter answers `pending_of` by a body of its own, the statement pair of this entry; the port's default body stays as it is, and the in-memory adapter and the simulator's wrapper answer by it. |
+| `36-a-refused-store-keeps-its-files-as-they-were.md`, lines 12 and 13, and its successor `36-a-refusal-closes-without-the-checkpoint-from-the-first-check.md`, lines 16 and 17 | "A refused handle or connection then closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it held." and "A refused handle or connection now closes without the checkpoint, so the main file keeps its bytes and the log keeps every frame it holds" | Both hold for every refusal ahead of the third step's emptying of the log. Where the third step is pending on a store of layout 2 and the gate found bytes in the log, the call checks the step's budget without the log and then empties the log with one truncating checkpoint ahead of the migration; a refusal behind that emptying (the engine's refusal of a cell in the step, a busy write lock, the budget under the write lock) leaves the log's committed frames in the main file, every record and version and layout 2 as the log held them, and the log empty. A refusal of the budget ahead of the emptying keeps both files' bytes. The cases `the_third_step_runs_beside_a_log_that_holds_committed_rows_of_layout_2` and `the_third_step_s_budget_is_read_beside_a_log_that_holds_a_commit` hold both roads. |
+| `277-open-and-from-connection-empty-a-log-that-holds-bytes-before.md`, lines 53 to 55 and 89 and 90 | "Behind the checks, with every pending layout step and the raise of a lower form level committed, and ahead of the handle's making, the call reads the log's entry by its name again" and "A store that the checks refuse keeps its file's and its log's bytes, as the landed refusals promise." | The step runs behind the checks and, on the road of the row above, once more ahead of the third layout step; a store that the checks refuse keeps its file's and its log's bytes as before, and the row above gives what a refusal behind that first emptying leaves. |
+| `190-the-store-s-form-level-is-raised-at-open.md`, lines 73 and 74 and line 80 | "Where that policy gives up under a peer's held write lock, the call fails with that step text and the class `Busy` and writes nothing." and "A `Failed` at "run the pending layout steps" of class `Busy` wrote nothing and is retried as it stands." | Both hold but on the road of the rows above, where the call has emptied the log into the main file ahead of the migration's `BEGIN IMMEDIATE`: a busy answer at "run the pending layout steps" follows that write, and the call is retried as it stands. On that road `from_connection` asks for the write lock under the connection's busy timeout, since the emptying's checkpoint restores the caller's timeout and clears a handler the caller installed with `busy_handler`. |
+| `293-the-first-use-step-writes-the-log-again-before-it-copies-a-f.md`, lines 126 and 127 | "The checks and any pending layout step read, and a layout step commits, through the log ahead of the step" | The same, but the third layout step on the road of the rows above reads and commits through a log that the call emptied ahead of it; the step of that entry then copies the third step's frames. |
+| `190-the-store-s-form-level-is-raised-at-open.md`, lines 22 and 23 | "A new store's `meta` row holds `(1, 2, 2, 0)`. A read refuses a body whose tag, in its shortest varint, is above its kind's level with `Refused`" | A new store's `meta` row holds `(1, 3, 2, 0)`, layout 3. The `Refused` answer holds for a read that decodes the body; `pending_of` decodes none and lists a row whose body's tag stands above its kind's level, as the case `pending_of_lists_an_event_whose_body_stands_above_its_kind_s_level` holds. |
 
 ## What the step costs on a store that stands
 
@@ -162,12 +174,25 @@ binary's step will meet stores that stand, and this step is the first that chang
   and the guard's bytes; the store stays at layout 2 with every byte of its file as it was, and a second `open`
   is refused the same way. Below the budget the step runs as stated above, and the log it leaves passes the guard
   at the next `open`; the log that a killed step left counts at nothing there, since that `open` checks the budget
-  without the log, empties the log, and checks the budget again under the write lock ahead of the step. The factor rests on one run on one host: a store of layout 2 of 2,000 subjects, 73 pages of
-  4,096 bytes, whose step left a log of 84 frames, 1.15 frames a page, where the budget counts 147. At 4,096-byte
-  pages the refusal begins at a store of about 66.6 GiB; at that run's 1.15 frames a page the step's log would
-  pass the guard only from about 115 GiB, so the budget can refuse a store up to about 1.7 times smaller than one
-  that would have passed, and other record mixes can read another ratio. A store too large to move in one step
-  waits for a later step that moves it in parts.
+  without the log, in the read transaction of the checks that found the step pending, empties the log, and checks
+  the budget again under the write lock ahead of the step. The factor rests on two runs on one host: a store of
+  layout 2 of 2,000 subjects, 73 pages of
+  4,096 bytes, whose step left a log of 84 frames, 1.15 frames a page, where the budget counts 147; and a store of
+  500 subjects and 200 pending events with bodies longer than a page, on overflow pages, 464 pages, whose step, with
+  the fill writing every event's compartment, left 443 frames, 0.95 a page, where the budget counts 929. At
+  4,096-byte pages the refusal begins at a store of about 66.6 GiB; at the first run's 1.15 frames a page the
+  step's log would pass the guard only from about 115 GiB, so the budget can refuse a store up to about 1.7 times
+  smaller than one that would have passed, and other record mixes can read another ratio. A store too large to
+  move in one step waits for a later step that moves it in parts. The budget holds for a store under
+  `secure_delete` off or `FAST` and `auto_vacuum` at 0, the settings of a store that `create` makes and of
+  `open`'s connection: under `secure_delete` at 1 the engine writes each page the step frees, and under
+  `auto_vacuum` it moves pages at the step's `COMMIT`, and neither has a bound here. The step refuses a store under
+  either setting with `Failed` at "budget the third step's log", class `Other`, ahead of its copy, and the store
+  stays at layout 2; a caller that adopts a connection with `secure_delete` at 1 sets it to `FAST` or off for the
+  call. The case `the_third_step_is_refused_under_full_secure_delete_and_under_auto_vacuum` holds both refusals
+  and the step under `FAST`. The budget, `OpenError::LogBudget` and these refusals stand in `src/lib.rs` and
+  `src/error.rs` by the lead's ruling of 19 December 2026 on round 1's finding C18, which opened both files of the
+  crate for this change.
 - The step's index builds sort through the engine's temporary files once an index's entries pass the sorter's
   share of the cache, about 2 MB at the default cache size. On Unix the engine takes the first usable directory
   of the configured temporary directory, `SQLITE_TMPDIR`, `TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp` and the working
@@ -175,7 +200,7 @@ binary's step will meet stores that stand, and this step is the first that chang
   such as `record_delivery` with one entry an event. Where no directory
   takes them, `open` fails at "run the pending layout steps" ahead of the step's `COMMIT` and the store stays at
   layout 2; the log can already hold frames that the transaction spilled.
-- The fill and the whole step, measured on this ticket's builds with the file in the page cache, by `open` of a
+- The fill and the whole step, measured on builds of S's and Ln's production code at `42a435f9` and `585fb8a2` with the file in the page cache, by `open` of a
   store of layout 2 built by SQL, three runs each, release build, host load 1.9 to 2.1: 12.2 to 14.5 ms at 1,000
   small pending events (a file of 389,120 bytes ahead of the step), 603.6 to 613.4 ms at 100,000 (32,841,728
   bytes) and 3,524 to 3,548 ms over 256 pending events of 1,044,602-byte bodies (268,668,928 bytes). Form S, the
@@ -226,7 +251,7 @@ inside the judge's noise bound of 2.0 percent. The two base figures are each rea
 | `cost_per_accepted_report` | budget | same | | same | |
 
 The rule, applied. No form reads worse on one of the six, so neither is out. On the six both read the same, so
-the quoted rule alone takes Ln at its tie. On the two workloads that the lead's ruling adds, Ln reads better than
+the quoted rule alone takes Ln at its tie. The ten-times rows that rule are the measure seat's, under the clock that moves: the index in key order alone, S and Ln read the same as the default branch on the three time measures at ten times, on scratch trees at `50ee4aed`, and the seat's findings state no count of runs; the builder's rows below, under ids minted at one millisecond and under the host's clock, the lead took as evidence beside them, and they rule nothing. On the two workloads that the lead's ruling adds, Ln reads better than
 S and than the default branch on both, and S better than the default branch on the first and within its range
 on the second, by the measure seat's readings on its host with the service's own wiring, so ids follow the
 host's clock, on scratch trees of each build at `50ee4aed`: one start over 64 arrivals of 65,280 subjects takes
@@ -246,10 +271,10 @@ stored events, against S's 23.53, 43.97, 53.66 and 56.78 and the default branch'
 The ruling on the port's read (`ask:port-record-store-pending-of`, and the port's entry
 `363-the-record-store-port-lists-a-source-s-pending-events.md`) said that the SQLite adapter answers the listing
 from the index alone. The later ruling `ask:layout-record-table-form-narrow-index` amends that sentence for the
-adapter under form Ln: the adapter answers by the index and the row, and reads no body.
+adapter: it answers by the index and the row, and reads no body.
 
 The builder's own readings, on its host, five interleaved runs a side of the default branch at `50ee4aed`, form S
-and form Ln, ranges apart counting as better or worse: under drivers that mint every id of a run at one millisecond, Ln read 3,080 to 3,106 events a second on the deep
+at `42a435f9` and form Ln at `585fb8a2`, ranges apart counting as better or worse: under drivers that mint every id of a run at one millisecond, Ln read 3,080 to 3,106 events a second on the deep
 burst (2,400 and 800 deliveries a source) against 2,295 to 2,640, and 380.6 to 381.6 and 374.2 to 376.0 items a
 second on the recovery driver at 5,120 and 20,480 tasks against 388.1 to 388.5 and 380.4 to 382.7, so 1.8 and
 1.5 percent worse, where the outside measurement read Ln 1.59 percent worse at 5,120 tasks; S read
@@ -266,10 +291,10 @@ Two costs that the six measures do not show. First, the intake of a deep burst. 
 `burst_intake` at 2,400 pending deliveries a source 4.2 percent worse with the index in key order alone and 10.8
 percent worse with the listing's members in the index, on drivers that minted every id of a run at one
 millisecond; the measure seat read the index alone, S and Ln the same as the default branch on the three time
-measures at the judge's size and at ten times (27 of 27 readings) once the drivers minted from a clock that moves,
+measures at the judge's size and at ten times (27 of 27 readings, on scratch trees at `50ee4aed`, with no count of runs stated) once the drivers minted from a clock that moves,
 so those rows came from the ids' order and from no cost of the forms. The pages that one chunk of 30 deliveries
 writes to the record store's log at its take-in, random delivery keys, with a backlog standing, behind 1,920,
-19,200, 76,800 and 192,000 stored events, the builder's own count by the measure seat's case `take_in_pages.rs`:
+19,200, 76,800 and 192,000 stored events, the builder's own count by the measure seat's case `take_in_pages.rs`, which stands outside this repository:
 the default branch 22.94, 43.38, 52.94, 56.25; S 23.53, 43.97, 53.66, 56.78; Ln 23.91, 44.62, 54.84, 58.62. Where
 the store keeps up (each chunk put back as handled), S writes as the default branch (19.12, 38.78, 47.69, 50.84)
 and Ln 20.62, 42.31, 52.25, 55.00. The record store's trees behind 192,000 pending events hold 21,324 pages on the

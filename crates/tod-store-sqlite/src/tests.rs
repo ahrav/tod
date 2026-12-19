@@ -1516,12 +1516,9 @@ mod adapter {
 
     #[test]
     fn a_cell_of_another_storage_class_fails_the_third_step_and_the_store_stays_at_layout_2() {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-        use rusqlite::TransactionBehavior;
         use tod_core::records::encode;
 
-        use crate::{OpenError, PENDING_STEPS, layout, transaction};
+        use crate::{OpenError, PENDING_STEPS};
 
         let held = subject(1);
         let (kind, key) = (held.key().kind().code(), hex(&held.key().to_bytes()));
@@ -1574,36 +1571,40 @@ mod adapter {
                 ),
                 "text",
             ),
+            (
+                "version",
+                key.clone(),
+                "version INTEGER NOT NULL",
+                "version ANY NOT NULL",
+                format!(
+                    "INSERT INTO record (kind, key, version, body) VALUES ({kind}, x'{key}', 2.0, x'{body}')"
+                ),
+                "real",
+            ),
+            (
+                "kind",
+                key.clone(),
+                "kind INTEGER NOT NULL",
+                "kind ANY NOT NULL",
+                format!(
+                    "INSERT INTO record (kind, key, version, body) VALUES ('{kind}', x'{key}', 1, x'{body}')"
+                ),
+                "text",
+            ),
+            (
+                "pending_since",
+                event_key.clone(),
+                "pending_since INTEGER",
+                "pending_since ANY",
+                format!(
+                    "INSERT INTO record (kind, key, version, body, delivery, pending_source, pending_since) \
+                     VALUES (2, x'{event_key}', 1, x'{event_body}', x'{delivery}', x'{source}', {since}.0)"
+                ),
+                "real",
+            ),
         ];
         for (column, row, from, to, edit, class) in legs {
-            let dir = fresh("third-step-cell-class");
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .expect("make the store directory");
-            let file = dir.join(FILE_NAME);
-            let connection = Connection::open(&file).expect("create the store file");
-            super::record_file(
-                &dir,
-                std::fs::canonicalize(&file).expect("resolve the store file"),
-                std::fs::symlink_metadata(&file).expect("stat the store file"),
-            );
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-                .expect("set 0600");
-            connection
-                .execute_batch("PRAGMA journal_mode = WAL")
-                .expect("switch to the log");
-            let second = transaction(
-                &connection,
-                TransactionBehavior::Immediate,
-                "layout 2",
-                |guard| {
-                    layout::apply(guard, &layout::STEPS[..2], 0)
-                        .map_err(OpenError::engine("layout 2"))
-                },
-            );
-            second.expect("write layout 2");
-            drop(connection);
+            let dir = layout_2_subjects("third-step-cell-class", 0);
             unstrict(&dir, "record", from, to, &edit);
             let class_of = || -> String {
                 let sql = format!("SELECT typeof({column}) FROM record WHERE key = x'{row}'");
@@ -1679,12 +1680,16 @@ mod adapter {
     }
 
     fn layout_2_subjects(name: &str, count: u128) -> std::path::PathBuf {
+        layout_subjects(name, 2, count, "")
+    }
+
+    fn layout_subjects(name: &str, layout: usize, count: u128, pragma: &str) -> std::path::PathBuf {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         use rusqlite::TransactionBehavior;
         use tod_core::records::encode;
 
-        use crate::{OpenError, layout, transaction};
+        use crate::{OpenError, layout as steps, transaction};
 
         let dir = fresh(name);
         std::fs::DirBuilder::new()
@@ -1700,15 +1705,15 @@ mod adapter {
         );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
         connection
-            .execute_batch("PRAGMA journal_mode = WAL")
+            .execute_batch(&format!("{pragma}PRAGMA journal_mode = WAL"))
             .expect("switch to the log");
         let second = transaction(
             &connection,
             TransactionBehavior::Immediate,
-            "layout 2",
+            "an earlier layout",
             |guard| {
-                layout::apply(guard, &layout::STEPS[..2], 0)
-                    .map_err(OpenError::engine("layout 2"))?;
+                steps::apply(guard, &steps::STEPS[..layout], 0)
+                    .map_err(OpenError::engine("an earlier layout"))?;
                 for draw in 1..=count {
                     let held = subject(draw);
                     let row = (held.key().kind().code(), held.key().to_bytes());
@@ -1718,12 +1723,12 @@ mod adapter {
                             "INSERT INTO record (kind, key, version, body) VALUES (?1, ?2, 1, ?3)",
                             rusqlite::params![row.0, row.1, body],
                         )
-                        .map_err(OpenError::engine("a row of layout 2"))?;
+                        .map_err(OpenError::engine("a row of an earlier layout"))?;
                 }
                 Ok(())
             },
         );
-        second.expect("write layout 2");
+        second.expect("write an earlier layout");
         connection
             .close()
             .map_err(|(_, error)| error)
@@ -1847,6 +1852,396 @@ mod adapter {
         let layout = super::state(&connect(&dir));
         assert_eq!((layout.1, (layout.2).1), (3, 3), "the step ran again");
         assert!(store.get(&subject(2_000).key()).expect("get").is_some());
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
+    fn the_fill_s_pages_read_the_index_in_its_order_with_no_sort() {
+        let scratch = Connection::open_in_memory().expect("a scratch store");
+        for step in crate::layout::STEPS {
+            scratch.execute_batch(step).expect("a layout step");
+        }
+        let plan = |text: &str, values: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let text = format!("EXPLAIN QUERY PLAN {text}");
+            let mut statement = scratch.prepare(&text).expect("prepare the plan");
+            let rows = statement.query_map(values, |row| row.get(3));
+            let rows = rows.expect("read the plan");
+            rows.collect::<Result<_, _>>()
+                .expect("read the plan's rows")
+        };
+        let (kind, limit) = (RecordKind::Event.code(), 64_i64);
+        let (source, key) = (b"round-one".to_vec(), vec![0_u8; 16]);
+        let [first, next] = crate::layout::FILL_PENDING;
+        assert_eq!(
+            plan(first, &[&kind, &limit]),
+            ["SEARCH main.record USING INDEX record_pending_source (pending_source>?)"],
+            "the first page"
+        );
+        assert_eq!(
+            plan(next, &[&kind, &limit, &source, &key]),
+            [
+                "SEARCH main.record USING INDEX record_pending_source ((pending_source,kind,key)>(?,?,?))"
+            ],
+            "a page behind its cursor"
+        );
+    }
+
+    #[test]
+    fn the_frame_guard_and_the_step_s_budget_read_one_admitted_length() {
+        use crate::OpenError;
+
+        let dir = fresh("admitted");
+        std::fs::create_dir(&dir).expect("make the directory");
+        let path = dir.join(format!("{FILE_NAME}-wal"));
+        let log = std::fs::File::create(&path).expect("make the log");
+        crate::FRAMES.with(|bound| bound.set(10));
+        let admitted = crate::admitted();
+        assert_eq!(admitted, 32 + 536 * 10, "the header and ten frames");
+        for (length, passes) in [
+            (admitted, true),
+            (admitted + 535, true),
+            (admitted + 536, false),
+        ] {
+            log.set_len(length).expect("set the log's length");
+            let found = std::fs::metadata(&path).expect("stat the log");
+            assert_eq!(
+                crate::bounded(&found).is_ok(),
+                passes,
+                "a log of {length} bytes"
+            );
+        }
+        drop(log);
+        let peak = admitted - 32;
+        assert_eq!(
+            crate::step_room((peak, false), 0),
+            Ok(()),
+            "a budget at the bound"
+        );
+        assert_eq!(
+            crate::step_room((peak, false), 1),
+            Err(OpenError::LogBudget {
+                step: crate::BUDGET,
+                budget: admitted + 1,
+                admitted,
+            }),
+            "a budget one byte past the bound"
+        );
+        assert_eq!(
+            crate::step_room((0, true), 0),
+            Err(OpenError::setting(crate::BUDGET)),
+            "a pager mode the budget leaves out"
+        );
+        remove(&dir);
+    }
+
+    #[test]
+    fn the_third_step_is_refused_under_full_secure_delete_and_under_auto_vacuum() {
+        use rusqlite::Connection;
+
+        use crate::OpenError;
+
+        let refused = Err(OpenError::setting(crate::BUDGET));
+        let legs: [(&str, &str, &str, bool); 5] = [
+            ("secure_delete ON", "", "PRAGMA secure_delete = ON", false),
+            (
+                "secure_delete FAST",
+                "",
+                "PRAGMA secure_delete = FAST",
+                true,
+            ),
+            ("auto_vacuum FULL", "PRAGMA auto_vacuum = FULL;", "", false),
+            (
+                "auto_vacuum INCREMENTAL",
+                "PRAGMA auto_vacuum = INCREMENTAL;",
+                "",
+                false,
+            ),
+            ("the engine's defaults", "", "", true),
+        ];
+        for (leg, made, adopted, moves) in legs {
+            let dir = layout_subjects("budget-pager", 2, 200, made);
+            let file = dir.join(FILE_NAME);
+            let bytes = std::fs::read(&file).expect("read the store file");
+            let connection = Connection::open(&file).expect("open the store file");
+            connection
+                .execute_batch(adopted)
+                .expect("set the pager mode");
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            let layout = super::state(&connect(&dir));
+            if moves {
+                assert_eq!(answer, Ok(()), "{leg}");
+                assert_eq!((layout.1, (layout.2).1), (3, 3), "{leg}: layout 3");
+            } else {
+                assert_eq!(answer, refused, "{leg}");
+                let read = std::fs::read(&file).expect("read the store file");
+                assert!(read == bytes, "{leg}: the store file keeps its bytes");
+                assert_eq!((layout.1, (layout.2).1), (2, 2), "{leg}: layout 2");
+            }
+            remove(&dir);
+        }
+    }
+
+    /// `kept` preserves the committed WAL and returns the third step's base budget.
+    fn kept(dir: &Path, edit: &str) -> u64 {
+        use rusqlite::config::DbConfig;
+
+        let writer = connect(dir);
+        writer
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .expect("keep the log at close");
+        writer.execute_batch(edit).expect(edit);
+        let peak = "SELECT (2 * page_count + 1) * (page_size + 24) FROM pragma_page_count(), pragma_page_size()";
+        let peak: i64 = writer
+            .query_row(peak, [], |row| row.get(0))
+            .expect("read the store's pages");
+        drop(writer);
+        32 + peak.cast_unsigned()
+    }
+
+    fn files(dir: &Path) -> [Vec<u8>; 2] {
+        [FILE_NAME.to_owned(), format!("{FILE_NAME}-wal")]
+            .map(|name| std::fs::read(dir.join(name)).expect("read a store file"))
+    }
+
+    #[test]
+    fn the_third_step_s_budget_is_read_beside_a_log_that_holds_a_commit() {
+        use crate::OpenError;
+
+        for (leg, layout, count, counted) in
+            [("layout 2", 2, 2_000, false), ("layout 1", 1, 0, true)]
+        {
+            for call in ["open", "from_connection"] {
+                let dir = layout_subjects("budget-beside-a-commit", layout, count, "");
+                let base = kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+                let log = log_bytes(&dir);
+                let frames = (base - 32).div_ceil(536) - u64::from(!counted);
+                crate::FRAMES.with(|bound| bound.set(frames));
+                let (admitted, budget) = (32 + 536 * frames, base + if counted { log } else { 0 });
+                let fits = if counted {
+                    base <= admitted && admitted < budget
+                } else {
+                    admitted < base
+                };
+                assert!(
+                    log > 32 && fits,
+                    "{leg}: the log {log}, the base {base}, the bound {admitted}"
+                );
+                let before = files(&dir);
+                let answer = if call == "open" {
+                    SqliteStore::open(&dir, clock()).map(drop)
+                } else {
+                    let connection =
+                        Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+                    SqliteStore::from_connection(connection, clock()).map(drop)
+                };
+                let refused = OpenError::LogBudget {
+                    step: crate::BUDGET,
+                    budget,
+                    admitted,
+                };
+                assert_eq!(answer, Err(refused), "{leg} by {call}");
+                assert!(
+                    files(&dir) == before,
+                    "{leg} by {call}: both files keep their bytes"
+                );
+                remove(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn the_third_step_runs_beside_a_log_that_holds_committed_rows_of_layout_2() {
+        use rusqlite::config::DbConfig;
+        use rusqlite::params;
+        use tod_core::records::encode;
+
+        use crate::{OpenError, PENDING_STEPS};
+
+        let arrival = event(1, "beside");
+        let pending = Record::Event(arrival.clone());
+        let key = pending.key().to_bytes();
+        let body = encode(&pending).expect("the event encodes");
+        let delivery = arrival.delivery_id.to_bytes();
+        let source = arrival.delivery_id.source().as_str().as_bytes().to_vec();
+        let since = arrival.created_at.as_millis().cast_signed();
+        let compartment = arrival.compartment.scope().to_bytes().to_vec();
+        let held = |connection: &Connection| -> Vec<(i64, Vec<u8>, i64, Vec<u8>)> {
+            let text = "SELECT kind, key, version, body FROM record WHERE typeof(body) = 'blob' ORDER BY kind, key";
+            let mut statement = connection.prepare(text).expect("prepare");
+            let rows = statement.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            });
+            rows.expect("read")
+                .collect::<Result<_, _>>()
+                .expect("read the rows")
+        };
+        for leg in ["open", "from_connection", "a refused step"] {
+            let dir = layout_2_subjects("step-beside-a-commit", 200);
+            if leg == "a refused step" {
+                let edit =
+                    "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, 'text')";
+                unstrict(
+                    &dir,
+                    "record",
+                    ") STRICT, WITHOUT ROWID",
+                    ") WITHOUT ROWID",
+                    edit,
+                );
+            }
+            let writer = connect(&dir);
+            writer
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("keep the log at close");
+            let insert = "INSERT INTO record (kind, key, version, body, delivery, pending_source, \
+                pending_since) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)";
+            let kind = RecordKind::Event.code();
+            let values = params![kind, key, body, delivery, source, since];
+            writer
+                .execute(insert, values)
+                .expect("commit a pending event");
+            let second = "UPDATE record SET version = 2 WHERE key = ?1";
+            let changed = writer.execute(second, [subject(7).key().to_bytes()]);
+            assert_eq!(changed.expect("commit a second version"), 1, "{leg}");
+            let expected = held(&writer);
+            drop(writer);
+            assert!(log_bytes(&dir) > 32, "{leg}: the log holds the commits");
+            let answer = match leg {
+                "open" => SqliteStore::open(&dir, clock()),
+                _ => {
+                    let connection =
+                        Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+                    SqliteStore::from_connection(connection, clock())
+                }
+            };
+            assert_eq!(log_bytes(&dir), 0, "{leg}: the call emptied the log");
+            let reader = connect(&dir);
+            assert_eq!(held(&reader), expected, "{leg}: every row and version");
+            let layout = super::state(&reader);
+            if leg == "a refused step" {
+                let refused = OpenError::Failed {
+                    step: PENDING_STEPS,
+                    class: ErrorClass::Other,
+                    code: rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE,
+                };
+                assert_eq!(answer.map(drop), Err(refused), "{leg}");
+                assert_eq!((layout.1, (layout.2).1), (2, 2), "{leg}: layout 2");
+            } else {
+                assert_eq!((layout.1, (layout.2).1), (3, 3), "{leg}: layout 3");
+                let cell = "SELECT pending_compartment FROM record WHERE key = ?1";
+                let found: Vec<u8> = reader
+                    .query_row(cell, [&key], |row| row.get(0))
+                    .expect("read");
+                assert_eq!(found, compartment, "{leg}: the pending event's compartment");
+                drop(answer.expect("the step runs"));
+            }
+            drop(reader);
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_third_step_s_log_stands_under_its_budget_where_the_fill_and_the_index_builds_write() {
+        use rusqlite::params;
+        use tod_core::records::{SubjectId, encode};
+
+        let dir = layout_2_subjects("budget-heavy", 500);
+        let writer = connect(&dir);
+        let insert = "INSERT INTO record (kind, key, version, body, delivery, pending_source, \
+            pending_since) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)";
+        let mut events = Vec::new();
+        for draw in 1..=200 {
+            let mut arrival = event(draw, &format!("heavy-{draw}"));
+            let subjects = (0..400).map(|n| SubjectId::mint(at(), draw * 1_000 + n));
+            arrival.subjects = subjects
+                .map(|id| id.expect("an id time inside the id range"))
+                .collect();
+            let pending = Record::Event(arrival.clone());
+            let body = encode(&pending).expect("the event encodes");
+            assert!(
+                body.len() > 4_096,
+                "the body stands on overflow pages: {}",
+                body.len()
+            );
+            let source = arrival.delivery_id.source().as_str().as_bytes().to_vec();
+            let since = arrival.created_at.as_millis().cast_signed();
+            let values = params![
+                RecordKind::Event.code(),
+                pending.key().to_bytes(),
+                body,
+                arrival.delivery_id.to_bytes(),
+                source,
+                since
+            ];
+            writer
+                .execute(insert, values)
+                .expect("a pending event of layout 2");
+            events.push(arrival);
+        }
+        drop(writer);
+        assert_eq!(log_bytes(&dir), 0, "the fixture's log is empty");
+        let budget = step_budget(&dir);
+        let frames = (budget - 32).div_ceil(536);
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let store = SqliteStore::open(&dir, clock()).expect("the step's budget fits");
+        let log = log_bytes(&dir);
+        eprintln!("the step's budget {budget} bytes; the log it left {log} bytes");
+        assert_eq!(
+            log,
+            32 + 443 * 4_120,
+            "the step's log, 443 frames over 464 pages"
+        );
+        assert!(
+            log <= 32 + 536 * frames,
+            "the step's log stands under the guard: {log}"
+        );
+        let reader = connect(&dir);
+        let cell = "SELECT pending_compartment FROM record WHERE key = ?1";
+        for arrival in &events {
+            let key = Record::Event(arrival.clone()).key().to_bytes();
+            let found: Vec<u8> = reader
+                .query_row(cell, [&key], |row| row.get(0))
+                .expect("read");
+            assert_eq!(
+                found,
+                arrival.compartment.scope().to_bytes(),
+                "the compartment of {key:?}"
+            );
+        }
+        drop(reader);
+        let again = SqliteStore::open(&dir, clock()).expect("the next open takes the log");
+        assert_eq!(log_bytes(&dir), 0, "the next open emptied the log");
+        drop((store, again));
+        remove(&dir);
+    }
+
+    #[test]
+    fn pending_of_lists_an_event_whose_body_stands_above_its_kind_s_level() {
+        use tod_core::ports::record_store::{IndexEntry, PageLimit, PendingEvent};
+
+        let arrival = event(1, "newer");
+        let source = arrival.delivery_id.source().clone();
+        let (dir, store) = store_with("newer-event", Record::Event(arrival.clone()));
+        drop(store);
+        let kind = RecordKind::Event.code();
+        let raise = format!(
+            "UPDATE record SET body = CAST(x'7f' || substr(body, 2) AS BLOB) WHERE kind = {kind}"
+        );
+        sql(&dir, &raise);
+        let store = SqliteStore::open(&dir, clock()).expect("open");
+        let entry = IndexEntry::PendingSource(source.clone());
+        let read = store
+            .records_with(&entry, None, PageLimit::MAX)
+            .map(|rows| rows.len());
+        let refused = read.map_err(|error| error.kind());
+        assert_eq!(
+            (refused, fault_of(&store)),
+            (Err(PortErrorKind::Refused), None),
+            "records_with"
+        );
+        let listed = store.pending_of(&source, None, PageLimit::MAX);
+        let expected = Ok(vec![PendingEvent::of(&arrival)]);
+        assert_eq!((listed, fault_of(&store)), (expected, None), "pending_of");
         drop(store);
         remove(&dir);
     }

@@ -1472,8 +1472,12 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
     let mut mint = Mint::new();
     let [source, other] =
         ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let (by_key, by_status, by_source) = (CUT + 10, CUT + 20, CUT + 30);
     let events: Vec<Event> = (0..2 * CUT)
-        .map(|_| mint.event(&source, None, EventStatus::Pending))
+        .map(|at| {
+            let held = if at == by_source + 1 { &other } else { &source };
+            mint.event(held, None, EventStatus::Pending)
+        })
         .collect();
     assert!(
         events.is_sorted_by_key(|event| event.id),
@@ -1484,7 +1488,6 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
         .map(|event| (Record::Event(event.clone()), 1))
         .collect();
     layout_2(&dir, &rows);
-    let (by_key, by_status, by_source) = (CUT + 10, CUT + 20, CUT + 30);
     let mut handled = events[by_status].clone();
     handled.status = EventStatus::Handled;
     let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");

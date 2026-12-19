@@ -84,10 +84,16 @@ const LOG_MODE: &str = "set the log's mode";
 /// The first region fits 4,062 frames beside the 136-byte index header; each later region fits 4,096.
 /// `MAX_FRAMES` in `crates/tod-intake-spool/src/lib.rs` uses the same bound.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
+/// `bounded` counts whole frames after `LOG_HEADER`. Using the smallest frame size (a 512-byte page plus a 24-byte
+/// header) keeps the count at least as high as the engine's.
+const LOG_HEADER: u64 = 32;
+const FRAME: u64 = 536;
 const BUDGET: &str = "budget the third step's log";
-const PEAK: &str = "SELECT (2 * page_count + 1) * (page_size + 24) \
-    FROM pragma_page_count(), pragma_page_size()";
+const PEAK: &str = "SELECT (2 * page_count + 1) * (page_size + 24), secure_delete = 1 OR auto_vacuum <> 0 \
+    FROM pragma_page_count(), pragma_page_size(), pragma_secure_delete(), pragma_auto_vacuum()";
+#[cfg(test)]
 thread_local! {
+    /// Each test thread can change its frame limit independently.
     pub(crate) static FRAMES: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FRAMES) };
 }
 const PENDING_STEPS: &str = "run the pending layout steps";
@@ -693,18 +699,23 @@ fn validate(
     if scalar::<bool>(connection, TEMPORARY_OBJECTS, TEMPORARY)? {
         return Err(OpenError::setting(TEMPORARY));
     }
-    let (current, mut meta, mut schema) = transaction(
+    let (current, mut meta, mut schema, peak) = transaction(
         connection,
         TransactionBehavior::Deferred,
         "run the checks",
-        |guard| check(guard, steps, main),
+        |guard| {
+            let (current, meta, schema) = check(guard, steps, main)?;
+            let early = filled && meta.layout >= layout::LEAST_POPULATED;
+            let peak = early && layout::third_pending(steps, current);
+            let peak = if peak { Some(step_peak(guard)?) } else { None };
+            Ok((current, meta, schema, peak))
+        },
     )?;
     // The engine marks the store read-only at its first read where the header's write version is above 2.
     writable(connection, "check that the store file writes")?;
     if !up_to_date(current, steps, meta) {
-        let third = steps[current..].contains(&layout::STEPS[2]);
-        if filled && third && meta.layout >= layout::LEAST_POPULATED {
-            room(connection, 0)?;
+        if let Some(peak) = peak {
+            step_room(peak, 0)?;
             empty_log(connection, main, sync)?;
         }
         (meta, schema) = migrate(connection, steps, main)?;
@@ -814,8 +825,9 @@ fn migrate(
                         least: layout::LEAST_POPULATED,
                     });
                 }
-                if steps[current..].contains(&layout::STEPS[2]) {
-                    room(guard, log_len(main).map_err(OpenError::io(BUDGET))?)?;
+                if layout::third_pending(steps, current) {
+                    let log = log_len(main).map_err(OpenError::io(BUDGET))?;
+                    step_room(step_peak(guard)?, log)?;
                 }
                 layout::apply(guard, steps, current).map_err(OpenError::engine(PENDING_STEPS))?;
             }
@@ -1266,16 +1278,42 @@ fn run_user() -> std::io::Result<u32> {
 /// after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its 24-byte
 /// header, so the count is never below the engine's.
 fn bounded(log: &fs::Metadata) -> Result<(), OpenError> {
-    if log.len().saturating_sub(32) / 536 > FRAMES.with(std::cell::Cell::get) {
+    if log.len() >= admitted() + FRAME {
         return Err(OpenError::setting(LOG_LENGTH));
     }
     Ok(())
 }
 
-fn room(connection: &Connection, log: u64) -> Result<(), OpenError> {
-    let peak: i64 = scalar(connection, PEAK, BUDGET)?;
-    let budget = log + 32 + peak.cast_unsigned();
-    let admitted = FRAMES.with(std::cell::Cell::get) * 536 + 32;
+#[cfg(not(test))]
+const fn frames() -> u64 {
+    MAX_FRAMES
+}
+
+#[cfg(test)]
+fn frames() -> u64 {
+    FRAMES.with(std::cell::Cell::get)
+}
+
+fn admitted() -> u64 {
+    LOG_HEADER + FRAME * frames()
+}
+
+/// `step_peak` returns the third step's peak log size in bytes and whether `secure_delete` equals 1 or
+/// `auto_vacuum` is nonzero.
+fn step_peak(connection: &Connection) -> Result<(u64, bool), OpenError> {
+    let read = connection.query_row(PEAK, [], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?)));
+    let (peak, unbudgeted) = read.map_err(OpenError::engine(BUDGET))?;
+    Ok((peak.cast_unsigned(), unbudgeted))
+}
+
+/// `step_room` rejects the third step with `OpenError::setting(BUDGET)` when `secure_delete` equals 1 or
+/// `auto_vacuum` is nonzero. Otherwise, `step_room` returns `OpenError::LogBudget` when
+/// `log + LOG_HEADER + peak > admitted()`.
+fn step_room((peak, unbudgeted): (u64, bool), log: u64) -> Result<(), OpenError> {
+    if unbudgeted {
+        return Err(OpenError::setting(BUDGET));
+    }
+    let (budget, admitted) = (log + LOG_HEADER + peak, admitted());
     if budget > admitted {
         return Err(OpenError::LogBudget {
             step: BUDGET,

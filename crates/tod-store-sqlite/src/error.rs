@@ -102,7 +102,7 @@ pub enum OpenError {
     InTransaction,
     /// A pending step's log budget exceeds the bytes the frame guard admits.
     LogBudget {
-        /// `step` names the pending step whose log budget exceeds the guard's limit.
+        /// `step` identifies the pending step by its budget-check label.
         step: &'static str,
         /// The step's log budget in bytes.
         budget: u64,

@@ -60,7 +60,8 @@ CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE
 ";
 
 /// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`. The
-/// `SELECT` casts non-null, non-integer `kind` and `version` values to BLOBs, which the `STRICT` table refuses.
+/// `SELECT` casts REAL, TEXT and BLOB values in `kind`, `version` and `pending_since` to BLOBs, which the `STRICT`
+/// table refuses.
 const STEP_3: &str = "\
 CREATE TABLE record_rows (
   kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
@@ -98,6 +99,10 @@ CREATE INDEX record_claimable_from ON record (claimable_from, key, kind) WHERE c
 CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
   WHERE open_wait_deadline IS NOT NULL;
 ";
+
+pub(crate) fn third_pending(steps: &[&str], current: usize) -> bool {
+    steps[current..].contains(&STEP_3)
+}
 
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
 pub(crate) type SchemaRow = [(Type, Vec<u8>); 4];
@@ -203,25 +208,28 @@ pub(crate) fn apply(
     connection.execute_batch(&format!("PRAGMA main.user_version = {layout}"))
 }
 
+/// SQLite treats `+kind = ?1` as a row filter, so `record_pending_source` supplies the full `ORDER BY` and the scan
+/// stops after `?2` matching rows.
+pub(crate) const FILL_PENDING: [&str; 2] = [
+    "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+     WHERE pending_source IS NOT NULL AND +kind = ?1 ORDER BY pending_source, kind, key LIMIT ?2",
+    "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+     WHERE pending_source IS NOT NULL AND +kind = ?1 AND (pending_source, kind, key) > (?3, ?1, ?4) \
+     ORDER BY pending_source, kind, key LIMIT ?2",
+];
+
 /// `fill` writes the decoded event's compartment scope to `pending_compartment` only when the event ID matches
 /// `key` and a `PendingSource` entry matches `pending_source`. It reads `record_pending_source` in pages of up to
 /// `FILL_PAGE` rows. `fill` updates matching rows before reading the next page, which starts strictly after the
 /// previous page's last `(pending_source, key)` pair.
 fn fill(connection: &Transaction<'_>) -> rusqlite::Result<()> {
     const FILL_PAGE: i64 = 64;
-    const PENDING: [&str; 2] = [
-        "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
-         WHERE pending_source IS NOT NULL AND kind = ?1 ORDER BY pending_source, kind, key LIMIT ?2",
-        "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
-         WHERE pending_source IS NOT NULL AND kind = ?1 AND (pending_source, kind, key) > (?3, ?1, ?4) \
-         ORDER BY pending_source, kind, key LIMIT ?2",
-    ];
     const FILL: &str =
         "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
     let kind = RecordKind::Event;
     let (mut first, mut next) = (
-        connection.prepare(PENDING[0])?,
-        connection.prepare(PENDING[1])?,
+        connection.prepare(FILL_PENDING[0])?,
+        connection.prepare(FILL_PENDING[1])?,
     );
     let mut write = connection.prepare(FILL)?;
     let mut after: Option<(Vec<u8>, Vec<u8>)> = None;
