@@ -2652,7 +2652,7 @@ mod held_words_go_through_the_front {
             let marker = format!("caller-text-{}", task_id());
             let root = dir.root().display();
             let script = format!(
-                "#!/bin/sh\necho $$ >> \"{root}/starts\"\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
+                "#!/bin/sh\necho $$ >> \"{root}/starts\"\n[ \"$(/usr/bin/wc -l < \"{root}/starts\")\" -gt \"$(/bin/cat \"{root}/allowed\")\" ] && exit 98\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
             );
             let program = dir.root().join("client");
             std::fs::write(&program, script).expect("the stand-in");
@@ -2699,6 +2699,8 @@ mod held_words_go_through_the_front {
             reply: impl FnOnce(&[String]) -> Reply,
         ) -> (Exit, String) {
             let pipe = self.dir.root().join("answer");
+            let allowed = (self.starts() + 1).to_string();
+            std::fs::write(self.dir.root().join("allowed"), allowed).expect("the allowance");
             let (sender, seen) = mpsc::channel();
             std::thread::scope(|scope| {
                 let ended = sender.clone();
@@ -2936,26 +2938,23 @@ mod held_words_go_through_the_front {
         settle(&case);
         let served = Served::new(&case, &clock, quiet());
         let front = Front::new();
-        let pipe = front.dir.root().join("answer");
+        let kept = Arc::new(Mutex::new(None));
+        let (pipe, held) = (front.dir.root().join("answer"), Arc::clone(&kept));
         let mut client = front.client();
         client.wait = Box::new(move |_, _| {
-            drop(std::fs::OpenOptions::new().write(true).open(&pipe));
+            *held.lock().expect("the writer") =
+                std::fs::File::options().write(true).open(&pipe).ok();
             false
         });
         let given = (named(case.root()), client);
-        let ran = front.ran(
-            &word(&["pause", &case.root().display().to_string()]),
-            given,
-            |_| None,
-        );
+        let command = word(&["pause", &case.root().display().to_string()]);
+        let ran = front.ran(&command, given, |_| None);
         assert_eq!(ran, failed("pause", UNREAD));
         let pid = std::fs::read_to_string(front.dir.root().join("starts")).expect("the start");
         let proc = Path::new("/proc").join(pid.trim());
         assert!(!proc.exists(), "the reader killed and reaped the stand-in");
-        assert!(
-            served.reads.try_recv().is_err(),
-            "the listener handled no request"
-        );
+        drop(kept);
+        assert!(served.reads.try_recv().is_err(), "no request");
         front.finish();
         served.close();
         case.finish();
@@ -2965,13 +2964,15 @@ mod held_words_go_through_the_front {
     fn an_output_that_is_no_answer_reads_as_no_answer() {
         let front = Front::new();
         let root = front.scratch.root().to_path_buf();
+        let mut padded = br#"{"v":1,"exit":0,"out":[],"err":[]}"#.to_vec();
+        padded.resize(OPERATOR_BOUND + 1, b' ');
         let rows: [(u8, Vec<u8>); 8] = [
             (0, Vec::new()),
             (0, b"no JSON".to_vec()),
             (0, br#"{"v":2,"exit":0,"out":[],"err":[]}"#.to_vec()),
             (0, br#"{"v":1,"exit":7,"out":[],"err":[]}"#.to_vec()),
             (0, br#"{"v":1,"exit":0,"out":[]}"#.to_vec()),
-            (0, vec![b' '; OPERATOR_BOUND + 1]),
+            (0, padded),
             (252, Vec::new()),
             (253, Vec::new()),
         ];
@@ -3033,16 +3034,11 @@ mod held_words_go_through_the_front {
             with(2, Some("-x")),
             with(1, None),
         ];
-        for values in rows {
-            let shown = format!("{values:?}");
-            let given = (values, front.client());
-            let ran = front.ran(
-                &word(&["resume", &root.display().to_string()]),
-                given,
-                |_| None,
-            );
+        let command = word(&["resume", &root.display().to_string()]);
+        for (at, values) in rows.into_iter().enumerate() {
+            let ran = front.ran(&command, (values, front.client()), |_| None);
             let line = format!("tod resume: {UNNAMED}\n");
-            assert_eq!(ran, (Exit::Held, String::new(), line), "{shown}");
+            assert_eq!(ran, (Exit::Held, String::new(), line), "row {at}");
         }
         assert_eq!(front.starts(), 0, "no client started");
         other.finish();
