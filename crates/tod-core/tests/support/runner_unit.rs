@@ -1513,6 +1513,8 @@ impl ScriptedPeer for StopsInItsMove {
         let live = [RunEvent::Asked(1), RunEvent::Answered(1, reply.clone())];
         assert_eq!(runner.log(self.run), live, "the live log ahead of the stop");
         assert_eq!(runner.stop(self.run, task()), Ok(()));
+        assert!(runner.log(self.run).is_empty());
+        assert_eq!(runner.lock().runs[&self.run].log.capacity(), 0);
         self.after_stop.clone()
     }
 }
