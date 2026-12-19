@@ -169,6 +169,9 @@ impl SlotContext {
         let engine = &self.shared.engine;
         engine.start(self.slot, &verb, lease);
         let result = run(&self.filled.kernel);
+        if let Err(error) = &result {
+            engine.answered(self.slot, error);
+        }
         engine.end(self.slot, &verb, None);
         result
     }
@@ -1347,6 +1350,104 @@ pub fn woke(task: TaskId, ahead: Option<&Task>, behind: Option<&Task>, puts: &[T
     tally
 }
 
+/// `steps` predicts the task a step's commit stores from the pre-commit task `ahead`.
+#[must_use]
+pub fn steps(ahead: &Task, then: StepEnd, unlisted: bool) -> Task {
+    let mut task = ahead.clone();
+    task.grants_since_step = 0;
+    task.state = match then {
+        StepEnd::Continue => TaskState::Running,
+        StepEnd::Park => TaskState::Waiting,
+        StepEnd::Finish => TaskState::Done,
+    };
+    if then == StepEnd::Park && task.woken {
+        task.state = TaskState::Pending;
+        task.woken = false;
+    } else if then == StepEnd::Continue && unlisted {
+        task.woken = true;
+    }
+    task
+}
+
+/// `stepped` checks the task transition and the intents of a `CommitStep` commit. `unlisted` says the commit
+/// put an event that the step does not list as handled. `unput` holds the key of each operation of the task
+/// that stood `Intended` ahead of the commit at a destination the step names and that the commit left out of
+/// its puts.
+pub fn stepped(
+    task: TaskId,
+    then: StepEnd,
+    (ahead, behind): (Option<&Task>, Option<&Task>),
+    unlisted: bool,
+    unput: &[Key],
+    unstated: &[Key],
+) -> Tally {
+    const NAME: &str = "stepped";
+    let mut tally = rule(NAME, true);
+    let stated = ahead.map(|ahead| steps(ahead, then, unlisted));
+    if stated.as_ref() != behind {
+        fail(&mut tally, NAME, "stepped.task", Key::Task(task));
+    }
+    if then != StepEnd::Finish {
+        for key in unput {
+            fail(&mut tally, NAME, "stepped.intent", key.clone());
+        }
+    }
+    for key in unstated {
+        fail(&mut tally, NAME, "stepped.put", key.clone());
+    }
+    tally
+}
+
+/// A new or replaced intent needs `ROOM` store versions: one for its payload's put and three for its send.
+pub const ROOM: u64 = 4;
+
+/// `ranged` holds where `max`, the store's greatest version, leaves an absent row fewer than `ROOM` versions,
+/// or a record in `view` has fewer than `ROOM` versions of headroom.
+#[must_use]
+pub fn ranged(view: &Snapshot, max: u64) -> bool {
+    let short = |held: &Versioned| held.version() > max - ROOM;
+    max < ROOM || view.records().values().any(short)
+}
+
+/// The engine's record of one verb call between its marks. `moved`: a commit applied in the run. `stored`: the
+/// calling slot put a payload. `committed`: the calling slot sent a commit. `ranged`: `ranged` holds of the
+/// store behind the call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Called {
+    pub moved: bool,
+    pub stored: bool,
+    pub committed: bool,
+    pub ranged: bool,
+}
+
+pub fn answered(mark: &Mark, error: &KernelError, called: Called) -> Tally {
+    const NAME: &str = "answered";
+    let Some(lease) = &mark.lease else {
+        return rule(NAME, false);
+    };
+    let step = match &mark.verb {
+        Verb::CommitStep { then, .. } => Some(*then),
+        _ => None,
+    };
+    let requests = matches!(mark.verb, Verb::RequestEffect(_));
+    let clause = match error {
+        KernelError::OutOfRange if step.is_some() || requests => {
+            (!called.ranged).then_some("answer.range")
+        }
+        KernelError::Contended => (!called.moved).then_some("answer.contended"),
+        KernelError::TooLarge if step.is_some_and(|then| then != StepEnd::Finish) => {
+            let unsent = called.stored && !called.committed && !called.moved;
+            unsent.then_some("answer.payload")
+        }
+        _ => return rule(NAME, false),
+    };
+    let mut tally = rule(NAME, true);
+    if let Some(clause) = clause {
+        fail(&mut tally, NAME, clause, Key::Task(lease.task));
+    }
+    tally
+}
+
 fn settles(
     correlation: CorrelationId,
     lease: &Lease,
@@ -2056,9 +2157,10 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            COMPOSED, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
-            Unproven, admitted, changed, commit_step, counted, denied, finished, finished_by,
-            found, grounds, planned, registration, reread, unproven, wakes, woke,
+            COMPOSED, Called, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, ROOM, Refusal,
+            UNCOUNTED, Unproven, admitted, answered, changed, commit_step, counted, denied,
+            finished, finished_by, found, grounds, planned, ranged, registration, reread, stepped,
+            steps, unproven, wakes, woke,
         };
         use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -2333,6 +2435,141 @@ mod tests {
             let tally = woke(task(), None, Some(&parked), &[task()]);
             let both = [fails("woke.task", task()), fails("woke.put", task())];
             assert_eq!(concerns(&tally), both);
+        }
+
+        #[test]
+        fn stepped_fails_a_task_stored_in_another_form_and_an_intent_the_commit_leaves_out() {
+            use tod_core::records::TaskState::{Done, Pending, Running, Waiting};
+            use tod_core::verbs::StepEnd::{Continue, Finish, Park};
+            let held = |state, woken, grants| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.state, held.woken, held.grants_since_step) = (state, woken, grants);
+                held
+            };
+            let rows = [
+                (false, Continue, false, Running, false),
+                (false, Continue, true, Running, true),
+                (true, Continue, false, Running, true),
+                (false, Park, false, Waiting, false),
+                (true, Park, false, Pending, false),
+                (false, Finish, false, Done, false),
+                (true, Finish, true, Done, true),
+            ];
+            let own = Key::Task(task());
+            let intent = Key::Operation(operation().id);
+            let fails = |clause, key: &Key| (clause, Concern::Key(key.clone()));
+            for (woken, then, unlisted, state, bit) in rows {
+                let (ahead, behind) = (held(Running, woken, 3), held(state, bit, 0));
+                assert_eq!(steps(&ahead, then, unlisted), behind);
+                let rows = (Some(&ahead), Some(&behind));
+                let tally = stepped(task(), then, rows, unlisted, &[], &[]);
+                assert_eq!((concerns(&tally), tally.premises["stepped"]), (vec![], 1));
+                for wrong in [held(state, !bit, 0), held(state, bit, 3), ahead.clone()] {
+                    let rows = (Some(&ahead), Some(&wrong));
+                    let tally = stepped(task(), then, rows, unlisted, &[], &[]);
+                    assert_eq!(concerns(&tally), [fails("stepped.task", &own)]);
+                }
+                let left = std::slice::from_ref(&intent);
+                let tally = stepped(task(), then, rows, unlisted, left, &[]);
+                let unput = (then != Finish).then(|| fails("stepped.intent", &intent));
+                assert_eq!(concerns(&tally), Vec::from_iter(unput));
+                let tally = stepped(task(), then, rows, unlisted, &[], left);
+                assert_eq!(concerns(&tally), [fails("stepped.put", &intent)]);
+            }
+            let stored = held(Waiting, false, 0);
+            let tally = stepped(task(), Park, (None, Some(&stored)), false, &[], &[]);
+            assert_eq!(concerns(&tally), [fails("stepped.task", &own)]);
+        }
+
+        #[test]
+        fn answered_fails_an_error_whose_ground_the_call_did_not_show() {
+            use tod_core::verbs::StepEnd::{Continue, Finish, Park};
+            use tod_kernel::KernelError::{Contended, IllegalTransition, OutOfRange, TooLarge};
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            let mark = |verb| Mark {
+                slot: SlotId(0),
+                verb,
+                lease: Some(lease.clone()),
+            };
+            let step = |then| {
+                mark(Verb::CommitStep {
+                    then,
+                    handled: Vec::new(),
+                    waits: Vec::new(),
+                    destinations: vec![to(0)],
+                })
+            };
+            let (go, park, finish) = (step(Continue), step(Park), step(Finish));
+            let request = mark(Verb::RequestEffect(to(0)));
+            let register = mark(Verb::RegisterWait(correlation()));
+            let dispatch = mark(Verb::Dispatch(operation().id));
+            let quiet = Called::default();
+            let fails = |clause| vec![(clause, Concern::Key(Key::Task(task())))];
+            let read = |tally: Tally| (concerns(&tally), tally.premises["answered"]);
+            for mark in [&go, &park, &finish, &request] {
+                let failed = read(answered(mark, &OutOfRange, quiet));
+                assert_eq!(failed, (fails("answer.range"), 1));
+                let ranged = Called {
+                    ranged: true,
+                    ..quiet
+                };
+                assert_eq!(read(answered(mark, &OutOfRange, ranged)), (vec![], 1));
+            }
+            for mark in [&register, &dispatch] {
+                assert_eq!(read(answered(mark, &OutOfRange, quiet)), (vec![], 0));
+            }
+            for mark in [&go, &park, &finish, &request, &register, &dispatch] {
+                let failed = read(answered(mark, &Contended, quiet));
+                assert_eq!(failed, (fails("answer.contended"), 1));
+                let moved = Called {
+                    moved: true,
+                    ..quiet
+                };
+                assert_eq!(read(answered(mark, &Contended, moved)), (vec![], 1));
+                assert_eq!(read(answered(mark, &IllegalTransition, quiet)), (vec![], 0));
+            }
+            let stored = Called {
+                stored: true,
+                ..quiet
+            };
+            let committed = Called {
+                committed: true,
+                ..stored
+            };
+            for mark in [&go, &park] {
+                let failed = read(answered(mark, &TooLarge, stored));
+                assert_eq!(failed, (fails("answer.payload"), 1));
+                let moved = Called {
+                    moved: true,
+                    ..stored
+                };
+                for called in [quiet, committed, moved] {
+                    assert_eq!(read(answered(mark, &TooLarge, called)), (vec![], 1));
+                }
+            }
+            for mark in [&finish, &request, &register, &dispatch] {
+                assert_eq!(read(answered(mark, &TooLarge, stored)), (vec![], 0));
+            }
+            let unleased = Mark {
+                lease: None,
+                ..go.clone()
+            };
+            assert_eq!(read(answered(&unleased, &Contended, quiet)), (vec![], 0));
+        }
+
+        #[test]
+        fn ranged_reads_the_versions_left_to_a_record_and_to_an_absent_row() {
+            let at = |version| {
+                let held = Versioned::new(Record::Operation(operation()), version);
+                Snapshot::new(START, [held], Vec::new(), Vec::new())
+            };
+            let none = snapshot(Vec::new());
+            assert!(!ranged(&none, u64::MAX));
+            assert!(!ranged(&none, ROOM));
+            assert!(ranged(&none, ROOM - 1));
+            assert!(!ranged(&at(1), u64::MAX));
+            assert!(!ranged(&at(6), 10));
+            assert!(ranged(&at(7), 10));
         }
 
         #[test]

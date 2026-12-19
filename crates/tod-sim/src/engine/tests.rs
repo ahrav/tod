@@ -1096,6 +1096,83 @@ fn a_settlement_that_leaves_a_running_task_unwoken_fails_the_call_rule() {
     assert_ne!(failed, Some(FailureId::Clause("woke.task".to_owned())));
 }
 
+fn stepping(form: u8) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    let (mut asked, mut done) = (false, false);
+    let role = holder(move |ctx, event, lease| {
+        if matches!(form, 0 | 2) && !std::mem::replace(&mut asked, true) {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let effects = (!matches!(form, 1 | 5)).then(send_request);
+        let effects = effects.into_iter().collect();
+        let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+        let verb = crate::roles::step_verb(&step);
+        let answer = match form {
+            0 => ctx.call(verb, Some(&lease), |kernel| {
+                kernel.commit_step(&lease, step)
+            }),
+            3 => ctx.call(verb, Some(&lease), |_| Err(KernelError::Contended)),
+            4 => ctx.call(verb, Some(&lease), |_| Err(KernelError::OutOfRange)),
+            _ => {
+                let host = ctx.world().host().record_store();
+                let row = host.get(&Key::Task(lease.task)).expect("a read");
+                let row = row.expect("the leased task");
+                let Record::Task(mut task) = row.record().clone() else {
+                    panic!("a task row");
+                };
+                (task.grants_since_step, task.woken) = (0, matches!(form, 1 | 5));
+                let expect = Expect::Version(row.version());
+                let mut put = Transaction::new().put(Record::Task(task), expect);
+                if form == 5 {
+                    let row = host.get(&Key::Event(event)).expect("a read");
+                    let row = row.expect("the task's event");
+                    put = put.put(row.record().clone(), Expect::Version(row.version()));
+                }
+                let store = Arc::clone(ctx.store());
+                ctx.call(verb, Some(&lease), |_| {
+                    store.commit(put).map_err(|_| KernelError::Unavailable)
+                })
+            }
+        };
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_step_whose_commit_or_error_departs_from_the_rig_s_statement_fails_its_call_rule() {
+    let clause = |name: &str| Some(FailureId::Clause(name.to_owned()));
+    let failed = |form, oracle| {
+        let report = run(stepping(form), CASE, 0, oracle);
+        report.failure.map(|failure| failure.id)
+    };
+    let rows = [
+        (1, "stepped.task"),
+        (2, "stepped.intent"),
+        (3, "answer.contended"),
+        (4, "answer.range"),
+        (5, "stepped.put"),
+    ];
+    let reference = run(stepping(0), CASE, 0, Oracle::On);
+    assert_eq!(reference.premises["stepped"], 1);
+    assert_eq!(counted(&reference, witness::STEP_REPLACED), 1);
+    let kept = reference.failure.map(|failure| failure.id);
+    for (form, name) in rows {
+        assert_ne!(kept, clause(name));
+        assert_eq!(failed(form, Oracle::On), clause(name));
+        assert_ne!(failed(form, Oracle::Off), clause(name));
+    }
+}
+
 fn finishing() -> Verb {
     Verb::CommitStep {
         then: StepEnd::Finish,

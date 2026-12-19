@@ -23,6 +23,7 @@ use tod_core::records::{
     Serves, SourceId, TaskId, Timestamp, WaitState,
 };
 use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
+use tod_kernel::KernelError;
 
 use crate::report::Decision;
 
@@ -359,6 +360,8 @@ pub trait Engine: Send + Sync {
     fn start(&self, slot: SlotId, verb: &Verb, lease: Option<&Lease>);
 
     fn end(&self, slot: SlotId, verb: &Verb, probe: Option<&Probe>);
+
+    fn answered(&self, _slot: SlotId, _error: &KernelError) {}
 
     /// For both live and dead slots, the wrapper calls `local` once per `Clock::now` or `Entropy::next_u128`
     /// call. If `local` returns `true`, the wrapper calls the adapter; if it returns `false`, the wrapper panics

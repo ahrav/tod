@@ -863,8 +863,11 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 39] = [
+    const WITNESSES: [(&str, Option<&str>); 42] = [
         (engine::ROW_2, None),
+        (engine::STEP_REPLACED, None),
+        (engine::STEP_UNLISTED, None),
+        (engine::STEP_WOKEN, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
         (roles::ROW_4_RECORD_RECEIPT, Some("sim::i2::")),
@@ -925,6 +928,7 @@ mod witness {
     fn dev_seeds_reach_every_witness() {
         let premises = [
             ("end_work", "sim::i2::"),
+            ("stepped", "sim::i2::"),
             ("i6_c", "sim::i6::"),
             ("fact_paths", "sim::i11::"),
         ];

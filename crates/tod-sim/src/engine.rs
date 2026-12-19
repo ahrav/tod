@@ -27,6 +27,7 @@ use tod_core::records::{
     TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
+use tod_kernel::KernelError;
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
@@ -43,8 +44,9 @@ use crate::roles::{Did, Role, classify, fenced, settled};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, changed,
-    commit_step, counted, finished_by, grounds, registration, woke,
+    Attempt, Called, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted,
+    answered, changed, commit_step, counted, finished_by, grounds, ranged, registration, stepped,
+    woke,
 };
 use crate::world::World;
 
@@ -85,6 +87,11 @@ struct Flight {
     /// order, including repeats.
     reads: Option<Vec<Reading>>,
     finish: bool,
+    /// The run's count of applied commits at the start mark.
+    applied: u64,
+    /// `payload` becomes `true` when a `BlobPut` call for the slot receives `Grant::Proceed` or
+    /// `Grant::ApplyAndFail`.
+    payload: bool,
 }
 
 /// `Acks` tracks lost and pending acknowledgements for `fault.ack_again`. `lost` holds, per source, each
@@ -1263,6 +1270,12 @@ impl Run {
         {
             flight.commit_attempts = flight.commit_attempts.saturating_add(1);
         }
+        if call.method == Method::BlobPut
+            && matches!(grant, Grant::Proceed | Grant::ApplyAndFail)
+            && let Some(flight) = core.flights.get_mut(&slot)
+        {
+            flight.payload = true;
+        }
         let acked = positions.first().map_or(0, |(_, acked)| *acked);
         match (grant, call.method) {
             (Grant::Crash, method) => {
@@ -1356,6 +1369,19 @@ impl Run {
         if let Some(settled) = &rules.woke {
             let (ahead, behind) = (settled.ahead.as_ref(), settled.behind.as_ref());
             let tally = woke(settled.task, ahead, behind, &settled.puts);
+            fold(&mut scratch, ordinal, &after, tally, None);
+        }
+        if let Some(shown) = &rules.stepped {
+            let rows = (shown.ahead.as_ref(), shown.behind.as_ref());
+            let (unput, unstated) = (&shown.unput, &shown.unstated);
+            let tally = stepped(
+                shown.task,
+                shown.then,
+                rows,
+                shown.unlisted,
+                unput,
+                unstated,
+            );
             fold(&mut scratch, ordinal, &after, tally, None);
         }
         if let Some((mark, room, reads)) = &rules.finished {
@@ -1517,6 +1543,7 @@ struct Rules {
     admitted: Option<Mark>,
     changed: Option<(Mark, Vec<Key>)>,
     woke: Option<witness::Settled>,
+    stepped: Option<witness::Stepped>,
     finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
 }
 
@@ -1884,6 +1911,18 @@ impl Engine for Run {
             if let Some(settled) = &shown.settled {
                 core.count(witness::slept(verb, settled.ahead.as_ref()));
             }
+            if let Some(shown) = &shown.stepped {
+                for _ in 0..shown.replaced {
+                    core.count(witness::STEP_REPLACED);
+                }
+                if shown.unlisted {
+                    core.count(witness::STEP_UNLISTED);
+                }
+                let woken = shown.ahead.as_ref().is_some_and(|task| task.woken);
+                if woken && shown.then == StepEnd::Park {
+                    core.count(witness::STEP_WOKEN);
+                }
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -1986,6 +2025,7 @@ impl Engine for Run {
             let start = flight.start.clone();
             let mut rules = Rules::default();
             rules.woke.clone_from(&shown.settled);
+            rules.stepped.clone_from(&shown.stepped);
             if applied && matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
                 rules.changed = Some((mark.clone(), shown.same.clone()));
             }
@@ -2173,8 +2213,56 @@ impl Engine for Run {
             completion_pending,
             reads,
             finish,
+            applied: self.applied.load(Ordering::Relaxed),
+            payload: false,
         };
         core.flights.insert(slot, flight);
+    }
+
+    fn answered(&self, slot: SlotId, error: &KernelError) {
+        use KernelError::{Contended, OutOfRange, TooLarge};
+        let name = match error {
+            Contended => witness::FENCED_CONTENDED,
+            OutOfRange => witness::FENCED_OUT_OF_RANGE,
+            TooLarge => witness::FENCED_TOO_LARGE,
+            _ => return,
+        };
+        if self.failed() {
+            return;
+        }
+        let (flight, ordinal, last) = {
+            let mut core = self.core();
+            let flight = core.flights.get(&slot);
+            let flight = flight.map(|f| (f.mark.clone(), f.applied, f.payload, f.commit_attempts));
+            if flight
+                .as_ref()
+                .is_some_and(|(mark, ..)| mark.lease.is_some())
+            {
+                core.count(name);
+            }
+            (flight, core.snapshots, core.last.clone())
+        };
+        let Some((mark, applied, stored, commits)) = flight else {
+            return;
+        };
+        if self.oracle == Oracle::Off {
+            return;
+        }
+        let view = match (error, last) {
+            (Contended | TooLarge, Some(last)) => last,
+            _ => self.standing(),
+        };
+        let max = self.world.host().record_store().max_version();
+        let called = Called {
+            moved: applied != self.applied.load(Ordering::Relaxed),
+            stored,
+            committed: commits > 0,
+            ranged: *error == OutOfRange && ranged(&view, max),
+        };
+        let mut scratch = Report::new("", 0);
+        let tally = answered(&mark, error, called);
+        fold(&mut scratch, ordinal, &view, tally, None);
+        self.merge(scratch);
     }
 
     fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {

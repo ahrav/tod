@@ -13,7 +13,7 @@ use tod_core::records::{
     CorrelationId, DestinationId, EventStatus, FencingToken, Key, OperationState, Serves, SourceId,
     Task, TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::Lease;
+use tod_core::verbs::{Lease, StepEnd};
 
 use crate::faults::FencedVerb;
 use crate::ports::{Call, Completion, Keys, Method, OperationPut, Outcome, TaskPut, Verb, WaitPut};
@@ -75,6 +75,12 @@ pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
 /// An applied `intake` commit that consumed a delivery whose key a push ahead of its read holds, one count a
 /// commit.
 pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
+pub const STEP_REPLACED: &str = "step.replaced";
+pub const STEP_UNLISTED: &str = "step.unlisted";
+pub const STEP_WOKEN: &str = "step.woken";
+pub const FENCED_CONTENDED: &str = "fenced.contended";
+pub const FENCED_OUT_OF_RANGE: &str = "fenced.out_of_range";
+pub const FENCED_TOO_LARGE: &str = "fenced.too_large";
 
 macro_rules! same_names {
     ($($verb:literal),* $(,)?) => {
@@ -360,6 +366,11 @@ pub(crate) struct Ahead {
     rows: Vec<(Key, Record)>,
     /// The first `Open` wait among the commit's puts, with its task as the store holds it.
     slept: Option<(CorrelationId, TaskId, Option<Task>)>,
+    /// `task` captures the leased task before the step commits.
+    task: Option<Task>,
+    /// `intents` holds the key of each `Intended` operation that is the task's one operation at a destination
+    /// the step names.
+    intents: Vec<Key>,
 }
 
 impl Ahead {
@@ -412,10 +423,20 @@ impl Ahead {
                 let held = world.task(*task);
                 ahead.live = held.is_some_and(|held| held.state != TaskState::Cancelled);
             }
-            (Verb::CommitStep { destinations, .. }, Some(lease)) if !destinations.is_empty() => {
+            (Verb::CommitStep { destinations, .. }, Some(lease)) => {
+                ahead.task = world.task(lease.task);
+                if destinations.is_empty() {
+                    return ahead;
+                }
                 let held = world.task_operations(lease.task);
                 let free = |to: &&DestinationId| held.iter().all(|op| op.destination != **to);
                 ahead.free = destinations.iter().filter(free).cloned().collect();
+                let intended = |to: &DestinationId| {
+                    let mut at = held.iter().filter(|op| op.destination == *to);
+                    let lone = at.next().filter(|_| at.next().is_none())?;
+                    (lone.state == OperationState::Intended).then_some(Key::Operation(lone.id))
+                };
+                ahead.intents = destinations.iter().filter_map(intended).collect();
             }
             _ => {}
         }
@@ -454,6 +475,54 @@ pub(crate) struct Applied {
     pub(crate) same: Vec<Key>,
     /// The commit moved a wait from `Open` to `Completed` or `TimedOut`.
     pub(crate) settled: Option<Settled>,
+    pub(crate) stepped: Option<Stepped>,
+}
+
+/// `unput` lists the keys from `ahead.intents` that the commit omitted from `puts`, and `replaced` counts the
+/// keys from `ahead.intents` present in `puts`. `unstated` lists the keys of `puts` that `states` rejects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stepped {
+    pub(crate) task: TaskId,
+    pub(crate) then: StepEnd,
+    pub(crate) ahead: Option<Task>,
+    pub(crate) behind: Option<Task>,
+    pub(crate) unlisted: bool,
+    pub(crate) unput: Vec<Key>,
+    pub(crate) replaced: usize,
+    pub(crate) unstated: Vec<Key>,
+}
+
+/// `held` is the record under `key` before the commit.
+fn states(world: &World, mark: &Mark, key: &Key, held: Option<&Record>) -> bool {
+    let (
+        Verb::CommitStep {
+            then,
+            handled,
+            waits,
+            destinations,
+        },
+        Some(lease),
+    ) = (&mark.verb, &mark.lease)
+    else {
+        return false;
+    };
+    let named = |to: &DestinationId| *then != StepEnd::Finish && destinations.contains(to);
+    match (key, held) {
+        (Key::Task(task), _) => *task == lease.task,
+        (Key::Wait(id), None) => waits.contains(id),
+        (Key::Event(id), Some(Record::Event(event))) => {
+            let completes = event.correlation_id.is_some_and(|id| waits.contains(&id));
+            handled.contains(id) || (event.status == EventStatus::Pending && completes)
+        }
+        (Key::Operation(_), Some(Record::Operation(stored))) => {
+            stored.state == OperationState::Intended && named(&stored.destination)
+        }
+        (Key::Operation(_), None) => match world.read(key) {
+            Some(Record::Operation(new)) => new.task == lease.task && named(&new.destination),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// `ahead` and `behind` capture the wait's task before and after the settlement commit. `puts` holds the tasks
@@ -501,6 +570,15 @@ impl Applied {
             _ => Vec::new(),
         };
         let settled = ahead.slept.filter(|(id, ..)| closed(*id));
+        let unstated = match (mark, &call.keys) {
+            (Some(mark), Keys::Puts(puts)) if first => {
+                let held = |key: &Key| ahead.rows.iter().find(|(at, _)| at == key);
+                let stray =
+                    |key: &&Key| !states(world, mark, key, held(key).map(|(_, record)| record));
+                puts.iter().filter(stray).cloned().collect()
+            }
+            _ => Vec::new(),
+        };
         let mut shown = Self {
             advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
             same: ahead.rows.into_iter().filter_map(same).collect(),
@@ -537,7 +615,12 @@ impl Applied {
                 let none = || tasks().is_ok_and(|tasks| tasks.is_empty());
                 shown.lone = puts.iter().any(|key| matches!(key, Key::Event(_))) && none();
             }
-            Verb::CommitStep { waits, .. } if first => {
+            Verb::CommitStep {
+                then,
+                handled,
+                waits,
+                ..
+            } if first => {
                 let stored = |key: &Key| match world.read(key) {
                     Some(Record::Wait(wait)) => Some(wait.task) == leased,
                     Some(Record::Operation(held)) => {
@@ -549,6 +632,21 @@ impl Applied {
                     Key::Wait(id) => waits.contains(id) && stored(key),
                     Key::Operation(_) => stored(key),
                     _ => false,
+                });
+                let unlisted = |key: &Key| matches!(key, Key::Event(id) if !handled.contains(id));
+                let (put, unput): (Vec<Key>, Vec<Key>) = ahead
+                    .intents
+                    .into_iter()
+                    .partition(|key| puts.contains(key));
+                shown.stepped = leased.map(|task| Stepped {
+                    task,
+                    then: *then,
+                    ahead: ahead.task,
+                    behind: world.task(task),
+                    unlisted: puts.iter().any(unlisted),
+                    unput,
+                    replaced: put.len(),
+                    unstated,
                 });
             }
             _ => {}
