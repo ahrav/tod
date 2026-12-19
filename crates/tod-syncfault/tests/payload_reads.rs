@@ -1,5 +1,6 @@
 //! `payloads` reads each event's payload by its hash and counts the blob store's answer as whole, absent or a
-//! mismatch.
+//! mismatch. For each event, `parts` counts a stored payload as `read` and a payload that was never stored as
+//! `Trace(MissingPart(0))`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,4 +100,33 @@ fn payloads_answers_a_mismatch_for_a_payload_whose_stored_bytes_changed() {
         "{printed}"
     );
     assert!(printed.contains("fault\tblobs\tNone\n"), "{printed}");
+}
+
+#[test]
+fn parts_answers_a_missing_part_for_each_event_whose_payload_was_never_put() {
+    let printed = harness(&["parts", text(&root("payload-parts-absent"))]);
+    assert!(printed.starts_with("open\tOK\n"), "{printed}");
+    assert!(
+        printed.contains("count\tTrace(MissingPart(0))\t2\n"),
+        "{printed}"
+    );
+    assert!(printed.ends_with("fault\tblobs\tNone\n"), "{printed}");
+}
+
+#[test]
+fn parts_counts_a_stored_payload_as_read() {
+    let root = root("payload-parts-read");
+    stored(&root);
+    let printed = harness(&["parts", text(&root)]);
+    assert!(printed.contains("count\tread\t1\n"), "{printed}");
+    assert!(
+        printed.contains("count\tTrace(MissingPart(0))\t1\n"),
+        "{printed}"
+    );
+    let entries = tod::stores::open(&root).expect("open the root's stores");
+    let kept = entries.blobs.get(
+        CompartmentId::of(ScopeId::mint(Timestamp::from_millis(1), 7).expect("an id")),
+        &tod_core::records::ContentHash::of(b"mail"),
+    );
+    assert_eq!(kept, Ok(None), "the verb puts no payload");
 }

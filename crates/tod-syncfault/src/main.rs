@@ -51,6 +51,10 @@ fn main() -> ExitCode {
             root::compare(&PathBuf::from(whole), &PathBuf::from(damaged));
             ExitCode::SUCCESS
         }
+        ["parts", dir] => {
+            root::parts(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
         ["dump", dir] => {
             root::dump(&PathBuf::from(dir));
             ExitCode::SUCCESS

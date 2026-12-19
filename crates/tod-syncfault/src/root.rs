@@ -28,16 +28,18 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, Event, EventId, EventKind, PayloadRef, Scope, ScopeId, Serves, SourceCursor,
-    SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    DeliveryKey, Event, EventId, EventKind, EvidenceRef, PayloadRef, RunId, Scope, ScopeId, Serves,
+    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
+use tod_core::trace::{Manifest, TraceContext, TraceError};
 use tod_core::verbs::Settlement;
 use tod_intake_spool::IntakeSpool;
-use tod_kernel::Kernel;
+use tod_kernel::{Kernel, KernelError};
 use tod_store_sqlite::{HostClock, SqliteStore};
 
 const HOUR: u64 = 3_600_000;
 const SHOWN: u64 = 200;
+const STATED: u64 = 1 << 40;
 
 /// Makes both stores under `root`, commits the fixture, drops both handles and prints the task's id.
 pub fn make(root: &Path) {
@@ -425,4 +427,65 @@ pub fn compare(whole: &Path, damaged: &Path) {
         println!("count\t{kind}\t{class}\t{count}");
     }
     println!("fault\trecords\t{:?}", damaged.fault());
+}
+
+/// Prints what the kernel answers for each event's payload as the one part of a model request. Behind the
+/// wiring's `open`, `parts` calls `record_model_request` for each event with a manifest of that event alone
+/// and the stated length `STATED`, which no payload has: a part that reads ends in `LengthMismatch`, counted
+/// as `read`, and the call writes nothing. Each other answer is one line with the event's delivery (the first
+/// `SHOWN`) and is counted under its own text. The last line holds the blob handle's fault.
+pub fn parts(root: &Path) {
+    let stores = match tod::stores::open(root) {
+        Err(error) => {
+            println!("open\tERR\t{error}");
+            return;
+        }
+        Ok(stores) => stores,
+    };
+    println!("open\tOK");
+    let (records, blobs) = (Arc::new(stores.records), Arc::new(stores.blobs));
+    let compute = Arc::new(InMemoryCompute::default());
+    let ports = Ports {
+        record_store: records.clone(),
+        blob_store: blobs.clone(),
+        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+        entropy: Arc::new(InMemoryEntropy::new(0)),
+        intake: Arc::new(InMemoryIntake::new()),
+        destination: Arc::new(InMemoryDestination::new()),
+        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+        compute,
+        model_access: Arc::new(InMemoryModelAccess::default()),
+    };
+    let first = Timestamp::from_millis(1);
+    let worker = WorkerId::mint(first, 1).expect("a worker id");
+    let kernel = Kernel::new(ports, worker);
+    let run = RunId::mint(first, 1).expect("a run id");
+    let unbound = TaskId::mint(first, 1).expect("a task id");
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut shown = 0_u64;
+    for row in &records.scan(RecordKind::Event).unwrap_or_default() {
+        let Record::Event(event) = row.record() else {
+            continue;
+        };
+        let task = event.task.unwrap_or(unbound);
+        let cost = Cost::from_billionths(0);
+        let context = TraceContext::new(task, run, cost, event.scope, event.compartment);
+        let part = vec![EvidenceRef::Event(event.id)];
+        let manifest = Manifest::new(part, Vec::new(), STATED, ContentHash::of(&[]))
+            .expect("a manifest of one part");
+        let class = match kernel.record_model_request(&context, &manifest) {
+            Err(KernelError::Trace(TraceError::LengthMismatch { .. })) => "read".to_owned(),
+            Err(error) => format!("{error:?}").chars().take(160).collect(),
+            Ok(_) => "recorded".to_owned(),
+        };
+        if class != "read" && shown < SHOWN {
+            shown += 1;
+            println!("part\t{:?}\t{class}", event.delivery_id);
+        }
+        *counts.entry(class).or_default() += 1;
+    }
+    for (class, count) in &counts {
+        println!("count\t{class}\t{count}");
+    }
+    println!("fault\tblobs\t{:?}", blobs.fault());
 }
