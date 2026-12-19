@@ -1296,7 +1296,7 @@ mod sv_16_the_peer_asks_twice {
                 runner.log(run),
                 [
                     RunEvent::Asked(1),
-                    RunEvent::Answered(1, RunReply::WakeContext(context.clone())),
+                    RunEvent::Answered(1, RunReply::WakeContext(context)),
                     RunEvent::Asked(2),
                 ]
             );
