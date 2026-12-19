@@ -13,7 +13,7 @@ use rusqlite::Connection;
 use tod::serve::args;
 use tod::serve::health::{HealthFile, Status};
 use tod::serve::host::{HostFns, XFS};
-use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::layout::{Layout, SINK, SPOOL};
 use tod::serve::run::{Board, Faults, GateCounts, LIMITS, Refused, Stepper, Woke, run};
 use tod::serve::setup::{self, Opened, source};
 use tod::serve::wire::{Fixed, service_ports};
@@ -775,6 +775,7 @@ fn child_entry() {
     match lines[0] {
         "loop" => child_loop(&dir, lines[1], count(0), count(1), count(2)),
         "send" => child_send(&dir, lines[1]),
+        "resend" => child_resend(&dir, lines[1]),
         "walk" => child_walk(&dir, lines[1]),
         "model" => child_model(&dir, lines[1], count(0), count(1) == 1),
         other => panic!("no child body is named {other}"),
@@ -1295,4 +1296,110 @@ fn a_start_ends_with_stores_over_a_compartment_whose_file_lost_its_last_page() {
 fn a_start_ends_with_stores_over_a_compartment_whose_file_lost_half_a_page() {
     let root = a_root_whose_file_lost_its_tail("read-faults-tail-blobs-half-red", "blobs", 256);
     assert_eq!(root.start(), "status 1 reason \"stores\"");
+}
+
+fn operation_state(opened: &Opened, id: tod_core::records::OperationId) -> String {
+    match opened.records.get(&Key::Operation(id)) {
+        Ok(Some(row)) => match row.into_record() {
+            Record::Operation(operation) => format!("{:?}", operation.state),
+            other => format!("{other:?}"),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+/// `child_resend` sends one effect under a read fault of the record store at each read number in turn,
+/// until the effect's line stands in the sink and its operation reads `Dispatched`. On handles of a new
+/// open it then sends twice under the row's fault and once behind it, and counts the sink's lines.
+fn child_resend(dir: &Path, arm: &str) {
+    let root = Root::at(dir, 11);
+    let sink = root.layout.data().join(SINK);
+    let lines = || {
+        let text = fs::read(&sink).expect("read the sink");
+        text.iter().filter(|byte| **byte == b'\n').count()
+    };
+    let opened = root.open(0);
+    let kernel = Kernel::new(root.ports(&opened, &Fixed::default()), worker_id());
+    let appended = opened.spool.append(&source(), &arrival("s1", 2000));
+    appended.expect("the spool takes the delivery");
+    let took = kernel.intake(&source(), 8).expect("the take-in");
+    let bound = kernel.bind(took.stored[0]).expect("the bind");
+    let lease = kernel.claim(bound.expect("a new task"));
+    let lease = lease.expect("the claim");
+    let kind = EffectKind::new("comment").expect("an effect's kind");
+    let effect = EffectRequest::new(kind, tracker(), letters("effect", 6000));
+    let id = kernel.request_effect(&lease, effect).expect("the intent");
+    drop(kernel);
+    drop(opened);
+    let mut state = String::new();
+    for nth in 1..=12 {
+        let opened = root.open(0);
+        let kernel = Kernel::new(root.ports(&opened, &Fixed::default()), worker_id());
+        let fault = format!("store.db eio {nth} once");
+        fs::write(dir.join("reads/arm"), fault).expect("arm the first send's fault");
+        let _ = kernel.dispatch(&lease, id);
+        let _ = fs::remove_file(dir.join("reads/arm"));
+        drop(kernel);
+        drop(opened);
+        let opened = root.open(0);
+        state = operation_state(&opened, id);
+        if state != "Intended" {
+            break;
+        }
+    }
+    say(dir, &format!("first\t{state} lines={}", lines()));
+    if state != "Dispatched" {
+        return;
+    }
+    let _ = fs::remove_file(dir.join("reads/log"));
+    let opened = root.open(0);
+    let kernel = Kernel::new(root.ports(&opened, &Fixed::default()), worker_id());
+    fs::write(dir.join("reads/arm"), arm).expect("arm the fault");
+    say(dir, &format!("send\t{:?}", kernel.dispatch(&lease, id)));
+    say(dir, &format!("send\t{:?}", kernel.dispatch(&lease, id)));
+    let _ = fs::remove_file(dir.join("reads/arm"));
+    say(dir, &format!("behind\t{:?}", kernel.dispatch(&lease, id)));
+    let state = operation_state(&opened, id);
+    say(dir, &format!("operation\t{state} lines={}", lines()));
+    say(dir, &format!("faults\t{}", faults(&opened)));
+}
+
+/// The control of the two cases behind it, and the retried end: with the effect's line in the sink and its
+/// operation `Dispatched`, a send whose read of the sink fails answers `Unavailable`, and the next send finds
+/// the line and confirms with one line in the sink.
+#[test]
+fn a_send_confirms_at_the_next_send_where_a_read_of_the_sink_fails_once() {
+    let row = Row::verb("read-faults-sink-eio", "resend", "sink.jsonl eio 1 once");
+    assert_eq!(row.said("first\t"), "Dispatched lines=1");
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    assert_eq!(row.all("send\t"), ["Err(Unavailable)", "Ok(Confirmed)"]);
+    assert_eq!(row.said("operation\t"), "Confirmed lines=1");
+}
+
+/// What a sink that reads as empty costs today: the send finds no line for its operation, appends a second
+/// one and answers `Confirmed`.
+#[test]
+fn a_send_appends_a_second_line_where_every_read_of_the_sink_answers_no_byte() {
+    let row = Row::verb("read-faults-sink-zero", "resend", "sink.jsonl zero 1 rest");
+    assert_eq!(row.said("first\t"), "Dispatched lines=1");
+    assert!(!row.log.is_empty());
+    assert_eq!(row.all("send\t"), ["Ok(Confirmed)", "Ok(Confirmed)"]);
+    assert_eq!(row.said("operation\t"), "Confirmed lines=2");
+    assert_eq!(row.said("faults\t"), NO_FAULT);
+}
+
+#[test]
+#[ignore = "fails on main at 97f853ec: a send whose reads of the sink answer no byte appends a second line for an operation whose line stands, and answers Confirmed"]
+fn a_send_leaves_one_line_in_the_sink_where_every_read_of_it_answers_no_byte() {
+    let row = Row::verb(
+        "read-faults-sink-zero-red",
+        "resend",
+        "sink.jsonl zero 1 rest",
+    );
+    assert_eq!(row.said("first\t"), "Dispatched lines=1");
+    assert!(
+        row.said("operation\t").ends_with("lines=1"),
+        "{:?}",
+        row.lines
+    );
 }
