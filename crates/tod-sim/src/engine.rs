@@ -43,8 +43,8 @@ use crate::roles::{Did, Role, classify, fenced, settled};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step,
-    counted, finished_by, grounds, registration,
+    Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, changed,
+    commit_step, counted, finished_by, grounds, registration,
 };
 use crate::world::World;
 
@@ -1345,6 +1345,9 @@ impl Run {
         if let Some(mark) = &rules.admitted {
             fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
         }
+        if let Some((mark, same)) = &rules.changed {
+            fold(&mut scratch, ordinal, &after, changed(mark, same), None);
+        }
         if let Some((mark, room, reads)) = &rules.finished {
             let (passing, states) = passing.unwrap_or_default();
             let tally = finished_by(mark, &after, &passing, &states, *room, reads.as_deref());
@@ -1502,6 +1505,7 @@ struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
+    changed: Option<(Mark, Vec<Key>)>,
     finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
 }
 
@@ -1863,6 +1867,9 @@ impl Engine for Run {
                 });
             }
             core.committed[at] = applied;
+            for key in &shown.same {
+                core.count(witness::same(verb, key.kind()));
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -1963,6 +1970,9 @@ impl Engine for Run {
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
+            if applied && matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
+                rules.changed = Some((mark.clone(), shown.same.clone()));
+            }
             match &mark.verb {
                 Verb::Bind(event) if applied => {
                     for key in puts {

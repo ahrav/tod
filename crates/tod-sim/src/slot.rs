@@ -1375,6 +1375,25 @@ pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
     }
 }
 
+/// `changed` judges an applied commit under a `SettleWait` or a `RegisterWait` mark. `same` holds the keys the
+/// commit put whose record equals the record the store held ahead of the commit. Under `SettleWait`, an event
+/// or a task among them fails clause `changed.put` at its key; under `RegisterWait`, an event does. Each
+/// judged commit counts one premise, and a mark of any other verb counts none.
+pub fn changed(mark: &Mark, same: &[Key]) -> Tally {
+    const NAME: &str = "changed";
+    let settles = matches!(mark.verb, Verb::SettleWait(..));
+    if !settles && !matches!(mark.verb, Verb::RegisterWait(_)) {
+        return rule(NAME, false);
+    }
+    let mut tally = rule(NAME, true);
+    for key in same {
+        if matches!(key, Key::Event(_)) || settles && matches!(key, Key::Task(_)) {
+            fail(&mut tally, NAME, "changed.put", key.clone());
+        }
+    }
+    tally
+}
+
 fn settles(
     correlation: CorrelationId,
     lease: &Lease,
@@ -2085,8 +2104,8 @@ mod tests {
 
         use super::super::{
             COMPOSED, Counted, Found, Ground, Kept, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
-            Unproven, admitted, commit_step, counted, denied, finished, finished_by, found,
-            grounds, kept, planned, registration, reread, unproven,
+            Unproven, admitted, changed, commit_step, counted, denied, finished, finished_by,
+            found, grounds, kept, planned, registration, reread, unproven,
         };
         use crate::ports::{Reading, SlotId, Stage, Verb};
         use crate::world::testing::{START, to};
@@ -2279,6 +2298,41 @@ mod tests {
                 let failed = concerns(&admitted(&mark, &held));
                 assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
                 assert_eq!(concerns(&admitted(&bind, &held)), []);
+            }
+        }
+
+        #[test]
+        fn changed_fails_a_settlement_s_put_of_an_equal_event_or_task_and_a_registration_s_of_an_event()
+         {
+            use tod_core::verbs::Settlement;
+            let mark = |verb| Mark {
+                slot: SlotId(0),
+                verb,
+                lease: None,
+            };
+            let settle = mark(Verb::SettleWait(correlation(), Settlement::Timeout));
+            let register = mark(Verb::RegisterWait(correlation()));
+            let (event, held, wait) = (
+                Key::Event(event(4, "k1").id),
+                Key::Task(task()),
+                Key::Wait(correlation()),
+            );
+            let same = [wait, event.clone(), held.clone()];
+            let fails = |key: &Key| ("changed.put", Concern::Key(key.clone()));
+            let tally = changed(&settle, &same);
+            assert_eq!(concerns(&tally), [fails(&event), fails(&held)]);
+            assert_eq!(tally.premises["changed"], 1);
+            let tally = changed(&register, &same);
+            assert_eq!(concerns(&tally), [fails(&event)]);
+            assert_eq!(tally.premises["changed"], 1);
+            for judged in [&settle, &register] {
+                let tally = changed(judged, &same[..1]);
+                assert_eq!((concerns(&tally), tally.premises["changed"]), (vec![], 1));
+            }
+            let [dispatch, bind] = marks();
+            for other in [dispatch, bind, step_mark(&[])] {
+                let tally = changed(&other, &same);
+                assert_eq!((concerns(&tally), tally.premises["changed"]), (vec![], 0));
             }
         }
 

@@ -974,6 +974,66 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
     assert_ne!(failed, Some(FailureId::Clause("admitted.mark".to_owned())));
 }
 
+/// When `settles` is true, the role models a kernel whose settlement puts the task's row as the store holds
+/// it.
+fn rewritten(settles: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Transaction};
+    use tod_core::records::Key;
+    use tod_core::verbs::Settlement;
+    let (mut sent, mut done) = (false, false);
+    let role = holder(move |ctx, _, lease| {
+        if !std::mem::replace(&mut sent, true) {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            return Some(taken(asked.map(|_| ())));
+        }
+        if !settles || std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let host = ctx.world().host().record_store();
+        let row = host.get(&Key::Task(lease.task)).expect("a read");
+        let row = row.expect("the leased task");
+        let put = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+        let answer = ctx.call(verb, None, |_| {
+            store.commit(put).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_settlement_that_puts_a_task_as_the_store_holds_it_fails_the_call_rule() {
+    let (settled, asked) = ("put.same.settle_wait.task", "put.same.request_effect.task");
+    let report = run(rewritten(true), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the call rule fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("changed.put".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(report.premises["changed"], 1);
+    assert_eq!((counted(&report, settled), counted(&report, asked)), (1, 1));
+    let unjudged = run(rewritten(true), CASE, 0, Oracle::Off);
+    assert_eq!(counted(&unjudged, settled), 1);
+    let failed = unjudged.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("changed.put".to_owned())));
+    let plain = run(rewritten(false), CASE, 0, Oracle::On);
+    assert_eq!((counted(&plain, settled), counted(&plain, asked)), (0, 1));
+    assert_eq!(plain.premises.get("changed"), None);
+    let failed = plain.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("changed.put".to_owned())));
+}
+
 fn finishing() -> Verb {
     Verb::CommitStep {
         then: StepEnd::Finish,

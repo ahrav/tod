@@ -77,6 +77,65 @@ pub const REPEAT_INSIDE: &str = "workload.repeat_read.inside";
 /// commit.
 pub const REPEAT_ACROSS: &str = "workload.repeat_read.across";
 
+macro_rules! same_names {
+    ($($verb:literal),* $(,)?) => {
+        [$([
+            concat!("put.same.", $verb, ".scope"),
+            concat!("put.same.", $verb, ".event"),
+            concat!("put.same.", $verb, ".task"),
+            concat!("put.same.", $verb, ".wait"),
+            concat!("put.same.", $verb, ".operation"),
+            concat!("put.same.", $verb, ".trace_entry"),
+            concat!("put.same.", $verb, ".subject"),
+            concat!("put.same.", $verb, ".link"),
+            concat!("put.same.", $verb, ".claim"),
+            concat!("put.same.", $verb, ".source_cursor"),
+            concat!("put.same.", $verb, ".note"),
+            concat!("put.same.", $verb, ".spend"),
+            concat!("put.same.", $verb, ".connection"),
+        ]),*]
+    };
+}
+
+/// Each `Verb` variant has one row, in variant order. `None` selects the final `host` row.
+const SAME: [[&str; 13]; 13] = same_names!(
+    "intake",
+    "intake_health",
+    "bind",
+    "claim",
+    "commit_step",
+    "register_wait",
+    "request_effect",
+    "dispatch",
+    "settle_wait",
+    "record_receipt",
+    "reconcile",
+    "cancel_task",
+    "host",
+);
+
+/// `same` returns the counter name for puts that preserve the stored record.
+#[must_use]
+pub fn same(verb: Option<&Verb>, kind: RecordKind) -> &'static str {
+    let row = match verb {
+        Some(Verb::Intake(_)) => 0,
+        Some(Verb::IntakeHealth(_)) => 1,
+        Some(Verb::Bind(_)) => 2,
+        Some(Verb::Claim(_)) => 3,
+        Some(Verb::CommitStep { .. }) => 4,
+        Some(Verb::RegisterWait(_)) => 5,
+        Some(Verb::RequestEffect(_)) => 6,
+        Some(Verb::Dispatch(_)) => 7,
+        Some(Verb::SettleWait(..)) => 8,
+        Some(Verb::RecordReceipt(_)) => 9,
+        Some(Verb::Reconcile(_)) => 10,
+        Some(Verb::CancelTask(_)) => 11,
+        None => 12,
+    };
+    let column = RecordKind::ALL.iter().position(|held| *held == kind);
+    SAME[row][column.unwrap_or_default()]
+}
+
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
 pub(crate) fn stores_an_outcome(put: &OperationPut) -> bool {
@@ -260,6 +319,7 @@ pub(crate) struct Ahead {
     live: bool,
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
+    rows: Vec<(Key, Record)>,
 }
 
 impl Ahead {
@@ -289,6 +349,8 @@ impl Ahead {
                 _ => None,
             })
             .collect();
+        let held = |key: &Key| world.read(key).map(|record| (key.clone(), record));
+        ahead.rows = puts.iter().filter_map(held).collect();
         let Some(mark) = mark else {
             return ahead;
         };
@@ -341,6 +403,9 @@ pub(crate) struct Applied {
     pub(crate) lone: bool,
     pub(crate) step_work: bool,
     pub(crate) advanced: Vec<SourceId>,
+    /// When `acked` is true, `same` is empty. Otherwise, `same` holds the put keys whose records exist before
+    /// and after the commit and compare equal.
+    pub(crate) same: Vec<Key>,
 }
 
 impl Applied {
@@ -359,8 +424,13 @@ impl Applied {
                 acked || usize::try_from(now).is_ok_and(|n| n <= world.pushed_on(&source));
             (then < now && covered).then_some(source)
         };
+        let same = |(key, record): (Key, Record)| {
+            let stands = !acked && world.read(&key).is_some_and(|held| held == record);
+            stands.then_some(key)
+        };
         let mut shown = Self {
             advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
+            same: ahead.rows.into_iter().filter_map(same).collect(),
             ..Self::default()
         };
         let (Some(mark), Keys::Puts(puts)) = (mark, &call.keys) else {
