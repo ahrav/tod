@@ -21,7 +21,7 @@ impl ScriptedPeer for FixedPeer {
 
 #[must_use]
 pub fn runner() -> InMemoryRunner {
-    let runner = InMemoryRunner::default();
+    let runner = InMemoryRunner::dropping_ended_logs();
     runner.on_submit(Box::new(|_| Box::new(FixedPeer)));
     runner
 }
