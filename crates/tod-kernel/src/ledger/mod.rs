@@ -100,7 +100,8 @@ impl Kernel {
     /// For a new or replacement intent to `owner`, `request_effect` requires matching task and scope-row
     /// compartments for envelope storage and returns `Unavailable` on a mismatch.
     /// `request_effect` returns `IllegalTransition` for a task that is not `Running` only if the task version
-    /// that `leased` read still matches at the version check, and plans again from new reads otherwise.
+    /// that `leased` read still matches at the version check. A changed version starts a fresh plan if an
+    /// attempt remains; otherwise the call returns `Contended`.
     ///
     /// If the stored operation's compartment differs from the task's, `request_effect` returns `WrongTask`.
     ///

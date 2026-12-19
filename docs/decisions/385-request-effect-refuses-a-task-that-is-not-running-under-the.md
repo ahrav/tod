@@ -2,7 +2,8 @@
 Area: Tasks, ledger and gate
 
 `Kernel::request_effect` in `crates/tod-kernel/src/ledger/mod.rs` reads the leased task, then the stored
-operation, and refuses a task that is not `Running` with `IllegalTransition`. Before this entry that refusal
+operation. A matching operation past `Intended` returns its id if the task version still matches, even when
+the task is not `Running`. A new or replacement intent requires a `Running` task. Before this entry that refusal
 was the answer of the row the lease read, whatever the row held by then. The refusals of `plan_step` and
 `register_wait` go through `answer_under`, which reads the task row once more and plans again where the row
 moved. The refusal of `request_effect` now goes through `answer_under` with the version `leased` read: where the
