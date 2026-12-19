@@ -10860,18 +10860,36 @@ mod admission {
         let held = fs::symlink_metadata(&index).expect("read the index").len();
         assert!(held > 0, "the index holds bytes");
         mode(&index, 0o200);
-        let unreadable = listing(&root);
-        assert_eq!(
-            store.get(at, &ContentHash::of(PAYLOAD)),
-            Err(answer(OpenError::Failed {
-                step: "set the synchronous level",
-                class: ErrorClass::Other,
-                code: 14,
-            })),
-            "an index without its read bit reaches the engine, whose open fails"
-        );
-        assert_eq!(store.fault(), None);
-        assert!(listing(&root) == unreadable, "the files stay as found");
+        if File::open(&index).is_ok() {
+            macro_rules! arm {
+                () => {
+                    "tests::admission::a_log_that_holds_frames_without_its_read_bit_is_refused: an index without its read bit at the engine's open: the process reads a file without its read bit"
+                };
+            }
+            let waived = std::env::var("TOD_P1_WAIVED_ARMS")
+                .is_ok_and(|keys| keys.split(',').any(|key| key.trim() == "denied-open"));
+            assert!(
+                waived,
+                concat!(
+                    "TOD_P1_WAIVED_ARMS does not list the key denied-open: ",
+                    arm!()
+                )
+            );
+            eprintln!(concat!("passed over: ", arm!()));
+        } else {
+            let unreadable = listing(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(PAYLOAD)),
+                Err(answer(OpenError::Failed {
+                    step: "set the synchronous level",
+                    class: ErrorClass::Other,
+                    code: 14,
+                })),
+                "an index without its read bit reaches the engine, whose open fails"
+            );
+            assert_eq!(store.fault(), None);
+            assert!(listing(&root) == unreadable, "the files stay as found");
+        }
         mode(&index, 0o600);
         reads(&store, at, LATER);
         reads(&store, at, PAYLOAD);
