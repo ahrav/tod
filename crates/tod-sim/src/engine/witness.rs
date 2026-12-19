@@ -368,9 +368,9 @@ pub(crate) struct Ahead {
     slept: Option<(CorrelationId, TaskId, Option<Task>)>,
     /// `task` captures the leased task before the step commits.
     task: Option<Task>,
-    /// `intents` holds the key of each `Intended` operation that is the task's one operation at a destination
-    /// the step names.
-    intents: Vec<Key>,
+    /// `intents` holds the key and the destination of each `Intended` operation that is the task's one
+    /// operation at a destination the step names.
+    intents: Vec<(Key, DestinationId)>,
 }
 
 impl Ahead {
@@ -434,7 +434,8 @@ impl Ahead {
                 let intended = |to: &DestinationId| {
                     let mut at = held.iter().filter(|op| op.destination == *to);
                     let lone = at.next().filter(|_| at.next().is_none())?;
-                    (lone.state == OperationState::Intended).then_some(Key::Operation(lone.id))
+                    let intended = lone.state == OperationState::Intended;
+                    intended.then(|| (Key::Operation(lone.id), to.clone()))
                 };
                 ahead.intents = destinations.iter().filter_map(intended).collect();
             }
@@ -475,11 +476,13 @@ pub(crate) struct Applied {
     pub(crate) same: Vec<Key>,
     /// The commit moved a wait from `Open` to `Completed` or `TimedOut`.
     pub(crate) settled: Option<Settled>,
+    /// A `CommitStep` call's first applied commit sets `stepped` only if the commit puts the leased task.
     pub(crate) stepped: Option<Stepped>,
 }
 
-/// `unput` lists the keys from `ahead.intents` that the commit omitted from `puts`, and `replaced` counts the
-/// keys from `ahead.intents` present in `puts`. `unstated` lists the keys of `puts` that `states` rejects.
+/// `unput` lists the keys from `ahead.intents` at whose destination the commit put no operation, and `replaced`
+/// counts the keys from `ahead.intents` present in `puts`. `unstated` lists the keys of `puts` that `states`
+/// rejects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stepped {
     pub(crate) task: TaskId,
@@ -634,18 +637,26 @@ impl Applied {
                     _ => false,
                 });
                 let unlisted = |key: &Key| matches!(key, Key::Event(id) if !handled.contains(id));
-                let (put, unput): (Vec<Key>, Vec<Key>) = ahead
-                    .intents
-                    .into_iter()
-                    .partition(|key| puts.contains(key));
-                shown.stepped = leased.map(|task| Stepped {
+                let sent = |to: &DestinationId| {
+                    let at = |key: &Key| match world.read(key) {
+                        Some(Record::Operation(held)) => held.destination == *to,
+                        _ => false,
+                    };
+                    puts.iter()
+                        .any(|key| matches!(key, Key::Operation(_)) && at(key))
+                };
+                let put = |(key, _): &&(Key, DestinationId)| puts.contains(key);
+                let replaced = ahead.intents.iter().filter(put).count();
+                let unsent = ahead.intents.into_iter().filter(|(_, to)| !sent(to));
+                let stepping = leased.filter(|task| puts.contains(&Key::Task(*task)));
+                shown.stepped = stepping.map(|task| Stepped {
                     task,
                     then: *then,
                     ahead: ahead.task,
                     behind: world.task(task),
                     unlisted: puts.iter().any(unlisted),
-                    unput,
-                    replaced: put.len(),
+                    unput: unsent.map(|(key, _)| key).collect(),
+                    replaced,
                     unstated,
                 });
             }

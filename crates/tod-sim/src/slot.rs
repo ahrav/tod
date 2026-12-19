@@ -1370,9 +1370,7 @@ pub fn steps(ahead: &Task, then: StepEnd, unlisted: bool) -> Task {
 }
 
 /// `stepped` checks the task transition and the intents of a `CommitStep` commit. `unlisted` says the commit
-/// put an event that the step does not list as handled. `unput` holds the key of each operation of the task
-/// that stood `Intended` ahead of the commit at a destination the step names and that the commit left out of
-/// its puts.
+/// put an event outside the step's list of handled events.
 pub fn stepped(
     task: TaskId,
     then: StepEnd,
