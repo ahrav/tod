@@ -243,7 +243,22 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
 #[derive(Debug)]
 #[must_use = "dropping the value closes the lock's descriptor"]
 pub struct Lock {
-    _dir: File,
+    dir: File,
+}
+
+impl Lock {
+    /// `holds` resolves `dir` as `lock` does and returns `true` exactly when the resolved directory and the held
+    /// descriptor have the same device and inode.
+    ///
+    /// # Errors
+    ///
+    /// `holds` returns the error of reading the descriptor's metadata, of resolving `dir` or of reading the
+    /// metadata of the directory it names.
+    pub fn holds(&self, dir: &Path) -> io::Result<bool> {
+        let held = self.dir.metadata()?;
+        let named = fs::metadata(resolve(dir)?.join("."))?;
+        Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
+    }
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -269,7 +284,7 @@ pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
     let path = resolve(dir).map_err(failed)?.join(".");
     let dir = File::open(path).map_err(failed)?;
     match dir.try_lock() {
-        Ok(()) => Ok(Lock { _dir: dir }),
+        Ok(()) => Ok(Lock { dir }),
         Err(TryLockError::WouldBlock) => Err(Unlocked::Held),
         Err(TryLockError::Error(error)) => Err(failed(error)),
     }
@@ -1126,5 +1141,27 @@ mod tests {
         }
         case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn holds_answers_whether_the_path_still_names_the_locked_directory() {
+        let case = scratch("holds");
+        let (dir, aside) = (case.path().join("data"), case.path().join("data.old"));
+        fs::create_dir(&dir).expect("a directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let held = |path| lease.holds(path).map_err(|error| error.kind());
+        assert_eq!(held(&dir), Ok(true), "the locked directory");
+        fs::rename(&dir, &aside).expect("the directory moves aside");
+        fs::create_dir(&dir).expect("a new directory at its name");
+        assert_eq!(held(&dir), Ok(false), "a new directory at the name");
+        assert_eq!(held(&aside), Ok(true), "the directory at its new name");
+        fs::remove_dir(&dir).expect("the new directory is removed");
+        fs::rename(&aside, &dir).expect("the first directory is put back");
+        assert_eq!(held(&dir), Ok(true), "the first directory put back");
+        let absent = case.path().join("absent");
+        assert_eq!(held(&absent), Err(ErrorKind::NotFound), "a name of nothing");
+        drop(lease);
+        case.remove(&[], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
     }
 }

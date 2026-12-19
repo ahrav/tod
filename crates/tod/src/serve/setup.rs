@@ -109,8 +109,18 @@ pub fn set_up_named(
     restoring(layout.data()).map_or(Ok(()), Err)?;
     let (tod, data) = (layout.tod(), layout.data());
     let lease = match fs::symlink_metadata(data) {
-        Ok(found) if found.is_dir() => stores::lock(data)
-            .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?,
+        Ok(found) if found.is_dir() => {
+            let lease = stores::lock(data)
+                .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?;
+            match lease.holds(data) {
+                Ok(true) => lease,
+                Ok(false) => {
+                    let found = "a directory other than the one the lease holds";
+                    return Err(Refusal::new(Reason::Stores, data.display(), found));
+                }
+                Err(error) => return Err(Refusal::new(Reason::Stores, data.display(), error)),
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             on_xfs(fns, tod, Reason::Stores)?;
             let foreign = layout.foreign();

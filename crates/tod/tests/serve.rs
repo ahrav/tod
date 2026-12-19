@@ -7560,6 +7560,56 @@ mod cq_17_a_root_has_one_owning_process {
         assert!(!twice(&elsewhere), "a read outside leased");
     }
 
+    fn compared(source: &str, head: &str, calls: [&str; 3]) -> bool {
+        let Some((_, body)) = source.split_once(head) else {
+            return false;
+        };
+        let body: Vec<&str> = body.lines().take_while(|line| *line != "}").collect();
+        let [ahead, checks, opens] = calls.map(|call| -> Vec<usize> {
+            (0..body.len())
+                .filter(|at| body[*at].contains(call))
+                .collect()
+        });
+        matches!(
+            (ahead.last(), &checks[..], &opens[..]),
+            (Some(ahead), [check], [open]) if ahead < check && check < open
+        )
+    }
+
+    #[test]
+    fn a_word_and_a_start_compare_the_lease_with_the_root_ahead_of_the_stores_by_their_sources() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let main = std::fs::read_to_string(src.join("main.rs")).expect("src/main.rs");
+        let setup = src.join("serve").join("setup.rs");
+        let setup = std::fs::read_to_string(setup).expect("src/serve/setup.rs");
+        let word = [
+            "tod::serve::setup::restoring(root)",
+            "lease.holds(root)",
+            "stores::open(root)",
+        ];
+        let start = [
+            "stores::lock(data)",
+            "lease.holds(data)",
+            "open(layout, store_clock, lease, fns)",
+        ];
+        let rows = [
+            (&main, "fn leased(", word),
+            (&setup, "fn set_up_named(", start),
+        ];
+        for (source, head, calls) in rows {
+            let [_, check, open] = calls;
+            assert!(compared(source, head, calls), "{head} as it stands");
+            let removed = source.replacen(check, "Ok(true)", 1);
+            assert!(!compared(&removed, head, calls), "{head} without the check");
+            let swapped = source.replace(check, "\0").replace(open, check);
+            let swapped = swapped.replace('\0', open);
+            assert!(
+                !compared(&swapped, head, calls),
+                "{head} with the check behind the open"
+            );
+        }
+    }
+
     #[test]
     fn a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line() {
         let case = Case::new("serve-own-failed-open");
