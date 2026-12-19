@@ -7086,6 +7086,7 @@ mod the_stand_in_of_the_client {
 mod cq_17_a_root_has_one_owning_process {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use std::panic::catch_unwind;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use support::watch::{self, Event};
@@ -7103,6 +7104,8 @@ mod cq_17_a_root_has_one_owning_process {
     const SIGSTOP: i32 = SIGSTOP_SIGCONT.0;
     const SIGCONT: i32 = SIGSTOP_SIGCONT.1;
     const TASK: &str = "0123456789abcdef0123456789abcdef";
+    const ALONE: &str = "TOD_SERVE_CQ17_ALONE";
+    const ENTERED: &str = "@cq17 alone";
 
     fn holder(case: &Case, role: &str) -> Child {
         let mut command = support::rerun("child", role, case.root(), &LINE);
@@ -7153,6 +7156,68 @@ mod cq_17_a_root_has_one_owning_process {
     fn watched<T>(case: &Case, beside: &[&Path], run: impl FnOnce() -> T) -> (T, Vec<Event>) {
         let mut queue = queue(case, beside);
         (run(), queue.drain())
+    }
+
+    fn reran_alone(name: &str) -> bool {
+        let (_, module) = module_path!().split_once("::").expect("the case's module");
+        let name = format!("{module}::{name}");
+        let thread = std::thread::current();
+        let caller = thread.name().expect("the test case's name");
+        let flags = ["--include-ignored", "--nocapture", "--test-threads=1"];
+        let exact = ["--exact", caller].into_iter().chain(flags);
+        if let Ok(parent) = std::env::var(ALONE)
+            && std::env::args_os().skip(1).eq(exact)
+        {
+            assert_eq!(parent, caller, "the guard names its own case");
+            assert_eq!(name, caller, "the guard names its own case");
+            println!("\n{ENTERED}");
+            return false;
+        }
+        let ran = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", &name])
+            .args(flags)
+            .env(ALONE, caller)
+            .output()
+            .expect("the isolated case runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        let entered = out.lines().filter(|line| *line == ENTERED).count();
+        assert_eq!(
+            (ran.status.code(), entered),
+            (Some(0), 1),
+            "{name}: {}\n{out}\n{err}",
+            ran.status
+        );
+        eprint!("{err}");
+        true
+    }
+
+    fn failed(ran: std::thread::Result<bool>, texts: &[&str]) {
+        let payload = ran.expect_err("the guard fails its case");
+        let message = *payload.downcast::<String>().expect("a formatted panic");
+        assert!(texts.iter().all(|text| message.contains(text)), "{message}");
+    }
+
+    #[test]
+    fn a_guard_fails_a_red_body_and_another_case_s_name() {
+        let ran = catch_unwind(|| reran_alone("a_guard_fails_a_red_body_and_another_case_s_name"));
+        match ran {
+            Ok(false) => panic!("a red body"),
+            ran => failed(ran, &["left: (Some(101), 1)", "a red body"]),
+        }
+        let other = || reran_alone("a_command_meets_the_lease_of_its_own_root_alone");
+        failed(catch_unwind(other), &["the guard names its own case"]);
+        let missing = catch_unwind(|| reran_alone("a_case_of_no_name"));
+        failed(missing, &["left: (Some(0), 0)", "right: (Some(0), 1)"]);
+    }
+
+    #[test]
+    fn a_guard_fails_a_child_that_enters_its_body_twice() {
+        let ran = catch_unwind(|| reran_alone("a_guard_fails_a_child_that_enters_its_body_twice"));
+        match ran {
+            Ok(false) => println!("\n{ENTERED}"),
+            ran => failed(ran, &["left: (Some(0), 2)"]),
+        }
     }
 
     fn second_start(case: &Case, file: &Path) -> Ran {
@@ -7222,6 +7287,12 @@ mod cq_17_a_root_has_one_owning_process {
     #[test]
     fn each_command_beside_a_live_holder_ends_at_status_3_and_opens_no_entry_of_the_data_directory()
     {
+        if reran_alone(
+            "each_command_beside_a_live_holder_ends_at_status_3_and_opens_no_entry_of_the_data_directory",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-commands");
         let data = case.layout().data().to_path_buf();
         let mut holder = holder(&case, "hold");
@@ -7290,6 +7361,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_start_beside_a_live_holder_ends_at_status_1_and_writes_and_opens_nothing() {
+        if reran_alone(
+            "a_second_start_beside_a_live_holder_ends_at_status_1_and_writes_and_opens_nothing",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-second");
         let layout = case.layout();
         let mut holder = holder(&case, "hold");
@@ -7320,6 +7397,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume() {
+        if reran_alone(
+            "a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-stopped");
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         let data = layout.data().to_path_buf();
@@ -7363,6 +7446,10 @@ mod cq_17_a_root_has_one_owning_process {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_status_of_a_killed_service_names_its_process_as_gone() {
+        if reran_alone("the_status_of_a_killed_service_names_its_process_as_gone") {
+            return;
+        }
+
         let case = Case::new("serve-own-gone");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold");
@@ -7432,6 +7519,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_killed_holder_leaves_its_lease_to_the_next_process_and_a_stopped_holder_keeps_it() {
+        if reran_alone(
+            "a_killed_holder_leaves_its_lease_to_the_next_process_and_a_stopped_holder_keeps_it",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-kill");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold");
@@ -7463,6 +7556,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making() {
+        if reran_alone(
+            "a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-renamed");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold renamed");
@@ -7487,6 +7586,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_first_start_beside_a_first_start_that_builds_writes_nothing() {
+        if reran_alone("a_second_first_start_beside_a_first_start_that_builds_writes_nothing") {
+            return;
+        }
+
         let case = Case::new("serve-own-two-first");
         let layout = case.layout();
         let mut first = holder(&case, "hold staging");
@@ -7521,6 +7624,11 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_start_leaves_the_temporary_health_file_of_a_first_start_in_place() {
+        if reran_alone("a_second_start_leaves_the_temporary_health_file_of_a_first_start_in_place")
+        {
+            return;
+        }
+
         let case = Case::new("serve-own-temporary");
         let layout = case.layout();
         let mut first = holder(&case, "hold written");
@@ -7554,6 +7662,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store() {
+        if reran_alone(
+            "a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-held-data");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
@@ -7622,6 +7736,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_start_refused_at_either_lock_ends_ahead_of_its_bind_of_a_taken_port() {
+        if reran_alone("a_start_refused_at_either_lock_ends_ahead_of_its_bind_of_a_taken_port") {
+            return;
+        }
+
         let case = Case::new("serve-own-taken-port");
         let layout = case.layout();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
@@ -7648,6 +7766,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_held_inside_its_run_keeps_the_lease_to_its_end() {
+        if reran_alone("a_command_held_inside_its_run_keeps_the_lease_to_its_end") {
+            return;
+        }
+
         let case = Case::new("serve-own-held-command");
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         assert_eq!(start(&case), 0);
@@ -7698,6 +7820,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_meets_the_lease_of_its_own_root_alone() {
+        if reran_alone("a_command_meets_the_lease_of_its_own_root_alone") {
+            return;
+        }
+
         let case = Case::new("serve-own-root");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
@@ -7756,6 +7882,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line() {
+        if reran_alone("a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line") {
+            return;
+        }
+
         let case = Case::new("serve-own-failed-open");
         let root = case.root().join("no-stores");
         std::fs::create_dir(&root).expect("a directory with no stores");
@@ -7798,6 +7928,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn the_wired_value_closes_its_stores_then_the_lease_then_the_service_s_lock() {
+        if reran_alone("the_wired_value_closes_its_stores_then_the_lease_then_the_service_s_lock") {
+            return;
+        }
+
         let case = Case::new("serve-own-drop-order");
         let wired = support::wired(&case, &StoreClock::at(START));
         let layout = case.layout();
