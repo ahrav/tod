@@ -27,6 +27,11 @@ name = "tod-under-syncfault"
 path = "../tod/src/main.rs"
 test = false
 
+[[bin]]
+name = "tod-solehold"
+path = "src/hold.rs"
+test = false
+
 [dependencies]
 libc = { version = "0.2.191", default-features = false }
 rusqlite.workspace = true
