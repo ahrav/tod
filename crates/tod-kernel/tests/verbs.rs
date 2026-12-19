@@ -4855,6 +4855,8 @@ fn completion(rig: &Rig, key: &str, shared: CorrelationId, bound: Option<TaskId>
     let delivery = DeliveryId::new(rig.source.clone(), DeliveryKey::new(key).unwrap());
     let (kind, hash) = (EventKind::new("build").unwrap(), ContentHash::of(b"x"));
     let compartment = CompartmentId::of(rig.scope);
+    let stored = rig.ports.ports().blob_store.put(compartment, b"x").unwrap();
+    assert_eq!(stored, hash);
     let mut event = Event::new(id, delivery, kind, hash, rig.scope, compartment, rig.at());
     (event.correlation_id, event.task) = (Some(shared), bound);
     rig.put(Record::Event(event));
