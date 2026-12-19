@@ -42,10 +42,14 @@ impl Consumer {
         let mut rebinds = u32::from(self.picks.rebinds);
         loop {
             tries -= 1;
+            if self.picks.rebinds_ahead && self.past_end(link) {
+                self.rebind(link);
+            }
             let Some((evidence, lacks)) = self.attempt(link, need) else {
                 return Verdict::Cancelled;
             };
-            if rebinds > 0 && lacks.iter().any(|lack| lack.why == Lacking::Ended) {
+            let ended = lacks.iter().any(|lack| lack.why == Lacking::Ended);
+            if rebinds > 0 && ended {
                 rebinds -= 1;
                 match self.rebind(link) {
                     Some(BindEnd::Bound) => {
@@ -55,6 +59,11 @@ impl Consumer {
                     Some(BindEnd::Cancelled) => return Verdict::Cancelled,
                     _ => {}
                 }
+            }
+            if ended && self.picks.ends_as_ruled {
+                self.unbind();
+                self.record.extend(lacks.iter().copied().map(Entry::Gap));
+                return Verdict::Stop(lacks);
             }
             let needed = |lack: &Lack| need.needed.contains(&lack.source);
             let denied = |lack: &Lack| lack.why == Lacking::Denied && needed(lack);

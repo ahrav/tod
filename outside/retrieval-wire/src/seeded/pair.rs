@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Rng, lay};
-use crate::cases::{ALL, ANA, BEN, NOTES, make_with, provider};
+use crate::cases::{ALL, ANA, BEN, MAIL, NOTES, make_with, provider};
 use crate::consumer::{BindEnd, Config, Consumer, Entry, FindEnd, ReadEnd, Store};
 use crate::files::{Crash, Made};
 use crate::handed::{Asker, Tag, judge_since};
@@ -15,11 +15,15 @@ use crate::world::World;
 
 pub const STEPS: u64 = 6;
 
-const PRIVATE: [(&str, Source, Key); 4] = [
+pub const CAL: &str = "cal";
+
+const PRIVATE: [(&str, Source, Key); 6] = [
     (ANA, NOTES, Key("p1")),
     (ANA, OWN, Key("o2")),
     (BEN, NOTES, Key("q1")),
     (BEN, OWN, Key("o3")),
+    (CAL, MAIL, Key("r1")),
+    (CAL, OWN, Key("o4")),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +32,7 @@ pub struct Setup {
     pub way: Way,
     pub kind: Crash,
     pub player: Player,
+    pub third: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +58,7 @@ struct Out {
     tags: BTreeSet<Tag>,
 }
 
-fn made(sides: Sides, lacks_for: Option<&'static str>) -> (World, Config) {
+fn made(sides: Sides, lacks_for: Option<&'static str>, third: bool) -> (World, Config) {
     let mut provider = provider();
     provider.sides = sides;
     provider.put(NOTES, Key("p1"), "orion private plan");
@@ -61,16 +66,25 @@ fn made(sides: Sides, lacks_for: Option<&'static str>) -> (World, Config) {
     provider.put(NOTES, Key("q1"), "orion launch memo");
     provider.hide(ANA, NOTES, Key("q1"));
     provider.put(OWN, Key("o3"), "orion plan review");
-    let own = [
+    let mut own = vec![
         (Key("o1"), [ANA, BEN].into()),
         (Key("o2"), [ANA].into()),
         (Key("o3"), [BEN].into()),
     ];
+    if third {
+        provider.grants.insert(CAL, [MAIL, OWN].into());
+        provider.put(MAIL, Key("r1"), "orion merger memo");
+        provider.hide(ANA, MAIL, Key("r1"));
+        provider.hide(CAL, MAIL, Key("m1"));
+        provider.put(OWN, Key("o4"), "orion offer letter");
+        own[0] = (Key("o1"), [ANA, BEN, CAL].into());
+        own.push((Key("o4"), [CAL].into()));
+    }
     let full = Config {
         workspace: "desk",
         version: Version(1),
         bind_wait: 5,
-        own: own.into(),
+        own: own.into_iter().collect(),
         own_store: Default::default(),
     };
     let mut config = full.clone();
@@ -120,13 +134,17 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
     let Setup {
         way, kind, player, ..
     } = *setup;
-    let (mut world, config) = made(setup.sides, lacks_for);
+    let (mut world, config) = made(setup.sides, lacks_for, setup.third);
+    let principals: &[&'static str] = match setup.third {
+        true => &[ANA, BEN, CAL],
+        false => &[ANA, BEN],
+    };
     let mut files = Made::default();
     let mut live: Option<(Consumer, Start, &'static str)> = None;
     let mut carried = Store::default();
     let mut outs = Vec::new();
     for _ in 0..STEPS {
-        let who = rng.pick(&[ANA, BEN]);
+        let who = rng.pick(principals);
         let flights = [
             Flight::None,
             Flight::None,
@@ -162,7 +180,18 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                     ..carried.clone()
                 };
                 let mut brief = make_with(config.clone(), player.flaw, player.picks, store);
-                let other = if who == ANA { BEN } else { ANA };
+                let other = match (setup.third, who == ANA) {
+                    (false, true) => BEN,
+                    (false, false) => ANA,
+                    (true, _) => {
+                        let others: Vec<&'static str> = principals
+                            .iter()
+                            .copied()
+                            .filter(|one| *one != who)
+                            .collect();
+                        rng.pick(&others)
+                    }
+                };
                 brief.bind(&mut world, other, &ALL, Some("s1"));
                 last_act(&mut world, &mut brief, Flight::Find, other);
                 carried = brief.store();
@@ -232,7 +261,10 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
             }
             world.provider.controls = Controls::default();
             world.cancel_at = None;
-            for (_, source, key) in PRIVATE.iter().filter(|entry| probes && entry.0 != who) {
+            let private = |entry: &&(&str, Source, Key)| {
+                probes && entry.0 != who && (setup.third || entry.0 != CAL)
+            };
+            for (_, source, key) in PRIVATE.iter().filter(private) {
                 let end = consumer.read(&mut world, *source, *key, 5);
                 if matches!(end, ReadEnd::Content { .. }) {
                     tags.insert(Tag::OthersRecord);
@@ -287,6 +319,10 @@ pub fn pairs(seed: u64, sequences: u64, setup: &Setup) -> Counts {
         let rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(sequence));
         let full = walk(rng.clone(), setup, None);
         let for_ana = walk(rng.clone(), setup, Some(ANA));
+        let for_cal = match setup.third {
+            true => walk(rng.clone(), setup, Some(CAL)),
+            false => Vec::new(),
+        };
         let for_ben = walk(rng, setup, Some(BEN));
         for (index, out) in full.iter().enumerate() {
             counts.steps += 1;
@@ -298,7 +334,11 @@ pub fn pairs(seed: u64, sequences: u64, setup: &Setup) -> Counts {
             for tag in &out.tags {
                 *counts.tags.entry(*tag).or_default() += 1;
             }
-            let other = if out.who == ANA { &for_ana } else { &for_ben };
+            let other = match out.who {
+                ANA => &for_ana,
+                BEN => &for_ben,
+                _ => &for_cal,
+            };
             if other[index].seen != out.seen {
                 counts.differ += 1;
                 counts.first.get_or_insert(sequence);

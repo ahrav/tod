@@ -71,6 +71,7 @@ fn main() {
         way,
         kind,
         player,
+        third: false,
     };
     let mut seeded = Vec::new();
     for (provider, sides) in providers {

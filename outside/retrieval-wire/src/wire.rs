@@ -14,7 +14,7 @@ pub struct Key(pub &'static str);
 pub struct Revision(pub u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RequestId(pub u64);
+pub struct RequestId(pub u128);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BindingId(pub u64);
@@ -54,6 +54,7 @@ pub struct Binding {
     pub id: BindingId,
     pub version: Version,
     pub scope: Scope,
+    pub ends: Option<Tick>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +127,7 @@ pub struct Gap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindReply {
     pub id: RequestId,
+    pub binding: Option<BindingId>,
     pub hits: Vec<Hit>,
     pub sources: BTreeMap<Source, SourceReport>,
     pub gaps: Vec<Gap>,
@@ -165,6 +167,7 @@ pub enum ReadOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadReply {
     pub id: RequestId,
+    pub binding: Option<BindingId>,
     pub outcome: ReadOutcome,
 }
 
@@ -188,6 +191,14 @@ impl Reply {
             Reply::Bind(_) => None,
             Reply::Find(reply) => Some(reply.id),
             Reply::Read(reply) => Some(reply.id),
+        }
+    }
+
+    pub fn binding(&self) -> Option<BindingId> {
+        match self {
+            Reply::Bind(_) => None,
+            Reply::Find(reply) => reply.binding,
+            Reply::Read(reply) => reply.binding,
         }
     }
 }

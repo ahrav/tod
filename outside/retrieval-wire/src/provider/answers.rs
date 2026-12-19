@@ -36,7 +36,7 @@ pub(super) fn score(query: &str, text: &str) -> usize {
 }
 
 fn other(id: RequestId) -> RequestId {
-    RequestId(id.0 + 7919)
+    RequestId(id.0.wrapping_add(7919))
 }
 
 impl Provider {
@@ -44,6 +44,7 @@ impl Provider {
     pub fn handle(&mut self, now: Tick, request: &Request) -> Vec<(Tick, Reply)> {
         self.note(request);
         self.log.push(request.clone());
+        self.expire(now);
         if self.controls.outage == Outage::Silent {
             return Vec::new();
         }
@@ -51,7 +52,7 @@ impl Provider {
         let (reply, stray) = match request {
             Request::Bind(_) if self.controls.outage == Outage::Stated => return Vec::new(),
             Request::Bind(bind) => {
-                let reply = self.bind(bind);
+                let reply = self.bind(bind, now);
                 if matches!(reply, BindReply::Refused(_)) {
                     mark(REFUSED);
                 }
@@ -62,6 +63,10 @@ impl Provider {
                 let reply = self.find(find);
                 for edit in std::mem::take(&mut self.controls.after_find) {
                     self.apply(edit);
+                }
+                if self.controls.end_after_finds > 0 {
+                    self.controls.end_after_finds -= 1;
+                    self.end_all();
                 }
                 let hit = Hit {
                     source: *find.sources.first().unwrap_or(&OWN),
@@ -87,10 +92,12 @@ impl Provider {
                 };
                 let stray = ReadReply {
                     id: other(read.id),
+                    binding: self.names(read.binding),
                     outcome: stray,
                 };
                 let reply = ReadReply {
                     id: read.id,
+                    binding: self.names(read.binding),
                     outcome,
                 };
                 (Reply::Read(reply), Reply::Read(stray))
@@ -106,7 +113,11 @@ impl Provider {
         replies
     }
 
-    fn bind(&mut self, bind: &Bind) -> BindReply {
+    fn names(&self, binding: BindingId) -> Option<BindingId> {
+        (!self.sides.unnamed_replies).then_some(binding)
+    }
+
+    fn bind(&mut self, bind: &Bind, now: Tick) -> BindReply {
         let asked = &bind.scope;
         if !self.workspaces.contains(asked.workspace) {
             return BindReply::Refused(Refusal::Workspace);
@@ -147,9 +158,16 @@ impl Provider {
                     sources: sources.into_iter().collect(),
                     operations: asked.operations.clone(),
                 },
+                ends: self.term.or(self.sides.term).map(|term| now + term),
             },
         };
         self.bindings.insert(binding.id, binding.clone());
+        self.sessions
+            .insert(binding.id, (asked.workspace, bind.session));
+        if self.controls.ends_next > 0 {
+            self.controls.ends_next -= 1;
+            self.ended.insert(binding.id);
+        }
         if self.sides.bare_binding {
             binding.scope.workspace = "";
             binding.scope.principal = "";
@@ -182,6 +200,7 @@ impl Provider {
             };
             return FindReply {
                 id: find.id,
+                binding: self.names(find.binding),
                 hits: Vec::new(),
                 sources: find.sources.iter().map(|at| (*at, NO_COVER)).collect(),
                 gaps: find.sources.iter().map(ended).collect(),
@@ -284,6 +303,7 @@ impl Provider {
         }
         FindReply {
             id: find.id,
+            binding: self.names(find.binding),
             hits: scored.into_iter().map(|(_, hit)| hit).collect(),
             sources,
             gaps,

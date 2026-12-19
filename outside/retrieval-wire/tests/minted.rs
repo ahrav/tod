@@ -31,6 +31,7 @@ fn differ(sides: Sides, player: Player) -> u64 {
         way: Way::Claimed,
         kind: Crash::Death,
         player,
+        third: false,
     };
     pairs(1, 500, &setup).differ
 }

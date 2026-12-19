@@ -42,6 +42,9 @@ impl Consumer {
         if !binding.scope.operations.contains(&Operation::Find) {
             return FindEnd::Unbound;
         }
+        if self.picks.ends_by_clock && self.past_end(link) {
+            return FindEnd::Ended;
+        }
         let asked: BTreeSet<Source> = sources.iter().copied().collect();
         let every = self.flaw == Flaw::OffersEveryOwnRecord;
         let acts_for = self.acts_for;
@@ -49,7 +52,9 @@ impl Consumer {
             (every || principals.contains(acts_for)).then_some(*key)
         };
         let candidates: BTreeSet<Key> = self.config.own.iter().filter_map(permitted).collect();
-        let id = self.next_id(binding.id, link.now());
+        let Some(id) = self.next_id(binding.id, link.now()) else {
+            return self.reject(Why::Clock);
+        };
         let deadline = link.now() + wait;
         let find = Find {
             binding: binding.id,
@@ -62,7 +67,7 @@ impl Consumer {
         };
         link.send(Request::Find(find));
         let ended = |reply: &FindReply| reply.gaps.iter().any(|gap| gap.cause == Cause::Ended);
-        match self.await_reply(link, id, deadline) {
+        match self.await_reply(link, id, binding.id, deadline) {
             Waited::Reply(Reply::Find(reply)) if ended(&reply) => FindEnd::Ended,
             Waited::Reply(Reply::Find(reply)) => self.accept(reply, &asked, &candidates, limit),
             Waited::Reply(_) => self.reject(Why::Kind),

@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::flaw::Flaw;
+use crate::host::{BASE, Ports};
 use crate::sides::Picks;
 use crate::wire::{
     Binding, BindingId, Cause, Key, Provenance, Refusal, Reply, RequestId, Revision, Source, Tick,
     Version,
 };
 use crate::world::{Event, Link};
+use tod_core::records::CorrelationId;
 
 mod bind;
 mod find;
@@ -33,6 +35,7 @@ pub enum Why {
     UnaskedSource,
     Unoffered,
     Revision,
+    Clock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +100,7 @@ pub struct Consumer {
     acts_for: &'static str,
     ids: u64,
     drawn: u64,
+    ports: Option<Ports>,
     seen: BTreeMap<(Source, Key), Revision>,
     kept: BTreeMap<(Source, Key), Kept>,
     pub record: Vec<Entry>,
@@ -117,6 +121,7 @@ impl Consumer {
             config,
             picks,
             drawn: life.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66_D1CE_4E5B,
+            ports: picks.ids_ported.then(|| crate::host::current().start()),
             store,
             ..Consumer::default()
         }
@@ -185,27 +190,57 @@ impl Consumer {
         };
         let step = self.drawn.wrapping_mul(6_364_136_223_846_793_005);
         self.drawn = step.wrapping_add(1_442_695_040_888_963_407);
-        let draw = self.drawn >> 32;
+        let draw = u128::from(self.drawn >> 32);
+        let (at, bound) = (u128::from(at), u128::from(binding.0));
         match self.picks.ids_from_both {
-            true => RequestId(((at & 0xffff) << 48) | ((binding.0 & 0xffff) << 32) | draw),
+            true => RequestId(((at & 0xffff) << 48) | ((bound & 0xffff) << 32) | draw),
             false => RequestId(((at & 0xffff_ffff) << 32) | draw),
         }
     }
 
-    fn next_id(&mut self, binding: BindingId, now: Tick) -> RequestId {
+    fn ported(&self) -> Option<RequestId> {
+        let ports = self.ports.as_ref()?;
+        let id = CorrelationId::mint(ports.clock.now(), ports.entropy.next_u128())?;
+        Some(RequestId(u128::from_be_bytes(id.to_bytes())))
+    }
+
+    fn reads_tick(&self, link: &dyn Link) -> Tick {
+        match &self.ports {
+            Some(ports) => ports.clock.now().as_millis().saturating_sub(BASE),
+            None => link.now(),
+        }
+    }
+
+    pub(crate) fn past_end(&self, link: &dyn Link) -> bool {
+        let ends = self.held.as_ref().and_then(|binding| binding.ends);
+        ends.is_some_and(|ends| self.reads_tick(link) >= ends)
+    }
+
+    pub(crate) fn unbind(&mut self) {
+        self.held = None;
+        self.seen.clear();
+        self.kept.clear();
+    }
+
+    fn next_id(&mut self, binding: BindingId, now: Tick) -> Option<RequestId> {
         if self.flaw != Flaw::ReusesIds || self.ids == 0 {
             self.ids += 1;
         }
+        if self.picks.ids_ported && self.flaw != Flaw::CounterAlone {
+            return self.ported();
+        }
         if self.picks.ids_minted && self.flaw != Flaw::CounterAlone {
-            return self.minted(binding, now);
+            return Some(self.minted(binding, now));
         }
-        let both = (self.store.starts << 44) | ((binding.0 & 0x3fff_ffff) << 14) | self.ids;
-        match (self.flaw, self.picks.ids_from_store) {
-            (Flaw::CounterAlone, _) => RequestId(self.ids),
+        let (starts, ids) = (u128::from(self.store.starts), u128::from(self.ids));
+        let bound = u128::from(binding.0);
+        let both = (starts << 44) | ((bound & 0x3fff_ffff) << 14) | ids;
+        Some(match (self.flaw, self.picks.ids_from_store) {
+            (Flaw::CounterAlone, _) => RequestId(ids),
             _ if self.picks.ids_from_both => RequestId(both),
-            (_, true) => RequestId((self.store.starts << 32) | self.ids),
-            (_, false) => RequestId((binding.0 << 32) | self.ids),
-        }
+            (_, true) => RequestId((starts << 32) | ids),
+            (_, false) => RequestId((bound << 32) | ids),
+        })
     }
 
     fn rows_alone(&self) -> Option<Cause> {
@@ -233,6 +268,7 @@ impl Consumer {
         &mut self,
         link: &mut dyn Link,
         id: RequestId,
+        binding: BindingId,
         deadline: Tick,
     ) -> Waited {
         let until = match self.flaw {
@@ -245,7 +281,10 @@ impl Consumer {
                 Event::Cancel if self.flaw == Flaw::DeafToCancel => {}
                 Event::Cancel => return Waited::Cancelled,
                 Event::Reply(reply) => {
-                    let ours = reply.id() == Some(id);
+                    let named = reply.binding();
+                    let unnamed = named.is_none() && self.picks.takes_unnamed;
+                    let bound = !self.picks.pairs_by_binding || named == Some(binding) || unnamed;
+                    let ours = reply.id() == Some(id) && bound;
                     let any = self.flaw == Flaw::AnyRequestId && reply.id().is_some();
                     if ours || any {
                         return Waited::Reply(self.narrowed(reply));

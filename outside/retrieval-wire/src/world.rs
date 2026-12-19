@@ -1,3 +1,4 @@
+use crate::host::Host;
 use crate::marks::{CANCEL, mark};
 use crate::provider::Provider;
 use crate::wire::{Reply, Request, Tick};
@@ -24,30 +25,43 @@ pub struct World {
     pub provider: Provider,
     pub cancel_at: Option<Tick>,
     pub sent: Vec<(Tick, Reply)>,
+    pub host: Host,
     arrivals: Vec<(Tick, Reply)>,
 }
 
 impl World {
     pub fn new(provider: Provider) -> Self {
-        World {
+        let world = World {
             provider,
             ..World::default()
-        }
+        };
+        crate::host::enter(&world.host);
+        world
     }
 }
 
 impl Link for World {
     fn now(&self) -> Tick {
+        self.host.at(self.now);
         self.now
     }
 
     fn send(&mut self, request: Request) {
+        self.host.at(self.now);
         let replies = self.provider.handle(self.now, &request);
         self.sent.extend(replies.iter().cloned());
         self.arrivals.extend(replies);
     }
 
     fn wait(&mut self, until: Tick) -> Event {
+        let event = self.waited(until);
+        self.host.at(self.now);
+        event
+    }
+}
+
+impl World {
+    fn waited(&mut self, until: Tick) -> Event {
         let ticks = self.arrivals.iter().map(|(tick, _)| *tick);
         let next = ticks
             .enumerate()

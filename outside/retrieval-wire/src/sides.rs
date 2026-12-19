@@ -18,6 +18,8 @@ pub struct Sides {
     pub stale_among_gaps: bool,
     pub stale_without_freshness: bool,
     pub ended_as_denied: bool,
+    pub unnamed_replies: bool,
+    pub term: Option<crate::wire::Tick>,
     pub rebind: Rebind,
 }
 
@@ -44,6 +46,8 @@ impl Sides {
         stale_among_gaps: false,
         stale_without_freshness: false,
         ended_as_denied: false,
+        unnamed_replies: false,
+        term: None,
         rebind: Rebind::Replaces,
     };
 
@@ -58,6 +62,8 @@ impl Sides {
         stale_among_gaps: true,
         stale_without_freshness: false,
         ended_as_denied: false,
+        unnamed_replies: false,
+        term: None,
         rebind: Rebind::Replaces,
     };
 
@@ -94,6 +100,12 @@ pub struct Picks {
     pub ids_minted: bool,
     pub clock_stands_still: bool,
     pub draw_repeats: bool,
+    pub ids_ported: bool,
+    pub pairs_by_binding: bool,
+    pub takes_unnamed: bool,
+    pub ends_by_clock: bool,
+    pub rebinds_ahead: bool,
+    pub ends_as_ruled: bool,
 }
 
 impl Picks {
@@ -112,6 +124,12 @@ impl Picks {
         ids_minted: false,
         clock_stands_still: false,
         draw_repeats: false,
+        ids_ported: false,
+        pairs_by_binding: false,
+        takes_unnamed: false,
+        ends_by_clock: false,
+        rebinds_ahead: false,
+        ends_as_ruled: false,
     };
 
     pub const RULED: Picks = Picks {
@@ -123,6 +141,20 @@ impl Picks {
     pub const ENDS: Picks = Picks {
         rebinds: true,
         ..Picks::RULED
+    };
+
+    pub const PORTED: Picks = Picks {
+        every_gap_lacks: true,
+        rebinds: true,
+        ids_ported: true,
+        pairs_by_binding: true,
+        ends_as_ruled: true,
+        ..Picks::NONE
+    };
+
+    pub const BY_ID_ALONE: Picks = Picks {
+        pairs_by_binding: false,
+        ..Picks::PORTED
     };
 
     pub const WIDE: Picks = Picks {
@@ -140,5 +172,11 @@ impl Picks {
         ids_minted: false,
         clock_stands_still: false,
         draw_repeats: false,
+        ids_ported: false,
+        pairs_by_binding: false,
+        takes_unnamed: false,
+        ends_by_clock: false,
+        rebinds_ahead: false,
+        ends_as_ruled: false,
     };
 }

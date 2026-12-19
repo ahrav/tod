@@ -64,6 +64,8 @@ pub struct Controls {
     pub spill: bool,
     pub forgets: BTreeSet<Source>,
     pub after_find: Vec<Edit>,
+    pub ends_next: u32,
+    pub end_after_finds: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -79,6 +81,8 @@ pub struct Provider {
     pub at_find: BTreeMap<(Source, Key), Doc>,
     pub log: Vec<Request>,
     pub ended: BTreeSet<BindingId>,
+    pub term: Option<Tick>,
+    sessions: BTreeMap<BindingId, (&'static str, Option<&'static str>)>,
     hidden_late: usize,
     bindings: BTreeMap<BindingId, Binding>,
     writes: u64,
@@ -147,6 +151,20 @@ impl Provider {
 
     pub fn end_all(&mut self) {
         self.ended.extend(self.bindings.keys().copied());
+    }
+
+    pub fn end_session(&mut self, workspace: &'static str, session: Option<&'static str>) {
+        let of = |(id, made): (&BindingId, &(&'static str, Option<&'static str>))| {
+            (*made == (workspace, session)).then_some(*id)
+        };
+        self.ended.extend(self.sessions.iter().filter_map(of));
+    }
+
+    pub(crate) fn expire(&mut self, now: Tick) {
+        let due = |(id, binding): (&BindingId, &Binding)| {
+            binding.ends.is_some_and(|ends| ends <= now).then_some(*id)
+        };
+        self.ended.extend(self.bindings.iter().filter_map(due));
     }
 
     pub fn finds(&self) -> usize {

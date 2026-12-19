@@ -14,6 +14,7 @@ fn differ(sides: Sides, way: Way, kind: Crash, player: Player) -> u64 {
         way,
         kind,
         player,
+        third: false,
     };
     pairs(1, 500, &setup).differ
 }

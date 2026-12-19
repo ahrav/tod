@@ -35,6 +35,9 @@ impl Consumer {
         let Some(expected) = self.seen.get(&slot).copied() else {
             return ReadEnd::Unseen;
         };
+        if self.picks.ends_by_clock && self.past_end(link) {
+            return ReadEnd::Ended;
+        }
         if source == OWN && self.picks.own_reads_local {
             let permitted =
                 |principals: &BTreeSet<&'static str>| principals.contains(self.acts_for);
@@ -62,7 +65,10 @@ impl Consumer {
                 provenance: provenance.clone(),
             };
         }
-        let id = self.next_id(binding.id, link.now());
+        let Some(id) = self.next_id(binding.id, link.now()) else {
+            self.record.push(Entry::Rejected(Why::Clock));
+            return ReadEnd::Rejected(Why::Clock);
+        };
         let deadline = link.now() + wait;
         let read = Read {
             binding: binding.id,
@@ -73,7 +79,7 @@ impl Consumer {
             deadline,
         };
         link.send(Request::Read(read));
-        let outcome = match self.await_reply(link, id, deadline) {
+        let outcome = match self.await_reply(link, id, binding.id, deadline) {
             Waited::Reply(Reply::Read(reply)) => reply.outcome,
             Waited::Reply(_) => {
                 self.record.push(Entry::Rejected(Why::Kind));
