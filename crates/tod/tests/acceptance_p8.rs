@@ -660,6 +660,17 @@ impl Case {
         tod(args)
     }
 
+    fn closed(
+        root: &Path,
+        stores: stores::Stores,
+        word: &str,
+        id: Option<&str>,
+    ) -> (stores::Stores, (i32, String, String)) {
+        drop(stores);
+        let ran = Self::run(root, word, id);
+        (stores::open(root).expect("the two stores open again"), ran)
+    }
+
     fn remove(self, scopes: &[ScopeId]) {
         let mut compartments: Vec<CompartmentId> = scopes
             .iter()
@@ -1692,7 +1703,7 @@ mod acceptance {
                 drop(db);
 
                 let key = Key::Scope(ScopeId::STORE);
-                let (exit, out, err) = Case::run(&root, "pause", None);
+                let (stores, (exit, out, err)) = Case::closed(&root, stores, "pause", None);
                 if remaining < 2 {
                     assert_eq!(exit, 1, "pause with {remaining} versions left: {out}{err}");
                     assert!(out.is_empty());
@@ -1714,7 +1725,7 @@ mod acceptance {
                     assert!(paused.paused_at.is_some());
                     assert_eq!(version, i64::MAX as u64 - 1);
                     assert_eq!(notes(&stores.records).len(), 1);
-                    let (exit, _, err) = Case::run(&root, "resume", None);
+                    let (stores, (exit, _, err)) = Case::closed(&root, stores, "resume", None);
                     assert_eq!(exit, 0, "{err}");
                     assert_eq!(
                         record(&stores.records, key, as_scope),
@@ -1947,7 +1958,8 @@ mod acceptance {
             put(records, held);
             let before = every_record(records);
             let id = task.id.to_string();
-            let (code, out, err) = Case::run(&root, "cancel", Some(&id));
+            let (mut stores, (code, out, err)) = Case::closed(&root, stores, "cancel", Some(&id));
+            let records = &stores.records;
             assert_eq!(code, 0, "{err}");
             assert_eq!(out, format!("task id={id} state=cancelled\n"));
             let (stored, _) = record(records, Key::Task(task.id), as_task);
@@ -1994,15 +2006,22 @@ mod acceptance {
                 (done.id.to_string(), "the task is done"),
             ];
             for (refused, reason) in reasons {
-                let (code, out, err) = Case::run(&root, "cancel", Some(&refused));
+                let ran;
+                (stores, ran) = Case::closed(&root, stores, "cancel", Some(&refused));
+                let (code, out, err) = ran;
                 assert_eq!((code, out.as_str()), (1, ""), "{refused}");
                 let line = format!("tod cancel: {refused}: {reason}\n");
                 assert_eq!(err, line, "the error names the id and the reason");
-                assert_eq!(every_record(records), after, "the store is unchanged");
+                assert_eq!(
+                    every_record(&stores.records),
+                    after,
+                    "the store is unchanged"
+                );
             }
             assert_ne!(after, before);
             let again = cancelled.id.to_string();
-            let (code, out, err) = Case::run(&root, "cancel", Some(&again));
+            let (stores, (code, out, err)) = Case::closed(&root, stores, "cancel", Some(&again));
+            let records = &stores.records;
             assert_eq!(code, 0, "a cancelled task cancels again: {err}");
             assert_eq!(out, format!("task id={again} state=cancelled\n"));
             let (closed, _) = record(records, Key::Wait(left_open.correlation_id), as_wait);
