@@ -4,6 +4,7 @@
 mod control;
 mod digests;
 mod formal;
+mod host;
 mod kani;
 mod lanes;
 mod model;

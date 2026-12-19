@@ -1,8 +1,8 @@
 //! `cargo xtask control` measures benchmark variation across repeated runs of an unchanged workspace.
 //!
 //! A tree is a workspace root with the environment its bench runs under. A block is `--runs` runs of one
-//! tree, and its reading is the median of those runs. A call runs `--blocks` blocks of each tree, block by
-//! block in the order of the trees. Each tree runs `--unread` times ahead of the first block of each measure.
+//! tree, and its reading is the median of those runs. Under the default order, a call runs `--blocks` blocks of each
+//! tree, block by block in tree order. Each tree runs `--unread` times ahead of the first block of each measure.
 //!
 //! An ordered pair draws both blocks from the same tree. Its shift is the percent change from the first
 //! block's median to the second's. For each tree the report counts the ordered pairs whose shift exceeds each
@@ -13,14 +13,34 @@
 //! report names the measure of the blocks below it.
 
 use std::io::Write;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::time::Instant;
 
+use crate::host::{self, Counters, Host};
 use crate::sensitivity::{Banded, Better, MEASURES, Side, banded, bench, spread};
 
 const USAGE: &str = "usage: cargo xtask control --measure <measure>... [--blocks <n>] [--runs <n>] \
-                     [--unread <n>] [--band <percent>]... --tree <label> <dir> [--set <NAME>=<value>]... \
-                     [--tree <label> <dir> [--set <NAME>=<value>]...]...\n       cargo xtask control \
-                     [--band <percent>]... --read <file>...";
+                     [--unread <n>] [--order blocks|turns|passes] [--band <percent>]... --tree <label> \
+                     <dir> [--set <NAME>=<value>]... [--tree <label> <dir> [--set <NAME>=<value>]...]...\n       \
+                     cargo xtask control [--band <percent>]... --read <file>...";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Blocks,
+    Turns,
+    Passes,
+}
+
+impl Order {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Blocks => "blocks",
+            Self::Turns => "turns",
+            Self::Passes => "passes",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
@@ -29,6 +49,7 @@ pub struct Plan {
     pub blocks: usize,
     pub runs: usize,
     pub unread: usize,
+    pub order: Order,
     pub bands: Vec<f64>,
     pub trees: Vec<Side>,
     /// `read` is empty when the command line specifies trees.
@@ -54,6 +75,7 @@ pub fn plan(args: &[String]) -> Result<Plan, String> {
         blocks: 20,
         runs: 5,
         unread: 1,
+        order: Order::Blocks,
         bands: Vec::new(),
         trees: Vec::new(),
         read: Vec::new(),
@@ -75,6 +97,15 @@ pub fn plan(args: &[String]) -> Result<Plan, String> {
             "--blocks" => (plan.blocks, sized) = (count(rest.next(), 1).ok_or_else(usage)?, true),
             "--runs" => (plan.runs, sized) = (count(rest.next(), 1).ok_or_else(usage)?, true),
             "--unread" => (plan.unread, sized) = (count(rest.next(), 0).ok_or_else(usage)?, true),
+            "--order" => {
+                let order = match rest.next().map(String::as_str) {
+                    Some("blocks") => Order::Blocks,
+                    Some("turns") => Order::Turns,
+                    Some("passes") => Order::Passes,
+                    _ => return Err(usage()),
+                };
+                (plan.order, sized) = (order, true);
+            }
             "--band" => {
                 let band = rest.next().and_then(|band| band.parse::<f64>().ok());
                 let band = band.filter(|band| band.is_finite() && *band >= 0.0);
@@ -124,41 +155,110 @@ pub struct Block {
     /// `call` identifies the call that ran the block.
     pub call: usize,
     pub runs: Vec<f64>,
+    pub host: Option<Host>,
 }
 
-/// Calls `run` for each tree `plan.unread` times, dropping those readings. Then `plan.blocks` times, in the
-/// order of `plan.trees`, each tree runs one block of `plan.runs` kept readings.
-///
-/// A failed run ends the walk. The result then holds the blocks completed before it and the line
-/// `tree <label>: <error>`.
-pub fn blocks(
-    plan: &Plan,
-    run: &mut dyn FnMut(&Side) -> Result<f64, String>,
-) -> (Vec<Block>, Option<String>) {
-    let mut done = Vec::with_capacity(plan.blocks * plan.trees.len());
-    let mut walk = || -> Result<(), String> {
-        let mut read =
-            |tree: &Side| run(tree).map_err(|error| format!("tree {}: {error}", tree.label));
-        for tree in &plan.trees {
-            for _ in 0..plan.unread {
-                read(tree)?;
+/// Each `Slot` represents one scheduled run. `measure` comes from the `measures` range, and `tree` indexes
+/// `plan.trees`. `kept` is false for an unread run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub measure: usize,
+    pub tree: usize,
+    pub kept: bool,
+}
+
+pub fn slots(plan: &Plan, measures: Range<usize>) -> Vec<Slot> {
+    let trees = 0..plan.trees.len();
+    let mut out = Vec::new();
+    let mut push = |measure: usize, tree: usize, kept: bool, times: usize| {
+        let slot = Slot {
+            measure,
+            tree,
+            kept,
+        };
+        out.extend(std::iter::repeat_n(slot, times));
+    };
+    if plan.order == Order::Passes {
+        for (kept, passes, runs) in [(false, 1, plan.unread), (true, plan.blocks, plan.runs)] {
+            for _ in 0..passes {
+                for tree in trees.clone() {
+                    for measure in measures.clone() {
+                        push(measure, tree, kept, runs);
+                    }
+                }
             }
+        }
+        return out;
+    }
+    for measure in measures {
+        for tree in trees.clone() {
+            push(measure, tree, false, plan.unread);
         }
         for _ in 0..plan.blocks {
-            for tree in &plan.trees {
-                let runs = (0..plan.runs).map(|_| read(tree));
-                let runs = runs.collect::<Result<Vec<f64>, String>>()?;
-                done.push(Block {
-                    tree: tree.label.clone(),
-                    call: 0,
-                    runs,
-                });
+            if plan.order == Order::Blocks {
+                for tree in trees.clone() {
+                    push(measure, tree, true, plan.runs);
+                }
+                continue;
+            }
+            for _ in 0..plan.runs {
+                for tree in trees.clone() {
+                    push(measure, tree, true, 1);
+                }
             }
         }
-        Ok(())
-    };
-    let failure = walk().err();
-    (done, failure)
+    }
+    out
+}
+
+/// `blocks` calls `run` once for each slot of `slots(plan, measures)`. The kept readings of one measure and
+/// tree fill one block after the other, `plan.runs` readings a block. `blocks` calls `sample` before a
+/// block's first run and after its last run. When both samples contain counters, `host` holds the result of
+/// `host::between`; otherwise, `host` is `None`.
+///
+/// The result holds one list of completed blocks for each measure of `measures`. A failed run ends the walk,
+/// and the result then also holds the failed measure's index and the line `tree <label>: <error>`.
+pub fn blocks(
+    plan: &Plan,
+    measures: Range<usize>,
+    run: &mut dyn FnMut(usize, &Side) -> Result<f64, String>,
+    sample: &mut dyn FnMut(&Side) -> Option<Counters>,
+) -> (Vec<Vec<Block>>, Option<(usize, String)>) {
+    let first = measures.start;
+    let mut done = vec![Vec::new(); measures.len()];
+    let mut open: Vec<(Slot, Vec<f64>, Option<Counters>)> = Vec::new();
+    for slot in slots(plan, measures) {
+        let tree = &plan.trees[slot.tree];
+        let at = open.iter().position(|(held, _, _)| *held == slot);
+        let at = at.or_else(|| {
+            slot.kept.then(|| {
+                open.push((slot, Vec::new(), sample(tree)));
+                open.len() - 1
+            })
+        });
+        let value = match run(slot.measure, tree) {
+            Ok(value) => value,
+            Err(error) => {
+                let line = format!("tree {}: {error}", tree.label);
+                return (done, Some((slot.measure, line)));
+            }
+        };
+        let Some(at) = at else {
+            continue;
+        };
+        open[at].1.push(value);
+        if open[at].1.len() == plan.runs {
+            let (_, runs, before) = open.remove(at);
+            let host = before.zip(sample(tree));
+            done[slot.measure - first].push(Block {
+                tree: tree.label.clone(),
+                call: 0,
+                runs,
+                host: host.and_then(|(before, after)| host::between(&before, &after)),
+            });
+        }
+    }
+    (done, None)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -182,10 +282,88 @@ pub struct Summary {
     pub pairs: usize,
     /// Each entry holds a band, the count of pairs that read `worse`, and the count that read `better`.
     pub past: Vec<(f64, usize, usize)>,
+    /// The `host` of each block that has one.
+    pub hosts: Vec<Host>,
+    /// `None` for the first tree.
+    pub against: Option<Against>,
+}
+
+/// Within each call, `Against` pairs available block medians from the two trees in input order, up to the
+/// shorter count. A pair's shift is the percent change from the first tree's median to this tree's median.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Against {
+    pub base: String,
+    pub pairs: usize,
+    pub least: f64,
+    pub most: f64,
+    /// `mean` is the mean of the shifts.
+    pub mean: f64,
+    /// `deviation` is the sample standard deviation of the shifts in percentage points. It is 0 for fewer
+    /// than two pairs.
+    pub deviation: f64,
+    /// Each entry holds a band, the count of pairs that read `worse`, and the count that read `better`.
+    pub past: Vec<(f64, usize, usize)>,
 }
 
 fn shift(before: f64, after: f64) -> f64 {
     100.0 * (after - before) / before
+}
+
+fn tally(past: &mut [(f64, usize, usize)], before: f64, after: f64, better: Better) {
+    for (band, worse, improved) in past {
+        match banded(before, after, better, *band) {
+            Banded::Worse => *worse += 1,
+            Banded::Better => *improved += 1,
+            Banded::Same => {}
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a count of blocks stays far below 2^52"
+)]
+fn against(blocks: &[Block], base: &str, tree: &str, better: Better, bands: &[f64]) -> Against {
+    let medians = |label: &str| -> Vec<(usize, f64)> {
+        let own = blocks.iter().filter(|block| block.tree == label);
+        own.filter_map(|block| Some((block.call, spread(&block.runs)?.median)))
+            .collect()
+    };
+    let (before, after) = (medians(base), medians(tree));
+    let mut calls: Vec<usize> = Vec::new();
+    for (call, _) in &before {
+        if !calls.contains(call) {
+            calls.push(*call);
+        }
+    }
+    let mut past: Vec<(f64, usize, usize)> = bands.iter().map(|band| (*band, 0, 0)).collect();
+    let mut shifts = Vec::new();
+    for call in calls {
+        let of = |read: &[(usize, f64)]| -> Vec<f64> {
+            let own = read.iter().filter(|(held, _)| *held == call);
+            own.map(|(_, median)| *median).collect()
+        };
+        for (before, after) in of(&before).into_iter().zip(of(&after)) {
+            shifts.push(shift(before, after));
+            tally(&mut past, before, after, better);
+        }
+    }
+    let pairs = shifts.len();
+    let mean = shifts.iter().sum::<f64>() / pairs.max(1) as f64;
+    let squares: f64 = shifts.iter().map(|shift| (shift - mean).powi(2)).sum();
+    Against {
+        base: base.to_string(),
+        pairs,
+        least: shifts.iter().copied().fold(f64::INFINITY, f64::min),
+        most: shifts.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        mean,
+        deviation: if pairs > 1 {
+            (squares / (pairs - 1) as f64).sqrt()
+        } else {
+            0.0
+        },
+        past,
+    }
 }
 
 /// Returns one summary per tree, in the order each tree first appears in `blocks`.
@@ -199,6 +377,7 @@ pub fn summaries(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<Summary
     let summary = |tree: &str| {
         let own = blocks.iter().filter(|block| block.tree == tree);
         let read: Vec<(usize, _)> = own
+            .clone()
             .filter_map(|block| Some((block.call, spread(&block.runs)?)))
             .collect();
         let medians: Vec<f64> = read.iter().map(|(_, spread)| spread.median).collect();
@@ -227,13 +406,7 @@ pub fn summaries(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<Summary
                 }
                 pairs += 1;
                 apart = apart.max(shift(*before, *after).abs());
-                for (band, worse, improved) in &mut past {
-                    match banded(*before, *after, better, *band) {
-                        Banded::Worse => *worse += 1,
-                        Banded::Better => *improved += 1,
-                        Banded::Same => {}
-                    }
-                }
+                tally(&mut past, *before, *after, better);
             }
         }
         let near = read.windows(2).filter(|pair| pair[0].0 == pair[1].0);
@@ -257,9 +430,13 @@ pub fn summaries(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<Summary
                 .fold(f64::NEG_INFINITY, f64::max),
             pairs,
             past,
+            hosts: own.clone().filter_map(|block| block.host).collect(),
+            against: Some(trees[0])
+                .filter(|base| *base != tree)
+                .map(|base| against(blocks, base, tree, better, bands)),
         }
     };
-    trees.into_iter().map(summary).collect()
+    trees.iter().copied().map(summary).collect()
 }
 
 const fn direction(better: Better) -> &'static str {
@@ -294,6 +471,11 @@ pub fn block_lines(blocks: &[Block]) -> Vec<String> {
             found.max,
             runs.join(" ")
         ));
+        if let Some(found) = &block.host {
+            let number = seen[at].1;
+            let found = host::text(found);
+            out.push(format!("{}-{number} host: {found}", block.tree));
+        }
     }
     out
 }
@@ -323,11 +505,25 @@ pub fn summary_lines(summaries: &[Summary]) -> Vec<String> {
         });
         let past: String = past.collect();
         out.push(format!("{tree}: {} ordered pairs{past}", found.pairs));
+        if let Some(range) = host::range(&found.hosts) {
+            out.push(format!("{tree} host: {range}"));
+        }
         if let Some(first) = summaries.first().filter(|first| first.tree != *tree) {
             let moved = shift(first.mean, found.mean);
             out.push(format!(
                 "{tree} against {}: mean of medians {moved:+.2}%",
                 first.tree
+            ));
+        }
+        if let Some(pairs) = &found.against {
+            let past = pairs.past.iter().map(|(band, worse, improved)| {
+                format!(", past {band}%: {worse} worse {improved} better")
+            });
+            let past: String = past.collect();
+            out.push(format!(
+                "{tree} against {} block by block: {} pairs, shifts {:+.3}% to {:+.3}%, mean {:+.3}%, \
+                 deviation {:.3}{past}",
+                pairs.base, pairs.pairs, pairs.least, pairs.most, pairs.mean, pairs.deviation
             ));
         }
     }
@@ -365,6 +561,22 @@ pub fn parse(reports: &[String]) -> Result<Vec<Read>, String> {
                 }));
                 continue;
             }
+            let tree_of = |label: &str| {
+                let numbered = label.rsplit_once('-').filter(|(tree, number)| {
+                    !tree.is_empty()
+                        && !number.is_empty()
+                        && number.bytes().all(|b| b.is_ascii_digit())
+                });
+                numbered.map_or(label, |(tree, _)| tree).to_string()
+            };
+            if let Some((label, text)) = line.split_once(" host: ") {
+                let last = current.and_then(|current| read[current].2.last_mut());
+                let last = last.filter(|block| block.call == call && block.tree == tree_of(label));
+                if let Some((block, found)) = last.zip(host::parse(text)) {
+                    block.host = Some(found);
+                }
+                continue;
+            }
             let Some((label, rest)) = line.split_once(": median ") else {
                 continue;
             };
@@ -376,13 +588,15 @@ pub fn parse(reports: &[String]) -> Result<Vec<Read>, String> {
                 value.ok_or_else(|| refuse("a run is no finite number"))
             });
             let runs = runs.collect::<Result<Vec<f64>, String>>()?;
-            let numbered = label.rsplit_once('-').filter(|(tree, number)| {
-                !tree.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
-            });
-            let tree = numbered.map_or(label, |(tree, _)| tree).to_string();
+            let tree = tree_of(label);
             let current =
                 current.ok_or_else(|| refuse("a block stands ahead of the first header"))?;
-            read[current].2.push(Block { tree, call, runs });
+            read[current].2.push(Block {
+                tree,
+                call,
+                runs,
+                host: None,
+            });
         }
     }
     Ok(read)
@@ -397,23 +611,37 @@ fn print(lines: &[String]) {
 }
 
 fn run(plan: &Plan) -> u8 {
-    for (measure, better) in &plan.measures {
-        print(&[format!(
-            "control {measure}: {} is better, {} blocks of {} runs a tree, {} unread",
-            direction(*better),
-            plan.blocks,
-            plan.runs,
-            plan.unread
-        )]);
-        let mut read = |tree: &Side| {
-            let value = bench(measure, tree)?;
-            let _ = writeln!(std::io::stderr(), "control: {} read {value}", tree.label);
+    let clock = Instant::now();
+    let all = 0..plan.measures.len();
+    let walks: Vec<Range<usize>> = match plan.order {
+        Order::Passes => vec![all],
+        Order::Blocks | Order::Turns => all.map(|measure| measure..measure + 1).collect(),
+    };
+    for walk in walks {
+        let mut read = |measure: usize, tree: &Side| {
+            let name = plan.measures[measure].0;
+            let value = bench(name, tree)?;
+            let label = &tree.label;
+            let _ = writeln!(std::io::stderr(), "control: {name} {label} read {value}");
             Ok(value)
         };
-        let (done, failure) = blocks(plan, &mut read);
-        print(&block_lines(&done));
-        print(&summary_lines(&summaries(&done, *better, &plan.bands)));
-        if let Some(failure) = failure {
+        let mut sample = |tree: &Side| host::counters(clock.elapsed().as_secs_f64(), &tree.dir);
+        let (done, failure) = blocks(plan, walk.clone(), &mut read, &mut sample);
+        for (measure, done) in walk.zip(&done) {
+            let (measure, better) = plan.measures[measure];
+            print(&[format!(
+                "control {measure}: {} is better, {} blocks of {} runs a tree, {} unread, order {}",
+                direction(better),
+                plan.blocks,
+                plan.runs,
+                plan.unread,
+                plan.order.word()
+            )]);
+            print(&block_lines(done));
+            print(&summary_lines(&summaries(done, better, &plan.bands)));
+        }
+        if let Some((measure, failure)) = failure {
+            let measure = plan.measures[measure].0;
             let _ = writeln!(std::io::stderr(), "control: {measure}: {failure}");
             return 1;
         }
@@ -465,7 +693,11 @@ pub fn main(args: &[String]) -> u8 {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Block, Plan, USAGE, block_lines, blocks, parse, plan, summaries, summary_lines};
+    use super::{
+        Block, Order, Plan, Slot, USAGE, block_lines, blocks, parse, plan, slots, summaries,
+        summary_lines,
+    };
+    use crate::host::{Counters, Host};
     use crate::sensitivity::{Better, Side};
 
     fn words(line: &str) -> Vec<String> {
@@ -488,7 +720,12 @@ mod tests {
             tree: tree.to_string(),
             call,
             runs: runs.to_vec(),
+            host: None,
         }
+    }
+
+    fn unsampled(_: &Side) -> Option<Counters> {
+        None
     }
 
     #[test]
@@ -503,6 +740,7 @@ mod tests {
             blocks: 3,
             runs: 2,
             unread: 0,
+            order: Order::Blocks,
             bands: vec![1.0, 0.5],
             trees: vec![
                 tree("tip", "/a", &[("X", "1"), ("Y", "a=b")]),
@@ -513,6 +751,16 @@ mod tests {
         assert_eq!(plan(&words(line)), Ok(expected));
         let short = plan(&words("--measure hot_bytes --tree tip /a")).expect("a plan of one tree");
         assert_eq!((short.blocks, short.runs, short.unread), (20, 5, 1));
+        assert_eq!(short.order, Order::Blocks);
+        for (word, order) in [
+            ("blocks", Order::Blocks),
+            ("turns", Order::Turns),
+            ("passes", Order::Passes),
+        ] {
+            let line = format!("--measure hot_bytes --order {word} --tree tip /a");
+            let found = plan(&words(&line)).expect("a plan with an order");
+            assert_eq!(found.order, order, "{word}");
+        }
         assert_eq!(short.bands, [2.0]);
         let read = plan(&words("--band 0 --read a.txt --read b.txt")).expect("a plan that reads");
         assert_eq!(read.read, [PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
@@ -539,6 +787,9 @@ mod tests {
             "--measure hot_bytes --tree tip /a --set X",
             "--measure hot_bytes --tree tip /a --set =1",
             "--measure hot_bytes --tree tip /a --json",
+            "--measure hot_bytes --order pass --tree tip /a",
+            "--measure hot_bytes --tree tip /a --order",
+            "--read a.txt --order turns",
             "--read",
             "--read a.txt --measure hot_bytes",
             "--read a.txt --tree tip /a",
@@ -571,12 +822,12 @@ mod tests {
         let plan = plan(&words(line)).expect("a plan of two trees");
         let mut order = Vec::new();
         let mut next = 0.0;
-        let mut run = |tree: &Side| {
+        let mut run = |_: usize, tree: &Side| {
             order.push(tree.label.clone());
             next += 1.0;
             Ok(next)
         };
-        let (done, failure) = blocks(&plan, &mut run);
+        let (done, failure) = blocks(&plan, 0..1, &mut run, &mut unsampled);
         assert_eq!(failure, None);
         assert_eq!(order.join(" "), "a b a a b b a a b b");
         let expected = [
@@ -585,7 +836,7 @@ mod tests {
             block("a", 0, &[7.0, 8.0]),
             block("b", 0, &[9.0, 10.0]),
         ];
-        assert_eq!(done, expected);
+        assert_eq!(done, [expected]);
     }
 
     #[test]
@@ -593,7 +844,7 @@ mod tests {
         let line = "--measure burst_intake --blocks 3 --runs 2 --tree a /a";
         let plan = plan(&words(line)).expect("a plan of one tree");
         let mut calls = 0.0;
-        let mut run = |tree: &Side| {
+        let mut run = |_: usize, tree: &Side| {
             calls += 1.0;
             if calls < 5.0 {
                 Ok(calls)
@@ -601,13 +852,14 @@ mod tests {
                 Err(format!("no reading in {:?}", tree.dir))
             }
         };
-        let (done, failure) = blocks(&plan, &mut run);
-        assert_eq!(done, [block("a", 0, &[2.0, 3.0])]);
-        assert_eq!(failure, Some("tree a: no reading in \"/a\"".to_string()));
-        let mut first = |_: &Side| Err("refused".to_string());
-        let (done, failure) = blocks(&plan, &mut first);
-        assert_eq!(done, []);
-        assert_eq!(failure, Some("tree a: refused".to_string()));
+        let (done, failure) = blocks(&plan, 0..1, &mut run, &mut unsampled);
+        assert_eq!(done, [[block("a", 0, &[2.0, 3.0])]]);
+        let line = "tree a: no reading in \"/a\"".to_string();
+        assert_eq!(failure, Some((0, line)));
+        let mut first = |_: usize, _: &Side| Err("refused".to_string());
+        let (done, failure) = blocks(&plan, 0..1, &mut first, &mut unsampled);
+        assert_eq!(done, [[]]);
+        assert_eq!(failure, Some((0, "tree a: refused".to_string())));
     }
 
     fn near(found: f64, expected: f64) -> bool {
@@ -681,6 +933,8 @@ mod tests {
              0.000%, neighbours at most 0.000%, runs 50 to 50",
             "main0: 2 ordered pairs, past 2%: 0 worse 0 better, past 1%: 0 worse 0 better",
             "main0 against p: mean of medians -50.50%",
+            "main0 against p block by block: 2 pairs, shifts -50.980% to -50.000%, mean -50.490%, \
+             deviation 0.693, past 2%: 0 worse 2 better, past 1%: 0 worse 2 better",
         ];
         assert_eq!(lines, expected);
     }
@@ -757,5 +1011,211 @@ mod tests {
                 "{report:?}"
             );
         }
+    }
+
+    fn slot_words(plan: &Plan, measures: std::ops::Range<usize>) -> String {
+        let word = |slot: &Slot| {
+            let tree = &plan.trees[slot.tree].label;
+            let unread = if slot.kept { "" } else { "?" };
+            format!("{tree}{}{unread}", slot.measure)
+        };
+        let words: Vec<String> = slots(plan, measures).iter().map(word).collect();
+        words.join(" ")
+    }
+
+    #[test]
+    fn an_order_sets_the_sequence_of_the_runs() {
+        let line = "--measure burst_intake --measure hot_bytes --blocks 2 --runs 2 --tree a /a --tree b /b";
+        let mut plan = plan(&words(line)).expect("a plan of two trees");
+        assert_eq!(
+            slot_words(&plan, 0..2),
+            "a0? b0? a0 a0 b0 b0 a0 a0 b0 b0 a1? b1? a1 a1 b1 b1 a1 a1 b1 b1"
+        );
+        assert_eq!(slot_words(&plan, 1..2), "a1? b1? a1 a1 b1 b1 a1 a1 b1 b1");
+        plan.order = Order::Turns;
+        assert_eq!(
+            slot_words(&plan, 0..2),
+            "a0? b0? a0 b0 a0 b0 a0 b0 a0 b0 a1? b1? a1 b1 a1 b1 a1 b1 a1 b1"
+        );
+        plan.order = Order::Passes;
+        assert_eq!(
+            slot_words(&plan, 0..2),
+            "a0? a1? b0? b1? a0 a0 a1 a1 b0 b0 b1 b1 a0 a0 a1 a1 b0 b0 b1 b1"
+        );
+        plan.unread = 0;
+        assert_eq!(slot_words(&plan, 0..1), "a0 a0 b0 b0 a0 a0 b0 b0");
+    }
+
+    #[test]
+    fn each_order_fills_the_blocks_of_each_measure_and_tree() {
+        let line = "--measure burst_intake --measure hot_bytes --blocks 2 --runs 2 --unread 0 --tree a /a \
+                    --tree b /b";
+        let mut plan = plan(&words(line)).expect("a plan of two trees");
+        let walk = |plan: &Plan, fail_at: f64| {
+            let mut next = 0.0;
+            let mut run = |measure: usize, _: &Side| {
+                next += 1.0;
+                if next == fail_at {
+                    return Err("refused".to_string());
+                }
+                Ok(next + [0.0, 100.0][measure])
+            };
+            blocks(plan, 0..2, &mut run, &mut unsampled)
+        };
+        plan.order = Order::Turns;
+        let (done, failure) = walk(&plan, 0.0);
+        assert_eq!(failure, None);
+        let first = [
+            block("a", 0, &[1.0, 3.0]),
+            block("b", 0, &[2.0, 4.0]),
+            block("a", 0, &[5.0, 7.0]),
+            block("b", 0, &[6.0, 8.0]),
+        ];
+        let second = [
+            block("a", 0, &[109.0, 111.0]),
+            block("b", 0, &[110.0, 112.0]),
+            block("a", 0, &[113.0, 115.0]),
+            block("b", 0, &[114.0, 116.0]),
+        ];
+        assert_eq!(done, [first, second]);
+
+        plan.order = Order::Passes;
+        let (done, failure) = walk(&plan, 0.0);
+        assert_eq!(failure, None);
+        let first = [
+            block("a", 0, &[1.0, 2.0]),
+            block("b", 0, &[5.0, 6.0]),
+            block("a", 0, &[9.0, 10.0]),
+            block("b", 0, &[13.0, 14.0]),
+        ];
+        let second = [
+            block("a", 0, &[103.0, 104.0]),
+            block("b", 0, &[107.0, 108.0]),
+            block("a", 0, &[111.0, 112.0]),
+            block("b", 0, &[115.0, 116.0]),
+        ];
+        assert_eq!(done, [first.to_vec(), second.to_vec()]);
+        let (done, failure) = walk(&plan, 8.0);
+        assert_eq!(failure, Some((1, "tree b: refused".to_string())));
+        assert_eq!(done, [first[..2].to_vec(), second[..1].to_vec()]);
+    }
+
+    #[test]
+    fn a_block_takes_the_host_between_its_first_run_and_its_last() {
+        let line =
+            "--measure burst_intake --blocks 1 --runs 2 --order turns --tree a /a --tree b /b";
+        let plan = plan(&words(line)).expect("a plan of two trees");
+        let trace = std::cell::RefCell::new(Vec::new());
+        let mut run = |_: usize, tree: &Side| {
+            trace.borrow_mut().push(format!("run {}", tree.label));
+            Ok(1.0)
+        };
+        let mut sample = |tree: &Side| {
+            let mut trace = trace.borrow_mut();
+            trace.push(format!("sample {}", tree.label));
+            let at = u64::try_from(trace.len()).expect("a short trace");
+            Some(Counters {
+                at: f64::from(u32::try_from(at).expect("a short trace")),
+                started: 100 * at,
+                busy: 10 * at,
+                ticks: 40 * at,
+                volume: (tree.label == "a").then_some((1000 * at, 500 * at)),
+            })
+        };
+        let (done, failure) = blocks(&plan, 0..1, &mut run, &mut sample);
+        assert_eq!(failure, None);
+        let expected =
+            "run a, run b, sample a, run a, sample b, run b, run a, sample a, run b, sample b";
+        assert_eq!(trace.borrow().join(", "), expected);
+        let host = |seconds: f64, writes: Option<f64>| Host {
+            seconds,
+            started: 100.0,
+            busy: 25.0,
+            writes,
+            write_ms: writes.map(|_| 0.5),
+        };
+        let mut first = block("a", 0, &[1.0, 1.0]);
+        first.host = Some(host(5.0, Some(1000.0)));
+        let mut second = block("b", 0, &[1.0, 1.0]);
+        second.host = Some(host(5.0, None));
+        assert_eq!(done, [[first, second]]);
+    }
+
+    #[test]
+    fn a_later_tree_pairs_with_the_first_tree_block_by_block_inside_each_call() {
+        let read = [
+            block("base", 0, &[100.0]),
+            block("head", 0, &[101.5]),
+            block("base", 0, &[200.0]),
+            block("head", 0, &[199.0]),
+            block("base", 0, &[50.0]),
+            block("head", 1, &[300.0]),
+            block("base", 1, &[300.0]),
+            block("head", 1, &[1.0]),
+        ];
+        let found = summaries(&read, Better::Higher, &[1.0, 0.5]);
+        assert_eq!(found[0].against, None);
+        let pairs = found[1].against.as_ref().expect("the second tree pairs");
+        assert_eq!((pairs.base.as_str(), pairs.pairs), ("base", 3));
+        assert!(near(pairs.least, -0.5), "{}", pairs.least);
+        assert!(near(pairs.most, 1.5), "{}", pairs.most);
+        assert!(near(pairs.mean, 1.0 / 3.0), "{}", pairs.mean);
+        let deviation = (((1.5_f64 - 1.0 / 3.0).powi(2)
+            + (-0.5_f64 - 1.0 / 3.0).powi(2)
+            + (1.0_f64 / 3.0).powi(2))
+            / 2.0)
+            .sqrt();
+        assert!(near(pairs.deviation, deviation), "{}", pairs.deviation);
+        assert_eq!(pairs.past, [(1.0, 0, 1), (0.5, 0, 1)]);
+        let lower = summaries(&read, Better::Lower, &[1.0, 0.4]);
+        let pairs = lower[1].against.as_ref().expect("the second tree pairs");
+        assert_eq!(pairs.past, [(1.0, 1, 0), (0.4, 1, 1)]);
+    }
+
+    #[test]
+    fn a_host_line_stands_below_its_block_and_reads_back() {
+        let host = |started: f64| Host {
+            seconds: 18.5,
+            started,
+            busy: 3.25,
+            writes: Some(1100.0),
+            write_ms: Some(0.98),
+        };
+        let mut done = [
+            block("tip", 0, &[2.0, 3.0]),
+            block("tip", 0, &[4.0]),
+            block("tip", 0, &[5.0]),
+        ];
+        done[0].host = Some(host(20.0));
+        done[2].host = Some(host(300.0));
+        let lines = block_lines(&done);
+        let expected = [
+            "tip-1: median 2.5 min 2 max 3 runs 2 3",
+            "tip-1 host: 18.5 s, 20.0 processes started a second, 3.25% of processors busy, 1100.0 writes \
+             a second, 0.980 ms a write",
+            "tip-2: median 4 min 4 max 4 runs 4",
+            "tip-3: median 5 min 5 max 5 runs 5",
+            "tip-3 host: 18.5 s, 300.0 processes started a second, 3.25% of processors busy, 1100.0 writes \
+             a second, 0.980 ms a write",
+        ];
+        assert_eq!(lines, expected);
+        let summary = summary_lines(&summaries(&done, Better::Higher, &[2.0]));
+        assert_eq!(
+            summary[2],
+            "tip host: 2 blocks, processes started a second 20.0 to 300.0, percent of processors busy \
+             3.25 to 3.25, writes a second 1100.0 to 1100.0, ms a write 0.980 to 0.980"
+        );
+        let header = "control burst_intake: higher is better, 3 blocks of 2 runs a tree, 0 unread, order \
+                      blocks";
+        let stray = "other-1 host: 18.5 s, 9.0 processes started a second, 3.25% of processors busy, - \
+                     writes a second, - ms a write";
+        let report = [
+            vec![header.to_string()],
+            lines,
+            vec![stray.to_string()],
+            summary,
+        ];
+        let read = parse(&[report.concat().join("\n")]).expect("the report reads back");
+        assert_eq!(read, [("burst_intake", Better::Higher, done.to_vec())]);
     }
 }
