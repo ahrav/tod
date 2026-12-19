@@ -10052,9 +10052,10 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         ),
     ] {
         drop(positioned());
+        let share = if file == &spool { &shares.0 } else { &shares.1 };
         assert_eq!(
             (
-                super::rewrite(on, file, &descriptor, &sync),
+                super::rewrite(on, share.as_ref(), file, &descriptor, &sync),
                 calls.take(),
                 positioned()
             ),
@@ -12283,7 +12284,7 @@ fn refused_open(
     );
     assert!(
         open.peer.is_none(),
-        "{leg}: no connection is left on the file"
+        "{leg}: the case's peer is taken back ahead of the files' read"
     );
     assert_eq!(
         files(dir),
@@ -12319,6 +12320,15 @@ fn passed_open(dir: &Path, open: Stepped, length: u64, read: &[Arrival], leg: &s
         "{leg}: the handle's deliveries"
     );
     handle
+}
+
+fn once(stop: impl FnOnce() + Send + 'static) -> impl FnMut(&'static str) + Send + 'static {
+    let mut stop = Some(stop);
+    move |_| {
+        if let Some(stop) = stop.take() {
+            stop();
+        }
+    }
 }
 
 fn overwrite(log: &Path, bytes: &[u8]) {
@@ -12376,13 +12386,8 @@ fn a_first_open_refuses_a_log_whose_last_append_the_device_lacks_and_copies_no_f
     let (dir, saved) = two_commits(&mut case, false);
     let (main, copy) = (files(&dir).0, device(&dir, saved));
     let (log, image) = (log_of(&dir), copy.clone());
-    let mut stop = Some(move || overwrite(&log, &image));
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let open = stepped(&dir, false, || {}, stop);
     let read = [arrival("first"), arrival("a")];
     refused_open(&dir, open, (&main, &copy), &read, "a drop of b");
     case.remove();
@@ -12393,13 +12398,8 @@ fn a_first_open_passes_a_log_that_holds_the_admitted_frames_at_the_same_stop() {
     let mut case = case("kept-append");
     let (dir, _) = two_commits(&mut case, false);
     let (log, image, length) = (log_of(&dir), files(&dir).1, log_length(&dir));
-    let mut stop = Some(move || overwrite(&log, &image));
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let open = stepped(&dir, false, || {}, stop);
     let read = [arrival("first"), arrival("a"), arrival("b")];
     drop(passed_open(&dir, open, length, &read, "no drop"));
     case.remove();
@@ -12416,13 +12416,8 @@ fn a_first_open_refuses_a_long_log_whose_device_copy_ends_inside_the_third_piece
     );
     let (main, copy) = (files(&dir).0, device(&dir, ahead));
     let (log, image) = (log_of(&dir), copy.clone());
-    let mut stop = Some(move || overwrite(&log, &image));
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let open = stepped(&dir, false, || {}, stop);
     refused_open(
         &dir,
         open,
@@ -12457,13 +12452,8 @@ fn a_first_open_beside_a_peer_that_keeps_the_index_refuses_a_dropped_append() {
     let (dir, saved) = two_commits(&mut case, false);
     let (main, copy) = (files(&dir).0, device(&dir, saved));
     let (log, image) = (log_of(&dir), copy.clone());
-    let mut stop = Some(move || overwrite(&log, &image));
-    let mut open = stepped(
-        &dir,
-        true,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let mut open = stepped(&dir, true, || {}, stop);
     assert_eq!(
         open.opened.as_ref().map(drop),
         Err(&REFUSAL),
@@ -12590,13 +12580,8 @@ fn a_first_open_refuses_a_turned_back_writes_frames_at_an_appends_place() {
         "the turned-back write's frames span b's, and the device's copy chains under the log header's salts"
     );
     let (log, image) = (log_of(&dir), turned.clone());
-    let mut stop = Some(move || overwrite(&log, &image));
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let open = stepped(&dir, false, || {}, stop);
     refused_open(
         &dir,
         open,
@@ -12635,13 +12620,8 @@ fn a_first_open_refuses_a_log_header_of_other_salts_whose_checksum_holds() {
         "the header's checkpoint number one lower and each salt one higher leave its checksum"
     );
     let (log, image) = (log_of(&dir), copy.clone());
-    let mut stop = Some(move || overwrite(&log, &image));
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let stop = once(move || overwrite(&log, &image));
+    let open = stepped(&dir, false, || {}, stop);
     refused_open(
         &dir,
         open,
@@ -12715,7 +12695,7 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
         drop(positioned());
         assert_eq!(
             (
-                super::compare(&file, &descriptor, 4_120, &sync),
+                super::compare(Some(&share), &file, &descriptor, 4_120, &sync),
                 syncs.replace(0),
                 positioned(),
                 std::fs::read(&log).expect("read the log")
@@ -12737,7 +12717,7 @@ fn a_first_open_refuses_a_copied_count_above_the_admitted_count() {
     let before = files(&dir);
     let kept = Arc::new(Mutex::new(None));
     let (held, index) = (Arc::clone(&kept), index_of(&dir));
-    let mut stop = Some(move || {
+    let stop = once(move || {
         let file = File::options().read(true).write(true).open(&index);
         let file = file.expect("open the index");
         let mut count = [0; 4];
@@ -12748,12 +12728,7 @@ fn a_first_open_refuses_a_copied_count_above_the_admitted_count() {
             .expect("write the copied count");
         *held.lock().expect("the descriptor's lock") = Some(file);
     });
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let open = stepped(&dir, false, || {}, stop);
     let read = [arrival("first"), arrival("a"), arrival("b")];
     refused_open(
         &dir,
@@ -12776,7 +12751,7 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
     let old = files(&dir).1;
     let kept = Arc::new(Mutex::new(None));
     let (held, at_dir) = (Arc::clone(&kept), dir.clone());
-    let mut stop = Some(move || {
+    let stop = once(move || {
         let holder = other(&at_dir, Duration::ZERO);
         let truncated: i64 = holder
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
@@ -12794,12 +12769,7 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
         *held.lock().expect("the holder's lock") =
             Some((holder, index, seen, header[32..40] != old[16..24]));
     });
-    let open = stepped(
-        &dir,
-        false,
-        || {},
-        move |_| stop.take().map_or((), |stop| stop()),
-    );
+    let open = stepped(&dir, false, || {}, stop);
     let (holder, index, seen, other_salts) = kept
         .lock()
         .expect("the holder's lock")
@@ -12812,12 +12782,13 @@ fn a_first_open_beside_an_index_that_admits_no_frame_under_other_salts_requires_
     );
     let handle = open.opened.expect("the open passes");
     assert_eq!(
-        (open.record, log_length(&dir)),
+        (open.record, log_length(&dir), positioned()),
         (
             vec![("BEGIN", 0), ("ROLLBACK", 0), ("checkpoint", 0), ("log", 0)],
-            0
+            0,
+            vec![]
         ),
-        "no sync of the log under the write lock; the checkpoint empties the log"
+        "no sync of the log under the write lock and no positioned call of the log; the checkpoint empties the log"
     );
     let read = [arrival("first"), arrival("a"), arrival("b")];
     assert_eq!(producer_reads(&handle), read, "the handle's deliveries");
@@ -12835,11 +12806,8 @@ fn shared(dir: &Path) -> (usize, usize, usize) {
     let list = super::INDEXES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entries: Vec<_> = list
-        .iter()
-        .filter(|entry| entry.file == (found.dev(), found.ino()))
-        .collect();
-    let kept = entries.iter().filter(|entry| entry.index.is_some()).count();
+    let entry = list.get(&(found.dev(), found.ino()));
+    let kept = entry.is_some_and(|entry| entry.index.is_some());
     let index = super::sidecar(&path, "-shm");
     let gone = super::sidecar(&index, " (deleted)");
     let links = std::fs::read_dir("/proc/self/fd")
@@ -12847,7 +12815,7 @@ fn shared(dir: &Path) -> (usize, usize, usize) {
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
         .filter(|target| *target == index || *target == gone)
         .count();
-    (entries.len(), kept, links)
+    (usize::from(entry.is_some()), usize::from(kept), links)
 }
 
 #[cfg(target_os = "linux")]
@@ -12870,14 +12838,14 @@ fn the_shared_descriptor_on_the_index_closes_with_the_last_handle_and_behind_a_r
     let (log, image, at_dir) = (log_of(&dir), device(&dir, saved), dir.clone());
     let counts = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&counts);
-    let mut stop = Some(move || overwrite(&log, &image));
+    let mut stop = once(move || overwrite(&log, &image));
     let open = stepped(
         &dir,
         false,
         || {},
         move |name| match name {
             "ROLLBACK" => seen.lock().expect("the counts' lock").push(shared(&at_dir)),
-            _ => stop.take().map_or((), |stop| stop()),
+            name => stop(name),
         },
     );
     assert_eq!(
@@ -12897,49 +12865,33 @@ fn the_shared_descriptor_on_the_index_closes_with_the_last_handle_and_behind_a_r
 }
 
 #[cfg(target_os = "linux")]
-fn table(index: &Path) -> Vec<(String, String, String)> {
-    use std::os::unix::fs::MetadataExt;
-    let found = std::fs::symlink_metadata(index).expect("read the index's metadata");
-    let dev = found.dev();
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    let file = format!("{major:02x}:{minor:02x}:{}", found.ino());
-    let pid = std::process::id().to_string();
-    let table = std::fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
-    let mut held: Vec<_> = table
-        .lines()
-        .filter_map(
-            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-                [_, "POSIX", _, mode, owner, at, start, end] if owner == pid && at == file => {
-                    Some((mode.to_owned(), start.to_owned(), end.to_owned()))
-                }
-                _ => None,
-            },
-        )
-        .collect();
-    held.sort();
-    held
-}
-
-#[cfg(target_os = "linux")]
 #[test]
 fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index_behind_another_handles_step() {
     let mut case = case("kept-locks");
     let (dir, created) = spool(&mut case);
     drop(created);
     let first = IntakeSpool::open(&dir).expect("a first open beside no log");
+    assert_eq!(
+        shared(&dir),
+        (1, 0, 1),
+        "a first handle that ran no step: its share, no descriptor of the crate, and the engine's link"
+    );
     first
         .append(&source("producer"), &arrival("a"))
         .expect("append");
     let (index, path) = (index_of(&dir), dir.join(FILE_NAME));
     let byte = vec![("READ".to_owned(), "128".to_owned(), "128".to_owned())];
     assert_eq!(
-        table(&index),
+        record_locks(&index),
         byte,
         "ahead: the process's shared byte on the index"
     );
     drop(IntakeSpool::open(&dir).expect("a joining open"));
-    assert_eq!(table(&index), byte, "between: behind the joiner's drop");
+    assert_eq!(
+        record_locks(&index),
+        byte,
+        "between: behind the joiner's drop"
+    );
     let live = &mut Some(File::open(&dir).expect("open the spool directory"));
     let second = IntakeSpool::admit(
         connect(&path).expect("connect"),
@@ -12957,7 +12909,11 @@ fn a_handle_that_ran_no_step_keeps_its_locks_on_the_index_behind_another_handles
         "the second handle's step emptied the log"
     );
     drop(second);
-    assert_eq!(table(&index), byte, "behind: the second handle's drop");
+    assert_eq!(
+        record_locks(&index),
+        byte,
+        "behind: the second handle's drop"
+    );
     assert_eq!(
         producer_reads(&first),
         [arrival("a")],
