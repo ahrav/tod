@@ -11,6 +11,7 @@ use tod_kernel::{PassKind, RunLimits, Worker};
 
 pub mod rows;
 pub mod shelf;
+pub mod tally;
 pub mod watch;
 
 use shelf::Shelf;

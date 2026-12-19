@@ -126,6 +126,9 @@ pub struct Kept {
     pub busy_opens: u64,
     pub open_ms: u64,
     pub by_worker: Vec<usize>,
+    pub commits: u64,
+    pub conflicts: u64,
+    pub streaks: Vec<u64>,
 }
 
 #[must_use]
@@ -141,5 +144,8 @@ pub fn kept(shelf: &Shelf, trace: &Trace, started: Instant) -> Kept {
         busy_opens,
         open_ms,
         by_worker: trace.by_worker.clone(),
+        commits: shelf.tally().commits(),
+        conflicts: shelf.tally().conflicts(),
+        streaks: shelf.tally().streaks(),
     }
 }
