@@ -299,13 +299,15 @@ fn limits() -> [PageLimit; 3] {
 /// Compares every answer of `records_with` and `records_due` on the two stores over the entries `records` hold
 /// and `misses`, with every cursor of `cursors` and of the stored keys, at limits 1, 3 and the bound.
 /// The stores must also agree on `pending_of` for each source of the events of `records` and for `source-none`.
+/// `same_answers` returns `true` if and only if any tested `pending_of` answer contains events from at least two
+/// compartments.
 fn same_answers(
     sqlite: &dyn RecordStore,
     memory: &dyn RecordStore,
     records: &[Record],
     misses: &[IndexEntry],
     cursors: &[Key],
-) {
+) -> bool {
     let mut entries: Vec<IndexEntry> = misses.to_vec();
     let mut sources = vec![SourceId::new("source-none").expect("a source")];
     for record in records {
@@ -350,15 +352,21 @@ fn same_answers(
                 }),
         )
         .collect();
+    let mut mixed = false;
     for source in &sources {
         for after in &event_afters {
             for limit in limits() {
+                let answer = memory.pending_of(source, *after, limit);
                 assert_eq!(
                     sqlite.pending_of(source, *after, limit),
-                    memory.pending_of(source, *after, limit),
+                    answer,
                     "pending events of {source:?} after {after:?} at limit {}",
                     limit.get()
                 );
+                let rows = answer.iter().flatten();
+                let compartments: BTreeSet<CompartmentId> =
+                    rows.map(|row| row.compartment).collect();
+                mixed |= compartments.len() > 1;
             }
         }
     }
@@ -383,6 +391,7 @@ fn same_answers(
             }
         }
     }
+    mixed
 }
 
 /// Commits `records` to both stores, the puts that store each key for the first time under `Absent` and the
@@ -431,7 +440,7 @@ fn both_reads_answer_as_the_in_memory_store() {
             IndexEntry::ResultOf(mint.subject_id()),
         ];
         commit_both([&sqlite, &memory], &records);
-        same_answers(&sqlite, &memory, &records, &misses, &cursors);
+        let mut mixed = same_answers(&sqlite, &memory, &records, &misses, &cursors);
         let changed: Vec<Record> = records
             .iter()
             .step_by(2)
@@ -441,10 +450,12 @@ fn both_reads_answer_as_the_in_memory_store() {
         for (record, change) in records.iter_mut().step_by(2).zip(changed) {
             *record = change;
         }
-        same_answers(&sqlite, &memory, &records, &misses, &cursors);
+        mixed |= same_answers(&sqlite, &memory, &records, &misses, &cursors);
         drop(sqlite);
         let reopened = SqliteStore::open(&dir, fixed(AT)).expect("reopen");
-        same_answers(&reopened, &memory, &records, &misses, &cursors);
+        mixed |= same_answers(&reopened, &memory, &records, &misses, &cursors);
+        let rule = "an answer of pending_of holds events of two compartments";
+        assert!(mixed, "{rule}");
         drop(reopened);
         case.remove();
     }

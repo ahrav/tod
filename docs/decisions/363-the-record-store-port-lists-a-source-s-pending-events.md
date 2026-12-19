@@ -24,7 +24,8 @@ limit)` in the same order, each holding the four fields of that record's event.
 
 A row carries the four fields alone: the event's record body and its store version stay behind the read. A caller
 that acts on a listed row and commits reads that record by key in its own transaction and conditions its commit on
-the version it read there, as the kernel's verbs do today for a row of `records_with`.
+the version it read there, as the take-in's `bind_event` and `retire` do today for a row of the `PendingSource`
+listing of `records_with`.
 
 ## Why the port gains a read
 
@@ -74,14 +75,19 @@ its own text first. The function holds nine rules, each text behind the prefix `
 order, the cursor, the limit, the task, the correlation id, the compartment, an event that leaves the read between
 two pages, the equality with `records_with`, and the handles; one more assertion under the same prefix holds the
 fixture itself to events with a task and with none, with a correlation id and with none, in more than one
-compartment. Thirteen wrong stores, each a variant of `Fault`
-under the test wrapper `Faulty` with a row of the table case `the_second_suite_catches_a_wrong_pending_of`, are
-each rejected by the rule text they aim at; three of them are wrong `records_with` answers that the default body
-follows. The case `the_default_pending_of_refuses_a_row_outside_its_entry` hands the default body a page that holds
-a pending event of another source, a handled event of the source and a task row, and each answers `OutcomeUnknown`.
+compartment. The rules also read the source in upper case, with a trailing space, with a trailing NUL and with its
+accent decomposed, and a source with no event, and each answers an empty page; and they put one event back with
+another task, correlation id and compartment, and its row answers the new fields. Eighteen wrong stores, each a
+variant of `Fault` under the test wrapper `Faulty` with a row of the table case
+`the_second_suite_catches_a_wrong_pending_of`, are each rejected by the rule text they aim at; three of them are
+wrong `records_with` answers that the default body follows. The case
+`the_default_pending_of_refuses_a_row_outside_its_entry` hands the default body a page that holds a pending event
+of another source, a handled event of the source and a task row, and each answers `OutcomeUnknown`; a failure of
+`records_with` reaches the caller as it stands.
 The seeded comparison of the SQLite adapter with the in-memory adapter,
 `both_reads_answer_as_the_in_memory_store`, compares `pending_of` for each source of its events and for a source
 that holds nothing, with every event cursor it uses, at each limit and each point where it compares the other reads.
+For each seed, one answer it compares holds events of two compartments.
 
 ## What stays as it was
 

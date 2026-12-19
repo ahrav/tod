@@ -465,7 +465,7 @@ impl PageLimit {
     }
 }
 
-/// One row of a listing of a source's pending events.
+/// [`RecordStore::pending_of`] returns one `PendingEvent` per listed event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PendingEvent {
     pub id: EventId,
@@ -5598,13 +5598,13 @@ fn judged_pending_page(
 fn walk_pending(
     store: &dyn RecordStore,
     limit: PageLimit,
-    mut page: impl FnMut(Option<EventId>) -> Vec<PendingEvent>,
+    mut page: impl FnMut(Option<EventId>, PageLimit) -> Vec<PendingEvent>,
     mut between: impl FnMut(),
 ) -> Vec<PendingEvent> {
     let (mut rows, mut after, mut budget) = (Vec::new(), None, PageBudget::new());
     for pages in 0.. {
         budget.admit(pages, store, RecordKind::Event, limit, PENDING_LIMIT);
-        let next = page(after);
+        let next = page(after, limit);
         rows.extend(next.iter().copied());
         let Some(last) = next.last().filter(|_| next.len() == limit.get()) else {
             return rows;
@@ -5664,10 +5664,10 @@ fn walk_alike(
     stopped: &dyn RecordStore,
     source: &SourceId,
 ) -> Vec<PendingEvent> {
-    let pages = |after| {
-        let page = pending_page(store, source, after, PageLimit::MAX);
+    let pages = |after, limit| {
+        let page = pending_page(store, source, after, limit);
         for handle in [other, stopped] {
-            let answer = pending_page(handle, source, after, PageLimit::MAX);
+            let answer = pending_page(handle, source, after, limit);
             assert_eq!(answer, page, "{PENDING_HANDLES}");
         }
         page
@@ -5685,9 +5685,9 @@ fn pending_of_holds_its_rules(
     let fixture = pending_fixture(store, mint, events);
     let source = fixture[0].delivery_id.source().clone();
     let expected: Vec<PendingEvent> = fixture.iter().map(PendingEvent::of).collect();
+    let judged = |after, limit| judged_pending_page(store, &source, after, limit);
     for size in [PAGE_BOUND, PAGE_BOUND / 2 + 1, 2, 1] {
         let limit = PageLimit::new(size).expect("a limit from 1 to the page bound");
-        let judged = |after| judged_pending_page(store, &source, after, limit);
         let walked = walk_pending(store, limit, judged, || {});
         assert_eq!(walked, expected, "{PENDING_LIMIT}");
     }
@@ -5703,19 +5703,17 @@ fn pending_of_holds_its_rules(
         let page = judged_pending_page(store, &source, Some(cursor), PageLimit::MAX);
         assert_eq!(page, max_page_past(&expected, cursor), "{PENDING_CURSOR}");
     }
-    let first_of_page_two = Key::Event(fixture[PAGE_BOUND].id);
-    let held = get(store, &first_of_page_two).expect("the event to mark");
+    let half = PageLimit::new(PAGE_BOUND / 2 + 1).expect("a limit from 1 to the page bound");
+    let marked = fixture[half.get()].id;
+    let held = get(store, &Key::Event(marked)).expect("the event to mark");
     let (version, pending) = (held.version(), held.into_record());
-    let Record::Event(marked) = pending.clone() else {
-        unreachable!("an event key holds an event")
-    };
-    let handled = Record::Event(Event {
-        status: EventStatus::Handled,
-        ..marked.clone()
-    });
-    let mut mark = Some(put(&handled, Expect::Version(version)));
-    let unjudged = |after| pending_page(store, &source, after, PageLimit::MAX);
-    let walked = walk_pending(store, PageLimit::MAX, unjudged, || {
+    assert!(
+        matches!(pending, Record::Event(_)),
+        "an event key holds an event"
+    );
+    let mut mark = Some(put(&PagedRead::settled(&pending), Expect::Version(version)));
+    let unjudged = |after, limit| pending_page(store, &source, after, limit);
+    let walked = walk_pending(store, half, unjudged, || {
         if let Some(transaction) = mark.take() {
             let rule = "the other handle marks an event past the cursor Handled between two pages";
             lands(other, transaction, rule);
@@ -5723,16 +5721,18 @@ fn pending_of_holds_its_rules(
     });
     let left: Vec<PendingEvent> = expected
         .iter()
-        .filter(|row| row.id != marked.id)
+        .filter(|row| row.id != marked)
         .copied()
         .collect();
     assert!(mark.is_none(), "{PENDING_LEFT}");
     assert_eq!(walked, left, "{PENDING_LEFT}");
-    let page = judged_pending_page(store, &source, Some(marked.id), PageLimit::MAX);
-    assert_eq!(page, max_page_past(&left, marked.id), "{PENDING_CURSOR}");
+    let first = judged_pending_page(store, &source, None, PageLimit::MAX);
+    assert_eq!(first.as_slice(), &left[..PAGE_BOUND], "{PENDING_CURSOR}");
+    let page = judged_pending_page(store, &source, Some(marked), PageLimit::MAX);
+    assert_eq!(page, max_page_past(&left, marked), "{PENDING_CURSOR}");
     let before = walk_alike(store, other, stopped, &source);
     let rule = "a put back under the version before the mark conflicts";
-    let failure = CommitError::Conflict(first_of_page_two);
+    let failure = CommitError::Conflict(Key::Event(marked));
     refused(
         store,
         put(&pending, Expect::Version(version)),
@@ -5753,6 +5753,42 @@ fn pending_of_holds_its_rules(
     lands(store, put(&pending, Expect::Version(version + 1)), rule);
     let landed = walk_alike(store, other, stopped, &source);
     assert_eq!(landed, expected, "{PENDING_HANDLES}");
+    let twins = [
+        source_id(&source.as_str().to_ascii_uppercase()),
+        source_id(&format!("{} ", source.as_str())),
+        source_id(&format!("{}\0", source.as_str())),
+        source_id(&decomposed(source.as_str())),
+        source_id(&mint.text()),
+    ];
+    for twin in &twins {
+        let page = judged_pending_page(store, twin, None, PageLimit::MAX);
+        assert!(page.is_empty(), "{PENDING_EQUAL}");
+    }
+    let plain = fixture
+        .iter()
+        .position(|event| event.correlation_id.is_none())
+        .expect("the fixture's event with no correlation id");
+    let lent = fixture
+        .iter()
+        .find(|event| event.task.is_some() && event.compartment != fixture[plain].compartment)
+        .expect("an event with a task in another compartment");
+    let changed = Event {
+        task: lent.task,
+        correlation_id: lent.correlation_id,
+        compartment: lent.compartment,
+        ..fixture[plain].clone()
+    };
+    let held = get(store, &Key::Event(changed.id)).expect("the event to change");
+    let rule = "the live handle puts a pending event back with another task, correlation id and compartment";
+    let transaction = put(
+        &Record::Event(changed.clone()),
+        Expect::Version(held.version()),
+    );
+    lands(store, transaction, rule);
+    let mut rows = expected;
+    rows[plain] = PendingEvent::of(&changed);
+    let walked = walk_pending(store, PageLimit::MAX, judged, || {});
+    assert_eq!(walked, rows, "{PENDING_EQUAL}");
 }
 
 fn equal_read_holds_its_rules(
@@ -7365,6 +7401,11 @@ mod tests {
         StoppedKeepsItsFirstPendingPage,
         WithEndsPastALeftEvent,
         PendingTakesARefusedPut,
+        PendingKeepsEveryStatusOnAFirstPage,
+        PendingTakesARefusedPutOnEveryHandle,
+        OtherKeepsItsFirstPendingPage,
+        PendingFoldsTheSourceCase,
+        PendingKeepsItsFirstFields,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7503,6 +7544,8 @@ mod tests {
         sources: Mutex<BTreeMap<Key, Versioned>>,
         /// Whether the handle has refused a commit with `Unavailable`.
         stopped: Mutex<bool>,
+        /// `first_rows` retains the first row `pending_of` returns for each `EventId`.
+        first_rows: Mutex<BTreeMap<EventId, PendingEvent>>,
         /// The handle whose `sources` the fault `StoppedReadsAPositionOnceItsPeerHas` reads.
         peer: Option<&'a Self>,
     }
@@ -7530,6 +7573,7 @@ mod tests {
                 flipped: Mutex::new(Vec::new()),
                 sources: Mutex::new(BTreeMap::new()),
                 stopped: Mutex::new(false),
+                first_rows: Mutex::new(BTreeMap::new()),
                 peer: None,
             }
         }
@@ -7549,12 +7593,23 @@ mod tests {
             limit: PageLimit,
         ) -> Result<Vec<PendingEvent>, PortError> {
             let entry = IndexEntry::PendingSource(source.clone());
-            let every = self.fault == Fault::PendingKeepsEveryStatusPastACursor && after.is_some();
-            let ghosts = self
+            let every = match self.fault {
+                Fault::PendingKeepsEveryStatusPastACursor => after.is_some(),
+                Fault::PendingKeepsEveryStatusOnAFirstPage => after.is_none(),
+                _ => false,
+            };
+            let folds = self.fault == Fault::PendingFoldsTheSourceCase;
+            let mut ghosts = self
                 .ghosts
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
+            if self.fault == Fault::PendingTakesARefusedPutOnEveryHandle
+                && let Some(peer) = self.peer
+            {
+                let held = peer.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
+                ghosts.extend(held.iter().cloned());
+            }
             let stored = self.inner.scan(RecordKind::Event)?.into_iter();
             let (mut events, mut others) = (BTreeMap::new(), Vec::new());
             for record in stored.map(Versioned::into_record).chain(ghosts) {
@@ -7562,7 +7617,11 @@ mod tests {
                 let Record::Event(event) = record else {
                     continue;
                 };
-                if ours || (every && event.delivery_id.source() == source) {
+                let held = event.delivery_id.source();
+                let folded = folds
+                    && event.status == EventStatus::Pending
+                    && held.as_str().eq_ignore_ascii_case(source.as_str());
+                if ours || folded || (every && held == source) {
                     events.insert(event.id, event);
                 } else if event.status == EventStatus::Pending {
                     others.push(event);
@@ -7838,7 +7897,8 @@ mod tests {
                 | Fault::DueKeepsItsViewUntilAScan
                 | Fault::WithKeepsFirstPagesUntilAScan
                 | Fault::StoppedFreezesSourceKeysAtItsStop
-                | Fault::StoppedKeepsItsFirstPendingPage => true,
+                | Fault::StoppedKeepsItsFirstPendingPage
+                | Fault::OtherKeepsItsFirstPendingPage => true,
                 _ => false,
             };
             if self.fault == Fault::CachesLastMiss {
@@ -7996,7 +8056,9 @@ mod tests {
                     }
                     Some(outcome)
                 }
-                Fault::RefusedPutsScan | Fault::PendingTakesARefusedPut => {
+                Fault::RefusedPutsScan
+                | Fault::PendingTakesARefusedPut
+                | Fault::PendingTakesARefusedPutOnEveryHandle => {
                     let outcome = commit(guards, puts);
                     if outcome.is_err() {
                         let mut ghosts = self.ghosts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -8945,10 +9007,21 @@ mod tests {
             limit: PageLimit,
         ) -> Result<Vec<PendingEvent>, PortError> {
             match self.fault {
-                Fault::StoppedKeepsItsFirstPendingPage => {
+                Fault::StoppedKeepsItsFirstPendingPage | Fault::OtherKeepsItsFirstPendingPage => {
                     let query = format!("pending_of {source:?} {after:?} {}", limit.get());
                     let read = || self.inner.pending_of(source, after, limit);
                     self.remembered(query, Vec::is_empty, read)
+                }
+                Fault::PendingKeepsItsFirstFields => {
+                    let page = self.inner.pending_of(source, after, limit)?;
+                    let mut first = self
+                        .first_rows
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let kept = page
+                        .into_iter()
+                        .map(|row| *first.entry(row.id).or_insert(row));
+                    Ok(kept.collect())
                 }
                 Fault::PendingSortsDownward
                 | Fault::PendingKeepsTheCursorRow
@@ -8957,8 +9030,13 @@ mod tests {
                 | Fault::PendingLosesTheCorrelation
                 | Fault::PendingTakesTheFirstCompartment
                 | Fault::PendingKeepsEveryStatusPastACursor
+                | Fault::PendingKeepsEveryStatusOnAFirstPage
                 | Fault::PendingAddsAnotherSource
-                | Fault::PendingTakesARefusedPut => self.wrong_pending_rows(source, after, limit),
+                | Fault::PendingFoldsTheSourceCase
+                | Fault::PendingTakesARefusedPut
+                | Fault::PendingTakesARefusedPutOnEveryHandle => {
+                    self.wrong_pending_rows(source, after, limit)
+                }
                 _ => Defaulted::new(self).pending_of(source, after, limit),
             }
         }
@@ -9309,6 +9387,7 @@ mod tests {
     struct Defaulted<'a> {
         inner: &'a dyn RecordStore,
         planted: Option<Record>,
+        failure: Option<PortError>,
     }
 
     impl<'a> Defaulted<'a> {
@@ -9316,6 +9395,7 @@ mod tests {
             Self {
                 inner,
                 planted: None,
+                failure: None,
             }
         }
     }
@@ -9370,6 +9450,9 @@ mod tests {
             after: Option<&Key>,
             limit: PageLimit,
         ) -> Result<Vec<Versioned>, PortError> {
+            if let Some(failure) = &self.failure {
+                return Err(failure.clone());
+            }
             let mut page = self.inner.records_with(entry, after, limit)?;
             if let Some(record) = &self.planted {
                 page.insert(page.len() / 2, Versioned::new(record.clone(), 1));
@@ -9405,7 +9488,8 @@ mod tests {
             | Fault::DeliveryFolds(_)
             | Fault::DeliveryMatchesAKeyPrefix
             | Fault::SourceUpdateDropsAnotherCursor
-            | Fault::DeliveryMissesATaskBoundEvent => {
+            | Fault::DeliveryMissesATaskBoundEvent
+            | Fault::OtherKeepsItsFirstPendingPage => {
                 conformance_indexed(&inner, &Faulty::new(&worker, fault), &stopped, 1);
             }
             Fault::LaggingStoppedClock
@@ -9432,6 +9516,18 @@ mod tests {
                     ..Faulty::new(&stopped, fault)
                 };
                 conformance_indexed(&live, &worker, &halted, 1);
+            }
+            Fault::PendingTakesARefusedPutOnEveryHandle => {
+                let live = Faulty::new(&inner, fault);
+                let other = Faulty {
+                    peer: Some(&live),
+                    ..Faulty::new(&worker, fault)
+                };
+                let halted = Faulty {
+                    peer: Some(&live),
+                    ..Faulty::new(&stopped, fault)
+                };
+                conformance_indexed(&live, &other, &halted, 1);
             }
             _ => conformance_indexed(&Faulty::new(&inner, fault), &worker, &stopped, 1),
         }
@@ -10358,6 +10454,11 @@ mod tests {
             (Fault::StoppedKeepsItsFirstPendingPage, PENDING_HANDLES),
             (Fault::WithEndsPastALeftEvent, PENDING_CURSOR),
             (Fault::PendingTakesARefusedPut, PENDING_HANDLES),
+            (Fault::PendingKeepsEveryStatusOnAFirstPage, PENDING_EQUAL),
+            (Fault::PendingTakesARefusedPutOnEveryHandle, PENDING_HANDLES),
+            (Fault::OtherKeepsItsFirstPendingPage, PENDING_HANDLES),
+            (Fault::PendingFoldsTheSourceCase, PENDING_EQUAL),
+            (Fault::PendingKeepsItsFirstFields, PENDING_TASK),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);
@@ -10385,23 +10486,27 @@ mod tests {
             put_new(&store, &Record::Event(event.clone()));
         }
         events.sort_by_key(|event| event.id);
-        let read = |planted| {
+        let read = |planted, failure| {
             let defaulted = Defaulted {
                 inner: &store,
                 planted,
+                failure,
             };
             defaulted.pending_of(&source, None, PageLimit::MAX)
         };
         let rows = events.iter().map(PendingEvent::of).collect();
         let rule = "the default body answers a page inside the entry as its rows";
-        assert_eq!(read(None), Ok(rows), "{rule}");
+        assert_eq!(read(None, None), Ok(rows), "{rule}");
+        let failure = PortError::new(PortErrorKind::Unavailable, "records_with fails");
+        let rule = "the default body answers the failure of records_with as it stands";
+        assert_eq!(read(None, Some(failure.clone())), Err(failure), "{rule}");
         let outside = [
             Record::Event(mint.event()),
             Record::Event(handled),
             Record::Task(mint.task()),
         ];
         for planted in outside {
-            let kind = read(Some(planted)).map_err(|error| error.kind());
+            let kind = read(Some(planted), None).map_err(|error| error.kind());
             let rule = "the default body fails a page that holds a row outside the entry";
             assert_eq!(kind, Err(PortErrorKind::OutcomeUnknown), "{rule}");
         }
