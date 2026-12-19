@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod chunk;
 mod frames;
 mod order;
 mod pass;
@@ -91,6 +92,7 @@ fn main() -> ExitCode {
             ExitCode::from(u8::from(!read))
         }
         ["sweep", rest @ ..] => sweep::run(rest),
+        ["chunk", rest @ ..] => chunk::run(rest),
         ["order", rest @ ..] => order::run(rest),
         ["pass", rest @ ..] => pass::run(rest),
         ["setup", rest @ ..] => setup::run(rest),

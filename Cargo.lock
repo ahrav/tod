@@ -728,6 +728,7 @@ dependencies = [
  "tod-blob-fs",
  "tod-core",
  "tod-destination-file",
+ "tod-host-os",
  "tod-intake-spool",
  "tod-kernel",
  "tod-reference-reader",
