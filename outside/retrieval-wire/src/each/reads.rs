@@ -1,4 +1,4 @@
-use super::Each;
+use super::{Each, Waited};
 use crate::consumer::{Entry, ReadEnd, Why};
 use crate::wire::{
     Binding, Hit, Key, OWN, Provenance, Read, ReadOutcome, Reply, Request, RequestId, Revision,
@@ -152,5 +152,62 @@ impl Each {
             ReadOutcome::Unavailable => ReadEnd::Unavailable,
             ReadOutcome::Ended => ReadEnd::Ended,
         }
+    }
+}
+
+impl Each {
+    pub(super) fn reads(
+        &mut self,
+        link: &mut dyn Link,
+        hits: &[Hit],
+        wait: Tick,
+    ) -> Option<Vec<ReadEnd>> {
+        match self.one_at_a_time {
+            true => self.read_each(link, hits, wait),
+            false => self.read_all(link, hits, wait),
+        }
+    }
+
+    fn read_each(&mut self, link: &mut dyn Link, hits: &[Hit], wait: Tick) -> Option<Vec<ReadEnd>> {
+        let mut ends = Vec::with_capacity(hits.len());
+        for hit in hits {
+            ends.push(self.read_one(link, hit, wait)?);
+            if ends.last() == Some(&ReadEnd::Ended) {
+                break;
+            }
+        }
+        Some(ends)
+    }
+
+    fn read_one(&mut self, link: &mut dyn Link, hit: &Hit, wait: Tick) -> Option<ReadEnd> {
+        let Some(binding) = self.held.clone() else {
+            return Some(ReadEnd::Unbound);
+        };
+        if hit.source == OWN {
+            return Some(self.read_own(binding.scope.principal, hit.key, hit.revision));
+        }
+        let deadline = link.now() + wait;
+        let Some(id) = self.mint() else {
+            self.record.push(Entry::Rejected(Why::Clock));
+            return Some(ReadEnd::Rejected(Why::Clock));
+        };
+        let read = Read {
+            binding: binding.id,
+            id,
+            source: hit.source,
+            key: hit.key,
+            expected: hit.revision,
+            deadline,
+        };
+        link.send(Request::Read(read));
+        Some(match self.await_reply(link, id, binding.id, deadline) {
+            Waited::Reply(Reply::Read(reply)) => self.outcome(reply.outcome, hit.revision),
+            Waited::Reply(_) => {
+                self.record.push(Entry::Rejected(Why::Kind));
+                ReadEnd::Rejected(Why::Kind)
+            }
+            Waited::Cancelled => return None,
+            Waited::NoReply => ReadEnd::NoReply,
+        })
     }
 }

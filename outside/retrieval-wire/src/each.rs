@@ -17,6 +17,7 @@ pub struct Each {
     ports: Ports,
     held: Option<Binding>,
     ids_on_bind: bool,
+    one_at_a_time: bool,
     pub record: Vec<Entry>,
 }
 
@@ -33,6 +34,7 @@ impl Each {
             ports,
             held: None,
             ids_on_bind: false,
+            one_at_a_time: false,
             record: Vec::new(),
         }
     }
@@ -77,5 +79,12 @@ impl Each {
             ids_on_bind: true,
             ..Each::new(config, ports)
         }
+    }
+}
+
+impl Each {
+    pub fn one_read_at_a_time(mut self) -> Self {
+        self.one_at_a_time = true;
+        self
     }
 }

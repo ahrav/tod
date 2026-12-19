@@ -8,6 +8,7 @@ use retrieval_wire::apart::loose::{Lacks, Loose};
 use retrieval_wire::apart::scenes::{Stand, narrowed, scenes};
 use retrieval_wire::apart::served::Served;
 use retrieval_wire::bytes::{reply_from, reply_into, request_from, request_into};
+use retrieval_wire::each::Each;
 use retrieval_wire::handed::Tag;
 use retrieval_wire::host::Ports;
 use retrieval_wire::seeded::apart::{Made, Played, Round, Stage, walk, walk_two, world_of};
@@ -173,8 +174,9 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
             .map(|entry| entry.1)
     };
     assert_eq!(of("lines in functions with no rule in the table"), Some(0));
-    assert_eq!(of("lines in functions that hold a rule"), Some(502));
-    assert_eq!(of("all lines of the six files"), Some(614));
+    assert_eq!(of("the form with Reads two at a time"), Some(503));
+    assert_eq!(of("the form with one Read at a time"), Some(450));
+    assert_eq!(of("all lines of the six files"), Some(680));
 }
 
 fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {
@@ -231,4 +233,23 @@ fn two_steps_at_once_on_one_connection_keep_a_binding_each_where_bind_carries_a_
     }
     assert!(shared > 0, "no round ran both steps under one binding");
     assert!(passed_over > 10, "{passed_over} replies passed over");
+}
+
+#[test]
+fn the_form_with_one_read_at_a_time_sends_each_read_behind_the_reply_before() {
+    let mut stand = Stand::made(&ports(), true);
+    let config = stand.config.clone();
+    stand.consumer = Each::with_ids_on_bind(config, ports()).one_read_at_a_time();
+    stand.step("in process", "the step", ("go, 7 items", "", 0));
+    let sent = &stand.link.world.sent;
+    let arrivals: Vec<u64> = sent.iter().map(|(tick, _)| *tick).collect();
+    assert_eq!(arrivals, [1, 2, 3, 4, 5, 6, 7]);
+    stand.link.world.provider.term = Some(3);
+    stand.step(
+        "in process",
+        "a term of three ticks",
+        ("stop", "3 Ended", 0),
+    );
+    assert!(stand.rows.iter().all(|row| row.holds), "{:#?}", stand.rows);
+    assert_eq!(stand.rows[1].requests, 4);
 }

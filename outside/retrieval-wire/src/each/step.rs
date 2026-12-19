@@ -114,7 +114,7 @@ impl Each {
         };
         let mut lacks = of_sources(&need.sources, &found);
         let mut items = Vec::new();
-        let ends = self.read_all(link, &found.hits, need.wait)?;
+        let ends = self.reads(link, &found.hits, need.wait)?;
         for (hit, end) in found.hits.iter().zip(ends) {
             let (source, key) = (hit.source, hit.key);
             match end {
