@@ -8,6 +8,10 @@
 //!   .new-<pid>-<counter>.db     0600  a compartment's file being built
 //! ```
 //!
+//! Where `file.nlink() > 1`, `leftovers` collects the root's private names whose device and inode match the
+//! file, and `sweep` removes them through `self.remove`; `leftovers` returns `Unsupported` at `LINKED_FILE`
+//! where `moved` holds or the count differs from `again.nlink()` less one.
+//!
 //! [`FsBlobStore::create`] creates the root; [`FsBlobStore::open`] requires an existing root.
 //! The first `put`, `get`, `get_within` or nonempty `put_batch` that names a compartment opens its file.
 //! Opening checks the file as [`FsBlobStore::adopt`] does. The first nonempty write builds a missing file;
@@ -225,6 +229,13 @@
 //! remain. Between the engine's create and its mode change, another connection's open of the compartment
 //! can fail as `Unavailable`, and a retry succeeds. A default access list's named entries stay on a file,
 //! with no permission under the mode's empty group bits.
+//!
+//! The lazy open returns `Unsupported` at `OWNER` where `file.uid()` or the log's owner differs from
+//! `run_user()`. The lazy open returns `Unsupported` at `WRITES` if a `-wal` file checked for `protected`
+//! lacks owner-read permission.
+//!
+//! Where `!entry.synced` and `self.durability == Durability::Full`, `write` opens the `-wal` entry through
+//! `log_entry`.
 
 #![forbid(unsafe_code)]
 
