@@ -117,14 +117,29 @@ fn taken(
     key: &str,
     correlation: Option<CorrelationId>,
 ) -> Result<EventId, Missed> {
+    taken_in(world, judge, key, correlation, false)
+}
+
+/// When `read_error` is true, `taken_in` calls `world.observe(judge)` on the post-failure state before
+/// propagating the intake error.
+pub(super) fn taken_in(
+    world: &mut World,
+    judge: &mut Judge,
+    key: &str,
+    correlation: Option<CorrelationId>,
+    read_error: bool,
+) -> Result<EventId, Missed> {
     let arrival = match correlation {
         Some(id) => arrival(key)?.with_correlation_id(id),
         None => arrival(key)?,
     };
     world.append(&arrival)?;
     world.observe(judge)?;
-    let took = world.kernel.intake(&setup::source(), TAKE)?;
-    world.observe(judge)?;
+    let took = world.kernel.intake(&setup::source(), TAKE);
+    if read_error || took.is_ok() {
+        world.observe(judge)?;
+    }
+    let took = took?;
     let ([id], 0) = (&took.stored[..], took.duplicates) else {
         return Err(Missed);
     };
