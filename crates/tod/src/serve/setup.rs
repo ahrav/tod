@@ -33,6 +33,7 @@ pub const BUDGET: Cost = Cost::from_billionths(0);
 /// When `try_lock` on the data directory returns `WouldBlock`, `set_up` calls `HostFns::pause` with `LEASE_PAUSE`
 /// and retries `try_lock`, at most `LEASE_TRIES` times.
 pub const LEASE_TRIES: u32 = 2_000;
+/// `set_up` passes `LEASE_PAUSE` to `HostFns::pause` before each retry of `try_lock`.
 pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
 pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
@@ -83,6 +84,9 @@ pub struct Opened {
     pub lease: Lock,
 }
 
+/// When `try_lock` returns `WouldBlock` on an existing data directory, `set_up` calls `HostFns::pause` with
+/// `LEASE_PAUSE` before each of at most `LEASE_TRIES` retries. If `lock_within` returns an error, `set_up` returns
+/// `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,

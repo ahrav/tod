@@ -1856,9 +1856,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
         let case = Case::new("setup-lease-waits");
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
-        LEASE.set(Some(
-            tod::stores::lock(&case.data()).expect("the word's lease"),
-        ));
+        let lease = tod::stores::lock(&case.data()).expect("the word's lease");
+        LEASE.set(Some(lease));
         let opened = set_up_with(&case, START, paused(released), &no_stops());
         drop(opened.expect("the set-up takes the lease at its fourth ask"));
         assert_eq!(PAUSES.take(), [setup::LEASE_PAUSE; 3]);
@@ -1883,10 +1882,41 @@ mod sv_05_setup_acts_by_what_it_finds {
         let (refused, used) = uses(&case, &watched, start);
         assert_eq!(refused, Some(Reason::Stores));
         let bound = usize::try_from(setup::LEASE_TRIES).expect("a count");
+        let figures = (setup::LEASE_TRIES, setup::LEASE_PAUSE);
+        assert_eq!(figures, (2_000, Duration::from_millis(1)), "entry 382");
         assert_eq!(PAUSES.take(), vec![setup::LEASE_PAUSE; bound]);
         assert_eq!(used, watch::looked(&data), "one open and one close of data");
         drop(lease);
         case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_lease_won_on_a_moved_data_ends_the_set_up_with_stores() {
+        thread_local! {
+            static LEASE: RefCell<Option<(tod::stores::Lock, PathBuf)>> =
+                const { RefCell::new(None) };
+        }
+        fn swapped(_: Duration) {
+            let (_word, tod) = LEASE.take().expect("the word's lease");
+            for (from, to) in [("data", "moved"), ("other", "data")] {
+                fs::rename(tod.join(from), tod.join(to)).expect("a move");
+            }
+        }
+        let case = Case::new("setup-lease-moved");
+        let [data, other, moved] = ["data", "other", "moved"].map(|name| case.tod().join(name));
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        fs::rename(&data, &other).expect("data moves aside");
+        drop(set_up(&case, &no_stops()).expect("a second build"));
+        let lease = tod::stores::lock(&data).expect("the word's lease");
+        LEASE.set(Some((lease, case.tod())));
+        let watched = ["blobs", "records", "spool"].map(|part| other.join(part));
+        let start = || set_up_with(&case, START, paused(swapped), &no_stops()).err();
+        let (refused, used) = uses(&case, &watched, start);
+        assert_eq!(refused, Some(Reason::Stores));
+        assert!(used.is_empty(), "no open of the other data: {used:?}");
+        drop(set_up(&case, &no_stops()).expect("the other data opens"));
+        let compartment = CompartmentId::of(case.scope());
+        case.finish_parts(&[(data, compartment), (moved, compartment)], &[], &[]);
     }
 }
 
@@ -2892,7 +2922,12 @@ mod cq_17_one_lock_a_directory_at_a_time {
         let failed = stores::lock_within(&file, 2, || pauses += 1).err();
         let refused = Some(Unlocked::Failed(ErrorKind::NotADirectory));
         assert_eq!((failed, pauses), (refused, 2), "no directory");
-        drop(first);
+        let (mut first, mut asked) = (Some(first), 0);
+        let last = stores::lock_within(&dir, 1, || drop((asked += 1, first.take())));
+        let last = last.expect("the ask behind the last pause takes the lock");
+        assert_eq!(asked, 1, "one pause behind the held lock");
+        assert_eq!(stores::lock(&dir).err(), held, "the last ask won");
+        drop(last);
         drop(stores::lock_within(&dir, 2, || pauses += 1).expect("a free lock"));
         assert_eq!(pauses, 2, "a free lock takes no pause");
         case.finish(&[file], &[dir]);

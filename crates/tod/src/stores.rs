@@ -3,8 +3,8 @@
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
 //!
-//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
-//! to their caller.
+//! A caller takes an exclusive advisory lock on a directory through `lock` or `lock_within`; `create` and `open`
+//! leave every lock to their caller.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -278,17 +278,26 @@ pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
 pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lock, Unlocked> {
     let failed = |error: io::Error| Unlocked::Failed(error.kind());
     let path = resolve(dir).map_err(failed)?.join(".");
-    let dir = File::open(path).map_err(failed)?;
+    let dir = File::open(&path).map_err(failed)?;
     let mut left = tries;
     loop {
         match dir.try_lock() {
-            Ok(()) => return Ok(Lock { _dir: dir }),
+            Ok(()) if left == tries => return Ok(Lock { _dir: dir }),
+            Ok(()) => return named(dir, &path).map_err(failed),
             Err(TryLockError::WouldBlock) if left > 0 => left -= 1,
             Err(TryLockError::WouldBlock) => return Err(Unlocked::Held),
             Err(TryLockError::Error(error)) => return Err(failed(error)),
         }
         pause();
     }
+}
+
+fn named(dir: File, path: &Path) -> io::Result<Lock> {
+    let (held, named) = (dir.metadata()?, fs::metadata(path)?);
+    if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+        return Ok(Lock { _dir: dir });
+    }
+    Err(ErrorKind::NotFound.into())
 }
 
 fn one_of_two(root: &Path) -> Result<bool, Error> {
