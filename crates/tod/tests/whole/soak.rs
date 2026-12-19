@@ -58,6 +58,7 @@ const AGAIN: &str = "soak.again";
 const FEED_STOP: &str = "soak.feed.stop";
 const POST: &str = "TOD_WHOLE_SOAK_POST";
 const FROM_HERE: &str = "TOD_WHOLE_SOAK_FROM_HERE";
+const SPANS: &str = "TOD_WHOLE_SOAK_SPANS";
 const DOWN: &str = "soak.down";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
@@ -375,6 +376,20 @@ fn spool_file(root: &Path) -> u64 {
     fs::metadata(path).map_or(0, |found| found.ino())
 }
 
+fn unix_us() -> u128 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_micros())
+}
+
+/// With `TOD_WHOLE_SOAK_SPANS` set, `b_us` and `e_us` bracket `append` in Unix microseconds, and `at` is the
+/// inode found at the spool path after `e_us`, or `0` if the metadata lookup fails.
+fn span(called: u128, root: &Path) -> String {
+    if std::env::var_os(SPANS).is_none() {
+        return String::new();
+    }
+    format!(" b_us={called} e_us={} at={}", unix_us(), spool_file(root))
+}
+
 fn post_goal(
     at: std::net::SocketAddr,
     client: &Arc<rustls::ClientConfig>,
@@ -549,9 +564,11 @@ pub fn feed(root: &Path) {
             }
         }
         let handle = spool.as_ref().expect("the feeder's handle");
+        let called = unix_us();
         match handle.append(&source(), &arrival(goal, bytes)) {
             Ok(at) => {
-                line(format!("a t_ms={} goal={goal} ok={} ino={held}", unix_ms(), at.get()));
+                let span = span(called, root);
+                line(format!("a t_ms={} goal={goal} ok={} ino={held}{span}", unix_ms(), at.get()));
                 if again {
                     repeats += 1;
                 } else {
@@ -561,7 +578,11 @@ pub fn feed(root: &Path) {
             }
             Err(error) => {
                 refused += 1;
-                line(format!("a t_ms={} goal={goal} err={:?}", unix_ms(), error.kind()));
+                let mut span = span(called, root);
+                if !span.is_empty() {
+                    span = format!(" ino={held}{span} detail={}", error.detail().replace(' ', "_"));
+                }
+                line(format!("a t_ms={} goal={goal} err={:?}{span}", unix_ms(), error.kind()));
                 if refused <= 20 || refused % 1_000 == 0 {
                     eprintln!("soak-feed: goal {goal}: {:?} {}", error.kind(), error.detail());
                 }
