@@ -152,8 +152,8 @@ pub enum FailedCall {
 /// once for each `stop` call, and `Ended` stands once, when the first cause is set.
 /// Each `stop` call under an accepted id for the run's task logs one `Stopped`; a refused `stop` returns ahead of
 /// the log.
-/// On a runner made by `dropping_ended_logs`, a log holds the `Asked` and `Answered` entries of the live run, and
-/// the run's end empties it.
+/// A runner made by `default()` logs the `Stopped` and `Ended` entries; a runner made by `dropping_ended_logs`
+/// logs the `Asked` and `Answered` entries of a live run alone, and the run's end empties its log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RunEvent {

@@ -1431,28 +1431,24 @@ fn the_submit_suite_repeats_an_id_that_answered_duplicate() {
     );
 }
 
-fn dropping_echo_runner() -> InMemoryRunner {
-    let runner = InMemoryRunner::dropping_ended_logs();
-    runner.on_submit(Box::new(|_| {
-        Box::new(Script {
-            script: SuiteScript::Echo { asks: 1 },
-            replies: 0,
-            first: None,
-        })
-    }));
-    runner
+fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
+    Box::new(Script {
+        script,
+        replies: 0,
+        first: None,
+    })
 }
 
 #[test]
 fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id() {
-    let runner = dropping_echo_runner();
+    let runner = InMemoryRunner::dropping_ended_logs();
+    runner.on_submit(Box::new(|_| peer(SuiteScript::Echo { asks: 1 })));
     let capacity = |run| runner.lock().runs[&run].log.capacity();
+    let refused = |detail| PortError::new(PortErrorKind::Refused, detail);
     let (run, reply) = (id(0, 1), RunReply::Correlation(id(0, 1)));
     assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
-    assert!(matches!(
-        runner.poll(run, task()),
-        Ok(RunPoll::Asked { seq: 1, .. })
-    ));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
     assert_eq!(runner.log(run), [RunEvent::Asked(1)]);
     assert_eq!(runner.answer(run, task(), 1, reply.clone()), Ok(()));
     assert_eq!(runner.log(run), Vec::new(), "the exit empties the log");
@@ -1460,54 +1456,31 @@ fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id(
     assert_eq!(runner.runs(), [run]);
     assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(RunEnd::Exited)));
     assert_eq!(runner.submit(run, task()), Ok(Submitted::Duplicate));
-    assert_eq!(
-        runner.answer(run, task(), 1, reply),
-        Err(PortError::new(PortErrorKind::Refused, "the run has ended"))
-    );
+    let answered = runner.answer(run, task(), 1, reply);
+    assert_eq!(answered, Err(refused("the run has ended")));
     assert_eq!(runner.stop(run, task()), Ok(()));
-    assert_eq!(
-        runner.log(run),
-        Vec::new(),
-        "a stop of an ended run logs nothing"
-    );
+    assert_eq!(runner.log(run), Vec::new(), "the stop logs nothing");
     assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(RunEnd::Exited)));
-    assert_eq!(
-        runner.poll(run, tasks()[1]),
-        Err(PortError::new(
-            PortErrorKind::Refused,
-            "no run of this task under this id"
-        ))
-    );
+    let other = runner.poll(run, tasks()[1]);
+    assert_eq!(other, Err(refused("no run of this task under this id")));
 
-    let stopped = id(0, 2);
-    assert_eq!(runner.submit(stopped, task()), Ok(Submitted::New));
-    assert!(matches!(
-        runner.poll(stopped, task()),
-        Ok(RunPoll::Asked { seq: 1, .. })
-    ));
-    assert_eq!(runner.log(stopped), [RunEvent::Asked(1)]);
-    assert_eq!(runner.stop(stopped, task()), Ok(()));
-    assert_eq!(
-        runner.poll(stopped, task()),
-        Ok(RunPoll::Ended(RunEnd::Stopped))
-    );
-    assert_eq!(runner.log(stopped), Vec::new(), "the stop empties the log");
-    assert_eq!(capacity(stopped), 0, "the stop releases the log's list");
-    assert_eq!(runner.runs(), [run, stopped]);
+    let second = id(0, 2);
+    assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
+    let asked = runner.poll(second, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.log(second), [RunEvent::Asked(1)]);
+    assert_eq!(runner.stop(second, task()), Ok(()));
+    let ended = runner.poll(second, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+    assert_eq!(runner.log(second), Vec::new(), "the stop empties the log");
+    assert_eq!(capacity(second), 0, "the stop releases the log's list");
+    assert_eq!(runner.runs(), [run, second]);
 }
 
 #[test]
 fn both_suites_pass_over_a_runner_made_to_drop_ended_logs() {
     let runner = InMemoryRunner::dropping_ended_logs();
     conformance(&runner, tasks(), 1);
-    let arm = |script| {
-        runner.on_submit(Box::new(move |_| {
-            Box::new(Script {
-                script,
-                replies: 0,
-                first: None,
-            })
-        }));
-    };
+    let arm = |script| runner.on_submit(Box::new(move |_| peer(script)));
     conformance_polls(&runner, &arm, &|| {}, 1, tasks(), 2);
 }
