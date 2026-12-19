@@ -291,7 +291,7 @@ fn make_tod(case: &Case) -> PathBuf {
 fn leftovers(case: &Case, dirs: usize, files: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let tod = make_tod(case);
     let made: Vec<PathBuf> = (0..dirs)
-        .map(|at| tod.join(format!("setup-cut-{at}")))
+        .map(|at| tod.join(format!("setup-{at:032x}")))
         .collect();
     for dir in &made {
         fs::create_dir(dir).expect("a leftover directory");
@@ -952,12 +952,12 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn leftovers_stay_and_a_build_beside_seven_of_them_and_both_health_names_opens() {
-        for (count, strays, health) in [(1, 0, false), (4, 3, true)] {
+        for (count, strays, health) in [(1, 0, false), (7, 0, true)] {
             let case = Case::new("setup-seven");
             let (files, dirs) = leftovers(&case, count, strays);
             let cut = |listing: Vec<(String, u64)>| -> Vec<(String, u64)> {
                 let cut = listing.into_iter();
-                cut.filter(|(name, _)| name.starts_with("setup-cut-"))
+                cut.filter(|(name, _)| name.starts_with("setup-") && name.len() == 38)
                     .collect()
             };
             let left = cut(listing(&case.tod()));
@@ -994,7 +994,7 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn eight_or_nine_leftovers_build_nothing_and_answer_stores() {
-        for (dirs, files) in [(7, 1), (5, 4)] {
+        for (dirs, files) in [(8, 0), (9, 0)] {
             let case = Case::new("setup-eight");
             let (planted, made) = leftovers(&case, dirs, files);
             fs::write(case.tod().join("health.json"), "{}\n").expect("a health file");
