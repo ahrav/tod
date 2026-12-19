@@ -1939,6 +1939,71 @@ fn the_document_follows_a_word_at_the_loops_next_pass_and_a_resume_wakes_no_idle
 }
 
 #[test]
+fn the_intake_takes_repeats_of_one_key_as_fast_as_senders_post_and_keeps_one_event() {
+    let (senders, seconds) = (knob("TOD_FLOOD_SENDERS", 2), knob("TOD_FLOOD_SECONDS", 3));
+    let (case, held) = (Case::new("flood-root"), Case::new("flood-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    build(root, &side);
+    let process = start(root, &side);
+    let walk = Walk {
+        root,
+        side: &side,
+        began: now_ms(),
+    };
+    walk.reads("idle");
+    let (to, request) = (
+        now_ms() + seconds * 1_000,
+        post("/v1/intake", &event("flood-one")),
+    );
+    let send = || {
+        let (mut taken, mut refused, mut slowest) = (0_u64, 0_u64, 0_u64);
+        while now_ms() < to {
+            let from = now_ms();
+            let answered = side.call(&request);
+            let took = matches!(answered, Ok((202, _)));
+            (taken, refused) = (taken + u64::from(took), refused + u64::from(!took));
+            slowest = slowest.max(now_ms() - from);
+        }
+        (taken, refused, slowest)
+    };
+    let sent: Vec<(u64, u64, u64)> = std::thread::scope(|scope| {
+        let senders: Vec<_> = (0..senders).map(|_| scope.spawn(send)).collect();
+        let ended = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender ends"));
+        ended.collect()
+    });
+    let taken: u64 = sent.iter().map(|(taken, _, _)| taken).sum();
+    let refused: u64 = sent.iter().map(|(_, refused, _)| refused).sum();
+    let slowest = sent.iter().map(|(_, _, slowest)| *slowest).max();
+    println!(
+        "flood: senders={senders} seconds={seconds} taken={taken} a_second={} refused={refused} \
+         slowest_post_ms={slowest:?}",
+        taken / seconds.max(1)
+    );
+    walk.reads("flooded");
+    let counted = shown_within(&side, Duration::from_secs(60), |read| {
+        read.accepted == Some(taken) && read.pending == Some(0) && read.leases == 0
+    });
+    println!("flood: the document counts the {taken} taken and no pending in ms={counted:?}");
+    walk.reads("level");
+    ended_by_term(process);
+    let rows = rows(root, &["flood-one".to_owned()]);
+    println!(
+        "flood: rows {} the binary on the stopped root: {}",
+        rows.line(),
+        binary(root, &["status"])
+    );
+    assert!(
+        taken > 0 && counted.is_some(),
+        "the document counts each taken post"
+    );
+    assert!(rows.whole(1), "the root's rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+#[test]
 fn a_kept_root_reads_each_arrival_as_one_event() {
     let Some(root) = std::env::var_os("TOD_CLOCK_READ_ROOT") else {
         return;
