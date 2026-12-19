@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +32,7 @@ struct Losing {
     spend_commits: AtomicUsize,
     lost: AtomicUsize,
     commits: AtomicUsize,
+    kinds: Mutex<BTreeMap<String, usize>>,
 }
 
 impl RecordStore for Losing {
@@ -98,6 +100,13 @@ impl RecordStore for Losing {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         self.commits.fetch_add(1, Ordering::SeqCst);
+        let mut kinds = self.kinds.lock().unwrap_or_else(PoisonError::into_inner);
+        for put in transaction.puts() {
+            *kinds
+                .entry(format!("{:?}", put.record().kind()))
+                .or_default() += 1;
+        }
+        drop(kinds);
         let spend = transaction
             .puts()
             .iter()
@@ -148,13 +157,14 @@ impl ScriptedPeer for Asker {
 }
 
 fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
-    let (rows, _, _) = staged(streak, disk, true);
+    let (rows, _, _, _) = staged(streak, disk, true);
     rows
 }
 
 type Played = (Spent, u64, Vec<String>, usize, Vec<String>);
+type Puts = BTreeMap<String, usize>;
 
-fn staged(streak: usize, disk: bool, arrives: bool) -> (Played, usize, usize) {
+fn staged(streak: usize, disk: bool, arrives: bool) -> (Played, usize, usize, Puts) {
     let memory = InMemoryPorts::new(7);
     let shelf = Shelf::of(disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
@@ -205,6 +215,7 @@ fn staged(streak: usize, disk: bool, arrives: bool) -> (Played, usize, usize) {
         spend_commits: AtomicUsize::new(0),
         lost: AtomicUsize::new(0),
         commits: AtomicUsize::new(0),
+        kinds: Mutex::default(),
     });
     let (model, store) = (Arc::clone(&subject.model), Arc::clone(&losing));
     let policy = ModelPolicy::new(rig::model("large"), rig::rules(), TEXT.to_vec(), 8);
@@ -241,7 +252,14 @@ fn staged(streak: usize, disk: bool, arrives: bool) -> (Played, usize, usize) {
     entries.sort();
     let lost = losing.lost.load(Ordering::SeqCst);
     let commits = losing.commits.load(Ordering::SeqCst);
-    ((spent, billed, heard, lost, entries), commits, trace.passes)
+    let kinds = losing.kinds.lock().unwrap_or_else(PoisonError::into_inner);
+    let kinds = kinds.clone();
+    (
+        (spent, billed, heard, lost, entries),
+        commits,
+        trace.passes,
+        kinds,
+    )
 }
 
 #[test]
@@ -269,16 +287,16 @@ fn the_commits_of_a_worker_with_no_arrival() {
             continue;
         }
         let started = std::time::Instant::now();
-        let (_, commits, passes) = staged(0, disk, false);
+        let (_, commits, passes, kinds) = staged(0, disk, false);
         let took = started.elapsed().as_millis();
         println!(
-            "{store}: no arrival: {passes} passes, {commits} commits through the worker's handle, {took} ms"
+            "{store}: no arrival: {passes} passes, {commits} commits through the worker's handle, puts by kind {kinds:?}, {took} ms"
         );
         let started = std::time::Instant::now();
-        let (_, commits, passes) = staged(0, disk, true);
+        let (_, commits, passes, kinds) = staged(0, disk, true);
         let took = started.elapsed().as_millis();
         println!(
-            "{store}: one arrival, two model calls: {passes} passes, {commits} commits, {took} ms"
+            "{store}: one arrival, two model calls: {passes} passes, {commits} commits, puts by kind {kinds:?}, {took} ms"
         );
     }
 }
