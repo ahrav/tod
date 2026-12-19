@@ -3327,8 +3327,18 @@ mod directory_sync {
                 log(&dir).exists(),
                 "the failed create closed with its log kept"
             );
+            let left = (names(&dir), log_length(&dir));
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
-            assert_eq!(reopened, Ok(()), "the layout committed ahead of the syncs");
+            assert_eq!(
+                reopened,
+                Err(OpenError::ApplicationId { found: 0 }),
+                "the failed sync stopped create ahead of the layout"
+            );
+            assert_eq!(
+                left,
+                (engine_names(), Some(0)),
+                "the failed create left the store file, the index and an empty log"
+            );
             remove(&dir);
         }
         let dir = fresh("socket-create-sync");
@@ -3380,10 +3390,131 @@ mod directory_sync {
                 log(&dir).exists(),
                 "the failed create closed with its log kept"
             );
+            let left = (names(&dir), log_length(&dir));
             let reopened = SqliteStore::open(&dir, clock()).map(drop);
-            assert_eq!(reopened, Ok(()), "the layout committed ahead of the answer");
+            assert_eq!(
+                reopened,
+                Err(OpenError::ApplicationId { found: 0 }),
+                "the failed open of a handle stopped create ahead of the layout"
+            );
+            assert_eq!(
+                left,
+                (engine_names(), Some(0)),
+                "the failed create left the store file, the index and an empty log"
+            );
             remove(&dir);
         }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(dir)
+            .expect("read the store directory")
+            .map(|entry| entry.expect("read an entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// `read_layout` uses a separate connection to observe the committed application ID and schema row count.
+    fn read_layout(dir: &Path) -> (i64, i64) {
+        let reader = connect(dir);
+        let read = |sql| reader.query_one(sql, [], |row| row.get::<_, i64>(0));
+        let id = read("PRAGMA main.application_id").expect("read the application id");
+        let count = read("SELECT count(*) FROM main.sqlite_schema").expect("count the schema rows");
+        (id, count)
+    }
+
+    fn engine_names() -> Vec<String> {
+        let name = |suffix| format!("{FILE_NAME}{suffix}");
+        vec![name(""), name("-shm"), name("-wal")]
+    }
+
+    fn log_length(dir: &Path) -> Option<u64> {
+        fs::metadata(log(dir)).map(|log| log.len()).ok()
+    }
+
+    fn write_lock_is_free(dir: &Path) -> bool {
+        let taken = connect(dir).execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+        taken.is_ok()
+    }
+
+    #[test]
+    fn create_syncs_its_names_before_the_layout_commits() {
+        let dir = fresh("create-names-first");
+        let three = engine_names();
+        let seen = RefCell::new(Vec::new());
+        let sync = |handle: &File| {
+            let (found, log) = (names(&dir), log_length(&dir));
+            let at = (found, read_layout(&dir), log, write_lock_is_free(&dir));
+            seen.borrow_mut().push(at);
+            handle.sync_all()
+        };
+        let open = |path: &Path| File::open(path);
+        let store = SqliteStore::make(&dir, clock(), &open, &sync).expect("create");
+        let at = (three.clone(), (0, 0), Some(0), true);
+        assert_eq!(
+            seen.into_inner(),
+            [at.clone(), at],
+            "each directory sync sees the three names, a store file with no layout, an empty log and a free \
+             write lock"
+        );
+        let after = names(&dir);
+        let (id, count) = read_layout(&dir);
+        assert_eq!(
+            names(&dir),
+            three,
+            "behind the read, with the handle alive, the directory holds the same three names"
+        );
+        assert_eq!(
+            (after, id),
+            (three, layout::APPLICATION_ID),
+            "the layout stands behind the call, and the directory holds the same three names"
+        );
+        assert!(count > 0, "the layout's schema rows stand behind the call");
+        drop(store);
+        remove(&dir);
+        let dir = fresh("create-read-fails");
+        let shm = dir.join(format!("{FILE_NAME}-shm"));
+        let synced = RefCell::new(0);
+        let sync = |_: &File| {
+            *synced.borrow_mut() += 1;
+            Ok(())
+        };
+        let open = |path: &Path| {
+            if path == dir {
+                std::os::unix::fs::symlink(dir.join("absent"), &shm).expect("plant the link");
+            }
+            File::open(path)
+        };
+        let failed = SqliteStore::make(&dir, clock(), &open, &sync).map(drop);
+        assert_eq!(
+            failed,
+            Err(OpenError::Failed {
+                step: "switch to the write-ahead log",
+                class: ErrorClass::Other,
+                code: 14,
+            }),
+            "the read that maps the index answers at the switch's step"
+        );
+        assert_eq!(
+            synced.into_inner(),
+            0,
+            "the failed read stopped create ahead of both syncs"
+        );
+        let header = fs::read(dir.join(FILE_NAME)).expect("read the store file");
+        assert_eq!(
+            header[18..20],
+            [2, 2],
+            "the switch committed ahead of the read"
+        );
+        fs::remove_file(&shm).expect("remove the planted link");
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).map(drop),
+            Err(OpenError::ApplicationId { found: 0 }),
+            "the failed read stopped create ahead of the layout"
+        );
+        remove(&dir);
     }
 
     /// A store at the current layout with one committed record, closed cleanly, so that no log stands.
