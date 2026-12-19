@@ -66,12 +66,12 @@ fn traced(file: &Path, seen: &Seen) -> Connection {
             let entry = seen.entry(statement.sql().into_owned()).or_default();
             entry.runs += 1;
             entry.time += time;
-            entry.reused = entry
-                .reused
-                .max(statement.get_status(StatementStatus::Run));
+            entry.reused = entry.reused.max(statement.get_status(StatementStatus::Run));
             let recompiled = statement.get_status(StatementStatus::RePrepare);
             entry.recompiled = entry.recompiled.max(recompiled);
-            entry.bytes = entry.bytes.max(statement.get_status(StatementStatus::MemUsed));
+            entry.bytes = entry
+                .bytes
+                .max(statement.get_status(StatementStatus::MemUsed));
         }
     };
     connection
