@@ -3328,11 +3328,13 @@ fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound(
     use tod_core::records::{Key, TaskState, Timestamp};
     use tod_core::verbs::LEASE_TERM_MS;
     type Seen = (u32, Option<Timestamp>, TaskState, Vec<u64>);
+    const AT_THE_BOUND: u64 = 450;
     let legs = [(7, 0), (8, 10 * LEASE_TERM_MS), (10, 20 * LEASE_TERM_MS)];
     for (count, rest) in legs {
         let leg = format!("count {count}");
         let mut judged = 0;
-        for seed in (2..).step_by(64).filter(|&seed| seed != 450).take(16) {
+        let walked = (2..).step_by(64).filter(|&seed| seed != AT_THE_BOUND);
+        for seed in walked.take(16) {
             assert_eq!(crate::seed::cohort(seed), 2, "a cohort with delay");
             let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
             let watch = Watch::default();
@@ -3387,6 +3389,18 @@ fn the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound(
         }
         let what = "some call of the fault phase hands the plan its instants over the forged row";
         assert!(judged > 0, "{leg}: {what}");
+
+        assert_eq!(crate::seed::cohort(AT_THE_BOUND), 2, "a cohort with delay");
+        let (forged, done): (Forged, _) = (Arc::default(), Arc::default());
+        let scenario = planted_scenario(count, &forged, &done, &Watch::default());
+        let (report, _) = execute(scenario, CASE, AT_THE_BOUND, Oracle::Off, Hooks::default());
+        let failure = report.failure.as_ref().expect("the lap ends at the bound");
+        let print = (failure.id.clone(), failure.detail.as_str());
+        let bound = "the liveness phase reached its bound of 24 port calls, where a role step that acted \
+                     with no port call counts one; the round in progress changed a record version: yes; \
+                     the last completed round changed a record version: no";
+        assert_eq!(print, (FailureId::LivenessBound, bound), "{leg}");
+        assert_eq!(report.liveness_calls, 23, "{leg}");
     }
 }
 
