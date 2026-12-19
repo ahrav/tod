@@ -1514,6 +1514,75 @@ mod adapter {
         rewrite(to, from);
     }
 
+    #[test]
+    fn a_cell_of_another_storage_class_fails_the_third_step_and_the_store_stays_at_layout_2() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        use rusqlite::TransactionBehavior;
+
+        use crate::{OpenError, PENDING_STEPS, layout, transaction};
+
+        let dir = fresh("third-step-text-cell");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("make the store directory");
+        let file = dir.join(FILE_NAME);
+        let connection = Connection::open(&file).expect("create the store file");
+        super::record_file(
+            &dir,
+            std::fs::canonicalize(&file).expect("resolve the store file"),
+            std::fs::symlink_metadata(&file).expect("stat the store file"),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL")
+            .expect("switch to the log");
+        let second = transaction(
+            &connection,
+            TransactionBehavior::Immediate,
+            "layout 2",
+            |guard| {
+                layout::apply(guard, &layout::STEPS[..2], 0).map_err(OpenError::engine("layout 2"))
+            },
+        );
+        second.expect("write layout 2");
+        drop(connection);
+        let edit = "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, 'text')";
+        unstrict(
+            &dir,
+            "record",
+            ") STRICT, WITHOUT ROWID",
+            ") WITHOUT ROWID",
+            edit,
+        );
+        let before = super::state(&connect(&dir));
+        assert_eq!(
+            (before.1, (before.2).1),
+            (2, 2),
+            "the store stands at layout 2"
+        );
+        let code = if layout::STEPS[2].contains("record_rows") {
+            rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE
+        } else {
+            rusqlite::ffi::SQLITE_ERROR
+        };
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("the step meets a text cell"),
+            OpenError::Failed {
+                step: PENDING_STEPS,
+                class: ErrorClass::Other,
+                code,
+            }
+        );
+        assert_eq!(
+            super::state(&connect(&dir)),
+            before,
+            "the store stays at layout 2"
+        );
+        remove(&dir);
+    }
+
     type Plant<'a> = &'a dyn Fn(&Path);
 
     fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
