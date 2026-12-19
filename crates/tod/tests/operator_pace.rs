@@ -4164,6 +4164,23 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
             window_told(&format!("{label}, {wait} s on"), &window(&side, tasks));
         }
         status_cost(&side, statuses, &label);
+        let fed = knob("TOD_PACE_FED_STATUSES", 0);
+        if fed > 0 {
+            posts.halt.store(false, Ordering::SeqCst);
+            let sent: Vec<u64> = std::thread::scope(|scope| {
+                let senders: Vec<_> = (0..16)
+                    .map(|_| scope.spawn(|| range_sender(&side, &posts)))
+                    .collect();
+                std::thread::sleep(Duration::from_secs(2));
+                status_cost(&side, fed, &format!("{label}, beside 16 senders"));
+                posts.halt.store(true, Ordering::SeqCst);
+                let sent = senders
+                    .into_iter()
+                    .map(|sender| sender.join().expect("a sender ends"));
+                sent.flat_map(|sent| sent.took).collect()
+            });
+            taken.extend(sent);
+        }
         if replayed > 0 {
             let lines = side.lines();
             ended_by_term(process);
