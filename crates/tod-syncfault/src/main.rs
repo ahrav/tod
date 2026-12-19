@@ -43,6 +43,10 @@ fn main() -> ExitCode {
             root::probe(&PathBuf::from(dir), task, verb);
             ExitCode::SUCCESS
         }
+        ["payloads", dir] => {
+            root::payloads(&PathBuf::from(dir));
+            ExitCode::SUCCESS
+        }
         ["dump", dir] => {
             root::dump(&PathBuf::from(dir));
             ExitCode::SUCCESS

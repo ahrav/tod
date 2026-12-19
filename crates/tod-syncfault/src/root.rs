@@ -6,11 +6,14 @@
 //! and a pending child task. `tod status` on this root records one alert for each source, and `tod cancel`
 //! of the printed task id walks the wait and the child, so each command commits more than once.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use tod_core::ports::blob_store::InMemoryBlobStore;
+use tod::serve::layout::SPOOL;
+use tod::serve::setup::source;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::destination::InMemoryDestination;
@@ -25,14 +28,16 @@ use tod_core::ports::record_store::{
 };
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
-    DeliveryKey, Event, EventId, EventKind, Scope, ScopeId, Serves, SourceCursor, SourceId, Task,
-    TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    DeliveryKey, Event, EventId, EventKind, PayloadRef, Scope, ScopeId, Serves, SourceCursor,
+    SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::Settlement;
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
 use tod_store_sqlite::SqliteStore;
 
 const HOUR: u64 = 3_600_000;
+const SHOWN: u64 = 200;
 
 /// Makes both stores under `root`, commits the fixture, drops both handles and prints the task's id.
 pub fn make(root: &Path) {
@@ -246,4 +251,127 @@ pub fn probe(root: &Path, task: &str, verb: &str) {
         );
     }
     println!("fault\t{:?}", records.fault());
+}
+
+/// Prints what a reader of the root's payloads meets. Behind the wiring's `open` it reads, by its hash,
+/// each payload that an event, a trace entry or an operation of the record store names, through the blob
+/// store's `get` and `get_within`. A payload whose two answers are its own bytes counts as `whole`, one that
+/// both calls answer as absent counts as `absent`, and each answer of neither kind is one line with both
+/// answers; the verb prints the first `SHOWN` lines of each of the two kinds. The last lines hold the counts,
+/// the count of each record kind's payloads by the class of `get`'s answer, the read behind which the blob
+/// handle first held a fault,
+/// each store handle's fault, the spool's answers for the service's source and the engine's integrity check of
+/// each file of the spool's directory.
+pub fn payloads(root: &Path) {
+    let stores = match tod::stores::open(root) {
+        Err(error) => {
+            println!("open\tERR\t{error}");
+            return;
+        }
+        Ok(stores) => stores,
+    };
+    println!("open\tOK");
+    let (mut whole, mut absent, mut other) = (0_u64, 0_u64, 0_u64);
+    let mut counts: BTreeMap<(String, &str), u64> = BTreeMap::new();
+    let (mut reads, mut faulted) = (0_u64, None);
+    for kind in RecordKind::ALL {
+        let rows = match stores.records.scan(kind) {
+            Ok(rows) => rows,
+            Err(error) => {
+                println!("scan\t{kind:?}\tERR\t{error:?}");
+                continue;
+            }
+        };
+        for row in &rows {
+            let (name, compartment, hash) = match row.record() {
+                Record::Event(event) => (
+                    format!("{:?}", event.delivery_id),
+                    event.compartment,
+                    event.payload_hash,
+                ),
+                Record::TraceEntry(entry) => match entry.payload_ref {
+                    PayloadRef::Stored(hash) => (
+                        format!("{:?} of {:?}", entry.kind, entry.task),
+                        entry.compartment,
+                        hash,
+                    ),
+                    PayloadRef::Fetchable { .. } => continue,
+                },
+                Record::Operation(operation) => (
+                    format!("{:?}", operation.id),
+                    operation.compartment,
+                    operation.payload_hash,
+                ),
+                _ => continue,
+            };
+            let get = stores.blobs.get(compartment, &hash);
+            let within = stores.blobs.get_within(compartment, &hash, u64::MAX);
+            reads += 1;
+            if faulted.is_none() && stores.blobs.fault().is_some() {
+                faulted = Some(reads);
+            }
+            let class = match &get {
+                Ok(Some(bytes)) if ContentHash::of(bytes) == hash => "whole",
+                Ok(Some(_)) => "other bytes",
+                Ok(None) => "absent",
+                Err(error) if error.to_string().contains("corrupt") => "corrupt",
+                Err(error) if error.to_string().contains("match their hash") => "mismatch",
+                Err(_) => "other error",
+            };
+            *counts.entry((format!("{kind:?}"), class)).or_default() += 1;
+            match (&get, &within) {
+                (Ok(Some(bytes)), Ok(BoundedBlob::Within(same)))
+                    if bytes == same && ContentHash::of(bytes) == hash =>
+                {
+                    whole += 1;
+                }
+                (Ok(None), Ok(BoundedBlob::Absent)) => {
+                    absent += 1;
+                    if absent <= SHOWN {
+                        println!("payload\t{kind:?}\t{name}\tabsent");
+                    }
+                }
+                _ => {
+                    other += 1;
+                    let answers = format!("{get:?} and {within:?}");
+                    let short: String = answers.chars().take(300).collect();
+                    if other <= SHOWN {
+                        println!("payload\t{kind:?}\t{name}\tOTHER\t{short}");
+                    }
+                }
+            }
+        }
+    }
+    println!("payloads\twhole={whole}\tabsent={absent}\tother={other}");
+    for ((kind, class), count) in &counts {
+        println!("count\t{kind}\t{class}\t{count}");
+    }
+    println!("reads\t{reads}\tthe handle's first fault stood behind read\t{faulted:?}");
+    println!("fault\tblobs\t{:?}", stores.blobs.fault());
+    println!("fault\trecords\t{:?}", stores.records.fault());
+    drop(stores);
+    let dir = root.join(SPOOL);
+    match IntakeSpool::open(&dir) {
+        Err(error) => println!("spool\topen\tERR\t{error}"),
+        Ok(spool) => {
+            let source = source();
+            let (acked, last, left) = (
+                spool.acked(&source),
+                spool.last(&source),
+                spool.left(&source),
+            );
+            println!("spool\tacked={acked:?}\tlast={last:?}\tleft={left:?}");
+            println!("fault\tspool\tdead={}", spool.is_dead());
+        }
+    }
+    let entries = fs::read_dir(&dir).into_iter().flatten().flatten();
+    let mut files: Vec<_> = entries
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "db"))
+        .collect();
+    files.sort();
+    for file in files {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        println!("integrity\t{SPOOL}/{name}\t{}", integrity(&file));
+    }
 }
