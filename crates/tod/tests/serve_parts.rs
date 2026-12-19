@@ -2932,6 +2932,31 @@ mod cq_17_one_lock_a_directory_at_a_time {
         assert_eq!(pauses, 2, "a free lock takes no pause");
         case.finish(&[file], &[dir]);
     }
+
+    #[test]
+    fn a_lock_won_behind_a_pause_stands_only_where_its_name_still_names_its_directory() {
+        let case = Case::new("lock-named");
+        let [dir, other, gone] = ["held", "other", "gone"].map(|name| case.dir().join(name));
+        let missing = Some(Unlocked::Failed(ErrorKind::NotFound));
+        fs::create_dir(&dir).expect("a directory");
+        fs::create_dir(&other).expect("another directory");
+        let mut word = stores::lock(&dir).ok();
+        let swap = || {
+            drop(word.take().expect("the held lock"));
+            fs::rename(&dir, &gone).expect("the held directory moves away");
+            fs::rename(&other, &dir).expect("another directory takes the name");
+        };
+        let swapped = stores::lock_within(&dir, 1, swap).err();
+        assert_eq!(swapped, missing, "the name denotes another directory");
+        let mut word = stores::lock(&dir).ok();
+        let leave = || {
+            drop(word.take().expect("the held lock"));
+            fs::rename(&dir, &other).expect("the held directory moves away");
+        };
+        let left = stores::lock_within(&dir, 1, leave).err();
+        assert_eq!(left, missing, "the name denotes no directory");
+        case.finish(&[], &[gone, other]);
+    }
 }
 
 mod the_host_reads {
