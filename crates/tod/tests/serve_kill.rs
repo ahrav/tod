@@ -46,7 +46,7 @@ fn point(stop: &Stop<'_>) -> Option<&'static str> {
         Stop::Registered => Some("registered"),
         Stop::Dropped(_) => Some("dropped"),
         Stop::Renamed => Some("renamed"),
-        Stop::Cleared => None,
+        Stop::Cleared | Stop::Appended => None,
         Stop::Written(Status::Starting) => Some("health written"),
         Stop::Written(Status::Healthy) => Some("healthy written"),
         Stop::Written(Status::Unhealthy(_)) => None,
