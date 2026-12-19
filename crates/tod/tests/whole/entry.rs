@@ -132,8 +132,12 @@ pub fn serve(root: &Path) -> i32 {
         wait,
         stops,
         fns: HostFns::system(),
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: crate::support::guarded_read(),
     };
-    let status = tod::serve::entry(crate::support::line(), root, host, crate::support::tls());
+    let stand_in = crate::support::StandIn::serving(&crate::support::keys());
+    let references = crate::support::references();
+    let status = tod::serve::entry(crate::support::line(), root, host, references, stand_in.program());
     eprintln!("entry: returned {status}");
     if timed_out.load(Ordering::SeqCst) {
         TIMED_OUT

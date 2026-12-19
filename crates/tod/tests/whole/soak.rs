@@ -291,15 +291,18 @@ pub fn serve(root: &Path) -> i32 {
         wait,
         stops,
         fns: HostFns::system(),
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: crate::support::guarded_read(),
     };
-    let tls = crate::support::tls();
+    let stand_in = crate::support::StandIn::serving(&crate::support::keys());
+    let references = crate::support::references();
     {
         let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
         let at = started.elapsed().as_micros();
         writeln!(tally.starts, "site entry-called at_us={at} unix_ms={}", unix_ms())
             .expect("the start log takes a line");
     }
-    let status = tod::serve::entry(crate::support::line(), root, host, tls);
+    let status = tod::serve::entry(crate::support::line(), root, host, references, stand_in.program());
     eprintln!("soak: the entry returned {status}");
     i32::from(status)
 }
