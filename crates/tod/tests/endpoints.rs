@@ -327,6 +327,9 @@ impl Served {
         let calls = Calls::default();
         let mut ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
         let stepper = Stepper::new(ports.clone(), fixed.runner.clone()).expect("a worker");
+        ports.clock = Arc::new(tod_core::ports::clock::InMemoryClock::new(
+            Timestamp::from_millis(0),
+        ));
         let board = support::board(&stepper, &health, &opened.spool);
         ports.record_store = Arc::new(Counted {
             inner: ports.record_store,
@@ -527,6 +530,7 @@ fn child() {
         ("finished", Stop::Stepped(stepped)) if finished(stepped) => park("finished"),
         ("written", Stop::Written(Status::Healthy)) => park("written"),
         ("held", Stop::Written(Status::Healthy)) => held(&lines, "written"),
+        ("stepped", Stop::Stepped(_)) => held(&lines, "stepped"),
         _ => {}
     });
     let (references, client) = support::given();
@@ -1219,7 +1223,11 @@ mod ep_8_operator_answer_is_the_command {
         let command = tod::cli::parse(support::words(words)).expect("the binary's words");
         let ports = support::operator_ports(&case.layout(), clock);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let exit = tod::operator::run(&command, &ports, &mut out, &mut err);
+        let zero = tod::operator::Beside {
+            host: Some(Box::new(|| Timestamp::from_millis(0))),
+            service: None,
+        };
+        let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {
             String::from_utf8_lossy(text)
                 .lines()
@@ -1630,11 +1638,13 @@ mod ep_13_reports_complete_lines {
 mod ep_11_health_is_the_last_pass {
     use super::*;
 
-    const DOCUMENT: [&str; 12] = [
+    const DOCUMENT: [&str; 15] = [
         "at_ms",
         "gate",
+        "host_ms",
         "leases_held",
         "mode",
+        "passes",
         "paused",
         "pid",
         "reason",
@@ -1642,6 +1652,7 @@ mod ep_11_health_is_the_last_pass {
         "sources",
         "started_at_ms",
         "status",
+        "store_ahead_ms",
         "v",
     ];
     const SOURCE: [&str; 5] = [
@@ -1735,6 +1746,7 @@ mod ep_11_health_is_the_last_pass {
             oldest_pending_age_ms: Some(5),
             refused_direct: 3,
             refused_verified: 2,
+            passes: 4,
         };
         let document = served.health.document(&figures);
         let shown = document.bytes().to_vec();
@@ -1746,6 +1758,77 @@ mod ep_11_health_is_the_last_pass {
         }
         assert_eq!(served.calls.count(), calls, "no store call");
         served.close();
+        case.finish();
+    }
+
+    fn passes(answer: &[u8]) -> u64 {
+        support::document(answer)["passes"]
+            .as_u64()
+            .expect("a count of passes")
+    }
+
+    #[test]
+    fn the_count_of_passes_stands_while_the_loop_is_held_at_a_stop_point_and_rises_with_each_pass()
+    {
+        let case = Case::new("ep-11-passes");
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "stepped", &stand_in);
+        up.line("@at stepped");
+        let first = up.exchange(&client, &get("/v1/health"));
+        let again = up.exchange(&client, &get("/v1/health"));
+        assert_eq!(first, again, "two reads at one hold");
+        up.send("pass");
+        up.send("pass");
+        up.line("@at stepped");
+        let second = up.exchange(&client, &get("/v1/health"));
+        assert_eq!([passes(&first), passes(&again), passes(&second)], [1, 1, 2]);
+        up.kill();
+        case.finish();
+    }
+
+    #[test]
+    fn the_count_of_passes_rises_while_the_stores_time_stands_ahead_of_the_hosts_clock() {
+        let case = Case::new("ep-11-ahead");
+        let layout = case.layout();
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "up", &stand_in);
+        up.idle();
+        let row = |up: &Up, ahead: bool| {
+            let answer = up.exchange(&client, &get("/v1/health"));
+            let document = support::document(&answer);
+            let at = document["at_ms"].as_u64().expect("the store's time");
+            let count = passes(&answer);
+            if ahead {
+                let host = document["host_ms"].as_u64().expect("the host's time");
+                assert!(at > host, "pass {count}: store {at}, host {host}");
+                assert_eq!(document["store_ahead_ms"], at - host);
+            }
+            (at, count)
+        };
+        let mut rows = vec![row(&up, false)];
+        let ahead = StoreClock::at(START + 60_000);
+        support::pause(&layout, &ahead);
+        support::resume(&layout, &ahead);
+        up.pass();
+        rows.push(row(&up, false));
+        up.send("advance 3");
+        up.pass();
+        rows.push(row(&up, false));
+        assert_eq!(rows, [(START, 1), (START + 60_000, 2), (START + 60_000, 3)]);
+        let mark = (1_u64 << 48) - 1;
+        let ahead = StoreClock::at(mark);
+        support::pause(&layout, &ahead);
+        support::resume(&layout, &ahead);
+        for count in [4, 5] {
+            up.send("advance 3");
+            up.pass();
+            assert_eq!(row(&up, true), (mark, count));
+        }
+        up.kill();
         case.finish();
     }
 
@@ -2412,6 +2495,43 @@ mod figures_of_a_pass {
                 rusqlite::params![support::source().as_str().as_bytes(), position],
             )
             .expect("a source row at its ceiling");
+    }
+
+    #[test]
+    fn the_count_of_passes_rises_at_a_paused_step_and_at_an_unread_step() {
+        let case = Case::new("figures-passes");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        let passes = |stepper: &Stepper| {
+            let counts = tod::serve::run::GateCounts::default();
+            let figures = stepper.figures(&wired.opened.spool, counts);
+            assert_eq!(
+                published(&wired, &figures)["passes"],
+                figures.passes,
+                "the document holds the figures' count as a number"
+            );
+            figures.passes
+        };
+        assert_eq!(passes(&stepper), 0, "a new stepper");
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(_)));
+        assert_eq!(passes(&stepper), 1, "behind a paused step");
+        calls.fail_get(Key::Scope(ScopeId::STORE));
+        assert!(matches!(stepper.step(), Stepped::Unread));
+        assert_eq!(passes(&stepper), 2, "behind an unread step");
+        for _ in 0..300 {
+            let _ = stepper.step();
+        }
+        assert_eq!(
+            passes(&stepper),
+            302,
+            "behind 300 more steps, past the width of one byte"
+        );
+        drop(stepper);
+        drop(wired);
+        case.finish();
     }
 
     #[test]

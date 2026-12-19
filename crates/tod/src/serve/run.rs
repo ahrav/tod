@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,12 @@ use tod_kernel::{
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
-use super::health::{Figures, HealthFile, Reason, Shown, Status};
+use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
+use super::layout::SPOOL;
 use super::setup::{Opened, source};
 use super::stop::Stop;
 use crate::operator;
+use crate::stores::{BLOBS, RECORDS};
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -52,6 +55,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     seeking: bool,
+    passes: u64,
 }
 
 impl Stepper {
@@ -67,10 +71,12 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             seeking: true,
+            passes: 0,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
+        self.passes = self.passes.saturating_add(1);
         if self.seeking {
             match self.reader.store_scope_row() {
                 Err(_) => return Stepped::Unread,
@@ -128,6 +134,7 @@ impl Stepper {
             oldest_pending_age_ms: age,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
+            passes: self.passes,
         }
     }
 
@@ -233,12 +240,47 @@ impl Faults {
     /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.records.fault().is_some()
-            || self.blobs.fault().is_some()
-            || self.spool.is_dead()
-            || self.producer.is_dead()
+        self.first().is_some()
+    }
+
+    /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
+    /// `named` reads the handles again and returns `None` when no handle holds a fault at that read; otherwise
+    /// it returns a `FAULTED` refusal whose entry names `data.join(RECORDS)` for records, `data.join(BLOBS)` for
+    /// blobs, and `data.join(SPOOL)` for either spool or producer.
+    #[must_use]
+    pub fn named(&self, data: &Path) -> Option<Refusal> {
+        let (part, found) = match self.first()? {
+            Faulted::Records(fault) => (RECORDS, fault.to_string()),
+            Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
+            Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
+            Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+        };
+        Some(Refusal::new(FAULTED, data.join(part).display(), found))
+    }
+
+    fn first(&self) -> Option<Faulted> {
+        if let Some(fault) = self.records.fault() {
+            return Some(Faulted::Records(fault));
+        }
+        if let Some(fault) = self.blobs.fault() {
+            return Some(Faulted::Blobs(fault));
+        }
+        if self.spool.is_dead() {
+            return Some(Faulted::Spool);
+        }
+        self.producer.is_dead().then_some(Faulted::Producer)
     }
 }
+
+enum Faulted {
+    Records(tod_store_sqlite::Fault),
+    Blobs(tod_blob_fs::Fault),
+    Spool,
+    Producer,
+}
+
+/// The health status and the refusal returned by `named` share the same fault reason.
+pub(super) const FAULTED: Reason = Reason::Stores;
 
 #[must_use]
 pub fn run(
@@ -300,7 +342,7 @@ fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
 /// Writes `unhealthy` with the reason `stores` and answers 1, whatever the write answers.
 #[must_use]
 pub fn unhealthy(health: &mut HealthFile) -> u8 {
-    let _ = health.write(Status::Unhealthy(Reason::Stores));
+    let _ = health.write(Status::Unhealthy(FAULTED));
     1
 }
 

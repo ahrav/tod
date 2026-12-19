@@ -159,7 +159,10 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
-    let uid = run_user()?;
+    make_private_root_of(root, run_user()?)
+}
+
+pub(crate) fn make_private_root_of(root: &Path, uid: u32) -> io::Result<Metadata> {
     match DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => _ = restore_private(root, uid, |dir, mode| fs::set_permissions(dir, mode))?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -171,7 +174,7 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
     let dir = resolve(dir)?;
-    let found = make_private_root(&dir)?;
+    let found = make_private_root_of(&dir, uid)?;
     if found.uid() != uid || found.mode() & 0o077 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
