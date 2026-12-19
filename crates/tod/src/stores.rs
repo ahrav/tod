@@ -305,6 +305,11 @@ pub enum Place {
 pub struct Unremoved(pub Place, pub ErrorKind);
 
 static MADE: AtomicU64 = AtomicU64::new(0);
+static FRESH: AtomicU64 = AtomicU64::new(0);
+
+/// `Scratch::fresh` tries up to `ATTEMPTS` names for its prefix, taking the first free name and leaving
+/// occupied names untouched.
+const ATTEMPTS: u32 = 16;
 
 /// One run's scratch directory under a scratch root, and the run's user, which owns the directory.
 #[derive(Debug)]
@@ -336,6 +341,22 @@ impl Scratch {
         let count = MADE.fetch_add(1, Ordering::Relaxed);
         let name = format!("{name}-{}-{nanos}-{count}", std::process::id());
         Self::at(root, &name)
+    }
+
+    /// The caller must meet the root ownership requirements of [`Self::new`].
+    pub fn fresh(root: &Path, name: &str) -> io::Result<Self> {
+        let count = FRESH.fetch_add(1, Ordering::Relaxed);
+        Self::available(root, &format!("{name}-{}-{count}", std::process::id()))
+    }
+
+    fn available(root: &Path, prefix: &str) -> io::Result<Self> {
+        for attempt in 0..ATTEMPTS {
+            match Self::at(root, &format!("{prefix}-{attempt}")) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                made => return made,
+            }
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 
     pub(crate) fn at(root: &Path, name: &str) -> io::Result<Self> {
@@ -814,6 +835,128 @@ mod tests {
         parent
             .remove(&[], &[parent.path().to_path_buf()])
             .expect("the parent is removed");
+    }
+
+    #[test]
+    fn fresh_takes_the_first_free_name_of_its_prefix_and_leaves_each_occupied_one() {
+        let parent = scratch("fresh-parent");
+        fs::set_permissions(parent.path(), Permissions::from_mode(0o2700))
+            .expect("the parent's mode is set");
+        let inherited = mode(parent.path()) & 0o2000;
+        let first = super::FRESH.load(super::Ordering::Relaxed);
+        let case = Scratch::fresh(parent.path(), "stores-fresh").expect("a new scratch directory");
+        let next = super::FRESH.load(super::Ordering::Relaxed);
+        assert_eq!(
+            mode(case.path()) & !inherited,
+            0o700,
+            "the root is owner-only beside the set-group-id bit of its parent"
+        );
+        let prefix = format!("stores-fresh-{}-", std::process::id());
+        let name = case.path().file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix(&prefix).unwrap();
+        let serial = suffix.strip_suffix("-0").and_then(|n| n.parse().ok());
+        assert!(serial.is_some_and(|n| (first..next).contains(&n)), "{name}");
+        let invalid = Scratch::fresh(case.path(), "../outside").unwrap_err();
+        assert_eq!(invalid.kind(), ErrorKind::InvalidInput);
+        let held = case.path().join("held-0");
+        DirBuilder::new()
+            .mode(0o750)
+            .create(&held)
+            .expect("a directory at the first name");
+        let file = held.join("file");
+        File::create_new(&file)
+            .and_then(|mut made| made.write_all(b"kept"))
+            .expect("a file in the directory");
+        let names = |dir: &Path| {
+            let listed = fs::read_dir(dir).expect("the directory lists");
+            let mut names: Vec<_> = listed
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let link = case.path().join("held-1");
+        symlink(&held, &link).expect("a link at the second name");
+        let identity = |path: &Path| {
+            let found = fs::symlink_metadata(path).expect("the name reads");
+            (found.dev(), found.ino(), found.mode() & 0o7777)
+        };
+        let before = [identity(&held), identity(&link)];
+        let fresh = Scratch::available(case.path(), "held").expect("a fresh directory");
+        assert_eq!(fresh.path(), case.path().join("held-2"));
+        let after = [identity(&held), identity(&link)];
+        assert_eq!(after, before, "each occupied name keeps its inode and mode");
+        assert_eq!(fs::read_link(&link).expect("the link remains"), held);
+        assert_eq!(names(&held), ["file"], "the directory keeps its one entry");
+        assert_eq!(
+            fs::read(&file).ok(),
+            Some(b"kept".to_vec()),
+            "the file keeps its bytes"
+        );
+        fs::remove_file(&file).expect("the directory's file is removed");
+        fresh
+            .remove(&[], &[fresh.path().to_owned()])
+            .expect("the fresh directory is removed");
+        let rest: Vec<_> = (2..super::ATTEMPTS)
+            .map(|attempt| case.path().join(format!("held-{attempt}")))
+            .collect();
+        for name in &rest {
+            File::create_new(name).expect("a file at the name");
+        }
+        let full = Scratch::available(case.path(), "held").map_err(|error| error.kind());
+        let exists = Some(ErrorKind::AlreadyExists);
+        assert_eq!(full.err(), exists, "every name of the budget stands");
+        let past = case.path().join(format!("held-{}", super::ATTEMPTS));
+        assert_eq!(
+            super::stands(&past).ok(),
+            Some(false),
+            "no name past the budget"
+        );
+        fs::remove_file(link).expect("the link is removed");
+        case.remove(&rest, &[held, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+        parent
+            .remove(&[], &[parent.path().to_path_buf()])
+            .expect("the parent is removed");
+    }
+
+    /// A child process runs this case alone, so its calls of `Scratch::new` are the only ones in the process.
+    #[test]
+    fn fresh_between_two_calls_of_new_leaves_their_counts_in_sequence() {
+        const CASE: &str =
+            "stores::tests::fresh_between_two_calls_of_new_leaves_their_counts_in_sequence";
+        const CHILD: &str = "stores-sequence-child";
+        if !std::env::args().any(|arg| arg == CHILD) {
+            let binary = std::env::current_exe().expect("the test binary");
+            let child = std::process::Command::new(binary)
+                .args(["--exact", CASE, "--nocapture", "--test-threads=1", CHILD])
+                .output()
+                .expect("the child runs");
+            let out = String::from_utf8_lossy(&child.stdout);
+            let err = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success(), "{out} {err}");
+            assert!(
+                out.contains(&format!("{CHILD} read both counts\n")),
+                "the child ran the case to its end: {out} {err}"
+            );
+            return;
+        }
+        let case = scratch("sequence");
+        let count = |made: &Scratch| {
+            let name = made.path().file_name().unwrap().to_str().unwrap();
+            let count = name.rsplit('-').next().unwrap().parse::<u64>();
+            count.expect("the count of `new` ends the name")
+        };
+        let one = Scratch::new(case.path(), "sequence").expect("a first directory");
+        let between = Scratch::fresh(case.path(), "sequence").expect("a fresh one");
+        let two = Scratch::new(case.path(), "sequence").expect("a second directory");
+        let counts = (count(&one), count(&two));
+        assert_eq!(counts.1, counts.0 + 1, "`fresh` between two calls of `new`");
+        for made in [&one, &between, &two, &case] {
+            made.remove(&[], &[made.path().to_owned()])
+                .expect("the directory is removed");
+        }
+        println!("{CHILD} read both counts");
     }
 
     const ALONE: &str = "stores-alone-child";

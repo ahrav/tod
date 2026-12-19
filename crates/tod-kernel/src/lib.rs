@@ -93,8 +93,7 @@ pub enum KernelError {
     LeaseHeld,
     /// `claim` read a pause time on the store's own scope row.
     Paused,
-    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`. The first such answer at one
-    /// fencing token of the task follows the commit of the restart alert's note.
+    /// `claim` read a task whose `grants_since_step` is at least `RESTART_BOUND`.
     RestartBound,
     TaskCancelled,
     OutcomeUnknown,
