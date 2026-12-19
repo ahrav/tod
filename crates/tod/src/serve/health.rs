@@ -12,7 +12,6 @@ use super::args::Region;
 use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
-use crate::stores;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -158,7 +157,7 @@ struct Word {
 
 #[must_use]
 pub fn beside(data: &Path) -> Option<LastWord> {
-    let data = stores::resolve(data).ok()?;
+    let data = fs::canonicalize(data).ok()?;
     if !data.ends_with(Path::new(TOD).join(DATA)) {
         return None;
     }

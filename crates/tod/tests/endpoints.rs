@@ -1797,21 +1797,37 @@ mod ep_11_health_is_the_last_pass {
         let client = support::client(&keys, true);
         let mut up = Up::start(case.root(), "up", &stand_in);
         up.idle();
-        let row = |up: &Up| {
+        let row = |up: &Up, ahead: bool| {
             let answer = up.exchange(&client, &get("/v1/health"));
-            let at = support::document(&answer)["at_ms"].as_u64();
-            (at.expect("the store's time"), passes(&answer))
+            let document = support::document(&answer);
+            let at = document["at_ms"].as_u64().expect("the store's time");
+            let count = passes(&answer);
+            if ahead {
+                let host = document["host_ms"].as_u64().expect("the host's time");
+                assert!(at > host, "pass {count}: store {at}, host {host}");
+                assert_eq!(document["store_ahead_ms"], at - host);
+            }
+            (at, count)
         };
-        let mut rows = vec![row(&up)];
+        let mut rows = vec![row(&up, false)];
         let ahead = StoreClock::at(START + 60_000);
         support::pause(&layout, &ahead);
         support::resume(&layout, &ahead);
         up.pass();
-        rows.push(row(&up));
+        rows.push(row(&up, false));
         up.send("advance 3");
         up.pass();
-        rows.push(row(&up));
+        rows.push(row(&up, false));
         assert_eq!(rows, [(START, 1), (START + 60_000, 2), (START + 60_000, 3)]);
+        let mark = (1_u64 << 48) - 1;
+        let ahead = StoreClock::at(mark);
+        support::pause(&layout, &ahead);
+        support::resume(&layout, &ahead);
+        for count in [4, 5] {
+            up.send("advance 3");
+            up.pass();
+            assert_eq!(row(&up, true), (mark, count));
+        }
         up.kill();
         case.finish();
     }

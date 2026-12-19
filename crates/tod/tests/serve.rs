@@ -6619,6 +6619,11 @@ mod cq_17_a_root_has_one_owning_process {
         let fields =
             |line: &str| ["status", "reason", "pid", "process"].map(|name| field(line, name));
         assert_eq!(fields(again), fields(service), "{again}");
+        let alias = command("status", &data.join("../data"));
+        succeeded(&alias, "the same data directory through ..");
+        let alias = String::from_utf8_lossy(&alias.stdout);
+        let last = alias.lines().last().expect("status output");
+        assert_eq!(fields(last), fields(service), "{alias}");
         let age = field(service, "at_age_ms").expect("an age");
         assert!(age.parse::<u64>().is_ok(), "{service}");
         let host = field(lines[0], "host_ms").expect("the header's host_ms");

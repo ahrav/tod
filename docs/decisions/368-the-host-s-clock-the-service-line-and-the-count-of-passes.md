@@ -45,8 +45,10 @@ time; `at_age_ms` of the `service` line is the one age that counts the host's cl
 (`216-the-limits-of-the-service-and-its-loop.md`: "The store's time is the greatest
 of the host clock's reading, the handle's last reading and the committed clock mark") has two consequences:
 
-- A forward step of X of the host's clock raises each store-time age by X at once, and a condition whose base
-  stands within X of its bound holds at once; the next commit keeps the step.
+- A forward step advances store time only by the part of the step above the previous store time. If host and
+  store were level, a step of X raises each existing store-time age by X. If the store was ahead by D, the
+  increase is `max(0, X - D)`. An age-based condition holds when the resulting age reaches its threshold; the next commit
+  keeps the resulting store time.
 - A store that stands ahead of the host by X holds each store-time age still for X of host time, so no source
   turns stale, no old-work onset arrives, no alerts' period elapses and no lease expires.
 
@@ -71,7 +73,8 @@ reading less the file's `at_ms`, saturating at zero, or `-` where either is abse
 The line is parsed where it is one JSON object with `v` 1 and the four members, `reason` among them as a string or
 null; a member the reader does not know is skipped, as under `v` 1 everywhere.
 
-`beside` judges the root by its resolved name, a test of the name alone, and builds no `Layout`, since
+`beside` resolves the data directory on the filesystem before testing its name, so a path through `..` to the
+same directory gives the same line. The health file itself is opened separately. `beside` builds no `Layout`, since
 `Layout::new` reads the run's user and a read of the user opens a pipe. The reader opens the entry with the flags
 of `setup::SINK_FLAGS`, which holds values for Linux on aarch64, arm, x86, x86_64 and riscv64. On every other
 target the reader opens nothing and prints the line of dashes for each health file that stands, since it opens the
