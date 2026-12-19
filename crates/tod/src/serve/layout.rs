@@ -13,6 +13,8 @@ pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
 pub(crate) const RESTORING: &str = "restoring";
+pub(crate) const STAGING: &str = "setup-";
+const KEPT: [&str; 4] = [DATA, HEALTH, HEALTH_NEW, CLIENT];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -83,11 +85,10 @@ impl Layout {
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {
-        let kept = [DATA, HEALTH, HEALTH_NEW, CLIENT];
         let mut count = 0;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            count += usize::from(!kept.iter().any(|kept| name == *kept));
+            count += usize::from(!KEPT.iter().any(|kept| name == *kept));
         }
         Ok(count)
     }
@@ -95,11 +96,10 @@ impl Layout {
     /// `foreign` lists `self.tod` and returns the first name in byte order outside `DATA`, `HEALTH`, `HEALTH_NEW`,
     /// `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
     pub(crate) fn foreign(&self) -> io::Result<Option<OsString>> {
-        let kept = [DATA, HEALTH, HEALTH_NEW, CLIENT];
         let mut first: Option<OsString> = None;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
-            let own = kept.iter().any(|kept| name == *kept) || staging(&name);
+            let own = KEPT.iter().any(|kept| name == *kept) || staging(&name);
             if !own && first.as_ref().is_none_or(|first| name < *first) {
                 first = Some(name);
             }
@@ -131,7 +131,31 @@ impl Layout {
 /// `staging` holds for `setup-` followed by 32 lowercase hexadecimal digits, the name that a first start gives its
 /// staging directory.
 fn staging(name: &OsStr) -> bool {
-    let hex = name.as_encoded_bytes().strip_prefix(b"setup-");
+    let hex = name.as_encoded_bytes().strip_prefix(STAGING.as_bytes());
     let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
     hex.is_some_and(|hex| hex.len() == 32 && hex.iter().all(digit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::staging;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_staging_name_is_the_prefix_and_32_lowercase_hexadecimal_digits() {
+        let digits = "0123456789abcdef".repeat(2);
+        let rows = [
+            (format!("setup-{digits}"), true),
+            (format!("setup-{}", "f".repeat(32)), true),
+            (format!("setup-{}", &digits[..31]), false),
+            (format!("setup-{digits}0"), false),
+            (format!("setup-{}A", &digits[..31]), false),
+            (format!("setup-{}g", &digits[..31]), false),
+            (format!("setup{digits}"), false),
+            (format!("Setup-{digits}"), false),
+        ];
+        for (name, held) in rows {
+            assert_eq!(staging(OsStr::new(&name)), held, "{name}");
+        }
+    }
 }

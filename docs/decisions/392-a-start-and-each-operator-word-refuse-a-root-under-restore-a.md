@@ -33,9 +33,14 @@ concurrent` and the drills run the set-up on a root of their own making and pass
 **The words.** `leased` of `crates/tod/src/main.rs` calls the same function with the word's root as its first
 statement, ahead of the lease's open of the root, and answers the failed open where the function answers a
 refusal. Each of `tod status`, `tod pause`, `tod resume` and `tod cancel` so prints
-`tod <word>: the stores did not open` at status 1 with nothing on standard output, and opens no store. A word whose
-root is no data directory of a service reads the same name beside that root. The four words are the one place that
-needs the call: `tod load concurrent` and the drills reach the stores through the set-up alone; `tod load burst`,
+`tod <word>: the stores did not open` at status 1 with nothing on standard output, and opens no store. Behind
+`stores::lock` and ahead of `stores::open`, `leased` calls the same function a second time and answers the same
+way, so a word that read no entry ahead of its lease and finds the entry behind it drops the lease and opens no
+store. A word whose lease stands at the laying holds an open of the root, the directory `data` itself, until it
+ends; a put-back's read of the processes that hold a file of the root counts it where that read counts an open of
+the directory itself. A word whose root is no data directory of a service reads the same name beside
+that root. The four words are the one place that needs the call: `tod load concurrent` and the drills reach the
+stores through the set-up alone; `tod load burst`,
 `growth` and `recovery` create their stores in a scratch directory of their own making; and the drill's holder opens
 a directory from its command line only where the drill's marker file stands in it.
 
@@ -83,6 +88,11 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
 - A start beside the entry still takes the service's lock, writes the health file in `var/tod` and gives `var` and
   `var/tod` an owner bit that they lack.
 - The cases of this decision plant each state, so none cuts a running put-back.
+- The entry that a start names beside an absent `data` prints by `Path::display`, as a root prints by
+  `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: a name that holds a line end breaks the one
+  line, and a name that is no UTF-8 prints with each invalid byte sequence replaced.
+- A word reads the entry in the directory above its root, which no step of the word judges, so an entry
+  `restoring` that another user lays there, in a directory that user can write, refuses the four words on that root.
 
 **Narrowed sentences.** This decision narrows these sentences, each quoted with its file:
 
@@ -106,6 +116,6 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
   lines of this decision, and "A start beside leftovers at their bound prints `tod serve: stores: /r/var/tod: 8
   entries beside data, at the bound of 8`, with the count that `Layout::leftovers` answered." holds for leftovers
   with staging names, since a name of another form ends the start ahead of the count.
-- The specification's D10, and the catalog's SV-05, "The name `data` alone decides: only "not found" builds", and
-  SV-05's "A leftover is any entry of `var/tod` other than `data`, `health.json`, the health file's temporary name
-  and, from PR4, the reader's home `client`.", by the same narrowing.
+- The specification's D10, in the body of #209, and the catalog's SV-05, "The name `data` alone decides: only "not
+  found" builds", and SV-05's "A leftover is any entry of `var/tod` other than `data`, `health.json`, the health
+  file's temporary name and, from PR4, the reader's home `client`.", by the same narrowing.

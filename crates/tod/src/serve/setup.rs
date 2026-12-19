@@ -22,7 +22,7 @@ use tod_store_sqlite::{HostClock, SqliteStore};
 use super::Stops;
 use super::health::{Reason, Refusal, refused, refused_at};
 use super::host::{HostFns, XFS};
-use super::layout::{Layout, RESTORING, SINK, SPOOL};
+use super::layout::{Layout, RESTORING, SINK, SPOOL, STAGING};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocked};
 
@@ -214,7 +214,7 @@ fn build(
     let (_, entropy) = ids;
     let staging = layout
         .tod()
-        .join(format!("setup-{:032x}", entropy.next_u128()));
+        .join(format!("{STAGING}{:032x}", entropy.next_u128()));
     let at = |reason| refused(reason, staging.display());
     stores::make_new_private_dir(&staging).map_err(at(Reason::Stores))?;
     let held = "another process holds its lock";

@@ -1095,6 +1095,20 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn entries_that_no_start_makes_beside_a_standing_data_leave_its_open_in_place() {
+        let case = Case::new("setup-foreign-standing");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let tod = case.tod();
+        let (old, copy) = (tod.join("data.old"), tod.join("copy"));
+        fs::create_dir(&old).expect("a directory that no start makes");
+        fs::write(&copy, "a copy\n").expect("a file that no start makes");
+        let before = listing(&tod);
+        assert_eq!(named(&case, fns()), None, "a standing data opens");
+        assert_eq!(listing(&tod), before, "data keeps its inode");
+        case.finish(&[copy], &[old]);
+    }
+
+    #[test]
     fn a_standing_data_opens_in_place_with_its_sink_bytes_and_leftovers_beside_it_are_not_counted()
     {
         use tod_core::ports::destination::Destination;

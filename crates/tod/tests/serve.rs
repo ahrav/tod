@@ -1012,6 +1012,24 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_word_counts_an_entry_of_another_name_beside_an_absent_data() {
+        let case = Case::new("serve-setup-status-foreign");
+        leftovers(&case, 7);
+        let layout = case.layout();
+        std::fs::write(layout.tod().join("copy"), "a copy\n").expect("a file that no start makes");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(layout.data());
+        let ran = support::ran(command, "status");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let tod = layout.tod().display();
+        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+        let line = format!("tod status: the stores did not open: {named}\n");
+        assert_eq!(stderr(&ran), line, "seven staging directories and one file");
+        case.finish();
+    }
+
+    #[test]
     fn a_start_over_a_root_under_restore_ends_unhealthy_and_names_the_entry() {
         let case = Case::new("serve-setup-restoring");
         assert_eq!(start(&case), 0);
@@ -1848,7 +1866,7 @@ mod sv_19_the_step_reads_the_pause_first {
         case.finish();
     }
 
-    fn misshapen() -> Record {
+    pub(super) fn misshapen() -> Record {
         let mut row = Scope::store(Timestamp::from_millis(START));
         row.budget = Budget::capped_at(Cost::from_billionths(1));
         Record::Scope(row)
@@ -1856,7 +1874,19 @@ mod sv_19_the_step_reads_the_pause_first {
 
     #[test]
     fn a_read_that_passes_starts_the_count_again() {
-        let case = Case::new("serve-pause-unread-count");
+        let canonical = Record::Scope(Scope::store(Timestamp::from_millis(START)));
+        starts_again("serve-pause-unread-count", canonical, "idle");
+    }
+
+    #[test]
+    fn a_step_under_a_pause_starts_the_count_again() {
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.paused_at = Some(Timestamp::from_millis(START));
+        starts_again("serve-pause-unread-paused", Record::Scope(row), "paused");
+    }
+
+    fn starts_again(name: &str, repaired: Record, between: &'static str) {
+        let case = Case::new(name);
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
         let records = support::open_records(&case.layout(), &clock);
@@ -1873,7 +1903,7 @@ mod sv_19_the_step_reads_the_pause_first {
                 let key = Key::Scope(tod_core::records::ScopeId::STORE);
                 let row = records.get(&key).expect("a read").expect("the row");
                 let put = match waits {
-                    4 => Record::Scope(Scope::store(Timestamp::from_millis(START))),
+                    4 => repaired.clone(),
                     _ => misshapen(),
                 };
                 let write = Transaction::new().put(put, Expect::Version(row.version()));
@@ -1896,10 +1926,11 @@ mod sv_19_the_step_reads_the_pause_first {
             .map(|stepped| match stepped {
                 Stepped::Unread => "unread",
                 Stepped::Passed(pass) if pass.did == PassKind::Idle => "idle",
+                Stepped::Paused(take) if take.stored == 0 => "paused",
                 Stepped::Passed(_) | Stepped::Paused(_) => "other",
             })
             .collect();
-        let expected = [&["unread"; 4][..], &["idle"], &["unread"; 8]].concat();
+        let expected = [&["unread"; 4][..], &[between], &["unread"; 8]].concat();
         assert_eq!(kinds, expected, "{steps:?}");
         let waits = log
             .seen()
@@ -2877,14 +2908,12 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
 
     #[test]
     fn the_eighth_failed_read_ends_the_loop_with_one_line() {
-        use tod_core::ports::record_store::{Expect, Record};
-        use tod_core::records::{Budget, Cost, Scope, Timestamp};
+        use super::sv_19_the_step_reads_the_pause_first::misshapen;
+        use tod_core::ports::record_store::Expect;
         let case = Case::new("serve-unread-named");
         assert_eq!(start(&case), 0);
         let records = support::open_records(&case.layout(), &StoreClock::at(START));
-        let mut row = Scope::store(Timestamp::from_millis(START));
-        row.budget = Budget::capped_at(Cost::from_billionths(1));
-        let plant = Transaction::new().put(Record::Scope(row), Expect::Absent);
+        let plant = Transaction::new().put(misshapen(), Expect::Absent);
         records.commit(plant).expect("the planted row");
         drop(records);
         let output = support::spawn("child", "unread", case.root(), &LINE);

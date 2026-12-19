@@ -99,6 +99,9 @@ fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
         Unlocked::Held => Exit::Held,
         Unlocked::Failed(_) => Exit::Failed,
     })?;
+    if tod::serve::setup::restoring(root).is_some() {
+        return Err(Exit::Failed);
+    }
     let stores = stores::open(root).map_err(|_| Exit::Failed)?;
     Ok((stores, lease))
 }

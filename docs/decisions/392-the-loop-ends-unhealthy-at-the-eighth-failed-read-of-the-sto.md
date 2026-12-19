@@ -59,6 +59,9 @@ store that fails, the loop holds no other clock, and a case could not move one w
   `6d1a2806`, tests alone).
 - A start does not judge the shape of the store's own scope row, so a root whose row stays out of shape starts,
   reads its settled state for seven idle periods and ends again; the unit's count of restarts tells it.
+- `Stepper::step` reads the store's own scope row only while the worker seeks: behind a pass whose `did` is
+  `PassKind::Claimed`, `PassKind::Started` or `PassKind::Relayed`, each step passes without that read until a pass
+  reads `PassKind::Idle` or `PassKind::Ended`, and the count stays at nothing for each of those steps.
 
 **Narrowed and ended sentences.** This decision narrows or ends these sentences, each quoted with its file:
 
