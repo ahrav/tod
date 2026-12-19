@@ -115,13 +115,17 @@ gives it up at its end, and `create` takes one behind its making of the file. Th
 `admit`, takes that connection's own, step or no step, while the attempt's stands, and keeps it to the
 connection's close; a refused open gives its shares up behind the close of its connections. A share is taken
 ahead of the connection's open, since a last handle's close between a connection's first read and a later take
-would drop that connection's lock. The step finds the entry by the file's device and inode, opens the index into
-it where it holds no descriptor of the file at the index's name, and reads the 100 bytes through that descriptor
-with a positioned read; where it finds no entry, or the index's name is gone, it refuses. The last share's drop
-removes the entry and closes its descriptor under the list's lock, since a close outside that lock can fall
-behind a new call's open of a second descriptor. A call that can take no share goes on, and a step behind it
-refuses. The index's name is the file's path with `-shm` appended to its bytes, by the crate's function that
-names the log. The cost is one open descriptor in the process from a step's read of the index to the close of the
+would drop that connection's lock. The step finds the entry by the key of the kept connection's own share, the
+file's device and inode, opens the index into it where it holds no descriptor of the file at the index's name,
+and reads the 100 bytes through that descriptor with a positioned read; where the kept connection holds no share,
+the entry holds a descriptor whose metadata cannot be read, or the index's name is gone, it refuses. The last
+share's drop removes the entry and closes its descriptor under the list's lock, since a close outside that lock
+can fall behind a new call's open of a second descriptor. A call that can take no share goes on, and a step
+behind it refuses. The index's name is the file's path with `-shm` appended to its bytes, by the crate's function
+that names the log. A descriptor that the entry holds of a file no longer at the index's name is closed when the
+step opens the index anew; under the crate's contract that its handles alone make or replace entries in the
+spool's directory, such a file is an index that the engine unlinked at its last connection's close. The cost is
+one open descriptor in the process from a step's read of the index to the close of the
 last handle on the spool.
 
 Weighed and not taken, one line each:
@@ -273,7 +277,10 @@ entry.
 2. **Bytes 8 to 23 of a frame header.** The engine's checksum covers a frame header's first 8 bytes and its page,
    and no frame's salts or stored checksum. A frame of an earlier generation of the log that holds the same page
    number, the same commit mark and the same page as the admitted frame at its place passes the comparison with
-   other bytes there. No run showed such a log.
+   other bytes there. The step then syncs that frame as it stands, and where power is lost behind the truncating
+   checkpoint and ahead of the emptied log's sync, the log comes back and a later recovery stops at that frame,
+   so the next checkpoint copies only the frames ahead of it, over pages that the first checkpoint already
+   brought further. No run showed such a log.
 3. **A read ahead of the step.** The open's checks read the file through the index ahead of the step. Where the
    pages left ahead of those reads, a check can answer its own error first, with nothing copied.
 4. **What is read and not measured**, as the section of that name below states.
@@ -288,7 +295,9 @@ entry.
    descriptor releases that connection's locks on the index. So does a later handle's close beside a handle whose
    admission could take no entry. No case reads such a connection's locks.
 9. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives
-   the step no index file, and a step beside a log that holds bytes refuses. No store opens under such a layer.
+   the step no index of the kept connection: the step reads the file at the index's name, and refuses where none
+   stands. A stale index file at that name whose header admits no frame would pass the step with the log unread.
+   No store opens under such a layer.
 10. **An index header under a writer's update that does not end.** The step's `BEGIN IMMEDIATE` answers the
     engine's protocol error, code 15, at "empty the spool's log", behind about 10 seconds of the engine's own
     retries; the second write's reading answered busy at once. A writer leaves the copies different only between
