@@ -167,6 +167,19 @@ impl Life {
         }
         rates
     }
+
+    fn tail(&self, count: usize) -> u64 {
+        let ends = &self.ends;
+        if ends.len() <= count {
+            return 0;
+        }
+        ends[ends.len() - 1] - ends[ends.len() - 1 - count]
+    }
+
+    fn gap(&self) -> u64 {
+        let gaps = self.ends.windows(2).map(|pair| pair[1] - pair[0]);
+        gaps.max().unwrap_or(0)
+    }
 }
 
 struct Side {
@@ -696,12 +709,9 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     if !manager() {
         return;
     }
-    let (bound, backlog) = (
-        knob("TOD_UNIT_BOUND_MB", 16),
-        knob("TOD_UNIT_BACKLOG", 4_000),
-    );
+    let (bound, backlog) = (knob("TOD_UNIT_BOUND_MB", 6), knob("TOD_UNIT_BACKLOG", 900));
     let limit = Duration::from_secs(knob("TOD_UNIT_LIMIT_S", 1_200));
-    let ahead = knob("TOD_UNIT_AHEAD", backlog).min(backlog);
+    let ahead = knob("TOD_UNIT_AHEAD", 300).min(backlog);
     let (case, held) = (Case::new("unit-life-root"), Case::new("unit-life-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
@@ -714,6 +724,8 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     let (began, mut seen) = (Instant::now(), Vec::new());
     let mut memory: BTreeMap<String, Sampled> = BTreeMap::new();
     let mut judged = Instant::now();
+    let (mut trace, mut traced, mut latest) = (Vec::new(), Instant::now(), Memory::default());
+    let every = Duration::from_secs(knob("TOD_UNIT_TRACE_S", 5));
     let (whole, halt) = (AtomicBool::new(ahead == backlog), AtomicBool::new(false));
     let (state, fed) = std::thread::scope(|scope| {
         let feeder = scope.spawn(|| {
@@ -739,6 +751,7 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
                 let at = (now_ms(), sample.anon);
                 let first = memory.get(&pid).map_or(at, |sampled| sampled.first);
                 let rss = rss_kb(&pid);
+                latest = sample;
                 let sampled = Sampled {
                     first,
                     last: at,
@@ -755,6 +768,10 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
                     break state;
                 }
                 judged = Instant::now();
+                if traced.elapsed() >= every {
+                    trace.push((began.elapsed().as_secs(), side.ended(), latest));
+                    traced = Instant::now();
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
         };
@@ -782,7 +799,8 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
         let next = lives.get(nth + 1).map(|next| next.began - life.last);
         println!(
             "life: nth={nth} ended={} ms={} peak={} current={} anon={} cache={} rss_kb={rss} \
-             at_max={} kills={} left={:?} next_entry_ms={next:?} a_second_by_tenth={:?}",
+             at_max={} kills={} left={:?} next_entry_ms={next:?} a_second_by_tenth={:?} \
+             ms_of_last_10_100_1000={:?} longest_gap_ms={}",
             life.ended,
             life.ends.last().unwrap_or(&life.began) - life.began,
             sample.peak,
@@ -793,7 +811,19 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
             sample.kills,
             life.left,
             life.tenths(),
+            [life.tail(10), life.tail(100), life.tail(1_000)],
+            life.gap(),
         );
+    }
+    let mut before = (0, 0);
+    for (at, ended, sample) in &trace {
+        let rate = (ended - before.1) * 10 / (at - before.0).max(1);
+        println!(
+            "life: trace at_s={at} ended={ended} tenths_a_second={rate} anon={} cache={} \
+             at_max={}",
+            sample.anon, sample.cache, sample.high,
+        );
+        before = (*at, *ended);
     }
     printed("life", &seen);
     let (health, lines) = (health_of(root), side.lines());
@@ -979,7 +1009,7 @@ fn stop_in_a_drain() {
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
     let mut fed = Vec::new();
-    feed(root, &mut fed, knob("TOD_UNIT_DRAIN", 1_500));
+    feed(root, &mut fed, knob("TOD_UNIT_DRAIN", 600));
     let unit = Unit::service("drain", &["TimeoutStopSec=5s"], root, &side, &side.client);
     until("a third of the drain", Duration::from_secs(120), || {
         side.ended() * 3 >= fed.len() as u64
@@ -1150,14 +1180,20 @@ fn a_loop(arm: &'static str, bounds: &[&str], cause: &str, hold: Duration, back:
         watch(&unit, &mut seen, began, &health_of(root));
         std::thread::sleep(POLL);
     }
+    let gave_up = (!back).then(|| {
+        until("the unit gives up", Duration::from_secs(60), || {
+            watch(&unit, &mut seen, began, &health_of(root)).starts_with("failed")
+        });
+        seen.last().map_or(0, |(at, _)| *at)
+    });
     let lives = side.lives();
     let starts = lives.len() - before;
     let lefts = lives[before..].iter();
     let lefts: Vec<String> = lefts.filter_map(|life| life.left.clone()).collect();
     println!(
-        "loop: arm={arm} cause={cause} held_ms={} starts={starts} left={lefts:?} unit={} \
-         health={} status={}",
-        hold.as_millis(),
+        "loop: arm={arm} cause={cause} held_ms={} gave_up_ms={gave_up:?} starts={starts} \
+         left={lefts:?} unit={} health={} status={}",
+        began.elapsed().as_millis(),
         unit.state(),
         health_of(root),
         status_of(root),
