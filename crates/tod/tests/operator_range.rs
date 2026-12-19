@@ -2146,6 +2146,7 @@ struct Sent {
     held: Vec<u64>,
     slowest: u64,
     high: u64,
+    took: Vec<u64>,
 }
 
 struct Posts {
@@ -2155,6 +2156,22 @@ struct Posts {
     ended: std::sync::atomic::AtomicU64,
     halt: AtomicBool,
     bound: u64,
+    each: u64,
+}
+
+impl Posts {
+    fn new(bound: u64, each: u64) -> Self {
+        let zero = || std::sync::atomic::AtomicU64::new(0);
+        Self {
+            next: zero(),
+            taken: zero(),
+            first_refusal: zero(),
+            ended: zero(),
+            halt: AtomicBool::new(false),
+            bound,
+            each,
+        }
+    }
 }
 
 fn range_sender(side: &Side, posts: &Posts) -> Sent {
@@ -2164,13 +2181,17 @@ fn range_sender(side: &Side, posts: &Posts) -> Sent {
         if nth >= posts.bound {
             break;
         }
-        let request = post("/v1/intake", &event(&range_id(nth)));
+        let id = format!("range-{}", nth - nth % posts.each);
+        let request = post("/v1/intake", &event(&id));
         loop {
             let from = now_ms();
             let answered = side.call(&request);
             if matches!(answered, Ok((202, _))) {
                 sent.taken += 1;
                 sent.high = sent.high.max(nth);
+                if posts.each == 1 {
+                    sent.took.push(nth);
+                }
                 posts.taken.fetch_add(1, Ordering::SeqCst);
                 sent.slowest = sent.slowest.max(now_ms() - from);
                 break;
@@ -2395,7 +2416,7 @@ fn spool_told(root: &Path, label: &str) -> (u64, u64, bool) {
         last % RANGE,
         acked == last
     );
-    (left, last, acked == last)
+    (left, last - acked, acked == last)
 }
 
 fn kept_copy(root: &Path, keep: &Path, held: &[String]) {
@@ -2428,15 +2449,7 @@ fn the_range_ends_through_the_listener_and_no_read_ahead_of_it_names_the_end() {
         .unwrap_or_else(|| side_case.root().to_path_buf());
     build(root, &side);
     let process = start(root, &side);
-    let zero = || std::sync::atomic::AtomicU64::new(0);
-    let posts = Posts {
-        next: zero(),
-        taken: zero(),
-        first_refusal: zero(),
-        ended: zero(),
-        halt: AtomicBool::new(false),
-        bound,
-    };
+    let posts = Posts::new(bound, NEW_EACH);
     let began = now_ms();
     let (sent, docs, said, mut held) = std::thread::scope(|scope| {
         let running: Vec<_> = (0..senders)
@@ -2598,6 +2611,21 @@ fn binary_at(data: &Path, label: &str) {
     );
 }
 
+fn replaced(root: &Path, label: &str) {
+    let (place, next) = (data(root).join("spool"), data(root).join("spool-next"));
+    let old = tod_intake_spool::IntakeSpool::open(&place).expect("the old spool opens");
+    let now = tod_core::records::Timestamp::from_millis(now_ms());
+    let made = old.replacement(&next, now);
+    println!(
+        "{label}: replacement at now_ms={} answered {:?}",
+        now.as_millis(),
+        made.as_ref().map(|_| "a handle")
+    );
+    drop((made.expect("the replacement is made"), old));
+    fs::rename(&place, root.join("spool-old")).expect("the old spool is kept aside");
+    fs::rename(&next, &place).expect("the replacement takes the spool's place");
+}
+
 fn road_reads(side: &Side, label: &str) {
     let document = health_through(side);
     println!(
@@ -2682,18 +2710,7 @@ fn a_replacement_spool_under_the_same_root_takes_the_held_arrivals_and_drops_an_
     println!("road B: the stopped root's rows {}", before.line());
     binary_at(&data(root), "road B: the binary on the stopped root");
     let (left, _, drained) = spool_told(root, "road B: ahead of the replacement");
-    let (place, next) = (data(root).join("spool"), data(root).join("spool-next"));
-    let old = tod_intake_spool::IntakeSpool::open(&place).expect("the old spool opens");
-    let now = tod_core::records::Timestamp::from_millis(now_ms());
-    let made = old.replacement(&next, now);
-    println!(
-        "road B: replacement at now_ms={} answered {:?}",
-        now.as_millis(),
-        made.as_ref().map(|_| "a handle")
-    );
-    drop((made.expect("the replacement is made"), old));
-    fs::rename(&place, root.join("spool-old")).expect("the old spool is kept aside");
-    fs::rename(&next, &place).expect("the replacement takes the spool's place");
+    replaced(root, "road B");
     spool_told(root, "road B: behind the replacement");
     binary_at(
         &data(root),
@@ -2748,6 +2765,110 @@ fn a_replacement_spool_under_the_same_root_takes_the_held_arrivals_and_drops_an_
     );
     case.finish();
     side_case.finish();
+}
+
+#[test]
+fn a_start_at_the_ranges_end_reads_well_until_the_first_post_is_refused() {
+    if std::env::var_os("TOD_RANGE_ROOT").is_none() {
+        return;
+    }
+    let (case, side_case) = (Case::new("again-root"), Case::new("again-side"));
+    let (root, side) = (case.root(), Side::new(side_case.root(), case.root()));
+    let stood = stood_root(root, &side, "again");
+    binary_at(&data(root), "again: the binary on the stopped root");
+    let from = now_ms();
+    let process = start(root, &side);
+    println!(
+        "again: the start printed its line in {} ms; the health file reads {}",
+        now_ms() - from,
+        health_of(root)
+    );
+    road_reads(&side, "again: behind the start, ahead of any post");
+    let held = posted(&side, &stood.held);
+    let old = posted(&side, &stood.old);
+    println!(
+        "again: the {} held ids read {held:?}; {} old ids read {old:?}",
+        stood.held.len(),
+        stood.old.len()
+    );
+    std::thread::sleep(Duration::from_secs(6));
+    road_reads(&side, "again: behind the refused posts");
+    println!("again: the health file reads {}", health_of(root));
+    ended_by_term(process);
+    binary_at(
+        &data(root),
+        "again: the binary on the stopped root behind the posts",
+    );
+    let (left, _, drained) = spool_told(root, "again");
+    assert_eq!((left, drained), (0, true), "the spool stands at its end");
+    assert_eq!(held.get("503"), Some(&(stood.held.len() as u64)), "held");
+    assert_eq!(old.get("503"), Some(&(stood.old.len() as u64)), "old");
+    case.finish();
+    side_case.finish();
+}
+
+fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
+    let (case, side_case) = (Case::new("early-root"), Case::new("early-side"));
+    let (root, side) = (case.root(), Side::new(side_case.root(), case.root()));
+    build(root, &side);
+    let process = start(root, &side);
+    let posts = Posts::new(u64::MAX, 1);
+    let sent: Vec<Sent> = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..senders)
+            .map(|_| scope.spawn(|| range_sender(&side, &posts)))
+            .collect();
+        std::thread::sleep(Duration::from_millis(feed_ms));
+        ended_by_term(process);
+        posts.halt.store(true, Ordering::SeqCst);
+        let ended = running
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender ends"));
+        ended.collect()
+    });
+    let id = |nth: &u64| format!("range-{nth}");
+    let took: Vec<String> = sent.iter().flat_map(|sent| &sent.took).map(id).collect();
+    let held: Vec<String> = sent.iter().flat_map(|sent| &sent.held).map(id).collect();
+    let (_, unread, _) = spool_told(root, "early: at the stop");
+    binary_at(&data(root), "early: the binary on the stopped root");
+    replaced(root, "early");
+    let process = start(root, &side);
+    let codes = posted(&side, &held);
+    let rested = rests(&side, Duration::from_secs(120));
+    ended_by_term(process);
+    let ids: Vec<String> = took.iter().chain(&held).cloned().collect();
+    let rows = rows(root, &ids);
+    println!(
+        "early: round={round} taken={} held_and_sent_again={} {codes:?} \
+         unread_in_the_old_spool={unread} rows {}",
+        took.len(),
+        held.len(),
+        rows.line()
+    );
+    assert!(rested, "the root rests behind the replacement");
+    case.finish();
+    side_case.finish();
+    (unread, rows.faults[4] as u64)
+}
+
+#[test]
+fn a_replacement_made_inside_a_feed_leaves_what_the_old_spool_held_unread() {
+    let rounds = knob("TOD_EARLY_ROUNDS", 1);
+    let senders = knob("TOD_EARLY_SENDERS", 8);
+    let feed_ms = knob("TOD_EARLY_FEED_MS", 1_500);
+    let (mut with_unread, mut lost) = (0_u64, 0_u64);
+    for round in 0..rounds {
+        let (unread, missing) = early_round(round, senders, feed_ms);
+        assert!(
+            missing <= unread,
+            "an arrival with a 202 and no event is one that the old spool held unread"
+        );
+        with_unread += u64::from(unread > 0);
+        lost += missing;
+    }
+    println!(
+        "early: rounds={rounds} rounds_with_an_unread_delivery={with_unread} \
+         arrivals_with_a_202_and_no_event={lost}"
+    );
 }
 
 fn rest_reads(side: &Side, kept: &Path, began: u64, shown: &mut String) {
@@ -2840,8 +2961,9 @@ fn a_rest_at_the_restart_bound_ends_by_time_and_a_worker_that_lives_ends_the_tas
     let kept = keep.unwrap_or_else(|| side_case.root().to_path_buf());
     build(root, &side);
     let began = now_ms();
+    let deaths = u32::try_from(knob("TOD_REST_DEATHS", 8)).expect("a count of deaths");
     side.put(DIES, "");
-    for grant in 1..=tod_core::verbs::RESTART_BOUND {
+    for grant in 1..=deaths {
         let mut process = start(root, &side);
         if grant == 1 {
             let codes = posted(&side, &["rest-one".to_owned()]);
@@ -2857,11 +2979,11 @@ fn a_rest_at_the_restart_bound_ends_by_time_and_a_worker_that_lives_ends_the_tas
     fs::remove_file(side.dir.join(DIES)).expect("the mark goes");
     let dead = side.lives();
     let eighth = dead.last().and_then(|life| life.claims.last().copied());
-    let eighth = eighth.expect("the eighth grant's note");
+    let eighth = eighth.expect("the last dying grant's note");
     let expiry = eighth + tod_core::verbs::LEASE_TERM_MS;
-    let rest = tod_core::verbs::rest_ms(tod_core::verbs::RESTART_BOUND);
+    let rest = tod_core::verbs::rest_ms(deaths);
     println!(
-        "rest: the eighth grant at_ms={} its lease ends at_ms={} the rest of {rest} ms ends \
+        "rest: grant {deaths} at_ms={} its lease ends at_ms={} the rest of {rest} ms ends \
          at_ms={}; the binary on the stopped root: {}",
         eighth - began,
         expiry - began,
@@ -2899,7 +3021,7 @@ fn a_rest_at_the_restart_bound_ends_by_time_and_a_worker_that_lives_ends_the_tas
     );
     assert!(
         ninth > expiry + rest && ninth < expiry + rest + 15_000,
-        "the ninth grant comes behind the rest: {} ms",
+        "the next grant comes behind the rest: {} ms",
         ninth as i64 - (expiry + rest) as i64
     );
     assert!(rows.whole(2), "the root's rows: {}", rows.line());
