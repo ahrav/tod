@@ -2,7 +2,7 @@ use super::{Each, Waited};
 use crate::consumer::{Entry, ReadEnd, Why};
 use crate::wire::{
     Binding, Hit, Key, OWN, Provenance, Read, ReadOutcome, Reply, Request, RequestId, Revision,
-    Tick,
+    Source, Tick,
 };
 use crate::world::{Event, Link};
 
@@ -23,7 +23,8 @@ impl Each {
     ) -> Option<Vec<ReadEnd>> {
         let mut ends = Vec::with_capacity(hits.len());
         for group in hits.chunks(IN_FLIGHT) {
-            ends.extend(self.read_group(link, group, wait)?);
+            let lost = Self::lost(hits, &ends);
+            ends.extend(self.read_group(link, group, &lost, wait)?);
             if ends.contains(&ReadEnd::Ended) {
                 break;
             }
@@ -35,6 +36,7 @@ impl Each {
         &mut self,
         link: &mut dyn Link,
         hits: &[Hit],
+        lost: &[Source],
         wait: Tick,
     ) -> Option<Vec<ReadEnd>> {
         let Some(binding) = self.held.clone() else {
@@ -44,6 +46,10 @@ impl Each {
         let mut ends: Vec<Option<ReadEnd>> = vec![None; hits.len()];
         let mut out = Vec::new();
         for (at, hit) in hits.iter().enumerate() {
+            if lost.contains(&hit.source) {
+                ends[at] = Some(ReadEnd::Denied);
+                continue;
+            }
             match self.ask(link, &binding, hit, deadline) {
                 Ok(id) => out.push(Asked {
                     at,
@@ -171,6 +177,10 @@ impl Each {
     fn read_each(&mut self, link: &mut dyn Link, hits: &[Hit], wait: Tick) -> Option<Vec<ReadEnd>> {
         let mut ends = Vec::with_capacity(hits.len());
         for hit in hits {
+            if Self::lost(hits, &ends).contains(&hit.source) {
+                ends.push(ReadEnd::Denied);
+                continue;
+            }
             ends.push(self.read_one(link, hit, wait)?);
             if ends.last() == Some(&ReadEnd::Ended) {
                 break;
@@ -209,5 +219,12 @@ impl Each {
             Waited::Cancelled => return None,
             Waited::NoReply => ReadEnd::NoReply,
         })
+    }
+}
+
+impl Each {
+    fn lost(hits: &[Hit], ends: &[ReadEnd]) -> Vec<Source> {
+        let denied = |(hit, end): (&Hit, &ReadEnd)| (*end == ReadEnd::Denied).then_some(hit.source);
+        hits.iter().zip(ends).filter_map(denied).collect()
     }
 }

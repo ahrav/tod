@@ -174,9 +174,9 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
             .map(|entry| entry.1)
     };
     assert_eq!(of("lines in functions with no rule in the table"), Some(0));
-    assert_eq!(of("the form with Reads two at a time"), Some(503));
-    assert_eq!(of("the form with one Read at a time"), Some(450));
-    assert_eq!(of("all lines of the six files"), Some(680));
+    assert_eq!(of("the form with Reads two at a time"), Some(531));
+    assert_eq!(of("the form with one Read at a time"), Some(476));
+    assert_eq!(of("all lines of the six files"), Some(715));
 }
 
 fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {

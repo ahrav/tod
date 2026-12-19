@@ -12,7 +12,7 @@ const FILES: [(&str, &str); 6] = [
     ("each/lacks.rs", include_str!("../each/lacks.rs")),
 ];
 
-const RULES: [(&str, &str, &[&str], &str); 24] = [
+const RULES: [(&str, &str, &[&str], &str); 25] = [
     (
         "Bind",
         "the consumer supplies the workspace, the principal, the sources, the operations, a session and its version, and takes a binding, a refusal or no reply",
@@ -107,6 +107,12 @@ const RULES: [(&str, &str, &[&str], &str); 24] = [
         "Read",
         "content under another revision is rejected; changed, missing, denied, unavailable and ended are told apart",
         &["outcome"],
+        "both",
+    ),
+    (
+        "Read",
+        "a Read that answers denied drops the items of its source, and no further Read names that source",
+        &["lost"],
         "both",
     ),
     (

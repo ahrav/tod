@@ -37,9 +37,9 @@ impl Each {
                 return Verdict::Cancelled;
             };
             if lacks.iter().any(|lack| lack.why == Lacking::Ended) {
-                return self.stop(lacks);
+                return self.conclude(need, evidence, lacks);
             }
-            if !lacks.is_empty() && tries > 0 && !Self::settled(need, &lacks) {
+            if !lacks.is_empty() && tries > 0 && !Self::settled(&lacks) {
                 continue;
             }
             return self.conclude(need, evidence, lacks);
@@ -51,10 +51,8 @@ impl Each {
         Verdict::Stop(lacks)
     }
 
-    fn settled(need: &Need, lacks: &[Lack]) -> bool {
-        let denied =
-            |lack: &Lack| lack.why == Lacking::Denied && need.needed.contains(&lack.source);
-        lacks.iter().any(denied)
+    fn settled(lacks: &[Lack]) -> bool {
+        lacks.iter().any(|lack| lack.why == Lacking::Denied)
     }
 
     fn conclude(&mut self, need: &Need, evidence: Evidence, lacks: Vec<Lack>) -> Verdict {
@@ -131,7 +129,18 @@ impl Each {
                 }),
                 ReadEnd::Missing => {}
                 ReadEnd::Ended => {
-                    return Some((Evidence::default(), Self::every(need, Lacking::Ended)));
+                    lacks.extend(Self::every(need, Lacking::Ended));
+                    break;
+                }
+                ReadEnd::Denied => {
+                    let lack = Lack {
+                        source,
+                        key: None,
+                        why: Lacking::Denied,
+                    };
+                    if !lacks.contains(&lack) {
+                        lacks.push(lack);
+                    }
                 }
                 end => lacks.push(Lack {
                     source,
@@ -140,6 +149,15 @@ impl Each {
                 }),
             }
         }
+        let lost = |source| {
+            let denied = Lack {
+                source,
+                key: None,
+                why: Lacking::Denied,
+            };
+            lacks.contains(&denied)
+        };
+        items.retain(|item: &Item| !lost(item.source));
         let count = items.len();
         let more = found.cut;
         Some((Evidence { items, count, more }, lacks))
