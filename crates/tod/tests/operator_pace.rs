@@ -4001,6 +4001,28 @@ fn cell_told(label: &str, span: (u64, u64), reads: &Reads, side: &Side) -> bool 
     );
     behind
 }
+fn paused_inside(side: &Side, label: &str, began: u64, (at_ms, for_ms): (u64, u64)) {
+    if for_ms == 0 {
+        return;
+    }
+    let said = |word: &str| {
+        let from = now_ms();
+        let said = word_through(side, word, None);
+        println!(
+            "{label}: {word} through the endpoint {} ms into the feed: took {} ms, read {:?}",
+            from - began,
+            now_ms() - from,
+            said.map(|said| (said.exit, said.out))
+        );
+    };
+    std::thread::sleep(Duration::from_millis(
+        (began + at_ms).saturating_sub(now_ms()),
+    ));
+    said("pause");
+    std::thread::sleep(Duration::from_millis(for_ms));
+    said("resume");
+}
+
 #[test]
 fn a_feed_by_the_clock_reads_level_or_behind_and_the_service_comes_level_once_it_stops() {
     let a_second = knob("TOD_PACE_RATE", 40).max(1);
@@ -4009,6 +4031,10 @@ fn a_feed_by_the_clock_reads_level_or_behind_and_the_service_comes_level_once_it
     let drain = Duration::from_secs(knob("TOD_PACE_DRAIN_S", 120));
     let status_ms = knob("TOD_PACE_STATUS_MS", 2_000);
     let limit = Duration::from_secs(knob("TOD_PACE_STATUS_LIMIT_S", 5));
+    let pause = (
+        knob("TOD_PACE_PAUSE_AT_MS", 0),
+        knob("TOD_PACE_PAUSE_MS", 0),
+    );
     let label = format!("cell rate={a_second} new_one_in={each} seconds={seconds}");
     let (case, side_case) = (Case::new("pace-root"), Case::new("pace-side"));
     let (root, side) = (case.root(), Side::new(side_case.root(), case.root()));
@@ -4023,8 +4049,10 @@ fn a_feed_by_the_clock_reads_level_or_behind_and_the_service_comes_level_once_it
     let began = now_ms();
     let (fed, fed_end, level, reads) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| watch(&side, &keep, status_ms, limit, &watched));
+        let pauser = scope.spawn(|| paused_inside(&side, &label, began, pause));
         let fed = paced(&side, a_second, each, seconds, &halt);
         let fed_end = now_ms();
+        pauser.join().expect("the pause and its resume end");
         let level = level_within(&side, drain);
         watched.store(true, Ordering::SeqCst);
         let reads = watcher.join().expect("the watcher ends");
@@ -4834,5 +4862,203 @@ fn a_status_names_each_task_at_the_restart_bound_among_the_claimable_tasks() {
         named, wanted,
         "the restart alerts name the tasks at the bound"
     );
+    scratch.finish();
+}
+
+struct SlowPeer {
+    run: Duration,
+}
+
+impl tod_core::ports::runner::ScriptedPeer for SlowPeer {
+    fn next(
+        &mut self,
+        reply: Option<&tod_core::run::RunReply>,
+    ) -> tod_core::ports::runner::PeerMove {
+        use tod_core::ports::runner::PeerMove;
+        use tod_core::run::{RunReply, RunRequest};
+        use tod_core::verbs::{Step, StepEnd};
+        match reply {
+            None => PeerMove::Ask(RunRequest::WakeContext),
+            Some(RunReply::WakeContext(context)) => {
+                std::thread::sleep(self.run);
+                let handled = context.pending_events.clone();
+                let step = Step::new(handled, Vec::new(), Vec::new(), StepEnd::Finish);
+                PeerMove::Ask(RunRequest::CommitStep(step))
+            }
+            Some(_) => PeerMove::Exit,
+        }
+    }
+}
+
+fn slow_feed(
+    producer: &tod_intake_spool::IntakeSpool,
+    (a_second, each, seconds): (u64, u64, u64),
+    made: &std::sync::atomic::AtomicU64,
+) -> HashSet<String> {
+    let (began, source) = (now_ms(), support::source());
+    let send = |sender: u64| {
+        let mut keys = HashSet::new();
+        for nth in (sender..a_second * seconds).step_by(APPENDERS as usize) {
+            let due = began + nth * 1_000 / a_second;
+            std::thread::sleep(Duration::from_millis(due.saturating_sub(now_ms())));
+            let id = format!("slow-{}", nth - nth % each);
+            let appended = producer.append(&source, &support::arrival(&id));
+            appended.expect("the append returns");
+            made.fetch_add(1, Ordering::SeqCst);
+            keys.insert(id);
+        }
+        keys
+    };
+    std::thread::scope(|scope| {
+        let senders: Vec<_> = (0..APPENDERS)
+            .map(|sender| scope.spawn(move || send(sender)))
+            .collect();
+        let keys = senders
+            .into_iter()
+            .flat_map(|sender| sender.join().expect("an appender ends"));
+        keys.collect()
+    })
+}
+
+#[test]
+fn a_peer_that_takes_its_time_bounds_each_take_in_ahead_of_a_claim_and_every_delivery_is_bound() {
+    let run_ms = knob("TOD_SLOW_PEER_MS", 500);
+    let a_second = knob("TOD_SLOW_RATE", 200).max(1);
+    let each = knob("TOD_SLOW_EACH", 50).max(1);
+    let seconds = knob("TOD_SLOW_SECONDS", 3);
+    let limit = Duration::from_secs(knob("TOD_SLOW_DRAIN_S", 120));
+    let form = std::env::var("TOD_FORM_TAKEIN").unwrap_or_default();
+    let held = if matches!(form.as_str(), "one" | "claim") {
+        30
+    } else {
+        64
+    };
+    let label =
+        format!("slow peer run_ms={run_ms} rate={a_second} new_one_in={each} seconds={seconds}");
+    let scratch = Case::new("slow-peer-root");
+    let (kept, _) = kept_roots(&[0], scratch.root()).remove(0);
+    let opened = tod::load::set_up(&kept, &tod::load::host_clock());
+    let opened = opened.unwrap_or_else(|word| panic!("the stores open: {word:?}"));
+    let spool = data(&kept).join(tod::serve::layout::SPOOL);
+    let producer = tod_intake_spool::IntakeSpool::open(&spool).expect("a producer's handle");
+    let runner = tod_core::ports::runner::InMemoryRunner::dropping_ended_logs();
+    let run = Duration::from_millis(run_ms);
+    runner.on_submit(Box::new(move |_| Box::new(SlowPeer { run })));
+    let fixed = wire::Fixed {
+        runner: Arc::new(runner),
+        ..wire::Fixed::default()
+    };
+    let entropy = OsEntropy::system().expect("the random device opens");
+    let clock = Arc::new(OsClock::system());
+    let ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+    let store = ports.record_store.clone();
+    let mut stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let position = || {
+        let root = setup::intake_root(&*store).expect("the intake's root reads");
+        root.0.position.get()
+    };
+    let pending = |stepper: &Stepper| {
+        let figures = stepper.figures(&opened.spool, GateCounts::default());
+        figures.pending.unwrap_or(0)
+    };
+    let first = producer.append(&support::source(), &support::arrival("slow-first"));
+    first.expect("the append returns");
+    for _ in 0..64 {
+        let stood = position();
+        if kind_of(&stepper.step()) == 0 && position() == stood {
+            break;
+        }
+    }
+    let base = position();
+    let made = std::sync::atomic::AtomicU64::new(0);
+    let fed_all = AtomicBool::new(false);
+    let (mut claims, mut kinds) = (Vec::<(bool, u64, u64)>::new(), [0_u64; 7]);
+    let (mut max_unread, mut at_end, mut dry) = (0_u64, None, 0_u8);
+    let began = Instant::now();
+    let keys = std::thread::scope(|scope| {
+        let feed = scope.spawn(|| {
+            let keys = slow_feed(&producer, (a_second, each, seconds), &made);
+            fed_all.store(true, Ordering::SeqCst);
+            keys
+        });
+        loop {
+            let done = fed_all.load(Ordering::SeqCst);
+            let (stood, waiting) = (position(), pending(&stepper));
+            let unread = made.load(Ordering::SeqCst).saturating_sub(stood - base);
+            let kind = kind_of(&stepper.step());
+            let took = position() - stood;
+            kinds[kind] += 1;
+            max_unread = max_unread.max(unread);
+            if kind == 1 {
+                claims.push((waiting > 0, unread, took));
+            }
+            if done && at_end.is_none() {
+                at_end = Some((Instant::now(), unread, waiting, kinds[5]));
+            }
+            dry = if kind == 0 && took == 0 { dry + 1 } else { 0 };
+            let late = at_end.is_some_and(|(at, ..)| at.elapsed() > limit);
+            if (done && dry >= 3) || late {
+                break;
+            }
+            if dry > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        feed.join().expect("the feed ends")
+    });
+    let (ended_at, unread_at_end, pending_at_end, ended_in_feed) =
+        at_end.expect("the feed's end is seen");
+    let ahead_of = |claimable: bool| {
+        let took = claims.iter().filter(|(could, _, _)| *could == claimable);
+        let mut took: Vec<u64> = took.map(|(_, _, took)| *took).collect();
+        spread(&mut took)
+    };
+    let [idle, claimed, started, quiet, relayed, ends, other] = kinds;
+    println!(
+        "{label}: passes: idle={idle} claimed={claimed} started={started} quiet={quiet} \
+         relayed={relayed} ended={ends} other={other}"
+    );
+    println!(
+        "{label}: deliveries a claiming pass took ahead of its claim: with a task claimable at \
+         its start {}; with none {}",
+        ahead_of(true),
+        ahead_of(false)
+    );
+    println!(
+        "{label}: max_unread={max_unread}; at the feed's end unread={unread_at_end} \
+         pending={pending_at_end} tasks_ended={ended_in_feed}; at rest {:?} behind the feed's \
+         end (limit {limit:?}); the whole took {:?}",
+        ended_at.elapsed(),
+        began.elapsed()
+    );
+    drop(stepper);
+    drop(producer);
+    drop(opened);
+    let (_, unread, _) = spool_told(&kept, &label);
+    let mut keys: Vec<String> = keys.into_iter().collect();
+    keys.push("slow-first".to_owned());
+    let rows = rows(&kept, &keys);
+    println!("{label}: rows {}", rows.line());
+    assert_eq!(
+        made.load(Ordering::SeqCst),
+        a_second * seconds,
+        "every append is made"
+    );
+    for (claimable, unread, took) in &claims {
+        let bound = if *claimable { held } else { 64 };
+        assert!(
+            *took <= bound,
+            "a claiming pass takes at most {bound} deliveries ahead of its claim: {took}"
+        );
+        if *claimable && *unread >= 64 {
+            assert_eq!(
+                *took, held,
+                "a claiming pass over 64 unread deliveries or more, with a task claimable"
+            );
+        }
+    }
+    assert_eq!(unread, 0, "the spool is read whole at rest");
+    assert_eq!(rows.faults[3], 0, "no key is two events");
+    assert!(rows.whole(keys.len()), "the root's rows: {}", rows.line());
     scratch.finish();
 }
