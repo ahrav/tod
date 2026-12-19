@@ -1008,30 +1008,20 @@ fn rewritten(settles: bool) -> Scenario {
 }
 
 #[test]
-fn a_settlement_that_puts_a_task_as_the_store_holds_it_fails_the_call_rule() {
+fn a_task_put_as_the_store_holds_it_under_a_settlement_s_mark_is_counted_in_both_modes() {
     let (settled, asked) = ("put.same.settle_wait.task", "put.same.request_effect.task");
+    let clause = Some(FailureId::Clause("changed.put".to_owned()));
+    for oracle in [Oracle::On, Oracle::Off] {
+        let report = run(rewritten(true), CASE, 0, oracle);
+        assert_eq!((counted(&report, settled), counted(&report, asked)), (1, 1));
+        assert_ne!(report.failure.map(|failure| failure.id), clause);
+    }
     let report = run(rewritten(true), CASE, 0, Oracle::On);
-    let failure = report
-        .failure
-        .as_ref()
-        .expect("the call rule fails the run");
-    assert_eq!(
-        failure.id,
-        FailureId::Clause("changed.put".to_owned()),
-        "{}",
-        failure.detail
-    );
     assert_eq!(report.premises["changed"], 1);
-    assert_eq!((counted(&report, settled), counted(&report, asked)), (1, 1));
-    let unjudged = run(rewritten(true), CASE, 0, Oracle::Off);
-    assert_eq!(counted(&unjudged, settled), 1);
-    let failed = unjudged.failure.map(|failure| failure.id);
-    assert_ne!(failed, Some(FailureId::Clause("changed.put".to_owned())));
     let plain = run(rewritten(false), CASE, 0, Oracle::On);
     assert_eq!((counted(&plain, settled), counted(&plain, asked)), (0, 1));
     assert_eq!(plain.premises.get("changed"), None);
-    let failed = plain.failure.map(|failure| failure.id);
-    assert_ne!(failed, Some(FailureId::Clause("changed.put".to_owned())));
+    assert_ne!(plain.failure.map(|failure| failure.id), clause);
 }
 
 fn settling(wakes: bool) -> Scenario {

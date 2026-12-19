@@ -1376,18 +1376,17 @@ pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
 }
 
 /// `changed` judges an applied commit under a `SettleWait` or a `RegisterWait` mark. `same` holds the keys the
-/// commit put whose record equals the record the store held ahead of the commit. Under `SettleWait`, an event
-/// or a task among them fails clause `changed.put` at its key; under `RegisterWait`, an event does. Each
-/// judged commit counts one premise, and a mark of any other verb counts none.
+/// commit put whose record equals the record the store held ahead of the commit. An event among them fails
+/// clause `changed.put` at its key. Each judged commit counts one premise, and a mark of any other verb counts
+/// none.
 pub fn changed(mark: &Mark, same: &[Key]) -> Tally {
     const NAME: &str = "changed";
-    let settles = matches!(mark.verb, Verb::SettleWait(..));
-    if !settles && !matches!(mark.verb, Verb::RegisterWait(_)) {
+    if !matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
         return rule(NAME, false);
     }
     let mut tally = rule(NAME, true);
     for key in same {
-        if matches!(key, Key::Event(_)) || settles && matches!(key, Key::Task(_)) {
+        if matches!(key, Key::Event(_)) {
             fail(&mut tally, NAME, "changed.put", key.clone());
         }
     }
@@ -2337,8 +2336,7 @@ mod tests {
         }
 
         #[test]
-        fn changed_fails_a_settlement_s_put_of_an_equal_event_or_task_and_a_registration_s_of_an_event()
-         {
+        fn changed_fails_a_put_of_an_equal_event_under_a_settlement_s_or_a_registration_s_mark() {
             use tod_core::verbs::Settlement;
             let mark = |verb| Mark {
                 slot: SlotId(0),
@@ -2352,16 +2350,13 @@ mod tests {
                 Key::Task(task()),
                 Key::Wait(correlation()),
             );
-            let same = [wait, event.clone(), held.clone()];
+            let same = [wait, held, event.clone()];
             let fails = |key: &Key| ("changed.put", Concern::Key(key.clone()));
-            let tally = changed(&settle, &same);
-            assert_eq!(concerns(&tally), [fails(&event), fails(&held)]);
-            assert_eq!(tally.premises["changed"], 1);
-            let tally = changed(&register, &same);
-            assert_eq!(concerns(&tally), [fails(&event)]);
-            assert_eq!(tally.premises["changed"], 1);
             for judged in [&settle, &register] {
-                let tally = changed(judged, &same[..1]);
+                let tally = changed(judged, &same);
+                assert_eq!(concerns(&tally), [fails(&event)]);
+                assert_eq!(tally.premises["changed"], 1);
+                let tally = changed(judged, &same[..2]);
                 assert_eq!((concerns(&tally), tally.premises["changed"]), (vec![], 1));
             }
             let [dispatch, bind] = marks();
