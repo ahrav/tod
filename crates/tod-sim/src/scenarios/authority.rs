@@ -54,6 +54,11 @@ pub const I4_SWING: &str = "sim::i4::a_finish_beside_two_results_disputed_in_tur
 
 pub const SWAY: u32 = 16;
 
+pub const I4_ONE_TASK_SHAPE: Shape = Shape {
+    tasks: (1, 1),
+    ..I6_CRASH_SHAPE
+};
+
 pub const I4_NONE_ORIGIN: &str =
     "sim::i4::a_finish_that_counts_no_link_beside_two_owner_links_in_turn";
 
@@ -62,19 +67,21 @@ pub const I4_NONE_KIND: &str =
 
 fn swayed(case: &'static str, pair: Pair, seed: u64, oracle: Oracle) -> Report {
     let reviewer = Reviewer::swaying(pair, SWAY);
-    judged(case, (0, PAGE_BOUND), reviewer, seed, oracle)
+    let links = (0, PAGE_BOUND);
+    judged(case, &I4_ONE_TASK_SHAPE, links, reviewer, seed, oracle)
 }
 
 fn judged(
     case: &'static str,
+    shape: &Shape,
     links: (usize, usize),
     reviewer: Reviewer,
     seed: u64,
     oracle: Oracle,
 ) -> Report {
     captured(case, seed, || {
-        let plan = TaskPlan::new(&I6_CRASH_SHAPE, case, seed);
-        let mut scenario = scenario(&plan, &I6_CRASH_SHAPE);
+        let plan = TaskPlan::new(shape, case, seed);
+        let mut scenario = scenario(&plan, shape);
         (scenario.fixture.links, scenario.fixture.filler) = links;
         scenario.slots.insert(0, vec![Box::new(reviewer)]);
         run(scenario, case, seed, oracle)
@@ -98,26 +105,33 @@ pub fn cases() -> Vec<Case> {
             name: I4_ROOM,
             invariant: 4,
             run: |seed, oracle| {
+                let links = (LINKS_PAST_ROOM, 0);
+                let reviewer = Reviewer::default();
+                judged(I4_ROOM, &I4_ONE_TASK_SHAPE, links, reviewer, seed, oracle)
+            },
+        },
+        Case {
+            name: I4_LINKS,
+            invariant: 4,
+            run: |seed, oracle| {
+                let reviewer = Reviewer::on_links();
                 judged(
-                    I4_ROOM,
-                    (LINKS_PAST_ROOM, 0),
-                    Reviewer::default(),
+                    I4_LINKS,
+                    &I6_CRASH_SHAPE,
+                    (LINKS, 0),
+                    reviewer,
                     seed,
                     oracle,
                 )
             },
         },
         Case {
-            name: I4_LINKS,
-            invariant: 4,
-            run: |seed, oracle| judged(I4_LINKS, (LINKS, 0), Reviewer::on_links(), seed, oracle),
-        },
-        Case {
             name: I4_SWING,
             invariant: 4,
             run: |seed, oracle| {
                 let reviewer = Reviewer::swinging(SWAY);
-                judged(I4_SWING, (LINKS, FILLER), reviewer, seed, oracle)
+                let links = (LINKS, FILLER);
+                judged(I4_SWING, &I4_ONE_TASK_SHAPE, links, reviewer, seed, oracle)
             },
         },
         Case {

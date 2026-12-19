@@ -281,7 +281,7 @@ fn pair_case_uproots(name: &str) {
 
 #[test]
 fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
-    for (name, seed) in [(I4_NONE_ORIGIN, 1625), (I4_SWING, 1745)] {
+    for (name, seed) in [(I4_NONE_ORIGIN, 11345), (I4_SWING, 2873)] {
         let report = run_case(name, seed);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
