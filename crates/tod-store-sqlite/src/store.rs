@@ -95,7 +95,7 @@ const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND 
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
-pub(crate) const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: i64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
 /// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
@@ -279,7 +279,7 @@ fn primary(error: &rusqlite::Error) -> i32 {
     extended_code(error) & 0xff
 }
 
-pub(crate) fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
     connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
 }
 
