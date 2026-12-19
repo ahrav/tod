@@ -2960,6 +2960,14 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
                 line(own).replacen(&format!(",\"pid\":{own}"), "", 1),
             ),
             ("no reason", line(own).replacen("\"reason\":null,", "", 1)),
+            (
+                "no status",
+                line(own).replacen("\"status\":\"healthy\",", "", 1),
+            ),
+            (
+                "no at_ms",
+                line(own).replacen(&format!("\"at_ms\":{},", START + 7), "", 1),
+            ),
             ("no v", line(own).replacen("\"v\":1,", "", 1)),
             ("no final newline", line(own).trim_end().to_owned()),
             ("v 2", line(own).replacen("\"v\":1,", "\"v\":2,", 1)),
