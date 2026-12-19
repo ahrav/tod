@@ -126,8 +126,8 @@ fn a_write_lease_stands_alone_is_refused_beside_another_descriptor_and_ends_no_p
         .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
         .expect("the descriptor's flags");
     assert_eq!(
-        flags & libc::O_NONBLOCK,
-        libc::O_NONBLOCK,
+        flags & (libc::O_ACCMODE | libc::O_NONBLOCK),
+        libc::O_RDONLY | libc::O_NONBLOCK,
         "the lease's descriptor"
     );
     let leased_elsewhere = sole(&file).map(|held| held.is_some());

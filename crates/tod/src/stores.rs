@@ -542,7 +542,7 @@ mod tests {
     use std::io::{ErrorKind, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use std::sync::Arc;
 
@@ -1285,6 +1285,122 @@ mod tests {
         assert_eq!(answer, Ok(()));
         assert_eq!(ADVISED.load(std::sync::atomic::Ordering::Relaxed), 0);
         case.remove(&[proven, proven_log, long], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    static CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn called(call: String) {
+        CALLS.lock().expect("the list of calls").push(call);
+    }
+
+    #[test]
+    fn a_log_of_one_byte_is_leased_and_a_store_whose_log_is_absent_or_empty_opens_no_file() {
+        let case = scratch("short-logs");
+        let [absent, empty, short] = ["a.db", "b.db", "c.db"].map(|name| case.path().join(name));
+        let log = |main: &Path| PathBuf::from(format!("{}-wal", main.display()));
+        for main in [&absent, &empty, &short] {
+            fs::write(main, "").expect("a main file");
+        }
+        fs::write(log(&empty), "").expect("a log that holds no byte");
+        fs::write(log(&short), "x").expect("a log of one byte");
+        let sole: fn(&Path) -> std::io::Result<Option<File>> = |path| {
+            called(format!("sole {}", path.display()));
+            File::open(path).map(Some)
+        };
+        let leased: fn(&File) -> std::io::Result<bool> = |_| {
+            called("leased".to_owned());
+            Ok(true)
+        };
+        let answer = super::drop_logs(
+            &[absent.clone(), empty.clone(), short.clone()],
+            sole,
+            |_| {
+                called("advise".to_owned());
+                Ok(true)
+            },
+            leased,
+        );
+        assert_eq!(answer, Ok(()));
+        let expected = [
+            format!("sole {}", short.display()),
+            format!("sole {}", log(&short).display()),
+            "advise".to_owned(),
+            "leased".to_owned(),
+            "leased".to_owned(),
+        ];
+        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
+        assert_eq!(calls, expected);
+        let refused = super::drop_logs(
+            std::slice::from_ref(&short),
+            sole,
+            |_| {
+                called("advise".to_owned());
+                Err(ErrorKind::TimedOut.into())
+            },
+            leased,
+        );
+        assert_eq!(refused, Err(Error::Log(short.clone(), ErrorKind::TimedOut)));
+        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
+        assert_eq!(calls, expected[..3], "no read back behind a failed advice");
+        let files = [log(&empty), log(&short), absent, empty, short];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn main_files_judges_ahead_of_its_listing_and_answers_the_compartments_by_name() {
+        let case = scratch("mains-order");
+        let root = case.path().to_path_buf();
+        let (records, blobs) = (root.join(RECORDS), root.join(BLOBS));
+        for dir in [&records, &blobs] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a store's directory");
+        }
+        let answer = |path: &Path| super::main_files(path).map_err(|error| error.kind());
+        let name = |digit: &str| format!("{}.db", digit.repeat(32));
+        let made = ["2", "0", "3", "1"].map(|digit| blobs.join(name(digit)));
+        let others = [
+            "LAYOUT".to_owned(),
+            format!("{}-wal", name("0")),
+            format!("{}-shm", name("0")),
+            "stray.db".to_owned(),
+        ]
+        .map(|name| blobs.join(name));
+        for file in made.iter().chain(&others) {
+            fs::write(file, "").expect("a file under blobs");
+        }
+        let mut expected: Vec<PathBuf> = ["0", "1", "2", "3"]
+            .map(|digit| blobs.join(name(digit)))
+            .to_vec();
+        expected.push(records.join(tod_store_sqlite::FILE_NAME));
+        assert_eq!(answer(&root), Ok(expected), "four compartments");
+        for file in made.iter().chain(&others) {
+            fs::remove_file(file).expect("the file is removed");
+        }
+        fs::set_permissions(&blobs, Permissions::from_mode(0o300)).expect("no read bit");
+        assert_eq!(
+            answer(&root),
+            Err(ErrorKind::PermissionDenied),
+            "a listing that fails"
+        );
+        fs::remove_dir(&blobs).expect("the directory is removed");
+        symlink(BLOBS, &blobs).expect("a link that leads to itself");
+        assert_eq!(
+            answer(&root),
+            Err(ErrorKind::NotADirectory),
+            "the stores ahead of the listing"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o770)).expect("a group bit");
+        assert_eq!(
+            answer(&root),
+            Err(ErrorKind::PermissionDenied),
+            "the root ahead of the stores"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the owner's bits");
+        case.remove(&[blobs], &[records, root.clone()])
             .expect("the case's names are removed");
     }
 

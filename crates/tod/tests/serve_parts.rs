@@ -3767,25 +3767,18 @@ mod the_set_ups_syncs {
 
     #[cfg(feature = "host-os")]
     fn own_leases(files: &[PathBuf]) -> Vec<String> {
-        let table = fs::read_to_string("/proc/locks").expect("the kernel's table of locks");
         let pid = std::process::id().to_string();
-        let inodes: Vec<String> = files
+        let mut held: Vec<String> = own_files(files)
             .iter()
-            .map(|file| identity(file).1.to_string())
-            .collect();
-        let mut held: Vec<String> = table
-            .lines()
+            .flat_map(|(_, info)| info.lines())
+            .filter_map(|line| line.strip_prefix("lock:"))
             .map(|line| line.split_whitespace().collect::<Vec<_>>())
             .filter(|fields| {
                 fields.get(1) == Some(&"LEASE") && fields.get(4) == Some(&pid.as_str())
             })
-            .filter(|fields| {
-                inodes
-                    .iter()
-                    .any(|inode| fields[5].ends_with(&format!(":{inode}")))
-            })
             .map(|fields| {
-                let inode = fields[5].rsplit(':').next().unwrap_or_default();
+                let file = fields.get(5).copied().unwrap_or_default();
+                let inode = file.rsplit(':').next().unwrap_or_default();
                 format!("{} {} {inode}", fields[2], fields[3])
             })
             .collect();
@@ -4018,6 +4011,11 @@ mod the_set_ups_syncs {
             let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
             Ok(!target.ends_with("spool/spool.db"))
         };
+        let spool_log_lost: Asked = |file| {
+            use std::os::fd::AsRawFd;
+            let target = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            Ok(!target.ends_with("spool/spool.db-wal"))
+        };
         let failed: Asked = |_| Err(std::io::ErrorKind::Other.into());
         let legs = [
             (unproven, taken, standing, None, 0),
@@ -4028,6 +4026,7 @@ mod the_set_ups_syncs {
             (plain, taken, lost, Some(Reason::Stores), 3),
             (plain, taken, failed, Some(Reason::Stores), 3),
             (plain, taken, spool_lost, Some(Reason::Spool), 3),
+            (plain, taken, spool_log_lost, Some(Reason::Spool), 3),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
@@ -4042,6 +4041,8 @@ mod the_set_ups_syncs {
             let refusal = answer.as_ref().err().copied();
             assert_eq!((refusal, ADVICES.get()), (reason, advices), "leg {at}");
             drop(answer);
+            let open = watch::descriptors_under(&case.data());
+            assert_eq!(open, Vec::<PathBuf>::new(), "leg {at}: behind the start");
             case.finish(&[], &[]);
         }
         let case = held_root("step-own-link", CASE);
