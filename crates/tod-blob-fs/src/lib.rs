@@ -240,8 +240,8 @@ mod write;
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs::File;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
@@ -274,6 +274,8 @@ pub struct FsBlobStore {
     root: PathBuf,
     durability: Durability,
     bound: file::Bound,
+    sync: fn(&File) -> std::io::Result<()>,
+    remove: fn(&Path) -> std::io::Result<()>,
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
     root_handle: Result<File, Fault>,
@@ -320,6 +322,8 @@ impl FsBlobStore {
             root,
             durability,
             bound: file::BOUND,
+            sync: File::sync_all,
+            remove: |path| fs::remove_file(path),
             root_handle,
             state: Mutex::new(State {
                 open: BTreeMap::new(),
