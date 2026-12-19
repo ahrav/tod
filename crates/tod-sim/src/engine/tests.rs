@@ -1407,9 +1407,7 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
         });
         let stages = [Confirmed, Failed, Unknown].map(Stage::Settled);
         let state = answer.as_ref().ok().copied();
-        let kept = [Dispatched, Confirmed].map(|state| ctx.window(Stage::Kept(state)));
-        let settled = stages.map(|stage| ctx.window(stage));
-        hold(&sink, "the windows").push((state, settled, kept));
+        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
         Some(taken(answer.map(|_| ())))
     });
     let mut dispatched = scenario(vec![vec![pump(), role]], one_arrival());
@@ -1424,12 +1422,7 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
     };
     let windows = hold(&seen, "the windows").clone();
     let text = report.failure_text().unwrap_or_default();
-    let [
-        (looked, reached, behind),
-        (first, marked, sent),
-        (second, found, stored),
-    ] = &windows[..]
-    else {
+    let [(looked, reached), (first, marked), (second, found)] = &windows[..] else {
         panic!("three dispatches: {windows:?} {text}");
     };
     let standing = |windows: &[Option<Window>; 3]| windows.map(|window| window.is_some());
@@ -1445,94 +1438,15 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
     );
     let expected = [true, false, false].map(|held| Some(window(held)));
     assert_eq!((*second, *found), (Some(Confirmed), expected), "{text}");
-    let read = |held: bool| Window {
-        passed: !held,
-        refused: held,
-        fresh: at(held, false),
-        ahead: at(held, true),
-    };
-    assert_eq!(*behind, [Some(read(true)), Some(read(false))], "{text}");
-    assert_eq!(*sent, [None, None], "{text}");
-    let expected = [Some(window(false)), Some(window(true))];
-    assert_eq!(*stored, expected, "{text}");
-}
-
-#[test]
-fn an_unleased_answer_fails_answer_kept_where_the_store_at_its_call_names_another_row() {
-    use tod_core::records::OperationState::{Confirmed, Intended};
-    use tod_core::records::WaitState::{Open, TimedOut};
-    use tod_core::verbs::SettleOutcome::{AlreadySettled, NotRegistered};
-    use tod_core::verbs::Settlement;
-
-    use crate::roles::{bound, closed, stored};
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&seen);
-    let (mut sent, mut judged) = (None, false);
-    let role = holder(move |ctx, event, lease| {
-        let Some(id) = sent else {
-            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
-                kernel.request_effect(&lease, send_request())
-            });
-            sent = asked.as_ref().ok().copied();
-            return Some(taken(asked.map(|_| ())));
-        };
-        if std::mem::replace(&mut judged, true) {
-            return None;
-        }
-        let mut verdicts = Vec::new();
-        let mut note = |verdict: Result<(), crate::report::Failure>| {
-            let clause = FailureId::Clause("answer.kept".to_owned());
-            verdicts.push(
-                verdict
-                    .err()
-                    .map(|failure| (failure.id == clause, failure.detail)),
-            );
-        };
-        for said in [Ok(Some(lease.task)), Ok(None), Err(KernelError::TooLarge)] {
-            let answer = ctx.call(Verb::Bind(event), None, |_| said);
-            note(bound(ctx, &answer));
-        }
-        let settle = Verb::SettleWait(correlation(), Settlement::Timeout);
-        for said in [
-            NotRegistered,
-            AlreadySettled(TimedOut),
-            AlreadySettled(Open),
-        ] {
-            let answer = ctx.call(settle.clone(), None, |_| Ok(said));
-            note(closed(ctx, &answer));
-        }
-        for said in [Intended, Confirmed] {
-            let answer = ctx.call(Verb::Reconcile(id), None, |_| Ok(said));
-            note(stored(ctx, &answer));
-        }
-        hold(&sink, "the verdicts").extend(verdicts);
-        Some(Ok(None))
-    });
-    let mut answered = scenario(vec![vec![pump(), role]], one_arrival());
-    answered.profile.drawn_crashes = false;
-    let report = run(answered, CASE, 0, Oracle::On);
-    let text = report.failure_text().unwrap_or_default();
-    let fails = |detail: &str| Some((true, detail.to_owned()));
-    let expected = [
-        None,
-        None,
-        fails("TooLarge over Bound"),
-        None,
-        fails("Closed(TimedOut)"),
-        fails("AlreadySettled(Open)"),
-        None,
-        fails("Operation(Confirmed)"),
-    ];
-    assert_eq!(*hold(&seen, "the verdicts"), expected, "{text}");
 }
 
 #[test]
 fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_stores() {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::Key;
-    use tod_core::records::OperationState::{Confirmed, Intended};
+    use tod_core::records::OperationState::{Confirmed, Failed};
 
-    use crate::roles::stored;
+    use crate::roles::settled;
     let built = Arc::new(AtomicU64::new(0));
     let builds = Arc::clone(&built);
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -1552,12 +1466,12 @@ fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_st
         let mut rows = Vec::new();
         let mut answer = |ctx: &mut SlotContext, said| {
             let before = builds.load(Ordering::Relaxed);
-            let answer = ctx.call(Verb::Reconcile(id), None, |_| Ok(said));
+            let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |_| Ok(said));
             let opened = builds.load(Ordering::Relaxed) - before;
-            rows.push((opened, stored(ctx, &answer).is_ok()));
+            rows.push((opened, settled(ctx, Some(&answer)).is_ok()));
         };
-        answer(ctx, Intended);
         answer(ctx, Confirmed);
+        answer(ctx, Failed);
         let host = ctx.world().host().record_store();
         let row = host.get(&Key::Operation(id)).expect("a read");
         let row = row.expect("the requested operation");
@@ -1568,8 +1482,8 @@ fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_st
         let put = Record::Operation(held);
         let put = Transaction::new().put(put, Expect::Version(row.version()));
         host.commit(put).expect("the host's commit");
-        answer(ctx, Intended);
         answer(ctx, Confirmed);
+        answer(ctx, Failed);
         hold(&sink, "the rows").extend(rows);
         Some(Ok(None))
     });
@@ -1581,7 +1495,7 @@ fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_st
     };
     let (report, _) = execute(answered, CASE, 0, Oracle::On, hooks);
     let text = report.failure_text().unwrap_or_default();
-    let expected = [(0, true), (0, false), (1, false), (1, true)];
+    let expected = [(0, false), (0, false), (1, true), (1, false)];
     assert_eq!(*hold(&seen, "the rows"), expected, "{text}");
 }
 

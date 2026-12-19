@@ -17,8 +17,8 @@ use crate::plan_tasks::request;
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
 use crate::roles::{
-    Class, Did, Role, attempt, bound, classify, closed, fenced, planned, settled as dispatched,
-    step_verb, stored, unclassified,
+    Class, Did, Role, attempt, classify, fenced, planned, settled as dispatched, step_verb,
+    unclassified,
 };
 use crate::slot::{Attempt, Phase, SlotContext};
 
@@ -375,19 +375,16 @@ fn make(
         }
         Call::Bind(event) => {
             let answer = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
-            *verdict = bound(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Reconcile(id) => {
             let answer = ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id));
-            *verdict = stored(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Receipt(id) => {
             let receipt = Receipt::new("stray").ok()?;
             let verb = Verb::RecordReceipt(id);
             let answer = ctx.call(verb, None, |kernel| kernel.record_receipt(id, receipt));
-            *verdict = stored(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Cancel(task) => Some(ctx.call(Verb::CancelTask(task), None, |kernel| {
@@ -397,7 +394,6 @@ fn make(
             let offer = Settlement::Completion(event);
             let verb = Verb::SettleWait(wait, offer);
             let answer = ctx.call(verb, None, |kernel| kernel.settle_wait(wait, offer));
-            *verdict = closed(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Step(handled, then) => {

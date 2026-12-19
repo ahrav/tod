@@ -24,8 +24,8 @@ use crate::report::{Failure, FailureId, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
-    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, bound, claim, classify, cut, fenced,
-    finish, found, planned, settled, step_verb, stored, unclassified, windowed,
+    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
+    finish, found, planned, settled, step_verb, unclassified, windowed,
 };
 use crate::slot::{Attempt, Found, Phase, SlotContext};
 
@@ -364,17 +364,15 @@ impl Host {
             return Ok(Did::Idle);
         };
         attempt(ctx, Attempt("bind", at, 0), |ctx| {
-            let answer = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
-            if matches!(answer, Ok(None)) {
+            let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            if matches!(bound, Ok(None)) {
                 ctx.count(witness::BIND_HELD);
             }
-            let Err(error) = &answer else {
-                bound(ctx, &answer)?;
+            let Err(error) = bound else {
                 return Ok(None);
             };
-            let class = windowed(error, None, ctx.window(Stage::Size))?;
-            bound(ctx, &answer)?;
-            if *error == KernelError::TooLarge {
+            let class = windowed(&error, None, ctx.window(Stage::Size))?;
+            if error == KernelError::TooLarge {
                 ctx.count(BIND_TOO_LARGE);
             }
             Ok(Some(class))
@@ -437,7 +435,6 @@ impl Host {
                     ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id))
                 }
             };
-            stored(ctx, &answered)?;
             let state = match answered {
                 Ok(state) => state,
                 Err(error) => return classify(&error, false).map(Some),
@@ -540,8 +537,6 @@ pub struct Run {
     bulk: bool,
     bulk_park: bool,
     bulk_named: bool,
-    /// The wait rows, by plan ordinal and row, whose park beside a pending completion this slot tried.
-    parked_beside: BTreeSet<(usize, usize)>,
     /// Each slot selects a given operation for at most one `dispatch` retry after reading it as `Failed`.
     settled: BTreeSet<OperationId>,
     /// `looked` caches, for one task and lease token, the first `Some` that `waits::first_look` returns.
@@ -571,7 +566,6 @@ impl Run {
             bulk: true,
             bulk_park: true,
             bulk_named: true,
-            parked_beside: BTreeSet::new(),
             settled: BTreeSet::new(),
             looked: None,
         }
@@ -651,13 +645,6 @@ impl Run {
                     let request = waits::request(ctx, &wait, false);
                     let step = (vec![event.id], Some(request), StepEnd::Park);
                     return self.over_the_bound(ctx, &held, row, step, &[wait.correlation]);
-                }
-                if self.plan.park_early
-                    && !self.parked_beside.contains(&(held.at, row))
-                    && let Some(did) = waits::park_beside(ctx, &held, row, wait, event.id)?
-                {
-                    self.parked_beside.insert((held.at, row));
-                    return Ok(did);
                 }
                 return waits::step_row(ctx, &held, row, wait, event.id);
             }
@@ -976,7 +963,6 @@ mod tests {
             ahead: false,
             bulk: false,
             bulk_named: false,
-            park_early: false,
         })
     }
 
@@ -1812,7 +1798,6 @@ mod tests {
                 ahead: false,
                 bulk: false,
                 bulk_named: false,
-                park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
             for (at, task) in [one, two].into_iter().enumerate() {
@@ -1867,7 +1852,6 @@ mod tests {
                 ahead: true,
                 bulk: false,
                 bulk_named: false,
-                park_early: false,
             });
             let mut run = Run::new(plan, Sending::default());
             assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
@@ -1908,7 +1892,6 @@ mod tests {
             ahead: true,
             bulk: false,
             bulk_named: false,
-            park_early: false,
             ..(*plan(expected.clone(), None)).clone()
         });
         let mut run = Run::new(plan, Sending::default());

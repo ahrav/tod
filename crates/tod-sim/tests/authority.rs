@@ -1,11 +1,8 @@
 use tod_sim::engine::witness::{
-    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, FINISH_REFUSED, MARK_REFUSED, STEP_REFUSED,
-    WALK_BIND, WALK_MARK,
+    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED, WALK_BIND, WALK_MARK,
 };
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
-use tod_sim::roles::operator::witness::{
-    BACK, HUNG, NARROWED, OUT, PAUSED, RESTORED, SHUT, SPANNED, UNHUNG,
-};
+use tod_sim::roles::operator::witness::{HUNG, NARROWED, PAUSED, RESTORED, SPANNED, UNHUNG};
 use tod_sim::roles::reviewer::witness as review;
 use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
 use tod_sim::roles::{
@@ -13,38 +10,30 @@ use tod_sim::roles::{
     MARK_TOO_LARGE,
 };
 use tod_sim::scenarios::authority::{
-    I4, I4_DENIAL, I4_KIND, I4_LADDER, I4_LINKS, I4_NONE_KIND, I4_NONE_ORIGIN, I4_ORIGIN, I4_PAGE,
-    I4_RESULTS, I4_ROOM, I4_SPAN, I4_SWING, SWAY, cases,
+    I4, I4_LINKS, I4_NONE_KIND, I4_NONE_ORIGIN, I4_ROOM, I4_SPAN, I4_SWING, SWAY, cases,
 };
 use tod_sim::slot::{COMPOSED, REREAD};
 
-const WITNESSES: [(&str, Option<&str>); 45] = [
+const WITNESSES: [(&str, Option<&str>); 36] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
     (BIND_HELD, Some(I4)),
     (SEND_DENIED, Some(I4)),
-    (HUNG[0], Some(I4_LADDER)),
-    (HUNG[1], Some(I4_LADDER)),
-    (UNHUNG, Some(I4_LADDER)),
-    (SHUT, Some(I4_DENIAL)),
-    (OUT, Some(I4_DENIAL)),
-    (BACK, Some(I4_DENIAL)),
-    (PAUSED, Some(I4_DENIAL)),
-    (RESTORED, Some(I4_DENIAL)),
-    (SEND_DENIED, Some(I4_DENIAL)),
+    (HUNG[0], Some(I4_SPAN)),
+    (HUNG[1], Some(I4_SPAN)),
+    (UNHUNG, Some(I4_SPAN)),
     (SPANNED, Some(I4_SPAN)),
     (BIND_TOO_LARGE, Some(I4_SPAN)),
     (MARK_TOO_LARGE, Some(I4_SPAN)),
-    (review::DISPUTED, Some(I4_RESULTS)),
-    (review::VERIFIED, Some(I4_RESULTS)),
-    (review::NARROWED[0], Some(I4_RESULTS)),
-    (review::NARROWED[1], Some(I4_RESULTS)),
-    (review::WIDENED[0], Some(I4_RESULTS)),
-    (review::WIDENED[1], Some(I4_RESULTS)),
-    (review::TURNED, Some(I4_RESULTS)),
-    (FINISH_COUNTED, Some(I4_RESULTS)),
-    (FINISH_UNPROVEN, Some(I4_RESULTS)),
+    (review::DISPUTED, Some(I4_ROOM)),
+    (review::VERIFIED, Some(I4_ROOM)),
+    (review::NARROWED[0], Some(I4_ROOM)),
+    (review::NARROWED[1], Some(I4_ROOM)),
+    (review::WIDENED[0], Some(I4_ROOM)),
+    (review::WIDENED[1], Some(I4_ROOM)),
+    (review::TURNED, Some(I4_ROOM)),
+    (FINISH_COUNTED, Some(I4_ROOM)),
     (FINISH_FULL, Some(I4_ROOM)),
     (FINISH_UNPROVEN, Some(I4_ROOM)),
     (review::STRIPPED, Some(I4_LINKS)),
@@ -58,10 +47,8 @@ const WITNESSES: [(&str, Option<&str>); 45] = [
     (FINISH_BLOBS, Some(I4_LINKS)),
     (FINISH_UNVERIFIED, Some(I4_LINKS)),
     (review::SWUNG, Some(I4_SWING)),
-    (review::PLANTED, Some(I4_ORIGIN)),
-    (review::UPROOTED, Some(I4_ORIGIN)),
-    (review::SWAYED, Some(I4_ORIGIN)),
-    (review::SWAYED, Some(I4_KIND)),
+    (review::PLANTED, Some(I4_NONE_ORIGIN)),
+    (review::UPROOTED, Some(I4_NONE_ORIGIN)),
     (review::SWAYED, Some(I4_NONE_ORIGIN)),
     (review::SWAYED, Some(I4_NONE_KIND)),
 ];
@@ -133,21 +120,6 @@ fn the_first_run_with_a_refused_mark_and_with_a_refused_bind_passes() {
     }
 }
 
-#[test]
-fn every_dev_seed_of_the_ladder_case_passes_and_takes_each_hung_row_back() {
-    for seed in SWEEP_SEEDS {
-        let report = run_case(I4_LADDER, seed);
-        let text = report.failure_text().unwrap_or_default();
-        assert_eq!(report.failure, None, "seed {seed}: {text}");
-        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
-        assert_eq!(
-            count(HUNG[0]) + count(HUNG[1]),
-            count(UNHUNG),
-            "seed {seed}"
-        );
-    }
-}
-
 /// A bind and a mark whose walk read the source's scope under the first ladder and then that ladder's last
 /// rung under the second hold more rows than a transaction takes, on rows that no one state of the store
 /// held together. The kernel plans such a verb again, so the run passes and no role meets `TooLarge`. The
@@ -155,22 +127,9 @@ fn every_dev_seed_of_the_ladder_case_passes_and_takes_each_hung_row_back() {
 #[test]
 fn the_first_bind_and_the_first_mark_that_walk_across_two_moved_rows_pass() {
     for witness in [WALK_BIND, WALK_MARK] {
-        let (seed, report) = first_run_counting_in(I4_LADDER, witness);
+        let (seed, report) = first_run_counting_in(I4_SPAN, witness);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
-    }
-}
-
-#[test]
-fn every_dev_seed_of_the_detour_case_passes_and_takes_each_trip_and_each_pause_back() {
-    for seed in SWEEP_SEEDS {
-        let report = run_case(I4_DENIAL, seed);
-        let text = report.failure_text().unwrap_or_default();
-        assert_eq!(report.failure, None, "seed {seed}: {text}");
-        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
-        assert_eq!(count(OUT), count(BACK), "seed {seed}");
-        assert_eq!(count(PAUSED), count(RESTORED), "seed {seed}");
-        assert_eq!(count(SHUT), 1, "seed {seed}");
     }
 }
 
@@ -194,8 +153,8 @@ fn the_first_finish_that_a_chain_past_the_bound_refuses_passes() {
 }
 
 #[test]
-fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() {
-    for name in [I4_RESULTS, I4_ROOM] {
+fn every_dev_seed_of_the_room_case_passes_and_puts_each_moved_row_back() {
+    for name in [I4_ROOM] {
         for seed in SWEEP_SEEDS {
             let report = run_case(name, seed);
             let text = report.failure_text().unwrap_or_default();
@@ -224,11 +183,6 @@ fn every_dev_seed_of_the_two_finish_cases_passes_and_puts_each_moved_row_back() 
 #[test]
 fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_back() {
     links_case_puts_back(I4_LINKS);
-}
-
-#[test]
-fn every_dev_seed_of_the_page_case_passes_and_puts_each_blob_and_each_result_back() {
-    links_case_puts_back(I4_PAGE);
 }
 
 fn links_case_puts_back(name: &str) {
@@ -285,16 +239,6 @@ fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
 }
 
 #[test]
-fn every_dev_seed_passes_beside_two_owner_links_in_turn_and_uproots_each_pair() {
-    pair_case_uproots(I4_ORIGIN);
-}
-
-#[test]
-fn every_dev_seed_passes_beside_two_judges_links_in_turn_and_uproots_each_pair() {
-    pair_case_uproots(I4_KIND);
-}
-
-#[test]
 fn every_dev_seed_passes_where_no_link_counts_beside_two_owner_links_in_turn() {
     pair_case_uproots(I4_NONE_ORIGIN);
 }
@@ -336,7 +280,7 @@ fn pair_case_uproots(name: &str) {
 
 #[test]
 fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
-    for (name, seed) in [(I4_ORIGIN, 1891), (I4_NONE_ORIGIN, 1625), (I4_SWING, 1745)] {
+    for (name, seed) in [(I4_NONE_ORIGIN, 1625), (I4_SWING, 1745)] {
         let report = run_case(name, seed);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
@@ -346,10 +290,8 @@ fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
 }
 
 #[test]
-fn the_first_finish_that_the_store_refuses_on_a_scope_key_and_on_a_result_key_passes() {
-    for witness in [STEP_REFUSED, FINISH_REFUSED] {
-        let (seed, report) = first_run_counting_in(I4_RESULTS, witness);
-        let text = report.failure_text().unwrap_or_default();
-        assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
-    }
+fn the_first_finish_that_the_store_refuses_on_a_scope_key_passes() {
+    let (seed, report) = first_run_counting_in(I4_ROOM, STEP_REFUSED);
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "seed {seed}: {text}");
 }

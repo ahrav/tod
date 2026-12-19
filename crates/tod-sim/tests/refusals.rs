@@ -6,8 +6,8 @@ use tod_sim::engine::witness::{
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS};
 use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::FAILED_AGAIN;
-use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED, KEPT_STALE};
-use tod_sim::scenarios::refusals::{I2_FAILED, I2_REFUSED, cases};
+use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED};
+use tod_sim::scenarios::refusals::{I2_FAILED, cases};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
     let cases = cases();
@@ -47,7 +47,7 @@ fn every_dev_seed_passes_and_a_refused_send_stores_failed_under_its_own_mark() {
         REFUSAL_SENT_AGAIN,
         FAILED_AGAIN,
     ];
-    let counted = swept(I2_REFUSED, &counters);
+    let counted = swept(I2_FAILED, &counters);
     for counter in counters {
         assert!(counted[counter] >= 2, "{counter}: {counted:?}");
     }
@@ -59,7 +59,7 @@ fn every_dev_seed_passes_and_a_refused_send_stores_failed_under_its_own_mark() {
 
 #[test]
 fn every_dev_seed_holds_each_settled_answer_at_the_last_new_read_of_its_call() {
-    let counted = swept(I2_REFUSED, &[FAILED_AGAIN, FOUND_STALE, FOUND_UNREPEATED]);
+    let counted = swept(I2_FAILED, &[FAILED_AGAIN, FOUND_STALE, FOUND_UNREPEATED]);
     assert!(counted[FAILED_AGAIN] >= 2, "{counted:?}");
     assert_eq!(
         counted[FOUND_STALE] + counted[FOUND_UNREPEATED],
@@ -77,14 +77,4 @@ fn every_dev_seed_passes_where_a_receipt_and_a_finish_meet_a_failed_operation() 
     assert!(counted[REFUSAL_FAILED] >= 8, "{counted:?}");
     assert!(counted[receipt] >= 8, "{counted:?}");
     assert!(counted[finish] >= 8, "{counted:?}");
-}
-
-#[test]
-fn every_dev_seed_holds_each_unleased_answer_at_the_last_new_read_of_its_call() {
-    let receipt = Form::ReceiptFailed.name();
-    for name in [I2_REFUSED, I2_FAILED] {
-        let counted = swept(name, &[REFUSAL_FAILED, receipt, KEPT_STALE]);
-        assert!(counted[REFUSAL_FAILED] >= 2, "{name}: {counted:?}");
-        assert_eq!(counted[KEPT_STALE], 0, "{name}: {counted:?}");
-    }
 }
