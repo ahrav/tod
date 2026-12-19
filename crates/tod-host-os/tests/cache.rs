@@ -164,3 +164,47 @@ fn drop_cached_answers_the_systems_word() {
     fs::remove_file(&path).expect("the file is removed");
     fs::remove_dir(&dir).expect("the case's directory is removed");
 }
+
+#[cfg(target_os = "linux")]
+fn resident(file: &File, len: usize) -> usize {
+    use std::os::fd::AsRawFd;
+    let mut pages = vec![0_u8; len];
+    let (fd, null) = (file.as_raw_fd(), std::ptr::null_mut());
+    // SAFETY: a null `addr` lets the kernel choose the mapping's address, and `mmap` returns a new mapping of `len`
+    // bytes or `MAP_FAILED`; the descriptor stays open across the call, since `file` is borrowed for it.
+    let map = unsafe { libc::mmap(null, len, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+    assert_ne!(map, libc::MAP_FAILED, "the mapping");
+    // SAFETY: `map` is a standing mapping of `len` bytes, and `mincore` writes one byte for each page of it into
+    // `pages`, which holds `len` bytes.
+    let read = unsafe { libc::mincore(map, len, pages.as_mut_ptr()) };
+    let failed = (read != 0).then(std::io::Error::last_os_error);
+    // SAFETY: `map` and `len` name the whole mapping that `mmap` returned, and this call is the last use of `map`.
+    let unmapped = unsafe { libc::munmap(map, len) };
+    assert_eq!((read, unmapped), (0, 0), "mincore and munmap: {failed:?}");
+    pages.iter().filter(|page| **page & 1 == 1).count()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn drop_cached_leaves_no_page_of_a_synced_file_resident() {
+    use std::io::Read;
+    const LEN: usize = 16 * 65_536;
+    let dir = scratch("resident");
+    let path = dir.join("file");
+    let bytes = vec![0xa5_u8; LEN];
+    let mut writer = File::create(&path).expect("a regular file of the case");
+    writer.write_all(&bytes).expect("the file's bytes");
+    writer.sync_all().expect("the file syncs");
+    drop(writer);
+    let mut file = File::open(&path).expect("the file opens");
+    let mut read = Vec::new();
+    file.read_to_end(&mut read).expect("the file reads");
+    assert!(read == bytes, "the file reads whole");
+    let before = resident(&file, LEN);
+    assert_ne!(before, 0, "the control: pages resident ahead of the advice");
+    assert_eq!(drop_cached(&file).ok(), Some(true), "the advice");
+    assert_eq!(resident(&file, LEN), 0, "pages resident behind the advice");
+    drop(file);
+    fs::remove_file(&path).expect("the file is removed");
+    fs::remove_dir(&dir).expect("the case's directory is removed");
+}
