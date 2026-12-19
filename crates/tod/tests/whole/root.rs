@@ -1,5 +1,7 @@
 #[path = "agent.rs"]
 mod agent;
+#[path = "copy.rs"]
+mod copy;
 #[path = "crowd.rs"]
 mod crowd;
 #[path = "entry.rs"]
@@ -1585,6 +1587,8 @@ fn main() {
                 .for_each(|line| println!("{line}")),
             Some("soak-entry") => std::process::exit(soak::serve(&root)),
             Some("soak-feed") => soak::feed(&root),
+            Some("soak-backup") => std::process::exit(copy::backup(&root)),
+            Some("soak-check") => std::process::exit(copy::check(&root)),
             Some("soak-report") => soak::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),

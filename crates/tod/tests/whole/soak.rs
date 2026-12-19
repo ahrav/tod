@@ -47,6 +47,8 @@ const RESPAWN_MS: &str = "TOD_WHOLE_SOAK_RESPAWN_MS";
 const UNREAD: &str = "TOD_WHOLE_SOAK_UNREAD";
 const CLOCK_PLAN: &str = "TOD_WHOLE_SOAK_CLOCK_PLAN";
 const ANY_FS: &str = "TOD_WHOLE_SOAK_ANY_FS";
+const DOWN_MS: &str = "TOD_WHOLE_SOAK_DOWN_MS";
+const DOWN: &str = "soak.down";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
 const SLOW: &str = "soak-slow.log";
@@ -568,6 +570,7 @@ pub fn soak() {
     let paused = number(PAUSED_MS).map(|millis| Duration::from_millis(millis as u64));
     let settle = number(SETTLE_MS).map(|millis| Duration::from_millis(millis as u64));
     let respawn = millis(RESPAWN_MS, 0);
+    let down = number(DOWN_MS).map(|millis| Duration::from_millis(millis as u64));
     let unread = number(UNREAD).is_some();
     let (appended, finished) = (root.join(APPENDED), root.join(FINISHED));
     let kinds = std::env::var(STOPS).unwrap_or_else(|_| "drain,kill".to_owned());
@@ -628,6 +631,13 @@ pub fn soak() {
             }
             if alone {
                 std::thread::sleep(respawn);
+            }
+            if let Some(span) = down {
+                File::create(root.join(DOWN)).expect("the down mark");
+                println!("{label} down unix_ms={} for_ms={}", unix_ms(), span.as_millis());
+                std::thread::sleep(span);
+                let _ = fs::remove_file(root.join(DOWN));
+                println!("{label} up unix_ms={}", unix_ms());
             }
             if let Some(span) = paused.filter(|_| kind == "drain" && !alone) {
                 println!("{label} {}", operator(&root, "pause"));
