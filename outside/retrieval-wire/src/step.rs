@@ -1,6 +1,6 @@
 use crate::consumer::{Consumer, Entry, FindEnd, Lack, Lacking, ReadEnd};
 use crate::flaw::Flaw;
-use crate::wire::{Cause, Coverage, Freshness, Gap, Key, Provenance, Revision, Source, Tick};
+use crate::wire::{Key, Provenance, Revision, Source, Tick};
 use crate::world::Link;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,39 +79,7 @@ impl Consumer {
             FindEnd::Rejected(_) => return every(Lacking::Rejected),
             FindEnd::Unbound => return every(Lacking::Denied),
         };
-        let mut lacks = Vec::new();
-        for source in &need.sources {
-            let mut lack = |why: Lacking| {
-                lacks.push(Lack {
-                    source: *source,
-                    key: None,
-                    why,
-                })
-            };
-            let has = |cause: Cause| {
-                let gap = Gap {
-                    source: *source,
-                    cause,
-                };
-                found.gaps.contains(&gap)
-            };
-            let bare_denial = self.picks.bare_gap_is_denial && has(Cause::Unstated);
-            let Some(report) = found.sources.get(source) else {
-                if found.unreported.contains(source) {
-                    lack(Lacking::Unreported);
-                }
-                continue;
-            };
-            match report.coverage {
-                Coverage::Whole => {}
-                Coverage::Part => lack(Lacking::Part),
-                Coverage::None if has(Cause::Denied) || bare_denial => lack(Lacking::Denied),
-                Coverage::None => lack(Lacking::Unavailable),
-            }
-            if report.freshness == Some(Freshness::Behind) {
-                lack(Lacking::Stale);
-            }
-        }
+        let mut lacks = crate::lacks::of_sources(self.picks, &need.sources, &found);
         let mut items = Vec::new();
         for hit in &found.hits {
             let why = match self.read(link, hit.source, hit.key, need.wait) {
@@ -146,15 +114,29 @@ impl Consumer {
         let denied_read = |lack: &Lack| lack.key.is_some() && lack.why == Lacking::Denied;
         let blocked = lacks.iter().any(|lack| need.needed.contains(&lack.source));
         let confirms = self.picks.confirms_by_find && !items.is_empty() && !blocked;
+        let denied_source = |lack: &Lack| {
+            let source = lack.key.is_none() && lack.why == Lacking::Denied;
+            source && need.needed.contains(&lack.source)
+        };
+        let settled = lacks.iter().any(denied_source);
         let asks_after = self.picks.finds_after_denied && lacks.iter().any(denied_read);
+        let asks_after = asks_after && !settled;
+        let mut more = found.cut;
         if confirms || asks_after {
             match self.find(link, need.query, &need.sources, need.limit, need.wait) {
                 FindEnd::Found(second) => {
+                    more |= second.cut;
+                    let fresh = crate::lacks::of_sources(self.picks, &need.sources, &second);
                     let picks = self.picks;
                     for (source, key) in
                         crate::confirm::confirm(picks, &second, &mut items, &mut lacks)
                     {
                         self.forget(source, key);
+                    }
+                    for lack in fresh {
+                        if !lacks.contains(&lack) {
+                            lacks.push(lack);
+                        }
                     }
                 }
                 FindEnd::Cancelled => return None,
@@ -165,11 +147,7 @@ impl Consumer {
             Flaw::CountsHits => found.hits.len(),
             _ => items.len(),
         };
-        let evidence = Evidence {
-            items,
-            count,
-            more: found.cut,
-        };
+        let evidence = Evidence { items, count, more };
         Some((evidence, lacks))
     }
 }

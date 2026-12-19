@@ -6,6 +6,7 @@ use crate::wire::{Key, Version};
 use crate::world::World;
 
 mod check;
+pub mod judged;
 mod lay;
 
 pub struct Rng(u64);

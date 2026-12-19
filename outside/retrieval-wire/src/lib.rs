@@ -3,6 +3,7 @@ mod confirm;
 pub mod consumer;
 pub mod flaw;
 pub mod handed;
+mod lacks;
 pub mod provider;
 pub mod restart;
 pub mod rows;

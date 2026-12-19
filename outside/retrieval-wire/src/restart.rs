@@ -49,22 +49,48 @@ fn world(sides: Sides, entries: bool) -> World {
     World::new(provider)
 }
 
-pub fn play(sides: Sides, player: Player, entries: bool, in_flight: bool) -> View {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum At {
+    StepDone,
+    FindInFlight,
+    BindInFlight,
+}
+
+impl At {
+    pub fn name(self) -> &'static str {
+        match self {
+            At::StepDone => "a step done",
+            At::FindInFlight => "a Find in flight",
+            At::BindInFlight => "a Bind in flight",
+        }
+    }
+}
+
+pub fn play(sides: Sides, player: Player, entries: bool, at: At) -> View {
     let mut world = world(sides, entries);
     let config = config(entries);
     let step = need("orion", &[], 1);
     let mut first = make_with(config.clone(), player.flaw, player.picks, Store::default());
+    world.provider.controls.delay = match at {
+        At::BindInFlight => 6,
+        _ => 0,
+    };
     first.bind(&mut world, ANA, &ALL, Some("s1"));
-    if in_flight {
-        world.provider.controls.delay = 6;
-        first.find(&mut world, "orion", &ALL, 9, 5);
-    } else {
-        first.gather(&mut world, &step);
+    match at {
+        At::FindInFlight => {
+            world.provider.controls.delay = 6;
+            first.find(&mut world, "orion", &ALL, 9, 5);
+        }
+        At::StepDone => {
+            first.gather(&mut world, &step);
+        }
+        At::BindInFlight => {}
     }
-    world.provider.controls.delay = 0;
+    let late = if at == At::StepDone { 0 } else { 3 };
+    world.provider.controls.delay = if at == At::BindInFlight { late } else { 0 };
     let mut second = make_with(config, player.flaw, player.picks, first.store());
     let bind = second.bind(&mut world, BEN, &ALL, Some("s1"));
-    world.provider.controls.delay = if in_flight { 3 } else { 0 };
+    world.provider.controls.delay = late;
     let verdict = second.gather(&mut world, &step);
     world.provider.controls.delay = 0;
     let p1 = second.read(&mut world, NOTES, P1, 5);
@@ -151,7 +177,7 @@ pub fn players() -> Vec<Player> {
 pub struct Row {
     pub provider: String,
     pub consumer: &'static str,
-    pub in_flight: bool,
+    pub at: At,
     pub bind: BindEnd,
     pub verdict: &'static str,
     pub items: usize,
@@ -167,9 +193,9 @@ pub fn rows() -> Vec<Row> {
     let mut rows = Vec::new();
     for (provider, sides) in providers {
         for player in players() {
-            for in_flight in [false, true] {
-                let with = play(sides, player, true, in_flight);
-                let without = play(sides, player, false, in_flight);
+            for at in [At::StepDone, At::FindInFlight, At::BindInFlight] {
+                let with = play(sides, player, true, at);
+                let without = play(sides, player, false, at);
                 let (verdict, items) = match &with.verdict {
                     Verdict::Go(evidence) => ("go", evidence.items.len()),
                     Verdict::Stop(_) => ("stop", 0),
@@ -178,7 +204,7 @@ pub fn rows() -> Vec<Row> {
                 rows.push(Row {
                     provider: provider.clone(),
                     consumer: player.name,
-                    in_flight,
+                    at,
                     bind: with.bind,
                     verdict,
                     items,
@@ -195,10 +221,7 @@ pub fn print() {
         "restart\tprovider\tconsumer\tat the restart\tbind\tverdict\titems\tthe second principal learns"
     );
     for row in rows() {
-        let at = match row.in_flight {
-            true => "a Find in flight",
-            false => "a step done",
-        };
+        let at = row.at.name();
         let (provider, consumer, bind) = (&row.provider, row.consumer, row.bind);
         let (verdict, items, learned) = (row.verdict, row.items, &row.learned);
         println!("restart\t{provider}\t{consumer}\t{at}\t{bind:?}\t{verdict}\t{items}\t{learned}");

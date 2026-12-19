@@ -117,7 +117,9 @@ impl Consumer {
                 freshness,
             };
         }
-        gaps.retain(|gap| sources[&gap.source].coverage != Coverage::Whole);
+        let keeps = self.picks.every_gap_lacks;
+        let lacking = |report: &SourceReport| report.coverage != Coverage::Whole;
+        gaps.retain(|gap| keeps || sources.get(&gap.source).is_none_or(lacking));
         if self.flaw == Flaw::UnreportedAsWhole || self.picks.unreported_is_whole {
             unreported.clear();
         }

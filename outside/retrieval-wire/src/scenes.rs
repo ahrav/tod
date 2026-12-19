@@ -114,7 +114,16 @@ pub fn players(choice: u8) -> Vec<Player> {
                 ..none
             },
         )],
-        35 => vec![flawed(Flaw::StaleAsFresh)],
+        35 => vec![
+            flawed(Flaw::StaleAsFresh),
+            picked(
+                "both",
+                Picks {
+                    every_gap_lacks: true,
+                    ..none
+                },
+            ),
+        ],
         _ => Vec::new(),
     };
     [vec![FIRST], more, vec![WIDE]].concat()

@@ -8,6 +8,7 @@ pub struct Sides {
     pub hidden_reads_denied: bool,
     pub reads_lag: bool,
     pub stale_among_gaps: bool,
+    pub stale_without_freshness: bool,
 }
 
 pub const CHOICES: [(u8, &str); 8] = [
@@ -31,6 +32,7 @@ impl Sides {
         hidden_reads_denied: false,
         reads_lag: false,
         stale_among_gaps: false,
+        stale_without_freshness: false,
     };
 
     pub const OTHER: Sides = Sides {
@@ -42,6 +44,7 @@ impl Sides {
         hidden_reads_denied: true,
         reads_lag: true,
         stale_among_gaps: true,
+        stale_without_freshness: false,
     };
 
     pub fn only(choice: u8) -> Sides {
@@ -70,6 +73,7 @@ pub struct Picks {
     pub denied_key_is_gone: bool,
     pub finds_after_denied: bool,
     pub confirms_by_find: bool,
+    pub every_gap_lacks: bool,
 }
 
 impl Picks {
@@ -81,6 +85,7 @@ impl Picks {
         denied_key_is_gone: false,
         finds_after_denied: false,
         confirms_by_find: false,
+        every_gap_lacks: false,
     };
 
     pub const WIDE: Picks = Picks {
@@ -91,5 +96,6 @@ impl Picks {
         denied_key_is_gone: false,
         finds_after_denied: true,
         confirms_by_find: true,
+        every_gap_lacks: true,
     };
 }

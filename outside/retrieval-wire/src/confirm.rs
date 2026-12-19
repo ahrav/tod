@@ -47,6 +47,18 @@ pub(crate) fn confirm(
             why: Lacking::Changed,
         });
     }
+    let held = |hit: &Hit| {
+        let item = |item: &Item| (item.source, item.key) == (hit.source, hit.key);
+        let lack = |lack: &Lack| (lack.source, lack.key) == (hit.source, Some(hit.key));
+        items.iter().any(item) || lacks.iter().any(lack)
+    };
+    let unread = second.hits.iter().filter(|hit| !held(hit)).map(|hit| Lack {
+        source: hit.source,
+        key: Some(hit.key),
+        why: Lacking::Changed,
+    });
+    let unread: Vec<Lack> = unread.collect();
+    lacks.extend(unread);
     items.retain(confirmed);
     forgotten
 }

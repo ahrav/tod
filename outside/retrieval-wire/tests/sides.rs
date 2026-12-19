@@ -1,7 +1,7 @@
 use retrieval_wire::cases::{Case, controls, plain, run, under};
 use retrieval_wire::flaw::Flaw;
 use retrieval_wire::scenes::{FIRST, Player, WIDE, WIDE_OTHER, players, scenes};
-use retrieval_wire::sides::{CHOICES, Sides};
+use retrieval_wire::sides::{CHOICES, Picks, Sides};
 use retrieval_wire::twins;
 
 fn red(sides: Sides, player: Player) -> Vec<&'static str> {
@@ -38,7 +38,7 @@ fn the_first_consumer_fails_these_counts_of_cases_over_each_other_side() {
     assert_eq!(red(Sides::FIRST, FIRST).len(), 0);
     assert_eq!(red(Sides::OTHER, FIRST).len(), 41);
     assert_eq!(red(Sides::OTHER, WIDE).len(), 21);
-    assert_eq!(red(Sides::OTHER, WIDE_OTHER).len(), 16);
+    assert_eq!(red(Sides::OTHER, WIDE_OTHER).len(), 17);
 }
 
 #[test]
@@ -58,6 +58,7 @@ fn the_first_provider_shows_these_wrong_rows() {
         "10|first|other|go|OthersKey+WrongRecord|2",
         "15|first|other|go|PartAsWhole|1",
         "27|first|other|go|PartAsWhole|1",
+        "35|first|other|go|PartAsWhole|1",
         "35|first|other|go|PartAsWhole|1",
     ];
     assert_eq!(wrong("first", |_| Sides::FIRST, &[]), rows);
@@ -87,4 +88,50 @@ fn the_replies_of_each_pair_of_worlds_are_equal_on_the_other_side_alone() {
         assert_eq!(row.equal, other != privacy, "{} {}", row.choice, row.name);
         assert_eq!(row.equal == row.wanted_equal, !other, "{}", row.name);
     }
+}
+
+#[test]
+fn each_rule_for_both_sides_fails_these_cases_over_the_first_provider() {
+    let alone = |picks: Picks| {
+        let player = Player {
+            name: "one rule",
+            flaw: Flaw::None,
+            picks,
+        };
+        red(Sides::FIRST, player)
+    };
+    let none = Picks::NONE;
+    let no_case: [&str; 0] = [];
+    let bare = Picks {
+        takes_bare_binding: true,
+        ..none
+    };
+    let ids = Picks {
+        ids_from_store: true,
+        ..none
+    };
+    let gaps = Picks {
+        every_gap_lacks: true,
+        ..none
+    };
+    let after_denied = Picks {
+        finds_after_denied: true,
+        ..none
+    };
+    let confirms = Picks {
+        confirms_by_find: true,
+        ..none
+    };
+    assert_eq!(alone(bare), no_case);
+    assert_eq!(alone(ids), no_case);
+    assert_eq!(alone(gaps), no_case);
+    assert_eq!(
+        alone(after_denied),
+        ["a_denied_read_is_told_and_asked_once"]
+    );
+    let counted = [
+        "the_step_reads_every_hit",
+        "a_step_stops_at_a_changed_revision_or_finds_again",
+    ];
+    assert_eq!(alone(confirms), counted);
 }

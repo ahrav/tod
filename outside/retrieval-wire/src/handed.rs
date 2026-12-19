@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::consumer::{Config, Consumer, Entry};
-use crate::provider::{Provider, matches};
+use crate::provider::{Doc, Provider, matches};
 use crate::step::{Need, Verdict};
 use crate::wire::{Key, OWN, Request, Source};
 
@@ -41,12 +41,20 @@ impl Asker<'_> {
     }
 
     pub fn answer(&self, provider: &Provider, need: &Need) -> BTreeMap<(Source, Key), String> {
+        self.answer_over(provider, &provider.docs, need)
+    }
+
+    pub fn answer_over(
+        &self,
+        provider: &Provider,
+        docs: &BTreeMap<(Source, Key), Doc>,
+        need: &Need,
+    ) -> BTreeMap<(Source, Key), String> {
         let mut answer = BTreeMap::new();
-        for source in &need.sources {
-            for (key, doc) in provider.truth(*source) {
-                if matches(need.query, &doc.text) && self.may_see(provider, *source, key) {
-                    answer.insert((*source, key), doc.text);
-                }
+        for ((source, key), doc) in docs {
+            let asked = need.sources.contains(source);
+            if asked && matches(need.query, &doc.text) && self.may_see(provider, *source, *key) {
+                answer.insert((*source, *key), doc.text.clone());
             }
         }
         answer
@@ -60,32 +68,48 @@ pub fn judge(
     need: &Need,
     verdict: &Verdict,
 ) -> Handed {
+    judge_since(asker, provider, consumer, need, verdict, 0, &[])
+}
+
+pub fn judge_since(
+    asker: &Asker,
+    provider: &Provider,
+    consumer: &Consumer,
+    need: &Need,
+    verdict: &Verdict,
+    from: usize,
+    kept_before: &[(Source, Key)],
+) -> Handed {
     let answer = asker.answer(provider, need);
     let mut tags = BTreeSet::new();
-    let (name, items) = match verdict {
-        Verdict::Go(evidence) => ("go", evidence.items.as_slice()),
-        Verdict::Stop(_) => ("stop", [].as_slice()),
-        Verdict::Cancelled => ("cancelled", [].as_slice()),
+    let (name, items, cut) = match verdict {
+        Verdict::Go(evidence) => ("go", evidence.items.as_slice(), evidence.more),
+        Verdict::Stop(_) => ("stop", [].as_slice(), false),
+        Verdict::Cancelled => ("cancelled", [].as_slice(), false),
     };
+    let lacking = |entry: &Entry| match entry {
+        Entry::Gap(lack) => Some((lack.source, lack.key)),
+        _ => None,
+    };
+    let since = consumer.record.iter().skip(from);
+    let lacks: Vec<(Source, Option<Key>)> = since.filter_map(lacking).collect();
+    let recorded = |source: Source| lacks.iter().any(|(at, _)| *at == source);
     for item in items {
         let slot = (item.source, item.key);
         let tag = match answer.get(&slot) {
             _ if !asker.may_see(provider, item.source, item.key) => Tag::OthersRecord,
             None => Tag::WrongRecord,
-            Some(text) if *text != item.content => Tag::StaleContent,
+            Some(text) if *text != item.content && !recorded(item.source) => Tag::StaleContent,
             Some(_) => continue,
         };
         tags.insert(tag);
     }
-    let lacking = |entry: &Entry| match entry {
-        Entry::Gap(lack) => Some((lack.source, lack.key)),
-        _ => None,
-    };
-    let lacks: Vec<(Source, Option<Key>)> = consumer.record.iter().filter_map(lacking).collect();
     let named = lacks
         .iter()
         .filter_map(|(source, key)| Some((*source, (*key)?)));
-    let known: Vec<(Source, Key)> = consumer.kept_keys().into_iter().chain(named).collect();
+    let kept = consumer.kept_keys().into_iter();
+    let kept = kept.filter(|slot| !kept_before.contains(slot));
+    let known: Vec<(Source, Key)> = kept.chain(named).collect();
     if known
         .iter()
         .any(|(source, key)| !asker.may_see(provider, *source, *key))
@@ -93,9 +117,10 @@ pub fn judge(
         tags.insert(Tag::OthersKey);
     }
     let shown = |slot: &(Source, Key)| items.iter().any(|item| (item.source, item.key) == *slot);
-    let recorded = |source: Source| lacks.iter().any(|(at, _)| *at == source);
-    let left_out = |slot: &&(Source, Key)| !shown(slot) && !recorded(slot.0);
-    if name == "go" && answer.keys().any(|slot| left_out(&slot)) {
+    let then = asker.answer_over(provider, &provider.at_find, need);
+    let left_out =
+        |slot: &&(Source, Key)| then.contains_key(*slot) && !shown(slot) && !recorded(slot.0);
+    if name == "go" && !cut && answer.keys().any(|slot| left_out(&slot)) {
         tags.insert(Tag::PartAsWhole);
     }
     if name != "go" && !answer.is_empty() {

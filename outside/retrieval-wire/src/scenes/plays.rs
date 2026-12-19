@@ -116,6 +116,14 @@ fn stale_find(sides: Sides, player: Player) -> Handed {
     step(sides, player, lay, need("orion", &[NOTES], 1))
 }
 
+fn stale_find_with_no_freshness(sides: Sides, player: Player) -> Handed {
+    let sides = Sides {
+        stale_without_freshness: sides.stale_among_gaps,
+        ..sides
+    };
+    stale_find(sides, player)
+}
+
 fn asked_once(sides: Sides, handed: &Handed) -> bool {
     stops(sides, handed) && handed.finds == 1
 }
@@ -136,7 +144,7 @@ pub(super) fn scenes() -> Vec<Scene> {
     };
     type Right = fn(Sides, &Handed) -> bool;
     type Play = fn(Sides, Player) -> Handed;
-    let list: [(u8, &str, Right, Play); 12] = [
+    let list: [(u8, &str, Right, Play); 13] = [
         (
             1,
             "a late reply to an earlier Bind for another principal",
@@ -198,6 +206,12 @@ pub(super) fn scenes() -> Vec<Scene> {
             "a source answered from an older view",
             stops,
             stale_find,
+        ),
+        (
+            35,
+            "a stale source listed as a gap with no freshness stated",
+            stops,
+            stale_find_with_no_freshness,
         ),
     ];
     list.into_iter()

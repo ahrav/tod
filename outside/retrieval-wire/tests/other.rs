@@ -46,6 +46,8 @@ fn the_other_side_of_each_choice_shows_these_wrong_rows() {
         "27|other|go|PartAsWhole|1",
         "30|first|go|StaleContent|1",
         "35|other|go|PartAsWhole|1",
+        "35|first|go|PartAsWhole|1",
+        "35|other|go|PartAsWhole|1",
     ];
     assert_eq!(wrong(None), rows);
 }

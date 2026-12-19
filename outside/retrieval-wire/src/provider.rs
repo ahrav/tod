@@ -73,6 +73,7 @@ pub struct Provider {
     pub hidden: BTreeSet<(&'static str, Source, Key)>,
     pub controls: Controls,
     pub sides: Sides,
+    pub at_find: BTreeMap<(Source, Key), Doc>,
     pub log: Vec<Request>,
     bindings: BTreeMap<BindingId, Binding>,
     writes: u64,

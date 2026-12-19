@@ -49,6 +49,7 @@ impl Provider {
             Request::Bind(_) if self.controls.outage == Outage::Stated => return Vec::new(),
             Request::Bind(bind) => return vec![(at, Reply::Bind(self.bind(bind)))],
             Request::Find(find) => {
+                self.at_find = self.docs.clone();
                 let reply = self.find(find);
                 for edit in std::mem::take(&mut self.controls.after_find) {
                     self.apply(edit);
@@ -221,9 +222,11 @@ impl Provider {
                     cause: Cause::Stale,
                 });
             }
+            let unjudged = self.sides.stale_among_gaps && self.sides.stale_without_freshness;
+            let stated = (freshness == Freshness::Current || !unjudged).then_some(freshness);
             let report = SourceReport {
                 coverage,
-                freshness: Some(freshness),
+                freshness: stated,
             };
             sources.insert(source, report);
         }
