@@ -48,9 +48,12 @@ The lines: `tod serve: spool: <data>/spool: the acknowledged position <acked> st
 event`; `tod serve: spool: <data>/spool: the read behind position <at> answers <read> of <count> deliveries and ends
 at position <end>`, for a read that answers another count than `<count>` or a batch that ends at another position
 than `<at> + <count>`; a failed read of the spool prints the line of a failed read of `last`, and a failed lookup
-`tod serve: stores: <data>/records: <the error>`. No line holds a delivery's key or a payload byte. `IntakeSpool`
-answers a short batch or a shifted window as damage, which is a failed read, so the line of the read behind a
-position stands for a reader of the port that answers such a batch as a success.
+`tod serve: stores: <data>/records: <the error>`. No line holds a delivery's key or a payload byte. Behind the
+first test the cursor stands at or under the last position, and `IntakeSpool` then answers each read with its
+full count or with damage, which is a failed read; the line of the read behind a position stands for a reader of
+the port that answers a short batch or a shifted window as a success. `IntakeSpool` answers a read that asks for
+more deliveries than stand up to its last position with a short batch, which the first test keeps out of the
+check.
 
 **The bound of the lookup and its cost on a sound root.** The check reads `cursor - acked` deliveries, makes one
 lookup by delivery for each and stops at the first that has no event. It holds no cap of its own: the count is
