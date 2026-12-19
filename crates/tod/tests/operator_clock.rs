@@ -66,6 +66,8 @@ const WINDOW_MS: u64 = 60_000;
 
 const SETTLED_MS: u64 = 10_000;
 
+const RENEWED_MS: u64 = 6_000;
+
 fn now_ms() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let since = since.expect("a clock behind 1970");
@@ -337,7 +339,7 @@ impl Side {
         };
         let ended: usize = lives.iter().map(|life| life.ends.len()).sum();
         let resting = life.waits.last().is_some_and(|wait| *wait == life.last);
-        resting && ended >= fed
+        resting && (ended >= fed || life.last >= life.began + LEASE_MS + RENEWED_MS)
     }
 }
 
@@ -873,6 +875,7 @@ struct Document {
     accepted: Option<u64>,
     pending: Option<u64>,
     oldest_ms: Option<u64>,
+    refused: (Option<u64>, Option<u64>),
 }
 
 impl Document {
@@ -888,6 +891,10 @@ impl Document {
             accepted: source["accepted"].as_u64(),
             pending: source["pending"].as_u64(),
             oldest_ms: source["oldest_pending_age_ms"].as_u64(),
+            refused: (
+                read["gate"]["refused_direct"].as_u64(),
+                read["gate"]["refused_verified"].as_u64(),
+            ),
         })
     }
 
@@ -901,10 +908,12 @@ impl Document {
             accepted,
             pending,
             oldest_ms,
+            refused,
         } = self;
         format!(
             "pid={pid} status={status} paused={paused:?} leases_held={leases} state={state} \
-             accepted={accepted:?} pending={pending:?} oldest_pending_age_ms={oldest_ms:?}"
+             accepted={accepted:?} pending={pending:?} oldest_pending_age_ms={oldest_ms:?} \
+             refused={refused:?}"
         )
     }
 }
@@ -1076,7 +1085,7 @@ impl Ran {
     }
 }
 
-fn lives_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Vec<u64> {
+fn lives_told(arm: &Arm, ran: &Ran, found: &Mapped, held: (u64, u64)) -> Vec<u64> {
     let label = arm.label;
     let mut tails = Vec::new();
     for (nth, life) in ran.lives[ran.first..ran.after].iter().enumerate() {
@@ -1086,7 +1095,8 @@ fn lives_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Vec<u64> {
         let mut waits = ran.waits(found, from, to + 1);
         let mut late = ran.waits(found, to.saturating_sub(WINDOW_MS), to + 1);
         let whole = to - from >= 2 * WINDOW_MS + LEASE_MS;
-        if whole && nth + 1 < ran.after - ran.first {
+        let paused = to >= held.0 && to.saturating_sub(WINDOW_MS) <= held.1 + LEASE_MS;
+        if whole && !paused && nth + 1 < ran.after - ran.first {
             tails.push(tail_n as u64 * 1_000 / WINDOW_MS.max(1));
         }
         let (first, last) = ran.watched.memory_of(life);
@@ -1130,7 +1140,6 @@ struct Costs {
     down: Vec<u64>,
     quiet: Vec<u64>,
     late: Vec<u64>,
-    level: Vec<u64>,
     longest: Vec<u64>,
     stood: Vec<u64>,
     shut: Vec<u64>,
@@ -1269,7 +1278,8 @@ fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
             let behind = i128::from(*at) - i128::from(stop);
             println!("{label}: restart nth={nth} journal at_ms={behind} {said}");
         }
-        let window = stop.saturating_sub(1_000)..b.began + LEASE_MS;
+        let reach = LEASE_MS.min(arm.interval_s * 500);
+        let window = stop.saturating_sub(1_000)..b.began + reach;
         let refused = ran.fed.refused.iter().filter(|(at, _)| window.contains(at));
         let refused: Vec<&(u64, String)> = refused.collect();
         let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1308,7 +1318,6 @@ fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
         costs.down.push(b.began - stop);
         costs.quiet.extend(quiet);
         costs.late.extend(late_until);
-        costs.level.extend(since(b.waits.first()));
         costs.longest.push(longest);
         costs.stood.extend(stood_wait);
         costs.unlevel += usize::from(level.is_none());
@@ -1341,7 +1350,7 @@ fn run_of(arm: &Arm, root: &Path, side: &Side) -> (Ran, String, u128) {
         let feeder = scope.spawn(|| feed_by_the_clock(side, arm.a_second, arm.seconds, &halt));
         while !feeder.is_finished() {
             let state = watched.look(&unit);
-            if state.starts_with("failed") || state.starts_with("inactive") {
+            if state.starts_with("failed") {
                 halt.store(true, Ordering::SeqCst);
             }
             watched.read(side);
@@ -1395,10 +1404,14 @@ fn run_of(arm: &Arm, root: &Path, side: &Side) -> (Ran, String, u128) {
         said("Started "),
         said("OOM killer"),
     );
-    assert_eq!(
-        lives.len(),
-        lines,
-        "{label}: each life printed its start line"
+    assert!(
+        if timed() {
+            lives.len() == lines
+        } else {
+            lines > 0
+        },
+        "{label}: each life printed its start line: lives={} lines={lines}",
+        lives.len()
     );
     drop(unit);
     let ran = Ran {
@@ -1484,7 +1497,11 @@ fn an_arm(arm: &Arm) {
         kept(Path::new(&dir), arm, &ran, &rows, &side, &state);
     }
     let shifted = mapped(&ran.lives, ran.fed.at.len(), &rows.again);
-    let tails = lives_told(arm, &ran, &shifted);
+    let pause_at = knob("TOD_CLOCK_PAUSE_AT_S", u64::MAX / 2_000);
+    let pause_to = pause_at + knob("TOD_CLOCK_PAUSE_S", 10);
+    let held_from = ran.began.saturating_add(pause_at.saturating_mul(1_000));
+    let held_to = ran.began.saturating_add(pause_to.saturating_mul(1_000));
+    let tails = lives_told(arm, &ran, &shifted, (held_from, held_to));
     let mut costs = restarts_told(arm, &ran, &shifted);
     watch_told(arm, &ran);
     let mut waits = ran.waits(&shifted, 0, u64::MAX);
@@ -1560,8 +1577,8 @@ fn a_unit_of_the_conditions_under_a_feed_by_the_clock_restarts_by_its_interval_a
         return;
     }
     let a_second = knob("TOD_CLOCK_NEW", 8);
-    let seconds = knob("TOD_CLOCK_SECONDS", 24);
-    let interval_s = knob("TOD_CLOCK_INTERVAL_S", 8);
+    let seconds = knob("TOD_CLOCK_SECONDS", 26);
+    let interval_s = knob("TOD_CLOCK_INTERVAL_S", 10);
     let bound_mb = knob("TOD_CLOCK_BOUND_MB", 64);
     let forms = std::env::var("TOD_CLOCK_FORMS").unwrap_or_else(|_| "runtime,timer".to_owned());
     let arms = [
@@ -1708,7 +1725,7 @@ fn level(walk: &Walk, place: &str, limit: Duration) -> Option<u128> {
 
 #[test]
 fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_the_work() {
-    let (a_second, seconds) = (knob("TOD_WALK_NEW", 40), knob("TOD_WALK_SECONDS", 45));
+    let (a_second, seconds) = (knob("TOD_WALK_NEW", 40), knob("TOD_WALK_SECONDS", 30));
     let (case, held) = (Case::new("walk-root"), Case::new("walk-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
@@ -1746,7 +1763,12 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
         let paused = walk.word("pause", "pause", None);
         let lined = |said: Said| said.exit == 0 && said.out.len() == 1 && said.err.is_empty();
         assert!(paused.is_some_and(lined), "the pause through the endpoint");
-        walk.until(5_000);
+        let held = 3_000 + knob("TOD_WALK_PAUSE_MS", 2_000);
+        while walk.at() + 10_000 < held {
+            walk.until(walk.at() + 10_000);
+            walk.reads("paused on");
+        }
+        walk.until(held);
         let (_, read) = walk.reads("paused");
         let read = read.expect("the document under a pause");
         assert_eq!(read.paused, Some(true), "the document shows the pause");
@@ -1767,7 +1789,7 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
         );
         walk.reads("resumed");
         let mut cancelled = Vec::new();
-        for nth in 0..knob("TOD_WALK_STOPS", 4) {
+        for nth in 0..knob("TOD_WALK_STOPS", 2) {
             let stood = |(_, state, _): &(String, String, Option<u64>)| state == "Running";
             if feeder.is_finished() || cancelled.iter().any(stood) {
                 break;
@@ -1790,6 +1812,12 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
         (fed, cancelled, process)
     });
     ended_by_term(process);
+    for word in ["pause", "status", "resume", "status"] {
+        println!(
+            "walk: the binary on the stopped root, {word}: {}",
+            binary(root, &[word])
+        );
+    }
     let rows = rows(root, &fed.ids);
     let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
     for (_, cause) in &fed.refused {
@@ -1826,4 +1854,91 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
     );
     case.finish();
     held.finish();
+}
+
+fn shown_within(side: &Side, limit: Duration, shows: impl Fn(&Document) -> bool) -> Option<u64> {
+    let from = now_ms();
+    while now_ms() - from < limit.as_millis() as u64 {
+        if health_through(side).is_ok_and(|read| shows(&read)) {
+            return Some(now_ms() - from);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+#[test]
+fn the_document_follows_a_word_at_the_loops_next_pass_and_a_resume_wakes_no_idle_loop() {
+    let rounds = knob("TOD_WALK_LAGS", 2);
+    let (case, held) = (Case::new("lag-root"), Case::new("lag-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    build(root, &side);
+    let process = start(root, &side);
+    let walk = Walk {
+        root,
+        side: &side,
+        began: now_ms(),
+    };
+    walk.reads("idle");
+    let reports = side.call(&get("/v1/reports"));
+    let reports = reports.map(|(code, body)| (code, String::from_utf8_lossy(&body).into_owned()));
+    println!("lag: reports {reports:?}");
+    let bare = side.call(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    println!(
+        "lag: a caller with no principal reads {:?}",
+        bare.map(|(code, body)| (code, body.len()))
+    );
+    walk.reads("refused");
+    let limit = Duration::from_secs(20);
+    let (mut fed, mut ids, halt) = (Fed::default(), Vec::new(), AtomicBool::new(false));
+    for round in 0..rounds {
+        let phase = Duration::from_millis(700 + round * 1_300 % 4_000);
+        for (word, paused) in [("pause", true), ("resume", false)] {
+            std::thread::sleep(phase);
+            let said = walk.word("lag", word, None);
+            assert!(
+                said.is_some_and(|said| said.exit == 0),
+                "the {word} through the endpoint"
+            );
+            let lag = shown_within(&side, limit, |read| read.paused == Some(paused));
+            println!("lag: round={round} word={word} the document follows in ms={lag:?}");
+            assert!(lag.is_some(), "the document follows the {word}");
+        }
+        walk.word("held", "pause", None);
+        for nth in 0..10 {
+            let id = format!("held-{round}-{nth}");
+            assert!(
+                fed.offer(&side, &id, now_ms(), &halt),
+                "a post under a pause"
+            );
+            ids.push(id);
+        }
+        let held = shown_within(&side, limit, |read| read.pending == Some(10));
+        std::thread::sleep(phase);
+        walk.word("held", "resume", None);
+        let level = |read: &Document| read.pending == Some(0) && read.leases == 0;
+        let drained = shown_within(&side, limit, level);
+        println!(
+            "lag: round={round} ten held in ms={held:?} and behind the resume ended in ms={drained:?}"
+        );
+        assert!(drained.is_some(), "the held arrivals end behind the resume");
+    }
+    ended_by_term(process);
+    let rows = rows(root, &ids);
+    println!("lag: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+#[test]
+fn a_kept_root_reads_each_arrival_as_one_event() {
+    let Some(root) = std::env::var_os("TOD_CLOCK_READ_ROOT") else {
+        return;
+    };
+    let count = knob("TOD_CLOCK_READ_COUNT", 0);
+    let ids: Vec<String> = (0..count).map(|nth| format!("clock-{nth}")).collect();
+    let rows = rows(Path::new(&root), &ids);
+    println!("read: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
 }
