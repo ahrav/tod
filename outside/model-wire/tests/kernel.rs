@@ -553,13 +553,13 @@ fn a_reply_past_its_bounds_settles_the_provider_bill_over_the_wire_adapter() {
         let mut sum = Figures::default();
         for _ in 0..3 {
             rig::arm(&subject.provider, Event::Overrun);
-            let before = sum.charged;
+            let (before, held) = (sum.charged, sum.held);
             let row = world.turn(Event::Overrun, &policy, NO_LIMIT, &mut sum);
-            let charge = sum.charged - before;
+            let (charge, hold) = (sum.charged - before, sum.held - held);
             let bills = subject.provider.billed();
             let bill = *bills.last().expect("a billed request");
             println!(
-                "{model} {limit}\t{}\t{}\tcharge {charge}\tbill {bill}",
+                "{model} {limit}\t{}\t{}\thold {hold}\tcharge {charge}\tbill {bill}",
                 row.outcome, row.charge
             );
             assert_eq!(row.outcome, "Faulted Retry");

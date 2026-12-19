@@ -24,6 +24,7 @@ const ROOMY: u64 = 1 << 50;
 enum Bill {
     TwiceTheQuote,
     HalfTheQuote,
+    Nothing,
     Unstated,
 }
 
@@ -56,6 +57,7 @@ impl ModelAccess for Faults {
         let _served = self.inner.call(correlation, request);
         let billed = match self.bill {
             Bill::TwiceTheQuote => Some(Cost::from_billionths(quote.billionths() * 2)),
+            Bill::Nothing => Some(Cost::from_billionths(0)),
             Bill::HalfTheQuote => Some(Cost::from_billionths(quote.billionths() / 2)),
             Bill::Unstated => None,
         };
@@ -181,7 +183,7 @@ impl World {
 #[test]
 fn a_fault_that_carries_its_cost_settles_that_cost_whole() {
     for fault in ModelFault::ALL {
-        for bill in [Bill::TwiceTheQuote, Bill::HalfTheQuote] {
+        for bill in [Bill::TwiceTheQuote, Bill::HalfTheQuote, Bill::Nothing] {
             let world = world(fault, bill, ROOMY);
             let outcome = world.turn(0);
             let (quote, billed) = world.last();
