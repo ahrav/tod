@@ -1,6 +1,7 @@
 //! Tod's script crate. `cargo xtask formal` runs the formal lanes of `lanes::LANES`.
 #![forbid(unsafe_code)]
 
+mod control;
 mod digests;
 mod formal;
 mod kani;
@@ -18,6 +19,7 @@ fn main() -> ExitCode {
         .collect();
     let status = match args.split_first() {
         Some((word, rest)) if word == "sensitivity" => sensitivity::main(rest),
+        Some((word, rest)) if word == "control" => control::main(rest),
         Some((word, rest)) if word == "scaled" => scaled::main(rest),
         _ => formal::main(&args),
     };

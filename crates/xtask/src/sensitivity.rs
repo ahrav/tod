@@ -364,7 +364,7 @@ pub fn lines(plan: &Plan, readings: &[Vec<f64>]) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-fn bench(measure: &str, side: &Side) -> Result<f64, String> {
+pub(crate) fn bench(measure: &str, side: &Side) -> Result<f64, String> {
     let output = Command::new("cargo")
         .args(["bench", "-p", "tod", "--bench", measure])
         .current_dir(&side.dir)
