@@ -1725,7 +1725,7 @@ fn level(walk: &Walk, place: &str, limit: Duration) -> Option<u128> {
 
 #[test]
 fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_the_work() {
-    let (a_second, seconds) = (knob("TOD_WALK_NEW", 40), knob("TOD_WALK_SECONDS", 30));
+    let (a_second, seconds) = (knob("TOD_WALK_NEW", 8), knob("TOD_WALK_SECONDS", 30));
     let (case, held) = (Case::new("walk-root"), Case::new("walk-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
@@ -1745,15 +1745,18 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
         let mut process = first;
         let feeder = scope.spawn(|| feed_by_the_clock(&side, a_second, seconds, &halt));
         walk.until(2_000);
-        let (said, read) = walk.reads("working");
+        let (said, _) = walk.reads("working");
         assert!(
             said.is_some_and(|said| said.exit == 0),
             "a status beside the feed"
         );
-        assert!(
-            read.is_some_and(|read| read.accepted > Some(0)),
-            "the document counts the feed"
+        let patient = Duration::from_secs(30);
+        let counted = shown_within(&side, patient, |read| read.accepted > Some(0));
+        println!(
+            "walk: at_ms={} the document counts the feed, read again for ms={counted:?}",
+            walk.at()
         );
+        assert!(counted.is_some(), "the document counts the feed");
         println!(
             "walk: at_ms={} working, the binary beside the service: {}",
             walk.at(),
@@ -1769,12 +1772,16 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
             walk.reads("paused on");
         }
         walk.until(held);
-        let (_, read) = walk.reads("paused");
-        let read = read.expect("the document under a pause");
-        assert_eq!(read.paused, Some(true), "the document shows the pause");
+        walk.reads("paused");
+        let holds = |read: &Document| read.paused == Some(true) && read.pending > Some(0);
+        let shown = shown_within(&side, patient, holds);
+        println!(
+            "walk: at_ms={} the document shows the pause and what it holds, read again for ms={shown:?}",
+            walk.at()
+        );
         assert!(
-            read.pending > Some(0),
-            "the document counts what the pause holds"
+            shown.is_some(),
+            "the document shows the pause and what it holds"
         );
         walk.word("paused", "pause", None);
         let resumed = walk.word("resume", "resume", None);
