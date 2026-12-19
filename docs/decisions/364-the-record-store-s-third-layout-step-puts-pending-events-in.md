@@ -131,7 +131,7 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 |---|---|---|
 | `36-layout-steps-under-user-version.md`, lines 9 to 11 | "a step only adds a table, a column or an index; a later projection arrives as an added column, a partial index and a bounded backfill outside `open`." | The third step moves every row into a new rowid table, drops the old table with its indexes, makes the twelve indexes again on the new table and fills a column inside `open`'s write transaction. It loses no row, no column and no record. |
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 93 and 94 | "the bounded backfill for a later projection (a populated older store is refused, and a backfill waits for the first deployed store)" | A store of layout 2 that holds records takes the third step in `open`, with its fill; a store of layout 1 that holds a record is refused as before. |
-| the same entry, lines 54 to 56 | "the measurement against the busy timeout that "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step that changes `record` on a store whose record table holds rows." | The third step is the first that changes `record` on a store whose table holds rows. The section "What the step costs on a store that stands" gives the figures read so far: the busy timeout and the whole step were read on earlier builds of the step, one with no fill and one whose fill held every pending event's pair, so the times of the step that lands are still to be read. |
+| the same entry, lines 54 to 56 | "the measurement against the busy timeout that "Layout steps under `user_version`" asks of the first step that changes `record` moves to the first layout step that changes `record` on a store whose record table holds rows." | The third step is the first that changes `record` on a store whose table holds rows. The section "What the step costs on a store that stands" gives the figures read so far: the busy timeout was read on an earlier build of the step with no fill, and the whole step's times on the step that lands, at `cedc726f`, with the file in the page cache. |
 | `37-index-columns-from-index-entries.md`, lines 4 to 6 | "Every put writes all five index columns, set or null: `delivery`, `pending_source`, `pending_correlation` and `open_wait_task` from `index_entries` of the record, and `pending_since` from the event's `created_at` beside its source entry" | A put also writes `pending_compartment` from the event's compartment beside its source entry; like `pending_since` it comes from the event itself and from no entry. |
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 47 to 49 | "The landed entry of a source's pending events is answered by `records_with` through the landed index on `(pending_source, pending_since)`, so each page sorts that source's pending events" | The index stands in key order behind the source with `pending_since` among its columns: a page finds its own rows, and the summary reads the same index. |
 | the same entry, lines 41 to 43 | "The two time columns take partial indexes on `(column, key)`, so `(column, key) > (?, ?)` seeks to the cursor with no sort of a time group; the six equality columns take single-column partial indexes." | The two time indexes stand as `(column, key, kind)` and the six equality indexes of the second step as `(column, kind, key)`: a rowid table's index entry holds the row's number where the keyed table's held the key, so each index holds the key's columns behind its own, and each read still seeks its cursor with no sort. |
@@ -200,15 +200,17 @@ binary's step will meet stores that stand, and this step is the first that chang
   such as `record_delivery` with one entry an event. Where no directory
   takes them, `open` fails at "run the pending layout steps" ahead of the step's `COMMIT` and the store stays at
   layout 2; the log can already hold frames that the transaction spilled.
-- The fill and the whole step, measured on builds of S's and Ln's production code at `42a435f9` and `585fb8a2` with the file in the page cache, by `open` of a
-  store of layout 2 built by SQL, three runs each, release build, host load 1.9 to 2.1: 12.2 to 14.5 ms at 1,000
-  small pending events (a file of 389,120 bytes ahead of the step), 603.6 to 613.4 ms at 100,000 (32,841,728
-  bytes) and 3,524 to 3,548 ms over 256 pending events of 1,044,602-byte bodies (268,668,928 bytes). Form S, the
-  form left, read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms on the same stores. These times are
-  of the fill that held every pending event's pair ahead of its first write and walked the table's events; the
-  fill that lands reads the index in pages of 64, and its times are not read here. The times include the fill's
-  second write of each pending row. The six measures
-  run on stores made at layout 3 and do not see the step.
+- The fill and the whole step, measured at `cedc726f`, the step and the fill as they land, with the file in the
+  page cache, by `open` of a store of layout 2 built by SQL, three runs each, release build, host load 0.7 to
+  0.9: 15.0 to 15.3 ms at 1,000 small pending events (a file of 389,120 bytes ahead of the step), 559.3 to
+  564.2 ms at 100,000 (32,841,728 bytes) and 2,983 to 2,997 ms over 256 pending events of 1,044,602-byte bodies
+  (268,668,928 bytes). The fill reads the index in pages of 64. In the same minutes, on the same stores, the
+  build at `e338787e`, whose fill held every pending event's pair ahead of its first write and walked the
+  table's events, read 14.0 to 14.2 ms, 554.3 to 556.9 ms and 2,960 to 2,987 ms. The two forms were read
+  beside each other on an earlier day at host load 1.9 to 2.1, with that earlier fill: form S, the form left,
+  at `42a435f9` read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms, and form Ln at `585fb8a2` read
+  12.2 to 14.5 ms, 603.6 to 613.4 ms and 3,524 to 3,548 ms. The times include the fill's second write of each
+  pending row. The six measures run on stores made at layout 3 and do not see the step.
 
 The limit for the step that comes next: a later layout step that makes an index anew on a standing store reads the
 whole table under the write lock, so its ticket weighs a read of the file ahead of the lock, or a form that walks
