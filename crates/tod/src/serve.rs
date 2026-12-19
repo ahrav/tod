@@ -1,4 +1,6 @@
 pub mod args;
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+pub mod endpoints;
 pub mod health;
 pub mod host;
 pub mod layout;
@@ -17,23 +19,26 @@ use std::{
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
     time::Duration,
 };
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-use tod_listener_https::{Answer, Code, Handler};
 #[cfg(feature = "host-os")]
 use tod_store_sqlite::HostClock;
 
 use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
+    endpoints::{Endpoints, Sink},
     health::{HealthFile, Reason, Status},
-    run::{Faults, Stepper},
+    run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
-use self::{host::HostFns, run::Wait};
+use self::{
+    host::HostFns,
+    run::{Wait, Wake},
+};
 
 pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 
@@ -41,6 +46,7 @@ pub type Stops = Arc<dyn Fn(Stop<'_>) + Send + Sync>;
 pub struct Host {
     pub store_clock: HostClock,
     pub wait: Wait,
+    pub wake: Wake,
     pub stops: Stops,
     pub fns: HostFns,
     #[cfg(feature = "listener-https")]
@@ -152,9 +158,9 @@ pub fn entry(
     else {
         return 1;
     };
-    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
+    let Ok(stepper) = Stepper::new(ports.clone(), wired.fixed.runner.clone()) else {
         return run::unhealthy(&mut health);
     };
     let settled = if wired.listener.wired() {
@@ -162,8 +168,28 @@ pub fn entry(
     } else {
         Status::Unhealthy(Reason::Gate)
     };
+    let refusals = wired.listener.refusals();
+    let refused: run::Refused = Box::new(move || {
+        let read = refusals.read();
+        GateCounts {
+            direct: read.direct,
+            verified: read.verified,
+        }
+    });
+    let board = Board::new(&stepper, &health, wired.opened.spool.clone(), refused);
+    let settled_flag = Arc::new(AtomicBool::new(false));
+    let handler = endpoints::handler(Endpoints {
+        producer: wired.producer,
+        wake: host.wake,
+        stops: host.stops.clone(),
+        shown: board.shown.clone(),
+        ports,
+        root: root.to_path_buf(),
+        sink: Sink::new(&wired.layout, &wired.opened),
+        settled: settled_flag.clone(),
+    });
     let address = wired.listener.address();
-    let Ok(_serving) = wired.listener.serve(unavailable()) else {
+    let Ok(_serving) = wired.listener.serve(handler) else {
         return listener_down(&mut health);
     };
     let Ok(announcer) = announce(address) else {
@@ -172,75 +198,13 @@ pub fn entry(
     if health.write(settled).is_err() {
         return 1;
     }
+    settled_flag.store(true, Ordering::Release);
+    board.post(&stepper, &health);
     let receipt = announcer.release();
-    let status = run::run(stepper, &faults, host.wait, &host.stops, &mut health);
+    let wait = host.wait;
+    let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
     if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         return 1;
     }
     status
-}
-
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn unavailable() -> Handler {
-    Box::new(|_, body| drained(body))
-}
-
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn drained(body: &mut dyn std::io::Read) -> Answer {
-    let _ = std::io::copy(body, &mut std::io::sink());
-    Answer {
-        code: Code::Unavailable,
-        body: Vec::new(),
-    }
-}
-
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-#[cfg(test)]
-mod tests {
-    use std::io::{self, Read};
-
-    use super::*;
-
-    struct Upload {
-        left: usize,
-        fails_at: Option<usize>,
-        ended: bool,
-    }
-
-    impl Read for Upload {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.fails_at == Some(self.left) {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            let taken = buf.len().min(self.left).min(4096);
-            self.left -= taken;
-            self.ended = taken == 0;
-            Ok(taken)
-        }
-    }
-
-    #[test]
-    fn the_placeholder_reads_an_upload_to_its_end_and_then_answers_the_empty_503() {
-        let mut upload = Upload {
-            left: 1_048_576,
-            fails_at: None,
-            ended: false,
-        };
-        let answer = drained(&mut upload);
-        assert!(
-            upload.left == 0 && upload.ended,
-            "the handler read the upload's every byte and its end: {} left",
-            upload.left
-        );
-        assert_eq!((answer.code, answer.body), (Code::Unavailable, Vec::new()));
-
-        let mut failing = Upload {
-            left: 8192,
-            fails_at: Some(4096),
-            ended: false,
-        };
-        let answer = drained(&mut failing);
-        assert_eq!(failing.left, 4096, "a read that fails ends the reading");
-        assert_eq!((answer.code, answer.body), (Code::Unavailable, Vec::new()));
-    }
 }

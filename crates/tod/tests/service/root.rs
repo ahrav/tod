@@ -123,8 +123,13 @@ pub fn wired(case: &Case, clock: &StoreClock) -> Wired {
 
 #[cfg(feature = "listener-https")]
 pub fn wired_at(root: &Path, clock: &StoreClock) -> Wired {
+    wired_with(root, clock, &keys())
+}
+
+#[cfg(feature = "listener-https")]
+pub fn wired_with(root: &Path, clock: &StoreClock, keys: &Keys) -> Wired {
     let args = tod::serve::args::parse(LINE.map(Into::into)).expect("the deployment's line");
-    let stand_in = StandIn::serving(&keys());
+    let stand_in = StandIn::serving(keys);
     let stops: Stops = Arc::new(|_: Stop<'_>| {});
     let reads = reads(&stand_in);
     let wired = wire::wire(&args, root, &clock.host(), &stops, reads, fns());
