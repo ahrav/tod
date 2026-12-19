@@ -5,6 +5,7 @@ use crate::step::Verdict;
 use crate::wire::{Key, Version};
 use crate::world::World;
 
+pub mod apart;
 mod check;
 pub mod judged;
 mod lay;

@@ -42,19 +42,21 @@ impl Scope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Bind {
     pub scope: Scope,
     pub session: Option<&'static str>,
     pub version: Version,
+    pub id: Option<RequestId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Binding {
     pub id: BindingId,
     pub version: Version,
     pub scope: Scope,
     pub ends: Option<Tick>,
+    pub request: Option<RequestId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,5 +202,32 @@ impl Reply {
             Reply::Find(reply) => reply.binding,
             Reply::Read(reply) => reply.binding,
         }
+    }
+}
+
+impl std::fmt::Debug for Bind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Bind");
+        shown.field("scope", &self.scope);
+        shown.field("session", &self.session);
+        shown.field("version", &self.version);
+        if let Some(id) = &self.id {
+            shown.field("id", id);
+        }
+        shown.finish()
+    }
+}
+
+impl std::fmt::Debug for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("Binding");
+        shown.field("id", &self.id);
+        shown.field("version", &self.version);
+        shown.field("scope", &self.scope);
+        shown.field("ends", &self.ends);
+        if let Some(request) = &self.request {
+            shown.field("request", request);
+        }
+        shown.finish()
     }
 }

@@ -60,7 +60,7 @@ struct Out {
     tags: BTreeSet<Tag>,
 }
 
-fn made(sides: Sides, lacks_for: Option<&'static str>, third: bool) -> (World, Config) {
+pub(super) fn made(sides: Sides, lacks_for: Option<&'static str>, third: bool) -> (World, Config) {
     let mut provider = provider();
     provider.sides = sides;
     provider.put(NOTES, Key("p1"), "orion private plan");

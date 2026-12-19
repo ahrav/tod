@@ -23,7 +23,7 @@ fn of(sums: &[(String, usize)], name: &str) -> usize {
 fn every_function_of_the_consumer_by_rule_holds_a_rule_of_the_table() {
     let sums = sums();
     assert_eq!(of(&sums, "lines in functions with no rule in the table"), 0);
-    assert_eq!(of(&sums, "lines in functions that hold a rule"), 437);
+    assert_eq!(of(&sums, "lines in functions that hold a rule"), 438);
 }
 
 #[test]
@@ -39,5 +39,5 @@ fn the_parts_of_the_table_add_up_to_the_six_files() {
     ];
     let added: usize = parts.iter().map(|name| of(&sums, name)).sum();
     assert_eq!(added, of(&sums, "all lines of the six files"));
-    assert_eq!(added, 531);
+    assert_eq!(added, 532);
 }

@@ -28,6 +28,7 @@ impl Consumer {
             scope: asked.clone(),
             session,
             version: self.config.version,
+            id: None,
         };
         let slot = (self.config.workspace, session.unwrap_or_default());
         let resumes = self.flaw == Flaw::ResumesBinding;

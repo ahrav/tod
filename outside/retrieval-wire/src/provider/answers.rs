@@ -159,8 +159,10 @@ impl Provider {
                     operations: asked.operations.clone(),
                 },
                 ends: self.term.or(self.sides.term).map(|term| now + term),
+                request: None,
             },
         };
+        binding.request = bind.id;
         self.bindings.insert(binding.id, binding.clone());
         self.sessions
             .insert(binding.id, (asked.workspace, bind.session));

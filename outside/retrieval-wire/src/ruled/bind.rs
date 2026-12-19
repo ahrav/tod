@@ -23,6 +23,7 @@ impl Ruled {
             scope: asked.clone(),
             session,
             version: self.config.version,
+            id: None,
         };
         link.send(Request::Bind(bind));
         let until = link.now() + self.config.bind_wait;
