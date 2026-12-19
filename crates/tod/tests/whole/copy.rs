@@ -1,13 +1,19 @@
 use std::fs::{self, DirBuilder, Permissions};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
-use tod::serve::layout::Layout;
+use tod::serve::layout::{Layout, SPOOL};
+use tod::serve::setup::source as source_id;
 use tod::stores::RECORDS;
+use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::records::Key;
+use tod_intake_spool::IntakeSpool;
+use tod_store_sqlite::{SqliteStore, system_clock};
 
 use crate::feed::unix_ms;
 use crate::number;
@@ -17,6 +23,8 @@ const ORDER: &str = "TOD_WHOLE_COPY_ORDER";
 const PAUSES: &str = "TOD_WHOLE_COPY_PAUSES_MS";
 const LOCK: &str = "TOD_WHOLE_COPY_LOCK";
 const LOCK_WAIT_MS: &str = "TOD_WHOLE_COPY_LOCK_WAIT_MS";
+const LOCK_STORES: &str = "TOD_WHOLE_COPY_LOCK_STORES";
+const FIT: &str = "TOD_WHOLE_COPY_FIT";
 const CHECK: &str = "TOD_WHOLE_CHECK";
 const ENGINE_FILE: &str = ".db";
 const STORES: &str = "records,blobs,spool";
@@ -104,6 +112,7 @@ pub fn backup(root: &Path) -> i32 {
         }
     }
     let mut failed = 0;
+    let through = number(LOCK_STORES).unwrap_or(usize::MAX);
     for (index, store) in order.split(',').enumerate() {
         let (from, into) = (data.join(store), copy.join(store));
         made.create(&into).expect("the store's directory in the copy");
@@ -131,15 +140,49 @@ pub fn backup(root: &Path) -> i32 {
                 started.elapsed().as_millis()
             );
         }
+        if index + 1 == through {
+            free(lock.take(), began);
+        }
         std::thread::sleep(Duration::from_millis(pauses.get(index).copied().unwrap_or(0)));
     }
+    free(lock, began);
+    println!("backup order={order} took_ms={} failed={failed}", began.elapsed().as_millis());
+    if failed == 0 && std::env::var_os(FIT).is_some() && !fits(&copy) {
+        return 4;
+    }
+    i32::from(failed > 0)
+}
+
+fn free(lock: Option<Connection>, began: Instant) {
     if let Some(held) = lock {
         let freed = held.execute_batch("ROLLBACK");
         let (held_ms, now) = (began.elapsed().as_millis(), unix_ms());
         println!("lock records held_ms={held_ms} unix_ms={now} freed={freed:?}");
     }
-    println!("backup order={order} took_ms={} failed={failed}", began.elapsed().as_millis());
-    i32::from(failed > 0)
+}
+
+fn fits(copy: &Path) -> bool {
+    let store = SqliteStore::open(&copy.join(RECORDS), Arc::new(system_clock));
+    let spool = IntakeSpool::open(&copy.join(SPOOL));
+    let (Ok(store), Ok(spool)) = (store, spool) else {
+        println!("fit opened=false");
+        return false;
+    };
+    let cursor = match store.get(&Key::SourceCursor(source_id())) {
+        Ok(Some(row)) => match row.record() {
+            Record::SourceCursor(cursor) => Some(cursor.position),
+            _ => None,
+        },
+        _ => None,
+    };
+    let ends = (spool.acked(&source_id()), spool.last(&source_id()));
+    let fit = match (&ends, cursor) {
+        ((Ok(acked), Ok(last)), Some(at)) => *acked <= at && at <= *last,
+        ((Ok(_), Ok(_)), None) => true,
+        _ => false,
+    };
+    println!("fit cursor={cursor:?} ends={ends:?} fits={fit}");
+    fit
 }
 
 fn checked(file: &Path, pragma: &str) -> (String, usize) {
