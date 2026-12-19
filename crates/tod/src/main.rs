@@ -8,7 +8,11 @@ use tod::drill::{self, Recovery};
 use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::serve::health;
+use tod::serve::layout::Layout;
 use tod::stores::{self, Lock, Stores, Unlocked};
+use tod_core::ports::clock::Clock;
+use tod_host_os::OsClock;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -62,7 +66,15 @@ fn main() -> ExitCode {
         Ok(Line::Operator(command)) => match leased(command.root()) {
             Err(Exit::Held) => held(&command, &mut out, &mut err),
             Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
+                };
+                let clause = beside.map(|text| format!(": {text}")).unwrap_or_default();
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok((stores, _lease)) => {
@@ -73,7 +85,15 @@ fn main() -> ExitCode {
                 // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
                 // the model stand-in.
                 let ports = operator::ports(Arc::new(stores.records), Arc::new(stores.blobs));
-                operator::run(&command, &ports, &mut out, &mut err)
+                // `status` reads host time through `Beside::host`, which calls `OsClock::system().now()`.
+                let beside = operator::Beside {
+                    host: Some(Box::new(|| OsClock::system().now())),
+                    service: match command {
+                        Command::Status { .. } => health::beside(command.root()),
+                        _ => None,
+                    },
+                };
+                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
         },
     };
