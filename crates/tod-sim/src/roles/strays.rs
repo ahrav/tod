@@ -16,7 +16,10 @@ use tod_kernel::{CheckStage, KernelError};
 use crate::plan_tasks::request;
 use crate::ports::Verb;
 use crate::report::{Failure, FailureId};
-use crate::roles::{Class, Did, Role, attempt, classify, fenced, planned, step_verb, unclassified};
+use crate::roles::{
+    Class, Did, Role, attempt, bound, classify, closed, fenced, planned, settled as dispatched,
+    step_verb, stored, unclassified,
+};
 use crate::slot::{Attempt, Phase, SlotContext};
 
 pub const KIND_STRAY: u16 = 0x0701;
@@ -360,7 +363,11 @@ fn owed(form: Form, call: &Call) -> KernelError {
     }
 }
 
-fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
+fn make(
+    ctx: &mut SlotContext,
+    call: Call,
+    verdict: &mut Result<(), Failure>,
+) -> Option<Result<(), KernelError>> {
     match call {
         Call::Claim(task) => {
             let answer = ctx.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
@@ -368,16 +375,19 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
         }
         Call::Bind(event) => {
             let answer = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            *verdict = bound(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Reconcile(id) => {
             let answer = ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id));
+            *verdict = stored(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Receipt(id) => {
             let receipt = Receipt::new("stray").ok()?;
             let verb = Verb::RecordReceipt(id);
             let answer = ctx.call(verb, None, |kernel| kernel.record_receipt(id, receipt));
+            *verdict = stored(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Cancel(task) => Some(ctx.call(Verb::CancelTask(task), None, |kernel| {
@@ -387,6 +397,7 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
             let offer = Settlement::Completion(event);
             let verb = Verb::SettleWait(wait, offer);
             let answer = ctx.call(verb, None, |kernel| kernel.settle_wait(wait, offer));
+            *verdict = closed(ctx, &answer);
             Some(answer.map(|_| ()))
         }
         Call::Step(handled, then) => {
@@ -408,6 +419,7 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
             let answer = fenced(ctx, Verb::Dispatch(id), |kernel, lease| {
                 kernel.dispatch(lease, id)
             });
+            *verdict = dispatched(ctx, answer.as_ref());
             answer.map(|answer| answer.map(|_| ()))
         }
         Call::Intake(source) => {
@@ -424,6 +436,7 @@ fn make(ctx: &mut SlotContext, call: Call) -> Option<Result<(), KernelError>> {
         Call::DispatchAs(made, id) => {
             let verb = Verb::Dispatch(id);
             let answer = ctx.call(verb, Some(&made), |kernel| kernel.dispatch(&made, id));
+            *verdict = dispatched(ctx, Some(&answer));
             Some(answer.map(|_| ()))
         }
         Call::RegisterAs(made, wait) => {
@@ -507,7 +520,10 @@ impl Role for Stray {
                 | Call::RegisterAs(..)
         );
         attempt(ctx, Attempt(form.name(), at, 0), |ctx| {
-            let class: Option<Class> = match make(ctx, call.clone()) {
+            let mut verdict = Ok(());
+            let made = make(ctx, call.clone(), &mut verdict);
+            verdict?;
+            let class: Option<Class> = match made {
                 None => None,
                 Some(Err(error)) if error == owed => {
                     if plans && planned(ctx, &error, true) == Some(false) {

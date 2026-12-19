@@ -6,7 +6,7 @@ use tod_sim::engine::witness::{
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS};
 use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::FAILED_AGAIN;
-use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED};
+use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED, KEPT_STALE};
 use tod_sim::scenarios::refusals::{I2_FAILED, I2_REFUSED, cases};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
@@ -77,4 +77,14 @@ fn every_dev_seed_passes_where_a_receipt_and_a_finish_meet_a_failed_operation() 
     assert!(counted[REFUSAL_FAILED] >= 8, "{counted:?}");
     assert!(counted[receipt] >= 8, "{counted:?}");
     assert!(counted[finish] >= 8, "{counted:?}");
+}
+
+#[test]
+fn every_dev_seed_holds_each_unleased_answer_at_the_last_new_read_of_its_call() {
+    let receipt = Form::ReceiptFailed.name();
+    for name in [I2_REFUSED, I2_FAILED] {
+        let counted = swept(name, &[REFUSAL_FAILED, receipt, KEPT_STALE]);
+        assert!(counted[REFUSAL_FAILED] >= 2, "{name}: {counted:?}");
+        assert_eq!(counted[KEPT_STALE], 0, "{name}: {counted:?}");
+    }
 }

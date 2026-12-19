@@ -1335,6 +1335,75 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
     assert_eq!(*stored, expected, "{text}");
 }
 
+#[test]
+fn an_unleased_answer_fails_answer_kept_where_the_store_at_its_call_names_another_row() {
+    use tod_core::records::OperationState::{Confirmed, Intended};
+    use tod_core::records::WaitState::{Open, TimedOut};
+    use tod_core::verbs::SettleOutcome::{AlreadySettled, NotRegistered};
+    use tod_core::verbs::Settlement;
+
+    use crate::roles::{bound, closed, stored};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut judged) = (None, false);
+    let role = holder(move |ctx, event, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut judged, true) {
+            return None;
+        }
+        let mut verdicts = Vec::new();
+        let mut note = |verdict: Result<(), crate::report::Failure>| {
+            let clause = FailureId::Clause("answer.kept".to_owned());
+            verdicts.push(
+                verdict
+                    .err()
+                    .map(|failure| (failure.id == clause, failure.detail)),
+            );
+        };
+        for said in [Ok(Some(lease.task)), Ok(None), Err(KernelError::TooLarge)] {
+            let answer = ctx.call(Verb::Bind(event), None, |_| said);
+            note(bound(ctx, &answer));
+        }
+        let settle = Verb::SettleWait(correlation(), Settlement::Timeout);
+        for said in [
+            NotRegistered,
+            AlreadySettled(TimedOut),
+            AlreadySettled(Open),
+        ] {
+            let answer = ctx.call(settle.clone(), None, |_| Ok(said));
+            note(closed(ctx, &answer));
+        }
+        for said in [Intended, Confirmed] {
+            let answer = ctx.call(Verb::Reconcile(id), None, |_| Ok(said));
+            note(stored(ctx, &answer));
+        }
+        hold(&sink, "the verdicts").extend(verdicts);
+        Some(Ok(None))
+    });
+    let mut answered = scenario(vec![vec![pump(), role]], one_arrival());
+    answered.profile.drawn_crashes = false;
+    let report = run(answered, CASE, 0, Oracle::On);
+    let text = report.failure_text().unwrap_or_default();
+    let fails = |detail: &str| Some((true, detail.to_owned()));
+    let expected = [
+        None,
+        None,
+        fails("TooLarge over Bound"),
+        None,
+        fails("Closed(TimedOut)"),
+        fails("AlreadySettled(Open)"),
+        None,
+        fails("Operation(Confirmed)"),
+    ];
+    assert_eq!(*hold(&seen, "the verdicts"), expected, "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.
