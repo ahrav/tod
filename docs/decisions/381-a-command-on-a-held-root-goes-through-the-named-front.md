@@ -34,8 +34,14 @@ own `--version`. The client's words are `tod-front operator --output json --no-c
 environment of `ENVIRONMENT` with `HOME`, which holds `AWS_MAX_ATTEMPTS=1`, the home as its working directory, its
 standard input and standard error at the null device and its output through the pipe. `operate` judges the home as
 `read` does, ahead of its own write: a home that is a link, or that holds an entry at a path of `OVERRIDES`, reads
-`Fault::Home` with nothing written and no child started. Behind the child's end, whatever it was, it removes the model
-and the directories above it up to the home. `read` and `operate` share one runner; `read` keeps its words, its bound
+`Fault::Home` with nothing written and no child started. It then makes `.aws` under the home itself, so a home that
+already holds `.aws` reads `Fault::Home` with nothing written and no child started. Behind the child's end, whatever
+it was, it removes the model and the four directories it made, each one where it stands empty, so an entry that the
+client left keeps its directory. The model's directories and file take the default modes of `fs::create_dir_all`
+and `fs::write`: the model holds no secret, and on the forwarding road the home is the call's own directory of mode
+0700 that `load::within` makes; `operate` takes the home that its caller hands it and makes no home of its own. The
+answer is the pair `Operated`, the child's exit status beside its output, since the caller reads the two together
+and maps them in one match. `read` and `operate` share one runner; `read` keeps its words, its bound
 of 16 KiB and `Fault::Status` for every status other than 0, and `Fault` keeps its eight variants.
 
 **The three names.** `main` reads `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, each once, on a held root
@@ -73,6 +79,12 @@ effects may stand. The last line says "at most once", since a refused connection
 the request reach it too. The ends 252 and 253 stand in that row: the command says "nothing sent" only where it saw
 so itself. One text serves the four commands, and no status enters.
 
+`tod status` shows the store's pause. A forwarded `cancel` whose answer was not read is settled by `tod cancel` on
+the same task again, which is a second command: it can finish work that the first left undone, or end as the first
+did. A forwarded command whose answer was not read can also commit on the service after the binary returns, since
+the listener bounds the write of the answer and the handler runs to its end; `tod status` names the state at the
+moment of its read, and a caller that needs a state to hold reads it again.
+
 One meaning moves. The lease tells a service from a command by nothing, so a command beside another command on a
 stopped root, with a front named for that root, is sent to a front whose host does not answer. It ended at status 3
 and ends at status 1, with the line of 254 where the front answers for its host and the line of no answer otherwise.
@@ -87,7 +99,10 @@ binary. Each command of the repository's checks builds the binary with the defau
 **The working figures.** The client's connect timeout is 2 s, as the reader's. Its read timeout is 30 s, one second
 above the front's default time for the host's answer, so that the front's own answer for a late host arrives as an
 answer. The call's deadline is 40 s (`tod::forward::DEADLINE`), behind which the reader kills the child. The answer's
-bound is 1,048,576 bytes (`tod_reference_reader::OPERATOR_BOUND`); an output over it reads as no answer.
+bound is 1,048,576 bytes (`tod_reference_reader::OPERATOR_BOUND`); an output over it reads as no answer. The 40 s
+holds the client's start-up and its read of the instance role's credential beside its connect timeout of 2 s and its
+read timeout of 30 s; where the reader kills the child ahead of the answer, the command prints the line of no answer
+at status 1.
 
 **What a forwarded command touches.** Ahead of the forwarding the command asks the lease once, as before: one open of
 the root, one refused lock, one close. It then reads the three names, makes one directory of mode 0700 under

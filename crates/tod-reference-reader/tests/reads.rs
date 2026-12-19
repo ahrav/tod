@@ -1536,6 +1536,10 @@ fn operate_refuses_a_home_that_holds_an_alias_a_model_or_a_link() {
     );
     fs::remove_dir(home.join(".aws/models")).expect("the models directory removed");
     fs::remove_dir(home.join(".aws/cli")).expect("the client's directory removed");
+    let before = listing(&home);
+    fault_of(reader.operate(FRONT, REQUEST), Fault::Home);
+    assert!(!marker.exists(), "no child started beside an empty .aws");
+    assert_eq!(listing(&home), before, "an empty .aws stays as it stood");
     fs::remove_dir(home.join(".aws")).expect("the directory removed");
 
     let elsewhere = scratch.path("elsewhere");
@@ -1598,9 +1602,15 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
         assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
     }
 
-    let killed = scratch.client("client-killed", &[PID, "kill -9 $$\n"].concat());
+    let killed = scratch.client(
+        "client-killed",
+        &[PID, "printf signalled\nkill -9 $$\n"].concat(),
+    );
     let read = guarded(&killed, &home).operate(FRONT, REQUEST);
-    assert!(read == Ok(ended(None, b"")), "a signal reads no status");
+    assert!(
+        read == Ok(ended(None, b"signalled")),
+        "a signal reads no status"
+    );
     assert!(gone(scratch.pid()), "the reader reaped the stand-in");
 
     let absent = scratch.path("absent");
@@ -1609,9 +1619,40 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
         Fault::Start,
     );
     assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
+    let unrunnable = scratch.client("client-unrunnable", CALL);
+    fs::set_permissions(&unrunnable, fs::Permissions::from_mode(0o600)).expect("the mode");
+    let read = guarded(&unrunnable, &home).operate(FRONT, REQUEST);
+    fault_of(read, Fault::Start);
+    assert_eq!(
+        fs::read_dir(&home).expect("the home").count(),
+        0,
+        "the model removed"
+    );
+
+    let kept = "/bin/mkdir -p \"$HOME/.aws/cli/cache\" \"$HOME/own\"\n";
+    let keeps = scratch.client("client-keeps", &[kept, CALL].concat());
+    let writer = answer(&pipe, b"kept".to_vec());
+    let read = guarded(&keeps, &home).operate(FRONT, REQUEST);
+    written(writer);
+    assert!(
+        read == Ok(ended(Some(0), b"kept")),
+        "a client's own entries leave the end"
+    );
+    assert!(home.join("own").is_dir() && home.join(".aws/cli/cache").is_dir());
+    assert!(
+        !home.join(".aws/models").exists(),
+        "the model's directories removed"
+    );
+    fault_of(guarded(&keeps, &home).operate(FRONT, REQUEST), Fault::Home);
+    assert!(
+        home.join(".aws/cli/cache").is_dir(),
+        "a held .aws stays as it stood"
+    );
+    fs::remove_dir_all(home.join(".aws")).expect("the client's entries removed");
+    fs::remove_dir(home.join("own")).expect("the client's entry removed");
 
     let started = scratch.fifo("late-pid");
-    let body = ["echo $$ > \"{root}/late-pid\"\n", CALL].concat();
+    let body = ["echo $$ > \"{root}/late-pid\"\nexec ", CALL].concat();
     let late = scratch.client("client-late", &body);
     let seen = Arc::new(Mutex::new(String::new()));
     let wait: Wait = {

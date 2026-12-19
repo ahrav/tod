@@ -35,7 +35,8 @@ pub struct Front {
     pub region: String,
 }
 
-/// `values` supplies `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, in that order.
+/// `values` supplies `TOD_FRONT_FOR`, `TOD_FRONT` and `TOD_FRONT_REGION`, in that order. `named` returns a front
+/// only if `stores::resolve` resolves both `TOD_FRONT_FOR` and `root` to the same path.
 pub fn named(root: &Path, values: [Option<OsString>; 3]) -> Option<Front> {
     let [served, address, region] = values;
     let served = stores::resolve(Path::new(&served?)).ok()?;
@@ -121,7 +122,10 @@ pub fn held(
 
 fn answer(output: &[u8]) -> Option<Answer> {
     let answer: Answer = serde_json::from_slice(output).ok()?;
-    (answer.v == 1 && answer.exit <= 1).then_some(answer)
+    let clean = |lines: &[String]| lines.iter().all(|line| !line.contains(char::is_control));
+    let object = output.trim_ascii_start().starts_with(b"{");
+    let sound = object && clean(&answer.out) && clean(&answer.err) && answer.v == 1;
+    (sound && answer.exit <= 1).then_some(answer)
 }
 
 fn printed(word: &str, answer: &Answer, out: &mut dyn Write, err: &mut dyn Write) -> Exit {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 pub use zeroize::Zeroizing;
 
-/// The largest accepted client output, in bytes. The reader consumes at most one additional byte
+/// The largest client output that `Reader::read` accepts, in bytes. The reader consumes at most one additional byte
 /// to distinguish an output of exactly `BOUND` bytes from overflow, which returns [`Fault::Long`].
 pub const BOUND: usize = 16 * 1024;
 
@@ -181,7 +181,7 @@ impl Reader {
             return Err(Fault::Reference);
         }
         let words = [&ARGUMENTS[..], &[self.region.as_str(), "--name", reference]].concat();
-        let (_child, output) = self.run(&words, ended, Fault::Start, |_| Ok(()))?;
+        let (_, _child, output) = self.run(&words, ended, Fault::Start, |_| Ok(()))?;
         answer(&output, kind)
     }
 
@@ -189,20 +189,18 @@ impl Reader {
         let mut words = OPERATOR_ARGUMENTS.to_vec();
         words.extend([self.region.as_str(), "--endpoint-url", front]);
         words.extend(["--cli-input-json", request]);
-        let mut model = None;
-        let placed = |home: &Path| Placed::new(home).map(|placed| model = Some(placed));
-        let (child, output) = self.run(&words, operated, Fault::Status, placed)?;
+        let (_model, child, output) = self.run(&words, operated, Fault::Status, Placed::new)?;
         let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
         Ok((status.code(), output))
     }
 
-    fn run(
+    fn run<G>(
         &self,
         words: &[&str],
         end: End,
         unspawned: Fault,
-        ahead: impl FnOnce(&Path) -> Result<(), Fault>,
-    ) -> Result<(Held, Zeroizing<Vec<u8>>), Fault> {
+        ahead: impl FnOnce(&Path) -> Result<G, Fault>,
+    ) -> Result<(G, Held, Zeroizing<Vec<u8>>), Fault> {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
         }
@@ -218,7 +216,7 @@ impl Reader {
         let (Ok(client), Ok(home)) = resolved else {
             return Err(Fault::Start);
         };
-        ahead(&home)?;
+        let guard = ahead(&home)?;
         let begun = Instant::now();
         let spawned = self.command(&client, &home, words).spawn();
         let mut child = spawned.map_err(|_| Fault::Start)?;
@@ -226,7 +224,7 @@ impl Reader {
         let child = Held(Arc::new(Mutex::new(child)));
         let stdout = stdout.ok_or(Fault::Start)?;
         let output = self.output(stdout, &child.0, begun, end, unspawned)?;
-        Ok((child, output))
+        Ok((guard, child, output))
     }
 
     fn command(&self, client: &Path, home: &Path, words: &[&str]) -> Command {
@@ -462,6 +460,7 @@ struct Placed(PathBuf);
 
 impl Placed {
     fn new(home: &Path) -> Result<Self, Fault> {
+        fs::create_dir(home.join(".aws")).map_err(|_| Fault::Home)?;
         let placed = Self(home.to_path_buf());
         let file = home.join(MODEL_PATH);
         let dir = file.parent().ok_or(Fault::Home)?;

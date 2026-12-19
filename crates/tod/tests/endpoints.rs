@@ -2620,6 +2620,7 @@ mod figures_of_a_pass {
 mod held_words_go_through_the_front {
     use super::*;
     use std::ffi::OsString;
+    use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
     use tod::cli::Command;
     use tod::forward::{self, Client, REFUSAL, UNNAMED, UNREAD, UNSENT};
@@ -2652,7 +2653,7 @@ mod held_words_go_through_the_front {
             let marker = format!("caller-text-{}", task_id());
             let root = dir.root().display();
             let script = format!(
-                "#!/bin/sh\necho $$ >> \"{root}/starts\"\nn=0\nwhile read -r line; do n=$((n+1)); done < \"{root}/starts\"\nread -r allowed < \"{root}/allowed\"\n[ \"$n\" -gt \"$allowed\" ] && exit 98\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
+                "#!/bin/sh\necho $$ >> \"{root}/starts\"\nn=0\nwhile read -r line; do n=$((n+1)); done < \"{root}/starts\"\nread -r allowed < \"{root}/allowed\"\n[ \"$n\" -gt \"$allowed\" ] && exit 98\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\n/usr/bin/readlink /proc/$$/fd/2 > \"{root}/stderr\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
             );
             let program = dir.root().join("client");
             std::fs::write(&program, script).expect("the stand-in");
@@ -2699,10 +2700,11 @@ mod held_words_go_through_the_front {
             reply: impl FnOnce(&[String]) -> Reply,
         ) -> (Exit, String) {
             let pipe = self.dir.root().join("answer");
-            let allowed = (self.starts() + 1).to_string();
+            let (before, scratch) = (self.starts(), client.scratch.clone());
+            let allowed = (before + 1).to_string();
             std::fs::write(self.dir.root().join("allowed"), allowed).expect("the allowance");
             let (sender, seen) = mpsc::channel();
-            std::thread::scope(|scope| {
+            let ended = std::thread::scope(|scope| {
                 let ended = sender.clone();
                 scope.spawn(move || {
                     let mut err = Vec::new();
@@ -2723,7 +2725,7 @@ mod held_words_go_through_the_front {
                             opened = true;
                             let reply = reply.take().filter(|_| ended.is_none());
                             if let Some((status, output)) =
-                                reply.and_then(|reply| reply(&self.report()))
+                                reply.and_then(|reply| self.replied(&scratch, reply))
                             {
                                 let status = format!("{status}\n").into_bytes();
                                 let _ = file.write_all(&[status, output].concat());
@@ -2741,7 +2743,34 @@ mod held_words_go_through_the_front {
                     }
                 }
                 ended.expect("held ended")
-            })
+            });
+            assert!(
+                self.starts() <= before + 1,
+                "the word started the client once at most"
+            );
+            let left = std::fs::read_dir(self.scratch.root())
+                .expect("the scratch")
+                .count();
+            assert_eq!(left, 0, "behind the call the scratch holds no entry");
+            ended
+        }
+
+        /// `replied` checks the call's home and the client's standard error while the stand-in waits on its pipe.
+        fn replied(&self, scratch: &Path, reply: impl FnOnce(&[String]) -> Reply) -> Reply {
+            let report = self.report();
+            let replied = reply(&report);
+            if replied.is_some() {
+                let home = std::fs::symlink_metadata(&report[0]).expect("the call's home");
+                let scratch = std::fs::canonicalize(scratch).expect("the scratch");
+                assert_eq!(Path::new(&report[0]).parent(), Some(scratch.as_path()));
+                assert!(
+                    home.is_dir() && home.mode() & 0o7777 == 0o700,
+                    "a private home"
+                );
+                let stderr = std::fs::read_to_string(self.dir.root().join("stderr"));
+                assert_eq!(stderr.expect("the descriptor"), "/dev/null\n");
+            }
+            replied
         }
 
         fn ran(
@@ -2860,13 +2889,6 @@ mod held_words_go_through_the_front {
                 "{name}: the stand-in's last six words"
             );
             assert!(!ran.1.contains(&front.marker) && !ran.2.contains(&front.marker));
-            let left = std::fs::read_dir(front.scratch.root())
-                .expect("the scratch")
-                .count();
-            assert_eq!(
-                left, 0,
-                "{name}: behind the call the scratch holds no entry"
-            );
         }
         let spelled = format!("{root}/");
         let mut sent = Vec::new();
@@ -2893,12 +2915,13 @@ mod held_words_go_through_the_front {
         let clock = StoreClock::at(START);
         settle(&case);
         let served = Served::new(&case, &clock, quiet());
+        let root = served.layout.data().to_path_buf();
         let records = support::open_records(&served.layout, &clock);
         let (before, calls) = (support::versioned(&records), served.calls.count());
         let front = Front::new();
-        let given = (named(case.root()), front.client());
+        let given = (named(&root), front.client());
         let ran = front.ran(
-            &word(&["pause", &case.root().display().to_string()]),
+            &word(&["pause", &root.display().to_string()]),
             given,
             |_| Some((254, Vec::new())),
         );
@@ -2950,6 +2973,7 @@ mod held_words_go_through_the_front {
         let command = word(&["pause", &case.root().display().to_string()]);
         let ran = front.ran(&command, given, |_| None);
         assert_eq!(ran, failed("pause", UNREAD));
+        assert_eq!(front.starts(), 1, "one start");
         let pid = std::fs::read_to_string(front.dir.root().join("starts")).expect("the start");
         let proc = Path::new("/proc").join(pid.trim());
         assert!(!proc.exists(), "the reader killed and reaped the stand-in");
@@ -2965,17 +2989,32 @@ mod held_words_go_through_the_front {
         let root = front.scratch.root().to_path_buf();
         let mut padded = br#"{"v":1,"exit":0,"out":[],"err":[]}"#.to_vec();
         padded.resize(OPERATOR_BOUND + 1, b' ');
-        let rows: [(u8, Vec<u8>); 8] = [
-            (0, Vec::new()),
-            (0, b"no JSON".to_vec()),
-            (0, br#"{"v":2,"exit":0,"out":[],"err":[]}"#.to_vec()),
-            (0, br#"{"v":1,"exit":7,"out":[],"err":[]}"#.to_vec()),
-            (0, br#"{"v":1,"exit":0,"out":[]}"#.to_vec()),
-            (0, padded),
-            (252, Vec::new()),
-            (253, Vec::new()),
+        let whole = br#"{"v":1,"exit":0,"out":["x"],"err":[]}"#.to_vec();
+        let rows: [(u8, Vec<u8>, &str); 14] = [
+            (0, Vec::new(), UNREAD),
+            (0, b"no JSON".to_vec(), UNREAD),
+            (0, br#"{"v":2,"exit":0,"out":[],"err":[]}"#.to_vec(), UNREAD),
+            (0, br#"{"v":1,"exit":7,"out":[],"err":[]}"#.to_vec(), UNREAD),
+            (0, br#"{"v":1,"exit":0,"out":[]}"#.to_vec(), UNREAD),
+            (0, padded, UNREAD),
+            (252, Vec::new(), UNREAD),
+            (253, Vec::new(), UNREAD),
+            (0, br#"[1,0,["x"],[]]"#.to_vec(), UNREAD),
+            (
+                0,
+                br#"{"v":1,"exit":0,"out":["a\nb"],"err":[]}"#.to_vec(),
+                UNREAD,
+            ),
+            (
+                0,
+                br#"{"v":1,"exit":0,"out":[],"err":["\u001b[2J"]}"#.to_vec(),
+                UNREAD,
+            ),
+            (254, whole.clone(), REFUSAL),
+            (255, whole.clone(), UNREAD),
+            (7, whole, UNREAD),
         ];
-        for (status, output) in rows {
+        for (status, output, line) in rows {
             let shown = String::from_utf8_lossy(&output[..output.len().min(40)]).into_owned();
             let given = (named(&root), front.client());
             let ran = front.ran(
@@ -2983,7 +3022,7 @@ mod held_words_go_through_the_front {
                 given,
                 |_| Some((status, output)),
             );
-            assert_eq!(ran, failed("status", UNREAD), "{status} {shown}");
+            assert_eq!(ran, failed("status", line), "{status} {shown}");
         }
         front.finish();
     }
@@ -3032,10 +3071,16 @@ mod held_words_go_through_the_front {
             with(2, Some("test 1")),
             with(2, Some("-x")),
             with(1, None),
+            with(1, Some("https://front\u{7}.invalid")),
+            with(2, Some("test\u{7f}1")),
+            with(2, Some("t\u{e9}st-1")),
+            with(2, None),
         ];
         let command = word(&["resume", &root.display().to_string()]);
         for (at, values) in rows.into_iter().enumerate() {
-            let ran = front.ran(&command, (values, front.client()), |_| None);
+            let ran = front.ran(&command, (values, front.client()), |_| {
+                panic!("row {at}: a client started")
+            });
             let line = format!("tod resume: {UNNAMED}\n");
             assert_eq!(ran, (Exit::Held, String::new(), line), "row {at}");
         }
@@ -3055,14 +3100,69 @@ mod held_words_go_through_the_front {
         dirs.extend(parts);
         let mut queue = support::watch::Queue::new(dirs, support::watch::ALL_EVENTS);
         let document = br#"{"v":1,"exit":1,"out":["own out"],"err":["own err"],"more":0}"#;
-        let given = (named(case.root()), front.client());
         let root = case.root().display().to_string();
-        let ran = front.ran(&word(&["cancel", &root, &task_id()]), given, |_| {
+        let rows: [(Reply, Ran); 4] = [
+            (
+                Some((0, document.to_vec())),
+                (Exit::Failed, "own out\n".into(), "own err\n".into()),
+            ),
+            (Some((254, Vec::new())), failed("cancel", REFUSAL)),
+            (Some((255, Vec::new())), failed("cancel", UNREAD)),
+            (Some((0, b"no JSON".to_vec())), failed("cancel", UNREAD)),
+        ];
+        for (reply, due) in rows {
+            let given = (named(case.root()), front.client());
+            let ran = front.ran(&word(&["cancel", &root, &task_id()]), given, |_| reply);
+            assert_eq!(
+                queue.drain(),
+                Vec::new(),
+                "no event under the root: {due:?}"
+            );
+            assert_eq!(ran, due);
+        }
+        case.finish();
+        front.finish();
+    }
+
+    #[test]
+    fn a_client_that_leaves_an_entry_in_its_home_still_prints_the_answer() {
+        let front = Front::new();
+        let root = front.scratch.root().to_path_buf();
+        let (keeps, kept) = (
+            front.dir.root().join("keeps"),
+            front.dir.root().join("kept"),
+        );
+        let script = format!(
+            "#!/bin/sh\n/bin/mkdir \"$HOME/own\"\nexec \"{}\" \"$@\"\n",
+            front.client().program.display()
+        );
+        std::fs::write(&keeps, script).expect("the wrapper");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+        std::fs::set_permissions(&keeps, mode).expect("the wrapper's mode");
+        std::fs::create_dir(&kept).expect("the client's scratch");
+        let mut client = front.client();
+        (client.program, client.scratch) = (keeps, kept.clone());
+        let document = br#"{"v":1,"exit":0,"out":["kept out"],"err":["kept err"]}"#;
+        let command = word(&["status", &root.display().to_string()]);
+        let ran = front.ran(&command, (named(&root), client), |_| {
             Some((0, document.to_vec()))
         });
-        assert_eq!(queue.drain(), Vec::new(), "no event under the root");
-        assert_eq!(ran, (Exit::Failed, "own out\n".into(), "own err\n".into()));
-        case.finish();
+        assert_eq!(ran, (Exit::Ran, "kept out\n".into(), "kept err\n".into()));
+        let left: Vec<_> = std::fs::read_dir(&kept).expect("the scratch").collect();
+        assert_eq!(
+            left.len(),
+            1,
+            "the call's home stays behind the client's entry"
+        );
+        let home = left[0].as_ref().expect("the call's home").path();
+        let entries: Vec<_> = std::fs::read_dir(&home).expect("the home").collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "the client's entry alone: the model removed"
+        );
+        assert!(home.join("own").is_dir(), "the client's entry stays");
+        std::fs::remove_dir_all(&kept).expect("the leftover removed");
         front.finish();
     }
 
