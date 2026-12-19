@@ -153,6 +153,14 @@ fn put(
         .iter()
         .rposition(|sql| sql == if answer.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .expect("the transaction ends");
+    let meta = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
+    assert_eq!(
+        texts[..start],
+        ["BEGIN IMMEDIATE", meta, schema],
+        "the statements ahead of the put"
+    );
+    let word = if answer.is_ok() { "COMMIT" } else { "ROLLBACK" };
+    assert_eq!(texts[end..], [word], "the statements from the end word on");
     let mut statements = &texts[start..end];
     if answer.is_ok() {
         let (mark, puts) = statements
