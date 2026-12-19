@@ -24,7 +24,7 @@ use tod_core::records::{
     CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
     TaskState, Timestamp, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
+use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
 use crate::facts::{Paths, fact_paths};
 use crate::faults::{
@@ -973,7 +973,13 @@ impl Run {
                 let instant = match record {
                     Record::Task(task) => {
                         let ended = matches!(task.state, TaskState::Done | TaskState::Cancelled);
-                        task.lease_expires_at.filter(|_| fault || !ended)
+                        let rest = if task.grants_since_step >= RESTART_BOUND {
+                            rest_ms(task.grants_since_step)
+                        } else {
+                            0
+                        };
+                        let expiry = task.lease_expires_at.filter(|_| fault || !ended);
+                        expiry.map(|at| Timestamp::from_millis(at.as_millis().saturating_add(rest)))
                     }
                     Record::Wait(wait) if wait.state == WaitState::Open => Some(wait.deadline),
                     Record::SourceCursor(cursor) => {
