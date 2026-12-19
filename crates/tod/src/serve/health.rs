@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -35,6 +37,57 @@ impl Reason {
             Self::Gate => "gate",
         }
     }
+}
+
+/// `Refusal` displays `<word>: <entry>: <found>` using the `reason.word()` value captured at construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    reason: Reason,
+    text: String,
+}
+
+impl Refusal {
+    #[must_use]
+    pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
+        let text = format!("{}: {entry}: {found}", reason.word());
+        Self { reason, text }
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> Reason {
+        self.reason
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Error for Refusal {}
+
+/// For `map_err`, `refused` produces a `Refusal` whose `found` text joins the error's text and the text of each
+/// `source` behind it with `: `.
+pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnce(E) -> Refusal {
+    move |error| {
+        let mut found = error.to_string();
+        let mut source = error.source();
+        while let Some(cause) = source {
+            found = format!("{found}: {cause}");
+            source = cause.source();
+        }
+        Refusal::new(reason, entry, found)
+    }
+}
+
+/// When used with `map_err`, `refused_at` builds the entry path only on `Err`.
+pub fn refused_at<'a, E: Error>(
+    reason: Reason,
+    dir: &'a std::path::Path,
+    part: &'a str,
+) -> impl FnOnce(E) -> Refusal + 'a {
+    move |error| refused(reason, dir.join(part).display())(error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

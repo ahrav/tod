@@ -8,6 +8,7 @@ use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
 use tod::serve::health;
+use tod::serve::layout::Layout;
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -67,7 +68,15 @@ fn main() -> ExitCode {
                 Exit::Held
             }
             Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
+                };
+                let clause = beside.map(|text| format!(": {text}")).unwrap_or_default();
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok((stores, _lease)) => {
