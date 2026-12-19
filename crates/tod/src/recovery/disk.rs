@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::Timestamp;
 use tod_store_sqlite::{FILE_NAME, HostClock, OpenError, SqliteStore};
@@ -151,7 +152,7 @@ fn store_with(
 }
 
 /// The first `worker` call takes the handle from `create`; the second takes the handle `open` returned before
-/// the driver started.
+/// the driver started. The second worker continues the first worker's clock sequence.
 fn drive(
     dir: &Path,
     first: SqliteStore,
@@ -162,10 +163,12 @@ fn drive(
         SqliteStore::open(dir, clock).map_err(|error| format!("open the store: {error:?}"))?;
     let handles = RefCell::new([first, successor].into_iter());
     let family = InMemoryPorts::new(SEED);
+    let ticks = Arc::new(InMemoryClock::ticking(Timestamp::from_millis(START)));
     let worker = || {
         let mut ports = family.worker().ports();
         let store = handles.borrow_mut().next();
         ports.record_store = Arc::new(store.expect("the driver takes two workers' ports"));
+        ports.clock = Arc::clone(&ticks) as _;
         ports
     };
     drain_after_stop(
@@ -427,6 +430,83 @@ mod tests {
             drained.elapsed,
             returned.duration_since(stopped)
         );
+
+        for suffix in std::iter::once("").chain(ENGINE_SUFFIXES) {
+            let file = dir.join(format!("{FILE_NAME}{suffix}"));
+            match fs::remove_file(&file) {
+                Err(error) if error.kind() != ErrorKind::NotFound => panic!("{file:?}: {error}"),
+                _ => {}
+            }
+        }
+        fs::remove_dir(&dir).expect("remove the store directory");
+        fs::remove_dir(&case).expect("remove the case's directory");
+    }
+
+    #[test]
+    fn the_drain_on_disk_mints_ids_that_rise_from_the_first_item_to_the_successor() {
+        use std::collections::BTreeMap;
+
+        use tod_core::ports::record_store::Record;
+        use tod_core::records::Key;
+
+        let case = scratch("rising");
+        let dir = case.join(STORE);
+        let now = Arc::new(AtomicU64::new(super::START));
+        let reading = Arc::clone(&now);
+        let clock: HostClock =
+            Arc::new(move || Timestamp::from_millis(reading.load(Ordering::Relaxed)));
+        let first = SqliteStore::create(&dir, Arc::clone(&clock)).expect("create the store");
+        let drained = super::drive(&dir, first, Arc::clone(&clock), &now);
+        drained.expect("the drain passes its checks");
+
+        let store = SqliteStore::open(&dir, clock).expect("open the drained store");
+        let mut events = BTreeMap::new();
+        for row in store.scan(RecordKind::Event).expect("scan the events") {
+            let Record::Event(event) = row.into_record() else {
+                panic!("an event scan returns events");
+            };
+            let key = event.delivery_id.key().as_str();
+            let item = key
+                .strip_prefix("item-")
+                .and_then(|n| n.parse::<usize>().ok());
+            let item = item.unwrap_or_else(|| panic!("the delivery key {key:?} names no item"));
+            assert!(
+                events.insert(item, event).is_none(),
+                "item {item} has two events"
+            );
+        }
+        let items: Vec<usize> = events.keys().copied().collect();
+        let tasks = crate::recovery::TASKS;
+        assert_eq!(
+            items,
+            (0..tasks).collect::<Vec<_>>(),
+            "one event for each item"
+        );
+        let ids: Vec<_> = events.values().map(|event| event.id).collect();
+        for (item, pair) in ids.windows(2).enumerate() {
+            assert!(
+                pair[0] < pair[1],
+                "the event of item {} sorts below the event of item {item}",
+                item + 1
+            );
+        }
+        let last = &events[&(tasks - 1)];
+        let task = last.task.expect("the last item's event names its task");
+        let row = store
+            .get(&Key::Task(task))
+            .expect("read the last item's task");
+        let Some(Record::Task(task)) = row.map(|row| row.into_record()) else {
+            panic!("the last item's task is stored");
+        };
+        let successor = task
+            .lease_holder
+            .expect("the successor holds the last item's lease");
+        assert!(
+            successor.to_bytes() > last.id.to_bytes(),
+            "the successor's id {successor} sorts below the last item's event {}",
+            last.id
+        );
+        drop(store);
 
         for suffix in std::iter::once("").chain(ENGINE_SUFFIXES) {
             let file = dir.join(format!("{FILE_NAME}{suffix}"));

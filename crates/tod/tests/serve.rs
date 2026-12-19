@@ -1434,6 +1434,14 @@ mod sv_16_the_peer_asks_twice {
                 .expect("the answer");
             let step = Step::new(events.clone(), Vec::new(), Vec::new(), StepEnd::Finish);
             assert_eq!(ask(2), RunRequest::CommitStep(step));
+            assert_eq!(
+                runner.log(run),
+                [
+                    RunEvent::Asked(1),
+                    RunEvent::Answered(1, RunReply::WakeContext(context)),
+                    RunEvent::Asked(2),
+                ]
+            );
             runner
                 .answer(run, task, 2, RunReply::Stepped)
                 .expect("the answer");
@@ -1441,21 +1449,25 @@ mod sv_16_the_peer_asks_twice {
                 runner.poll(run, task).expect("a poll"),
                 RunPoll::Ended(RunEnd::Exited)
             );
-            assert_eq!(
-                runner.log(run),
-                [
-                    RunEvent::Asked(1),
-                    RunEvent::Answered(1, RunReply::WakeContext(context)),
-                    RunEvent::Asked(2),
-                    RunEvent::Answered(2, RunReply::Stepped),
-                    RunEvent::Ended(RunEnd::Exited),
-                ]
-            );
+            assert_eq!(runner.log(run), Vec::<RunEvent>::new());
         }
         assert!(matches!(
             FixedPeer.next(Some(&RunReply::Stepped)),
             tod_core::ports::runner::PeerMove::Exit
         ));
+    }
+
+    #[test]
+    fn the_wired_runner_empties_the_log_of_a_stopped_run() {
+        let runner = tod::serve::wire::Fixed::default().runner;
+        let task = TaskId::mint(Timestamp::from_millis(START), 9).expect("a task id");
+        let run = CorrelationId::mint(Timestamp::from_millis(START), 11).expect("a run id");
+        runner.submit(run, task).expect("the run is accepted");
+        runner.poll(run, task).expect("a poll");
+        assert_eq!(runner.log(run), [RunEvent::Asked(1)]);
+        runner.stop(run, task).expect("the stop");
+        assert_eq!(runner.poll(run, task), Ok(RunPoll::Ended(RunEnd::Stopped)));
+        assert_eq!(runner.log(run), Vec::<RunEvent>::new());
     }
 
     #[test]
