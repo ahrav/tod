@@ -8,30 +8,20 @@ panel's rulings of 17 and 18 December 2026: the index of pending events stands i
 with `LEAST_POPULATED` at 2 (`ask:layout-pending-index-in-key-order`); the port gains the read `pending_of`,
 which the SQLite adapter answers by a body of its own (`ask:port-record-store-pending-of`); the step is built in
 two forms, S and Ln, and its form is ruled from the measures; and the listing reads no body of an event
-(`ask:layout-record-table-form` and `ask:layout-record-table-form-narrow-index`).
+(`ask:layout-record-table-form` and `ask:layout-record-table-form-narrow-index`). The form ruled is Ln: the
+record table becomes a rowid table whose last column is the body.
 
 ## The step, the column, the fill and the listing
 
-*Waiting for the form's ruling: the form step keeps the paragraph of the form taken and deletes the other.*
-
-Form S. The step's text is three statements:
-
-```sql
-ALTER TABLE record ADD COLUMN pending_compartment BLOB;
-DROP INDEX record_pending_source;
-CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since, pending_event_task,
-  pending_correlation, pending_compartment) WHERE pending_source IS NOT NULL;
-```
-
-Form Ln. The step makes `record_rows` with the columns of `record` as steps 1 and 2 leave them, then
-`pending_compartment`, then `body` as its last column, with `PRIMARY KEY (kind, key)` and the checks of step 1,
-`STRICT` and no `WITHOUT ROWID`; copies every row into it in key order; drops `record`, which drops its indexes;
-renames `record_rows` to `record`; and makes each of the twelve indexes again under its own name with the key's
-columns behind its own: `(delivery, kind, key)` and the same for `pending_correlation`, `open_wait_task`,
-`operation_task`, `owner_link_to`, `result_of`, `child_of`, `pending_event_task` and `wait_task`; the two time
-indexes as `(claimable_from, key, kind)` and `(open_wait_deadline, key, kind)`; and `record_pending_source` as
-`(pending_source, kind, key, pending_since)`, each with its landed condition. The step's text stands in
-`STEP_3` of `crates/tod-store-sqlite/src/layout.rs` on the branch of draft Ln.
+The step makes `record_rows` with the columns of `record` as steps 1 and 2 leave them, in their order with
+`body` taken out, then `pending_compartment`, then `body` as its last column, with `PRIMARY KEY (kind, key)` and
+the checks of step 1, `STRICT` and no `WITHOUT ROWID`; copies every row into it in key order, with
+`pending_compartment` null; drops `record`, which drops its indexes; renames `record_rows` to `record`; and makes
+each of the twelve indexes again under its own name with the key's columns behind its own: `(delivery, kind, key)`
+and the same for `pending_correlation`, `open_wait_task`, `operation_task`, `owner_link_to`, `result_of`,
+`child_of`, `pending_event_task` and `wait_task`; the two time indexes as `(claimable_from, key, kind)` and
+`(open_wait_deadline, key, kind)`; and `record_pending_source` as `(pending_source, kind, key, pending_since)`,
+each with its landed condition. The step's text stands in `STEP_3` of `crates/tod-store-sqlite/src/layout.rs`.
 
 The column `pending_compartment` holds the 16 bytes of the scope id that bounds a pending event's compartment,
 and null in every other row. A put writes it in the statement that writes the row's body, beside
@@ -42,11 +32,10 @@ marks an event `Handled` writes null in the same commit, as it clears `pending_s
 `record_pending_source` keeps its name, since the adapter's statements name it, and its condition. Its columns
 are the listing's order: the source by equality, then the row's kind and key, so a page of a source's pending
 events is read in key order from the index and the engine sorts nothing; then `pending_since`, so
-`pending_event_summary` keeps its statement and still reads the index alone. *Waiting for the form's ruling.* Under form S the index also holds `pending_event_task`, `pending_correlation`
-and `pending_compartment`, the three columns that the listing answers from beside the key, so the listing's read
-touches no row of the table. Under form Ln the index holds the four columns alone, and the other eleven indexes
-hold the key's columns behind their own: a rowid table's index entry holds the row's number where the keyed
-table's held the key, so without the key's columns each listing by an entry would sort its rows.
+`pending_event_summary` keeps its statement and still reads the index alone. The index holds these four columns
+alone, and the other eleven indexes hold the key's columns behind their own: a rowid table's index entry holds
+the row's number where the keyed table's held the key, so the key's columns in each entry keep each listing by an
+entry in key order from its index.
 
 The fill. A row that a store of layout 2 holds has no value in the new column, and the step's SQL cannot take one
 from a body. So `layout::apply`, behind the step's text and inside the same write transaction of `migrate`,
@@ -61,8 +50,12 @@ The listing. `SqliteStore` answers `pending_of` by a statement pair of its own, 
 behind an exclusive key, in the form of the adapter's other paged statements. It selects `key`,
 `pending_event_task`, `pending_correlation` and `pending_compartment` through `record_pending_source`, for
 `pending_source` equal to the source's bytes and the event kind, in key order, with the page's limit, and reads
-no body and no version of a listed row. *Waiting for the form's ruling.* Under form S every column it reads is a column of the index, so the engine reads no row of the table. Under form Ln the engine finds the page by the index and reads the task, the correlation id and the compartment from each listed row; the body is the row's last column, and a large body stands on overflow pages that this read does not follow. Each id is built from its cell by `Key::from_bytes` of the
-kind whose key that id is, since the ids' constructors from bytes are private to the core crate. A row whose key,
+no body and no version of a listed row. The engine finds the page by the index and reads the task, the
+correlation id and the compartment from each listed row; the body is the row's last column, and a large body
+stands on overflow pages that this read does not follow: the case `a_page_of_pending_events_reads_no_body` holds
+the bytes that a page reads over large bodies within 64 KiB of the bytes it reads over small ones. Each id is
+built from its cell by `Key::from_bytes` of the kind whose key that id is, since the ids' constructors from bytes
+are private to the core crate. A row whose key,
 task or correlation cell holds no id, or whose compartment cell holds null or no 16 bytes, is damage: the whole
 read fails with `PortErrorKind::Unavailable` and the detail `a stored record is damaged`, no row of the page is
 returned, and the handle is quarantined with the read's damage fault, as `records_with` answers a row whose body
@@ -77,12 +70,12 @@ fault and the listing answers as damage with a fault. The fill leaves null only 
 this binary's, a put of this binary writes this binary's level, and `open` refuses a store whose `meta` row holds
 a higher form level, so only a file changed outside the adapter holds such a row.
 
-What the step does with a table the engine refuses. The step's own statements read every row of `record`
-(under form S, `ALTER TABLE ... ADD COLUMN` on a `STRICT` table checks every row and `CREATE INDEX` reads every row; under form Ln, the copy into the new `STRICT` table reads and checks every row), so a store whose table holds a page or a cell that the engine refuses fails in `open` at "run the
-pending layout steps", and the store stays at layout 2, where the earlier binary opened it and answered damage
-at the read. "A store that opened yesterday opens today" holds behind this step for every store that the engine
-reads whole; only a file changed outside the adapter holds a refused cell. The case of a cell of another storage
-class at layout 2 pins it.
+What the step does with a table the engine refuses. The step's own statements read every row of `record` (the
+copy into the new `STRICT` table reads and checks every row), so a store whose table holds a page or a cell that
+the engine refuses fails in `open` at "run the pending layout steps", and the store stays at layout 2, where the
+earlier binary opened it and answered damage at the read. "A store that opened yesterday opens today" holds
+behind this step for every store that the engine reads whole; only a file changed outside the adapter holds a
+refused cell. The case of a cell of another storage class at layout 2 pins it.
 
 ## The sentences this entry amends
 
@@ -97,73 +90,95 @@ Each landed entry keeps its bytes; this entry names each sentence it amends and 
 | `56-two-general-indexed-reads-and-eight-index-entries.md`, lines 48 to 50 | "The landed entry of a source's pending events is answered by `records_with` through the landed index on `(pending_source, pending_since)`, so each page sorts that source's pending events" | The index stands in key order behind the source with `pending_since` among its columns: a page finds its own rows, and the summary reads the same index. |
 | `82-a-page-of-new-events-ends-the-scan.md`, lines 13 to 15 | "SQLite's `(pending_source, pending_since)` index requires a sort for key-ordered pages, so their cost grows with the source's pending backlog. A key-ordered index would require a layout change" | The same: the third step is that layout change, and a page costs alike at 70 and 700 pending events. |
 | `171-pending-events-reads-the-ids-of-a-source-s-pending-events.md`, lines 35 to 40 | "On the SQLite adapter that read runs through the index on `(pending_source, pending_since)`, so each page of `PageLimit::MAX` rows visits the source's whole pending set in that index and sorts the rows past the page's cursor [...] the index on `(pending_source, pending_since)` stays for `pending_event_summary`." | The same: the read runs through `record_pending_source` in key order, and the summary reads that index. |
-| `36-one-table-for-all-kinds-with-index-columns.md`, lines 4 to 5 and 9 to 10 (where form Ln lands; waits for the ruling) | "keyed by `(kind, key)`, `STRICT` and `WITHOUT ROWID`" and "One table keeps a transaction over records of several kinds one engine transaction over one b-tree" | The table is a rowid table with the primary key `(kind, key)` in its own index, `sqlite_autoindex_record_1`; a transaction over records of several kinds stays one engine transaction over that table and its indexes. |
+| `36-one-table-for-all-kinds-with-index-columns.md`, lines 4 to 5 and 9 to 10 | "keyed by `(kind, key)`, `STRICT` and `WITHOUT ROWID`" and "One table keeps a transaction over records of several kinds one engine transaction over one b-tree" | The table is a rowid table with the primary key `(kind, key)` in its own index, `sqlite_autoindex_record_1`; a transaction over records of several kinds stays one engine transaction over that table and its indexes. |
 
 ## What the step costs on a store that stands
 
 No store of the first deployment stands when this step lands, so there the step and its fill meet no row. A later
 binary's step will meet stores that stand, and this step is the first that changes `record` under
-`LEAST_POPULATED` at 2. The outside measurement's figures, on one host's root volume:
+`LEAST_POPULATED` at 2. The figures:
 
-- Form S. The engine makes a partial index by reading every row of its table, so the step reads every leaf of
-  `record` under the write lock, whatever the count of pending events. 1,000,000 small records (a file of 207 MB):
-  76 and 87 ms with the file in the page cache, and 17,785 and 17,812 ms with it out, where a second connection that
-  asks for the write lock is refused busy at the busy timeout of 5.0 s; the step passes 5 s at about 280,000 small
-  records on that volume. The measured step held no added column. Form S adds one, and on a `STRICT` table the
-  engine then checks every row ("Layout steps under `user_version`", lines 20 and 21), overflow pages among them by
-  the bundled engine's source, so these times are a lower bound for small records and say nothing of large bodies.
-- Form Ln. The step writes every row into the log and syncs it inside the one write transaction. The outside
-  measurement's rowid table on a store of 1,075 MB (1,024 events of 1 MiB): 15.4 s in each of three runs with the
-  file out of the page cache, and 9.35 s warm. A second connection that asks for the write lock is refused busy at
-  5.0 s there, and the lock is held 5 s from about 0.4 GB. The log peaks at the store's length, and the file doubles
-  and stays doubled. A start that ends inside the step leaves layout 2 and a log of up to the store's length, and
-  the next open runs the step again. The store's next commit then copies the log into the file: 7.99 s for 1,075 MB.
+- The step writes every row into the log and syncs it inside the one write transaction. The outside
+  measurement's rowid table on a store of 1,075 MB (1,024 events of 1 MiB), on one host's root volume: 15.4 s in
+  each of three runs with the file out of the page cache, and 9.35 s warm. A second connection that asks for the
+  write lock is refused busy at 5.0 s there, and the lock is held 5 s from about 0.4 GB. The log peaks at the
+  store's length, and the file doubles and stays doubled. A start that ends inside the step leaves layout 2 and a
+  log of up to the store's length, and the next open runs the step again. The store's next commit then copies the
+  log into the file: 7.99 s for 1,075 MB.
 - The fill and the whole step, measured on this ticket's builds with the file in the page cache, by `open` of a
-  store of layout 2 built by SQL: form S 12.6 to 14.8 ms at 1,000 small pending events (a file of 389,120 bytes ahead of the step), 490.8 to 533.9 ms at 100,000 (32,841,728 bytes) and 3,461 to 3,558 ms over 256 pending events of 1,044,602-byte bodies (268,668,928 bytes); form Ln 12.2 to 14.5 ms, 603.6 to 613.4 ms and 3,524 to 3,548 ms; three runs each, release build, host load 1.9 to 2.1. The six measures run on stores made at layout 3 and do not see the
-  step.
+  store of layout 2 built by SQL, three runs each, release build, host load 1.9 to 2.1: 12.2 to 14.5 ms at 1,000
+  small pending events (a file of 389,120 bytes ahead of the step), 603.6 to 613.4 ms at 100,000 (32,841,728
+  bytes) and 3,524 to 3,548 ms over 256 pending events of 1,044,602-byte bodies (268,668,928 bytes). Form S, the
+  form left, read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms on the same stores. The six measures
+  run on stores made at layout 3 and do not see the step.
 
 The limit for the step that comes next: a later layout step that makes an index anew on a standing store reads the
 whole table under the write lock, so its ticket weighs a read of the file ahead of the lock, or a form that walks
-the index's own entries. Where form Ln lands, the step's frames stand in the log behind `open`, and the store's first commit pays their copy.
+the index's own entries. This step writes every row again, so an `open` that found the log empty leaves the
+step's frames in the log, and the adapter's checkpoints in the commits behind it copy them into the file.
 
 ## The form taken, and the readings
 
-*Waiting for the form's ruling.* The form is not yet chosen. The choice is read on the bench host, under drivers
-that mint every id from a clock that moves (issue 366), by the rule quoted below, on two helper heads: draft S's
-head and draft Ln's head, each merged with the branch of issue 366. The lead's answer names the form beside the
-two workloads of the rule of choice that no id order moves (the measure seat's readings, on the service's own
-wiring: one start over 64 arrivals of 65,280 subjects 30.7 to 31.1 s on the default branch, 5.6 to 6.4 s under S
-and 3.0 s under Ln; 64 arrivals behind 64 handled events of that size 1.8 to 3.3 s, 1.6 to 2.6 s and 0.81 s). The
-form step writes here the form taken, the answer's weighing where it gives one, and the form left, whose draft is
-closed without a merge. The ruling on the port's read (`ask:port-record-store-pending-of`, and the port's entry
-`363-the-record-store-port-lists-a-source-s-pending-events.md`) said that the SQLite adapter answers the listing
-from the index alone. Where form S lands that sentence stands. Where form Ln lands, the later ruling
-`ask:layout-record-table-form-narrow-index` amends it for the adapter: the adapter answers by the index and the row,
-and reads no body.
+The form is Ln. Form S, which kept the keyed table and put the listing's members in the index of pending events,
+was built as a draft of its own beside it, and that draft is closed without a merge. The lead named the form on
+19 December 2026 from the bench host's readings, by the rule below.
 
 The rule by which the form was ruled (`ask:layout-record-table-form`, with the two forms of
 `ask:layout-record-table-form-narrow-index`, both of 18 December 2026), word for word: "A form that reads worse
 than the default branch on one of the six measures at the judge's noise bound is out; of two left, the one that
 reads better on a measure and worse on none, and Ln at a tie; where both are out, the step goes back to the panel
-and the ticket says so." The judge is the measure gate's, and the panel is the campaign's decision panel.
+and the ticket says so." The judge is the measure gate's, and the panel is the campaign's decision panel. The
+rule also reads the two workloads that the ticket's decided entries name, which no id order moves.
 
-*Waiting for the bench host's rows.* The measure gate's readings of both forms on the six measures, with their
-verdicts, come in the lead's answer to the builder's request; the form step writes them here. The new column adds
-16 bytes and its share of an index entry to each pending event, which `bytes_per_event` and `hot_bytes` read: on
-the builder's host `bytes_per_event` reads 3,828.57 on the default branch, 3,884.81 under S (+1.47 percent) and
-3,868.43 under Ln (+1.04 percent), `hot_bytes` the same ratios, and `cost_per_accepted_report` 15.54 on all three.
+The readings that rule are the measure gate's on the bench host: five runs a side, under drivers that mint every
+id from a clock that moves (issue 366), of two helper heads, each a draft merged with the head of issue 366's
+pull request, against that head, `f0777ddb5bf90fddb8e741f2df1b323bb005e1fe`. The drafts hold nothing of issue
+366, and the gate's own reading of the head that lands comes at the lane's stand step. Every row reads the same
+inside the judge's noise bound of 2.0 percent. The two base figures are each reading's own base, S's first.
+
+| Measure | Base | S | Change | Ln | Change |
+|---|---|---|---|---|---|
+| `burst_intake`, events a second | 2,950.66 and 2,956.42 | 2,944.73 | -0.20 % | 2,955.54 | -0.03 % |
+| `oldest_pending_age`, s | 0.634 | 0.634 | +0.00 % | 0.632 | -0.32 % |
+| `recovery_throughput`, items a second | 395.28 and 395.61 | 398.42 | +0.80 % | 398.62 | +0.76 % |
+| `bytes_per_event`, bytes | 3,828.57 | 3,884.81 | +1.47 % | 3,868.43 | +1.04 % |
+| `hot_bytes`, bytes | 382,857,216 | 388,481,024 | +1.47 % | 386,842,624 | +1.04 % |
+| `cost_per_accepted_report` | budget | same | | same | |
+
+The rule, applied. No form reads worse on one of the six, so neither is out. Of the two, the one that reads
+better on a measure or on one of the two workloads and worse on none is taken. On the six both read the same. On
+the two workloads Ln reads better on both and S on neither, by the measure seat's readings on its host with the
+service's own wiring, so ids follow the host's clock: one start over 64 arrivals of 65,280 subjects takes 3.0 s
+under Ln against 5.6 to 6.4 s under S and 30.7 to 31.1 s on the default branch; 64 arrivals behind 64 handled
+events of that size take 0.81 s under Ln against 1.6 to 2.6 s under S and 1.8 to 3.3 s on the default branch. So
+Ln is taken by the rule, and not by its clause for a tie.
+
+The limits stated beside the choice, where Ln costs more than S, by the builder's own readings on its host in the
+implement step (the paragraphs below give each case): the file behind 10,000 small records is 12.0 percent
+longer than on the default branch, where S's is 1.3 percent longer; 32 new subjects take 72 frames against 52 on
+the default branch and 49 under S; 32 new pending tasks take 124 frames against 105 and 113; and the take-in of
+one chunk of 30 deliveries writes 23.91, 44.62, 54.84 and 58.62 pages behind 1,920, 19,200, 76,800 and 192,000
+stored events, against S's 23.53, 43.97, 53.66 and 56.78 and the default branch's 22.94, 43.38, 52.94 and
+56.25. Where Ln costs less: 32 arrivals take 139 frames against 159 on the default branch and under S.
+
+The ruling on the port's read (`ask:port-record-store-pending-of`, and the port's entry
+`363-the-record-store-port-lists-a-source-s-pending-events.md`) said that the SQLite adapter answers the listing
+from the index alone. The later ruling `ask:layout-record-table-form-narrow-index` amends that sentence for the
+adapter under form Ln: the adapter answers by the index and the row, and reads no body.
 
 The builder's own readings, on its host, five interleaved runs a side of the default branch at `50ee4aed`, form S
 and form Ln, ranges apart counting as better or worse: under drivers that mint every id of a run at one millisecond, Ln read 3,080 to 3,106 events a second on the deep
 burst (2,400 and 800 deliveries a source) against 2,295 to 2,640, and 380.6 to 381.6 and 374.2 to 376.0 items a
 second on the recovery driver at 5,120 and 20,480 tasks against 388.1 to 388.5 and 380.4 to 382.7, so 1.8 and
-1.5 percent worse, where the outside measurement read the rowid table 1.6 to 1.8 percent worse; S read
+1.5 percent worse, where the outside measurement read Ln 1.59 percent worse at 5,120 tasks; S read
 `oldest_pending_age` 0.696 to 0.709 s against 0.685 to 0.688 s and the same on the other rows but one. Under a
 scratch clock that gives the kernel the host's elapsed time, S and Ln read the same as the default branch on the
 three time measures at the gate's size but Ln's recovery row (393.6 to 394.8 against 395.2 to 395.8), and both
 about 1.2 percent under it on the deep burst (3,605 to 3,617 against 3,638 to 3,664); S read 0.6 percent better
 on the recovery driver at 5,120 tasks. Every difference under that clock is under 1.3 percent of the median. The
-lead took these readings as the builder's evidence beside the bench host's; they do not choose the form.
+byte pair reads on the builder's host as on the bench host, and `cost_per_accepted_report` reads 15.54 on all
+three builds. The lead took these readings as the builder's evidence beside the bench host's; they do not choose
+the form.
 
 Two costs that the six measures do not show. First, the intake of a deep burst. The outside measurement read
 `burst_intake` at 2,400 pending deliveries a source 4.2 percent worse with the index in key order alone and 10.8
@@ -175,7 +190,6 @@ writes to the record store's log at its take-in, random delivery keys, with a ba
 19,200, 76,800 and 192,000 stored events, the builder's own count by the measure seat's case `take_in_pages.rs`:
 the default branch 22.94, 43.38, 52.94, 56.25; S 23.53, 43.97, 53.66, 56.78; Ln 23.91, 44.62, 54.84, 58.62. Where
 the store keeps up (each chunk put back as handled), S writes as the default branch (19.12, 38.78, 47.69, 50.84)
-and Ln 20.62, 42.31, 52.25, 55.00. The record store's trees behind 192,000 pending events hold 21,324 pages on the
 and Ln 20.62, 42.31, 52.25, 55.00. The record store's trees behind 192,000 pending events hold 21,324 pages on the
 default branch, 23,482 under S and 23,179 under Ln. The per-chunk counts equal the measure seat's rows; the seat
 counted 21,312, 23,470 and 23,167 pages of the file. Second, small records under a rowid table: the outside
