@@ -3886,6 +3886,28 @@ fn window(side: &Side, tasks: u64) -> Window {
     }
 }
 
+fn window_told(label: &str, seen: &Window) {
+    let each = |nth: usize| seen.passes[nth] as f64 / seen.tasks.max(1) as f64;
+    println!(
+        "{label}: the service ended {} tasks in {} ms: a_second={:.1} ms_a_task={:.2} \
+         pending {:?} to {:?}; passes a task: idle={:.2} claimed={:.2} started={:.2} \
+         quiet={:.2} relayed={:.2} ended={:.2} other={:.2}",
+        seen.tasks,
+        seen.ms,
+        seen.tasks as f64 * 1e3 / seen.ms.max(1) as f64,
+        seen.ms as f64 / seen.tasks.max(1) as f64,
+        seen.pending.0,
+        seen.pending.1,
+        each(0),
+        each(1),
+        each(2),
+        each(3),
+        each(4),
+        each(5),
+        each(6)
+    );
+}
+
 fn status_cost(side: &Side, count: u64, label: &str) {
     let limit = Duration::from_secs(300);
     let (mut took, mut shown) = (Vec::new(), String::new());
@@ -3983,26 +4005,12 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
             from.elapsed(),
             taken.len()
         );
-        let seen = window(&side, tasks);
-        let each = |nth: usize| seen.passes[nth] as f64 / seen.tasks.max(1) as f64;
-        println!(
-            "{label}: the service ended {} tasks in {} ms: a_second={:.1} ms_a_task={:.2} \
-             pending {:?} to {:?}; passes a task: idle={:.2} claimed={:.2} started={:.2} \
-             quiet={:.2} relayed={:.2} ended={:.2} other={:.2}",
-            seen.tasks,
-            seen.ms,
-            seen.tasks as f64 * 1e3 / seen.ms.max(1) as f64,
-            seen.ms as f64 / seen.tasks.max(1) as f64,
-            seen.pending.0,
-            seen.pending.1,
-            each(0),
-            each(1),
-            each(2),
-            each(3),
-            each(4),
-            each(5),
-            each(6)
-        );
+        window_told(&label, &window(&side, tasks));
+        let wait = knob("TOD_PACE_BOUND_S", 0);
+        if wait > 0 {
+            std::thread::sleep(Duration::from_secs(wait));
+            window_told(&format!("{label}, {wait} s on"), &window(&side, tasks));
+        }
         status_cost(&side, statuses, &label);
         if replayed > 0 {
             let lines = side.lines();
