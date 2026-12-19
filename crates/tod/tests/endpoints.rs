@@ -2623,12 +2623,18 @@ mod held_words_go_through_the_front {
     use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
     use tod::cli::Command;
-    use tod::forward::{self, Client, REFUSAL, UNNAMED, UNREAD, UNSENT};
+    use tod::forward::{self, Client};
     use tod::operator::Exit;
     use tod_reference_reader::OPERATOR_BOUND;
 
     const REGION: &str = "test-1";
     const ADDRESS: &str = "https://front.invalid/stage";
+    const LIMIT: Duration = Duration::from_secs(7);
+    const UNNAMED: &str = "another process holds the root, and no front is named for it";
+    const UNSENT: &str = "another process holds the root, and the client sent nothing to its front";
+    const REFUSAL: &str = "the front or the service answered with a refusal or an error; the command was sent once, and tod status shows what stands";
+    const UNREAD: &str =
+        "no answer was read; the command was sent at most once, and tod status shows what stands";
 
     type Values = [Option<OsString>; 3];
     type Reply = Option<(u8, Vec<u8>)>;
@@ -2645,6 +2651,7 @@ mod held_words_go_through_the_front {
         dir: Case,
         scratch: Case,
         marker: String,
+        waits: Arc<Mutex<Vec<Duration>>>,
     }
 
     impl Front {
@@ -2666,15 +2673,22 @@ mod held_words_go_through_the_front {
                 dir,
                 scratch,
                 marker,
+                waits: Arc::default(),
             }
         }
 
         fn client(&self) -> Client {
+            let waits = Arc::clone(&self.waits);
             Client {
                 program: self.dir.root().join("client"),
                 scratch: self.scratch.root().to_path_buf(),
-                deadline: forward::DEADLINE,
-                wait: Box::new(|ended, _| ended.within(Duration::MAX)),
+                deadline: LIMIT,
+                wait: Box::new(move |ended, deadline| {
+                    let mut waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
+                    waits.push(deadline);
+                    drop(waits);
+                    ended.within(Duration::MAX)
+                }),
             }
         }
 
@@ -2752,6 +2766,12 @@ mod held_words_go_through_the_front {
                 .expect("the scratch")
                 .count();
             assert_eq!(left, 0, "behind the call the scratch holds no entry");
+            let waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(
+                waits.iter().all(|deadline| *deadline == LIMIT),
+                "each wait took the client's deadline: {waits:?}"
+            );
+            drop(waits);
             ended
         }
 
@@ -2965,9 +2985,16 @@ mod held_words_go_through_the_front {
         let front = Front::new();
         let pipe = front.dir.root().join("answer");
         let mut client = front.client();
-        client.wait = Box::new(move |_, _| {
-            drop(std::fs::File::options().write(true).open(&pipe));
-            false
+        let waits = Arc::clone(&front.waits);
+        client.wait = Box::new(move |ended, deadline| {
+            let mut waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
+            waits.push(deadline);
+            let first = waits.len() == 1;
+            drop(waits);
+            if first {
+                drop(std::fs::File::options().write(true).open(&pipe));
+            }
+            !first && ended.within(Duration::MAX)
         });
         let given = (named(case.root()), client);
         let command = word(&["pause", &case.root().display().to_string()]);
@@ -3092,15 +3119,17 @@ mod held_words_go_through_the_front {
     #[test]
     fn a_forwarded_word_touches_no_entry_of_its_root() {
         let (front, case) = (Front::new(), Case::new("forward-untouched"));
-        let parts = ["records", "blobs", "spool"].map(|part| case.root().join(part));
+        settle(&case);
+        let data = case.layout().data().to_path_buf();
+        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
         for part in &parts {
-            std::fs::create_dir(part).expect("a part of the root");
+            assert!(part.is_dir(), "a part of the root: {part:?}");
         }
-        let mut dirs = vec![case.root().to_path_buf()];
+        let mut dirs = vec![data.clone()];
         dirs.extend(parts);
         let mut queue = support::watch::Queue::new(dirs, support::watch::ALL_EVENTS);
         let document = br#"{"v":1,"exit":1,"out":["own out"],"err":["own err"],"more":0}"#;
-        let root = case.root().display().to_string();
+        let root = data.display().to_string();
         let rows: [(Reply, Ran); 4] = [
             (
                 Some((0, document.to_vec())),
@@ -3111,7 +3140,7 @@ mod held_words_go_through_the_front {
             (Some((0, b"no JSON".to_vec())), failed("cancel", UNREAD)),
         ];
         for (reply, due) in rows {
-            let given = (named(case.root()), front.client());
+            let given = (named(&data), front.client());
             let ran = front.ran(&word(&["cancel", &root, &task_id()]), given, |_| reply);
             assert_eq!(
                 queue.drain(),
@@ -3120,6 +3149,12 @@ mod held_words_go_through_the_front {
             );
             assert_eq!(ran, due);
         }
+        drop(tod::stores::open(&data).expect("the stores open on the root"));
+        assert_ne!(
+            queue.drain(),
+            Vec::new(),
+            "the control: an open of the stores is an event of the watch"
+        );
         case.finish();
         front.finish();
     }
@@ -3166,15 +3201,25 @@ mod held_words_go_through_the_front {
         front.finish();
     }
 
-    struct Refused;
+    struct Refused {
+        flush: bool,
+    }
 
     impl Write for Refused {
-        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::ErrorKind::BrokenPipe.into())
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.flush {
+                Ok(bytes.len())
+            } else {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+            if self.flush {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -3183,13 +3228,15 @@ mod held_words_go_through_the_front {
         let front = Front::new();
         let root = front.scratch.root().to_path_buf();
         let document = br#"{"v":1,"exit":0,"out":["a line"],"err":["kept back"]}"#;
-        let given = (named(&root), front.client());
         let command = word(&["status", &root.display().to_string()]);
-        let ran = front.call(&command, given, &mut Refused, |_| {
-            Some((0, document.to_vec()))
-        });
-        let line = "tod status: standard output failed\n".to_owned();
-        assert_eq!(ran, (Exit::Failed, line));
+        for flush in [false, true] {
+            let given = (named(&root), front.client());
+            let ran = front.call(&command, given, &mut Refused { flush }, |_| {
+                Some((0, document.to_vec()))
+            });
+            let line = "tod status: standard output failed\n".to_owned();
+            assert_eq!(ran, (Exit::Failed, line), "the flush fails: {flush}");
+        }
         front.finish();
     }
 
