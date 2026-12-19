@@ -3471,9 +3471,9 @@ fn replay(root: &Path, tasks: u64, label: &str, appends: u64) {
     let before = tally.read();
     let (from, mut ended, mut kinds) = (Instant::now(), 0_u64, [0_u64; 7]);
     let (mut in_step, mut in_figures) = (Duration::ZERO, Duration::ZERO);
-    let (mut in_faults, halt) = (Duration::ZERO, AtomicBool::new(appends == 0));
-    let made = std::thread::scope(|scope| {
-        let feed = scope.spawn(|| appended(&producer, appends, &halt));
+    let (mut in_faults, halt) = (Duration::ZERO, AtomicBool::new(false));
+    let (made, took) = std::thread::scope(|scope| {
+        let feed = (appends > 0).then(|| scope.spawn(|| appended(&producer, appends, &halt)));
         while ended < tasks && kinds[0] < 64 {
             let _ = setup::intake_root(&*store);
             let began = Instant::now();
@@ -3493,10 +3493,11 @@ fn replay(root: &Path, tasks: u64, label: &str, appends: u64) {
                 let _ = setup::intake_root(&*store);
             }
         }
+        let took = from.elapsed();
         halt.store(true, Ordering::SeqCst);
-        feed.join().expect("the appenders end")
+        let made = feed.map_or(0, |feed| feed.join().expect("the appenders end"));
+        (made, took)
     });
-    let took = from.elapsed();
     let [idle, claimed, started, quiet, relayed, ends, other] = kinds;
     let each = |time: Duration| time.as_secs_f64() * 1e3 / ended.max(1) as f64;
     let spool_ms =
