@@ -7368,14 +7368,13 @@ mod the_status_judges_a_root_as_a_start_does {
 
     #[test]
     fn tod_status_names_the_data_directory_in_a_refusal_as_a_start_does_in_every_spelling() {
-        let case = Case::new("status-judged\r\nspelled");
+        let case = Case::new("status-judged-spelled");
         assert_eq!(start(&case), 0);
         let data = case.layout().data().to_path_buf();
         let main = data.join("spool").join(tod_intake_spool::FILE_NAME);
         mode(&main, 0o400);
         let line = format!("{FAILED}{}\n", refused(&case, "spool"));
-        let displayed = main.display().to_string().replace("\r\n", "\\r\\n");
-        assert!(line.contains(&format!(": {displayed}: ")), "{line}");
+        assert!(line.contains(&format!(": {}: ", main.display())), "{line}");
         let above = data.parent().expect("the directory above data");
         let name = data.file_name().expect("the name of data");
         let rows = [
@@ -7399,6 +7398,39 @@ mod the_status_judges_a_root_as_a_start_does {
         mode(&main, 0o600);
         assert_eq!(status(&case).status.code(), Some(0), "the mode restored");
         case.finish();
+    }
+
+    #[test]
+    fn tod_status_and_a_start_print_a_line_end_of_the_root_as_its_escape_in_a_refusal() {
+        let rows = [
+            ("status-judged\r\npair", "status-judged\\r\\npair", true),
+            ("status-judged\rreturn", "status-judged\\rreturn", false),
+            ("status-judged\nfeed", "status-judged\\nfeed", false),
+        ];
+        for (name, shown, starts) in rows {
+            let case = Case::new(name);
+            assert_eq!(start(&case), 0, "{name:?}");
+            let data = case.layout().data().to_path_buf();
+            let main = data.join("spool").join(tod_intake_spool::FILE_NAME);
+            mode(&main, 0o400);
+            let (path, uid) = (main.display().to_string().replace(name, shown), user(&case));
+            let refusal = format!("spool: {path}: a file, mode 0400, user {uid}, 1 name\n");
+            let ran = status(&case);
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), format!("{FAILED}{refusal}")), "{name:?}");
+            assert!(ran.stdout.is_empty(), "{name:?}: {ran:?}");
+            if starts {
+                let child = support::spawn("child", CHILD, case.root(), &LINE);
+                let found = (child.status.code(), stderr(&child));
+                assert_eq!(
+                    found,
+                    (Some(1), format!("tod serve: {refusal}")),
+                    "{name:?}"
+                );
+            }
+            mode(&main, 0o600);
+            case.finish();
+        }
     }
 }
 
