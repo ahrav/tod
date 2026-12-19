@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::records::{Key, SourceCursor, SourceId, Timestamp, WorkerId};
+use tod_kernel::KernelError;
 
 use crate::ports::{Verb, hold};
 use crate::report::Failure;
@@ -26,6 +27,8 @@ pub const ROW_8_AT_BOUND: &str = "row8.at_bound";
 pub const ROW_8_PAST_BOUND: &str = "row8.past_bound";
 /// The witness of I5.f: a judged probe inside the staleness bound of a source whose cursor holds a failure.
 pub const PROBE_FAILURE_STORED: &str = "probe.failure_stored";
+
+pub const PUMP_CONTENDED: &str = "intake.contended";
 
 /// The run's count of applied commits and the store's time at the probe slot's last probe of each source, by
 /// fixture ordinal. The probe step writes it, and a pump's hold reads it.
@@ -63,7 +66,12 @@ impl Role for Pump {
             let verb = Verb::Intake(source.clone());
             match ctx.call(verb, None, |kernel| kernel.intake(&source, max)) {
                 Ok(_) => Ok(None),
-                Err(error) => classify(&error, false).map(Some),
+                Err(error) => {
+                    if error == KernelError::Contended {
+                        ctx.count(PUMP_CONTENDED);
+                    }
+                    classify(&error, false).map(Some)
+                }
             }
         })
     }
