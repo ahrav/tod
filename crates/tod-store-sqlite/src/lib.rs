@@ -2,7 +2,6 @@
 //! `store.db` has one hard link. The process user must own `store.db` and any existing log.
 //! `from_connection` validates a store on a connection the caller opened. Each returns a handle once the
 //! checks pass, any pending layout steps have run and a store below this binary's form level stands at it.
-//! If the log holds bytes, `open` and `from_connection` write it again under the write lock and sync it, then empty it with one truncating checkpoint and require a successful sync of the emptied log before returning a handle.
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
@@ -295,7 +294,6 @@ impl SqliteStore {
         };
         let schema = layout::scratch_rows(layout::STEPS).map_err(OpenError::engine(LAYOUT));
         Self::settle(
-            share,
             connection,
             clock,
             false,
@@ -304,6 +302,7 @@ impl SqliteStore {
             schema.map(|schema| (meta, schema)),
             sync,
         )
+        .map(|store| store.owning(share))
     }
 
     /// Before the engine opens the file, `open` returns `NotRegularFile` where `dir` is absent, a symbolic link
@@ -359,7 +358,7 @@ impl SqliteStore {
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
+    /// Before the checkpoint, `rewrite` marks the pages of the log's first `end` bytes dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
     /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
@@ -473,17 +472,8 @@ impl SqliteStore {
             .and_then(|()| set_pragma(&connection, "wal_autocheckpoint", 0, AUTOCHECKPOINT))
             .and_then(|()| gate(&path, sync))
             .and_then(|filled| validate(&mut connection, layout::STEPS, &path, filled, sync));
-        Self::settle(
-            share,
-            connection,
-            clock,
-            false,
-            true,
-            Some(&path),
-            checked,
-            sync,
-        )
-        .map(|store| store.synced(held, sync))
+        Self::settle(connection, clock, false, true, Some(&path), checked, sync)
+            .map(|store| store.synced(held, sync).owning(share))
     }
 
     /// `from_connection` validates the store on a connection the caller opened and returns a handle that
@@ -577,7 +567,7 @@ impl SqliteStore {
     /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
-    /// During `from_connection`, `rewrite` marks log pages dirty so `sync` retries writeback. If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
+    /// During `from_connection`, `rewrite` marks the pages of the log's first `end` bytes dirty so `sync` retries writeback. If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -627,15 +617,11 @@ impl SqliteStore {
             }
             validate(&mut connection, steps, &main, filled, sync)
         });
-        Self::settle(share, connection, clock, keep, full, None, checked, sync)
-            .map(|store| store.synced(held, sync))
+        Self::settle(connection, clock, keep, full, None, checked, sync)
+            .map(|store| store.synced(held, sync).owning(share))
     }
 
-    /// Rust drops parameters in reverse order of declaration, so on a refusal `connection` closes ahead of the
-    /// drop of `share`.
-    #[allow(clippy::too_many_arguments)]
     fn settle(
-        share: Option<Share>,
         connection: Connection,
         clock: HostClock,
         keep: bool,
@@ -677,7 +663,12 @@ impl SqliteStore {
         connection
             .set_db_config(NO_CHECKPOINT, keep)
             .map_err(OpenError::engine(HOLD_LOG))?;
-        Ok(Self::new(connection, clock, meta, schema, main, share))
+        Ok(Self::new(connection, clock, meta, schema, main))
+    }
+
+    fn owning(self, share: Option<Share>) -> Self {
+        self.raw()._share = share;
+        self
     }
 
     /// `synced` syncs the store directory's handle, which the call opened before its first read of the file.
@@ -697,7 +688,6 @@ impl SqliteStore {
         meta: Meta,
         schema: Vec<layout::SchemaRow>,
         main: Option<PathBuf>,
-        share: Option<Share>,
     ) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -709,7 +699,7 @@ impl SqliteStore {
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
-                _share: share,
+                _share: None,
             }),
             clock,
         }
@@ -1080,7 +1070,6 @@ fn empty_log(connection: &mut Connection, main: &Path, sync: SyncDir<'_>) -> Res
     synced.and(emptied)
 }
 
-/// `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
 fn rewrite(
     connection: &Connection,
     main: &Path,
@@ -1117,9 +1106,7 @@ fn rewrite(
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
-    let word = |at: usize| {
-        u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-    };
+    let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
     let (frames, copied) = (word(16), word(96));
     if header[..48] != header[48..96] {
         return Err(REFUSED);
@@ -1148,11 +1135,10 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     let entry = list.iter_mut().find(|entry| entry.key == key);
     let entry = entry.ok_or(ErrorKind::NotFound)?;
     let named = fs::symlink_metadata(&index)?;
-    let held = match entry.index.take() {
+    let held = match &mut entry.index {
         Some(held) => held,
-        None => File::open(&index)?,
+        empty => empty.insert(File::open(&index)?),
     };
-    let held = entry.index.insert(held);
     let at = held.metadata()?;
     if (at.dev(), at.ino()) != (named.dev(), named.ino()) {
         return Err(ErrorKind::NotFound.into());
@@ -1193,17 +1179,13 @@ fn rewrite_prefix(
 }
 
 fn checksum(mut sum: [u32; 2], bytes: &[u8], big: bool) -> [u32; 2] {
-    for pair in bytes.as_chunks::<8>().0 {
-        let word = |at: usize| {
-            let word = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
-            if big {
-                u32::from_be_bytes(word)
-            } else {
-                u32::from_le_bytes(word)
-            }
-        };
-        sum[0] = sum[0].wrapping_add(word(0)).wrapping_add(sum[1]);
-        sum[1] = sum[1].wrapping_add(word(4)).wrapping_add(sum[0]);
+    for pair in bytes.as_chunks::<4>().0.as_chunks::<2>().0 {
+        let [one, two] = [pair[0], pair[1]].map(|word| match big {
+            true => u32::from_be_bytes(word),
+            false => u32::from_le_bytes(word),
+        });
+        sum[0] = sum[0].wrapping_add(one).wrapping_add(sum[1]);
+        sum[1] = sum[1].wrapping_add(two).wrapping_add(sum[0]);
     }
     sum
 }
