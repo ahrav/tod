@@ -11,25 +11,23 @@ mod support;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tod::serve::host::HostFns;
-use tod::serve::layout::SPOOL;
-use tod::serve::run::{IDLE, Stepped, Wait, Woke};
+use tod::serve::run::{Stepped, Wait, Wake, Woke};
 use tod::serve::stop::Stop;
 use tod::serve::{Host, References};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::Arrival;
-use tod_core::records::{DeliveryKey, EventKind, EventStatus, TaskState};
-use tod_intake_spool::IntakeSpool;
+use tod_core::records::{EventStatus, TaskState};
 use tod_kernel::PassKind;
 
 use support::Case;
@@ -43,6 +41,16 @@ const SIDE: &str = "TOD_CLOCK_SIDE";
 const TOKEN: &str = "TOD_CLOCK_TOKEN";
 
 const CLIENT: &str = "TOD_CLOCK_CLIENT";
+
+const PORT: &str = "TOD_CLOCK_PORT";
+
+const CALL: Duration = Duration::from_secs(5);
+
+const RETRY: Duration = Duration::from_millis(100);
+
+const GIVE_UP_MS: u64 = 120_000;
+
+const PRINCIPAL: &str = "walk-caller";
 
 const KEY: &str = "walk-key";
 
@@ -62,10 +70,6 @@ fn now_ms() -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
     let since = since.expect("a clock behind 1970");
     u64::try_from(since.as_millis()).expect("a time in milliseconds")
-}
-
-fn idle_ms() -> u64 {
-    u64::try_from(IDLE.as_millis()).expect("the idle period in milliseconds")
 }
 
 fn knob(name: &str, default: u64) -> u64 {
@@ -106,10 +110,15 @@ fn child() {
         file.expect("the notes file opens")
     };
     let (mut waits, mut waited) = (open(), 0_u64);
+    let (waker, woken) = mpsc::channel::<()>();
+    let wake: Wake = Arc::new(move || {
+        let _ = waker.send(());
+    });
     let wait: Wait = Box::new(move |period| {
         waited += 1;
         note(&mut waits, &format!("wait {waited}"));
-        std::thread::sleep(period);
+        let _ = woken.recv_timeout(period);
+        while woken.try_recv().is_ok() {}
         Woke::Again
     });
     let hooked = Mutex::new((open(), 0_u64, 0_u64));
@@ -134,6 +143,7 @@ fn child() {
     let host = Host {
         store_clock: tod::load::host_clock(),
         wait,
+        wake,
         stops,
         fns: HostFns::system(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -145,8 +155,10 @@ fn child() {
         chain: Some(CHAIN.to_owned()),
         anchor: Some(ANCHOR.to_owned()),
     };
+    let port = std::env::var(PORT).unwrap_or_else(|_| "0".to_owned());
+    let line = support::LINE.map(|word| if word == "0" { port.as_str() } else { word });
     note(&mut open(), &format!("entry {}", std::process::id()));
-    let status = tod::serve::entry(support::line(), &root, host, names, &client);
+    let status = tod::serve::entry(support::words(&line), &root, host, names, &client);
     note(&mut open(), &format!("left {status}"));
     std::process::exit(i32::from(status));
 }
@@ -182,6 +194,8 @@ struct Side {
     dir: PathBuf,
     client: PathBuf,
     token: String,
+    port: u16,
+    caller: Arc<rustls::ClientConfig>,
 }
 
 impl Side {
@@ -202,12 +216,19 @@ impl Side {
         fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).expect("the client runs");
         let token = format!("{}-{}", std::process::id(), now_ms());
         fs::write(dir.join("cell"), cell_line(&token, root)).expect("the cell's mark");
+        let keys = support::keys();
+        let fixed = std::env::var("TOD_CLOCK_PORTS").is_ok_and(|ports| ports == "fixed");
+        let free = || {
+            let held = TcpListener::bind("127.0.0.1:0").expect("a free port");
+            held.local_addr().expect("the port's address").port()
+        };
         let side = Self {
             dir: dir.to_path_buf(),
             client,
             token,
+            port: if fixed { free() } else { 0 },
+            caller: support::client(&keys, true),
         };
-        let keys = support::keys();
         let answers = [
             (KEY, "SecureString", &keys.key_pem),
             (CHAIN, "String", &keys.chain_pem),
@@ -234,6 +255,46 @@ impl Side {
         let out = self.text("out");
         let lined = |line: &&str| support::started(line).is_some();
         out.lines().filter(lined).count()
+    }
+
+    fn address(&self) -> Option<SocketAddr> {
+        let out = self.text("out");
+        out.lines().filter_map(support::started).next_back()
+    }
+
+    fn call(&self, request: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let at = self.address().ok_or_else(|| "no start line".to_owned())?;
+        let told = |what: &str, error: &std::io::Error| format!("{what} {:?}", error.kind());
+        let name = rustls::pki_types::ServerName::try_from("localhost");
+        let name = name.map_err(|error| error.to_string())?;
+        let tls = rustls::ClientConnection::new(Arc::clone(&self.caller), name);
+        let tls = tls.map_err(|error| format!("client {error}"))?;
+        let socket = TcpStream::connect_timeout(&at, CALL);
+        let socket = socket.map_err(|error| told("connect", &error))?;
+        let bounded = socket.set_read_timeout(Some(CALL));
+        let bounded = bounded.and_then(|()| socket.set_write_timeout(Some(CALL)));
+        let bounded = bounded.and_then(|()| socket.set_nodelay(true));
+        bounded.map_err(|error| told("bound", &error))?;
+        let mut stream = rustls::StreamOwned::new(tls, socket);
+        while stream.conn.is_handshaking() {
+            let shaken = stream.conn.complete_io(&mut stream.sock);
+            shaken.map_err(|error| told("handshake", &error))?;
+        }
+        let written = stream.write_all(request).and_then(|()| stream.flush());
+        written.map_err(|error| told("write", &error))?;
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer);
+        let headed = answer.windows(4).any(|window| window == b"\r\n\r\n");
+        if !headed {
+            let cause = read.err().map_or_else(
+                || "Closed".to_owned(),
+                |error| format!("{:?}", error.kind()),
+            );
+            return Err(format!("read {cause} bytes={}", answer.len()));
+        }
+        let (status, _, body) = support::parts(&answer);
+        let code = status.split(' ').nth(1).and_then(|code| code.parse().ok());
+        Ok((code.ok_or_else(|| format!("status {status}"))?, body))
     }
 
     fn lives(&self) -> Vec<Life> {
@@ -290,7 +351,8 @@ fn given(side: &Side) -> Vec<(&'static str, String)> {
     let shown = |path: &Path| path.display().to_string();
     let role = (ROLE, "up".to_owned());
     let (side_dir, token) = ((SIDE, shown(&side.dir)), (TOKEN, side.token.clone()));
-    vec![role, side_dir, token, (CLIENT, shown(&side.client))]
+    let port = (PORT, side.port.to_string());
+    vec![role, side_dir, token, port, (CLIENT, shown(&side.client))]
 }
 
 fn words() -> [&'static str; 4] {
@@ -527,14 +589,27 @@ fn build(root: &Path, side: &Side) {
     ended_by_term(process);
 }
 
-fn arrival(id: &str) -> Arrival {
+fn event(id: &str) -> Vec<u8> {
     let text = "b".repeat(64);
     let envelope = format!(
         r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"{text}"}}"#
     );
-    let key = DeliveryKey::new(id).expect("a delivery key");
-    let kind = EventKind::new("feed.mail").expect("an event kind");
-    Arrival::new(key, kind, Vec::new(), envelope.into_bytes())
+    envelope.into_bytes()
+}
+
+fn post(path: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
+}
+
+fn get(path: &str) -> Vec<u8> {
+    let head =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: {PRINCIPAL}\r\n\r\n");
+    head.into_bytes()
 }
 
 fn data(root: &Path) -> PathBuf {
@@ -545,28 +620,78 @@ fn data(root: &Path) -> PathBuf {
 struct Fed {
     ids: Vec<String>,
     at: Vec<u64>,
-    late: u64,
+    taken: Vec<u64>,
+    refused: Vec<(u64, String)>,
     slowest: u64,
+    gave_up: bool,
 }
 
-fn feed_by_the_clock(root: &Path, a_second: u64, seconds: u64, halt: &AtomicBool) -> Fed {
-    let spool = IntakeSpool::open(&data(root).join(SPOOL)).expect("the case's spool handle");
-    let (began, mut fed) = (now_ms(), Fed::default());
-    for nth in 0..a_second * seconds {
-        let due = began + nth * 1_000 / a_second;
-        let ahead = due.saturating_sub(now_ms());
-        std::thread::sleep(Duration::from_millis(ahead));
-        if halt.load(Ordering::SeqCst) {
-            break;
+impl Fed {
+    fn offer(&mut self, side: &Side, id: &str, due: u64, halt: &AtomicBool) -> bool {
+        let request = post("/v1/intake", &event(id));
+        loop {
+            let from = now_ms();
+            match side.call(&request) {
+                Ok((202, _)) => {
+                    self.slowest = self.slowest.max(now_ms() - from);
+                    return true;
+                }
+                Ok((code, _)) => self.refused.push((from, code.to_string())),
+                Err(cause) => self.refused.push((from, cause)),
+            }
+            if halt.load(Ordering::SeqCst) || now_ms() > due + GIVE_UP_MS {
+                return false;
+            }
+            std::thread::sleep(RETRY);
         }
-        let (id, from) = (format!("clock-{nth}"), now_ms());
-        let appended = spool.append(&support::source(), &arrival(&id));
-        appended.expect("the append returns");
-        let at = now_ms();
-        fed.late = fed.late.max(from.saturating_sub(due));
-        fed.slowest = fed.slowest.max(at - from);
+    }
+}
+
+const SENDER_A_SECOND: u64 = 8;
+
+fn feed_by_the_clock(side: &Side, a_second: u64, seconds: u64, halt: &AtomicBool) -> Fed {
+    let (began, senders) = (now_ms(), a_second.div_ceil(SENDER_A_SECOND).max(1));
+    let send = |sender: u64| {
+        let mut fed = Fed::default();
+        for nth in (sender..a_second * seconds).step_by(senders as usize) {
+            let due = began + nth * 1_000 / a_second;
+            let ahead = due.saturating_sub(now_ms());
+            std::thread::sleep(Duration::from_millis(ahead));
+            let id = format!("clock-{nth}");
+            if halt.load(Ordering::SeqCst) || !fed.offer(side, &id, due, halt) {
+                fed.gave_up = true;
+                halt.store(true, Ordering::SeqCst);
+                break;
+            }
+            fed.ids.push(id);
+            fed.at.push(due);
+            fed.taken.push(now_ms());
+        }
+        fed
+    };
+    let parts: Vec<Fed> = std::thread::scope(|scope| {
+        let senders: Vec<_> = (0..senders)
+            .map(|sender| scope.spawn(move || send(sender)))
+            .collect();
+        let ended = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("a sender ends"));
+        ended.collect()
+    });
+    let mut fed = Fed::default();
+    let mut sent = Vec::new();
+    for part in parts {
+        sent.extend(part.ids.into_iter().zip(part.at).zip(part.taken));
+        fed.refused.extend(part.refused);
+        fed.slowest = fed.slowest.max(part.slowest);
+        fed.gave_up |= part.gave_up;
+    }
+    sent.sort_by_key(|((_, due), _)| *due);
+    fed.refused.sort();
+    for ((id, due), taken) in sent {
         fed.ids.push(id);
-        fed.at.push(at);
+        fed.at.push(due);
+        fed.taken.push(taken);
     }
     fed
 }
@@ -738,13 +863,119 @@ fn spread(values: &mut [u64]) -> String {
     )
 }
 
+#[derive(Debug, Clone, Default)]
+struct Document {
+    pid: u64,
+    status: String,
+    paused: Option<bool>,
+    leases: u64,
+    state: String,
+    accepted: Option<u64>,
+    pending: Option<u64>,
+    oldest_ms: Option<u64>,
+}
+
+impl Document {
+    fn of(body: &[u8]) -> Option<Self> {
+        let read: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let source = &read["sources"][0];
+        Some(Self {
+            pid: read["pid"].as_u64()?,
+            status: read["status"].as_str()?.to_owned(),
+            paused: read["paused"].as_bool(),
+            leases: read["leases_held"].as_u64()?,
+            state: source["state"].as_str()?.to_owned(),
+            accepted: source["accepted"].as_u64(),
+            pending: source["pending"].as_u64(),
+            oldest_ms: source["oldest_pending_age_ms"].as_u64(),
+        })
+    }
+
+    fn line(&self) -> String {
+        let Self {
+            pid,
+            status,
+            paused,
+            leases,
+            state,
+            accepted,
+            pending,
+            oldest_ms,
+        } = self;
+        format!(
+            "pid={pid} status={status} paused={paused:?} leases_held={leases} state={state} \
+             accepted={accepted:?} pending={pending:?} oldest_pending_age_ms={oldest_ms:?}"
+        )
+    }
+}
+
+fn health_through(side: &Side) -> Result<Document, String> {
+    let (code, body) = side.call(&get("/v1/health"))?;
+    let read = Document::of(&body).filter(|_| code == 200);
+    read.ok_or_else(|| format!("{code} {}", String::from_utf8_lossy(&body)))
+}
+
+#[derive(Debug, Clone, Default)]
+struct Said {
+    exit: u64,
+    out: Vec<String>,
+    err: Vec<String>,
+}
+
+fn word_through(side: &Side, word: &str, task: Option<&str>) -> Result<Said, String> {
+    let body = match task {
+        Some(task) => serde_json::json!({"v": 1, "command": word, "task": task}),
+        None => serde_json::json!({"v": 1, "command": word}),
+    };
+    let (code, body) = side.call(&post("/v1/operator", body.to_string().as_bytes()))?;
+    let read: Option<serde_json::Value> = serde_json::from_slice(&body).ok();
+    let read = read.filter(|_| code == 200);
+    let read = read.ok_or_else(|| format!("{code} {}", String::from_utf8_lossy(&body)))?;
+    let lines = |name: &str| {
+        let lines = read[name].as_array().cloned().unwrap_or_default();
+        let texts = lines
+            .iter()
+            .filter_map(|line| line.as_str().map(str::to_owned));
+        texts.collect::<Vec<_>>()
+    };
+    Ok(Said {
+        exit: read["exit"].as_u64().ok_or("an answer with no exit")?,
+        out: lines("out"),
+        err: lines("err"),
+    })
+}
+
 #[derive(Default)]
 struct Watched {
     seen: Vec<(u64, String, String)>,
     memory: BTreeMap<String, (u64, Memory, Memory)>,
+    health: Vec<(u64, u64, Result<Document, String>)>,
+    status: Vec<(u64, u64, Result<Said, String>)>,
+    words: Vec<(u64, u64, &'static str, Result<Said, String>)>,
 }
 
 impl Watched {
+    fn read(&mut self, side: &Side) {
+        let at = now_ms();
+        if self
+            .health
+            .last()
+            .is_none_or(|(last, _, _)| at >= last + 1_000)
+        {
+            let read = health_through(side);
+            self.health.push((at, now_ms() - at, read));
+        }
+        let at = now_ms();
+        if self
+            .status
+            .last()
+            .is_none_or(|(last, _, _)| at >= last + 10_000)
+        {
+            let read = word_through(side, "status", None);
+            self.status.push((at, now_ms() - at, read));
+        }
+    }
+
     fn look(&mut self, unit: &Unit) -> String {
         let shown = unit.show();
         let of = |name: &str| shown.get(name).cloned().unwrap_or_default();
@@ -898,10 +1129,71 @@ fn lives_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Vec<u64> {
 struct Costs {
     down: Vec<u64>,
     quiet: Vec<u64>,
+    late: Vec<u64>,
     level: Vec<u64>,
     longest: Vec<u64>,
     stood: Vec<u64>,
+    shut: Vec<u64>,
     unlevel: usize,
+}
+
+fn watch_told(arm: &Arm, ran: &Ran) {
+    let (label, watched) = (arm.label, &ran.watched);
+    let good = watched
+        .health
+        .iter()
+        .filter_map(|(_, took, read)| Some((*took, read.as_ref().ok()?)));
+    let good: Vec<(u64, &Document)> = good.collect();
+    let mut took: Vec<u64> = good.iter().map(|(took, _)| *took).collect();
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, read) in &good {
+        let paused = read
+            .paused
+            .map_or("null", |paused| if paused { "paused" } else { "unpaused" });
+        *tally
+            .entry(format!("{}/{}/{paused}", read.status, read.state))
+            .or_default() += 1;
+    }
+    let most =
+        |of: fn(&Document) -> Option<u64>| good.iter().filter_map(|(_, read)| of(read)).max();
+    let steps = good.windows(2).filter(|pair| {
+        let (before, after) = (pair[0].1, pair[1].1);
+        before.pid == after.pid && after.accepted < before.accepted
+    });
+    println!(
+        "{label}: health reads={} failed={} took_ms {} kinds={tally:?} most pending={:?} \
+         oldest_pending_age_ms={:?} leases_held={:?} accepted_fell={} last [{}]",
+        good.len(),
+        watched.health.len() - good.len(),
+        spread(&mut took),
+        most(|read| read.pending),
+        most(|read| read.oldest_ms),
+        most(|read| Some(read.leases)),
+        steps.count(),
+        good.last()
+            .map_or_else(String::new, |(_, read)| read.line()),
+    );
+    let said = watched
+        .status
+        .iter()
+        .filter_map(|(_, took, read)| Some((*took, read.as_ref().ok()?)));
+    let said: Vec<(u64, &Said)> = said.collect();
+    let mut took: Vec<u64> = said.iter().map(|(took, _)| *took).collect();
+    let mut exits: BTreeMap<u64, usize> = BTreeMap::new();
+    for (_, read) in &said {
+        *exits.entry(read.exit).or_default() += 1;
+    }
+    println!(
+        "{label}: status reads={} failed={} took_ms {} exits={exits:?} last={:?}",
+        said.len(),
+        watched.status.len() - said.len(),
+        spread(&mut took),
+        said.last().map(|(_, read)| read),
+    );
+    for (at, took, name, read) in &watched.words {
+        let at = at.saturating_sub(ran.began);
+        println!("{label}: word {name} at_ms={at} took_ms={took} {read:?}");
+    }
 }
 
 fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
@@ -928,18 +1220,19 @@ fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
             .find(|(life, _, _)| *life == ran.first + nth);
         let held = stood.map(|(_, arrival, _)| *arrival);
         let (from, to) = (
-            stop.saturating_sub(idle_ms() + 1_000),
-            level.unwrap_or(b.last),
+            stop.saturating_sub(1_000),
+            (stop + 2 * LEASE_MS).min(b.last),
         );
         let around =
             appended().filter(|(index, (at, _))| (from..=to).contains(*at) && Some(*index) != held);
-        let waits = around.filter_map(|(_, (at, end))| end.map(|end| end.saturating_sub(*at)));
-        let waits: Vec<u64> = waits.collect();
+        let ended =
+            around.filter_map(|(_, (at, end))| end.map(|end| (end.saturating_sub(*at), end)));
+        let ended: Vec<(u64, u64)> = ended.collect();
+        let waits: Vec<u64> = ended.iter().map(|(wait, _)| *wait).collect();
         let longest = waits.iter().max().copied().unwrap_or(0);
-        let over = waits
-            .iter()
-            .filter(|wait| **wait > idle_ms() + 1_000)
-            .count();
+        let late = ended.iter().filter(|(wait, _)| *wait > 1_000);
+        let late_until = late.map(|(_, end)| end.saturating_sub(stop)).max();
+        let over = waits.iter().filter(|wait| **wait > 1_000).count();
         let stood_wait = held.and_then(|arrival| {
             let end = found.end.get(arrival).copied().flatten()?;
             Some(end.saturating_sub(*ran.fed.at.get(arrival)?))
@@ -948,8 +1241,9 @@ fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
         let (_, ahead) = ran.watched.memory_of(a);
         println!(
             "{label}: restart nth={nth} at_s={} idle_before_stop_ms={} down_ms={} first_claim_ms={:?} \
-             first_end_ms={:?} level_ms={:?} quiet_ms={quiet:?} came_while_down={} \
-             standing_at_entry={} first_drain={} longest_wait_ms={longest} waits_over_6s={over} \
+             first_end_ms={:?} first_idle_ms={:?} quiet_ms={quiet:?} came_while_down={} \
+             standing_at_entry={} first_drain={} longest_wait_ms={longest} waits_over_1s={over} \
+             late_until_ms={late_until:?} \
              of={} stood={:?} stood_wait_ms={stood_wait:?} ahead anon={} current={} rss_kb={} \
              at_max={} kills={} states [{}]",
             stop.saturating_sub(ran.began) / 1_000,
@@ -975,8 +1269,45 @@ fn restarts_told(arm: &Arm, ran: &Ran, found: &Mapped) -> Costs {
             let behind = i128::from(*at) - i128::from(stop);
             println!("{label}: restart nth={nth} journal at_ms={behind} {said}");
         }
+        let window = stop.saturating_sub(1_000)..b.began + LEASE_MS;
+        let refused = ran.fed.refused.iter().filter(|(at, _)| window.contains(at));
+        let refused: Vec<&(u64, String)> = refused.collect();
+        let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, cause) in &refused {
+            *causes.entry(cause.as_str()).or_default() += 1;
+        }
+        let shut = refused.first().map(|(at, _)| *at);
+        let taken = |last: u64| ran.fed.taken.iter().find(|taken| **taken > last).copied();
+        let open = refused.last().and_then(|(last, _)| taken(*last));
+        let shut_ms = shut.zip(open).map(|(shut, open)| open - shut);
+        let reads = &ran.watched.health;
+        let dark = reads
+            .iter()
+            .filter(|(at, _, read)| window.contains(at) && read.is_err());
+        let dark: Vec<u64> = dark.map(|(at, _, _)| *at).collect();
+        let lit = dark.last().and_then(|last| {
+            let behind = reads.iter().find(|(at, _, read)| at > last && read.is_ok());
+            behind.map(|(at, took, _)| at + took)
+        });
+        let before = dark.first().and_then(|first| {
+            let ahead = reads
+                .iter()
+                .rev()
+                .find(|(at, _, read)| at < first && read.is_ok());
+            ahead.map(|(at, _, _)| *at)
+        });
+        println!(
+            "{label}: restart nth={nth} intake refused_tries={} causes={causes:?} shut_ms={shut_ms:?} \
+             shut_at_ms={:?} health dark_reads={} dark_at_most_ms={:?}",
+            refused.len(),
+            shut.map(|shut| i128::from(shut) - i128::from(stop)),
+            dark.len(),
+            lit.zip(before).map(|(lit, before)| lit - before),
+        );
+        costs.shut.extend(shut_ms);
         costs.down.push(b.began - stop);
         costs.quiet.extend(quiet);
+        costs.late.extend(late_until);
         costs.level.extend(since(b.waits.first()));
         costs.longest.push(longest);
         costs.stood.extend(stood_wait);
@@ -1002,12 +1333,22 @@ fn run_of(arm: &Arm, root: &Path, side: &Side) -> (Ran, String, u128) {
         unit.planned(arm.interval_s);
     }
     let (began, halt, mut watched) = (now_ms(), AtomicBool::new(false), Watched::default());
+    let pause_at = knob("TOD_CLOCK_PAUSE_AT_S", u64::MAX / 2_000);
+    let pause_s = knob("TOD_CLOCK_PAUSE_S", 10);
+    let mut words = [("pause", pause_at), ("resume", pause_at + pause_s)].into_iter();
+    let mut word = words.next();
     let fed = std::thread::scope(|scope| {
-        let feeder = scope.spawn(|| feed_by_the_clock(root, arm.a_second, arm.seconds, &halt));
+        let feeder = scope.spawn(|| feed_by_the_clock(side, arm.a_second, arm.seconds, &halt));
         while !feeder.is_finished() {
             let state = watched.look(&unit);
             if state.starts_with("failed") || state.starts_with("inactive") {
                 halt.store(true, Ordering::SeqCst);
+            }
+            watched.read(side);
+            if let Some((name, _)) = word.filter(|(_, at)| now_ms() >= began + at * 1_000) {
+                let (at, said) = (now_ms(), word_through(side, name, None));
+                word = if said.is_ok() { words.next() } else { word };
+                watched.words.push((at, now_ms() - at, name, said));
             }
             std::thread::sleep(POLL);
         }
@@ -1019,6 +1360,7 @@ fn run_of(arm: &Arm, root: &Path, side: &Side) -> (Ran, String, u128) {
     let mut level = false;
     while !level && settling.elapsed() < limit {
         let state = watched.look(&unit);
+        watched.read(side);
         if judged.elapsed() > Duration::from_secs(1) {
             level = side.settled(fed.ids.len()) || !state.starts_with("activ");
             judged = Instant::now();
@@ -1036,11 +1378,12 @@ fn run_of(arm: &Arm, root: &Path, side: &Side) -> (Ran, String, u128) {
             .count()
     };
     println!(
-        "{label}: fed={} late_ms={} slowest_append_ms={} settle_ms={} level={level} unit={state} \
+        "{label}: fed={} gave_up={} refused_tries={} slowest_post_ms={} settle_ms={} level={level} unit={state} \
          health={health} lives={} lines={lines} stop_ms={stopped} status={} journal limit={} \
          failed={} scheduled={} stopping={} started={} oom={}",
         fed.ids.len(),
-        fed.late,
+        fed.gave_up,
+        fed.refused.len(),
         fed.slowest,
         settling.elapsed().as_millis(),
         lives.len(),
@@ -1083,8 +1426,20 @@ fn kept(dir: &Path, arm: &Arm, ran: &Ran, rows: &Rows, side: &Side, state: &str)
         ran.after,
         rows.regranted,
     );
-    for at in &ran.fed.at {
-        text.push_str(&format!("at {at}\n"));
+    for (at, taken) in ran.fed.at.iter().zip(&ran.fed.taken) {
+        text.push_str(&format!("at {at} {taken}\n"));
+    }
+    for (at, cause) in &ran.fed.refused {
+        text.push_str(&format!("refused {at} {cause}\n"));
+    }
+    for (at, took, read) in &ran.watched.health {
+        let read = read
+            .as_ref()
+            .map_or_else(|cause| format!("failed {cause}"), Document::line);
+        text.push_str(&format!("health {at} {took} {read}\n"));
+    }
+    for (at, took, read) in &ran.watched.status {
+        text.push_str(&format!("status {at} {took} {read:?}\n"));
     }
     let mut again: Vec<&usize> = rows.again.iter().collect();
     again.sort_unstable();
@@ -1131,6 +1486,7 @@ fn an_arm(arm: &Arm) {
     let shifted = mapped(&ran.lives, ran.fed.at.len(), &rows.again);
     let tails = lives_told(arm, &ran, &shifted);
     let mut costs = restarts_told(arm, &ran, &shifted);
+    watch_told(arm, &ran);
     let mut waits = ran.waits(&shifted, 0, u64::MAX);
     let unended = shifted.end.iter().filter(|end| end.is_none()).count();
     let lives = &ran.lives[ran.first..ran.after];
@@ -1142,13 +1498,14 @@ fn an_arm(arm: &Arm) {
         .map(|(_, _, last)| last.kills)
         .max();
     println!(
-        "{label}: summary restarts={} down_ms {} quiet_ms {} level_ms {} longest_wait_ms {} \
+        "{label}: summary restarts={} down_ms {} intake_shut_ms {} quiet_ms {} late_until_ms {} longest_wait_ms {} \
          stood_wait_ms {} unlevel={} all_waits_ms {} unended={unended} last_60s_a_second={tails:?} \
          left={left} kills={kills:?} unit={state}",
         lives.len().saturating_sub(1),
         spread(&mut costs.down),
+        spread(&mut costs.shut),
         spread(&mut costs.quiet),
-        spread(&mut costs.level),
+        spread(&mut costs.late),
         spread(&mut costs.longest),
         spread(&mut costs.stood),
         costs.unlevel,
@@ -1228,4 +1585,245 @@ fn a_unit_of_the_conditions_under_a_feed_by_the_clock_restarts_by_its_interval_a
             scope.spawn(move || an_arm(&arm));
         }
     });
+}
+
+fn binary(root: &Path, words: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg(words[0]).arg(data(root)).args(&words[1..]);
+    let output = command.stdin(Stdio::null()).output();
+    let output = output.expect("the built binary runs");
+    let shown = data(root).display().to_string();
+    let text = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes).replace(&shown, "<data>");
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    format!(
+        "code={:?} out={:?} err={:?}",
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+fn open_tasks(root: &Path) -> Vec<(String, String)> {
+    let opened = stores::open_on(&data(root), tod::load::host_clock()).expect("the stores open");
+    let tasks = support::tasks(&opened.records);
+    let open = tasks.iter().filter(|task| task.state != TaskState::Done);
+    open.map(|task| (task.id.to_string(), format!("{:?}", task.state)))
+        .collect()
+}
+
+struct Walk<'a> {
+    root: &'a Path,
+    side: &'a Side,
+    began: u64,
+}
+
+impl Walk<'_> {
+    fn at(&self) -> u64 {
+        now_ms() - self.began
+    }
+
+    fn until(&self, at_ms: u64) {
+        std::thread::sleep(Duration::from_millis(at_ms.saturating_sub(self.at())));
+    }
+
+    fn word(&self, place: &str, word: &str, task: Option<&str>) -> Option<Said> {
+        let (from, said) = (now_ms(), word_through(self.side, word, task));
+        let shown = self.root.display().to_string();
+        let told = format!("{said:?}").replace(&shown, "<root>");
+        println!(
+            "walk: at_ms={} {place} word={word} took_ms={} {told}",
+            self.at(),
+            now_ms() - from
+        );
+        said.ok()
+    }
+
+    fn health(&self, place: &str) -> Option<Document> {
+        let (from, read) = (now_ms(), health_through(self.side));
+        let told = read.as_ref().map_or_else(Clone::clone, Document::line);
+        println!(
+            "walk: at_ms={} {place} health took_ms={} {told}",
+            self.at(),
+            now_ms() - from
+        );
+        read.ok()
+    }
+
+    fn reads(&self, place: &str) -> (Option<Said>, Option<Document>) {
+        (self.word(place, "status", None), self.health(place))
+    }
+}
+
+fn start(root: &Path, side: &Side) -> std::process::Child {
+    let lines = side.lines();
+    let process = plain(root, side);
+    until("the start's line", Duration::from_secs(60), || {
+        side.lines() > lines
+    });
+    process
+}
+
+fn stop_in_a_drain(walk: &Walk, process: std::process::Child, nth: u64) -> Vec<(String, String)> {
+    walk.word("stop", "pause", None);
+    std::thread::sleep(Duration::from_secs(3));
+    walk.health("stop");
+    walk.word("stop", "resume", None);
+    std::thread::sleep(Duration::from_millis(knob("TOD_WALK_INTO_MS", 150)));
+    ended_by_term(process);
+    let open = open_tasks(walk.root);
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, state) in &open {
+        *kinds.entry(state.as_str()).or_default() += 1;
+    }
+    println!(
+        "walk: at_ms={} stop nth={nth} open={kinds:?} the binary on the stopped root: {}",
+        walk.at(),
+        binary(walk.root, &["status"])
+    );
+    let (stood, pending): (Vec<_>, Vec<_>) =
+        open.into_iter().partition(|(_, state)| state == "Running");
+    let late = pending.into_iter().rev().take(2);
+    stood.into_iter().chain(late).collect()
+}
+
+fn level(walk: &Walk, place: &str, limit: Duration) -> Option<u128> {
+    let from = Instant::now();
+    while from.elapsed() < limit {
+        let read = health_through(walk.side).ok();
+        if read.is_some_and(|read| read.pending == Some(0) && read.leases == 0) {
+            let took = from.elapsed().as_millis();
+            println!("walk: at_ms={} {place} level_ms={took}", walk.at());
+            return Some(took);
+        }
+        std::thread::sleep(POLL);
+    }
+    println!(
+        "walk: at_ms={} {place} not level inside {limit:?}",
+        walk.at()
+    );
+    None
+}
+
+#[test]
+fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_the_work() {
+    let (a_second, seconds) = (knob("TOD_WALK_NEW", 40), knob("TOD_WALK_SECONDS", 45));
+    let (case, held) = (Case::new("walk-root"), Case::new("walk-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    build(root, &side);
+    println!(
+        "walk: a_second={a_second} seconds={seconds} the binary on the new stopped root: {}",
+        binary(root, &["status"])
+    );
+    let first = start(root, &side);
+    let halt = AtomicBool::new(false);
+    let walk = Walk {
+        root,
+        side: &side,
+        began: now_ms(),
+    };
+    walk.reads("idle");
+    let (fed, cancelled, process) = std::thread::scope(|scope| {
+        let mut process = first;
+        let feeder = scope.spawn(|| feed_by_the_clock(&side, a_second, seconds, &halt));
+        walk.until(2_000);
+        let (said, read) = walk.reads("working");
+        assert!(
+            said.is_some_and(|said| said.exit == 0),
+            "a status beside the feed"
+        );
+        assert!(
+            read.is_some_and(|read| read.accepted > Some(0)),
+            "the document counts the feed"
+        );
+        println!(
+            "walk: at_ms={} working, the binary beside the service: {}",
+            walk.at(),
+            binary(root, &["status"])
+        );
+        walk.until(3_000);
+        let paused = walk.word("pause", "pause", None);
+        let lined = |said: Said| said.exit == 0 && said.out.len() == 1 && said.err.is_empty();
+        assert!(paused.is_some_and(lined), "the pause through the endpoint");
+        walk.until(5_000);
+        let (_, read) = walk.reads("paused");
+        let read = read.expect("the document under a pause");
+        assert_eq!(read.paused, Some(true), "the document shows the pause");
+        assert!(
+            read.pending > Some(0),
+            "the document counts what the pause holds"
+        );
+        walk.word("paused", "pause", None);
+        let resumed = walk.word("resume", "resume", None);
+        assert!(
+            resumed.is_some_and(|said| said.exit == 0),
+            "the resume through the endpoint"
+        );
+        let drained = level(&walk, "resumed", Duration::from_secs(60));
+        assert!(
+            drained.is_some(),
+            "the service comes level behind the resume"
+        );
+        walk.reads("resumed");
+        let mut cancelled = Vec::new();
+        for nth in 0..knob("TOD_WALK_STOPS", 4) {
+            let stood = |(_, state, _): &(String, String, Option<u64>)| state == "Running";
+            if feeder.is_finished() || cancelled.iter().any(stood) {
+                break;
+            }
+            let open = stop_in_a_drain(&walk, process, nth);
+            process = start(root, &side);
+            walk.reads("started");
+            for (id, state) in &open {
+                let said = walk.word("cancel", "cancel", Some(id));
+                walk.word("cancel again", "cancel", Some(id));
+                walk.reads("cancelled");
+                cancelled.push((id.clone(), state.clone(), said.map(|said| said.exit)));
+            }
+            level(&walk, "started", Duration::from_secs(60));
+        }
+        walk.word("unknown", "cancel", Some("no-such-task"));
+        let fed = feeder.join().expect("the feeder ends");
+        level(&walk, "fed", Duration::from_millis(LEASE_MS * 2));
+        walk.reads("fed");
+        (fed, cancelled, process)
+    });
+    ended_by_term(process);
+    let rows = rows(root, &fed.ids);
+    let mut causes: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, cause) in &fed.refused {
+        *causes.entry(cause.as_str()).or_default() += 1;
+    }
+    println!(
+        "walk: fed={} gave_up={} refused_tries={causes:?} slowest_post_ms={} cancelled={cancelled:?} \
+         lives={} rows {} the binary on the stopped root: {}",
+        fed.ids.len(),
+        fed.gave_up,
+        fed.slowest,
+        side.lives().len(),
+        rows.line(),
+        binary(root, &["status"]),
+    );
+    let [unhandled, unbound, unheld, doubled, missing] = rows.faults;
+    assert!(!fed.gave_up, "the producer gave an arrival up");
+    assert_eq!(
+        (rows.events, rows.tasks),
+        (fed.ids.len(), fed.ids.len()),
+        "one event and one task an arrival"
+    );
+    assert_eq!(
+        (unhandled, unheld, doubled, missing),
+        (0, 0, 0, 0),
+        "{}",
+        rows.line()
+    );
+    assert_eq!(rows.done + rows.open.len(), rows.tasks, "{}", rows.line());
+    assert!(
+        unbound <= cancelled.len(),
+        "an event with no done task beyond the cancelled: {}",
+        rows.line()
+    );
+    case.finish();
+    held.finish();
 }
