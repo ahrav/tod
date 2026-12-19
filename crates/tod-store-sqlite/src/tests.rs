@@ -7849,6 +7849,645 @@ mod directory_sync {
             drop(store);
             remove(&dir);
         }
+
+        const COMPARE: &str = "compare the log with the engine's index";
+
+        fn fixed() -> std::time::SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_000_000_000)
+        }
+
+        fn wal(dir: &Path) -> PathBuf {
+            dir.join(format!("{FILE_NAME}-wal"))
+        }
+
+        fn shm(dir: &Path) -> PathBuf {
+            dir.join(format!("{FILE_NAME}-shm"))
+        }
+
+        fn writer(dir: &Path) -> SqliteStore {
+            let writer = connect(dir);
+            writer
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the close checkpoint");
+            SqliteStore::from_connection(writer, clock()).expect("the writer")
+        }
+
+        fn two_commits(name: &str) -> (PathBuf, Vec<u8>) {
+            let dir = closed_store(name);
+            let writer = writer(&dir);
+            writer.commit(put(2)).expect("commit record 2");
+            let first = read_log(&dir, u64::MAX);
+            writer.commit(put(3)).expect("commit record 3");
+            drop(writer);
+            (dir, first)
+        }
+
+        fn device_copy(earlier: &[u8], live: &[u8]) -> Vec<u8> {
+            let mut copy = earlier.to_vec();
+            copy.resize(live.len(), 0);
+            copy
+        }
+
+        fn write_over(dir: &Path, bytes: &[u8]) {
+            let file = File::options().write(true).open(wal(dir));
+            let file = file.expect("open the log");
+            file.write_all_at(bytes, 0)
+                .expect("write the device's copy over the log");
+            file.set_modified(fixed()).expect("set the log's time");
+        }
+
+        struct Stopped {
+            answer: Result<SqliteStore, OpenError>,
+            syncs: Vec<String>,
+            checkpoints: usize,
+            left: Option<Vec<u8>>,
+        }
+
+        fn stopped(dir: &Path, act: impl FnOnce() + Send + 'static) -> Stopped {
+            File::options()
+                .write(true)
+                .open(wal(dir))
+                .and_then(|file| file.set_modified(fixed()))
+                .expect("set the log's time");
+            let (left, behind) = (Arc::new(Mutex::new(None)), Arc::new(AtomicUsize::new(0)));
+            let (kept, counted, path) = (Arc::clone(&left), Arc::clone(&behind), dir.to_owned());
+            let (mut marked, mut act, mut stop) = (false, Some(act), false);
+            let hook = move |context: AuthContext<'_>| {
+                match context.action {
+                    AuthAction::Pragma {
+                        pragma_name: "journal_mode",
+                        ..
+                    } => marked = true,
+                    AuthAction::Pragma {
+                        pragma_name: "wal_checkpoint",
+                        ..
+                    } if stop => {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                    }
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin,
+                    } if marked && !stop => {
+                        stop = true;
+                        if let Some(act) = act.take() {
+                            act();
+                        }
+                        *kept.lock().expect("the log") = Some(read_log(&path, u64::MAX));
+                    }
+                    _ => {}
+                }
+                Authorization::Allow
+            };
+            let mut connection = connect(dir);
+            connection
+                .authorizer(Some(hook))
+                .expect("install the authorizer");
+            let (log, syncs) = (wal(dir), std::cell::RefCell::new(Vec::new()));
+            let sync = |handle: &File| {
+                let found = handle.metadata()?;
+                let same = |path: &Path| {
+                    fs::metadata(path)
+                        .is_ok_and(|at| (at.dev(), at.ino()) == (found.dev(), found.ino()))
+                };
+                let entry = if same(&log) {
+                    let moved = found.modified()? != fixed();
+                    format!("the log at {}, moved: {moved}", found.len())
+                } else if same(dir) {
+                    "the directory".to_owned()
+                } else {
+                    "another file".to_owned()
+                };
+                syncs.borrow_mut().push(entry);
+                handle.sync_all()
+            };
+            let open = |path: &Path| File::open(path);
+            let answer = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &sync);
+            let left = left.lock().expect("the log").take();
+            let checkpoints = behind.load(Ordering::SeqCst);
+            let syncs = syncs.into_inner();
+            Stopped {
+                answer,
+                syncs,
+                checkpoints,
+                left,
+            }
+        }
+
+        #[track_caller]
+        fn refused(dir: &Path, call: Stopped, main: &[u8]) {
+            let answer = call.answer.map(drop);
+            assert_eq!(
+                answer,
+                Err(OpenError::setting(COMPARE)),
+                "the call's answer"
+            );
+            assert_eq!(call.syncs, Vec::<String>::new(), "no sync");
+            assert_eq!(
+                call.checkpoints, 0,
+                "no checkpoint statement behind the stop"
+            );
+            let file = read_live(&dir.join(FILE_NAME));
+            assert_eq!(file, main, "the store file keeps its bytes");
+            let log = Some(read_log(dir, u64::MAX));
+            assert_eq!(
+                log, call.left,
+                "the log holds what the case left at the stop"
+            );
+        }
+
+        #[track_caller]
+        fn whole(store: &SqliteStore, record: Record) {
+            let read = store.get(&record.key()).map_err(|error| error.kind());
+            assert_eq!(
+                read,
+                Ok(Some(Versioned::new(record, 1))),
+                "a record reads whole"
+            );
+        }
+
+        #[track_caller]
+        fn absent(store: &SqliteStore, record: &Record) {
+            let read = store.get(&record.key()).map_err(|error| error.kind());
+            assert_eq!(read, Ok(None), "a record reads absent");
+        }
+
+        #[test]
+        fn a_drop_ahead_of_the_step_s_read_is_refused_and_the_same_stop_with_no_drop_passes() {
+            for dropped in [false, true] {
+                let (dir, first) = two_commits("dropped-ahead");
+                let live = read_log(&dir, u64::MAX);
+                let lengths = (first.len(), live.len());
+                assert_eq!(
+                    lengths,
+                    (4_152, 8_272),
+                    "two admitted frames; dropped: {dropped}"
+                );
+                let main = read_live(&dir.join(FILE_NAME));
+                let (at, copy) = (dir.clone(), device_copy(&first, &live));
+                let call = stopped(&dir, move || {
+                    if dropped {
+                        write_over(&at, &copy);
+                    }
+                });
+                if dropped {
+                    refused(&dir, call, &main);
+                    let store = SqliteStore::open(&dir, clock()).expect("the later open");
+                    whole(&store, subject(1));
+                    whole(&store, subject(2));
+                    absent(&store, &subject(3));
+                    drop(store);
+                } else {
+                    let syncs = [
+                        "the log at 8272, moved: true",
+                        "the log at 0, moved: true",
+                        "the directory",
+                    ];
+                    assert_eq!(call.syncs, syncs, "the control's syncs");
+                    assert_eq!(
+                        call.checkpoints, 1,
+                        "the control's one checkpoint statement"
+                    );
+                    let store = call.answer.expect("the control's call");
+                    for draw in 1..=3 {
+                        whole(&store, subject(draw));
+                    }
+                    drop(store);
+                }
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read() {
+            let dir = closed_store("dropped-behind");
+            let writer = writer(&dir);
+            for draw in 2..=5 {
+                writer.commit(one(draw)).expect("commit a large record");
+            }
+            let earlier = read_log(&dir, u64::MAX);
+            writer.commit(one(6)).expect("commit the last large record");
+            drop(writer);
+            let live = read_log(&dir, u64::MAX);
+            assert_eq!(live.len(), 3_914_032, "the log holds 950 frames");
+            let piece = 32 + crate::PIECE / 4_120 * 4_120;
+            assert!(
+                earlier.len() > piece,
+                "the copy reaches behind the first piece"
+            );
+            let main = read_live(&dir.join(FILE_NAME));
+            let (at, copy) = (dir.clone(), device_copy(&earlier, &live));
+            let call = stopped(&dir, move || write_over(&at, &copy));
+            refused(&dir, call, &main);
+            let store = SqliteStore::open(&dir, clock()).expect("the later open");
+            whole(&store, subject(1));
+            for draw in 2..=5 {
+                whole(&store, large(draw));
+            }
+            absent(&store, &large(6));
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_drop_beside_a_peer_that_keeps_the_index_is_refused_until_the_peer_ends() {
+            for dropped in [false, true] {
+                let (dir, first) = two_commits("dropped-beside-a-peer");
+                let logged = read_log(&dir, u64::MAX);
+                let peer = connect(&dir);
+                peer.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .expect("hold the peer's close checkpoint");
+                let sql = "SELECT count(*) FROM main.record";
+                let count: i64 = peer.query_row(sql, [], |row| row.get(0)).expect("a read");
+                assert_eq!(count, 3, "the peer reads both commits; dropped: {dropped}");
+                let main = read_live(&dir.join(FILE_NAME));
+                let (at, copy) = (dir.clone(), device_copy(&first, &logged));
+                let call = stopped(&dir, move || {
+                    if dropped {
+                        write_over(&at, &copy);
+                    }
+                });
+                if dropped {
+                    let left = call.left.clone();
+                    refused(&dir, call, &main);
+                    let again = SqliteStore::open(&dir, clock()).map(drop);
+                    let refusal = Err(OpenError::setting(COMPARE));
+                    assert_eq!(again, refusal, "a further open while the peer stands");
+                    let after = (
+                        read_live(&dir.join(FILE_NAME)),
+                        Some(read_log(&dir, u64::MAX)),
+                    );
+                    assert_eq!(after, (main, left), "the further open copies nothing");
+                    drop(peer);
+                    let store = SqliteStore::open(&dir, clock()).expect("the open behind the peer");
+                    whole(&store, subject(1));
+                    whole(&store, subject(2));
+                    absent(&store, &subject(3));
+                    drop(store);
+                } else {
+                    let store = call.answer.expect("the control's call");
+                    for draw in 1..=3 {
+                        whole(&store, subject(draw));
+                    }
+                    drop((store, peer));
+                }
+                remove(&dir);
+            }
+        }
+
+        #[test]
+        fn a_refused_commit_s_frames_in_the_place_of_a_later_commit_s_are_refused() {
+            let dir = closed_store("refused-commit-frames");
+            let writer = writer(&dir);
+            writer.commit(put(2)).expect("commit record 2");
+            let batch = Transaction::new()
+                .put(large(4), Expect::Absent)
+                .put(large(5), Expect::Absent)
+                .put(large(6), Expect::Absent)
+                .put(large(7), Expect::Version(1));
+            let conflict = Err(CommitError::Conflict(large(7).key()));
+            assert_eq!(
+                writer.commit(batch),
+                conflict,
+                "the batch's last put conflicts"
+            );
+            let spilled = read_log(&dir, u64::MAX);
+            writer.commit(put(3)).expect("commit record 3");
+            drop(writer);
+            let logged = read_log(&dir, u64::MAX);
+            let place = 32 + 4_120..32 + 2 * 4_120;
+            let guard = spilled.len() >= place.end
+                && spilled[place.clone()] != logged[place.clone()]
+                && spilled[place.clone()].iter().any(|&byte| byte != 0);
+            assert!(guard, "a spilled frame stands at record 3's place");
+            let main = read_live(&dir.join(FILE_NAME));
+            let (at, copy) = (dir.clone(), device_copy(&spilled, &logged));
+            let call = stopped(&dir, move || write_over(&at, &copy));
+            refused(&dir, call, &main);
+            let store = SqliteStore::open(&dir, clock()).expect("the later open");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            absent(&store, &subject(3));
+            let sql = "SELECT count(*) FROM main.record";
+            let count = live(&store.raw()).query_row(sql, [], |row| row.get::<_, i64>(0));
+            assert_eq!(count, Ok(2), "the count of records");
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_log_header_of_other_salts_whose_checksum_holds_is_refused_with_no_byte_written() {
+            let dir = logged_store("other-salts");
+            let main = read_live(&dir.join(FILE_NAME));
+            let old = read_log(&dir, 32);
+            let big = old[3] & 1 == 1;
+            let word = |at: usize| {
+                let word = [old[at], old[at + 1], old[at + 2], old[at + 3]];
+                if big {
+                    u32::from_be_bytes(word)
+                } else {
+                    u32::from_le_bytes(word)
+                }
+            };
+            let bytes = |value: u32| {
+                if big {
+                    value.to_be_bytes()
+                } else {
+                    value.to_le_bytes()
+                }
+            };
+            let mut header = old.clone();
+            header[12..16].copy_from_slice(&bytes(word(12).wrapping_add(1)));
+            header[16..20].copy_from_slice(&bytes(word(16).wrapping_sub(1)));
+            header[20..24].copy_from_slice(&bytes(word(20).wrapping_sub(1)));
+            let sum = |bytes: &[u8]| crate::checksum([0, 0], &bytes[..24], big);
+            assert_eq!(
+                sum(&header),
+                sum(&old),
+                "the sum over the first 24 bytes stands"
+            );
+            assert_ne!(header[16..24], old[16..24], "the salts differ");
+            let at = dir.clone();
+            let call = stopped(&dir, move || write_over(&at, &header));
+            let time = fs::metadata(wal(&dir)).and_then(|found| found.modified());
+            refused(&dir, call, &main);
+            assert_eq!(time.ok(), Some(fixed()), "the log's time has not moved");
+            remove(&dir);
+        }
+
+        #[test]
+        fn an_index_whose_name_is_gone_at_the_step_is_refused() {
+            let dir = logged_store("index-gone");
+            let main = read_live(&dir.join(FILE_NAME));
+            let at = dir.clone();
+            let call = stopped(&dir, move || {
+                fs::remove_file(shm(&at)).expect("remove the index's name");
+            });
+            refused(&dir, call, &main);
+            let store = SqliteStore::open(&dir, clock()).expect("the later open");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_commit_that_lands_at_the_stop_is_synced_and_read_under_the_lock() {
+            const MARK: i64 = 9_000_000_000_000;
+            let (dir, _) = two_commits("commit-at-the-stop");
+            let at = dir.clone();
+            let call = stopped(&dir, move || {
+                let peer = connect(&at);
+                peer.set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .expect("hold the peer's close checkpoint");
+                let sql = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1";
+                peer.execute(sql, [MARK]).expect("the peer commits");
+            });
+            let syncs = [
+                "the log at 12392, moved: true",
+                "the log at 0, moved: true",
+                "the directory",
+            ];
+            assert_eq!(
+                call.syncs, syncs,
+                "the log at its length behind the peer's commit"
+            );
+            let store = call.answer.expect("the call");
+            let mark = Timestamp::from_millis(u64::try_from(MARK).expect("a mark"));
+            assert_eq!(store.now(), Ok(mark), "the handle reads the peer's commit");
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_copied_count_above_the_admitted_count_is_refused() {
+            let dir = logged_store("copied-count");
+            let main = read_live(&dir.join(FILE_NAME));
+            let (kept, at) = (Arc::new(Mutex::new(None)), dir.clone());
+            let held = Arc::clone(&kept);
+            let call = stopped(&dir, move || {
+                let index = File::options().read(true).write(true).open(shm(&at));
+                let index = index.expect("open the index");
+                let mut word = [0; 4];
+                index
+                    .read_exact_at(&mut word, 16)
+                    .expect("read the admitted count");
+                let copied = u32::from_ne_bytes(word) + 1;
+                index
+                    .write_all_at(&copied.to_ne_bytes(), 96)
+                    .expect("write the copied count");
+                *held.lock().expect("the index") = Some(index);
+            });
+            refused(&dir, call, &main);
+            drop(kept.lock().expect("the index").take());
+            let store = SqliteStore::open(&dir, clock()).expect("the later open");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written() {
+            let dir = logged_store("cut-log");
+            assert_eq!(len(&dir), Some(4_152), "the log holds one frame");
+            let main = read_live(&dir.join(FILE_NAME));
+            let at = dir.clone();
+            let call = stopped(&dir, move || {
+                let file = File::options().write(true).open(wal(&at));
+                let file = file.expect("open the log");
+                file.set_len(4_052).expect("cut 100 bytes off the log");
+                file.set_modified(fixed()).expect("set the log's time");
+            });
+            refused(&dir, call, &main);
+            assert_eq!(len(&dir), Some(4_052), "the log holds what the cut left");
+            remove(&dir);
+        }
+
+        #[test]
+        fn an_index_that_admits_no_frame_under_other_salts_beside_its_holder_passes() {
+            let dir = logged_store("count-of-zero");
+            let old = read_log(&dir, u64::MAX);
+            let index = File::open(shm(&dir)).expect("open the index");
+            let holder = connect(&dir);
+            let sql = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+            let row = holder.query_row(sql, [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            });
+            assert_eq!(row, Ok((0, 0)), "the holder's checkpoint empties the log");
+            let file = File::options().write(true).open(wal(&dir));
+            let file = file.expect("open the log");
+            file.write_all_at(&old, 0)
+                .expect("write the log's old bytes back");
+            let mut header = [0; 48];
+            index
+                .read_exact_at(&mut header, 0)
+                .expect("read the index header");
+            let count = u32::from_ne_bytes([header[16], header[17], header[18], header[19]]);
+            let state = (count, header[32..40] == old[16..24], old.len() > 32);
+            assert_eq!(
+                state,
+                (0, false, true),
+                "no admitted frame, other salts, a long log"
+            );
+            let call = stopped(&dir, || {});
+            let syncs = ["the log at 0, moved: true", "the directory"];
+            assert_eq!(
+                call.syncs, syncs,
+                "the emptied log alone, then the directory"
+            );
+            let store = call.answer.expect("the call");
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            drop((store, holder, file, index));
+            remove(&dir);
+        }
+
+        fn entry(dir: &Path) -> Option<(usize, bool)> {
+            let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
+            let key = (found.dev(), found.ino());
+            let list = crate::shares();
+            let entry = list.iter().find(|entry| entry.key == key);
+            entry.map(|entry| (entry.count, entry.index.is_some()))
+        }
+
+        #[cfg(target_os = "linux")]
+        fn links(dir: &Path) -> usize {
+            use std::os::unix::ffi::OsStrExt;
+            let canonical = fs::canonicalize(dir).expect("the store directory's canonical path");
+            let index = canonical.join(format!("{FILE_NAME}-shm"));
+            let listed = fs::read_dir("/proc/self/fd").expect("read the descriptor table");
+            let named = |target: PathBuf| {
+                let target = target.as_os_str().as_bytes();
+                target.strip_prefix(index.as_os_str().as_bytes()) == Some(b"")
+                    || target.strip_prefix(index.as_os_str().as_bytes()) == Some(b" (deleted)")
+            };
+            let targets = listed.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+            targets.filter(|target| named(target.clone())).count()
+        }
+
+        #[cfg(target_os = "linux")]
+        fn shared_byte(dir: &Path) -> usize {
+            let index = fs::metadata(shm(dir))
+                .expect("read the index")
+                .ino()
+                .to_string();
+            let owner = std::process::id().to_string();
+            let table = fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
+            let held = |line: &&str| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                matches!(
+                    fields.as_slice(),
+                    [_, "POSIX", _, "READ", pid, file, "128", "128"]
+                        if *pid == owner && file.rsplit(':').next() == Some(index.as_str())
+                )
+            };
+            table.lines().filter(held).count()
+        }
+
+        #[test]
+        fn the_shared_descriptor_closes_with_the_last_handle_and_behind_a_refusal() {
+            let dir = logged_store("shared-descriptor");
+            let store = SqliteStore::open(&dir, clock()).expect("the open runs the step");
+            assert_eq!(entry(&dir), Some((1, true)), "one share and one descriptor");
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&dir), 2, "the engine's descriptor and the crate's");
+            drop(store);
+            assert_eq!(entry(&dir), None, "no entry behind the handle's drop");
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&dir), 0, "no descriptor names the index");
+            remove(&dir);
+
+            let (dir, first) = two_commits("shared-descriptor-refused");
+            let logged = read_log(&dir, u64::MAX);
+            let main = read_live(&dir.join(FILE_NAME));
+            let (seen, at) = (Arc::new(Mutex::new(None)), dir.clone());
+            let (kept, copy) = (Arc::clone(&seen), device_copy(&first, &logged));
+            let call = stopped(&dir, move || {
+                *kept.lock().expect("the entry") = Some(entry(&at));
+                write_over(&at, &copy);
+            });
+            refused(&dir, call, &main);
+            let found = seen.lock().expect("the entry").take();
+            assert_eq!(
+                found,
+                Some(Some((1, false))),
+                "one share and no descriptor at the stop"
+            );
+            assert_eq!(entry(&dir), None, "no entry behind the refusal");
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                links(&dir),
+                0,
+                "no descriptor names the index behind the refusal"
+            );
+            let outside = fresh("shared-descriptor-second-name");
+            fs::create_dir(&outside).expect("make the second name's directory");
+            let second = outside.join(FILE_NAME);
+            fs::hard_link(dir.join(FILE_NAME), &second).expect("a second name");
+            let answer = SqliteStore::from_connection(connect(&dir), clock()).map(drop);
+            fs::remove_file(&second).expect("remove the second name");
+            assert_eq!(
+                answer,
+                Err(OpenError::NotRegularFile),
+                "a store file of two names"
+            );
+            assert_eq!(entry(&dir), None, "no entry behind the check's refusal");
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                links(&dir),
+                0,
+                "no descriptor names the index behind the check"
+            );
+            remove(&outside);
+            remove(&dir);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_handle_that_ran_no_step_keeps_its_locks_behind_a_second_handle_s_drop() {
+            for created in [false, true] {
+                let dir = if created {
+                    fresh("locks-created")
+                } else {
+                    closed_store("locks-opened")
+                };
+                let first = if created {
+                    SqliteStore::create(&dir, clock())
+                } else {
+                    SqliteStore::open(&dir, clock())
+                };
+                let first = first.expect("the first handle");
+                first.commit(put(2)).expect("the first handle commits");
+                assert_eq!(
+                    shared_byte(&dir),
+                    1,
+                    "ahead of the second open; created: {created}"
+                );
+                let second = SqliteStore::open(&dir, clock()).expect("the second open");
+                assert_eq!(
+                    entry(&dir),
+                    Some((2, true)),
+                    "two shares; created: {created}"
+                );
+                drop(second);
+                assert_eq!(
+                    shared_byte(&dir),
+                    1,
+                    "behind the second drop; created: {created}"
+                );
+                first
+                    .commit(put(3))
+                    .expect("the first handle commits again");
+                whole(&first, subject(3));
+                drop(first);
+                assert_eq!(entry(&dir), None, "no entry; created: {created}");
+                assert_eq!(
+                    links(&dir),
+                    0,
+                    "no descriptor names the index; created: {created}"
+                );
+                remove(&dir);
+            }
+        }
     }
 
     mod standing_files {
