@@ -1,5 +1,4 @@
-//! `burst::on_disk` and the recovery driver's ports keep the kernel clock at a fixed millisecond throughout each
-//! run. Each id encodes the mint time in its leading 6 bytes, so every id of a run holds one mint time.
+//! The burst driver mints each event id at a distinct millisecond within a run.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +36,7 @@ fn mint_times(ids: &[[u8; 16]]) -> BTreeSet<[u8; 6]> {
 }
 
 #[test]
-fn the_burst_driver_mints_every_event_at_one_millisecond() {
+fn the_burst_driver_mints_every_event_at_a_millisecond_of_its_own() {
     let mut prefix = Workload::new(burst::SEED).expect("the workload builds at seed 0");
     prefix.deliveries.truncate(burst::SLOTS);
     let arrival: BTreeMap<String, usize> = prefix
@@ -80,22 +79,14 @@ fn the_burst_driver_mints_every_event_at_one_millisecond() {
     assert_eq!(ids.len(), burst::DISTINCT);
     assert_eq!(
         mint_times(&ids).len(),
-        1,
-        "every event id of the run holds one mint time"
+        ids.len(),
+        "every event id of the run holds a mint time of its own"
     );
     assert!(
         stored.windows(2).all(|pair| pair[0].2 <= pair[1].2),
         "the store's clock stamps the events in arrival order"
     );
-    let falls = falls(&ids);
-    println!(
-        "burst: {} events, {falls} neighbours in arrival order whose ids fall",
-        ids.len()
-    );
-    assert!(
-        falls * 3 > ids.len(),
-        "more than a third of the events sort below the event that arrived before them: {falls}"
-    );
+    assert_eq!(falls(&ids), 0, "each event id sorts above the id before it");
 }
 
 #[test]
