@@ -6900,12 +6900,18 @@ fn a_refused_request_checks_its_lease_again_after_a_peer_claims_the_task() {
     rig.ports.record_store().set(past);
     let timeout = rig.kernel.settle_wait(correlation, Settlement::Timeout);
     assert_eq!(timeout, Ok(SettleOutcome::Settled));
-    let (parked, _) = rig.task(lease.task);
-    assert_eq!(parked.state, TaskState::Pending);
-    assert_eq!(parked.fencing_token, lease.token);
+    let (pending, _) = rig.task(lease.task);
+    assert_eq!(pending.state, TaskState::Pending);
+    assert_eq!(pending.fencing_token, lease.token);
     let request = comment(b"x");
-    let (kind, owner) = (&request.kind, &request.destination);
-    let id = OperationId::derive(parked.compartment, parked.id, parked.serves, kind, owner);
+    let (kind, destination) = (&request.kind, &request.destination);
+    let id = OperationId::derive(
+        pending.compartment,
+        pending.id,
+        pending.serves,
+        kind,
+        destination,
+    );
     let store = Hooked::over(rig.worker_store());
     let kernel = kernel_on(&rig, store.clone());
     let (peer, task, successor) = (rig.other_worker(), lease.task, lease.token.successor());

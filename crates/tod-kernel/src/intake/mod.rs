@@ -62,9 +62,9 @@ impl Kernel {
         }
     }
 
-    /// When `intake_into` returns a chunk's error, `outcome` keeps the stored ids and the duplicate count of each
-    /// chunk whose commit reported success. `intake` returns `Err(error)` only when `outcome.stored` is empty
-    /// and `outcome.duplicates == 0`; otherwise it returns `Ok(outcome)`.
+    /// `intake_into` propagates the first `intake_chunk` error unchanged, even when `outcome` already holds stored
+    /// ids or duplicates. `outcome` keeps the stored ids and the duplicate count of each chunk whose commit reported
+    /// success, including a chunk whose acknowledgement failed.
     pub(crate) fn intake_into(
         &self,
         source: &SourceId,

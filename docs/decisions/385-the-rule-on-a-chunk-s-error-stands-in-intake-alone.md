@@ -32,7 +32,15 @@ With one guard the two mutants of line 80 leave with their line. `cargo-mutants`
 `Kernel::intake` and `Kernel::intake_into` alone, read 4 missed of 11 viable on the code before this entry, and 0
 missed of 7 viable after it: the four mutants of the one guard at line 60 (`true`, `false`, `&&` as `||`, `==` as
 `!=`) and `==` as `!=` in `remaining == 0` caught, and the two mutants of the loop's end, `||` as `&&` and
-`consumed == 0` as `consumed != 0`, timed out on both sides, outside the missed count. The eight cases of #171 in
+`consumed == 0` as `consumed != 0`, timed out on both sides, outside the missed count. With either form, a
+successful chunk that consumes no delivery while `remaining > 0` leaves `remaining` as it stood and the loop takes
+another chunk; the entry `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` records the same two forms at
+its own revision. That run's selector, `--re 'in Kernel::intake(_into)?$'`, reads the mutants inside the two
+functions. A second run of 27.1.0 on both sides, with `--re 'replace Kernel::intake(_into)? ->'`, read the
+whole-body replacements: `Kernel::intake_into` replaced by `Ok(())` caught, with
+`tests::a_failed_read_stores_the_kind_and_the_detail_the_port_returned` red on each side, and `Kernel::intake`
+replaced by `Ok(Default::default())` unviable. The two runs together read 4 missed of 12 viable before this entry
+and 0 missed of 8 viable after it. The eight cases of #171 in
 `crates/tod-kernel/tests/acceptance_p2.rs` judge the one guard, and that file keeps its bytes.
 
 The entry `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`, which records the four as equivalent,

@@ -30,7 +30,9 @@ holds steps 1 and 3 to 6 with a park that answered `Ok`; on the code before this
 
 **The cost.** One more `get` of the task row on this refusal alone. Where that read fails the answer is
 `Unavailable`, and where the row moves in each of the call's plans it is `Contended`, as for every answer under a
-version.
+version. The verb test reads the `LeaseLost` answer alone: no case of `crates/tod-kernel/tests/verbs.rs` reads the
+fresh plan of a moved row under a lease that still holds, the `Unavailable` answer or the `Contended` answer of
+this refusal.
 
 **The two measured lines.** Each stands on a measurement branch whose case the default branch does not hold, and
 each read as below on the unchanged kernel and `verdict=pass` with the changed line laid over it:
