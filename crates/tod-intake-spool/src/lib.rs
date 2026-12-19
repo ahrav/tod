@@ -13,6 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -141,10 +142,10 @@ struct LiveConnection {
 /// that file, every record lock it holds there ends. So `INDEXES` keeps at most one descriptor on each spool
 /// file's index, keyed by the file's device and inode, and the drop of the entry's last `Share` closes it under
 /// the list's lock.
-static INDEXES: Mutex<Vec<Indexed>> = Mutex::new(Vec::new());
+static INDEXES: Mutex<BTreeMap<(u64, u64), Indexed>> = Mutex::new(BTreeMap::new());
 
+#[derive(Default)]
 struct Indexed {
-    file: (u64, u64),
     shares: usize,
     index: Option<File>,
 }
@@ -157,14 +158,7 @@ impl Share {
         let found = fs::symlink_metadata(path).ok()?;
         let file = (found.dev(), found.ino());
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
-        match list.iter_mut().find(|entry| entry.file == file) {
-            Some(entry) => entry.shares += 1,
-            None => list.push(Indexed {
-                file,
-                shares: 1,
-                index: None,
-            }),
-        }
+        list.entry(file).or_default().shares += 1;
         Some(Self(file))
     }
 }
@@ -172,10 +166,10 @@ impl Share {
 impl Drop for Share {
     fn drop(&mut self) {
         let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = list.iter().position(|entry| entry.file == self.0) {
-            list[at].shares -= 1;
-            if list[at].shares == 0 {
-                drop(list.swap_remove(at));
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.shares -= 1;
+            if entry.shares == 0 {
+                drop(list.remove(&self.0));
             }
         }
     }
@@ -666,7 +660,13 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            empty_log(&mut connection.db, path, owed, sync)?;
+            empty_log(
+                &mut connection.db,
+                connection._share.as_ref(),
+                path,
+                owed,
+                sync,
+            )?;
             if share {
                 let started = std::time::Instant::now();
                 let shared = until(|| started.elapsed(), || live.try_lock_shared());
@@ -1207,6 +1207,7 @@ fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
 
 fn empty_log(
     connection: &mut Connection,
+    share: Option<&Share>,
     path: &Path,
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1234,7 +1235,7 @@ fn empty_log(
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        rewrite(connection, path, &log, sync)?;
+        rewrite(connection, share, path, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1254,6 +1255,7 @@ fn empty_log(
 
 fn rewrite(
     connection: &Connection,
+    share: Option<&Share>,
     path: &Path,
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1265,13 +1267,19 @@ fn rewrite(
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = compare(path, log, 24 + page.unsigned_abs(), sync);
+    let written = compare(share, path, log, 24 + page.unsigned_abs(), sync);
     let ended = connection.execute_batch("ROLLBACK");
     written?;
     ended.map_err(OpenError::engine(EMPTY))
 }
 
+const MISMATCH: OpenError = OpenError::Failed {
+    step: COMPARE,
+    code: 0,
+};
+
 fn compare(
+    share: Option<&Share>,
     path: &Path,
     log: &File,
     frame: u64,
@@ -1281,60 +1289,60 @@ fn compare(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let (io, refused) = (OpenError::io(LOG_SYNC), || OpenError::Failed {
-        step: COMPARE,
-        code: 0,
-    });
-    let index = index_header(path).ok_or_else(refused)?;
+    let io = OpenError::io(LOG_SYNC);
+    let index = index_header(share, path).ok_or(MISMATCH)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let frames = u64::from(word(16));
     if index[..48] != index[48..96] {
-        return Err(refused());
-    } else if frames == 0 {
+        return Err(MISMATCH);
+    }
+    if frames == 0 {
         return Ok(());
     }
     let end = 32 + frames * frame;
     if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
-        return Err(refused());
+        return Err(MISMATCH);
     }
     let mut header = [0; 32];
     log.read_exact_at(&mut header, 0).map_err(&io)?;
     if header[16..24] != index[32..40] {
-        return Err(refused());
+        return Err(MISMATCH);
     }
     log.write_all_at(&header, 0).map_err(&io)?;
     let big = header[3] & 1 == 1;
     let mut sum = checksum(big, (0, 0), &header[..24]);
     let most = ((1 << 20) / frame).max(1) * frame;
     let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
-    let mut piece = vec![0; size(end - 32)];
+    let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
     let mut at = 32;
     while at < end {
         let bytes = &mut piece[..size(end - at)];
         log.read_exact_at(bytes, at).map_err(&io)?;
-        for one in bytes.chunks(usize::try_from(frame).unwrap_or(usize::MAX)) {
+        for one in bytes.chunks(each) {
             sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
         log.write_all_at(bytes, at).map_err(&io)?;
         at += bytes.len() as u64;
     }
     if sum != (word(24), word(28)) {
-        return Err(refused());
+        return Err(MISMATCH);
     }
     sync(log).map_err(&io)
 }
 
-fn index_header(path: &Path) -> Option<[u8; 100]> {
+fn index_header(share: Option<&Share>, path: &Path) -> Option<[u8; 100]> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let identity = |found: fs::Metadata| (found.dev(), found.ino());
-    let file = identity(fs::symlink_metadata(path).ok()?);
     let name = sidecar(path, "-shm");
     let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
-    let entry = list.iter_mut().find(|entry| entry.file == file)?;
+    let entry = list.get_mut(&share?.0)?;
     let named = identity(fs::symlink_metadata(&name).ok()?);
-    let held = entry.index.as_ref().and_then(|index| index.metadata().ok());
-    if held.map(identity) != Some(named) {
+    let held = match &entry.index {
+        Some(index) => Some(identity(index.metadata().ok()?)),
+        None => None,
+    };
+    if held != Some(named) {
         entry.index = Some(File::open(&name).ok()?);
     }
     let mut header = [0; 100];
