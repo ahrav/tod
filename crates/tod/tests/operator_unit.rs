@@ -16,6 +16,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -362,6 +363,12 @@ impl Unit {
     }
 
     fn service(hint: &str, bounds: &[&str], root: &Path, side: &Side, client: &Path) -> Self {
+        let (unit, made) = Self::asked(hint, bounds, root, side, client);
+        assert!(made, "the unit {} is made", unit.name);
+        unit
+    }
+
+    fn asked(hint: &str, bounds: &[&str], root: &Path, side: &Side, client: &Path) -> (Self, bool) {
         let name = Self::named(hint, "service");
         let exe = std::env::current_exe().expect("the test binary's path");
         let mut command = Command::new("systemd-run");
@@ -380,9 +387,7 @@ impl Unit {
         }
         command.arg(exe).args(words()).stdin(Stdio::null());
         let output = command.output().expect("systemd-run runs");
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "the unit {name} is made: {said}");
-        Self { name }
+        (Self { name }, output.status.success())
     }
 
     fn scope(
@@ -672,8 +677,8 @@ fn finish(root: &Path, side: &Side, fed: &[String], label: &str) {
     assert!(rows.whole(fed.len()), "the root's rows: {}", rows.line());
 }
 
-fn watch(unit: &Unit, seen: &mut Vec<(u128, String)>, began: Instant) -> String {
-    let state = unit.state();
+fn watch(unit: &Unit, seen: &mut Vec<(u128, String)>, began: Instant, beside: &str) -> String {
+    let state = format!("{} {beside}", unit.state());
     if seen.last().is_none_or(|(_, last)| *last != state) {
         seen.push((began.elapsed().as_millis(), state.clone()));
     }
@@ -696,47 +701,70 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
         knob("TOD_UNIT_BACKLOG", 4_000),
     );
     let limit = Duration::from_secs(knob("TOD_UNIT_LIMIT_S", 1_200));
+    let ahead = knob("TOD_UNIT_AHEAD", backlog).min(backlog);
     let (case, held) = (Case::new("unit-life-root"), Case::new("unit-life-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
     let mut fed = Vec::new();
-    let appended = feed(root, &mut fed, backlog);
-    println!("life: bound_mb={bound} backlog={backlog} append_ms={appended}");
+    let appended = feed(root, &mut fed, ahead);
+    println!("life: bound_mb={bound} backlog={backlog} ahead={ahead} append_ms={appended}");
     let max = format!("MemoryMax={bound}M");
     let bounds = [max.as_str(), "MemorySwapMax=0", "Restart=on-failure"];
     let unit = Unit::service("life", &bounds, root, &side, &side.client);
     let (began, mut seen) = (Instant::now(), Vec::new());
     let mut memory: BTreeMap<String, Sampled> = BTreeMap::new();
     let mut judged = Instant::now();
-    let state = loop {
-        let state = watch(&unit, &mut seen, began);
-        let shown = unit.show();
-        let of = |name: &str| shown.get(name).cloned().unwrap_or_default();
-        if let Some(sample) = memory_in(&of("ControlGroup")) {
-            let pid = of("MainPID");
-            let at = (now_ms(), sample.anon);
-            let first = memory.get(&pid).map_or(at, |sampled| sampled.first);
-            let rss = rss_kb(&pid);
-            let sampled = Sampled {
-                first,
-                last: at,
-                sample,
-                rss,
-            };
-            memory.insert(pid, sampled);
-        }
-        if state.starts_with("failed") {
-            break state;
-        }
-        if judged.elapsed() > Duration::from_secs(1) {
-            if side.settled(fed.len()) {
+    let (whole, halt) = (AtomicBool::new(ahead == backlog), AtomicBool::new(false));
+    let (state, fed) = std::thread::scope(|scope| {
+        let feeder = scope.spawn(|| {
+            let fed_so_far = |fed: &Vec<String>| fed.len() as u64;
+            while fed_so_far(&fed) < backlog && !halt.load(Ordering::SeqCst) {
+                let standing = fed_so_far(&fed).saturating_sub(side.ended());
+                if standing < ahead {
+                    let more = (ahead - standing).min(backlog - fed_so_far(&fed));
+                    feed(root, &mut fed, more);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            whole.store(true, Ordering::SeqCst);
+            fed
+        });
+        let state = loop {
+            let health = health_of(root);
+            let state = watch(&unit, &mut seen, began, &health);
+            let shown = unit.show();
+            let of = |name: &str| shown.get(name).cloned().unwrap_or_default();
+            if let Some(sample) = memory_in(&of("ControlGroup")) {
+                let pid = of("MainPID");
+                let at = (now_ms(), sample.anon);
+                let first = memory.get(&pid).map_or(at, |sampled| sampled.first);
+                let rss = rss_kb(&pid);
+                let sampled = Sampled {
+                    first,
+                    last: at,
+                    sample,
+                    rss,
+                };
+                memory.insert(pid, sampled);
+            }
+            if state.starts_with("failed") || began.elapsed() > limit {
                 break state;
             }
-            judged = Instant::now();
-        }
-        assert!(began.elapsed() < limit, "the backlog stands past {limit:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    };
+            if judged.elapsed() > Duration::from_secs(1) {
+                if whole.load(Ordering::SeqCst) && side.settled(backlog as usize) {
+                    break state;
+                }
+                judged = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        halt.store(true, Ordering::SeqCst);
+        (state, feeder.join().expect("the feeder ends"))
+    });
+    assert!(
+        began.elapsed() <= limit,
+        "the backlog stands past {limit:?}"
+    );
     let lives = side.lives();
     for (nth, life) in lives.iter().enumerate() {
         let sampled = memory.get(&life.pid.to_string()).copied();
@@ -866,6 +894,70 @@ fn a_start_under_a_bound_below_its_need_is_killed_and_a_larger_bound_handles_a_p
     held.finish();
 }
 
+fn open_files(pid: &str) -> usize {
+    let listed = fs::read_dir(format!("/proc/{pid}/fd"));
+    listed.map_or(0, Iterator::count)
+}
+
+#[test]
+fn a_start_under_a_bound_on_open_files_ends_by_itself_or_handles_a_page() {
+    if !manager() {
+        return;
+    }
+    let list = std::env::var("TOD_UNIT_FILES").unwrap_or_else(|_| "8,64".to_owned());
+    let bounds = list
+        .split(',')
+        .filter_map(|count| count.trim().parse::<u64>().ok());
+    let (case, held) = (Case::new("unit-files-root"), Case::new("unit-files-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    build(root, &side);
+    let mut fed = Vec::new();
+    for bound in bounds {
+        feed(root, &mut fed, 2 * PAGE);
+        let (before, lines, said) = (side.lives().len(), side.lines(), side.text("err").len());
+        let limit = format!("LimitNOFILE={bound}");
+        let (unit, made) = Unit::asked("files", &[&limit], root, &side, &side.client);
+        let (began, mut seen, mut most) = (Instant::now(), Vec::new(), 0);
+        let outcome = loop {
+            let state = watch(&unit, &mut seen, began, "");
+            if !made {
+                break "unmade";
+            }
+            most = most.max(open_files(&unit.of("MainPID")));
+            let lives = side.lives();
+            let life = lives.get(before);
+            if life.is_some_and(|life| life.ended >= PAGE) {
+                break "page";
+            }
+            let left = life.is_some_and(|life| life.left.is_some());
+            if left || state.starts_with("failed") || state.starts_with("inactive") {
+                break "ended";
+            }
+            assert!(began.elapsed() < Duration::from_secs(60), "no page, no end");
+            std::thread::sleep(POLL);
+        };
+        let life = side.lives().get(before).cloned().unwrap_or_default();
+        let err = side.text("err");
+        let last = err[said.min(err.len())..].lines().last().unwrap_or("");
+        println!(
+            "files: bound={bound} outcome={outcome} ms={} line={} ended={} left={:?} \
+             most_open={most} unit={} health={} err_bytes={} err_last={last:?}",
+            began.elapsed().as_millis(),
+            side.lines() - lines,
+            life.ended,
+            life.left,
+            unit.state(),
+            health_of(root),
+            err.len() - said.min(err.len()),
+        );
+        unit.stop();
+        drop(unit);
+    }
+    finish(root, &side, &fed, "files");
+    case.finish();
+    held.finish();
+}
+
 fn left_in(root: &Path) -> Vec<String> {
     let home = root.join("var/tod/client");
     let mut found = Vec::new();
@@ -974,7 +1066,7 @@ fn a_signal_by_hand(arm: &'static str, policy: &str, signal: i32, back: bool) {
     assert!(support::signal(pid, signal), "the signal is sent");
     let (began, mut seen) = (Instant::now(), Vec::new());
     while began.elapsed() < Duration::from_secs(3) {
-        watch(&unit, &mut seen, began);
+        watch(&unit, &mut seen, began, &health_of(root));
         std::thread::sleep(POLL);
     }
     let lives = side.lives().len() - before;
@@ -1021,23 +1113,41 @@ const SPACED: [&str; 4] = [
     "StartLimitBurst=5",
 ];
 
-fn a_loop(arm: &'static str, bounds: &[&str], absent: bool, hold: Duration, back: bool) {
+fn held_word(root: &Path) -> (std::process::Child, std::io::PipeReader) {
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    support::fill(&writer);
+    let mut word = Command::new(TOD);
+    word.arg("status").arg(data(root)).stdin(Stdio::null());
+    word.stdout(writer).stderr(Stdio::null());
+    let process = word.spawn().expect("the built binary runs");
+    std::thread::sleep(Duration::from_millis(500));
+    (process, reader)
+}
+
+fn a_loop(arm: &'static str, bounds: &[&str], cause: &str, hold: Duration, back: bool) {
     let (case, held) = (Case::new("unit-loop-root"), Case::new("unit-loop-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
     let mut fed = Vec::new();
     feed(root, &mut fed, 2);
-    let client = if absent {
-        side.dir.join("client-away")
-    } else {
-        side.put(&format!("plan-{KEY}"), HUNG);
-        side.client.clone()
+    let mut word = None;
+    let client = match cause {
+        "absent" => side.dir.join("client-away"),
+        "late" => {
+            side.put(&format!("plan-{KEY}"), HUNG);
+            side.client.clone()
+        }
+        "word" => {
+            word = Some(held_word(root));
+            side.client.clone()
+        }
+        _ => side.client.clone(),
     };
     let (before, lines) = (side.lives().len(), side.lines());
     let unit = Unit::service(arm, bounds, root, &side, &client);
     let (began, mut seen) = (Instant::now(), Vec::new());
     while began.elapsed() < hold {
-        watch(&unit, &mut seen, began);
+        watch(&unit, &mut seen, began, &health_of(root));
         std::thread::sleep(POLL);
     }
     let lives = side.lives();
@@ -1045,21 +1155,32 @@ fn a_loop(arm: &'static str, bounds: &[&str], absent: bool, hold: Duration, back
     let lefts = lives[before..].iter();
     let lefts: Vec<String> = lefts.filter_map(|life| life.left.clone()).collect();
     println!(
-        "loop: arm={arm} absent={absent} held_ms={} starts={starts} left={lefts:?} unit={} \
+        "loop: arm={arm} cause={cause} held_ms={} starts={starts} left={lefts:?} unit={} \
          health={} status={}",
         hold.as_millis(),
         unit.state(),
         health_of(root),
         status_of(root),
     );
-    if absent {
-        fs::copy(&side.client, &client).expect("the client comes back");
-    } else {
-        side.plans(AT_ONCE);
+    match cause {
+        "absent" => {
+            fs::copy(&side.client, &client).expect("the client comes back");
+        }
+        "late" => side.plans(AT_ONCE),
+        "word" => {
+            let (mut process, reader) = word.take().expect("the word that stands");
+            let _ = process.kill();
+            let _ = process.wait();
+            drop(reader);
+        }
+        _ => {
+            let (set, _) = ctl(&["set-property", &unit.name, "MemoryMax=infinity"]);
+            println!("loop: arm={arm} the bound is lifted on the unit: {set}");
+        }
     }
     let lifted = Instant::now();
     let came = loop {
-        watch(&unit, &mut seen, began);
+        watch(&unit, &mut seen, began, &health_of(root));
         if side.lines() > lines {
             break Some(lifted.elapsed().as_millis());
         }
@@ -1106,9 +1227,14 @@ fn a_restart_loop_ends_the_unit_at_its_start_limit_and_a_spaced_one_comes_back()
     if !manager() {
         return;
     }
+    let (short, long) = (Duration::from_secs(3), Duration::from_secs(7));
+    let small = [QUICK[0], QUICK[1], QUICK[2], QUICK[3], "MemoryMax=2M"];
     std::thread::scope(|arms| {
-        arms.spawn(|| a_loop("absent-quick", &QUICK, true, Duration::from_secs(3), false));
-        arms.spawn(|| a_loop("absent-spaced", &SPACED, true, Duration::from_secs(7), true));
-        arms.spawn(|| a_loop("late-quick", &QUICK, false, Duration::from_secs(16), true));
+        arms.spawn(|| a_loop("absent-quick", &QUICK, "absent", short, false));
+        arms.spawn(|| a_loop("absent-spaced", &SPACED, "absent", long, true));
+        arms.spawn(|| a_loop("late-quick", &QUICK, "late", Duration::from_secs(16), true));
+        arms.spawn(|| a_loop("word-quick", &QUICK, "word", short, false));
+        arms.spawn(|| a_loop("word-spaced", &SPACED, "word", long, true));
+        arms.spawn(|| a_loop("bound-quick", &small, "bound", short, false));
     });
 }
