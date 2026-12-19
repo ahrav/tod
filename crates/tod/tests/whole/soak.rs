@@ -57,6 +57,7 @@ const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
 const AGAIN: &str = "soak.again";
 const FEED_STOP: &str = "soak.feed.stop";
 const POST: &str = "TOD_WHOLE_SOAK_POST";
+const FROM_HERE: &str = "TOD_WHOLE_SOAK_FROM_HERE";
 const DOWN: &str = "soak.down";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
@@ -478,6 +479,12 @@ pub fn feed(root: &Path) {
     let reopen = number(REOPEN).map(|every| every as u64);
     let stop = root.join(FEED_STOP);
     let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
+    // With `TOD_WHOLE_SOAK_FROM_HERE` set, the feeder paces new goals relative to the root's append count at startup.
+    let base = if std::env::var_os(FROM_HERE).is_some() {
+        appended
+    } else {
+        0
+    };
     let mut noted = Instant::now();
     let bytes = number(PAYLOAD);
     let repeat = number(REPEAT).map(|every| every as u64);
@@ -508,7 +515,8 @@ pub fn feed(root: &Path) {
                 .expect("the feeder's log takes a line");
         }
         let due = if at < steady {
-            u64::try_from(at.as_micros() * rate / 1_000_000).unwrap_or(u64::MAX) + 1
+            base.saturating_add(u64::try_from(at.as_micros() * rate / 1_000_000).unwrap_or(u64::MAX))
+                .saturating_add(1)
         } else {
             count_of(&finished) + ahead
         };
