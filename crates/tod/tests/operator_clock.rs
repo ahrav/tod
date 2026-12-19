@@ -44,6 +44,10 @@ const CLIENT: &str = "TOD_CLOCK_CLIENT";
 
 const PORT: &str = "TOD_CLOCK_PORT";
 
+const DIES: &str = "dies-at-a-claim";
+
+const DIED: i32 = 86;
+
 const CALL: Duration = Duration::from_secs(5);
 
 const RETRY: Duration = Duration::from_millis(100);
@@ -124,6 +128,7 @@ fn child() {
         Woke::Again
     });
     let hooked = Mutex::new((open(), 0_u64, 0_u64));
+    let dies = side.join(DIES);
     let stops = support::stops(move |stop| {
         let Stop::Stepped(Stepped::Passed(pass)) = stop else {
             return;
@@ -134,6 +139,9 @@ fn child() {
             PassKind::Claimed => {
                 *claimed += 1;
                 note(notes, &format!("claimed {claimed}"));
+                if dies.exists() {
+                    std::process::exit(DIED);
+                }
             }
             PassKind::Ended(cause) => {
                 *ended += 1;
@@ -330,6 +338,14 @@ impl Side {
             }
         }
         lives
+    }
+
+    fn rested_behind(&self, at: u64) -> bool {
+        let lives = self.lives();
+        let rest = lives
+            .last()
+            .and_then(|life| life.waits.last().map(|wait| (*wait, life.last)));
+        rest.is_some_and(|(wait, last)| wait == last && wait > at)
     }
 
     fn settled(&self, fed: usize) -> bool {
@@ -1814,7 +1830,14 @@ fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_
         }
         walk.word("unknown", "cancel", Some("no-such-task"));
         let fed = feeder.join().expect("the feeder ends");
-        level(&walk, "fed", Duration::from_millis(LEASE_MS * 2));
+        let last = fed.taken.last().copied().unwrap_or(0);
+        let rested = until("the loop rests behind the last post", patient, || {
+            side.rested_behind(last)
+        });
+        println!(
+            "walk: at_ms={} the loop rests behind the last post, waited ms={rested}",
+            walk.at()
+        );
         walk.reads("fed");
         (fed, cancelled, process)
     });
@@ -1999,6 +2022,94 @@ fn the_intake_takes_repeats_of_one_key_as_fast_as_senders_post_and_keeps_one_eve
         "the document counts each taken post"
     );
     assert!(rows.whole(1), "the root's rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+#[test]
+fn a_task_at_the_restart_bound_reads_through_the_endpoint_and_a_cancel_by_its_id_ends_the_stand() {
+    if std::env::var_os("TOD_BOUND_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("bound-root"), Case::new("bound-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    build(root, &side);
+    let (mut fed, halt, began) = (Fed::default(), AtomicBool::new(false), now_ms());
+    side.put(DIES, "");
+    for grant in 1..=tod_core::verbs::RESTART_BOUND {
+        let mut process = start(root, &side);
+        if grant == 1 {
+            let posted = side.call(&post("/v1/intake", &event("bound-one")));
+            println!(
+                "bound: the one post read {:?}",
+                posted.map(|(code, _)| code)
+            );
+        }
+        let status = process.wait().expect("the child that dies at its claim");
+        println!(
+            "bound: grant={grant} at_ms={} the service left with {status}",
+            now_ms() - began
+        );
+        assert_eq!(status.code(), Some(DIED), "the child died at a claim");
+    }
+    fs::remove_file(side.dir.join(DIES)).expect("the mark goes");
+    println!(
+        "bound: the binary on the stopped root: {}",
+        binary(root, &["status"])
+    );
+    let process = start(root, &side);
+    let walk = Walk {
+        root,
+        side: &side,
+        began,
+    };
+    let mut id = None;
+    for _ in 0..knob("TOD_BOUND_READS", 14) {
+        let (said, _) = walk.reads("at the bound");
+        let lines = said.map(|said| said.out).unwrap_or_default();
+        let alert = lines.iter().find(|line| line.contains("kind=restarts"));
+        let hex =
+            |word: &str| word.len() == 32 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let words = alert.map(|line| line.split(['=', ' ']).filter(|word| hex(word)));
+        id = words.and_then(|mut words| words.next().map(str::to_owned));
+        if id.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    let id = id.expect("the restart alert names the task");
+    let cancelled = walk.word("cancel", "cancel", Some(&id));
+    assert!(
+        cancelled.is_some_and(|said| said.exit == 0),
+        "the cancel by the alert's id"
+    );
+    walk.reads("cancelled");
+    assert!(
+        fed.offer(&side, "bound-two", now_ms(), &halt),
+        "a post behind the cancel"
+    );
+    level(&walk, "behind the cancel", Duration::from_secs(30));
+    walk.reads("level");
+    ended_by_term(process);
+    let rows = rows(root, &["bound-one".to_owned(), "bound-two".to_owned()]);
+    println!(
+        "bound: rows {} the binary on the stopped root: {}",
+        rows.line(),
+        binary(root, &["status"])
+    );
+    let [unhandled, unbound, unheld, doubled, missing] = rows.faults;
+    assert_eq!(
+        (rows.events, rows.tasks, rows.done),
+        (2, 2, 1),
+        "{}",
+        rows.line()
+    );
+    assert_eq!(
+        (unhandled, unbound, unheld, doubled, missing),
+        (0, 1, 0, 0, 0),
+        "{}",
+        rows.line()
+    );
     case.finish();
     held.finish();
 }
