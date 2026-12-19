@@ -6,10 +6,12 @@ use std::{collections::BTreeSet, fmt::Display, io::Write, net::IpAddr, net::Sock
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
+use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
+use tod_core::records::{DeliveryId, Position, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, RecordStore},
@@ -27,6 +29,7 @@ use tod_reference_reader::{Fault, Kind, Reader};
 use tod_store_sqlite::HostClock;
 
 use super::peer;
+use super::run::POSITIONS;
 use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
@@ -284,12 +287,94 @@ fn registered_in(
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
     let spool = at(super::layout::SPOOL);
-    let last = opened.spool.last(&setup::source());
-    let last = last.map_err(super::health::refused(Reason::Spool, spool.display()))?;
+    let source = setup::source();
+    let unread = || super::health::refused(Reason::Spool, spool.display());
+    let last = opened.spool.last(&source).map_err(unread())?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
+    let acked = opened.spool.acked(&source).map_err(unread())?.get();
+    let left = opened.spool.left(&source).map_err(unread())?;
+    let stored = cursor.position.get();
+    if !covered(stored, acked, last.get(), left) {
+        let found =
+            format!("the acknowledged position {acked} stands above the stored cursor {stored}");
+        return Err(Refusal::new(Reason::Spool, spool.display(), found));
+    }
+    held(opened, &source, (acked, stored), data)?;
     Ok(compartment)
+}
+
+const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
+    cursor >= acked || (acked.is_multiple_of(POSITIONS) && !(acked == last && left == 0))
+}
+
+fn held(
+    opened: &Opened,
+    source: &SourceId,
+    (acked, cursor): (u64, u64),
+    data: &Path,
+) -> Result<(), super::health::Refusal> {
+    use super::health::{Reason, Refusal, refused};
+    let (spool, records) = (
+        data.join(super::layout::SPOOL),
+        data.join(crate::stores::RECORDS),
+    );
+    let (mut after, mut at) = (Position::START, acked);
+    while at < cursor {
+        let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
+        let batch = opened.spool.read(source, after, count);
+        let batch = batch.map_err(refused(Reason::Spool, spool.display()))?;
+        let read = batch.arrivals().len();
+        if read != count || batch.position().get().checked_sub(at) != u64::try_from(count).ok() {
+            let found =
+                format!("the read behind position {at} answers {read} of {count} deliveries");
+            return Err(Refusal::new(Reason::Spool, spool.display(), found));
+        }
+        for arrival in batch.arrivals() {
+            at += 1;
+            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+            let event = opened.records.event_by_delivery(&delivery);
+            if event
+                .map_err(refused(Reason::Stores, records.display()))?
+                .is_none()
+            {
+                let found = format!(
+                    "the delivery at position {at}, under the stored cursor {cursor}, has no event"
+                );
+                return Err(Refusal::new(Reason::Spool, spool.display(), found));
+            }
+        }
+        after = batch.position();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covered;
+
+    #[test]
+    fn the_cursor_covers_the_acknowledged_position_or_the_spool_acknowledged_nothing() {
+        const B: u64 = 5 << 20;
+        let range = 1 << 20;
+        let rows = [
+            ((0, B, B, range), true),
+            ((0, B, B + 2, range - 2), true),
+            ((B, B, B, range), true),
+            ((B + 2, B, B + 2, range - 2), true),
+            ((B - (2 << 20) + 7, B, B, range), true),
+            ((0, B, B + range, 0), true),
+            ((B + 1, B + 2, B + 2, range - 2), false),
+            ((0, B + 2, B + 2, range - 2), false),
+            ((B, B + 3, B + 3, range - 3), false),
+            ((0, B + range, B + range, 0), false),
+        ];
+        for ((cursor, acked, last, left), answer) in rows {
+            let row = (cursor, acked, last, left);
+            assert_eq!(covered(cursor, acked, last, left), answer, "{row:?}");
+        }
+    }
 }
