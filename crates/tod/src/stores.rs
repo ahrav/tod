@@ -1381,11 +1381,25 @@ mod tests {
             fs::remove_file(file).expect("the file is removed");
         }
         fs::set_permissions(&blobs, Permissions::from_mode(0o300)).expect("no read bit");
-        assert_eq!(
-            answer(&root),
-            Err(ErrorKind::PermissionDenied),
-            "a listing that fails"
-        );
+        let unlisted = fs::read_dir(&blobs).map(drop).map_err(|error| error.kind());
+        let unread = answer(&root);
+        fs::set_permissions(&blobs, Permissions::from_mode(0o700)).expect("the owner's bits");
+        if unlisted == Err(ErrorKind::PermissionDenied) {
+            assert_eq!(
+                unread,
+                Err(ErrorKind::PermissionDenied),
+                "a listing that fails"
+            );
+        } else {
+            assert_eq!(
+                unlisted,
+                Ok(()),
+                "the case's own listing of blobs at mode 0300"
+            );
+            eprintln!(
+                "passed over: blobs at mode 0300: this process lists a directory of mode 0300"
+            );
+        }
         fs::remove_dir(&blobs).expect("the directory is removed");
         symlink(BLOBS, &blobs).expect("a link that leads to itself");
         assert_eq!(
