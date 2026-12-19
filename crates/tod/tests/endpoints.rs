@@ -2691,10 +2691,12 @@ mod figures_of_a_pass {
         };
         assert_eq!(posted(&served), failing(0));
         clock.advance(7_000);
-        assert_eq!(posted(&served), failing(7_000));
         let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
                     append_failure_kind=unavailable append_failure_age_ms=7000";
         assert_eq!(spool_line(&served), line);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        assert_eq!(intake(&document)["append_failure_age_ms"], 0);
+        assert_eq!(posted(&served), failing(7_000));
         lock.execute_batch("ROLLBACK")
             .expect("the lock is released");
         drop(lock);
@@ -2739,11 +2741,19 @@ mod figures_of_a_pass {
         assert_eq!(posted(&served), refused(3_000));
         source_row(&served.layout, base + 1);
         assert_eq!(served.exchange(&one), ACCEPTED);
+        source_row(&served.layout, base + (1 << 20));
+        let two = post("/v1/intake", &event("mail", "two", "body"));
+        assert_eq!(served.exchange(&two), support::UNAVAILABLE);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=3000";
+        assert_eq!(spool_line(&served), line, "no pass observed the success");
+        assert_eq!(posted(&served), refused(3_000));
+        source_row(&served.layout, base + 1);
+        assert_eq!(served.exchange(&two), ACCEPTED);
         let null = serde_json::Value::Null;
         assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
         clock.advance(4_000);
         source_row(&served.layout, base + (1 << 20));
-        let two = post("/v1/intake", &event("mail", "two", "body"));
         assert_eq!(served.exchange(&two), support::UNAVAILABLE);
         let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
                     append_failure_kind=refused append_failure_age_ms=-";

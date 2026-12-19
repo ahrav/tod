@@ -40,7 +40,7 @@ impl Reason {
     }
 }
 
-/// `Refusal` displays `<word>: <entry>: <found>` using the `reason.word()` value captured at construction.
+/// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     reason: Reason,
@@ -51,6 +51,11 @@ impl Refusal {
     #[must_use]
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
         let text = format!("{}: {entry}: {found}", reason.word());
+        let text = if text.contains(['\r', '\n']) {
+            text.replace('\r', "\\r").replace('\n', "\\n")
+        } else {
+            text
+        };
         Self { reason, text }
     }
 

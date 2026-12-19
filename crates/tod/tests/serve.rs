@@ -7368,13 +7368,14 @@ mod the_status_judges_a_root_as_a_start_does {
 
     #[test]
     fn tod_status_names_the_data_directory_in_a_refusal_as_a_start_does_in_every_spelling() {
-        let case = Case::new("status-judged-spelled");
+        let case = Case::new("status-judged\r\nspelled");
         assert_eq!(start(&case), 0);
         let data = case.layout().data().to_path_buf();
         let main = data.join("spool").join(tod_intake_spool::FILE_NAME);
         mode(&main, 0o400);
         let line = format!("{FAILED}{}\n", refused(&case, "spool"));
-        assert!(line.contains(&format!(": {}: ", main.display())), "{line}");
+        let displayed = main.display().to_string().replace("\r\n", "\\r\\n");
+        assert!(line.contains(&format!(": {displayed}: ")), "{line}");
         let above = data.parent().expect("the directory above data");
         let name = data.file_name().expect("the name of data");
         let rows = [

@@ -29,8 +29,10 @@ that a later change adds to the registration's check.
 `status` on a service's data directory takes the lease first and then opens through `wire::judged` in the place
 of `stores::open`. Where the judgment refuses, the word prints `tod status: the stores did not open: <refusal>`
 on standard error, nothing on standard output, and ends at status 1; the refusal is the text that a start prints
-behind `tod serve: `. Such a root prints no fleet. `pause`, `resume` and `cancel`, and `status` on a bare store
-root, open as before. `main` drops its ports ahead of the opened value, whose lease is its last field, so the
+behind `tod serve: `. Both commands print carriage returns and line feeds in the refusal as `\r` and `\n`,
+so the diagnostic occupies one line even when the path contains a line break. Such a root prints no fleet.
+`pause`, `resume` and `cancel`, and `status` on a bare store root, open as before. `main` drops its ports
+ahead of the opened value, whose lease is its last field, so the
 record store's file closes ahead of the lease.
 
 What the judgment does to the files: the spool's open is the start's open, which syncs the spool's directory
@@ -40,9 +42,9 @@ the spool and the sink.
 
 What the judgment does not reach: `var` and `var/tod`, the mask, the leftovers, the health file and the
 process's limits lie outside the directory the word is given. The word leaves out three steps that a start
-takes beside the judgment: it opens no random device, takes no shared lock on the spool's directory and makes no
-second open of the spool for a producer. The judgment keeps the file-system check, so `tod status` on a copy of
-a root off XFS prints the refusal.
+takes beside the judgment: it opens no random device and skips the producer's separate shared-lock check and
+second spool open. The judgment's own spool handle still locks the spool directory. The judgment keeps the
+file-system check, so `tod status` on a copy of a root off XFS prints the refusal.
 
 ## A newer store and the binary's numbers
 
@@ -86,9 +88,9 @@ store form_level=.. layout=..
   source `unread` can fall short by the deliveries the loop takes in meanwhile, down to 0 with deliveries
   unread. No order of the reads of the two stores gives one instant. On a stopped root no writer moves either.
 - `range` is `ended` where `left` is 0, `low` where `left` is under 524,288, one half of the range, and `open`
-  otherwise. A drained root reads `unread=0 range=open`, and a root at the end of its range reads `left=0
-  range=ended`. No text states a share; a deployment whose appends over its planned life stay under one half of
-  the range never reads `low`.
+  otherwise. A drained root reads `unread=0`; draining does not restore capacity, so its range can be `open`,
+  `low` or `ended`. A root at the end of its range reads `left=0 range=ended`. A deployment whose appends
+  over its planned life stay under one half of the range never reads `low`.
 - A read of the spool that fails prints `-` for its figure and `range=-`, whichever of the three it is; a fleet
   that lists no source `intake` prints `unread=-`.
 - `append_failure_kind` and `append_failure_age_ms` are the route's failure below; the word on a stopped root
@@ -120,8 +122,9 @@ The endpoint's `status` prints the same two values as the last two fields of the
 the status read's time.
 
 The age counts from the first pass that read the route failing since a pass last read it clear. A success and a
-new failure between two passes keep the earlier time. A `status` between a failure and the next pass prints the
-kind with the age `-`. A pass whose read of the store's time fails while the kind is set prints the kind with
+new failure between two passes keep the earlier time. Until a pass records the first failure time, `status`
+prints the kind with age `-`. Once recorded, `status` computes the age at its own store reading, even between
+passes. A pass whose read of the store's time fails while the kind is set prints the kind with
 the age null and keeps the time it holds, so the age counts from the first pass that read both the failure and
 the store's time. The age of the last failed append would need a clock reading in the handler, on the
 failing path of every append.
