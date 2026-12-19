@@ -176,6 +176,11 @@ due.
   each of the four words prints the clause of a newer record store, and `status` on a service's data directory
   prints the judgment's refusal. The line of the leftovers beside an absent data directory stands. "Two functions
   print" gains the arm of `main` that prints a refusal behind `tod status: the stores did not open: `.
+- `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "Paths print by `Path::display`, as
+  `tod drill: <directory> was not removed` prints one; a root whose name holds a line end breaks the one line."
+  is narrowed: `Refusal::new` writes each carriage return of a refusal's text as the two bytes `\r` and each
+  line feed as the two bytes `\n`, so the line of `tod status` and the line of a start stay one line for a root
+  whose name holds a line end. A path that holds neither byte prints as `Path::display` prints it, as before.
 - `305-a-root-has-one-owning-process.md`: "the four commands open the stores as before" is narrowed: `status` on
   a service's data directory refuses a main file with a second name, as the set-up does. `pause`, `resume`,
   `cancel` and `status` on a bare store root open as before.
