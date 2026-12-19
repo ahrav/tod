@@ -35,6 +35,7 @@ pub struct Made {
     pub runner: Arc<InMemoryRunner>,
     pub heard: Heard,
     pub end_instances: bool,
+    pub bare_result: bool,
     pub pause_behind: Option<(&'static str, usize)>,
 }
 
@@ -65,6 +66,7 @@ pub fn wire(site: &mut Site, parts: Parts, adapters: bool) -> Made {
         runner,
         heard,
         end_instances: false,
+        bare_result: false,
         pause_behind: None,
     }
 }
@@ -82,6 +84,7 @@ pub struct Ticker {
     finished: Vec<CorrelationId>,
     now: u64,
     end_instances: bool,
+    bare_result: bool,
 }
 
 impl Ticker {
@@ -93,6 +96,7 @@ impl Ticker {
             finished: Vec::new(),
             now: site::START,
             end_instances: made.end_instances,
+            bare_result: made.bare_result,
         }
     }
 
@@ -106,8 +110,17 @@ impl Ticker {
                 continue;
             }
             self.controls.append(job, &output);
+            if self.bare_result && !self.finished.is_empty() {
+                continue;
+            }
             if let Some(arrival) = self.controls.finish(job, b"done") {
-                self.site.push(arrival);
+                self.site.push(if self.bare_result {
+                    let key = DeliveryKey::new(&job.to_string()).expect("a valid key");
+                    let kind = EventKind::new("feed.result").expect("a valid label");
+                    Arrival::new(key, kind, Vec::new(), arrival.payload().to_vec())
+                } else {
+                    arrival
+                });
                 self.finished.push(job);
             }
             if self.end_instances {
@@ -185,13 +198,21 @@ pub fn service_loop(site: &Arc<Site>, made: &Made) -> Drive {
     let parsed = args::parse(words).expect("a line of serve");
     let passes: Arc<Mutex<Vec<String>>> = Arc::default();
     let seen = Arc::clone(&passes);
+    let (ports, pause) = (site.ports.clone(), made.pause_behind);
     let stops: Stops = Arc::new(move |stop| {
         if let Stop::Stepped(run::Stepped::Passed(pass)) = stop
             && let Some(name) = name(&pass.did)
         {
-            seen.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(name);
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            let at = pause.filter(|(pass, _)| *pass == name);
+            seen.push(name);
+            let met = seen
+                .iter()
+                .filter(|line| at.is_some_and(|(pass, _)| *line == pass));
+            if at.is_some_and(|(_, nth)| nth == met.count()) {
+                let paused = tod::operator::pause(&ports).is_ok();
+                seen.push(format!("(a pause lands: {paused})"));
+            }
         }
     });
     let clock = Arc::clone(&site.ports.clock);

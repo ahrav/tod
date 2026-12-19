@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use host_wire::play::{Parts, TEXT};
 use host_wire::site::{Grant, Site};
-use host_wire::{Drive, Made, Rows, arrival, own_loop, rows, wire};
+use host_wire::{Drive, Made, Rows, arrival, own_loop, rows, service_loop, wire};
 use job_wire::backend::{AskKind, Fault};
 use model_wire::rig as models;
 use model_wire::wire::Outcome;
@@ -29,6 +29,10 @@ fn root() -> PathBuf {
 }
 
 fn played(parts: Parts, arm: impl FnOnce(&mut Made)) -> (Rows, Drive) {
+    driven(parts, false, arm)
+}
+
+fn driven(parts: Parts, service: bool, arm: impl FnOnce(&mut Made)) -> (Rows, Drive) {
     let root = root();
     let mut site = Site::disk(&root, OPEN);
     let mut made = wire(&mut site, parts, true);
@@ -36,7 +40,11 @@ fn played(parts: Parts, arm: impl FnOnce(&mut Made)) -> (Rows, Drive) {
     let site = Arc::new(site);
     site.push(arrival(0));
     let policy = ModelPolicy::new(models::model("large"), models::rules(), TEXT.to_vec(), 8);
-    let drive = own_loop(&site, &made, Some(policy));
+    let drive = if service {
+        service_loop(&site, &made)
+    } else {
+        own_loop(&site, &made, Some(policy))
+    };
     let rows = rows(&site, &made);
     drop(made);
     drop(site);
@@ -122,6 +130,22 @@ fn what_a_run_hears_for_each_outcome_of_a_job_read() {
 }
 
 #[test]
+fn where_a_result_with_no_correlation_id_goes() {
+    let (rows, drive) = played(Parts::NO_MODEL, |made| made.bare_result = true);
+    show("a result with no correlation id", &rows, &drive);
+    println!(
+        "a result with no correlation id\twaits {:?} | events {:?} | backend {:?}",
+        rows.waits, rows.events, rows.backend
+    );
+    assert_eq!(rows.waits.get("Completed"), None, "no wait completes");
+    assert_eq!(
+        rows.tasks.values().sum::<usize>(),
+        2,
+        "the result binds a task"
+    );
+}
+
+#[test]
 fn what_a_run_gets_once_the_store_is_paused() {
     for nth in [1, 2] {
         let (rows, drive) = played(Parts::ALL, |made| {
@@ -134,4 +158,13 @@ fn what_a_run_gets_once_the_store_is_paused() {
         );
         assert!(!drive.faults, "no store names a fault");
     }
+    let (rows, drive) = driven(Parts::NO_MODEL, true, |made| {
+        made.pause_behind = Some(("WakeContext", 1));
+    });
+    show("the service's loop, a pause behind wake 1", &rows, &drive);
+    println!(
+        "the service's loop, a pause behind wake 1\twaits {:?} | events {:?} | backend {:?}",
+        rows.waits, rows.events, rows.backend
+    );
+    assert_eq!(rows.backend.accepted, 1, "jobs the backend accepted");
 }
