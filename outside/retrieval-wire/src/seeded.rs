@@ -8,7 +8,9 @@ use crate::world::World;
 mod check;
 pub mod judged;
 mod lay;
+pub mod pair;
 
+#[derive(Clone)]
 pub struct Rng(u64);
 
 impl Rng {

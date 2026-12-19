@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{Outage, Provider, Stray};
+use crate::marks::{REFUSED, mark};
 use crate::sides::Rebind;
 use crate::wire::{
     Bind, BindReply, Binding, BindingId, Cause, Coverage, Find, FindReply, Freshness, Gap, Hit,
@@ -41,6 +42,7 @@ fn other(id: RequestId) -> RequestId {
 impl Provider {
     /// Each returned `Tick` marks the arrival of its paired `Reply`.
     pub fn handle(&mut self, now: Tick, request: &Request) -> Vec<(Tick, Reply)> {
+        self.note(request);
         self.log.push(request.clone());
         if self.controls.outage == Outage::Silent {
             return Vec::new();
@@ -48,7 +50,13 @@ impl Provider {
         let at = now + 1 + self.controls.delay;
         let (reply, stray) = match request {
             Request::Bind(_) if self.controls.outage == Outage::Stated => return Vec::new(),
-            Request::Bind(bind) => return vec![(at, Reply::Bind(self.bind(bind)))],
+            Request::Bind(bind) => {
+                let reply = self.bind(bind);
+                if matches!(reply, BindReply::Refused(_)) {
+                    mark(REFUSED);
+                }
+                return vec![(at, Reply::Bind(reply))];
+            }
             Request::Find(find) => {
                 self.at_find = self.docs.clone();
                 let reply = self.find(find);

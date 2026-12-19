@@ -117,16 +117,13 @@ impl Consumer {
                 ReadEnd::Unavailable => Lacking::Unavailable,
                 ReadEnd::NoReply => Lacking::NoReply,
                 ReadEnd::Rejected(_) | ReadEnd::Unseen => Lacking::Rejected,
-                ReadEnd::Ended => Lacking::Ended,
+                ReadEnd::Ended => return every(Lacking::Ended),
             };
             lacks.push(Lack {
                 source: hit.source,
                 key: Some(hit.key),
                 why,
             });
-            if why == Lacking::Ended {
-                break;
-            }
         }
         let denied_read = |lack: &Lack| lack.key.is_some() && lack.why == Lacking::Denied;
         let blocked = lacks.iter().any(|lack| need.needed.contains(&lack.source));

@@ -22,7 +22,7 @@ pub struct Counts {
     pub first: BTreeMap<Tag, u64>,
 }
 
-fn more(rng: &mut Rng, world: &mut World) {
+pub(super) fn more(rng: &mut Rng, world: &mut World) {
     let controls = &mut world.provider.controls;
     if rng.one_in(6) {
         let put = Edit::Put(NOTES, Key("n1"), "orion plan, third draft");

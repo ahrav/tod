@@ -85,6 +85,7 @@ impl Consumer {
         let (principal, sources, session) = self.bound_as.clone()?;
         let slot = (self.config.workspace, session.unwrap_or_default());
         self.store.bindings.remove(&slot);
-        Some(self.bind(link, principal, &sources, session))
+        let again = || self.bind(link, principal, &sources, session);
+        Some(crate::marks::keeping(crate::marks::SECOND_BIND, again))
     }
 }

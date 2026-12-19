@@ -1,3 +1,4 @@
+use crate::marks::{CANCEL, mark};
 use crate::provider::Provider;
 use crate::wire::{Reply, Request, Tick};
 
@@ -56,6 +57,7 @@ impl Link for World {
             && next.is_none_or(|(_, tick)| cancel <= tick)
         {
             self.cancel_at = None;
+            mark(CANCEL);
             self.now = self.now.max(cancel);
             return Event::Cancel;
         }

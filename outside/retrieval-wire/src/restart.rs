@@ -197,7 +197,7 @@ pub fn rows() -> Vec<Row> {
     rows_for(&players())
 }
 
-pub fn rows_for(players: &[Player]) -> Vec<Row> {
+pub fn providers() -> Vec<(String, Sides)> {
     let mut providers = vec![("first".to_owned(), Sides::FIRST)];
     for (choice, _) in CHOICES {
         providers.push((format!("other side of {choice}"), Sides::only(choice)));
@@ -215,8 +215,12 @@ pub fn rows_for(players: &[Player]) -> Vec<Row> {
             providers.push((format!("{provider}, a second Bind {name}"), sides));
         }
     }
+    providers
+}
+
+pub fn rows_for(players: &[Player]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for (provider, sides) in providers {
+    for (provider, sides) in providers() {
         for player in players.iter().copied() {
             for at in [At::StepDone, At::FindInFlight, At::BindInFlight] {
                 let with = play(sides, player, true, at);

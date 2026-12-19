@@ -1,9 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::marks::{HIDE, REMOVAL, WRITE, mark};
 use crate::sides::Sides;
 use crate::wire::{Binding, BindingId, Key, Request, Revision, Source, Tick, Version};
 
 mod answers;
+mod noted;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Doc {
@@ -77,12 +79,16 @@ pub struct Provider {
     pub at_find: BTreeMap<(Source, Key), Doc>,
     pub log: Vec<Request>,
     pub ended: BTreeSet<BindingId>,
+    hidden_late: usize,
     bindings: BTreeMap<BindingId, Binding>,
     writes: u64,
 }
 
 impl Provider {
     pub fn put(&mut self, source: Source, key: Key, text: &str) -> Revision {
+        if !self.log.is_empty() {
+            mark(WRITE);
+        }
         self.writes += 1;
         let revision = Revision(self.writes);
         let doc = Doc {
@@ -96,10 +102,17 @@ impl Provider {
     }
 
     pub fn remove(&mut self, source: Source, key: Key) {
+        if !self.log.is_empty() {
+            mark(REMOVAL);
+        }
         self.docs.remove(&(source, key));
     }
 
     pub fn hide(&mut self, principal: &'static str, source: Source, key: Key) {
+        if !self.log.is_empty() {
+            mark(HIDE);
+            self.hidden_late += 1;
+        }
         self.hidden.insert((principal, source, key));
     }
 

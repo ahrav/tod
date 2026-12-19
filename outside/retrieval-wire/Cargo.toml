@@ -44,3 +44,11 @@ required-features = ["mutants"]
 [[bin]]
 name = "store"
 required-features = ["mutants"]
+
+[[bin]]
+name = "pairs"
+required-features = ["mutants"]
+
+[[bin]]
+name = "controls"
+required-features = ["mutants"]
