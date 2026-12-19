@@ -1048,3 +1048,31 @@ fn the_loop_over_two_unacknowledged_deliveries_of_one_key_handles_one_event_and_
     assert!(reads(&served.document, &members), "{}", served.document);
     assert_eq!(stored_for_the_key(&served.opened), (vec![b'b'], false));
 }
+
+/// A repeat with other bytes behind a lost payload: the repeat is counted a duplicate and acknowledged, the
+/// event's own payload stays absent, and the other bytes are stored nowhere.
+#[test]
+fn a_repeat_with_other_bytes_behind_a_lost_payload_is_a_duplicate_and_restores_nothing() {
+    let root = a_root_with_a_pending_event("made-repeat-other-lost");
+    remove_the_payload(&root);
+    let opened = root.open();
+    let repeat = opened.spool.append(&source(), &mail(b'c'));
+    let repeat = repeat.expect("the spool takes the repeat");
+    let kernel = kernel_over(root.ports(&opened, &Fixed::default()));
+    let took = kernel.intake(&source(), 8).expect("the repeat's take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (0, 1));
+    assert_eq!(opened.spool.acked(&source()), Ok(repeat));
+    let rows = opened.records.scan(RecordKind::Event);
+    let rows = rows.expect("the record store scans its events");
+    let [row] = &rows[..] else {
+        panic!("{} events for one key", rows.len());
+    };
+    let Record::Event(event) = row.record() else {
+        panic!("a row of another kind under an event key");
+    };
+    assert_eq!(event.payload_hash, ContentHash::of(&[b'b'; LETTERS]));
+    let first = opened.blobs.get(event.compartment, &event.payload_hash);
+    let other = ContentHash::of(&[b'c'; LETTERS]);
+    let other = opened.blobs.get(event.compartment, &other);
+    assert_eq!((first, other), (Ok(None), Ok(None)));
+}
