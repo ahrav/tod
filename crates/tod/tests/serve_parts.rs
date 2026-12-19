@@ -157,6 +157,7 @@ fn fns() -> HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
         sync: fs::File::sync_all,
+        pause: |_| {},
     }
 }
 
@@ -847,6 +848,7 @@ mod sv_02_args_refused_line {
 
 mod sv_05_setup_acts_by_what_it_finds {
     use super::*;
+    use std::{cell::RefCell, time::Duration};
 
     #[test]
     fn no_data_builds_data_with_its_four_parts() {
@@ -1833,6 +1835,57 @@ mod sv_05_setup_acts_by_what_it_finds {
             ("Renamed".to_owned(), owned(&four), owned(&[&hex, "LAYOUT"])),
         ];
         assert_eq!(*locked(&seen), expected);
+        case.finish(&[], &[]);
+    }
+
+    fn paused(pause: fn(Duration)) -> HostFns {
+        HostFns { pause, ..fns() }
+    }
+
+    #[test]
+    fn a_start_waits_for_a_word_s_lease_and_goes_on() {
+        thread_local! {
+            static LEASE: RefCell<Option<tod::stores::Lock>> = const { RefCell::new(None) };
+            static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+        }
+        fn released(pause: Duration) {
+            PAUSES.with_borrow_mut(|pauses| pauses.push(pause));
+            if PAUSES.with_borrow(Vec::len) == 3 {
+                drop(LEASE.take());
+            }
+        }
+        let case = Case::new("setup-lease-waits");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        LEASE.set(Some(
+            tod::stores::lock(&case.data()).expect("the word's lease"),
+        ));
+        let opened = set_up_with(&case, START, paused(released), &no_stops());
+        drop(opened.expect("the set-up takes the lease at its fourth ask"));
+        assert_eq!(PAUSES.take(), [setup::LEASE_PAUSE; 3]);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_lease_held_past_the_bound_ends_the_set_up_with_stores() {
+        thread_local! {
+            static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+        }
+        fn counted(pause: Duration) {
+            PAUSES.with_borrow_mut(|pauses| pauses.push(pause));
+        }
+        let case = Case::new("setup-lease-bound");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let data = case.data();
+        let lease = tod::stores::lock(&data).expect("the word's lease");
+        let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
+        let watched = [&[data.clone()][..], &parts[..]].concat();
+        let start = || set_up_with(&case, START, paused(counted), &no_stops()).err();
+        let (refused, used) = uses(&case, &watched, start);
+        assert_eq!(refused, Some(Reason::Stores));
+        let bound = usize::try_from(setup::LEASE_TRIES).expect("a count");
+        assert_eq!(PAUSES.take(), vec![setup::LEASE_PAUSE; bound]);
+        assert_eq!(used, watch::looked(&data), "one open and one close of data");
+        drop(lease);
         case.finish(&[], &[]);
     }
 }
@@ -2822,6 +2875,27 @@ mod cq_17_one_lock_a_directory_at_a_time {
             Some(Unlocked::Failed(ErrorKind::NotADirectory))
         );
         case.finish(&[file, alias], &[moved]);
+    }
+
+    #[test]
+    fn a_lock_that_asks_again_pauses_only_behind_a_held_lock() {
+        let case = Case::new("lock-again");
+        let (dir, file) = (case.dir().join("held"), case.dir().join("file"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(&file, "x").expect("a regular file");
+        let first = stores::lock(&dir).expect("the first lock");
+        let (held, mut pauses) = (Some(Unlocked::Held), 0);
+        let once = stores::lock_within(&dir, 0, || pauses += 1).err();
+        assert_eq!((once, pauses), (held, 0), "no further try");
+        let twice = stores::lock_within(&dir, 2, || pauses += 1).err();
+        assert_eq!((twice, pauses), (held, 2), "two further tries");
+        let failed = stores::lock_within(&file, 2, || pauses += 1).err();
+        let refused = Some(Unlocked::Failed(ErrorKind::NotADirectory));
+        assert_eq!((failed, pauses), (refused, 2), "no directory");
+        drop(first);
+        drop(stores::lock_within(&dir, 2, || pauses += 1).expect("a free lock"));
+        assert_eq!(pauses, 2, "a free lock takes no pause");
+        case.finish(&[file], &[dir]);
     }
 }
 

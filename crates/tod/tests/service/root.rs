@@ -113,6 +113,7 @@ pub fn fns() -> HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
         sync: fs::File::sync_all,
+        pause: |_| {},
     }
 }
 

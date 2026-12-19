@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
@@ -29,6 +30,8 @@ use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores};
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+pub const LEASE_TRIES: u32 = 2_000;
+pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
 pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
@@ -91,7 +94,10 @@ pub fn set_up(
     }
     layout.make().map_err(|_| Reason::Stores)?;
     let lease = match fs::symlink_metadata(layout.data()) {
-        Ok(found) if found.is_dir() => stores::lock(layout.data()).map_err(|_| Reason::Stores)?,
+        Ok(found) if found.is_dir() => {
+            let pause = || (fns.pause)(LEASE_PAUSE);
+            stores::lock_within(layout.data(), LEASE_TRIES, pause).map_err(|_| Reason::Stores)?
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             on_xfs(fns, layout.tod(), Reason::Stores)?;
             let leftovers = layout.leftovers().map_err(|_| Reason::Stores)?;

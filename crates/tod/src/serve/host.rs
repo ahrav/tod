@@ -10,6 +10,7 @@ pub struct HostFns {
     pub file_system: fn(&Path) -> Option<String>,
     pub umask: fn() -> Option<u32>,
     pub sync: fn(&File) -> io::Result<()>,
+    pub pause: fn(std::time::Duration),
 }
 
 impl HostFns {
@@ -19,6 +20,7 @@ impl HostFns {
             file_system,
             umask,
             sync: File::sync_all,
+            pause: std::thread::sleep,
         }
     }
 }
