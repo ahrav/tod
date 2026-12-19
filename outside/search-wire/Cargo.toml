@@ -1,0 +1,29 @@
+[package]
+name = "search-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A search adapter over a scripted provider behind a made wire of bytes, with the five outcomes of a read made at the provider, wrong variants of the adapter and a seeded comparison with the in-memory adapter."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` enables faulty search adapter variants.
+mutants = []
+
+[dependencies]
+tod-core = { path = "../../crates/tod-core" }
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+search-wire = { path = ".", features = ["mutants"] }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "differ"
+required-features = ["mutants"]

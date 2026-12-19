@@ -1,0 +1,42 @@
+[package]
+name = "retrieval-wire"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A consumer of Bind, Find and Read over a scripted provider with a made clock, with a control for each failure, wrong variants of the consumer and two programs that print which case shows each variant and which failures a reply's value tells apart."
+
+[workspace]
+
+[package.metadata.tod]
+layer = "adapter"
+
+[features]
+# `mutants` enables wrong variants of the consumer.
+mutants = []
+
+[dev-dependencies]
+# The self-dependency exposes the wrong variants to the crate's tests.
+retrieval-wire = { path = ".", features = ["mutants"] }
+
+[profile.dev]
+opt-level = 1
+
+[[bin]]
+name = "matrix"
+required-features = ["mutants"]
+
+[[bin]]
+name = "sweep"
+required-features = ["mutants"]
+
+[[bin]]
+name = "sides"
+required-features = ["mutants"]
+
+[[bin]]
+name = "judged"
+required-features = ["mutants"]
+
+[[bin]]
+name = "ruled"
+required-features = ["mutants"]
