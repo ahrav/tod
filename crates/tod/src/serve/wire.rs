@@ -11,11 +11,13 @@ use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::{
     ports::blob_store::BlobStore,
-    ports::record_store::{IndexEntry, PageLimit, Record, RecordStore},
-    records::{CompartmentId, ContentHash, Key, ScopeId},
+    ports::record_store::{IndexEntry, PageLimit, RecordStore},
+    records::{CompartmentId, ContentHash},
 };
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
+#[cfg(feature = "listener-https")]
+use tod_intake_spool::IntakeSpool;
 #[cfg(feature = "listener-https")]
 use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
@@ -60,6 +62,9 @@ impl Default for Fixed {
 pub struct Wired {
     pub layout: Layout,
     pub health: HealthFile,
+    /// The listener's workers share `producer` for intake appends. Field order releases the service's `producer`
+    /// reference while `Opened::lease` holds the data directory.
+    pub producer: Arc<IntakeSpool>,
     pub opened: Opened,
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
@@ -124,15 +129,17 @@ pub fn wire(
     let region = args.region().as_str().to_owned();
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
-    let started = open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy)| {
-        layout.make_client().map_err(|_| Reason::Listener)?;
-        let listener = bound(args, &reader, &reads.references)?;
-        Ok((opened, entropy, listener))
-    });
+    let started =
+        open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy, producer)| {
+            layout.make_client().map_err(|_| Reason::Listener)?;
+            let listener = bound(args, &reader, &reads.references)?;
+            Ok((opened, entropy, listener, producer))
+        });
     match started {
-        Ok((opened, entropy, listener)) => Some(Wired {
+        Ok((opened, entropy, listener, producer)) => Some(Wired {
             layout,
             health,
+            producer: Arc::new(producer),
             opened,
             fixed: Fixed::default(),
             clock,
@@ -183,7 +190,7 @@ fn open(
     clock: &Arc<OsClock>,
     stops: &Stops,
     fns: HostFns,
-) -> Result<(Opened, Arc<OsEntropy>), Reason> {
+) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Reason> {
     let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
     let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
@@ -193,8 +200,9 @@ fn open(
         .try_lock_shared()
         .map_err(|_| Reason::Spool)?;
     drop(producer_directory);
+    let producer = IntakeSpool::open(&layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
     registered(&opened, &BTreeSet::new())?;
-    Ok((opened, entropy))
+    Ok((opened, entropy, producer))
 }
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
@@ -210,21 +218,9 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     if !sources.is_ok_and(|sources| sources.len() == 1) {
         return Err(Reason::Stores);
     }
-    let found = |key: &Key| match opened.records.get(key) {
-        Ok(Some(row)) => Ok(row.into_record()),
-        _ => Err(Reason::Stores),
-    };
-    let Record::SourceCursor(cursor) = found(&Key::SourceCursor(setup::source()))? else {
-        return Err(Reason::Stores);
-    };
-    let Record::Scope(scope) = found(&Key::Scope(cursor.scope))? else {
-        return Err(Reason::Stores);
-    };
+    let (cursor, scope) = setup::intake_root(&*opened.records).ok_or(Reason::Stores)?;
     let compartment = CompartmentId::of(scope.id);
-    let placed = scope.id != ScopeId::STORE
-        && scope.is_well_formed()
-        && scope.parent.is_none()
-        && cursor.compartment == compartment
+    let placed = cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
         && scope.authority.publish_set().eq(publish.iter());
@@ -232,5 +228,10 @@ pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
     (placed && stored)
         .then_some(compartment)
-        .ok_or(Reason::Stores)
+        .ok_or(Reason::Stores)?;
+    let last = opened.spool.last(&setup::source());
+    let last = last.map_err(|_| Reason::Spool)?;
+    (cursor.position <= last)
+        .then_some(compartment)
+        .ok_or(Reason::Spool)
 }
