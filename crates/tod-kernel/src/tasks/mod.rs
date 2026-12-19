@@ -5,8 +5,8 @@ use tod_core::ports::record_store::{
     Expect, IndexEntry, PageLimit, Record, TRANSACTION_BOUND, Transaction,
 };
 use tod_core::records::{
-    CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task, TaskId,
-    TaskState, Wait, WaitState,
+    ContentHash, CorrelationId, Event, EventId, EventStatus, Key, Operation, OperationState, Task,
+    TaskId, TaskState, Wait, WaitState,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 
@@ -128,6 +128,8 @@ impl Kernel {
     /// Lease loss aborts the recheck settlement commit.
     /// Once the store acknowledges the step's own commit, `commit_step` returns `Ok(())` even if a recheck fails.
     /// If the store returns `Unavailable` for the step's commit, `commit_step` skips the rechecks and returns that error even if the commit applied.
+    /// The plan moves a listed `Pending` event or a new wait's `Pending` completion to `Handled` only after
+    /// `payload_stands` returns `Ok`; its error ends the call with the store unchanged.
     pub fn commit_step(&self, lease: &Lease, step: Step) -> Result<(), KernelError> {
         self.commit(lease, &step, false)
     }
@@ -273,6 +275,9 @@ impl Kernel {
                 if state.is_none_or(|state| state == WaitState::Open) {
                     return Err(KernelError::IllegalTransition);
                 }
+            }
+            if event.status == EventStatus::Pending {
+                self.payload_stands(&event)?;
             }
             event.status = EventStatus::Handled;
             events.insert(id, (event, event_version));
@@ -429,6 +434,8 @@ impl Kernel {
     /// For a repeat, `answer_under` binds the stored wait state to the task row version read by `leased`.
     /// `register_wait` returns `WrongTask` if another task registered the same `correlation_id`.
     /// A new wait needs a `Running` task.
+    /// A new wait born `Completed` moves its `Pending` completion to `Handled` only after `payload_stands`
+    /// returns `Ok`; its error ends the call with the store unchanged.
     pub fn register_wait(
         &self,
         lease: &Lease,
@@ -505,6 +512,7 @@ impl Kernel {
         );
         let completion = match self.completion_of(&wait, Reach::ToEnd)? {
             Some((mut event, event_version)) => {
+                self.payload_stands(&event)?;
                 wait.state = machines::wait(wait.state, WaitState::Completed)?;
                 event.status = EventStatus::Handled;
                 event.task = Some(task.id);
@@ -615,6 +623,8 @@ impl Kernel {
     /// `Handled` and bound to the wait's task, in a commit of the event alone, and the call returns
     /// `AlreadySettled`; an event already handled is left as stored. A settled wait keeps its record and its
     /// store version, and a timeout offered to it answers `AlreadySettled` at any store time.
+    /// A `Pending` completion moves to `Handled` after `payload_stands` returns `Ok`; its error ends the call
+    /// with the store unchanged and the event still `Pending`.
     pub fn settle_wait(
         &self,
         correlation_id: CorrelationId,
@@ -670,6 +680,9 @@ impl Kernel {
                             return Ok(Plan::Done((settled, false)));
                         }
                     } else {
+                        if event.status == EventStatus::Pending {
+                            self.payload_stands(&event)?;
+                        }
                         event.status = EventStatus::Handled;
                         bound = unbound;
                         event.task = Some(wait.task);
@@ -711,6 +724,16 @@ impl Kernel {
             };
             Ok(Plan::Commit(transaction, (SettleOutcome::Settled, bound)))
         })
+    }
+
+    /// Each move of a `Pending` event to `Handled` calls this first, so a lost payload leaves its event `Pending`.
+    fn payload_stands(&self, event: &Event) -> Result<(), KernelError> {
+        let blobs = &self.ports.blob_store;
+        match blobs.get(event.compartment, &event.payload_hash) {
+            Ok(Some(bytes)) if ContentHash::of(&bytes) == event.payload_hash => Ok(()),
+            Ok(_) => Err(KernelError::PayloadMissing),
+            Err(error) => Err(unavailable(error)),
+        }
     }
 
     /// Cancellation visits `task` and its descendants in parent-first order through `IndexEntry::ChildOf`, and

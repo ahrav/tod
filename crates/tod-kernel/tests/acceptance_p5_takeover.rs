@@ -3981,6 +3981,71 @@ mod acceptance {
             failed_wake_leg(seed);
         }
 
+        fn finishing_run(world: &World, seed: u64) -> (Hand, TaskId, EventId) {
+            let task = world.task("unhandled");
+            let mut hand = world.plain(64);
+            hand.play(seed, |_| finisher());
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = hand.answered(1) else {
+                panic!("a wake context is replied: {:?}", hand.answered(1));
+            };
+            let [event] = context.pending_events[..] else {
+                panic!("one pending event: {:?}", context.pending_events);
+            };
+            (hand, task, event)
+        }
+
+        #[test]
+        fn an_event_whose_payload_reads_absent_stays_unhandled() {
+            let seed = tod_seed();
+            for other in [false, true] {
+                let world = World::new();
+                let (mut hand, task, event) = finishing_run(&world, seed);
+                let row = world.rig.row(&Key::Event(event));
+                let hash = world.rig.event(event).payload_hash;
+                if other {
+                    *locked(&hand.puts.other_get) = Some(b"other bytes".to_vec());
+                } else {
+                    hand.puts.miss_get.store(true, Ordering::SeqCst);
+                }
+                let reads = hand.puts.gets().len();
+                let step = turn(hand.did(), RequestKind::CommitStep);
+                assert_eq!(
+                    step.refused,
+                    Some(KernelError::PayloadMissing),
+                    "other bytes: {other}"
+                );
+                assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Invalid));
+                assert_eq!(hand.puts.gets()[reads..], [hash], "other bytes: {other}");
+                assert_eq!(
+                    world.rig.row(&Key::Event(event)),
+                    row,
+                    "other bytes: {other}"
+                );
+                let held = world.rig.event(event);
+                assert_eq!((held.status, held.task), (EventStatus::Pending, Some(task)));
+                assert_eq!(world.rig.task(task).0.state, TaskState::Running);
+            }
+        }
+
+        #[test]
+        fn an_event_whose_payload_read_fails_stays_unhandled() {
+            let seed = tod_seed();
+            let world = World::new();
+            let (mut hand, task, event) = finishing_run(&world, seed);
+            let row = world.rig.row(&Key::Event(event));
+            let hash = world.rig.event(event).payload_hash;
+            hand.puts.fail_get.store(true, Ordering::SeqCst);
+            let reads = hand.puts.gets().len();
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::Unsettled));
+            assert_eq!(hand.puts.gets()[reads..], [hash]);
+            assert_eq!(world.rig.row(&Key::Event(event)), row);
+            let held = world.rig.event(event);
+            assert_eq!((held.status, held.task), (EventStatus::Pending, Some(task)));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Running);
+        }
+
         #[test]
         fn turn_cap_ends_a_loop_on_tool_calls() {
             let seed = tod_seed();
