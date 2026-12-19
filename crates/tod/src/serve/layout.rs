@@ -1,3 +1,5 @@
+use std::error::Error;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -5,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::stores;
 
 pub const HEALTH: &str = "health.json";
+pub const TOD: &str = "var/tod";
 pub const HEALTH_NEW: &str = "health.json.new";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
@@ -34,14 +37,15 @@ pub struct Layout {
 impl Layout {
     /// `make` and `make_client` use the UID that `new` obtains from `stores::run_user`.
     pub fn new(root: &Path) -> io::Result<Self> {
-        let tod = stores::resolve(&root.join("var/tod"))?;
+        let tod = stores::resolve(&root.join(TOD))?;
         Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
             data: tod.join(DATA),
             client: tod.join(CLIENT),
             tod,
-            user: stores::run_user()?,
+            user: stores::run_user()
+                .map_err(|error| io::Error::new(error.kind(), Unread(error)))?,
         })
     }
 
@@ -107,10 +111,38 @@ impl Layout {
     }
 
     /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
-    /// `LEFTOVERS`.
+    /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
+    /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {
         let count = self.leftovers()?;
         let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
         Ok((count >= LEFTOVERS).then(text))
     }
+
+    #[must_use]
+    pub fn beside(data: &Path) -> Option<String> {
+        let layout = Self::new(data.ancestors().nth(3)?).ok()?;
+        let absolute = std::path::absolute(data).ok()?;
+        let same = absolute.components().eq(layout.data().components());
+        let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+        (same && fs::symlink_metadata(layout.data()).is_err_and(gone)).then_some(())?;
+        let text = layout.crowded().ok()??;
+        Some(format!("{}: {text}", layout.tod().display()))
+    }
+}
+
+#[derive(Debug)]
+struct Unread(io::Error);
+
+impl fmt::Display for Unread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for Unread {}
+
+/// `unread` returns true when `Layout::new` propagates a `stores::run_user` error.
+pub(super) fn unread(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Unread>())
 }

@@ -91,9 +91,13 @@ pub struct LastWord {
     pub reason: Option<String>,
     pub pid: Option<u32>,
     pub process: Process,
+    /// The `at_ms` member of the health file, which `HealthFile::write` takes from its own clock's `now`.
     pub at_ms: Option<u64>,
 }
 
+/// On Linux, `process(pid)` classifies `/proc/<pid>/stat`: `Gone` for an absent entry beside a present
+/// `/proc/self/stat` or for a state `Z` or `X`, `Live` for any other state, and `Unknown` for the rest.
+/// On every other target it answers `Unknown`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Process {
     Live,

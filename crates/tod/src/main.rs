@@ -91,25 +91,18 @@ fn main() -> ExitCode {
                 Exit::Failed
             }
             Err(Unopened::Failed(error)) => {
-                let data = command.root();
-                let beside = || {
-                    let layout = Layout::new(data.ancestors().nth(3)?).ok()?;
-                    let absolute = std::path::absolute(data).ok()?;
-                    let same = absolute.components().eq(layout.data().components());
-                    let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
-                    (same && std::fs::symlink_metadata(data).is_err_and(gone)).then_some(())?;
-                    let text = layout.crowded().ok()??;
-                    Some(format!(": {}: {text}", layout.tod().display()))
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
                 };
-                let clause = (command.word() == "status").then(beside).flatten();
+                let clause = beside.map(|text| format!(": {text}"));
                 let newer = error.filter(stores::Error::is_newer);
                 let clause = newer.map(|newer| format!(": {newer}")).or(clause);
                 let clause = clause.unwrap_or_default();
-                let _ = writeln!(
-                    err,
-                    "tod {}: the stores did not open{clause}",
-                    command.word()
-                );
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok(Leased::Stores(stores, _lease)) => {

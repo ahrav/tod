@@ -382,8 +382,21 @@ mod tests {
         );
         let word = LastWord {
             status: Some("un healthy".to_owned()),
-            reason: Some("spool".to_owned()),
+            reason: Some("no spool".to_owned()),
             process: Process::Live,
+            ..word
+        };
+        assert_eq!(
+            service(&word, Some(at(900))),
+            "service status=un\\x20healthy reason=no\\x20spool pid=4242 process=live at_age_ms=0",
+            "a word is escaped and an age saturates at zero"
+        );
+        assert_eq!(
+            service(&word, None),
+            "service status=un\\x20healthy reason=no\\x20spool pid=4242 process=live at_age_ms=-"
+        );
+        let word = LastWord {
+            reason: Some("spool".to_owned()),
             ..word
         };
         assert_eq!(

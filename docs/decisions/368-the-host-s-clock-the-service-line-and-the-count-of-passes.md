@@ -28,18 +28,31 @@ The health document gains `host_ms`, a reading of the health file's own clock, w
 `store_ahead_ms`, `at_ms` less `host_ms` saturating at zero, or null where `at_ms` is null. The figures of a pass
 gain no field for it.
 
+Inside a live service the health file's clock and the clock of the service's ports are `tod_host_os::OsClock`
+values, and an `OsClock` never reads below its last reading. After a backward step of X of the system's clock,
+`host_ms` of the document and of the operator's endpoint stands at the process's greatest reading until the
+system's clock passes that reading again, the store's time stands with it, and `store_ahead_ms` reads 0 over that
+span while each store-time age stands still. Inside a live service `store_ahead_ms` is thus the span of a store
+ahead of the greatest reading the process has taken, which equals the span of a store ahead of the host while the
+system's clock has not stepped back during the process's life. A reader tells the state by two reads further
+apart than the idle period in which `passes` rises while `host_ms` and `at_ms` stand still. `tod status` reads a
+new `OsClock`, whose one reading is the system's clock at that read.
+
 ## Which clock the ages count
 
-Each age of the status lines and of the document, and each condition that raises an alert, counts the store's
-time. The store's clock rule (`216-the-limits-of-the-service-and-its-loop.md`: "The store's time is the greatest
+Each age of the `source` lines and of the document, and each condition that raises an alert, counts the store's
+time; `at_age_ms` of the `service` line is the one age that counts the host's clock. The store's clock rule
+(`216-the-limits-of-the-service-and-its-loop.md`: "The store's time is the greatest
 of the host clock's reading, the handle's last reading and the committed clock mark") has two consequences:
 
-- A forward step of X of the host's clock raises each age by X at once, and a condition whose base stands within
-  X of its bound holds at once; the next commit keeps the step.
-- A store that stands ahead of the host by X holds each age still for X of host time, so no source turns stale,
-  no old-work onset arrives, no alerts' period elapses and no lease expires.
+- A forward step advances store time only by the part of the step above the previous store time. If host and
+  store were level, a step of X raises each existing store-time age by X. If the store was ahead by D, the
+  increase is `max(0, X - D)`. An age-based condition holds when the resulting age reaches its threshold; the next commit
+  keeps the resulting store time.
+- A store that stands ahead of the host by X holds each store-time age still for X of host time, so no source
+  turns stale, no old-work onset arrives, no alerts' period elapses and no lease expires.
 
-`store_ahead_ms` is the span of the second.
+`store_ahead_ms` is the span of the second, inside a live service within the limit of its `OsClock` above.
 
 ## The service line
 
@@ -56,22 +69,36 @@ wait on a pipe, takes a regular file of at most 4,096 bytes that holds one line,
 `reason`, `at_ms` and `pid`; an entry of another kind, a longer file, a file of more than one line or a text that
 does not parse prints `service status=- reason=- pid=- process=- at_age_ms=-`. `status` and `reason` are the
 file's words, escaped as the status lines escape a name, with `-` for a null reason. `at_age_ms` is the host's
-reading less the file's `at_ms`, saturating at zero; both count the host's clock.
+reading less the file's `at_ms`, saturating at zero, or `-` where either is absent; both count the host's clock.
+The line is parsed where it is one JSON object with `v` 1 and the four members, `reason` among them as a string or
+null; a member the reader does not know is skipped, as under `v` 1 everywhere.
 
-`process` reads `/proc/<pid>/stat` on Linux: an absent entry is `gone`, a state `Z` or `X` behind the last `)` is
-`gone`, any other state is `live`, and any other error is `-`. On every other target it is `-`.
+`beside` resolves the data directory on the filesystem before testing its name, so a path through `..` to the
+same directory gives the same line. The health file itself is opened separately. `beside` builds no `Layout`, since
+`Layout::new` reads the run's user and a read of the user opens a pipe. The reader opens the entry with the flags
+of `setup::SINK_FLAGS`, which holds values for Linux on aarch64, arm, x86, x86_64 and riscv64. On every other
+target the reader opens nothing and prints the line of dashes for each health file that stands, since it opens the
+entry only with no link followed and no wait on a pipe; an absent health file or a root that is no data directory
+prints no line there either, since `beside` judges both ahead of the open.
 
-- `process=gone` says that the file's writer has ended: the file is a dead process's last word, and the service
-  is stopped whatever `status` reads. `status=unhealthy reason=<word>` beside it is why the last process ended;
-  `status=starting` beside it is a start that ended ahead of its settled write. A reader then starts the service
-  and reads the start's own line.
+`process` reads `/proc/<pid>/stat` on Linux and judges the process table that the command sees. An absent entry is
+`gone` where the command's own entry `/proc/self/stat` stands, and `-` where that entry is absent too, since the
+table is then unreadable. A state `Z` or `X` behind the last `)` is `gone`, any other state is `live`, and any
+other error or a text with no state behind its last `)` is `-`; the entry is read as bytes, so a name outside
+UTF-8 reads as any other. On every other target it is `-`. A `live` reading names a process at the id at the
+read; it does not name the file's writer.
+
+- `process=gone` says that the file's writer has ended, on the process table that the command sees: the file is
+  a dead process's last word, and the service is stopped whatever `status` reads. `status=unhealthy
+  reason=<word>` beside it is why the last process ended; `status=starting` beside it is a start that ended ahead
+  of its settled write. A reader then starts the service and reads the start's own line.
 - `process=live` says that some process holds the id. The command prints only where it took the data
   directory's lease, so there it is a start still ahead of its lease, an ending process or an id that the system
   gave to a later process.
 
 The held line of a word and the answer of the operator's endpoint carry no `service` line: under a live service
 the command ends at status 3 ahead of any read, and the endpoint answers inside the live service, whose health
-document gives the same members.
+document gives that process's `status`, `reason` and `pid`.
 
 ## The count of passes
 
@@ -82,8 +109,10 @@ in the document of the loop's end. The count rises through a pause, through an u
 store stands ahead of the host, and it starts at 0 with each process. It lives in the `Stepper` and not in the
 board, since the board also posts at the settled start and at the loop's end, which are no pass.
 
-The reader's rule: a reader compares `passes` across two reads of one `pid` that lie further apart than the idle
-period; an equal count says that the loop made no pass between them. The longest wait between two passes of an
+The reader's rule: a reader compares `passes` across two reads that hold the same `pid` and the same
+`started_at_ms` and lie further apart than the idle period; an equal count says that the loop made no pass between
+them. A change of `pid` or of `started_at_ms` between the two reads marks a new process, whose count started again
+at 0, and the reader takes the later read as a new first read. The longest wait between two passes of an
 idle service is one wait of `run::IDLE`, 5,000 ms, and the loop has no other wait of its own. A pass's own time is
 not bounded: a store call can wait out a busy timeout of 5 s on the spool or on the record store, and a sync has
 no bound.
@@ -106,7 +135,12 @@ full table settles. The descriptor takes no lock, and no file stands at the temp
 listings of `var/tod` stay as they were; the process holds two descriptors of `var/tod`, the service's lock and
 this one.
 
-The limit: between the drop and the create another thread can take the slot. Ahead of the listener's start the
+The limit: between the drop and the create another thread can take the slot, and between the close of the new
+file and the take behind it another thread can take the slot that the close gave back. In the second case the
+write succeeds and holds no kept descriptor, and the next write needs a free slot of the table, as every write
+did before this change; that write takes the descriptor again at its head where a slot is free. A create, a
+change of mode or a write of the new file that fails takes the descriptor again behind the close of the new file
+and then returns its error. Ahead of the listener's start the
 process has one thread; behind it, a listener's worker that tries a refused `accept` again can take it, and the
 write then fails as a write that fails does (`216-the-limits-of-the-service-and-its-loop.md`: "A write of the
 health file that fails ends the process with status 1 and leaves the last file, whose `pid` names a dead
@@ -120,8 +154,10 @@ signals of a full volume are the free space of the root's volume and the unit's 
 Every landed entry keeps its bytes.
 
 - `71-the-command-line-its-exit-statuses-and-its-lines.md`: "A time is the store's milliseconds" is narrowed:
-  `host_ms` of the header is the host's milliseconds. The header's line of its field list gains `host_ms=..` and
-  `store_ahead_ms=..`, and the field list gains the `service` line above.
+  `host_ms` of the header is the host's milliseconds. "an age is the header's time less the stored time in
+  milliseconds, saturating at zero" is narrowed: `at_age_ms` of the `service` line is the host's reading less the
+  file's `at_ms`. The header's line of its field list gains `host_ms=..` and `store_ahead_ms=..`, and the field
+  list gains the `service` line above.
 - `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: "A reader compares `at_ms` across two
   reads and never against its own clock." is narrowed: the half "never against its own clock" stands, and to tell
   a live loop a reader compares `passes`, since `at_ms` stands still while the store is ahead of the host. The
@@ -135,3 +171,7 @@ Every landed entry keeps its bytes.
   entropy, read no worker clock and open no spool" stays true of the commands' ports, none of which is read.
   `main` hands `status` the read of the host's clock, outside the ports, which `status` takes once behind the
   fleet read, and the endpoint's handler hands over the read of the clock of the service's ports.
+- `305-a-root-has-one-owning-process.md`: "the process holds there the lease's descriptor of the set-up directory
+  itself and, through the entry, the descriptor of `var/tod` that bears the service's lock, and no other under
+  `var/tod`." is narrowed: at the stop points `dropped` and `renamed` of the set-up the process also holds the
+  health file's kept descriptor of `var/tod`, which takes no lock, so it holds two descriptors of `var/tod` there.

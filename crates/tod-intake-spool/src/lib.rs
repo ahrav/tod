@@ -363,6 +363,7 @@ impl IntakeSpool {
     /// For a regular log file with one hard link, `sound` rejects an owner mismatch at "find the spool's files
     /// under this process's user" and a nonempty log missing either the owner read bit or the owner write bit at
     /// "find the spool's log as a regular file", each with code 0; an empty log passes whatever its mode.
+    /// An index of irregular file type yields `Failed` at "find the spool's log as a regular file" with code 0.
     /// Admission checks the application id, layout and base in one read transaction, and the connection the
     /// handle keeps reads these entries and runs both size guards again before its first read. The operational
     /// connection then sets and verifies `synchronous=FULL`. The first handle checks the file under `dir`'s
@@ -376,6 +377,8 @@ impl IntakeSpool {
     /// Admission compares the stored schema rows with the layout's expected rows in the same read transaction, after
     /// validating `main.user_version` and before reading `base.position`. A mismatch immediately returns
     /// `OpenError::Schema` under either lock.
+    /// After `check_quiescent` succeeds under the exclusive lock, the first handle applies `index_owner_only` to
+    /// `spool.db-shm` before opening the kept connection.
     /// SQLite's `sqlite3WalOpen` opens `spool.db-wal` with `SQLITE_OPEN_CREATE` at the kept connection's first
     /// read. Where that read makes the log under the exclusive lock, the directory sync after it makes the log's
     /// name durable on storage that honors a directory sync: `open` opened the directory's handle before the read
@@ -483,6 +486,7 @@ impl IntakeSpool {
                 }
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
+                        index_owner_only(&sidecar(&path, "-shm"), user)?;
                         let log = sidecar(&path, "-wal");
                         let (owed, prior) = match optional_metadata(&log)? {
                             Some(found) => (Owed::Stood, repair(&log, &found, user)?),
@@ -1423,9 +1427,9 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>, OpenError> {
 
 /// `sound` reads the entries at `path` by name and returns the lengths of `spool.db` and its log, 0 for an
 /// absent log. If `spool.db` has length 0 or 1 byte, `sound` returns `ApplicationId { found: 0 }`. For a
-/// rollback journal, a log of irregular file type, and a log or its index that is a regular file with more than
-/// one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG` for both
-/// the log and its index.
+/// rollback journal, a log or an index of irregular file type, and a log or its index that is a regular file with
+/// more than one hard link, `sound` returns `Failed` with code 0 and the corresponding step. `sound` reports `LOG`
+/// for both the log and its index.
 fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
     let file = entry(path, fs::Metadata::is_file)?;
     owned(&file, user)?;
@@ -1444,7 +1448,7 @@ fn sound(path: &Path, user: u32) -> Result<(u64, u64), OpenError> {
         return Err(OpenError::Failed { step, code: 0 });
     }
     let index = optional_metadata(&sidecar(path, "-shm"))?;
-    if index.is_some_and(|index| index.is_file() && has_second_link(&index)) {
+    if index.is_some_and(|index| !index.is_file() || has_second_link(&index)) {
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     match optional_metadata(&sidecar(path, "-wal"))? {
@@ -1481,6 +1485,33 @@ fn owned(found: &fs::Metadata, user: u32) -> Result<(), OpenError> {
             step: OWNER,
             code: 0,
         });
+    }
+    Ok(())
+}
+
+fn index_owner_only(index: &Path, owner: u32) -> Result<(), OpenError> {
+    use std::os::unix::fs::MetadataExt;
+    let empty = |found: &fs::Metadata| found.is_file() && found.nlink() == 1 && found.len() == 0;
+    let Some(first) = optional_metadata(index)?
+        .filter(|found| empty(found) && found.permissions().mode() & 0o777 != OWNER_FILE)
+    else {
+        return Ok(());
+    };
+    let require_owner = |found: &fs::Metadata| {
+        if found.uid() == owner {
+            Ok(())
+        } else {
+            Err(OpenError::Failed { step: LOG, code: 1 })
+        }
+    };
+    require_owner(&first)?;
+    let Some(held) = optional_metadata(index)? else {
+        return Ok(());
+    };
+    require_owner(&held)?;
+    if empty(&held) && (held.dev(), held.ino()) == (first.dev(), first.ino()) {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io(LOG))?;
     }
     Ok(())
 }

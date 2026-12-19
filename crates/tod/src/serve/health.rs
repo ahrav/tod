@@ -11,10 +11,9 @@ use tod_core::ports::clock::Clock;
 
 use super::Stops;
 use super::args::Region;
-use super::layout::{DATA, HEALTH, Layout};
+use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
 use crate::operator::{LastWord, Process};
-use crate::stores;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -71,6 +70,8 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl Error for Refusal {}
+
 /// For `map_err`, `refused` produces a `Refusal` whose `found` text joins the error's text and the text of each
 /// `source` behind it with `: `.
 pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnce(E) -> Refusal {
@@ -83,6 +84,15 @@ pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnc
         }
         Refusal::new(reason, entry, found)
     }
+}
+
+/// When used with `map_err`, `refused_at` builds the entry path only on `Err`.
+pub fn refused_at<'a, E: Error>(
+    reason: Reason,
+    dir: &'a std::path::Path,
+    part: &'a str,
+) -> impl FnOnce(E) -> Refusal + 'a {
+    move |error| refused(reason, dir.join(part).display())(error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,15 +155,17 @@ impl HealthFile {
         }
         (self.stops)(Stop::Cleared);
         drop(self.kept.take());
-        let mut file = OpenOptions::new()
+        let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.layout.health_new())?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.write_all(line.as_bytes())?;
-        drop(file);
+            .open(self.layout.health_new());
+        let written = created.and_then(|mut file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.write_all(line.as_bytes())
+        });
         self.kept = File::open(self.layout.tod()).ok();
+        written?;
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -193,7 +205,9 @@ const WORD_BYTES: u64 = 4_096;
 
 #[derive(serde::Deserialize)]
 struct Word {
+    v: u8,
     status: String,
+    #[serde(deserialize_with = "<Option<String> as serde::Deserialize>::deserialize")]
     reason: Option<String>,
     at_ms: u64,
     pid: u32,
@@ -201,8 +215,8 @@ struct Word {
 
 #[must_use]
 pub fn beside(data: &Path) -> Option<LastWord> {
-    let data = stores::resolve(data).ok()?;
-    if !data.ends_with(Path::new("var/tod").join(DATA)) {
+    let data = fs::canonicalize(data).ok()?;
+    if !data.ends_with(Path::new(TOD).join(DATA)) {
         return None;
     }
     let health = data.parent()?.join(HEALTH);
@@ -227,8 +241,10 @@ fn last_word(health: &Path) -> Option<LastWord> {
     file.take(WORD_BYTES).read_to_string(&mut text).ok()?;
     let line = text
         .strip_suffix('\n')
-        .filter(|line| !line.contains('\n'))?;
-    let word: Word = serde_json::from_str(line).ok()?;
+        .filter(|line| !line.contains('\n') && line.trim_start().starts_with('{'))?;
+    let word: Word = serde_json::from_str(line)
+        .ok()
+        .filter(|word: &Word| word.v == 1)?;
     Some(LastWord {
         status: Some(word.status),
         reason: word.reason,
@@ -242,14 +258,23 @@ fn process(pid: u32) -> Process {
     if !cfg!(target_os = "linux") {
         return Process::Unknown;
     }
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Process::Gone,
+    let table = Path::new("/proc/self/stat").exists();
+    judge(fs::read(format!("/proc/{pid}/stat")), table)
+}
+
+fn judge(stat: io::Result<Vec<u8>>, table: bool) -> Process {
+    match stat {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && table => Process::Gone,
         Err(_) => Process::Unknown,
-        Ok(stat) => match stat.rsplit_once(')').map(|(_, state)| state.trim_start()) {
-            Some(state) if state.starts_with(['Z', 'X']) => Process::Gone,
-            Some(state) if !state.is_empty() => Process::Live,
-            _ => Process::Unknown,
-        },
+        Ok(stat) => {
+            let end = stat.iter().rposition(|&byte| byte == b')');
+            let after = end.and_then(|end| stat.get(end + 1..));
+            match after.and_then(|after| after.iter().find(|byte| !byte.is_ascii_whitespace())) {
+                Some(b'Z' | b'X') => Process::Gone,
+                Some(_) => Process::Live,
+                None => Process::Unknown,
+            }
+        }
     }
 }
 
@@ -424,4 +449,49 @@ fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     value
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::judge;
+    use crate::operator::Process;
+
+    #[test]
+    fn a_stat_entry_reads_its_state_behind_the_last_parenthesis() {
+        let read = |stat: &[u8]| judge(Ok(stat.to_vec()), true);
+        assert_eq!(read(b"42 (tod) S 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) R 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) Z 1 42"), Process::Gone);
+        assert_eq!(read(b"42 (tod) X 1 42"), Process::Gone);
+        assert_eq!(
+            read(b"42 (a) Z b) S 1 42"),
+            Process::Live,
+            "a name that holds `) Z`"
+        );
+        assert_eq!(
+            read(b"42 (\xff\xfe) Z 1 42"),
+            Process::Gone,
+            "a name outside UTF-8"
+        );
+        assert_eq!(
+            read(b"42 (\xff) S 1 42"),
+            Process::Live,
+            "a name outside UTF-8"
+        );
+        assert_eq!(read(b"42 (tod)"), Process::Unknown, "no state");
+        assert_eq!(read(b"42 (tod)  \n"), Process::Unknown, "a blank state");
+        assert_eq!(read(b"42 tod S"), Process::Unknown, "no parenthesis");
+    }
+
+    #[test]
+    fn an_absent_entry_is_gone_only_beside_a_readable_process_table() {
+        let absent = || Err(io::ErrorKind::NotFound.into());
+        assert_eq!(judge(absent(), true), Process::Gone);
+        assert_eq!(judge(absent(), false), Process::Unknown, "no process table");
+        let denied = || Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(judge(denied(), true), Process::Unknown);
+        assert_eq!(judge(denied(), false), Process::Unknown);
+    }
 }

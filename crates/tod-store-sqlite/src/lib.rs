@@ -376,6 +376,7 @@ impl SqliteStore {
         let mut mode = directory.permissions().mode() | file.permissions().mode();
         let (mut journal, mut protected) = (false, file.permissions().mode() & 0o200 == 0);
         let mut masked = None;
+        let mut masked_index = None;
         for suffix in ENGINE_FILES {
             if let Some(found) = regular(&dir.join(format!("{FILE_NAME}{suffix}")))? {
                 let log = suffix == "-wal";
@@ -389,6 +390,8 @@ impl SqliteStore {
                 mode |= bits;
                 if log && found.len() == 0 && bits & 0o777 != OWNER_FILE {
                     masked = Some(found);
+                } else if suffix == "-shm" && found.len() == 0 && bits & 0o777 != OWNER_FILE {
+                    masked_index = Some(found);
                 } else {
                     let needed = if log { OWNER_FILE } else { 0o200 };
                     protected |= bits & needed != needed;
@@ -411,6 +414,10 @@ impl SqliteStore {
         compared?;
         if let Some(found) = masked {
             owner_only(&sidecar(&path, "-wal"), &found)?;
+        }
+        // An empty index at a mode other than 0600 skips the owner-write check above and gets 0600 by path here.
+        if let Some(found) = masked_index {
+            index_owner_only(&sidecar(&path, "-shm"), &found, file.uid())?;
         }
         let held = open(dir);
         let mut connection = open_file(&path)?;
@@ -1275,6 +1282,34 @@ fn owner_only(path: &Path, found: &fs::Metadata) -> Result<(), OpenError> {
         return Err(OpenError::setting(OPEN_FILE));
     }
     Ok(())
+}
+
+fn index_owner_only(index: &Path, found: &fs::Metadata, owner: u32) -> Result<(), OpenError> {
+    #[cfg(test)]
+    tests::INDEX_REPAIR_CALLS.set(tests::INDEX_REPAIR_CALLS.get() + 1);
+    let held = match fs::symlink_metadata(index) {
+        Ok(held) => held,
+        Err(error) if absent(&error) => return Ok(()),
+        Err(error) => return Err(OpenError::io("read a store file's metadata")(error)),
+    };
+    if repair_mode(found, &held, owner)? {
+        fs::set_permissions(index, Permissions::from_mode(OWNER_FILE))
+            .map_err(OpenError::io("set the index's mode"))?;
+    }
+    Ok(())
+}
+
+fn repair_mode(found: &fs::Metadata, held: &fs::Metadata, owner: u32) -> Result<bool, OpenError> {
+    let same = (held.dev(), held.ino(), held.nlink()) == (found.dev(), found.ino(), 1);
+    if !same || !held.is_file() || held.uid() != owner || found.uid() != owner {
+        Err(OpenError::setting(OPEN_FILE))
+    } else if held.len() == 0 {
+        Ok(true)
+    } else if held.permissions().mode() & 0o777 == OWNER_FILE {
+        Ok(false)
+    } else {
+        Err(OpenError::setting(OPEN_FILE))
+    }
 }
 
 /// `directory` opens the handle of `path` where `path`, links followed, names a directory. Where it names no

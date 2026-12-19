@@ -1118,6 +1118,82 @@ mod acceptance {
                 ),
                 "a host 5 ms above the store"
             );
+            let ports = memory.ports(memory.records.worker());
+            let word = operator::LastWord {
+                status: Some("healthy".to_owned()),
+                reason: None,
+                pid: Some(4242),
+                process: operator::Process::Gone,
+                at_ms: Some(behind - 1_000),
+            };
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+            let counted = std::rc::Rc::clone(&calls);
+            let beside = operator::Beside {
+                host: Some(Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    Timestamp::from_millis(behind + 7_000 * (counted.get() - 1))
+                })),
+                service: Some(word),
+                spooled: None,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!((exit, err.len()), (Exit::Ran, 0), "{out}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                lines.len(),
+                3,
+                "the header, one source and the service: {out}"
+            );
+            assert_eq!(
+                lines[0],
+                format!("{} host_ms={behind} store_ahead_ms=60000", header(at))
+            );
+            assert_eq!(
+                lines[2], "service status=healthy reason=- pid=4242 process=gone at_age_ms=1000",
+                "the last line, its age counted from the host's reading"
+            );
+            assert_eq!(
+                calls.get(),
+                1,
+                "one reading serves the header and the service line"
+            );
+            for passed in [0, 1] {
+                let reading = Arc::new(NoScan::over(memory.records.worker()));
+                reading.fail_source_read_after(passed);
+                let mut ports = memory.ports(memory.records.worker());
+                ports.record_store = reading.clone();
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let rule = format!("a status read that fails after {passed} reads prints no line");
+                assert_eq!(reading.faults_fired(), 1, "{rule}");
+                assert_eq!(exit, Exit::Failed, "{rule}");
+                assert_eq!(String::from_utf8(out).unwrap(), "", "{rule}");
+                assert_eq!(
+                    String::from_utf8(err).unwrap(),
+                    "tod status: the status read failed\n",
+                    "{rule}"
+                );
+                assert_eq!(calls.get(), 1, "{rule} and takes no reading");
+            }
+            let alone = operator::Beside {
+                host: None,
+                service: beside.service.clone(),
+                spooled: None,
+            };
+            let ports = memory.ports(memory.records.worker());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = operator::run_with(&command, &ports, &alone, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!((exit, err.len()), (Exit::Ran, 0), "{out}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 3, "a word with no reading: {out}");
+            assert_eq!(lines[0], header(at), "the header of the base");
+            assert_eq!(
+                lines[2], "service status=healthy reason=- pid=4242 process=gone at_age_ms=-",
+                "a word with no reading prints its line with no age"
+            );
             let store = memory.records.worker();
             let moving = Box::new(move || {
                 let read = store.now().unwrap();
