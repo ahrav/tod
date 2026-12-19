@@ -12,7 +12,7 @@ use tod_blob_fs::FsBlobStore;
 use tod_core::port_error::PortError;
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::clock::Clock;
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
     RecordStore, Transaction, Versioned,
@@ -21,7 +21,7 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost, DeliveryId,
     DeliveryKey, EventId, EventKind, EventStatus, Key, Scope, ScopeId, SourceCursor, SourceId,
-    TaskId, Timestamp, Trigger, WorkerId,
+    TaskId, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Lease, SettleOutcome, Settlement, Step, StepEnd, WaitRequest};
 use tod_kernel::{Kernel, KernelError};
@@ -48,6 +48,7 @@ struct Meter {
     bounded: AtomicU64,
     handed: AtomicU64,
     blob_steps: AtomicU64,
+    blob_nanos: AtomicU64,
     record_calls: AtomicU64,
     record_steps: AtomicU64,
     conflicts: AtomicU64,
@@ -59,6 +60,7 @@ struct Counts {
     bounded: u64,
     handed: u64,
     blob_steps: u64,
+    blob_nanos: u64,
     record_calls: u64,
     record_steps: u64,
 }
@@ -71,6 +73,7 @@ impl Meter {
             bounded: read(&self.bounded),
             handed: read(&self.handed),
             blob_steps: read(&self.blob_steps),
+            blob_nanos: read(&self.blob_nanos),
             record_calls: read(&self.record_calls),
             record_steps: read(&self.record_steps),
         }
@@ -99,7 +102,10 @@ impl BlobStore for Reads {
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
         self.meter.gets.fetch_add(1, Ordering::Relaxed);
+        let began = Instant::now();
         let read = self.inner.get(compartment, hash);
+        let nanos = began.elapsed().as_nanos() as u64;
+        self.meter.blob_nanos.fetch_add(nanos, Ordering::Relaxed);
         if let Ok(Some(bytes)) = &read {
             let len = bytes.len() as u64;
             self.meter.handed.fetch_add(len, Ordering::Relaxed);
@@ -113,7 +119,10 @@ impl BlobStore for Reads {
         bound: u64,
     ) -> Result<BoundedBlob, PortError> {
         self.meter.bounded.fetch_add(1, Ordering::Relaxed);
+        let began = Instant::now();
         let read = self.inner.get_within(compartment, hash, bound);
+        let nanos = began.elapsed().as_nanos() as u64;
+        self.meter.blob_nanos.fetch_add(nanos, Ordering::Relaxed);
         if let Ok(BoundedBlob::Within(bytes)) = &read {
             let len = bytes.len() as u64;
             self.meter.handed.fetch_add(len, Ordering::Relaxed);
@@ -122,24 +131,38 @@ impl BlobStore for Reads {
     }
 }
 
-struct Missing {
+struct Watched {
     inner: Arc<dyn BlobStore>,
+    absent: bool,
+    reads: AtomicU64,
 }
 
-impl BlobStore for Missing {
+impl BlobStore for Watched {
     fn put(&self, compartment: CompartmentId, bytes: &[u8]) -> Result<ContentHash, PortError> {
         self.inner.put(compartment, bytes)
     }
-    fn get(&self, _: CompartmentId, _: &ContentHash) -> Result<Option<Vec<u8>>, PortError> {
-        Ok(None)
+    fn get(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+    ) -> Result<Option<Vec<u8>>, PortError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.absent {
+            return Ok(None);
+        }
+        self.inner.get(compartment, hash)
     }
     fn get_within(
         &self,
-        _: CompartmentId,
-        _: &ContentHash,
-        _: u64,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
     ) -> Result<BoundedBlob, PortError> {
-        Ok(BoundedBlob::Absent)
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.absent {
+            return Ok(BoundedBlob::Absent);
+        }
+        self.inner.get_within(compartment, hash, bound)
     }
 }
 
@@ -277,15 +300,27 @@ fn wait(ports: &Ports, lease: &Lease, draw: u128) -> (CorrelationId, WaitRequest
     (id, request)
 }
 
+fn push(memory: &InMemoryPorts, source: &SourceId, size: usize, count: usize) {
+    let kind = EventKind::new("handled.item").expect("a valid label");
+    for n in 0..count {
+        let key = DeliveryKey::new(&format!("item-{n}")).expect("a valid key");
+        let arrival = Arrival::new(key, kind.clone(), Vec::new(), payload(size, n));
+        memory.intake().push(source, arrival);
+    }
+}
+
 struct World {
     scratch: Scratch,
     dir: PathBuf,
+    memory: InMemoryPorts,
+    source: SourceId,
     compartment: CompartmentId,
+    size: usize,
     work: Vec<(TaskId, EventId)>,
 }
 
 impl World {
-    fn filled(root: &Path, size: usize) -> Self {
+    fn filled(root: &Path, size: usize, count: usize) -> Self {
         let scratch = Scratch::new(root, "handled-payload").expect("a new scratch directory");
         let dir = scratch.path().join("stores");
         let made = stores::create_on(&dir, host_clock()).expect("the two stores");
@@ -296,23 +331,23 @@ impl World {
         ports.clock = Arc::new(Ticking(AtomicU64::new(ORIGIN)));
         let (source, compartment) = scope(&ports);
         let kernel = Kernel::new(ports.clone(), worker(&ports));
-        let kind = EventKind::new("handled.item").expect("a valid label");
-        for n in 0..STEPS {
-            let key = DeliveryKey::new(&format!("item-{n}")).expect("a valid key");
-            let arrival = Arrival::new(key, kind.clone(), Vec::new(), payload(size, n));
-            memory.intake().push(&source, arrival);
-        }
-        let taken = kernel.intake(&source, STEPS).expect("the take-in");
-        assert_eq!(taken.stored.len(), STEPS, "each delivery is stored");
+        push(&memory, &source, size, count);
+        let taken = kernel.intake(&source, count).expect("the take-in");
+        assert_eq!(taken.stored.len(), count, "each delivery is stored");
         let bind = |&event: &EventId| {
             let task = kernel.bind(event).expect("the bind");
             (task.expect("a task for the event"), event)
         };
         let work = taken.stored.iter().map(bind).collect();
+        drop(kernel);
+        drop(ports);
         Self {
             scratch,
             dir,
+            memory,
+            source,
             compartment,
+            size,
             work,
         }
     }
@@ -360,7 +395,7 @@ impl World {
         connection
     }
 
-    fn stepped(&self, cold: bool, conflicts: u64) -> Vec<(Result<(), KernelError>, Sample)> {
+    fn opened(&self, cold: bool, memory: &InMemoryPorts) -> (Arc<Meter>, Ports) {
         let meter = Arc::new(Meter::default());
         let blobs = FsBlobStore::open(&self.dir.join(BLOBS)).expect("the blob store opens");
         let file = self.dir.join(BLOBS).join(hex(self.compartment) + ".db");
@@ -376,7 +411,6 @@ impl World {
         } else {
             self.read_whole();
         }
-        let memory = InMemoryPorts::new(28);
         let mut ports = memory.ports();
         ports.record_store = Arc::new(Calls {
             inner: records,
@@ -388,6 +422,12 @@ impl World {
             meter: Arc::clone(&meter),
         });
         ports.clock = Arc::new(Ticking(AtomicU64::new(ORIGIN + 1_000_000)));
+        (meter, ports)
+    }
+
+    fn stepped(&self, cold: bool, conflicts: u64) -> Vec<(Result<(), KernelError>, Sample)> {
+        let memory = InMemoryPorts::new(28);
+        let (meter, ports) = self.opened(cold, &memory);
         let kernel = Kernel::new(ports.clone(), worker(&ports));
         let mut rows = Vec::new();
         for (n, &(task, event)) in self.work.iter().enumerate() {
@@ -402,6 +442,36 @@ impl World {
             let after = io();
             let read = [0, 1, 2].map(|at| after[at] - before[at]);
             let counts = meter.take();
+            rows.push((
+                answer,
+                Sample {
+                    counts,
+                    read,
+                    micros,
+                },
+            ));
+        }
+        rows
+    }
+
+    fn repeated(&self, cold: bool, chunks: usize) -> Vec<(Result<(), KernelError>, Sample)> {
+        let (meter, ports) = self.opened(cold, &self.memory);
+        let kernel = Kernel::new(ports.clone(), worker(&ports));
+        let count = self.work.len();
+        let mut rows = Vec::new();
+        for _ in 0..chunks {
+            push(&self.memory, &self.source, self.size, count);
+            meter.take();
+            let (before, began) = (io(), Instant::now());
+            let taken = kernel.intake(&self.source, count);
+            let micros = began.elapsed().as_micros() as u64;
+            let after = io();
+            let read = [0, 1, 2].map(|at| after[at] - before[at]);
+            let counts = meter.take();
+            let answer = taken.map(|taken| {
+                let found = (taken.stored.len(), taken.duplicates);
+                assert_eq!(found, (0, count), "each arrival repeats a stored delivery");
+            });
             rows.push((
                 answer,
                 Sample {
@@ -433,12 +503,13 @@ struct Sample {
 }
 
 impl Sample {
-    fn fields(&self) -> [u64; 10] {
+    fn fields(&self) -> [u64; 11] {
         let Counts {
             gets,
             bounded,
             handed,
             blob_steps,
+            blob_nanos,
             record_calls,
             record_steps,
         } = self.counts;
@@ -448,6 +519,7 @@ impl Sample {
             bounded,
             handed,
             blob_steps,
+            blob_nanos,
             record_calls,
             record_steps,
             rchar,
@@ -458,11 +530,12 @@ impl Sample {
     }
 }
 
-const FIELDS: [&str; 10] = [
+const FIELDS: [&str; 11] = [
     "gets",
     "bounded",
     "handed",
     "blob_steps",
+    "blob_nanos",
     "record_calls",
     "record_steps",
     "rchar",
@@ -471,7 +544,7 @@ const FIELDS: [&str; 10] = [
     "micros",
 ];
 
-fn line(values: [u64; 10]) -> String {
+fn line(values: [u64; 11]) -> String {
     let named = FIELDS.iter().zip(values);
     let words: Vec<String> = named
         .map(|(name, value)| format!("{name}={value}"))
@@ -492,7 +565,7 @@ fn print(label: &str, rows: &[(Result<(), KernelError>, Sample)]) {
         values
     };
     let columns: Vec<Vec<u64>> = (0..FIELDS.len()).map(column).collect();
-    let pick = |at: usize| -> [u64; 10] { std::array::from_fn(|field| columns[field][at]) };
+    let pick = |at: usize| -> [u64; 11] { std::array::from_fn(|field| columns[field][at]) };
     let mut fetched: Vec<u64> = rows
         .iter()
         .filter(|(_, sample)| sample.read[2] > 0)
@@ -520,14 +593,18 @@ fn status(ports: &Ports, event: EventId) -> EventStatus {
     event.status
 }
 
-type Place = (&'static str, Result<(), KernelError>, EventStatus);
+type Place = (&'static str, Result<(), KernelError>, EventStatus, u64);
 
-fn places() -> Vec<Place> {
+fn places(absent: bool) -> Vec<Place> {
     let memory = InMemoryPorts::new(29);
     let mut ports = memory.ports();
-    ports.blob_store = Arc::new(Missing {
+    let blobs = Arc::new(Watched {
         inner: Arc::clone(&ports.blob_store),
+        absent,
+        reads: AtomicU64::new(0),
     });
+    ports.blob_store = blobs.clone();
+    let reads = || blobs.reads.swap(0, Ordering::Relaxed);
     ports.clock = Arc::new(Ticking(AtomicU64::new(ORIGIN)));
     let (source, _) = scope(&ports);
     let kernel = Kernel::new(ports.clone(), worker(&ports));
@@ -554,36 +631,64 @@ fn places() -> Vec<Place> {
     let (lease, listed) = claimed("listed");
     let (_, request) = wait(&ports, &lease, 1);
     let step = Step::new(vec![listed], vec![request], Vec::new(), StepEnd::Park);
-    let first = kernel.commit_step(&lease, step);
+    reads();
+    let first = (kernel.commit_step(&lease, step), reads());
 
     let (lease, _) = claimed("owner-of-the-settled-wait");
     let (id, request) = wait(&ports, &lease, 2);
     let stored = kernel.commit_step(&lease, continuing(request));
     stored.expect("the wait is stored open");
     let settled = take("settled", Some(id));
+    reads();
     let second = kernel.settle_wait(id, Settlement::Completion(settled));
     let second = second.map(|outcome| assert_eq!(outcome, SettleOutcome::Settled));
+    let second = (second, reads());
 
     let (lease, _) = claimed("owner-of-the-born-wait");
     let (id, request) = wait(&ports, &lease, 3);
     let born = take("born", Some(id));
-    let third = kernel.commit_step(&lease, continuing(request));
+    reads();
+    let third = (kernel.commit_step(&lease, continuing(request)), reads());
 
+    let (lease, _) = claimed("owner-of-the-registered-wait");
+    let (id, request) = wait(&ports, &lease, 4);
+    let registered = take("registered", Some(id));
+    reads();
+    let fourth = kernel.register_wait(&lease, request);
+    let fourth = fourth.map(|state| assert_eq!(state, WaitState::Completed));
+    let fourth = (fourth, reads());
+
+    let (lease, _) = claimed("owner-of-the-listed-completion");
+    let (id, request) = wait(&ports, &lease, 5);
+    let both = take("both", Some(id));
+    let step = Step::new(vec![both], vec![request], Vec::new(), StepEnd::Continue);
+    reads();
+    let fifth = (kernel.commit_step(&lease, step), reads());
+
+    let row = |name, (answer, reads): (Result<(), KernelError>, u64), event| -> Place {
+        (name, answer, status(&ports, event), reads)
+    };
     vec![
-        (
-            "a parking step lists the event as handled",
-            first,
-            status(&ports, listed),
-        ),
-        (
+        row("a parking step lists the event as handled", first, listed),
+        row(
             "a host settles an open wait with the event",
             second,
-            status(&ports, settled),
+            settled,
         ),
-        (
+        row(
             "a continuing step stores a wait that the pending event completes, and lists no event",
             third,
-            status(&ports, born),
+            born,
+        ),
+        row(
+            "a registration stores a wait that the pending event completes",
+            fourth,
+            registered,
+        ),
+        row(
+            "a continuing step stores a wait and lists the pending event that completes it",
+            fifth,
+            both,
         ),
     ]
 }
@@ -593,7 +698,7 @@ fn a_step_that_handles_an_event_calls_no_read_of_the_blob_store() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     for size in [1, 16_000] {
         for conflicts in [0, 1] {
-            let world = World::filled(root, size);
+            let world = World::filled(root, size, STEPS);
             let rows = world.stepped(false, conflicts);
             world.remove();
             for (answer, sample) in rows {
@@ -613,9 +718,13 @@ fn a_step_that_handles_an_event_calls_no_read_of_the_blob_store() {
 
 #[test]
 fn an_event_is_stored_handled_at_three_places_while_the_blob_store_answers_its_payload_absent() {
-    for (place, answer, status) in places() {
+    for (place, answer, status, _) in places(true) {
         assert_eq!(answer, Ok(()), "{place}");
         assert_eq!(status, EventStatus::Handled, "{place}");
+    }
+    for (place, answer, status, reads) in places(false) {
+        assert_eq!(answer, Ok(()), "{place}");
+        assert_eq!((status, reads), (EventStatus::Handled, 0), "{place}");
     }
 }
 
@@ -625,8 +734,13 @@ fn a_table_of_the_reads_of_a_step_that_handles_one_event() {
     let root = std::env::var_os("TOD_HANDLED_ROOT")
         .map_or_else(|| PathBuf::from(env!("CARGO_TARGET_TMPDIR")), PathBuf::from);
     println!();
-    for (place, answer, status) in places() {
-        println!("handled place \"{place}\": {answer:?}, the event {status:?}");
+    for absent in [true, false] {
+        for (place, answer, status, reads) in places(absent) {
+            let payload = if absent { "absent" } else { "stored" };
+            println!(
+                "handled place payload={payload} \"{place}\": {answer:?}, the event {status:?}, blob reads {reads}"
+            );
+        }
     }
     let rows = [
         ("warm", false, 0),
@@ -635,12 +749,52 @@ fn a_table_of_the_reads_of_a_step_that_handles_one_event() {
         ("warm", false, 7),
     ];
     for size in [1, 16_000, 1_048_576] {
+        let hash = |n: usize| {
+            let bytes = payload(size, n);
+            let began = Instant::now();
+            std::hint::black_box(ContentHash::of(&bytes));
+            began.elapsed().as_nanos()
+        };
+        let mut hashed: Vec<u128> = (0..STEPS).map(hash).collect();
+        hashed.sort_unstable();
+        println!(
+            "handled size={size} hash median_nanos={}",
+            hashed[STEPS / 2]
+        );
         for (cache, cold, conflicts) in rows {
-            let world = World::filled(&root, size);
+            let world = World::filled(&root, size, STEPS);
             let stepped = world.stepped(cold, conflicts);
             world.remove();
             let label = format!("size={size} cache={cache} conflicts={conflicts}");
             print(&label, &stepped);
+        }
+        for (cache, cold) in [("warm", false), ("cold", true)] {
+            let world = World::filled(&root, size, COMMIT_BOUND);
+            let chunks = world.repeated(cold, 8);
+            world.remove();
+            let label = format!("repeats={COMMIT_BOUND} size={size} cache={cache}");
+            print(&label, &chunks);
+        }
+    }
+}
+
+#[test]
+fn a_chunk_of_repeats_calls_no_read_of_the_blob_store() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for size in [1, 16_000] {
+        let world = World::filled(root, size, COMMIT_BOUND);
+        let chunks = world.repeated(false, 2);
+        world.remove();
+        for (answer, sample) in chunks {
+            assert_eq!(answer, Ok(()), "{size} bytes");
+            let Counts {
+                gets,
+                bounded,
+                handed,
+                blob_steps,
+                ..
+            } = sample.counts;
+            assert_eq!([gets, bounded, handed, blob_steps], [0; 4], "{size} bytes");
         }
     }
 }
