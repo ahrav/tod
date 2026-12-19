@@ -5093,6 +5093,49 @@ fn an_event_that_stands_handled_moves_with_no_read_of_its_payload() {
 }
 
 #[test]
+fn a_step_that_lists_a_lost_payload_answers_payload_missing_from_its_first_plan() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let mut ports: Ports = rig.ports.worker().ports();
+    let blobs = Counted::under(&mut ports);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let gets = || blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let missing = Err(KernelError::PayloadMissing);
+
+    let alone = rig.take_in(arrival("alone").with_task(lease.task));
+    let mut event = rig.event(alone);
+    event.payload_hash = ContentHash::of(b"bytes of a missing blob");
+    rig.put(Record::Event(event));
+    let before = snapshot(rig.observer());
+    let step = Step::new(vec![alone], vec![], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    assert_eq!(gets(), 1, "a step that names no continuation reads first");
+    assert_eq!(snapshot(rig.observer()), before);
+
+    let (same, _) = rig.task(lease.task);
+    blobs.on_get(peer_put(&rig, Record::Task(same)));
+    let step = Step::new(vec![alone], vec![], vec![], StepEnd::Finish);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    let ran = blobs.hooks_ran.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((gets(), ran), (2, 1), "one plan behind a moved task row");
+    assert_eq!(rig.event_status(alone), EventStatus::Pending);
+
+    let shared = rig.correlation();
+    let request = wait_on(shared, START + 50);
+    assert_eq!(kernel.register_wait(&lease, request), Ok(WaitState::Open));
+    let whole = completion(&rig, "whole", shared, None);
+    let settled = kernel.settle_wait(shared, Settlement::Completion(whole));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    let second = lost_completion(&rig, "second", shared, Some(lease.task));
+    let before = snapshot(rig.observer());
+    let own = wait_on(rig.correlation(), START + 50);
+    let step = Step::new(vec![second], vec![own], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), missing);
+    assert_eq!(gets(), 4, "a completion beside its settled wait is read");
+    assert_eq!(snapshot(rig.observer()), before);
+}
+
+#[test]
 fn a_verb_over_a_page_that_repeats_returns_unavailable_and_commits_nothing() {
     let (rig, store) = Rig::over(Hooked::over);
     let lease = rig.leased_task("goal");
