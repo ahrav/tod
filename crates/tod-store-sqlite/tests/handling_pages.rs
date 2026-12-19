@@ -72,7 +72,9 @@ impl Events {
         let hash = ContentHash::of(&n.to_le_bytes());
         let compartment = CompartmentId::of(self.scope);
         let at = Timestamp::from_millis(AT);
-        Event::new(id, delivery, kind, hash, self.scope, compartment, at)
+        let mut event = Event::new(id, delivery, kind, hash, self.scope, compartment, at);
+        event.status = EventStatus::Pending;
+        event
     }
 }
 
