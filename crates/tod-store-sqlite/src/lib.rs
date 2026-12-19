@@ -148,8 +148,7 @@ impl SqliteStore {
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
     /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
-    /// `user_version`, and syncs `dir`, then its
-    /// parent. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
+    /// `user_version`. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
     /// After setting the mode of `dir`, `create` resolves `dir` to its canonical path and uses that
@@ -171,10 +170,9 @@ impl SqliteStore {
     /// "not a database" or "corrupt" at any step, `create` returns `Damaged`. Any other filesystem or engine
     /// error gives `Failed` with its step. A failed call closes its connection without the close checkpoint
     /// and leaves what it made in place, the engine's log and index among it. A handle that cannot be opened is
-    /// answered at its sync's step with the open's class and code. If either directory sync fails, the layout
-    /// has committed and `open` can open the store, but power loss may still erase its directory entries. After
+    /// answered at its sync's step with the open's class and code. After
     /// a failed directory sync the caller removes what the call left only where that call made it and the
-    /// caller has had exclusive access since, and creates again; the layout can already stand.
+    /// caller has had exclusive access since, and creates again.
     pub fn create(dir: &Path, clock: HostClock) -> Result<Self, OpenError> {
         Self::make(dir, clock, &|path: &Path| File::open(path), &File::sync_all)
     }
@@ -233,17 +231,19 @@ impl SqliteStore {
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(OpenError::setting(WAL));
         }
+        // The first read in the log's mode makes the log and its index, so the syncs below cover their names.
+        scalar::<i64>(&connection, "SELECT count(*) FROM main.sqlite_schema", WAL)?;
+        held.and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory"))?;
+        above
+            .and_then(|handle| sync(&handle))
+            .map_err(OpenError::io("sync the store directory's parent"))?;
         transaction(
             &connection,
             TransactionBehavior::Immediate,
             LAYOUT,
             |guard| layout::apply(guard, layout::STEPS, 0).map_err(OpenError::engine(LAYOUT)),
         )?;
-        held.and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory"))?;
-        above
-            .and_then(|handle| sync(&handle))
-            .map_err(OpenError::io("sync the store directory's parent"))?;
         let meta = Meta {
             layout: layout::number(layout::STEPS),
             level: layout::FORM_LEVEL,
