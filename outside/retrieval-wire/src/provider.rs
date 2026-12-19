@@ -1,0 +1,135 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::wire::{Binding, BindingId, Key, Request, Revision, Source, Tick, Version};
+
+mod answers;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Doc {
+    pub revision: Revision,
+    pub text: String,
+    pub origin: &'static str,
+    pub written: Tick,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Outage {
+    #[default]
+    None,
+    Silent,
+    Stated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stray {
+    #[default]
+    None,
+    Instead,
+    Ahead,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edit {
+    Put(Source, Key, &'static str),
+    Remove(Source, Key),
+    Hide(&'static str, Source, Key),
+    Deny(Source),
+    Down(Source),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Controls {
+    pub unreached: BTreeMap<Source, BTreeSet<Key>>,
+    pub frozen: BTreeMap<Source, BTreeMap<Key, Doc>>,
+    pub stale_reads: bool,
+    pub denied: BTreeSet<Source>,
+    pub down: BTreeSet<Source>,
+    pub outage: Outage,
+    pub lower_version: Option<Version>,
+    pub stray: Stray,
+    pub delay: Tick,
+    pub silent_change: bool,
+    pub hidden_reads_denied: bool,
+    pub overfull: bool,
+    pub spill: bool,
+    pub forgets: BTreeSet<Source>,
+    pub after_find: Vec<Edit>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Provider {
+    pub versions: BTreeSet<Version>,
+    pub workspaces: BTreeSet<&'static str>,
+    pub grants: BTreeMap<&'static str, BTreeSet<Source>>,
+    pub needs_session: bool,
+    pub docs: BTreeMap<(Source, Key), Doc>,
+    pub hidden: BTreeSet<(&'static str, Source, Key)>,
+    pub controls: Controls,
+    pub log: Vec<Request>,
+    bindings: BTreeMap<BindingId, Binding>,
+    writes: u64,
+}
+
+impl Provider {
+    pub fn put(&mut self, source: Source, key: Key, text: &str) -> Revision {
+        self.writes += 1;
+        let revision = Revision(self.writes);
+        let doc = Doc {
+            revision,
+            text: text.to_owned(),
+            origin: source.0,
+            written: self.writes,
+        };
+        self.docs.insert((source, key), doc);
+        revision
+    }
+
+    pub fn remove(&mut self, source: Source, key: Key) {
+        self.docs.remove(&(source, key));
+    }
+
+    pub fn hide(&mut self, principal: &'static str, source: Source, key: Key) {
+        self.hidden.insert((principal, source, key));
+    }
+
+    pub fn freeze(&mut self, source: Source) {
+        let view = self.truth(source);
+        self.controls.frozen.insert(source, view);
+    }
+
+    pub fn apply(&mut self, edit: Edit) {
+        match edit {
+            Edit::Put(source, key, text) => {
+                self.put(source, key, text);
+            }
+            Edit::Remove(source, key) => self.remove(source, key),
+            Edit::Hide(principal, source, key) => self.hide(principal, source, key),
+            Edit::Deny(source) => {
+                self.controls.denied.insert(source);
+            }
+            Edit::Down(source) => {
+                self.controls.down.insert(source);
+            }
+        }
+    }
+
+    pub fn finds(&self) -> usize {
+        let find = |request: &&Request| matches!(request, Request::Find(_));
+        self.log.iter().filter(find).count()
+    }
+
+    pub fn reads(&self) -> usize {
+        let read = |request: &&Request| matches!(request, Request::Read(_));
+        self.log.iter().filter(read).count()
+    }
+
+    pub fn bindings(&self) -> usize {
+        self.bindings.len()
+    }
+
+    fn truth(&self, source: Source) -> BTreeMap<Key, Doc> {
+        let of_source =
+            |((at, key), doc): (&(Source, Key), &Doc)| (*at == source).then(|| (*key, doc.clone()));
+        self.docs.iter().filter_map(of_source).collect()
+    }
+}
