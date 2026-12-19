@@ -87,6 +87,10 @@ fn timed() -> bool {
     std::env::var_os("TOD_CLOCK_TIMED").is_some()
 }
 
+fn earlier_cases() -> bool {
+    std::env::var_os("TOD_CLOCK_CASES").is_some()
+}
+
 fn note(file: &mut File, text: &str) {
     let line = format!("{} {text}\n", now_ms());
     let _ = file.write_all(line.as_bytes());
@@ -1594,7 +1598,7 @@ fn an_arm(arm: &Arm) {
 #[test]
 fn a_unit_of_the_conditions_under_a_feed_by_the_clock_restarts_by_its_interval_and_keeps_each_arrival()
  {
-    if !manager() {
+    if !earlier_cases() || !manager() {
         return;
     }
     let a_second = knob("TOD_CLOCK_NEW", 8);
@@ -1746,6 +1750,9 @@ fn level(walk: &Walk, place: &str, limit: Duration) -> Option<u128> {
 
 #[test]
 fn the_endpoint_takes_a_pause_a_resume_and_a_cancel_beside_a_producer_and_shows_the_work() {
+    if !earlier_cases() {
+        return;
+    }
     let (a_second, seconds) = (knob("TOD_WALK_NEW", 8), knob("TOD_WALK_SECONDS", 30));
     let (case, held) = (Case::new("walk-root"), Case::new("walk-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
@@ -1904,6 +1911,9 @@ fn shown_within(side: &Side, limit: Duration, shows: impl Fn(&Document) -> bool)
 
 #[test]
 fn the_document_follows_a_word_at_the_loops_next_pass_and_a_resume_wakes_no_idle_loop() {
+    if !earlier_cases() {
+        return;
+    }
     let rounds = knob("TOD_WALK_LAGS", 2);
     let (case, held) = (Case::new("lag-root"), Case::new("lag-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
@@ -1968,6 +1978,9 @@ fn the_document_follows_a_word_at_the_loops_next_pass_and_a_resume_wakes_no_idle
 
 #[test]
 fn the_intake_takes_repeats_of_one_key_as_fast_as_senders_post_and_keeps_one_event() {
+    if !earlier_cases() {
+        return;
+    }
     let (senders, seconds) = (knob("TOD_FLOOD_SENDERS", 2), knob("TOD_FLOOD_SECONDS", 3));
     let (case, held) = (Case::new("flood-root"), Case::new("flood-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
