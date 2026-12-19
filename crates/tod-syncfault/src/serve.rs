@@ -105,7 +105,7 @@ pub fn serve(args: &[&str]) -> ExitCode {
 /// `feed` uses each input ID as the delivery key for one arrival.
 pub fn feed(args: &[&str]) -> ExitCode {
     let [root, ids @ ..] = args else {
-        eprintln!("usage: tod-syncfault feed ROOT ID ...");
+        eprintln!("usage: [SYNCFAULT_FEED_BODY=BYTES] tod-syncfault feed ROOT ID ...");
         return ExitCode::from(2);
     };
     let layout = Layout::new(&PathBuf::from(root)).expect("the root's layout");
@@ -116,10 +116,12 @@ pub fn feed(args: &[&str]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let length = std::env::var("SYNCFAULT_FEED_BODY").ok();
+    let body = "b".repeat(length.and_then(|text| text.parse().ok()).unwrap_or(1));
     let mut failed = false;
     for id in ids {
         let envelope = format!(
-            r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"b"}}"#
+            r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"{id}","at":1,"body":"{body}"}}"#
         );
         let key = DeliveryKey::new(id).expect("a delivery key");
         let kind = EventKind::new("feed.mail").expect("an event kind");
