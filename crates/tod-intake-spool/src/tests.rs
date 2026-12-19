@@ -12464,6 +12464,11 @@ fn a_first_open_beside_a_peer_that_keeps_the_index_refuses_a_dropped_append() {
         || {},
         move |_| stop.take().map_or((), |stop| stop()),
     );
+    assert_eq!(
+        open.opened.as_ref().map(drop),
+        Err(&REFUSAL),
+        "beside the peer the comparison refuses the open"
+    );
     let peer = open.peer.take().expect("the peer stands");
     let leave = |_: &dyn Fn() -> Duration, _: &OpenError| false;
     let hold = |at: &Path| File::open(at);

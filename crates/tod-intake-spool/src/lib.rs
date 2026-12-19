@@ -137,6 +137,10 @@ struct LiveConnection {
     live: Option<File>,
 }
 
+/// The engine holds its locks on the log's index as record locks, and when the process closes any descriptor of
+/// that file, every record lock it holds there ends. So `INDEXES` keeps at most one descriptor on each spool
+/// file's index, keyed by the file's device and inode, and the drop of the entry's last `Share` closes it under
+/// the list's lock.
 static INDEXES: Mutex<Vec<Indexed>> = Mutex::new(Vec::new());
 
 struct Indexed {
@@ -438,12 +442,12 @@ impl IntakeSpool {
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Schema` for the corresponding
     /// validation errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
-    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
-    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// checkpoint returns `Failed` at "empty the spool's log" with code 5; another engine error of
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
+    /// When `compare` refuses a log, it returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
