@@ -202,6 +202,10 @@ fn set_up_from(
 }
 
 fn named(case: &Case, fns: HostFns) -> Option<String> {
+    named_at(case, fns, &no_stops())
+}
+
+fn named_at(case: &Case, fns: HostFns, stops: &Stops) -> Option<String> {
     let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
     let entropy = InMemoryEntropy::new(SEED);
     let ids = (
@@ -210,14 +214,7 @@ fn named(case: &Case, fns: HostFns) -> Option<String> {
     );
     let publish = BTreeSet::new();
     let layout = case.layout();
-    let named = setup::set_up_named(
-        &layout,
-        &store_clock(START),
-        &publish,
-        ids,
-        &no_stops(),
-        fns,
-    );
+    let named = setup::set_up_named(&layout, &store_clock(START), &publish, ids, stops, fns);
     named.err().map(|refusal| refusal.to_string())
 }
 
@@ -1227,6 +1224,15 @@ mod sv_05_setup_acts_by_what_it_finds {
                 assert_eq!(named(&case, fns()), Some(line), "a second name");
                 fs::remove_file(&second).expect("the second name is removed");
             }
+            if *part != data {
+                let away = case.dir().join("part-away");
+                fs::rename(part, &away).expect("the part moves away");
+                symlink(&away, part).expect("a link at the part");
+                let line = format!("{word}: {at}: a link");
+                assert_eq!(named(&case, fns()), Some(line), "a link at a part");
+                fs::remove_file(part).expect("the link is removed");
+                fs::rename(&away, part).expect("the part moves back");
+            }
         }
         let away = case.dir().join("data-away");
         fs::rename(&data, &away).expect("data moves away");
@@ -1247,8 +1253,80 @@ mod sv_05_setup_acts_by_what_it_finds {
             "the spool's main file at 0400"
         );
         fs::set_permissions(main, Permissions::from_mode(0o600)).expect("a mode");
+        let index = spool.join(format!("{}-shm", tod_intake_spool::FILE_NAME));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&index)
+            .expect("a directory at the index's name");
+        let line = format!(
+            "spool: {}: a directory, mode 0700, user {uid}",
+            index.display()
+        );
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "the spool's index as a directory"
+        );
+        fs::remove_dir(&index).expect("the directory is removed");
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
+    }
+
+    fn unsynced(_: &fs::File) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Interrupted.into())
+    }
+
+    #[test]
+    fn a_refusal_ahead_of_the_parts_is_named_with_its_directory() {
+        let case = Case::new("setup-ahead-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (tod, uid) = (case.tod(), user(&case));
+        let unsynced = HostFns {
+            sync: unsynced,
+            ..fns()
+        };
+        let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let line = format!("stores: {}: {interrupted}", tod.display());
+        assert_eq!(named(&case, unsynced), Some(line), "the sync of var/tod");
+        let var = tod.parent().expect("var");
+        fs::set_permissions(var, Permissions::from_mode(0o750)).expect("a mode");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let state = format!("a directory, mode 0750, user {uid}");
+        let line = format!("stores: {}: {state}: {denied}", var.display());
+        assert_eq!(named(&case, fns()), Some(line), "a group bit on var");
+        fs::set_permissions(var, Permissions::from_mode(0o700)).expect("a mode");
+        let data = case.data();
+        fs::set_permissions(&data, Permissions::from_mode(0o300)).expect("a mode");
+        let kind = std::io::ErrorKind::PermissionDenied;
+        let line = format!("stores: {}: {kind}", data.display());
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "a lease that does not open"
+        );
+        fs::set_permissions(&data, Permissions::from_mode(0o700)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn an_engine_file_beside_a_closed_store_is_named_with_its_path() {
+        for (planted, word) in [
+            ("records/store.db-wal", "stores"),
+            ("spool/spool.db-shm", "spool"),
+        ] {
+            let case = Case::new("setup-engine-named");
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Dropped(path) = stop {
+                    fs::write(path.join(planted), "x").expect("an engine file");
+                }
+            });
+            let file = case.staging().join(planted);
+            let found = "an engine file beside a closed store";
+            let line = format!("{word}: {}: {found}", file.display());
+            assert_eq!(named_at(&case, fns(), &stops), Some(line), "{planted}");
+            case.finish(&[], &[]);
+        }
     }
     const SPOOL_MAIN: Main = ("spool", tod_intake_spool::FILE_NAME, Reason::Spool);
 

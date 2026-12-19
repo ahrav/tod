@@ -408,7 +408,7 @@ fn open(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, DirBuilder, Permissions};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
     use super::{compartments, private, stated, unmade};
     use crate::stores::{self, Scratch};
@@ -464,13 +464,27 @@ mod tests {
             .expect("a directory");
         fs::set_permissions(&dir, Permissions::from_mode(0o750)).expect("a mode");
         fs::write(&file, "x").expect("a file");
+        let uid = stores::run_user().expect("the run's user");
+        let held = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let held = held.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let mut held = held.unwrap_or_default().split_whitespace();
+        if let Some(group) = held.find_map(|id| id.parse().ok().filter(|id| *id != uid)) {
+            std::os::unix::fs::chown(&file, None, Some(group)).expect("a group of the process");
+            let found = fs::symlink_metadata(&file).expect("the file");
+            assert_ne!(found.gid(), found.uid(), "the file's group is not its user");
+        }
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("a mode");
         fs::hard_link(&file, &second).expect("a second name");
         symlink(&file, &link).expect("a link");
-        let uid = stores::run_user().expect("the run's user");
         assert_eq!(
             described(&dir),
             format!("a directory, mode 0750, user {uid}")
+        );
+        fs::set_permissions(&dir, Permissions::from_mode(0o1750)).expect("a mode");
+        assert_eq!(
+            described(&dir),
+            format!("a directory, mode 1750, user {uid}"),
+            "the bits above the nine of the three classes"
         );
         assert_eq!(
             described(&file),

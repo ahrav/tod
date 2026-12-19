@@ -82,6 +82,13 @@ fn child() {
             (std::path::PathBuf::from("."), stops)
         }
         "empty" => (std::path::PathBuf::new(), support::no_stops()),
+        "gone" => {
+            let gone = dir.join("gone");
+            std::fs::create_dir(&gone).expect("a working directory");
+            std::env::set_current_dir(&gone).expect("the working directory moves");
+            std::fs::remove_dir(&gone).expect("the working directory is removed");
+            (std::path::PathBuf::from("."), support::no_stops())
+        }
         #[cfg(target_os = "linux")]
         "order" => {
             let (tod, random) = (
@@ -957,6 +964,15 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert!(ran.stdout.is_empty(), "{ran:?}");
         let line = format!("tod status: the stores did not open: {named}\n");
         assert_eq!(stderr(&ran), line);
+        let ninth = layout.tod().join("setup-cut-8");
+        std::fs::create_dir(&ninth).expect("a ninth leftover");
+        let nine = format!("{tod}: 9 entries beside data, at the bound of 8");
+        let again = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(again.status.code(), Some(1), "{again:?}");
+        assert_eq!(stderr(&again), format!("tod serve: stores: {nine}\n"));
+        let line = format!("tod status: the stores did not open: {nine}\n");
+        assert_eq!(stderr(&status()), line, "nine leftovers");
+        std::fs::remove_dir(&ninth).expect("the ninth leftover is removed");
         let fixed = |word: &str, path: &Path, task: &[&str]| {
             let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
             command.arg(word).arg(path).args(task);
@@ -2393,6 +2409,67 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             waits.load(Ordering::SeqCst),
             steps.load(Ordering::SeqCst),
         )
+    }
+
+    #[test]
+    fn the_first_faulted_handle_in_the_loop_s_order_is_named_with_its_part() {
+        let case = Case::new("serve-fault-order-named");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock,
+            layout,
+            mut opened,
+            producer,
+            ..
+        } = support::wired(&case, &clock);
+        let data = layout.data().to_path_buf();
+        let file = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let (connection, armed) = refusing(&file);
+        let store =
+            Arc::new(SqliteStore::from_connection(connection, clock.host()).expect("a handle"));
+        opened.records = store.clone();
+        let compartment =
+            tod_core::records::CompartmentId::of(support::registered(&*opened.records));
+        let hex = support::hex(&compartment.scope().to_bytes());
+        let blobs = data.join("blobs");
+        let (adopted, blob_armed) = refusing(&blobs.join(format!("{hex}.db")));
+        opened.blobs = Arc::new(tod_blob_fs::FsBlobStore::open(&blobs).expect("a second handle"));
+        opened
+            .blobs
+            .adopt(compartment, adopted)
+            .expect("the adopted connection");
+        let faults = Faults::of(&opened, &producer);
+        let named = || faults.named(&data).map(|refusal| refusal.to_string());
+        let at = |part: &str, found: &str| {
+            let part = data.join(part);
+            Some(format!("stores: {}: {found}", part.display()))
+        };
+        assert_eq!(named(), None, "no handle holds a fault");
+        killed(&layout, &producer);
+        repaired(&layout);
+        let source = support::source();
+        assert!(
+            opened.spool.last(&source).is_ok(),
+            "the loop's handle reads"
+        );
+        assert_eq!(named(), at("spool", "the producer's handle is dead"));
+        killed(&layout, &opened.spool);
+        repaired(&layout);
+        assert_eq!(named(), at("spool", "the spool's handle is dead"));
+        blob_armed.store(true, Ordering::SeqCst);
+        assert!(opened.blobs.put(compartment, b"x").is_err());
+        assert_eq!(
+            named(),
+            at("blobs", "commit the payload failed: other error, code 531")
+        );
+        quarantine(&store, &armed);
+        assert_eq!(
+            named(),
+            at("records", "commit failed: other error, code 531")
+        );
+        assert!(faults.any(), "the loop's read of the same handles");
+        drop((faults, producer, opened, lock));
+        case.finish();
     }
 
     #[test]
@@ -3876,6 +3953,24 @@ mod sv_27_the_start_line_follows_the_settled_start {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_start_line_at_exit_is_named_on_standard_error() {
+        let case = Case::new("serve-stalled-named");
+        let (mut child, reader, _, _stand_in) = stalled(&case);
+        child.close_input();
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let err = stderr(&ran);
+        let line = "tod serve: root: standard output: the start line was not written inside 100 ms";
+        assert_eq!(err.lines().last(), Some(line), "{err}");
+        assert!(err.ends_with('\n'), "{err}");
+        let lines = err.lines().filter(|line| line.starts_with("tod serve"));
+        assert_eq!(lines.count(), 1, "{err}");
+        drop(reader);
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
     fn shared(role: &str, words: &[&str], health: (String, serde_json::Value)) {
         let case = Case::new(&format!("serve-{}", role.replace(' ', "-")));
         let (reader, writer) = std::io::pipe().expect("a pipe");
@@ -4166,6 +4261,89 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         recursored(&case, &clock, |cursor| cursor.position = last);
         assert_eq!(start(&case), 0, "at the last position the start goes on");
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+
+    #[test]
+    fn each_refused_read_of_the_registration_is_named_on_standard_error() {
+        let clock = StoreClock::at(START);
+        let named = |case: &Case, word: &str, part: &str, found: &str| {
+            let ran = support::spawn("child", CHILD, case.root(), &LINE);
+            assert_eq!(ran.status.code(), Some(1), "{found}: {ran:?}");
+            let at = case.layout().data().join(part);
+            let line = format!("tod serve: {word}: {}: {found}\n", at.display());
+            assert_eq!(stderr(&ran), line);
+            let health = support::status(&case.layout());
+            assert_eq!(health, support::unhealthy(word), "{found}");
+        };
+        let built = |name: &str| {
+            let case = Case::new(name);
+            assert_eq!(start(&case), 0, "{name}: a first start");
+            case
+        };
+
+        let case = built("serve-registration-parent");
+        let absent = ScopeId::mint(Timestamp::from_millis(START), 99).expect("a scope id");
+        replanted(&case, &clock, |scope| scope.parent = Some(absent));
+        let found = "the cursor of intake or its scope does not read as a root scope";
+        named(&case, "stores", "records", found);
+        case.finish();
+
+        let case = built("serve-registration-grant");
+        replanted(&case, &clock, |scope| scope.authority = Authority::empty());
+        let found = "the registration names another compartment, grant or publish set";
+        named(&case, "stores", "records", found);
+        case.finish();
+
+        let case = built("serve-registration-second");
+        let records = support::open_records(&case.layout(), &clock);
+        let key = Key::SourceCursor(support::source());
+        let row = records.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(mut second) = row.into_record() else {
+            panic!("a cursor")
+        };
+        second.source = tod_core::records::SourceId::new("second").expect("a source's name");
+        records
+            .commit(Transaction::new().put(Record::SourceCursor(second), Expect::Absent))
+            .expect("a second cursor");
+        drop(records);
+        let found = "the store holds another count of source cursors than one";
+        named(&case, "stores", "records", found);
+        case.finish();
+
+        let case = built("serve-registration-above");
+        support::append(&case.layout(), &["a"]);
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        let spool = tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle");
+        let last = spool.last(&support::source()).expect("the last position");
+        let last = last.get();
+        drop(spool);
+        let above = Position::new(last + 1).expect("a position");
+        recursored(&case, &clock, |cursor| cursor.position = above);
+        let stored = last + 1;
+        let found = format!("the stored cursor {stored} stands past the last position {last}");
+        named(&case, "spool", "spool", &found);
+        case.finish();
+
+        let case = built("serve-registration-blob");
+        let file = compartment_file(&case, &clock);
+        let connection = rusqlite::Connection::open(&file).expect("the compartment opens");
+        let removed = connection.execute("DELETE FROM blob", []);
+        assert_eq!(removed.expect("the delete"), 1, "the blob of no bytes");
+        drop(connection);
+        let found = "the blob of no bytes does not read back: absent";
+        named(&case, "stores", "blobs", found);
+        case.finish();
+
+        let case = built("serve-registration-orphan");
+        drop(support::orphan(&case.layout()));
+        named(
+            &case,
+            "spool",
+            "spool",
+            "unavailable: the source's stored deliveries are damaged",
+        );
+        support::repaired(&case.layout());
         case.finish();
     }
 
@@ -5374,6 +5552,30 @@ mod sv_27_the_listeners_rows {
     }
 
     #[test]
+    fn a_refused_start_writes_unhealthy_ahead_of_its_line() {
+        let case = Case::new("serve-row-bind-order");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
+        let port = taken.local_addr().expect("the port").port().to_string();
+        let words = line_with("--port", &port);
+        let (mut reader, writer) = std::io::pipe().expect("a pipe");
+        let shared = writer.try_clone().expect("a second handle of the pipe");
+        let mut command = support::rerun("child", "ready", case.root(), &words);
+        command.stdout(writer).stderr(shared);
+        let stand_in = support::StandIn::serving(&support::keys());
+        support::give(&mut command, &stand_in, &support::references());
+        let ran = support::Child::start(command, "ready").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let mut both = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut both).expect("both streams' bytes");
+        let line = format!("tod serve: listener: 127.0.0.1:{port}: Bind(AddrInUse)\n");
+        let (_, behind) = both.split_once('@').expect("a first mark");
+        let written = "written starting\n@written unhealthy\n";
+        assert_eq!(behind, format!("{written}{line}"), "{both}");
+        drop(taken);
+        case.finish();
+    }
+
+    #[test]
     fn an_unwired_gate_s_taken_port_is_named_at_the_address_of_its_bind() {
         let case = Case::new("serve-row-bind-unwired");
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
@@ -5418,6 +5620,65 @@ mod sv_27_the_listeners_rows {
             support::unhealthy("listener")
         );
         case.finish();
+    }
+
+    #[test]
+    fn a_reference_that_is_absent_or_does_not_read_is_named_with_its_fault() {
+        let keys = support::keys();
+        let sealed = support::answer("SecureString", &keys.key_pem);
+        let chain = support::answer("String", &keys.chain_pem);
+        let clear = support::answer("String", &keys.key_pem);
+        let text = serde_json::Value::from("a text").to_string();
+        let (key, cert, anchor) = (support::KEY, support::CHAIN, support::ANCHOR);
+        let whole = support::references;
+        let no_key = tod::serve::References {
+            key: None,
+            ..whole()
+        };
+        let no_chain = tod::serve::References {
+            chain: None,
+            ..whole()
+        };
+        let rows = [
+            ("listener", "the key reference: absent", no_key, vec![]),
+            ("listener", "the chain reference: absent", no_chain, vec![]),
+            (
+                "listener",
+                "the key reference: clear",
+                whole(),
+                vec![(key, &clear)],
+            ),
+            (
+                "listener",
+                "the chain reference: answer",
+                whole(),
+                vec![(key, &sealed), (cert, &text)],
+            ),
+            (
+                "gate",
+                "the anchor reference: answer",
+                whole(),
+                vec![(key, &sealed), (cert, &chain), (anchor, &text)],
+            ),
+        ];
+        for (word, found, references, answers) in rows {
+            let case = Case::new("serve-row-reference-named");
+            let mut stand_in = support::StandIn::new();
+            for (reference, answer) in answers {
+                stand_in.answer(reference, answer);
+            }
+            let mut command = support::rerun(CHILD, CHILD, case.root(), &LINE);
+            support::give(&mut command, &stand_in, &references);
+            let ran = support::ran_with(command, CHILD, "");
+            assert_eq!(ran.status.code(), Some(1), "{found}: {ran:?}");
+            assert_eq!(stderr(&ran), format!("tod serve: {word}: {found}\n"));
+            assert_eq!(
+                support::status(&case.layout()),
+                support::unhealthy(word),
+                "{found}"
+            );
+            case.finish();
+        }
     }
 
     #[test]
@@ -5528,6 +5789,33 @@ mod sv_27_the_listeners_rows {
             "the control: the listener's socket is counted from the settled write on"
         );
         case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_listener_whose_threads_do_not_start_is_named_on_standard_error() {
+        let again = std::io::Error::from_raw_os_error(11).to_string();
+        let rows = [
+            ("serve-row-workers-named", 5, "Spawn(WouldBlock)"),
+            ("serve-row-announcer-named", 10, again.as_str()),
+        ];
+        for (name, stacks, found) in rows {
+            let case = Case::new(name);
+            let output = limited(&case, stacks, &support::references());
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            let err = stderr(&output);
+            let behind = err.strip_prefix("tod serve: listener: 127.0.0.1:");
+            let (port, rest) = behind
+                .and_then(|behind| behind.split_once(": "))
+                .expect(&err);
+            assert!(port.parse::<u16>().is_ok_and(|port| port != 0), "{err}");
+            assert_eq!(rest, format!("{found}\n"), "{name}");
+            assert_eq!(
+                support::status(&case.layout()),
+                support::unhealthy("listener")
+            );
+            case.finish();
+        }
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -7156,6 +7444,18 @@ mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
 mod the_state_directories_at_the_entry {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_root_that_does_not_resolve_is_named_on_standard_error() {
+        let case = Case::new("serve-root-gone");
+        let ran = support::spawn("child", "gone", case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let absent = std::io::Error::from_raw_os_error(2);
+        assert_eq!(stderr(&ran), format!("tod serve: root: .: {absent}\n"));
+        let left = support::listing(case.root());
+        assert_eq!(left, Vec::new(), "no var and no working directory");
+        case.finish();
+    }
 
     fn mode(path: &Path) -> u32 {
         let found = std::fs::symlink_metadata(path).expect("the directory reads");
