@@ -762,3 +762,91 @@ fn a_root_takes_its_planned_arrivals_and_answers_at_each_mark_as_a_young_root_do
         side.finish();
     }
 }
+
+const KEPT: &str = "TOD_LIFE_KEPT";
+
+const IDLE_S: (&str, u64) = ("TOD_LIFE_IDLE_S", 6);
+
+const STARTS: (&str, u64) = ("TOD_LIFE_STARTS", 2);
+
+fn cpu_ticks(pid: u32) -> (u64, u64) {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let fields = stat.rsplit_once(')').map_or("", |(_, fields)| fields);
+    let fields: Vec<&str> = fields.split_whitespace().collect();
+    let ticks = |at: usize| fields.get(at).and_then(|field| field.parse().ok());
+    (ticks(11).unwrap_or(0), ticks(12).unwrap_or(0))
+}
+
+fn wrote(pid: u32) -> u64 {
+    let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap_or_default();
+    proc_kb(&io, "write_bytes:")
+}
+
+fn idle(case: &Case, notes: &mut Notes) {
+    (notes.entry, notes.first_wait) = (None, None);
+    let mut live = start(case.root(), &notes.path, 0);
+    let waited = |notes: &Notes| notes.first_wait.is_some();
+    notes.until("the first wait", &mut live, waited);
+    started(0, "idle", &live, notes);
+    let pid = live.child.id();
+    let (began, mut ticks, mut bytes) = (Instant::now(), cpu_ticks(pid), wrote(pid));
+    for nth in 0..knob(IDLE_S).div_ceil(5) {
+        std::thread::sleep(Duration::from_secs(5));
+        let (now, written) = (cpu_ticks(pid), wrote(pid));
+        println!(
+            "idle: nth={nth} at_s={} user_ticks={} system_ticks={} wrote_bytes={} {} {}",
+            began.elapsed().as_secs(),
+            now.0 - ticks.0,
+            now.1 - ticks.1,
+            written.saturating_sub(bytes),
+            process(pid),
+            totals(&sizes(case.root())),
+        );
+        (ticks, bytes) = (now, written);
+    }
+    assert!(live.child.running(), "the idle service ended by itself");
+    notes.pull();
+    assert_eq!(notes.others, 0, "an idle service ends no run");
+    println!("stop: mark=0 place=idle nth=0 took_us={}", stop(live));
+}
+
+#[test]
+fn a_service_starts_stops_and_idles_on_a_fresh_root_or_on_a_copy_of_a_kept_root() {
+    let (case, side) = (Case::new("life-kept"), Case::new("life-kept-notes"));
+    if let Some(kept) = std::env::var_os(KEPT) {
+        let began = Instant::now();
+        let mut command = Command::new("cp");
+        command.arg("-a").arg(Path::new(&kept).join("."));
+        let copied = command.arg(case.root()).status().expect("cp runs");
+        assert!(copied.success(), "the copy of the kept root: {copied}");
+        println!("kept-copy: took_ms={}", began.elapsed().as_millis());
+    }
+    let data = case.root().join("var/tod/data");
+    let mut notes = Notes::of(side.root().join("kept.notes"));
+    let none: &[&str] = &[];
+    let absent: &[&str] = &[ABSENT];
+    for nth in 0..knob(STARTS) {
+        (notes.entry, notes.first_wait) = (None, None);
+        let mut live = start(case.root(), &notes.path, 0);
+        let waited = |notes: &Notes| notes.first_wait.is_some();
+        notes.until("the first wait", &mut live, waited);
+        started(0, "kept", &live, &notes);
+        std::thread::sleep(Duration::from_millis(200));
+        println!("stop: mark=0 place=kept nth={nth} took_us={}", stop(live));
+        said(0, "kept-behind-a-stop", "status", nth, &data, none, 0);
+        said(0, "kept", "status", nth, &data, none, 0);
+        said(0, "kept", "pause", nth, &data, none, 0);
+        said(0, "kept", "resume", nth, &data, none, 0);
+        said(0, "kept", "cancel", nth, &data, absent, 1);
+    }
+    listed(0, "kept", case.root());
+    idle(&case, &mut notes);
+    let said = said(0, "kept-behind-the-idle", "status", 0, &data, none, 0);
+    let source = said.out.lines().find(|line| line.starts_with("source="));
+    let source = source.unwrap_or("-");
+    let (state, pending) = (field(source, "state="), field(source, "pending="));
+    println!("kept-status: state={state} pending={pending}");
+    assert_eq!((state, pending), ("quiet", "0"), "the root behind the idle");
+    case.finish();
+    side.finish();
+}
