@@ -823,6 +823,65 @@ fn a_run_of_puts_writes_at_most_a_tenth_more_pages_into_the_log_behind_ten_times
     );
 }
 
+const ARRIVALS: usize = 30;
+const SHORT_RUN: usize = 12;
+
+fn arrival_frames(stored: usize, random: bool) -> u64 {
+    let dir = fresh(&format!("standing-arrivals-{stored}-{random}"));
+    let reading = Arc::new(AtomicU64::new(AT));
+    let ticking = || -> crate::HostClock {
+        let reading = Arc::clone(&reading);
+        Arc::new(move || at(reading.fetch_add(1, Ordering::Relaxed)))
+    };
+    let mut mint = Mint::new();
+    let [source, _] = sources();
+    let mut chunk = || {
+        (0..ARRIVALS).fold(Transaction::new(), |commit, _| {
+            let mut event = mint.event(&source, None, 0);
+            let count = mint.count;
+            let mut hash = 0xcbf2_9ce4_8422_2325;
+            fnv(&mut hash, &count.to_le_bytes());
+            let first = if random { hash } else { count };
+            let key = DeliveryKey::new(&format!("{first:016x}{count:016x}")).expect("a valid key");
+            event.delivery_id = DeliveryId::new(source.clone(), key);
+            commit.put(Record::Event(event), Expect::Absent)
+        })
+    };
+    let store = SqliteStore::create(&dir, ticking()).expect("create");
+    for _ in 0..stored / ARRIVALS {
+        store.commit(chunk()).expect("commit thirty stored events");
+    }
+    drop(store);
+    let store = SqliteStore::open(&dir, ticking()).expect("open the filled store");
+    assert_eq!(lengths(&dir).1, 0, "the log is empty behind an open");
+    for _ in 0..SHORT_RUN {
+        store.now().expect("read the store's time");
+        store.commit(chunk()).expect("commit thirty arrivals");
+    }
+    let frames = frames(&dir);
+    assert!(frames < 1_000, "the handle copied no frame out of the log");
+    drop(store);
+    remove(&dir);
+    frames
+}
+
+#[test]
+fn a_run_of_thirty_arrivals_writes_more_pages_behind_ten_times_the_events_under_random_delivery_keys()
+ {
+    let frames = |random| [990, 9_990].map(|stored| arrival_frames(stored, random));
+    let (rising, random) = (frames(false), frames(true));
+    assert_eq!(rising, [219, 201], "delivery keys that rise");
+    assert_eq!(random, [407, 646], "random delivery keys");
+    assert!(
+        rising[1] * 10 <= rising[0] * 11,
+        "under keys that rise a run writes at most a tenth more pages behind ten times the events"
+    );
+    assert!(
+        random[1] * 2 > random[0] * 3,
+        "under random keys a run writes more than half as many pages again"
+    );
+}
+
 #[test]
 #[ignore = "prints one row for each run of commits behind the count of rows in TOD_PUTS; run by name"]
 fn a_table_of_the_pages_one_put_writes() {
