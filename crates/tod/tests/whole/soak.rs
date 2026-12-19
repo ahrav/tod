@@ -355,7 +355,7 @@ fn spool_of(root: &Path, limit: Duration, opens: &mut Opens) -> IntakeSpool {
                 }
                 Err(error) => {
                     opens.refused += 1;
-                    if opens.refused <= 20 || opens.refused % 1_000 == 0 {
+                    if opens.refused <= 20 || opens.refused.is_multiple_of(1_000) {
                         eprintln!("soak-feed: open {} refused at {}: {error:?}", opens.refused, unix_ms());
                     }
                 }
@@ -494,7 +494,7 @@ pub fn feed(root: &Path) {
             keep(&count, appended);
             if open {
                 if drop_first {
-                    spool = None;
+                    drop(spool.take());
                 }
                 spool = Some(spool_of(root, limit, &mut opens));
                 held = spool_file(root);
@@ -527,7 +527,7 @@ pub fn feed(root: &Path) {
         if reopen.is_some_and(|every| calls % every == 0) || spool.is_none() {
             let (before, began, named) = (opens.refused, Instant::now(), spool_file(root));
             if drop_first {
-                spool = None;
+                drop(spool.take());
             }
             spool = Some(spool_of(root, limit, &mut opens));
             held = spool_file(root);
@@ -559,7 +559,7 @@ pub fn feed(root: &Path) {
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 if drop_first {
-                    spool = None;
+                    drop(spool.take());
                 }
                 spool = Some(spool_of(root, limit, &mut opens));
                 held = spool_file(root);
