@@ -669,6 +669,7 @@ pub fn report(root: &Path) -> Vec<String> {
     let mut grants: BTreeMap<u64, u64> = BTreeMap::new();
     let mut again = Vec::new();
     let mut stood: BTreeMap<String, (u64, u64, String, u64)> = BTreeMap::new();
+    let mut by_delivery: BTreeMap<String, u32> = BTreeMap::new();
     for kind in RecordKind::ALL {
         let rows = store.scan(kind).expect("the store scans");
         lines.push(format!("rows {kind:?}={}", rows.len()));
@@ -699,18 +700,23 @@ pub fn report(root: &Path) -> Vec<String> {
                 Record::Event(event) => {
                     events += 1;
                     handled += u64::from(event.status == EventStatus::Handled);
+                    *by_delivery.entry(format!("{:?}", event.delivery_id)).or_default() += 1;
                 }
                 _ => {}
             }
         }
     }
-    let missing = (1..=appended)
+    let absent: Vec<u64> = (1..=appended)
         .filter(|goal| {
             let key = goal_key(usize::try_from(*goal).expect("a goal's number"));
             let delivery = DeliveryId::new(source(), key);
             !matches!(store.event_by_delivery(&delivery), Ok(Some(_)))
         })
-        .count();
+        .collect();
+    let missing = absent.len();
+    let twice = by_delivery.values().filter(|count| **count > 1).count();
+    let (first, last) = (absent.first().copied(), absent.last().copied());
+    lines.push(format!("goals absent first={first:?} last={last:?} deliveries twice={twice}"));
     let spool = IntakeSpool::open(&data.join(SPOOL));
     let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
     let cursor = match store.get(&Key::SourceCursor(source())) {
