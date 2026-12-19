@@ -12,6 +12,12 @@ pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
 
+#[must_use]
+pub fn serves(dir: &Path) -> bool {
+    let entry = |name| fs::symlink_metadata(dir.join(name)).is_ok();
+    fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir()) && (entry(SPOOL) || entry(SINK))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     tod: PathBuf,

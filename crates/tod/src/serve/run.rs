@@ -132,6 +132,8 @@ impl Stepper {
             accepted,
             pending,
             oldest_pending_age_ms: age,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
             passes: self.passes,
@@ -196,13 +198,19 @@ impl Board {
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let mut figures = stepper.figures(&self.spool, (self.refused)());
-        if self
-            .shown
-            .append_failed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            figures.state = SourceState::Unreadable.as_str();
+        let (failed, _) = self.shown.failure();
+        let mut since = self.shown.failing_since();
+        match failed {
+            Some(kind) => {
+                figures.state = SourceState::Unreadable.as_str();
+                *since = since.or(figures.at_ms);
+                figures.append_failure_kind = Some(crate::render::kind(kind));
+                let age = figures.at_ms.zip(*since);
+                figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
+            }
+            None => *since = None,
         }
+        drop(since);
         self.shown.show(health.document(&figures));
     }
 }

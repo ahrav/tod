@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
 
 use super::Stops;
@@ -258,6 +258,8 @@ pub struct Figures {
     pub accepted: Option<u64>,
     pub pending: Option<u64>,
     pub oldest_pending_age_ms: Option<u64>,
+    pub append_failure_kind: Option<&'static str>,
+    pub append_failure_age_ms: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
     pub passes: u64,
@@ -289,6 +291,8 @@ struct Source<'a> {
     accepted: Option<u64>,
     pending: Option<u64>,
     oldest_pending_age_ms: Option<u64>,
+    append_failure_kind: Option<&'a str>,
+    append_failure_age_ms: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -337,6 +341,8 @@ impl HealthFile {
                 accepted: figures.accepted,
                 pending: figures.pending,
                 oldest_pending_age_ms: figures.oldest_pending_age_ms,
+                append_failure_kind: figures.append_failure_kind,
+                append_failure_age_ms: figures.append_failure_age_ms,
             }],
             gate: Gate {
                 refused_direct: figures.refused_direct,
@@ -350,7 +356,8 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    pub(super) append_failed: Arc<AtomicBool>,
+    pub(super) append_failed: Arc<std::sync::Mutex<Option<PortErrorKind>>>,
+    failing_since_ms: Arc<std::sync::Mutex<Option<u64>>>,
     appending: Arc<std::sync::Mutex<()>>,
 }
 
@@ -360,8 +367,22 @@ impl Shown {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
             append_failed: Arc::default(),
+            failing_since_ms: Arc::default(),
             appending: Arc::default(),
         }
+    }
+
+    #[must_use]
+    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
+        (*held(&self.append_failed), *held(&self.failing_since_ms))
+    }
+
+    pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
+        *held(&self.append_failed) = kind;
+    }
+
+    pub(super) fn failing_since(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
+        held(&self.failing_since_ms)
     }
 
     /// The intake's handler holds the guard of `appending` from its `append` through its store of
@@ -386,4 +407,10 @@ impl Shown {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

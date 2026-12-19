@@ -21,6 +21,7 @@ use super::run::Wake;
 
 pub struct Endpoints {
     pub producer: Arc<IntakeSpool>,
+    pub spool: Arc<IntakeSpool>,
     pub wake: Wake,
     pub stops: Stops,
     pub shown: Shown,
@@ -37,7 +38,7 @@ pub fn handler(endpoints: Endpoints) -> Handler {
             unavailable()
         }
         Action::Intake => intake::answer(&endpoints, admission, body),
-        Action::Operator => operator::answer(&endpoints.root, &endpoints.ports, admission, body),
+        Action::Operator => operator::answer(&endpoints, admission, body),
         Action::Health => health::answer(&endpoints.shown),
         Action::Reports => reports::answer(&endpoints.sink),
     })

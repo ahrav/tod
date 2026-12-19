@@ -319,10 +319,20 @@ fn open(
     lease: Lock,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    let (tod, data) = (layout.tod(), layout.data());
+    let tod = layout.tod();
     File::open(tod)
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
+    judge(layout.data(), layout.user(), store_clock, lease, fns)
+}
+
+pub fn judge(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
     let spool_main = spool.join(tod_intake_spool::FILE_NAME);
@@ -338,7 +348,6 @@ fn open(
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = layout.user();
     if let Some((path, _, reason)) = parts
         .iter()
         .find(|(path, dir, _)| !private(path, *dir, uid))

@@ -44,8 +44,27 @@ pub enum Error {
     Quarantined(tod_store_sqlite::Fault),
 }
 
+impl Error {
+    #[must_use]
+    pub fn newer(&self) -> Option<String> {
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+        match self {
+            Self::Records(NewerFormLevel { found, known }) => Some(format!(
+                "the record store's form level {found} is newer than this binary's form level {known}"
+            )),
+            Self::Records(NewerLayout { found, known }) => Some(format!(
+                "the record store's layout {found} is newer than this binary's layout {known}"
+            )),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(clause) = self.newer() {
+            return f.write_str(&clause);
+        }
         match self {
             Self::Records(_) => f.write_str("the record store's adapter refused the store"),
             Self::Blobs(_) => f.write_str("the blob store's adapter refused the store"),
@@ -62,6 +81,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            _ if self.newer().is_some() => None,
             Self::Records(error) => Some(error),
             Self::Blobs(error) => Some(error),
             _ => None,
