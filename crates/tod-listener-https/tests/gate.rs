@@ -311,6 +311,66 @@ mod gt_3_action_by_exact_pair {
         let calls = served.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(calls, 4, "the handler ran for the four pairs alone");
     }
+
+    #[test]
+    fn each_near_miss_reads_the_refusal_from_the_bound_workers_of_a_wired_listener() {
+        let served = super::wired::workers();
+        let line = |method: &str, target: &str| {
+            let lines =
+                "Host: localhost\r\nx-tod-principal: arn:case:role/front\r\nContent-Length: 0";
+            format!("{method} {target} HTTP/1.1\r\n{lines}\r\n\r\n").into_bytes()
+        };
+        let admitted = tod_listener_https::Answer {
+            code: tod_listener_https::Code::Ok,
+            body: b"{}".to_vec(),
+        };
+        let pairs = [
+            ("POST", "/v1/intake"),
+            ("GET", "/v1/health"),
+            ("GET", "/v1/reports"),
+            ("POST", "/v1/operator"),
+        ];
+        for (method, target) in pairs {
+            let answer = super::wired::answer(&served, &line(method, target));
+            assert_eq!(answer, admitted.bytes(), "the control: {method} {target}");
+        }
+        let mut unparsed = Vec::new();
+        for (method, target) in MISSES {
+            let request = line(method, target);
+            let answer = super::wired::answer(&served, &request);
+            match read_head(&mut &request[..]) {
+                Ok(_) => assert_eq!(answer, REFUSAL, "{method:?} {target:?}"),
+                Err(error) => {
+                    let closed = (error, answer.as_slice());
+                    let shown = format!("{method:?} {target:?}");
+                    assert_eq!(
+                        closed,
+                        (HeadError::Malformed, &b""[..]),
+                        "{shown}: no HTTP byte"
+                    );
+                    unparsed.push((method, target));
+                }
+            }
+        }
+        let spaced = [
+            ("GET", "/v1/health "),
+            ("GET", ""),
+            ("", "/v1/health"),
+            ("GET", " /v1/health"),
+            ("GET ", "/v1/health"),
+            (" GET", "/v1/health"),
+            ("GET", "/v1/health\t"),
+        ];
+        assert_eq!(
+            unparsed, spaced,
+            "the near misses whose request line no head holds"
+        );
+        let refused = u64::try_from(MISSES.len() - unparsed.len()).expect("a count");
+        let read = served.refusals.read();
+        assert_eq!((read.direct, read.verified), (0, refused));
+        let calls = served.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(calls, 4, "the handler ran for the four pairs alone");
+    }
 }
 
 mod ls_3_head_bounds_and_framing {
@@ -645,7 +705,7 @@ mod ls_3_head_bounds_and_framing {
 
 mod wired {
     use std::io::{self, Read, Write};
-    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
@@ -654,7 +714,7 @@ mod wired {
     use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
     use rustls::version::TLS13;
     use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
-    use tod_listener_https::{Answer, Code, Gate, Handler, Listener, Outcome, Refusals};
+    use tod_listener_https::{Answer, Code, Gate, Handler, Listener, Outcome, Refusals, Serving};
 
     /// `GUARD` bounds each wait of `exchange`: the connect, the accept, each read and write of the probe, and the
     /// receipt of the listener's outcome.
@@ -790,5 +850,65 @@ mod wired {
             outcome.expect("the listener returned inside the guard"),
             answer,
         )
+    }
+
+    pub(super) struct Workers {
+        _serving: Serving,
+        address: SocketAddr,
+        config: Arc<ClientConfig>,
+        pub(super) refusals: Refusals,
+        pub(super) calls: Arc<AtomicUsize>,
+    }
+
+    pub(super) fn workers() -> Workers {
+        let Served {
+            listener,
+            socket,
+            handler,
+            config,
+            refusals,
+            calls,
+        } = served();
+        drop(socket);
+        let listener = Arc::into_inner(listener).expect("the listener's one holder");
+        let handler = Arc::into_inner(handler).expect("the handler's one holder");
+        let bound = listener
+            .bind(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            .expect("a bind on loopback");
+        let address = bound.address();
+        let serving = bound.serve(handler).expect("the workers start");
+        Workers {
+            _serving: serving,
+            address,
+            config,
+            refusals,
+            calls,
+        }
+    }
+
+    pub(super) fn answer(served: &Workers, request: &[u8]) -> Vec<u8> {
+        let name = ServerName::try_from("localhost").expect("a name");
+        let tls = ClientConnection::new(Arc::clone(&served.config), name).expect("a client");
+        let socket = TcpStream::connect_timeout(&served.address, GUARD).expect("a connection");
+        let guard = Some(GUARD);
+        socket
+            .set_read_timeout(guard)
+            .expect("the probe's hang guard");
+        socket
+            .set_write_timeout(guard)
+            .expect("the probe's hang guard");
+        let mut stream = StreamOwned::new(tls, socket);
+        stream.write_all(request).expect("write request");
+        stream.flush().expect("flush request");
+        let mut answer = Vec::new();
+        let read = stream
+            .read_to_end(&mut answer)
+            .map_err(|error| error.kind());
+        let late = matches!(
+            read,
+            Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        );
+        assert!(!late, "the probe ran past its hang guard");
+        answer
     }
 }

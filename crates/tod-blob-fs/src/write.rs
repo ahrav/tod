@@ -34,6 +34,7 @@ const SMALLEST_FRAME: u64 = 536;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const PIECE: usize = 1 << 20;
 
 impl FsBlobStore {
     pub(crate) fn put_bytes(
@@ -105,18 +106,28 @@ impl FsBlobStore {
                     Fault::io("sync the compartment's log", &error)
                         .quarantine(PortErrorKind::Unavailable)
                 };
-                let log = File::open(sidecar(&self.path(compartment), "-wal")).map_err(failed)?;
+                let path = sidecar(&self.path(compartment), "-wal");
+                let log = File::options().read(true).write(true).open(path);
+                let log = log.map_err(failed)?;
                 let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
                 let step = if held {
-                    empty(&mut entry.connection)
+                    rewrite(&entry.connection, &log, failed)
+                        .and_then(|()| empty(&mut entry.connection))
                 } else {
                     Ok(())
                 };
+                #[cfg(test)]
+                let log = crate::tests::final_sync_file(log);
                 let step = step.and_then(|()| log.sync_all().map_err(failed));
                 if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
                     drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
                 }
                 step?;
+                if let Some(close) = entry.close {
+                    let connection = &entry.connection;
+                    let restored = connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
+                    restored.map_err(|error| write_failure(EMPTY, &error, false))?;
+                }
             }
             entry.synced = true;
         }
@@ -234,9 +245,7 @@ fn quarantined(fault: Fault) -> PortError {
 
 fn copy(connection: &mut Connection, threshold: u64) -> rusqlite::Result<()> {
     let copied = match answer(connection, NOOP) {
-        Ok((0, frames, mark))
-            if u64::try_from(frames).is_ok_and(|count| count >= threshold) && frames > mark =>
-        {
+        Ok((0, frames, mark)) if due(frames, mark, threshold) => {
             pass(connection, FULL, false).map(drop)
         }
         reading => reading.map(drop),
@@ -311,6 +320,19 @@ fn answer(connection: &Connection, statement: &str) -> rusqlite::Result<(i64, i6
     })
 }
 
+/// At `status == 0`, `counted` treats `frames == -1` as a missing count; masking that sentinel would yield
+/// `u32::MAX`.
+pub(crate) fn counted((status, frames, _): (i64, i64, i64)) -> Option<u64> {
+    (status == 0 && frames != -1).then_some(frames.cast_unsigned() & u64::from(u32::MAX))
+}
+
+/// A `-1` in `frames` or `mark` denotes a missing count and suppresses the pass; masking it would yield
+/// `u32::MAX`.
+pub(crate) fn due(frames: i64, mark: i64, threshold: u64) -> bool {
+    let counts = counted((0, frames, 0)).zip(counted((0, mark, 0)));
+    counts.is_some_and(|(log, copied)| log >= threshold && log > copied)
+}
+
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
     let millis: u32 = connection.query_one("PRAGMA busy_timeout", [], |row| row.get(0))?;
     Ok(Duration::from_millis(millis.into()))
@@ -327,6 +349,51 @@ const fn busy(step: &'static str) -> Fault {
         class: ErrorClass::Busy,
         code: ffi::SQLITE_BUSY,
     }
+}
+
+/// A write of the same bytes marks the log's pages dirty, so the sync writes the pages that an earlier failed
+/// sync left clean. The write lock keeps a writer or a peer's checkpoint from starting the log again under the
+/// write. `end` covers the log's 32-byte header and `frames` frames of a 24-byte header and one page each.
+/// A peer's truncating checkpoint can shorten the log after `rewrite` reads `frames` and before it acquires
+/// the write lock, so the write clamps `end` to `found.len()`, the log's length under the lock.
+fn rewrite(
+    connection: &Connection,
+    log: &File,
+    failed: impl Fn(std::io::Error) -> Failure,
+) -> Result<(), Failure> {
+    let engine = |error: rusqlite::Error| {
+        if busy_class(&error) {
+            drop(connection.release_memory());
+        }
+        write_failure(EMPTY, &error, true)
+    };
+    let Some(frames) = counted(answer(connection, NOOP).map_err(engine)?) else {
+        return Err(busy(EMPTY).usable());
+    };
+    let page: u32 = connection
+        .query_one("PRAGMA main.page_size", [], |row| row.get(0))
+        .map_err(engine)?;
+    let frame = u64::from(page) + 24;
+    let end = frames.saturating_mul(frame).saturating_add(32);
+    connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .map_err(engine)?;
+    if connection.is_autocommit() {
+        return Err(Fault::other(EMPTY).quarantine(PortErrorKind::Unavailable));
+    }
+    let mut buffer = vec![0; PIECE];
+    let written = log.metadata().and_then(|found| {
+        let end = end.min(found.len());
+        (0..end).step_by(PIECE).try_for_each(|at| {
+            let left = usize::try_from(end - at).map_or(PIECE, |left| left.min(PIECE));
+            let piece = &mut buffer[..left];
+            log.read_exact_at(piece, at)?;
+            log.write_all_at(piece, at)
+        })
+    });
+    let written = written.and_then(|()| log.sync_all()).map_err(failed);
+    let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
+    written.and(rolled)
 }
 
 /// `(0, 0, 0)` confirms that the checkpoint truncated the WAL.

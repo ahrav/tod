@@ -1,3 +1,4 @@
+mod admission;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
@@ -1205,7 +1206,7 @@ fn a_quiescent_check_reads_the_wal_and_preserves_its_index() {
         before.1.as_ref().is_some_and(|log| !log.is_empty()),
         "the fixture's log holds frames"
     );
-    let refused = super::check_quiescent(&path);
+    let refused = super::check_quiescent(&path, super::run_user().expect("read the user"));
     assert_eq!(
         refused.expect_err("refused"),
         OpenError::ApplicationId { found: 7 },
@@ -1332,19 +1333,27 @@ fn a_handles_close_folds_its_log_into_the_file() {
     case.remove();
 }
 
-/// A file's base table and source table without the layout's CHECK constraints, as another program could
-/// leave them: the constraints keep a base and a position above 0, so the crate's own checks of the two are
-/// reached through such a file alone.
+/// Tests can use the returned connection to write rows that violate CHECK constraints.
 fn unchecked(dir: &Path) -> Connection {
     let edit = other(dir, Duration::from_secs(5));
-    edit.execute_batch(
-        "DROP TABLE base; DROP TABLE source;
-         CREATE TABLE base (id INTEGER PRIMARY KEY, position INTEGER NOT NULL) STRICT;
-         CREATE TABLE source (name BLOB NOT NULL PRIMARY KEY, last INTEGER NOT NULL, acked INTEGER NOT NULL)
-           STRICT, WITHOUT ROWID;",
-    )
-    .expect("replace the two tables");
+    edit.execute_batch("PRAGMA ignore_check_constraints = ON")
+        .expect("switch the check constraints off");
     edit
+}
+
+fn layout_text(dir: &Path) {
+    let edit = other(dir, Duration::from_secs(5));
+    edit.execute_batch("PRAGMA writable_schema = ON")
+        .expect("let the connection write the schema table");
+    for (kind, name, _, sql) in SCHEMA {
+        let written = edit
+            .execute(
+                "UPDATE sqlite_schema SET sql = ?3 WHERE type = ?1 AND name = ?2",
+                params![kind, name, sql],
+            )
+            .expect("write the layout's text");
+        assert_eq!(written, 1, "{name}: one entry takes the layout's text");
+    }
 }
 
 #[test]
@@ -1352,9 +1361,6 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
     let mut case = case("base-below");
     let (dir, created) = spool(&mut case);
     drop(created);
-    unchecked(&dir)
-        .execute("INSERT INTO base (id, position) VALUES (1, 0)", [])
-        .expect("store a base");
     for base in [
         0_i64,
         -(1 << 20),
@@ -1363,7 +1369,7 @@ fn open_refuses_a_base_below_the_first_one_create_writes() {
         1 << 19,
         1 << 20,
     ] {
-        other(&dir, Duration::from_secs(5))
+        unchecked(&dir)
             .execute("UPDATE base SET position = ?1", [base])
             .expect("store the base");
         let opened = IntakeSpool::open(&dir);
@@ -1389,8 +1395,6 @@ fn invalid_source_positions_are_damage_in_every_call() {
     drop(created);
     let edit = unchecked(&dir);
     let base = i64::try_from(BASE).expect("fits");
-    edit.execute("INSERT INTO base (id, position) VALUES (1, ?1)", [base])
-        .expect("store the base");
     let rows = [
         ("zero", 0, 0),
         ("negative", -5, -5),
@@ -2182,8 +2186,10 @@ fn validation_only_authorizes_header_and_base_reads() {
         if let Some(sql) = sql {
             connection.execute_batch(sql).unwrap();
         }
-        let base_seen = Arc::new(AtomicBool::new(false));
-        let read_base = Arc::clone(&base_seen);
+        let base_reads = Arc::new(AtomicU64::new(0));
+        let read_base = Arc::clone(&base_reads);
+        let schema_seen = Arc::new(AtomicBool::new(false));
+        let read_schema = Arc::clone(&schema_seen);
         connection
             .authorizer(Some(move |ctx: AuthContext<'_>| match ctx.action {
                 AuthAction::Pragma {
@@ -2196,7 +2202,14 @@ fn validation_only_authorizes_header_and_base_reads() {
                     table_name: "base",
                     column_name: "id" | "position",
                 } => {
-                    read_base.store(true, Ordering::Relaxed);
+                    read_base.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Read {
+                    table_name: "sqlite_master",
+                    column_name: "type" | "name" | "tbl_name" | "sql",
+                } => {
+                    read_schema.store(true, Ordering::Relaxed);
                     Authorization::Allow
                 }
                 _ => Authorization::Deny,
@@ -2211,7 +2224,12 @@ fn validation_only_authorizes_header_and_base_reads() {
             Ok(BASE as i64)
         };
         assert_eq!(super::check(&connection), expected);
-        assert!(base_seen.load(Ordering::Relaxed));
+        assert_eq!(
+            base_reads.load(Ordering::Relaxed),
+            2,
+            "one statement names base, once by its id and once by its position"
+        );
+        assert!(schema_seen.load(Ordering::Relaxed));
     }
     case.remove();
 }
@@ -2358,25 +2376,30 @@ fn connect_follows_no_link_to_a_spool_file() {
 
 /// Each of the six calls, on a fresh handle, answers the source `name` as damage and closes its handle.
 fn damage_in_every_call(dir: &Path, name: &SourceId) {
-    type Call = fn(&IntakeSpool, &SourceId) -> bool;
-    let calls: [(&str, Call); 6] = [
-        ("last", |handle, name| unavailable(handle.last(name))),
-        ("acked", |handle, name| unavailable(handle.acked(name))),
-        ("a read from the start", |handle, name| {
-            unavailable(handle.read(name, Position::START, 4))
-        }),
-        ("a read after B", |handle, name| {
-            unavailable(handle.read(name, at(BASE), 4))
-        }),
-        ("an ack", |handle, name| {
-            unavailable(handle.ack(name, at(BASE + 1)))
-        }),
-        ("an append", |handle, name| {
-            unavailable(handle.append(name, &arrival("new")))
-        }),
-    ];
-    for (what, call) in calls {
-        let handle = IntakeSpool::open(dir).expect("open");
+    check_damage_calls(name, || IntakeSpool::open(dir).expect("open"));
+}
+
+type DamageCall = fn(&IntakeSpool, &SourceId) -> bool;
+const DAMAGE_CALLS: [(&str, DamageCall); 6] = [
+    ("last", |handle, name| unavailable(handle.last(name))),
+    ("acked", |handle, name| unavailable(handle.acked(name))),
+    ("a read from the start", |handle, name| {
+        unavailable(handle.read(name, Position::START, 4))
+    }),
+    ("a read after B", |handle, name| {
+        unavailable(handle.read(name, at(BASE), 4))
+    }),
+    ("an ack", |handle, name| {
+        unavailable(handle.ack(name, at(BASE + 1)))
+    }),
+    ("an append", |handle, name| {
+        unavailable(handle.append(name, &arrival("new")))
+    }),
+];
+
+fn check_damage_calls(name: &SourceId, mut next: impl FnMut() -> IntakeSpool) {
+    for (what, call) in DAMAGE_CALLS {
+        let handle = next();
         assert!(call(&handle, name), "{what} answers damage");
         assert!(handle.lock().is_none(), "{what} closes the handle");
     }
@@ -2483,6 +2506,7 @@ fn append_refuses_a_source_row_whose_counter_is_no_integer() {
         .expect("read the type");
     assert_eq!(kind, "real", "the fixture stores a REAL");
     drop(edit);
+    layout_text(&dir);
     let count = || -> (i64, f64) {
         let read = other(&dir, Duration::from_secs(5));
         (
@@ -2494,9 +2518,16 @@ fn append_refuses_a_source_row_whose_counter_is_no_integer() {
     };
     let before = count();
     let handle = IntakeSpool::open(&dir).expect("open");
+    let answer = handle.append(&name, &arrival("b"));
+    let detail = answer.as_ref().err().map(|error| error.detail().to_owned());
     assert!(
-        unavailable(handle.append(&name, &arrival("b"))),
+        unavailable(answer),
         "an append over a counter that is no integer fails"
+    );
+    assert_eq!(
+        detail.as_deref(),
+        Some("read the source's positions failed with code 0"),
+        "the read of the source's positions refuses the counter"
     );
     assert!(handle.lock().is_none(), "the append closes the handle");
     drop(handle);
@@ -3387,8 +3418,6 @@ fn open_refuses_a_file_replaced_between_its_check_and_its_kept_connection() {
     case.remove();
 }
 
-/// A delivery table without the layout's unique index, as another program could leave it, holds two rows at one
-/// position; `read` answers a repeat inside its window as damage, also at the window's last position.
 #[test]
 fn a_repeated_position_inside_a_reads_window_is_damage() {
     let mut case = case("repeated-position");
@@ -3400,16 +3429,19 @@ fn a_repeated_position_inside_a_reads_window_is_damage() {
     drop(created);
     let repeat = |at: u64| {
         let at = i64::try_from(at).expect("fits");
-        other(&dir, Duration::from_secs(5))
-            .execute(
-                "INSERT INTO delivery SELECT * FROM delivery WHERE position = ?1",
-                [at],
-            )
-            .expect("repeat the delivery");
+        let edit = other(&dir, Duration::from_secs(5));
+        edit.execute_batch("DROP INDEX delivery_position")
+            .expect("drop the unique index");
+        edit.execute(
+            "INSERT INTO delivery SELECT * FROM delivery WHERE position = ?1",
+            [at],
+        )
+        .expect("repeat the delivery");
+        edit.execute_batch("CREATE INDEX delivery_position ON delivery (source, position)")
+            .expect("make a plain index over the repeat");
+        drop(edit);
+        layout_text(&dir);
     };
-    other(&dir, Duration::from_secs(5))
-        .execute_batch("DROP INDEX delivery_position")
-        .expect("drop the unique index");
     repeat(BASE + 2);
     let before = stored_rows(&dir);
     let first = i64::try_from(BASE + 1).expect("fits");
@@ -3448,8 +3480,8 @@ fn a_repeated_position_inside_a_reads_window_is_damage() {
     case.remove();
 }
 
-/// A delivery table whose position admits NULL, as another program could leave it, holds a delivery of the
-/// source with no position; every call answers it as damage.
+/// The fixture rebuilds `delivery` with a nullable `position` so it can copy an existing delivery with `position`
+/// set to NULL.
 #[test]
 fn a_delivery_without_a_position_is_damage_in_every_call() {
     let mut case = case("null-position");
@@ -3457,6 +3489,8 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
+    let live =
+        DAMAGE_CALLS.map(|_| IntakeSpool::open(&dir).expect("open before the schema changes"));
     other(&dir, Duration::from_secs(5))
         .execute_batch(
         "ALTER TABLE delivery RENAME TO kept;
@@ -3478,6 +3512,15 @@ fn a_delivery_without_a_position_is_damage_in_every_call() {
     };
     let before = rows();
     assert_eq!((before.1, before.2), (2, 1), "one delivery has no position");
+    let mut live = live.into_iter();
+    check_damage_calls(&name, || live.next().expect("one live handle per call"));
+    assert_eq!(rows(), before, "no live call wrote or pruned a row");
+    layout_text(&dir);
+    assert_eq!(
+        rows(),
+        before,
+        "restoring the schema text leaves the NULL on disk"
+    );
     damage_in_every_call(&dir, &name);
     assert_eq!(rows(), before, "no call wrote or pruned a row");
     case.remove();
@@ -4978,10 +5021,12 @@ fn the_capped_charge_holds_on_a_plain_file_with_one_row_a_position() {
         if row == "a repeated row" {
             let raw = other(&dir, Duration::from_secs(5));
             raw.execute_batch(
-                "DROP INDEX delivery_position; INSERT INTO delivery SELECT * FROM delivery;",
+                "DROP INDEX delivery_position; INSERT INTO delivery SELECT * FROM delivery;
+                 CREATE INDEX delivery_position ON delivery (source, position);",
             )
             .expect("repeat the delivery's row");
             drop(raw);
+            layout_text(&dir);
         }
         let sparse = grow(&dir.join(FILE_NAME), pages);
         let mut handle = IntakeSpool::open(&dir).expect("the file opens");
@@ -6253,7 +6298,10 @@ fn sound_passes_an_index_of_another_kind_with_two_names() {
         "a FIFO with two names"
     );
     let length = std::fs::metadata(&file).expect("read the spool file").len();
-    assert_eq!(super::sound(&file), Ok((length, 0)));
+    assert_eq!(
+        super::sound(&file, super::run_user().expect("read the user")),
+        Ok((length, 0))
+    );
     std::fs::remove_file(&index).expect("remove the FIFO's second name");
     let target = case.file(case.path().join("target"));
     File::create_new(&target).expect("make the link's target");
@@ -6265,7 +6313,10 @@ fn sound_passes_an_index_of_another_kind_with_two_names() {
         (true, 2),
         "a link to a regular file with two names"
     );
-    assert_eq!(super::sound(&file), Ok((length, 0)));
+    assert_eq!(
+        super::sound(&file, super::run_user().expect("read the user")),
+        Ok((length, 0))
+    );
     case.remove();
 }
 
@@ -6348,7 +6399,7 @@ fn open_refuses_a_second_link_made_behind_its_first_check() {
 }
 
 #[test]
-fn open_admits_a_spool_file_with_a_second_link() {
+fn open_refuses_a_spool_file_with_a_second_link() {
     use std::os::unix::fs::MetadataExt;
     let mut case = case("second-link-main");
     let (dir, created) = spool(&mut case);
@@ -6359,7 +6410,13 @@ fn open_admits_a_spool_file_with_a_second_link() {
         .expect("read the spool file")
         .nlink();
     assert_eq!(links, 2, "the fixture's count of links");
-    drop(IntakeSpool::open(&dir).expect("open"));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: super::ONE_NAME,
+            code: 0
+        })
+    );
     case.remove();
 }
 
@@ -8187,6 +8244,28 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
     std::fs::hard_link(&path, &lock)
         .expect("put a second name of spool.db at the lock file's name");
     let before = (entries(), std::fs::read(&path).expect("read the main file"));
+    assert_eq!(
+        IntakeSpool::open(&dir).map(drop),
+        Err(OpenError::Failed {
+            step: super::ONE_NAME,
+            code: 0
+        }),
+        "a second name of spool.db at the lock file's name is refused at the one-name step"
+    );
+    assert_eq!(
+        (
+            record_locks(&path),
+            (entries(), std::fs::read(&path).expect("read the main file"))
+        ),
+        (Vec::new(), before),
+        "the refusal leaves no lock of the process on the main file, and the entries and the bytes as found"
+    );
+    std::fs::remove_file(&lock).expect("remove the second name of spool.db");
+    std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
+    std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o600)).expect("set 0600");
+    let spare = case.file(case.path().join("spare-lock"));
+    std::fs::hard_link(&lock, &spare).expect("give the lock file a second name");
+    let before = (entries(), std::fs::read(&path).expect("read the main file"));
     let first = IntakeSpool::open(&dir).expect("open beside the linked lock file");
     assert_eq!(
         record_locks(&path),
@@ -8237,11 +8316,6 @@ fn a_lock_file_with_a_second_hard_link_admits_one_handle_and_the_engine_keeps_it
         before.0,
         "the directory's entries stand as they were"
     );
-    std::fs::remove_file(&lock).expect("remove the second name of spool.db");
-    std::fs::write(&lock, []).expect("put a regular spool.lock at the name");
-    std::fs::set_permissions(&lock, PermissionsExt::from_mode(0o600)).expect("set 0600");
-    let spare = case.file(case.path().join("spare-lock"));
-    std::fs::hard_link(&lock, &spare).expect("give the lock file a second name");
     let before = entries();
     let third = IntakeSpool::open(&dir).expect("open beside a lock file with a spare name");
     assert!(
@@ -10580,8 +10654,15 @@ fn an_owed_step_without_the_directory_handle_refuses_the_open() {
     for owed in [super::Owed::Made, super::Owed::Bytes, super::Owed::Stood] {
         let main = dir.join(FILE_NAME);
         let connection = other(&dir, Duration::ZERO);
-        let refused =
-            IntakeSpool::admit(connection, &main, None, None, &File::sync_all, true, owed);
+        let refused = IntakeSpool::admit(
+            connection,
+            &main,
+            &mut None,
+            None,
+            &File::sync_all,
+            true,
+            owed,
+        );
         let live = OpenError::Failed {
             step: super::LIVE,
             code: 0,
@@ -10974,11 +11055,11 @@ fn the_size_check_runs_in_no_view_of_the_spool_file() {
     let mut case = case("size-check-direct");
     let (dir, created) = spool(&mut case);
     drop(created);
+    let handle = IntakeSpool::open(&dir).expect("open");
     let edit = other(&dir, Duration::ZERO);
     edit.execute_batch("CREATE VIEW sized AS SELECT spool_check_size(1, 1, 0, 0, 0, 0, 0) AS fits")
         .expect("store a view that calls the size check");
     drop(edit);
-    let handle = IntakeSpool::open(&dir).expect("open");
     {
         let kept = handle.lock();
         let connection = kept.as_ref().expect("a live connection");

@@ -615,7 +615,14 @@ mod tests {
 
     #[test]
     fn the_failure_text_shows_the_last_sixteen_decisions_in_order() {
-        for length in [0, 3, 16, 17, 20] {
+        let digests = [
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            "2a9146f2d5c8416dab05d023d643aa9d672d8d73d0283336014ceadbf1b161c5",
+            "9b578f071019f7d5ba8660be98171a27dc16e24cf7c30a8b3933f95b1c42d83e",
+            "eada128ef31be7c6fb697c969044dd14aae32c8fb04cfbf7beb748c06cfd77f6",
+            "a4eb6ee513bd19e25a950dc919917bbf76a95f06403141f9a2e739a14f4a6a20",
+        ];
+        for (nth, length) in [0, 3, 16, 17, 20].into_iter().enumerate() {
             let mut report = failed("sim::i6::a", 9);
             report.trace = trace((0..length).map(|index| 1000 - index));
             let text = report.failure_text().expect("a failed report");
@@ -647,6 +654,8 @@ mod tests {
                 .collect();
             let digest = format!("digest: {}", hex(&ContentHash::of(&bytes)));
             assert!(lines.contains(&digest.as_str()), "{digest}\n{text}");
+            let pinned = format!("digest: {}", digests[nth]);
+            assert!(lines.contains(&pinned.as_str()), "{pinned}\n{text}");
         }
         let mut report = failed("sim::i6::a", 9);
         report.trace = trace([7, 7]);

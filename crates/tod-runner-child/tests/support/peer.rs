@@ -456,10 +456,12 @@ fn parse_stat(stat: io::Result<Vec<u8>>) -> io::Result<Option<(char, u32, u32)>>
         .expect("a stat line holds a process group");
     // A stat line can report process group `-1`, which falls outside the `u32` range. Such a line and an `X` line
     // read as no process.
-    match u32::try_from(group) {
-        Ok(group) if state != 'X' => Ok(Some((state, parent, group))),
-        _ => Ok(None),
+    if state == 'X' || group == -1 {
+        return Ok(None);
     }
+    let group = u32::try_from(group)
+        .map_err(|_| io::Error::other(format!("a stat line holds a process group: {group}")))?;
+    Ok(Some((state, parent, group)))
 }
 
 #[track_caller]

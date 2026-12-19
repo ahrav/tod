@@ -2496,6 +2496,11 @@ pub(crate) mod tests {
             let enabled: BTreeSet<Word> = COHORTS[usize::from(cohort)].iter().copied().collect();
             let mut seen = BTreeSet::new();
             let (mut moves, mut fail_befores) = (0, 0);
+            let drawable: BTreeSet<Word> = enabled
+                .iter()
+                .copied()
+                .filter(|w| *w != Word::Skew)
+                .collect();
             for lap in 0..4 {
                 let mut built = plan(seed(cohort, 0, lap), 4, &profile);
                 let mut lap_seen = BTreeSet::new();
@@ -2517,6 +2522,7 @@ pub(crate) mod tests {
                 let place = format!("cohort {cohort}, lap {lap}");
                 assert!(lap_seen.is_subset(&enabled), "{place}: {lap_seen:?}");
                 assert!(built.landed().is_subset(&enabled), "{place}");
+                assert_eq!(lap_seen, drawable, "{place}: every enabled word is drawn");
                 seen.extend(lap_seen);
             }
             let delay = enabled.contains(&Word::Delay);
@@ -2526,11 +2532,6 @@ pub(crate) mod tests {
                 delay,
                 "cohort {cohort}: fail-before grants"
             );
-            let drawable: BTreeSet<Word> = enabled
-                .iter()
-                .copied()
-                .filter(|w| *w != Word::Skew)
-                .collect();
             assert_eq!(
                 seen, drawable,
                 "cohort {cohort}: every enabled word is drawn"

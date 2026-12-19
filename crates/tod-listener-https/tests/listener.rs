@@ -575,6 +575,8 @@ mod ls_7_closed_outcome_set {
             let script = duplex.script();
             assert_eq!(script.received, b"", "{shown:?}");
             assert!(!unframed(&script.wire), "{shown:?}");
+            let live = exchange(serving.address, &config, request);
+            assert_eq!(live, b"", "{shown:?}: the bound listener's workers");
         }
         assert_eq!(serving.calls.load(Ordering::SeqCst), 0);
         assert_eq!(serving.refusals.read().direct, 0);
@@ -1727,6 +1729,21 @@ mod ls_1_one_bind_site {
             "TcpListener::bind".to_owned(),
         )];
         assert_eq!(found, expected);
+        let wiring = std::fs::read_to_string(crates.join("tod/src/serve/wire.rs"))
+            .expect("the wiring's source");
+        let calls: Vec<&str> = wiring
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains("bound("))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                "let listener = bound(args, &reader, &reads.references)?;",
+                "fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {",
+            ],
+            "the wiring's one `bound(` is its own function, which binds through `Listener::bind`"
+        );
         let text =
             std::fs::read_to_string(crates.join(&expected[0].0)).expect("the server's source");
         assert_eq!(text.matches("TcpListener::bind").count(), 1);
@@ -2926,7 +2943,12 @@ mod gt_6_verified_connection_only {
         let (issuer, leaves) = authority(2);
         let served = serve_wired(&keys, &format!("{issuer}{}", leaves[0].pem));
         let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let mut bare = Refused {
+            direct: 0,
+            verified: 0,
+        };
         for version in VERSIONS {
+            let ahead = served.refusals.read();
             let first = talk(
                 served.address,
                 &presenting(&keys, version, &leaves[0]),
@@ -2953,6 +2975,9 @@ mod gt_6_verified_connection_only {
                 (REFUSAL.to_vec(), Ok(())),
                 "{version:?}: no certificate"
             );
+            let behind = served.refusals.read();
+            bare.direct += behind.direct - ahead.direct;
+            bare.verified += behind.verified - ahead.verified;
             let authority =
                 CertificateDer::from_pem_slice(issuer.as_bytes()).expect("the authority");
             for tail in [authority, leaves[0].der.clone()] {
@@ -2978,6 +3003,14 @@ mod gt_6_verified_connection_only {
             verified: 0,
         };
         assert_eq!(served.refusals.read(), direct);
+        let direct = Refused {
+            direct: 4,
+            verified: 0,
+        };
+        assert_eq!(
+            bare, direct,
+            "the unequal leaf and no certificate, counted ahead of each version's chains"
+        );
     }
 
     fn issued(key: &KeyPair, serial: u64) -> Front {
@@ -3215,6 +3248,87 @@ mod gt_8_principal_on_verified_only {
             .collect();
         let each = PAIRS.map(|(_, _, action)| (action, "arn:case:role/front".to_owned()));
         assert_eq!(admissions, [each.clone(), each].concat());
+
+        let six = || {
+            ROWS.into_iter()
+                .filter(|(row, _)| *row != "identical duplicates")
+        };
+        assert_eq!(six().count(), 6);
+        let served = serve_wired(&keys, &front.pem);
+        for version in VERSIONS {
+            let connections = [
+                ("verified", presenting(&keys, version, &front)),
+                ("direct", client(&keys, version)),
+            ];
+            let mut admitted = Vec::new();
+            for (connection, config) in &connections {
+                for (row, lines) in six() {
+                    let probe = request("GET", "/v1/health", lines, b"");
+                    let (answer, read) = talk(served.address, config, &probe);
+                    assert_eq!(read, Ok(()), "{version:?} {connection} {row}");
+                    if answer == answered() {
+                        admitted.push((*connection, row));
+                    } else {
+                        assert_eq!(answer, REFUSAL, "{version:?} {connection} {row}");
+                    }
+                }
+            }
+            assert_eq!(admitted, [("verified", "one value")], "{version:?}");
+        }
+        let counts = Refused {
+            direct: 12,
+            verified: 10,
+        };
+        assert_eq!(served.refusals.read(), counts);
+        let principals: Vec<String> = seen(&served.log)
+            .into_iter()
+            .map(|seen| seen.principal)
+            .collect();
+        assert_eq!(principals, ["arn:case:role/front"; 2]);
+
+        let served = serve_wired(&keys, &front.pem);
+        for version in VERSIONS {
+            let connections = [
+                ("verified", presenting(&keys, version, &front)),
+                ("direct", client(&keys, version)),
+            ];
+            for (method, target, action) in PAIRS {
+                let length = if action.bound() > 0 {
+                    "Content-Length: 0\r\n"
+                } else {
+                    ""
+                };
+                let mut admitted = Vec::new();
+                for (connection, config) in &connections {
+                    for (row, lines) in six() {
+                        let probe = request(method, target, &format!("{lines}{length}"), b"");
+                        let (answer, read) = talk(served.address, config, &probe);
+                        assert_eq!(read, Ok(()), "{version:?} {target} {connection} {row}");
+                        if answer == answered() {
+                            admitted.push((*connection, row));
+                        } else {
+                            assert_eq!(answer, REFUSAL, "{version:?} {target} {connection} {row}");
+                        }
+                    }
+                }
+                assert_eq!(
+                    admitted,
+                    [("verified", "one value")],
+                    "{version:?} {target}"
+                );
+            }
+        }
+        let counts = Refused {
+            direct: 48,
+            verified: 40,
+        };
+        assert_eq!(served.refusals.read(), counts);
+        let admissions: Vec<(Action, String)> = seen(&served.log)
+            .into_iter()
+            .map(|seen| (seen.action, seen.principal))
+            .collect();
+        let each = PAIRS.map(|(_, _, action)| (action, "arn:case:role/front".to_owned()));
+        assert_eq!(admissions, [each.clone(), each].concat());
     }
 
     fn with_value(name: &str, value: &[u8]) -> Vec<u8> {
@@ -3437,8 +3551,10 @@ mod ls_9_client_certificate_requested_not_required {
         let front = front("case front");
         let served = serve_wired(&keys, &front.pem);
         let probe = principal("GET", "/v1/health", "arn:case:role/front", b"");
+        let mut ordinary = 0;
         for version in VERSIONS {
             let config = remembering(&keys, version, &front);
+            let ahead = seen(&served.log).len();
             for round in 0..2 {
                 let mut stream = handshaken(served.address, &config);
                 let kind = stream.conn.handshake_kind();
@@ -3453,6 +3569,7 @@ mod ls_9_client_certificate_requested_not_required {
                     "{version:?} round {round}"
                 );
             }
+            ordinary += seen(&served.log).len() - ahead;
             let server = resuming(&keys, &front);
             let kinds = [paired(&config, &server), paired(&config, &server)];
             assert_eq!(
@@ -3489,6 +3606,10 @@ mod ls_9_client_certificate_requested_not_required {
             seen(&served.log).len(),
             6,
             "each connection verified and admitted"
+        );
+        assert_eq!(
+            ordinary, 4,
+            "each connection of the two rounds verified and admitted"
         );
         assert_eq!(served.refusals.read().verified, 0);
     }
@@ -4098,6 +4219,22 @@ mod ls_6_the_pool_and_the_bodys_deadline {
                     "{version:?}: no HTTP byte on the wire"
                 );
             }
+            let sent = b"abcdefghij";
+            let head = request("POST", "/v1/intake", &lines, sent);
+            let duplex = Duplex::new(&config, &head, usize::MAX, Duration::ZERO);
+            duplex.script().silent = Some(usize::MAX);
+            let (listener, refusals) = wired(&keys, &front.pem);
+            let (handler, log) = recording();
+            let served = duplex.handled(&listener, &handler);
+            let answer = Outcome::Answered(Code::Ok);
+            assert_eq!(served, answer, "{version:?}: a clock that stands");
+            let read = seen(&log).pop().expect("an admission");
+            assert_eq!(read.body, sent, "{version:?}: a clock that stands");
+            assert_eq!(refusals.read().verified, 0, "{version:?}");
+            let script = duplex.script();
+            assert_eq!(read.ended, Ok(()), "{version:?}");
+            assert_eq!(script.elapsed, Duration::ZERO, "{version:?}");
+            assert_eq!(script.received, answered(), "{version:?}");
         }
     }
 
@@ -4770,6 +4907,24 @@ mod gt_5_admission_through_the_anchor {
                 gate.wired(),
                 "{version:?}: a bundle at the cap wires the gate"
             );
+            let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
+            let duplex = Duplex::new(&client(&keys, version), &probe, usize::MAX, Duration::ZERO);
+            assert_eq!(
+                duplex.served(&listener),
+                Outcome::Refused,
+                "{version:?}: a client with no certificate completes its handshake"
+            );
+        }
+
+        let fits = ANCHOR_BYTES / anchor.pem.len();
+        let over = anchor.pem.repeat(fits + 1);
+        assert!(over.len() > ANCHOR_BYTES, "a bundle past the cap");
+        let error = Gate::anchored(&over).err();
+        assert_eq!(error, Some(ListenerError::Anchor), "a bundle past the cap");
+        let at = anchor.pem.repeat(fits);
+        assert!(at.len() <= ANCHOR_BYTES, "a bundle inside the cap");
+        for version in VERSIONS {
+            let gate = Gate::anchored(&at).expect("a bundle inside the cap");
             let listener = Listener::new(&keys.key, &keys.chain, gate).expect("the listener");
             let duplex = Duplex::new(&client(&keys, version), &probe, usize::MAX, Duration::ZERO);
             assert_eq!(

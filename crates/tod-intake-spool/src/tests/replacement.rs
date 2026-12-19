@@ -464,6 +464,10 @@ fn a_failed_handle_answers_the_reading_as_last_does_and_makes_the_replacement() 
     let peer = IntakeSpool::open(&dir).expect("open a second handle");
     let damage = peer.last(&name).expect_err("last answers damage");
     assert_eq!(damage.kind(), PortErrorKind::Unavailable);
+    assert_eq!(
+        damage.detail(),
+        "the source's stored deliveries are damaged"
+    );
     assert_eq!(old.left(&name), Err(damage), "left answers as last does");
     assert!(old.lock().is_none(), "the damage closes the handle");
     let closed = old.last(&fresh).expect_err("last on the failed handle");

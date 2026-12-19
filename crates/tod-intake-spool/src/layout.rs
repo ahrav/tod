@@ -15,3 +15,7 @@ CREATE TABLE delivery (source BLOB NOT NULL, position INTEGER NOT NULL, key BLOB
   task BLOB CHECK (task IS NULL OR length(task) = 16)) STRICT;
 CREATE UNIQUE INDEX delivery_position ON delivery (source, position);
 ";
+
+/// `schema` returns an empty string for a row if any text or blob cell exceeds `CELL` bytes.
+pub(crate) const CELL: usize = 1_024;
+const _: () = assert!(STEP_1.len() < CELL);

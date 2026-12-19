@@ -26,6 +26,9 @@ pub enum OpenError {
     /// `replacement` received a `now` less than 2 milliseconds after `earlier`, the creation time of the spool
     /// whose handle made the call.
     NowNotLater { earlier: Timestamp },
+    /// The file's `sqlite_schema` rows differ from those that `layout::STEP_1` makes in an in-memory database: a
+    /// table, an index, a trigger or a view is missing, changed or added.
+    Schema,
 }
 
 impl OpenError {
@@ -70,6 +73,7 @@ impl fmt::Display for OpenError {
                 "the creation time is less than 2 milliseconds after the earlier spool's creation time of {} milliseconds",
                 earlier.as_millis()
             ),
+            Self::Schema => f.write_str("the spool file's schema differs from the layout's"),
         }
     }
 }

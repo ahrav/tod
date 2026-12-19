@@ -1,6 +1,6 @@
 //! `check` runs each other case alone and compares its normalized stdout with the control case's.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -12,6 +12,8 @@ const PACE: Duration = Duration::from_millis(1);
 const HANG_GUARD: Duration = Duration::from_secs(20);
 /// `LIFE` status reads at `PACE` span ten hang guards.
 pub const LIFE: u32 = 200_000;
+/// `drain` keeps the first `CAPTURE` bytes of a pipe, reads a longer pipe to its end and sends an error for it.
+pub const CAPTURE: u64 = 1 << 20;
 
 pub fn check(this: &str) {
     if std::env::var_os(CONTROL).is_some() {
@@ -51,6 +53,8 @@ pub fn check(this: &str) {
 /// `bounded` runs `command` with stdin at EOF and a thread draining each output pipe. It returns `Ok` when
 /// one of `paces` status reads at `PACE` finds the run ended. Otherwise it kills the run, collects it and returns
 /// `Err` with the child's exit status and the drained output.
+/// Either result requires both pipes to reach EOF before the hang guard expires, with successful reads and at
+/// most `CAPTURE` bytes per pipe. A failed capture panics.
 pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
     let mut run = command
         .stdin(Stdio::null())
@@ -72,10 +76,6 @@ pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
         run.kill().expect("the stalled run is killed");
         run.wait().expect("the killed run is collected")
     });
-    let drained = |pipe: mpsc::Receiver<Vec<u8>>| {
-        pipe.recv_timeout(HANG_GUARD)
-            .expect("the run's pipe closes inside the hang guard")
-    };
     let output = Output {
         status,
         stdout: drained(stdout),
@@ -88,14 +88,31 @@ pub fn bounded(command: &mut Command, paces: u32) -> Result<Output, Output> {
     }
 }
 
-fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<Vec<u8>> {
+pub fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
     let (done, drained) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = pipe.read_to_end(&mut bytes);
-        let _ = done.send(bytes);
+        let read = pipe
+            .by_ref()
+            .take(CAPTURE)
+            .read_to_end(&mut bytes)
+            .and_then(|_| io::copy(&mut pipe, &mut io::sink()))
+            .and_then(|past| match past {
+                0 => Ok(bytes),
+                _ => Err(io::Error::other(format!(
+                    "the run's pipe held {} bytes, past the capture bound of {CAPTURE}",
+                    CAPTURE + past
+                ))),
+            });
+        let _ = done.send(read);
     });
     drained
+}
+
+pub fn drained(pipe: mpsc::Receiver<io::Result<Vec<u8>>>) -> Vec<u8> {
+    pipe.recv_timeout(HANG_GUARD)
+        .expect("the run's pipe closes inside the hang guard")
+        .expect("the run's pipe reads to its end")
 }
 
 fn alone(exe: &std::path::Path, case: &str, control: bool) -> Output {

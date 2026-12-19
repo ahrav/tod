@@ -1,5 +1,6 @@
 use tod_core::machines;
 use tod_core::port_error::PortErrorKind;
+use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::ports::compute::LiveInstance;
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::ports::sandbox::{COMMAND_V1, Presence, ResourceHandle, Submitted};
@@ -7,6 +8,7 @@ use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, Key, Note, NoteId, Task, TaskId,
     TaskState, Timestamp, Trigger, Wait, WaitState,
 };
+use tod_core::run::MAX_FRAME_BODY_LEN;
 use tod_core::verbs::{
     CallKind, JobOutput, JobReport, Lease, QUESTION_TERM_MS, Question, SANDBOX_TERM_MS,
     ToolRequest, call_note_id,
@@ -14,9 +16,14 @@ use tod_core::verbs::{
 
 use crate::gate::chain_reads;
 use crate::leases::guarded;
+use crate::tasks::Reach;
 use crate::{DenialKind, Kernel, KernelError, Plan, unavailable, unpack};
 
 type Rows = Vec<(Key, Option<u64>)>;
+
+fn is_parked(task: &Task) -> bool {
+    task.state == TaskState::Waiting && task.is_well_formed()
+}
 
 fn call_deadline(now: Timestamp, term: u64) -> Result<Timestamp, KernelError> {
     NoteId::mint(now, 0).ok_or(KernelError::OutOfRange)?;
@@ -87,7 +94,7 @@ impl Kernel {
         request: ToolRequest,
     ) -> Result<CorrelationId, KernelError> {
         let (task, version) = self.running(lease)?;
-        if request.input.first() != Some(&COMMAND_V1) {
+        if request.input.first() != Some(&COMMAND_V1) || request.input.len() > MAX_FRAME_BODY_LEN {
             return Err(KernelError::Refused);
         }
         let now = self.now()?;
@@ -190,6 +197,130 @@ impl Kernel {
         })
     }
 
+    pub(crate) fn serve_gone(
+        &self,
+        lease: &Lease,
+        owner: &Task,
+        jobs: &[JobReport],
+    ) -> Result<bool, KernelError> {
+        if !jobs.iter().any(|job| job.presence == Presence::Gone) {
+            return Ok(false);
+        }
+        self.lease_held(lease)?;
+        for report in jobs {
+            self.serve_call(owner, report, |_| self.cancel_call(lease, report.job))?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn serve_parked(
+        &self,
+        wait: &Wait,
+        deferred: impl Fn(&Wait) -> bool,
+    ) -> Result<(), KernelError> {
+        let parked = self.load::<Task>(&Key::Task(wait.task))?;
+        let Some((owner, read)) = parked.filter(|(task, _)| is_parked(task)) else {
+            return Ok(());
+        };
+        let Some(report) = self.job_report(wait)? else {
+            return Ok(());
+        };
+        self.serve_call(&owner, &report, |judged| {
+            if deferred(judged) {
+                return Ok(());
+            }
+            self.cancel_parked(judged, read)
+        })
+    }
+
+    fn instance_of(&self, wait: &Wait) -> Result<Option<LiveInstance>, KernelError> {
+        let held = self.ports.compute.held(wait.task).map_err(unavailable)?;
+        let limit = held.into_iter().filter(|live| live.until == wait.deadline);
+        Ok(limit.max_by_key(|live| live.instance))
+    }
+
+    fn serve_call(
+        &self,
+        owner: &Task,
+        report: &JobReport,
+        cancel: impl FnOnce(&Wait) -> Result<(), KernelError>,
+    ) -> Result<(), KernelError> {
+        if report.presence != Presence::Gone {
+            return Ok(());
+        }
+        let open = self.load::<Wait>(&Key::Wait(report.job))?;
+        let stands = (WaitState::Open, owner.id, owner.compartment);
+        let placed = |(wait, _): &(Wait, u64)| {
+            (wait.state, wait.task, wait.compartment) == stands && wait.deadline > wait.created_at
+        };
+        let Some((wait, _)) = open.filter(placed) else {
+            return Ok(());
+        };
+        let Some(live) = self.instance_of(&wait)? else {
+            if self.completion_of(&wait, Reach::ToEnd)?.is_none() {
+                cancel(&wait)?;
+            }
+            return Ok(());
+        };
+        let Some((task, version)) = self.load::<Task>(&Key::Task(owner.id))? else {
+            return Ok(());
+        };
+        if task.state == TaskState::Cancelled || task.compartment != wait.compartment {
+            return Ok(());
+        }
+        let mut grants = Vec::new();
+        let chain = self.scope_chain(task.scope, &mut grants)?;
+        grants.push((Key::Task(task.id), Some(version)));
+        if !self.unchanged(&grants)? {
+            return Ok(());
+        }
+        if !chain.is_some_and(|chain| chain_reads(&chain, wait.compartment)) {
+            return Err(KernelError::Denied(DenialKind::Read));
+        }
+        let cap = MAX_FRAME_BODY_LEN as u64;
+        let blobs = &self.ports.blob_store;
+        let stored = blobs.get_within(wait.compartment, &report.command, cap);
+        let bytes = match stored.map_err(unavailable)? {
+            BoundedBlob::Within(bytes) if ContentHash::of(&bytes) == report.command => bytes,
+            BoundedBlob::Absent => return Ok(()),
+            _ => return Err(KernelError::Unavailable),
+        };
+        if live.until <= self.now()? {
+            return Ok(());
+        }
+        if self.unchanged(&grants)? {
+            let _ = self.ports.sandbox.submit(live.instance, report.job, &bytes);
+        }
+        Ok(())
+    }
+
+    /// A concurrent update to either the wait or the parked task invalidates the cancellation transaction.
+    fn cancel_parked(&self, judged: &Wait, read: u64) -> Result<(), KernelError> {
+        let mut judged_at = Some(read);
+        self.attempt(|| {
+            let open = self.load::<Wait>(&Key::Wait(judged.correlation_id))?;
+            let Some((mut wait, version)) = open.filter(|(wait, _)| wait == judged) else {
+                return Ok(Plan::Done(()));
+            };
+            let parked = self.load::<Task>(&Key::Task(judged.task))?;
+            let Some((mut task, task_version)) = parked.filter(|(task, _)| is_parked(task)) else {
+                return Ok(Plan::Done(()));
+            };
+            if judged_at.take() != Some(task_version)
+                && (self.instance_of(judged)?.is_some()
+                    || self.completion_of(judged, Reach::ToEnd)?.is_some())
+            {
+                return Ok(Plan::Done(()));
+            }
+            wait.state = machines::wait(wait.state, WaitState::Cancelled)?;
+            task.state = machines::task(task.state, TaskState::Pending, false)?;
+            let transaction = Transaction::new()
+                .put(Record::Task(task), Expect::Version(task_version))
+                .put(Record::Wait(wait), Expect::Version(version));
+            Ok(Plan::Commit(transaction, ()))
+        })
+    }
+
     pub fn ask_person(
         &self,
         lease: &Lease,
@@ -238,18 +369,29 @@ impl Kernel {
         let entry = IndexEntry::OpenWaitTask(task);
         let mut reports = self.select_indexed(&entry, |row| {
             let (wait, _) = unpack::<Wait>(row)?;
-            let job = wait.correlation_id;
-            let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
-                return Ok(None);
-            };
-            let Some((note, _)) = self.load::<Note>(&Key::Note(id))? else {
-                return Ok(None);
-            };
-            let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
-            Ok(Some(JobReport::new(job, note.body, presence)))
+            if (wait.task, wait.state) != (task, WaitState::Open) {
+                return Err(KernelError::Unavailable);
+            }
+            self.job_report(&wait)
         })?;
         reports.sort_by_key(|report| (report.presence, report.job));
         Ok(reports)
+    }
+
+    fn job_report(&self, wait: &Wait) -> Result<Option<JobReport>, KernelError> {
+        let job = wait.correlation_id;
+        let Some(id) = call_note_id(CallKind::Tool, job, wait.created_at) else {
+            return Ok(None);
+        };
+        let note = self.load::<Note>(&Key::Note(id))?;
+        let serves = |(note, _): &(Note, u64)| {
+            note.compartment == wait.compartment && note.sources == [Key::Wait(job)]
+        };
+        let Some((note, _)) = note.filter(serves) else {
+            return Ok(None);
+        };
+        let presence = self.ports.sandbox.probe(ResourceHandle::Job(job));
+        Ok(Some(JobReport::new(job, note.body, presence)))
     }
 
     pub fn job_log(
