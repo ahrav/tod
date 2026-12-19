@@ -41,7 +41,8 @@
 //! ahead of its next `pwrite` to a tracked file that is no log, the first write of a checkpoint's copy. With
 //! `rewrite`, it stops ahead of its next `pwrite` to a log. With `byte`, it stops ahead of its next `pread`
 //! of one byte from a log, the read by which a store's open tells a log that holds bytes. With `touch`, it
-//! stops ahead of its next `pwrite` to a log or its next `fsync` or `fdatasync` of a log. The stopped
+//! stops ahead of its next `pwrite` to a log or its next `fsync` or `fdatasync` of a log. With `spool`, it
+//! stops ahead of its next `pwrite` to the log `spool.db-wal`. The stopped
 //! thread removes `hold.arm`, writes
 //! `hold.reached` and goes on once `hold.release` stands.
 //!
@@ -654,6 +655,7 @@ fn gate(fd: c_int, kind: &str) {
         let fits = || match kind {
             "read" => true,
             "rewrite" | "byte" | "touch" => descriptor_name(fd).ends_with("-wal"),
+            "spool" => descriptor_name(fd) == "spool.db-wal",
             _ => !log(),
         };
         if armed
@@ -977,6 +979,7 @@ pub unsafe extern "C" fn pwrite(
     gate(fd, "copy");
     gate(fd, "rewrite");
     gate(fd, "touch");
+    gate(fd, "spool");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
@@ -1007,6 +1010,7 @@ pub unsafe extern "C" fn pwrite64(
     gate(fd, "copy");
     gate(fd, "rewrite");
     gate(fd, "touch");
+    gate(fd, "spool");
     cut_behind_log_writes(fd, "pwrite", Some((at, count)));
     if event(fd, "pwrite", at, count as u64) || refused_header(fd, at, count) {
         return -1;
