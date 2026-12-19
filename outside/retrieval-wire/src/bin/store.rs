@@ -4,9 +4,11 @@ use retrieval_wire::ends::{
 use retrieval_wire::files::Crash;
 use retrieval_wire::lives::{crash_rows, race};
 use retrieval_wire::onfile::{Laid, Row, row, rows, two_alive};
+use retrieval_wire::restart::rows_for;
 use retrieval_wire::scenes::RULED;
 use retrieval_wire::sides::Sides;
 use retrieval_wire::start::{Op, WAYS, Way};
+use retrieval_wire::wrong::{BOTH, OWN_LOCAL, RESUMES_LOCAL, RESUMES_REVISIONS};
 
 fn before(op: Option<Op>) -> &'static str {
     op.map_or("the start ends whole", Op::name)
@@ -76,13 +78,30 @@ fn files() {
     for row in &rows {
         print("file", RULED.name, row);
     }
+    sums(RULED.name, &rows);
+    sums(BOTH.name, &retrieval_wire::onfile::rows(BOTH));
+    for player in [OWN_LOCAL, RESUMES_REVISIONS, RESUMES_LOCAL] {
+        let rows = rows_for(&[player]);
+        let learns = |row: &&retrieval_wire::restart::Row| row.learned != "nothing";
+        let content = |row: &&retrieval_wire::restart::Row| row.learned.starts_with("the content");
+        println!(
+            "local\t{}\trows {}\tlearn {}\tlearn content {}",
+            player.name,
+            rows.len(),
+            rows.iter().filter(learns).count(),
+            rows.iter().filter(content).count()
+        );
+    }
+}
+
+fn sums(consumer: &str, rows: &[Row]) {
     for way in WAYS {
         for kind in [Crash::Death, Crash::Power] {
             let of = |row: &&Row| row.laid.way == way && row.laid.kind == kind;
             let rows: Vec<&Row> = rows.iter().filter(of).collect();
             let count = |holds: fn(&Row) -> bool| rows.iter().filter(|row| holds(row)).count();
             println!(
-                "files\t{}\t{}\trows {}\thold {}\ta number twice {}\tno start {}\tlearns {}",
+                "files\t{consumer}\t{}\t{}\trows {}\thold {}\ta number twice {}\tno start {}\tlearns {}",
                 way.name(),
                 kind.name(),
                 rows.len(),

@@ -83,6 +83,7 @@ pub fn config(ben_alone: &[Key]) -> Config {
         own: [Key("o1"), Key("o2")]
             .map(|key| (key, principals(key)))
             .into(),
+        own_store: Default::default(),
     }
 }
 

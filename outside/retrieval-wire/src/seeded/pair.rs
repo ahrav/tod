@@ -71,6 +71,7 @@ fn made(sides: Sides, lacks_for: Option<&'static str>) -> (World, Config) {
         version: Version(1),
         bind_wait: 5,
         own: own.into(),
+        own_store: Default::default(),
     };
     let mut config = full.clone();
     if let Some(principal) = lacks_for {
@@ -85,6 +86,10 @@ fn made(sides: Sides, lacks_for: Option<&'static str>) -> (World, Config) {
             config.own.remove(&key);
         }
     }
+    let own = |(slot, doc): (&(Source, Key), &crate::provider::Doc)| {
+        (slot.0 == OWN).then(|| (slot.1, doc.text.clone()))
+    };
+    config.own_store = provider.docs.iter().filter_map(own).collect();
     (World::new(provider), config)
 }
 

@@ -89,6 +89,8 @@ pub struct Picks {
     pub confirms_by_find: bool,
     pub every_gap_lacks: bool,
     pub rebinds: bool,
+    pub ids_from_both: bool,
+    pub own_reads_local: bool,
 }
 
 impl Picks {
@@ -102,6 +104,8 @@ impl Picks {
         confirms_by_find: false,
         every_gap_lacks: false,
         rebinds: false,
+        ids_from_both: false,
+        own_reads_local: false,
     };
 
     pub const RULED: Picks = Picks {
@@ -125,5 +129,7 @@ impl Picks {
         confirms_by_find: true,
         every_gap_lacks: true,
         rebinds: false,
+        ids_from_both: false,
+        own_reads_local: false,
     };
 }

@@ -22,6 +22,7 @@ pub struct Config {
     pub bind_wait: Tick,
     /// `own` maps each record key to the principals allowed to see that record.
     pub own: BTreeMap<Key, BTreeSet<&'static str>>,
+    pub own_store: BTreeMap<Key, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,8 +178,10 @@ impl Consumer {
         if self.flaw != Flaw::ReusesIds || self.ids == 0 {
             self.ids += 1;
         }
+        let both = (self.store.starts << 44) | ((binding.0 & 0x3fff_ffff) << 14) | self.ids;
         match (self.flaw, self.picks.ids_from_store) {
             (Flaw::CounterAlone, _) => RequestId(self.ids),
+            _ if self.picks.ids_from_both => RequestId(both),
             (_, true) => RequestId((self.store.starts << 32) | self.ids),
             (_, false) => RequestId((binding.0 << 32) | self.ids),
         }

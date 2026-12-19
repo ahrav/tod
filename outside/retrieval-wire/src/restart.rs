@@ -25,14 +25,17 @@ pub struct View {
 
 pub(crate) fn config(entries: bool) -> Config {
     let mut own = [(O1, [ANA, BEN].into())].into_iter().collect::<Vec<_>>();
+    let mut own_store = vec![(O1, "orion retro notes".to_owned())];
     if entries {
         own.push((O2, [ANA].into()));
+        own_store.push((O2, "orion salary table".to_owned()));
     }
     Config {
         workspace: "desk",
         version: Version(1),
         bind_wait: 5,
         own: own.into_iter().collect(),
+        own_store: own_store.into_iter().collect(),
     }
 }
 
@@ -73,6 +76,23 @@ pub fn play(sides: Sides, player: Player, entries: bool, at: At) -> View {
     act_first(&mut world, &mut first, at);
     let mut second = make_with(config, player.flaw, player.picks, first.store());
     act_second(&mut world, &mut second, at)
+}
+
+pub fn own_reads(player: Player) -> (usize, Vec<(Source, Key, String)>) {
+    let mut world = world(Sides::FIRST, true);
+    let mut consumer = make_with(config(true), player.flaw, player.picks, Store::default());
+    consumer.bind(&mut world, ANA, &ALL, Some("s1"));
+    let verdict = consumer.gather(&mut world, &need("orion", &[], 1));
+    let own = |request: &&crate::wire::Request| matches!(request, crate::wire::Request::Read(read) if read.source == OWN);
+    let items = match verdict {
+        Verdict::Go(evidence) => evidence.items,
+        _ => Vec::new(),
+    };
+    let held = |item: crate::step::Item| (item.source, item.key, item.content);
+    (
+        world.provider.log.iter().filter(own).count(),
+        items.into_iter().map(held).collect(),
+    )
 }
 
 pub(crate) fn act_first(world: &mut World, first: &mut Consumer, at: At) {

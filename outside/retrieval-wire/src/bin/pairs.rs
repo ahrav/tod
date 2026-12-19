@@ -6,7 +6,7 @@ use retrieval_wire::scenes::{Player, RULED};
 use retrieval_wire::seeded::pair::{Counts, Setup, pairs};
 use retrieval_wire::sides::Sides;
 use retrieval_wire::start::{WAYS, Way};
-use retrieval_wire::wrong::wrong;
+use retrieval_wire::wrong::{BOTH, BY_BINDING, OWN_LOCAL, RESUMES_LOCAL, wrong};
 
 fn summed(seeds: u64, sequences: u64, setup: &Setup) -> Counts {
     let mut sum = Counts::default();
@@ -62,7 +62,8 @@ fn main() {
         ("other side of 10", Sides::only(10)),
     ];
     let wrong = wrong();
-    let players: Vec<Player> = [RULED, AGAIN].into_iter().chain(wrong.clone()).collect();
+    let first = [RULED, AGAIN, BOTH, OWN_LOCAL, RESUMES_LOCAL];
+    let players: Vec<Player> = first.into_iter().chain(wrong.clone()).collect();
     let setup = |sides: Sides, way: Way, kind: Crash, player: Player| Setup {
         sides,
         way,
@@ -80,9 +81,17 @@ fn main() {
     }
     for way in WAYS {
         for kind in [Crash::Death, Crash::Power] {
-            for player in [RULED, AGAIN] {
+            for player in [RULED, AGAIN, BOTH] {
                 let setup = setup(Sides::FIRST, way, kind, player);
                 line("way", "first", &setup, &summed(seeds, sequences, &setup));
+            }
+        }
+    }
+    for (provider, sides) in [providers[0], providers[2]] {
+        for (way, kind) in [(Way::Claimed, Crash::Death), (Way::Renamed, Crash::Power)] {
+            for player in [RULED, BY_BINDING, BOTH] {
+                let setup = setup(sides, way, kind, player);
+                line("ids", provider, &setup, &summed(seeds, sequences, &setup));
             }
         }
     }

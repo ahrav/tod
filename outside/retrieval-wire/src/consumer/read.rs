@@ -1,6 +1,10 @@
 use super::{Consumer, Entry, Waited, Why};
 use crate::flaw::Flaw;
-use crate::wire::{Key, Provenance, Read, ReadOutcome, Reply, Request, Revision, Source, Tick};
+use std::collections::BTreeSet;
+
+use crate::wire::{
+    Key, OWN, Provenance, Read, ReadOutcome, Reply, Request, Revision, Source, Tick,
+};
 use crate::world::Link;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +35,23 @@ impl Consumer {
         let Some(expected) = self.seen.get(&slot).copied() else {
             return ReadEnd::Unseen;
         };
+        if source == OWN && self.picks.own_reads_local {
+            let permitted =
+                |principals: &BTreeSet<&'static str>| principals.contains(self.acts_for);
+            let permitted = self.config.own.get(&key).is_some_and(permitted);
+            let text = self.config.own_store.get(&key).filter(|_| permitted);
+            return match text {
+                None => ReadEnd::Missing,
+                Some(text) => ReadEnd::Content {
+                    content: text.clone(),
+                    revision: expected,
+                    provenance: Provenance {
+                        origin: OWN.0,
+                        written: 0,
+                    },
+                },
+            };
+        }
         let caches = matches!(self.flaw, Flaw::CachesReads | Flaw::KeepsAcrossBind);
         if let Some((_, revision, content, provenance)) = self.kept.get(&slot)
             && caches

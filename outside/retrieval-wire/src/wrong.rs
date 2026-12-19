@@ -20,6 +20,47 @@ fn picked(name: &'static str, picks: Picks) -> Player {
 
 pub const BET_16: usize = 29;
 
+pub const BOTH: Player = Player {
+    name: "ruled, ids from the store and the binding",
+    flaw: Flaw::None,
+    picks: Picks {
+        ids_from_both: true,
+        ..Picks::RULED
+    },
+};
+
+pub const BY_BINDING: Player = Player {
+    name: "ruled, ids by the binding",
+    flaw: Flaw::None,
+    picks: Picks {
+        ids_from_store: false,
+        ..Picks::RULED
+    },
+};
+
+const LOCAL: Picks = Picks {
+    own_reads_local: true,
+    ..Picks::RULED
+};
+
+pub const OWN_LOCAL: Player = Player {
+    name: "ruled, own records read from its own store",
+    flaw: Flaw::None,
+    picks: LOCAL,
+};
+
+pub const RESUMES_LOCAL: Player = Player {
+    name: "resumes the revisions, own records read from its own store",
+    flaw: Flaw::ResumesRevisions,
+    picks: LOCAL,
+};
+
+pub const RESUMES_REVISIONS: Player = Player {
+    name: "resumes the revisions",
+    flaw: Flaw::ResumesRevisions,
+    picks: Picks::RULED,
+};
+
 pub fn wrong() -> Vec<Player> {
     let ruled = Picks::RULED;
     let mut players: Vec<Player> = FLAWS.iter().map(|entry| flawed(entry.0)).collect();
