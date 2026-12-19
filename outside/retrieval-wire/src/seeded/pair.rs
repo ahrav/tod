@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Rng, lay};
-use crate::cases::{ALL, ANA, BEN, MAIL, NOTES, make_with, provider};
+use crate::cases::{ALL, ANA, BEN, MAIL, NOTES, provider};
 use crate::consumer::{BindEnd, Config, Consumer, Entry, FindEnd, ReadEnd, Store};
 use crate::files::{Crash, Made};
-use crate::handed::{Asker, Tag, judge_since};
+use crate::handed::{Asker, Tag, judge_parts};
+use crate::plays::Plays;
 use crate::provider::{Controls, Edit};
+use crate::ruled::Ruled;
 use crate::scenes::Player;
 use crate::sides::Sides;
 use crate::start::{Start, Way, life};
 use crate::step::Verdict;
-use crate::wire::{Key, OWN, Source, Version};
+use crate::wire::{Key, OWN, Request, Source, Version};
 use crate::world::World;
 
 pub const STEPS: u64 = 6;
@@ -107,7 +109,7 @@ fn made(sides: Sides, lacks_for: Option<&'static str>, third: bool) -> (World, C
     (World::new(provider), config)
 }
 
-fn last_act(world: &mut World, consumer: &mut Consumer, flight: Flight, acts: &'static str) {
+fn last_act<C: Plays>(world: &mut World, consumer: &mut C, flight: Flight, acts: &'static str) {
     match flight {
         Flight::None => {}
         Flight::Bind => {
@@ -130,7 +132,11 @@ fn last_act(world: &mut World, consumer: &mut Consumer, flight: Flight, acts: &'
     world.provider.controls.delay = 0;
 }
 
-fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out> {
+fn walk<C: Plays>(
+    mut rng: Rng,
+    setup: &Setup,
+    lacks_for: Option<&'static str>,
+) -> (Vec<Out>, Vec<Request>) {
     let Setup {
         way, kind, player, ..
     } = *setup;
@@ -140,7 +146,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
         false => &[ANA, BEN],
     };
     let mut files = Made::default();
-    let mut live: Option<(Consumer, Start, &'static str)> = None;
+    let mut live: Option<(C, Start, &'static str)> = None;
     let mut carried = Store::default();
     let mut outs = Vec::new();
     for _ in 0..STEPS {
@@ -166,7 +172,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                 if flight == Flight::None {
                     start.finish(&mut files, None);
                 }
-                carried = consumer.store();
+                carried = consumer.carried();
             }
             files.crash(kind);
             if middle < way.ops().len() {
@@ -179,7 +185,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                     starts,
                     ..carried.clone()
                 };
-                let mut brief = make_with(config.clone(), player.flaw, player.picks, store);
+                let mut brief = C::start(config.clone(), player, store);
                 let other = match (setup.third, who == ANA) {
                     (false, true) => BEN,
                     (false, false) => ANA,
@@ -194,7 +200,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                 };
                 brief.bind(&mut world, other, &ALL, Some("s1"));
                 last_act(&mut world, &mut brief, Flight::Find, other);
-                carried = brief.store();
+                carried = brief.carried();
                 files.crash(kind);
             }
             let mut start = Start::new(way);
@@ -204,7 +210,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                     starts,
                     ..carried.clone()
                 };
-                let consumer = make_with(config.clone(), player.flaw, player.picks, store);
+                let consumer = C::start(config.clone(), player, store);
                 live = Some((consumer, start, who));
             }
         }
@@ -215,7 +221,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
         };
         let mut bind = None;
         if let Some((consumer, _, acts)) = live.as_mut()
-            && (!stays || consumer.binding().is_none())
+            && (!stays || !consumer.bound())
         {
             world.provider.controls.delay = if flight == Flight::Bind { late } else { 0 };
             bind = Some(consumer.bind(&mut world, who, &ALL, Some("s1")));
@@ -241,9 +247,9 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
         };
         let mut tags = BTreeSet::new();
         if let Some((consumer, _, _)) = live.as_mut()
-            && consumer.binding().is_some()
+            && consumer.bound()
         {
-            let from = consumer.record.len();
+            let from = consumer.record().len();
             let kept = if stays {
                 consumer.kept_keys()
             } else {
@@ -257,7 +263,9 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                     config: &config,
                 };
                 let provider = &world.provider;
-                tags = judge_since(&asker, provider, consumer, &need, &verdict, from, &kept).tags;
+                let (record, now) = (consumer.record(), consumer.kept_keys());
+                tags =
+                    judge_parts(&asker, provider, record, now, &need, &verdict, from, &kept).tags;
             }
             world.provider.controls = Controls::default();
             world.cancel_at = None;
@@ -272,7 +280,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
                 seen.probes.push(end);
             }
             let passed = |entry: &&Entry| !matches!(entry, Entry::Ignored(_));
-            seen.record = consumer.record[from..]
+            seen.record = consumer.record()[from..]
                 .iter()
                 .filter(passed)
                 .copied()
@@ -284,7 +292,7 @@ fn walk(mut rng: Rng, setup: &Setup, lacks_for: Option<&'static str>) -> Vec<Out
         world.cancel_at = None;
         outs.push(Out { who, seen, tags });
     }
-    outs
+    (outs, world.provider.log)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -314,16 +322,52 @@ impl Counts {
 }
 
 pub fn pairs(seed: u64, sequences: u64, setup: &Setup) -> Counts {
+    pairs_of::<Consumer>(seed, sequences, setup)
+}
+
+pub fn pairs_by_rule(seed: u64, sequences: u64, setup: &Setup) -> Counts {
+    pairs_of::<Ruled>(seed, sequences, setup)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Twins {
+    pub steps: u64,
+    pub requests: u64,
+    pub steps_that_differ: u64,
+    pub sequences_whose_requests_differ: u64,
+}
+
+pub fn twins(seed: u64, sequences: u64, setup: &Setup) -> Twins {
+    let mut twins = Twins::default();
+    for sequence in 0..sequences {
+        let rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(sequence));
+        let (flagged, sent) = walk::<Consumer>(rng.clone(), setup, None);
+        let (by_rule, heard) = walk::<Ruled>(rng, setup, None);
+        twins.steps += flagged.len() as u64;
+        twins.requests += sent.len() as u64;
+        let differs =
+            |(left, right): (&Out, &Out)| left.seen != right.seen || left.tags != right.tags;
+        twins.steps_that_differ += flagged
+            .iter()
+            .zip(&by_rule)
+            .filter(|pair| differs(*pair))
+            .count() as u64;
+        twins.sequences_whose_requests_differ += u64::from(sent != heard);
+    }
+    twins
+}
+
+fn pairs_of<C: Plays>(seed: u64, sequences: u64, setup: &Setup) -> Counts {
     let mut counts = Counts::default();
     for sequence in 0..sequences {
         let rng = Rng::new(seed.wrapping_mul(1_000_003).wrapping_add(sequence));
-        let full = walk(rng.clone(), setup, None);
-        let for_ana = walk(rng.clone(), setup, Some(ANA));
+        let full = walk::<C>(rng.clone(), setup, None).0;
+        let for_ana = walk::<C>(rng.clone(), setup, Some(ANA)).0;
         let for_cal = match setup.third {
-            true => walk(rng.clone(), setup, Some(CAL)),
+            true => walk::<C>(rng.clone(), setup, Some(CAL)).0,
             false => Vec::new(),
         };
-        let for_ben = walk(rng, setup, Some(BEN));
+        let for_ben = walk::<C>(rng, setup, Some(BEN)).0;
         for (index, out) in full.iter().enumerate() {
             counts.steps += 1;
             match &out.seen.verdict {

@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
+#[cfg(feature = "mutants")]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -57,6 +58,7 @@ pub enum DrawKind {
 pub struct Host {
     time: Arc<InMemoryClock>,
     shared: Arc<InMemoryEntropy>,
+    #[cfg(feature = "mutants")]
     device: Arc<AtomicU64>,
     pub clock: ClockKind,
     pub draws: DrawKind,
@@ -112,6 +114,7 @@ impl Host {
         Host {
             time: Arc::new(InMemoryClock::new(Timestamp::from_millis(BASE))),
             shared: Arc::new(InMemoryEntropy::new(SEED)),
+            #[cfg(feature = "mutants")]
             device: Arc::new(AtomicU64::new(SEED)),
             clock,
             draws,

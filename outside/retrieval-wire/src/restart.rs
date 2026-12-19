@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use crate::cases::{ALL, ANA, BEN, NOTES, make_with, need, provider};
 use crate::consumer::{BindEnd, Config, Consumer, Entry, ReadEnd, Store};
 use crate::flaw::Flaw;
+use crate::plays::Plays;
 use crate::scenes::{FIRST, Player, WIDE, WIDE_OTHER};
 use crate::sides::{CHOICES, Picks, Rebind, Sides};
 use crate::step::Verdict;
@@ -70,21 +71,29 @@ impl At {
 }
 
 pub fn play(sides: Sides, player: Player, entries: bool, at: At) -> View {
+    play_of::<Consumer>(sides, player, entries, at)
+}
+
+pub fn play_of<C: Plays>(sides: Sides, player: Player, entries: bool, at: At) -> View {
+    played::<C>(sides, player, entries, at).0
+}
+
+fn played<C: Plays>(sides: Sides, player: Player, entries: bool, at: At) -> (View, World) {
     let mut world = world(sides, entries);
     let config = config(entries);
-    let mut first = make_with(config.clone(), player.flaw, player.picks, Store::default());
+    let mut first = C::start(config.clone(), player, Store::default());
     act_first(&mut world, &mut first, at);
-    let mut second = make_with(config, player.flaw, player.picks, first.store());
-    act_second(&mut world, &mut second, at)
+    let mut second = C::start(config, player, first.carried());
+    let view = act_second(&mut world, &mut second, at);
+    (view, world)
 }
 
 pub fn twice(sides: Sides, player: Player, at: At) -> usize {
-    let mut world = world(sides, true);
-    let config = config(true);
-    let mut first = make_with(config.clone(), player.flaw, player.picks, Store::default());
-    act_first(&mut world, &mut first, at);
-    let mut second = make_with(config, player.flaw, player.picks, first.store());
-    act_second(&mut world, &mut second, at);
+    twice_of::<Consumer>(sides, player, at)
+}
+
+pub fn twice_of<C: Plays>(sides: Sides, player: Player, at: At) -> usize {
+    let world = played::<C>(sides, player, true, at).1;
     let id = |request: &crate::wire::Request| match request {
         crate::wire::Request::Find(find) => Some(find.id),
         crate::wire::Request::Read(read) => Some(read.id),
@@ -114,7 +123,7 @@ pub fn own_reads(player: Player) -> (usize, Vec<(Source, Key, String)>) {
     )
 }
 
-pub(crate) fn act_first(world: &mut World, first: &mut Consumer, at: At) {
+pub(crate) fn act_first<C: Plays>(world: &mut World, first: &mut C, at: At) {
     let step = need("orion", &[], 1);
     world.provider.controls.delay = match at {
         At::BindInFlight => 6,
@@ -133,7 +142,7 @@ pub(crate) fn act_first(world: &mut World, first: &mut Consumer, at: At) {
     }
 }
 
-pub(crate) fn act_second(world: &mut World, second: &mut Consumer, at: At) -> View {
+pub(crate) fn act_second<C: Plays>(world: &mut World, second: &mut C, at: At) -> View {
     let step = need("orion", &[], 1);
     let late = if at == At::StepDone { 0 } else { 3 };
     world.provider.controls.delay = if at == At::BindInFlight { late } else { 0 };
@@ -146,7 +155,7 @@ pub(crate) fn act_second(world: &mut World, second: &mut Consumer, at: At) -> Vi
     View {
         bind,
         verdict,
-        record: second.record.clone(),
+        record: second.record().to_vec(),
         kept: second.kept_keys(),
         reads: (p1, o2),
     }

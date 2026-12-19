@@ -1,6 +1,8 @@
+use crate::consumer::Consumer;
 use crate::flaw::Flaw;
 use crate::host::{ClockKind, DrawKind, under};
-use crate::restart::{At, learned, play, twice};
+use crate::plays::Plays;
+use crate::restart::{At, learned, play_of, twice_of};
 use crate::scenes::Player;
 use crate::sides::{Picks, Sides};
 use crate::step::Verdict;
@@ -33,9 +35,18 @@ impl Cell {
 }
 
 pub fn cell(clock: ClockKind, draws: DrawKind, sides: Sides, player: Player, at: At) -> Cell {
-    under(clock, draws, || {
-        let with = play(sides, player, true, at);
-        let without = play(sides, player, false, at);
+    cell_of::<Consumer>((clock, draws), sides, player, at)
+}
+
+pub fn cell_of<C: Plays>(
+    ports: (ClockKind, DrawKind),
+    sides: Sides,
+    player: Player,
+    at: At,
+) -> Cell {
+    under(ports.0, ports.1, || {
+        let with = play_of::<C>(sides, player, true, at);
+        let without = play_of::<C>(sides, player, false, at);
         let items = match &with.verdict {
             Verdict::Go(evidence) => evidence.items.len(),
             _ => 0,
@@ -43,7 +54,7 @@ pub fn cell(clock: ClockKind, draws: DrawKind, sides: Sides, player: Player, at:
         Cell {
             learned: learned(&with, &without),
             items,
-            twice: twice(sides, player, at),
+            twice: twice_of::<C>(sides, player, at),
         }
     })
 }
@@ -55,7 +66,7 @@ pub fn greens(clock: ClockKind, draws: DrawKind, sides: Sides, player: Player) -
 
 mod ends;
 
-pub use ends::{Ending, Laid, ending, seeded, verdict_items};
+pub use ends::{Ending, Laid, ending, ending_of, seeded, seeded_by_rule, twinned, verdict_items};
 
 const fn picked(name: &'static str, picks: Picks) -> Player {
     Player {

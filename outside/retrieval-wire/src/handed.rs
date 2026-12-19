@@ -80,6 +80,30 @@ pub fn judge_since(
     from: usize,
     kept_before: &[(Source, Key)],
 ) -> Handed {
+    let (record, kept) = (&consumer.record, consumer.kept_keys());
+    judge_parts(
+        asker,
+        provider,
+        record,
+        kept,
+        need,
+        verdict,
+        from,
+        kept_before,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn judge_parts(
+    asker: &Asker,
+    provider: &Provider,
+    record: &[Entry],
+    kept_now: Vec<(Source, Key)>,
+    need: &Need,
+    verdict: &Verdict,
+    from: usize,
+    kept_before: &[(Source, Key)],
+) -> Handed {
     let answer = asker.answer(provider, need);
     let mut tags = BTreeSet::new();
     let (name, items, cut) = match verdict {
@@ -91,7 +115,7 @@ pub fn judge_since(
         Entry::Gap(lack) => Some((lack.source, lack.key)),
         _ => None,
     };
-    let since = consumer.record.iter().skip(from);
+    let since = record.iter().skip(from);
     let lacks: Vec<(Source, Option<Key>)> = since.filter_map(lacking).collect();
     let recorded = |source: Source| lacks.iter().any(|(at, _)| *at == source);
     for item in items {
@@ -107,7 +131,7 @@ pub fn judge_since(
     let named = lacks
         .iter()
         .filter_map(|(source, key)| Some((*source, (*key)?)));
-    let kept = consumer.kept_keys().into_iter();
+    let kept = kept_now.into_iter();
     let kept = kept.filter(|slot| !kept_before.contains(slot));
     let known: Vec<(Source, Key)> = kept.chain(named).collect();
     if known
