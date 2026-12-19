@@ -91,6 +91,9 @@ pub struct Picks {
     pub rebinds: bool,
     pub ids_from_both: bool,
     pub own_reads_local: bool,
+    pub ids_minted: bool,
+    pub clock_stands_still: bool,
+    pub draw_repeats: bool,
 }
 
 impl Picks {
@@ -106,6 +109,9 @@ impl Picks {
         rebinds: false,
         ids_from_both: false,
         own_reads_local: false,
+        ids_minted: false,
+        clock_stands_still: false,
+        draw_repeats: false,
     };
 
     pub const RULED: Picks = Picks {
@@ -131,5 +137,8 @@ impl Picks {
         rebinds: false,
         ids_from_both: false,
         own_reads_local: false,
+        ids_minted: false,
+        clock_stands_still: false,
+        draw_repeats: false,
     };
 }

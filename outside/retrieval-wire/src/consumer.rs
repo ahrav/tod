@@ -96,6 +96,7 @@ pub struct Consumer {
     bound_as: Option<(&'static str, Vec<Source>, Option<&'static str>)>,
     acts_for: &'static str,
     ids: u64,
+    drawn: u64,
     seen: BTreeMap<(Source, Key), Revision>,
     kept: BTreeMap<(Source, Key), Kept>,
     pub record: Vec<Entry>,
@@ -111,9 +112,11 @@ impl Consumer {
 
     pub fn started(config: Config, picks: Picks, mut store: Store) -> Self {
         store.starts += 1;
+        let life = if picks.draw_repeats { 0 } else { store.starts };
         Consumer {
             config,
             picks,
+            drawn: life.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5DEE_CE66_D1CE_4E5B,
             store,
             ..Consumer::default()
         }
@@ -174,9 +177,27 @@ impl Consumer {
         }
     }
 
-    fn next_id(&mut self, binding: BindingId) -> RequestId {
+    fn minted(&mut self, binding: BindingId, now: Tick) -> RequestId {
+        let at = if self.picks.clock_stands_still {
+            0
+        } else {
+            now
+        };
+        let step = self.drawn.wrapping_mul(6_364_136_223_846_793_005);
+        self.drawn = step.wrapping_add(1_442_695_040_888_963_407);
+        let draw = self.drawn >> 32;
+        match self.picks.ids_from_both {
+            true => RequestId(((at & 0xffff) << 48) | ((binding.0 & 0xffff) << 32) | draw),
+            false => RequestId(((at & 0xffff_ffff) << 32) | draw),
+        }
+    }
+
+    fn next_id(&mut self, binding: BindingId, now: Tick) -> RequestId {
         if self.flaw != Flaw::ReusesIds || self.ids == 0 {
             self.ids += 1;
+        }
+        if self.picks.ids_minted && self.flaw != Flaw::CounterAlone {
+            return self.minted(binding, now);
         }
         let both = (self.store.starts << 44) | ((binding.0 & 0x3fff_ffff) << 14) | self.ids;
         match (self.flaw, self.picks.ids_from_store) {

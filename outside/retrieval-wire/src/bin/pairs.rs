@@ -6,7 +6,9 @@ use retrieval_wire::scenes::{Player, RULED};
 use retrieval_wire::seeded::pair::{Counts, Setup, pairs};
 use retrieval_wire::sides::Sides;
 use retrieval_wire::start::{WAYS, Way};
-use retrieval_wire::wrong::{BOTH, BY_BINDING, OWN_LOCAL, RESUMES_LOCAL, wrong};
+use retrieval_wire::wrong::{
+    BOTH, BY_BINDING, MINTED, MINTED_BOUND, OWN_LOCAL, RESUMES_LOCAL, wrong,
+};
 
 fn summed(seeds: u64, sequences: u64, setup: &Setup) -> Counts {
     let mut sum = Counts::default();
@@ -93,6 +95,17 @@ fn main() {
                 let setup = setup(sides, way, kind, player);
                 line("ids", provider, &setup, &summed(seeds, sequences, &setup));
             }
+        }
+    }
+    for (provider, sides) in [providers[0], providers[2]] {
+        for player in MINTED.into_iter().chain(MINTED_BOUND) {
+            let setup = setup(sides, Way::Claimed, Crash::Death, player);
+            line(
+                "minted",
+                provider,
+                &setup,
+                &summed(seeds, sequences, &setup),
+            );
         }
     }
     println!(

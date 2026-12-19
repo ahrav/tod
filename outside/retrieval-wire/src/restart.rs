@@ -78,6 +78,25 @@ pub fn play(sides: Sides, player: Player, entries: bool, at: At) -> View {
     act_second(&mut world, &mut second, at)
 }
 
+pub fn twice(sides: Sides, player: Player, at: At) -> usize {
+    let mut world = world(sides, true);
+    let config = config(true);
+    let mut first = make_with(config.clone(), player.flaw, player.picks, Store::default());
+    act_first(&mut world, &mut first, at);
+    let mut second = make_with(config, player.flaw, player.picks, first.store());
+    act_second(&mut world, &mut second, at);
+    let id = |request: &crate::wire::Request| match request {
+        crate::wire::Request::Find(find) => Some(find.id),
+        crate::wire::Request::Read(read) => Some(read.id),
+        crate::wire::Request::Bind(_) => None,
+    };
+    let mut ids: Vec<crate::wire::RequestId> = world.provider.log.iter().filter_map(id).collect();
+    let sent = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    sent - ids.len()
+}
+
 pub fn own_reads(player: Player) -> (usize, Vec<(Source, Key, String)>) {
     let mut world = world(Sides::FIRST, true);
     let mut consumer = make_with(config(true), player.flaw, player.picks, Store::default());

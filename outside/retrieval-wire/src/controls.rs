@@ -189,3 +189,21 @@ pub fn matrix() -> Matrix {
         red,
     }
 }
+
+pub fn red_trials(player: Player) -> Vec<String> {
+    let player = Player {
+        picks: Picks {
+            rebinds: true,
+            ..player.picks
+        },
+        ..player
+    };
+    let counts = |trial: &&Trial| (trial.run)(AGAIN) && !(trial.run)(player);
+    let red = trials()
+        .iter()
+        .filter(counts)
+        .map(|trial| trial.name.clone())
+        .collect();
+    marks::take();
+    red
+}

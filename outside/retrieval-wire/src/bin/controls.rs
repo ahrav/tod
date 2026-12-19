@@ -1,7 +1,7 @@
-use retrieval_wire::controls::{Matrix, matrix};
+use retrieval_wire::controls::{Matrix, matrix, red_trials};
 use retrieval_wire::marks::INPUTS;
 use retrieval_wire::smallest::{Smallest, least};
-use retrieval_wire::wrong::BET_16;
+use retrieval_wire::wrong::{BET_16, MINTED, MINTED_BOUND};
 
 fn kind(control: &str) -> &'static str {
     match INPUTS.contains(&control) {
@@ -133,4 +133,14 @@ fn main() {
     report("bet 16", &matrix, &all[..BET_16]);
     report("bets 16 and 17", &matrix, earlier);
     report("bets 16 to 18", &matrix, &all);
+    for player in MINTED.into_iter().chain(MINTED_BOUND) {
+        let red = red_trials(player);
+        let names: Vec<&str> = red.iter().map(String::as_str).collect();
+        println!(
+            "minted\t{}\tred trials {}\t{}",
+            player.name,
+            red.len(),
+            list(&names)
+        );
+    }
 }

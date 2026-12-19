@@ -49,7 +49,7 @@ impl Consumer {
             (every || principals.contains(acts_for)).then_some(*key)
         };
         let candidates: BTreeSet<Key> = self.config.own.iter().filter_map(permitted).collect();
-        let id = self.next_id(binding.id);
+        let id = self.next_id(binding.id, link.now());
         let deadline = link.now() + wait;
         let find = Find {
             binding: binding.id,

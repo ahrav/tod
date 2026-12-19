@@ -4,11 +4,13 @@ use retrieval_wire::ends::{
 use retrieval_wire::files::Crash;
 use retrieval_wire::lives::{crash_rows, race};
 use retrieval_wire::onfile::{Laid, Row, row, rows, two_alive};
-use retrieval_wire::restart::rows_for;
+use retrieval_wire::restart::{learned, play, rows_for, twice};
 use retrieval_wire::scenes::RULED;
 use retrieval_wire::sides::Sides;
 use retrieval_wire::start::{Op, WAYS, Way};
-use retrieval_wire::wrong::{BOTH, OWN_LOCAL, RESUMES_LOCAL, RESUMES_REVISIONS};
+use retrieval_wire::wrong::{
+    BOTH, MINTED, MINTED_BOUND, OWN_LOCAL, RESUMES_LOCAL, RESUMES_REVISIONS,
+};
 
 fn before(op: Option<Op>) -> &'static str {
     op.map_or("the start ends whole", Op::name)
@@ -94,6 +96,35 @@ fn files() {
     }
 }
 
+fn minted() {
+    println!(
+        "minted\tconsumer\tat the restart\titems\tthe second principal learns\trequest ids the provider received twice"
+    );
+    for player in MINTED.into_iter().chain(MINTED_BOUND) {
+        for at in FORMS {
+            let with = play(Sides::FIRST, player, true, at);
+            let without = play(Sides::FIRST, player, false, at);
+            let items = match &with.verdict {
+                retrieval_wire::step::Verdict::Go(evidence) => evidence.items.len(),
+                _ => 0,
+            };
+            let (name, learned) = (player.name, learned(&with, &without));
+            let twice = twice(Sides::FIRST, player, at);
+            println!("minted\t{name}\t{}\t{items}\t{learned}\t{twice}", at.name());
+        }
+        let rows = rows_for(&[player]);
+        let learns = rows.iter().filter(|row| row.learned != "nothing").count();
+        let alive = two_alive(Sides::FIRST, player, false);
+        println!(
+            "minted rows\t{}\trows {}\tlearn {learns}\ttwo alive at once: items {}, words {:?}",
+            player.name,
+            rows.len(),
+            alive.items,
+            alive.tags
+        );
+    }
+}
+
 fn sums(consumer: &str, rows: &[Row]) {
     for way in WAYS {
         for kind in [Crash::Death, Crash::Power] {
@@ -118,6 +149,7 @@ fn main() {
     crashes();
     races();
     files();
+    minted();
     ends();
 }
 

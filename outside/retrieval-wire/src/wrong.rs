@@ -61,6 +61,52 @@ pub const RESUMES_REVISIONS: Player = Player {
     picks: Picks::RULED,
 };
 
+const MINTS: Picks = Picks {
+    ids_from_store: false,
+    ids_minted: true,
+    ..Picks::RULED
+};
+
+const fn minted(name: &'static str, still: bool, repeats: bool, bound: bool) -> Player {
+    Player {
+        name,
+        flaw: Flaw::None,
+        picks: Picks {
+            clock_stands_still: still,
+            draw_repeats: repeats,
+            ids_from_both: bound,
+            ..MINTS
+        },
+    }
+}
+
+pub const MINTED: [Player; 4] = [
+    minted("ids minted from the clock and a draw", false, false, false),
+    minted("minted, the clock stands still", true, false, false),
+    minted("minted, the draw repeats", false, true, false),
+    minted(
+        "minted, the clock stands still and the draw repeats",
+        true,
+        true,
+        false,
+    ),
+];
+
+pub const MINTED_BOUND: [Player; 2] = [
+    minted(
+        "ids minted from the clock, a draw and the binding's id",
+        false,
+        false,
+        true,
+    ),
+    minted(
+        "minted with the binding's id, the clock stands still and the draw repeats",
+        true,
+        true,
+        true,
+    ),
+];
+
 pub fn wrong() -> Vec<Player> {
     let ruled = Picks::RULED;
     let mut players: Vec<Player> = FLAWS.iter().map(|entry| flawed(entry.0)).collect();
