@@ -99,6 +99,12 @@ impl Picks {
         every_gap_lacks: false,
     };
 
+    pub const RULED: Picks = Picks {
+        ids_from_store: true,
+        every_gap_lacks: true,
+        ..Picks::NONE
+    };
+
     pub const WIDE: Picks = Picks {
         takes_bare_binding: true,
         ids_from_store: true,

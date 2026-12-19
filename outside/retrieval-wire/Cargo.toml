@@ -36,3 +36,7 @@ required-features = ["mutants"]
 [[bin]]
 name = "judged"
 required-features = ["mutants"]
+
+[[bin]]
+name = "ruled"
+required-features = ["mutants"]

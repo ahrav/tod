@@ -34,6 +34,12 @@ pub const WIDE: Player = Player {
     picks: Picks::WIDE,
 };
 
+pub const RULED: Player = Player {
+    name: "ruled",
+    flaw: Flaw::None,
+    picks: Picks::RULED,
+};
+
 pub const WIDE_OTHER: Player = Player {
     name: "wide, a source left out is whole",
     flaw: Flaw::None,
