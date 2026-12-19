@@ -717,7 +717,12 @@ fn frames(dir: &Path) -> u64 {
 /// to the log and the file's length when that handle opened. Each commit follows a call of `now`.
 fn put_rows(smalls: usize) -> Vec<(&'static str, u64, u64)> {
     let dir = fresh(&format!("standing-puts-{smalls}"));
-    let store = SqliteStore::create(&dir, clock()).expect("create");
+    let reading = Arc::new(AtomicU64::new(AT));
+    let ticking = || -> crate::HostClock {
+        let reading = Arc::clone(&reading);
+        Arc::new(move || at(reading.fetch_add(1, Ordering::Relaxed)))
+    };
+    let store = SqliteStore::create(&dir, ticking()).expect("create");
     fill_sized(&store, 0, 0, smalls);
     drop(store);
     let mut mint = Mint::new();
@@ -780,7 +785,7 @@ fn put_rows(smalls: usize) -> Vec<(&'static str, u64, u64)> {
     ];
     let mut rows = Vec::new();
     for (name, commits) in runs {
-        let store = SqliteStore::open(&dir, clock()).expect("open the filled store");
+        let store = SqliteStore::open(&dir, ticking()).expect("open the filled store");
         let (file, log) = lengths(&dir);
         assert_eq!(log, 0, "the log is empty behind an open");
         for commit in commits {
