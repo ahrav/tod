@@ -240,6 +240,9 @@ impl Faults {
     }
 
     /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
+    /// `named` reads the handles again and returns `None` when no handle holds a fault at that read; otherwise
+    /// it returns a `FAULTED` refusal whose entry names `data.join(RECORDS)` for records, `data.join(BLOBS)` for
+    /// blobs, and `data.join(SPOOL)` for either spool or producer.
     #[must_use]
     pub fn named(&self, data: &Path) -> Option<Refusal> {
         let (part, found) = match self.first()? {
@@ -273,7 +276,7 @@ enum Faulted {
 }
 
 /// The health status and the refusal returned by `named` share the same fault reason.
-const FAULTED: Reason = Reason::Stores;
+pub(super) const FAULTED: Reason = Reason::Stores;
 
 #[must_use]
 pub fn run(

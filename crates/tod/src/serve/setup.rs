@@ -20,7 +20,7 @@ use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::Stops;
-use super::health::{Reason, Refusal, refused};
+use super::health::{Reason, Refusal, refused, refused_at};
 use super::host::{HostFns, XFS};
 use super::layout::{Layout, SINK, SPOOL};
 use super::stop::Stop;
@@ -121,11 +121,6 @@ pub fn set_up_named(
         found => return Err(Refusal::new(Reason::Stores, data.display(), stated(found))),
     };
     open(layout, store_clock, lease, fns)
-}
-
-#[cfg(test)]
-fn described(path: &Path) -> String {
-    stated(fs::symlink_metadata(path))
 }
 
 fn stated(found: io::Result<fs::Metadata>) -> String {
@@ -290,8 +285,10 @@ fn register(
     (clock, entropy): (&dyn Clock, &dyn Entropy),
     stops: &Stops,
 ) -> Result<(), Refusal> {
-    let records = |error| refused(Reason::Stores, staging.join(RECORDS).display())(error);
-    let now = made.records.now().map_err(records)?;
+    let now = made
+        .records
+        .now()
+        .map_err(refused_at(Reason::Stores, staging, RECORDS))?;
     let scope = ScopeId::mint(clock.now(), entropy.next_u128())
         .filter(|scope| *scope != ScopeId::STORE)
         .ok_or_else(|| {
@@ -303,8 +300,9 @@ fn register(
         Authority::empty().with_read(compartment),
         |authority, destination| authority.with_publish(destination.clone()),
     );
-    let blobs = |error| refused(Reason::Stores, staging.join(BLOBS).display())(error);
-    made.blobs.put(compartment, &[]).map_err(blobs)?;
+    made.blobs
+        .put(compartment, &[])
+        .map_err(refused_at(Reason::Stores, staging, BLOBS))?;
     stops(Stop::BlobPut);
     let record = Scope::new(
         scope,
@@ -317,8 +315,8 @@ fn register(
     let registration = Transaction::new()
         .put(Record::Scope(record), Expect::Absent)
         .put(Record::SourceCursor(cursor), Expect::Absent);
-    let records = |error| refused(Reason::Stores, staging.join(RECORDS).display())(error);
-    made.records.commit(registration).map_err(records)?;
+    let commit = made.records.commit(registration);
+    commit.map_err(refused_at(Reason::Stores, staging, RECORDS))?;
     stops(Stop::Registered);
     Ok(())
 }
@@ -412,7 +410,7 @@ mod tests {
     use std::fs::{self, DirBuilder, Permissions};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 
-    use super::{compartments, described, private, unmade};
+    use super::{compartments, private, stated, unmade};
     use crate::stores::{self, Scratch};
 
     #[test]
@@ -434,6 +432,13 @@ mod tests {
             unmade(Some(&var), &denied),
             (named, format!("{read}: {denied}"))
         );
+        let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
+        assert_eq!(absent.kind(), read.kind());
+        assert_ne!(absent.to_string(), read.to_string());
+        assert_eq!(
+            unmade(Some(&var), &absent),
+            (var.display().to_string(), format!("{read}: {absent}"))
+        );
         let user = ("the run's user".to_owned(), denied.to_string());
         assert_eq!(unmade(None, &denied), user);
         case.remove(&[], &[case.path().to_path_buf()])
@@ -444,6 +449,7 @@ mod tests {
         let binary = std::env::current_exe().expect("the test binary");
         let root = binary.parent().expect("the test binary's directory");
         let case = Scratch::new(root, "setup-described").expect("a new scratch directory");
+        let described = |path: &std::path::Path| stated(fs::symlink_metadata(path));
         let at = |name| case.path().join(name);
         let (dir, file, second, link, absent) = (
             at("dir"),

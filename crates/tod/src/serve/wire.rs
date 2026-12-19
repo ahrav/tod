@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::{
     collections::BTreeSet,
     fmt::Display,
-    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddrV4},
 };
 
@@ -129,10 +128,7 @@ pub fn wire(
     let lock = match stores::lock(layout.tod()) {
         Ok(lock) => lock,
         Err(Unlocked::Held) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "tod serve: another process holds the root"
-            );
+            super::said("another process holds the root");
             return None;
         }
         Err(Unlocked::Failed(kind)) => return said(layout.tod().display(), kind),
@@ -209,16 +205,14 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
     };
     let tried = SocketAddrV4::new(host, args.port());
     let failed = |error| {
-        let anchor = matches!(error, ListenerError::Anchor);
-        let reason = if anchor {
-            Reason::Gate
-        } else {
-            Reason::Listener
-        };
-        let at = if matches!(error, ListenerError::Bind(_)) {
-            tried
-        } else {
-            asked
+        let (reason, at) = match error {
+            ListenerError::Key => (Reason::Listener, "the key and the chain's leaf".to_owned()),
+            ListenerError::Chain => (Reason::Listener, "the certificate chain".to_owned()),
+            ListenerError::Anchor => (Reason::Gate, "the trust anchor".to_owned()),
+            ListenerError::Bind(_) => (Reason::Listener, tried.to_string()),
+            ListenerError::Address | ListenerError::Spawn(_) => {
+                (Reason::Listener, asked.to_string())
+            }
         };
         Refusal::new(reason, at, format!("{error:?}"))
     };
@@ -307,8 +301,7 @@ fn registered_in(
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
     let last = opened.spool.last(&setup::source());
-    let spool =
-        |error| super::health::refused(Reason::Spool, at(super::layout::SPOOL).display())(error);
+    let spool = super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let last = last.map_err(spool)?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());

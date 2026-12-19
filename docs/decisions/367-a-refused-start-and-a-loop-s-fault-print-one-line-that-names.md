@@ -15,7 +15,8 @@ the state of an entry that a check refused, read from the metadata that the chec
 of the entry's path, the listing's entry for a compartment file, the pinned descriptor for the sink), so that
 describing it opens nothing and lists nothing: `a directory, mode 0750, user 1000`, `a file, mode 0640, user
 1000, 2 names`, `a link`, `another kind of entry`, or the read's own error. A directory that `Layout::made`
-could not make prints its state ahead of the making's error, or that error once where the read of its state
+could not make, `var` or `var/tod`, prints the state that one `fs::symlink_metadata` read finds after the
+failed making, which is what that later read observed, ahead of the making's error, or that error once where the read of its state
 fails with the same text. The line is lower case where its text is the service's own and ends with no full
 stop, as the landed `tod serve: another process holds the root` stands; that line keeps its bytes for a held
 lock of `var/tod`.
@@ -25,9 +26,14 @@ through `setup::set_up_named`; `setup::set_up` keeps its signature and answers t
 `tod load concurrent` and the drills, which run the set-up too, print nothing of it. Two functions print: the
 arm of `wire::wire` that writes `unhealthy` prints the refusal's line behind that write, whatever the write
 answered, and the entry prints the line of each of its own ends. Each line goes to standard error in one
-`write_all`. The two lines behind the loop, a loop's fault and a start line that was not flushed, are written
-by a thread of their own that the entry waits on for `run::IDLE`, so a standard error that blocks holds the
-exit for that bound alone. `wire::registered` keeps its signature and answers the refusal's reason for the
+`write_all`. Each line but two is written by a thread of its own that the caller waits on for `run::IDLE`
+(`serve::said`), so a standard error that blocks holds a refused start, or the exit behind the loop, for that
+bound alone, with its lock and its lease. That thread writes through a duplicate of descriptor 2, or through
+`std::io::stderr()` where `try_clone_to_owned` fails, so a caller that holds standard error's lock across the
+entry still receives the line. Where `said` cannot spawn the thread, the end writes no line and returns its
+status at once. The two lines of `listener_down`, whose ends follow a failed spawn of a listener's worker or of
+the start line's thread, are written on the calling thread, as is the base's usage line.
+`wire::registered` keeps its signature and answers the refusal's reason for the
 drills, as `setup::set_up` does; the wiring reads `registered_in`, which takes the data directory's path for
 its lines. A start that is admitted and a pass of the loop run the same calls as before; each text is built on
 a refusal alone.
@@ -43,18 +49,18 @@ The lines, with the root `/r`, behind `tod serve: `:
 | the write of `starting`, or the settled write | `root: /r/var/tod/health.json: <the error>` |
 | `var/tod/client` cannot be made | `listener: /r/var/tod/client: <the error>` |
 | a reference is absent, or the reader did not read it | `listener: the key reference: absent`; `listener: the chain reference: <the reader's fault word>`; `gate: the anchor reference: <the reader's fault word>` |
-| the anchor's bundle, the listener's making or its bind | `gate: the trust anchor: <the error>`; `listener: 127.0.0.1:8443: Bind(AddrInUse)`, where a bind's address is the one the bind used: `--bind` for a wired gate and `127.0.0.1` for an unwired one; the listener's making names the `--bind` address |
+| the anchor's bundle, the listener's making or its bind | `gate: the trust anchor: <the error>`; `listener: 127.0.0.1:8443: Bind(AddrInUse)`, where a bind's address is the one the bind used: `--bind` for a wired gate and `127.0.0.1` for an unwired one; the listener's making names a fixed entry for a refused key, chain or anchor (`listener: the key and the chain's leaf: Key`, `listener: the certificate chain: Chain`, `gate: the trust anchor: Anchor`) and the `--bind` address for a refused address or a failed spawn |
 | the random device | `stores: <the device's path>: <the error>` |
 | the spool's directory, its shared lock, the producer's handle, the spool's open | `spool: /r/var/tod/data/spool: <the error>` |
-| the registration's reads | `stores: /r/var/tod/data/records: the store holds another count of source cursors than one`; `stores: /r/var/tod/data/records: the cursor of intake or its scope does not read as a root scope`; `stores: /r/var/tod/data/records: the registration names another compartment, grant or publish set`; `stores: /r/var/tod/data/blobs: the blob of no bytes does not read back: <the error>`, with `absent` in the place of the error where the blob's row is missing and `<n> bytes` where it reads back other bytes |
+| the registration's reads | `stores: /r/var/tod/data/records: the store holds another count of source cursors than one`; `stores: /r/var/tod/data/records: the cursor of intake or its scope does not read as a root scope`; `stores: /r/var/tod/data/records: the registration names another compartment, grant or publish set`; `stores: /r/var/tod/data/blobs: the blob of no bytes does not read back: <the error>`, with `absent` in the place of the error where the blob's row is missing and `<n> bytes` where a store answers other bytes; a store that checks each read against its hash, as `FsBlobStore` does, prints its own error, `refused: the stored bytes do not match their hash`, for such a row |
 | the spool's last position | `spool: /r/var/tod/data/spool: <the error>`; `spool: /r/var/tod/data/spool: the stored cursor <n> stands past the last position <m>` |
 | the mask | `stores: the process's mask: 0277`; `stores: the process's mask: unreadable` |
 | the file system | `stores: /r/var/tod: file system tmpfs`; `spool: /r/var/tod/data/spool: file system unreadable` |
 | the sync of `var/tod` at each start, and its listing | `stores: /r/var/tod: <the error>` |
 | `data` or one of the parts | `stores: /r/var/tod/data/records/store.db: a file, mode 0640, user 1000, 1 name`; `spool: /r/var/tod/data/spool/spool.db: a file, mode 0400, user 1000, 1 name`; `stores: /r/var/tod/data: a link`; `spool: /r/var/tod/data/spool/spool.db-shm: <its state>` for an index of another kind than a file; `sink: /r/var/tod/data/sink.jsonl: <the error, or the file's state>`; `sink: /r/var/tod/data/sink.jsonl: no open flags for this target` |
-| a compartment file | `stores: /r/var/tod/data/blobs/<32 hex>.db: a link` |
+| a compartment file | `stores: /r/var/tod/data/blobs/<32 hex>.db: a link`; `stores: /r/var/tod/data/blobs: <the error>` for a listing of `data/blobs` that fails |
 | a step of the first start's build (the staging directory, the sink, the stores, the spool, the registration, the rename) | `<word>: <the staging directory or the call's path>: <the error>`, for example `stores: /r/var/tod/setup-<32 hex>: the record store's adapter refused the store: create the store file failed: full error, code 28`; `stores: /r/var/tod/setup-<32 hex>/records: the minted scope id is absent or the store's own` |
-| an engine file beside a closed store | `stores: /r/var/tod/setup-<32 hex>/records/store.db-wal: an engine file beside a closed store` |
+| an engine file beside a closed store | `stores: /r/var/tod/setup-<32 hex>/records/store.db-wal: an engine file beside a closed store`; `spool: /r/var/tod/setup-<32 hex>/spool/spool.db-wal: an engine file beside a closed store` for the staging spool's |
 | the stores' open, the blob root's handle | `stores: /r/var/tod/data: the record store's adapter refused the store: read a store file's metadata failed: I/O error, code 13`; `stores: /r/var/tod/data/blobs: <the fault>` |
 | the worker is not built | `stores: /r/var/tod/data/records: the worker was not built: <the error>` |
 | the listener's workers, the start line's thread | `listener: 127.0.0.1:8443: Spawn(WouldBlock)` for a worker; `listener: 127.0.0.1:8443: <the system's error>` for the start line's thread |
@@ -125,7 +131,8 @@ This entry ends, narrows or adds to these sentences of landed entries, each of w
   standard error, no error value and no text file under the root holds a byte run of a request's payload, of a
   refused body, of a header value or of the listener's key, a path, or an engine's text." The words "a path"
   are narrowed for the line of a refused start, the line of a loop's fault and the `Refusal` value that carries
-  them: each names its entry under the root by `Path::display`. The narrowing covers these lines alone and no
+  them: each that names a path names it by `Path::display`, as an entry under the root, the root as given, or
+  the fixed path of the random device. The narrowing covers these lines alone and no
   answer, request log or health file. The clauses on a request's payload, a refused body, a header value, the
   listener's key and an engine's text stand: a store's fault prints the adapter's own step, class and code.
 

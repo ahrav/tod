@@ -19,6 +19,7 @@ use std::{
     fmt::Display,
     io::Write,
     net::SocketAddr,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
@@ -123,22 +124,26 @@ impl Announcer {
 fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
     let refusal = Refusal::new(Reason::Listener, address, found);
     let _ = health.write(Status::Unhealthy(refusal.reason()));
-    said(refusal)
-}
-
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn said(line: impl Display) -> u8 {
-    let _ = std::io::stderr().write_all(format!("tod serve: {line}\n").as_bytes());
+    let _ = std::io::stderr().write_all(worded(refusal).as_bytes());
     1
 }
 
-/// `said_late` limits the caller's wait for stderr to `run::IDLE` even if the write remains blocked.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn said_late(line: impl Display) -> u8 {
-    let line = format!("tod serve: {line}\n");
+fn worded(line: impl Display) -> String {
+    format!("tod serve: {line}\n")
+}
+
+/// `said` limits the caller's wait for stderr to `run::IDLE` even if the write remains blocked.
+/// Only a successfully spawned `writer` can emit the line; `said` returns 1 on either path.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn said(line: impl Display) -> u8 {
+    let line = worded(line);
     let (written, acknowledged) = mpsc::channel();
     let writer = move || {
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        let _ = match std::io::stderr().as_fd().try_clone_to_owned() {
+            Ok(descriptor) => std::fs::File::from(descriptor).write_all(line.as_bytes()),
+            Err(_) => std::io::stderr().write_all(line.as_bytes()),
+        };
         let _ = written.send(());
     };
     if std::thread::Builder::new().spawn(writer).is_ok() {
@@ -193,9 +198,9 @@ pub fn entry(
         Err(error) => {
             let records = wired.layout.data().join(crate::stores::RECORDS);
             let found = format!("the worker was not built: {error}");
-            let refusal = Refusal::new(Reason::Stores, records.display(), found);
-            let _ = health.write(Status::Unhealthy(refusal.reason()));
-            return said(refusal);
+            let status = run::unhealthy(&mut health);
+            said(Refusal::new(run::FAULTED, records.display(), found));
+            return status;
         }
     };
     let settled = if wired.listener.wired() {
@@ -242,13 +247,13 @@ pub fn entry(
     let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
     if status != 0 {
         if let Some(refusal) = faults.named(wired.layout.data()) {
-            said_late(refusal);
+            said(refusal);
         }
         return status;
     }
     if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
         let found = "the start line was not written inside 100 ms";
-        return said_late(rooted("standard output", found));
+        return said(rooted("standard output", found));
     }
     status
 }

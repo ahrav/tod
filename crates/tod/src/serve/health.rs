@@ -79,6 +79,15 @@ pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnc
     }
 }
 
+/// When used with `map_err`, `refused_at` builds the entry path only on `Err`.
+pub fn refused_at<'a, E: Error>(
+    reason: Reason,
+    dir: &'a std::path::Path,
+    part: &'a str,
+) -> impl FnOnce(E) -> Refusal + 'a {
+    move |error| refused(reason, dir.join(part).display())(error)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Starting,
