@@ -13,6 +13,7 @@ mod layout;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -80,6 +81,7 @@ const HEADER: &str = "read the log's header";
 const TIMEOUT: &str = "set the busy timeout";
 const EMPTY: &str = "empty the spool's log";
 const LOG_SYNC: &str = "sync the spool's log";
+const COMPARE: &str = "compare the log with the engine's index";
 const THRESHOLD: u64 = 1_000;
 const STEP: Duration = Duration::from_micros(100);
 /// The pinned engine's Unix index stores its count of mapped 32 KiB regions in the 16-bit `nRegion` field.
@@ -130,6 +132,8 @@ pub struct IntakeSpool {
 
 struct LiveConnection {
     db: Connection,
+    // Drop the SQLite connection before the share whose last drop closes the crate's descriptors on the index.
+    index_share: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
 }
@@ -144,6 +148,52 @@ impl std::ops::Deref for LiveConnection {
 impl std::ops::DerefMut for LiveConnection {
     fn deref_mut(&mut self) -> &mut Connection {
         &mut self.db
+    }
+}
+
+/// `INDEXES` holds at most one `Index` per key. Its `descriptors` stay open until the last `Share` of that key
+/// drops and closes them while the `list` guard holds the `INDEXES` lock.
+#[derive(Default)]
+struct Index {
+    shares: usize,
+    descriptors: Vec<File>,
+}
+
+static INDEXES: Mutex<BTreeMap<(u64, u64), Index>> = Mutex::new(BTreeMap::new());
+
+fn indexes() -> MutexGuard<'static, BTreeMap<(u64, u64), Index>> {
+    INDEXES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn identity(found: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (found.dev(), found.ino())
+}
+
+struct Share((u64, u64));
+
+impl Share {
+    fn take(path: &Path) -> std::io::Result<Self> {
+        #[cfg(test)]
+        tests::refused("share", 0)?;
+        Ok(Self::keyed(identity(&fs::symlink_metadata(path)?)))
+    }
+
+    fn keyed(key: (u64, u64)) -> Self {
+        indexes().entry(key).or_default().shares += 1;
+        Self(key)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let mut list = indexes();
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.shares -= 1;
+            if entry.shares == 0 {
+                list.remove(&self.0);
+            }
+        }
     }
 }
 
@@ -290,6 +340,7 @@ impl IntakeSpool {
             ],
         )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
+        let share = Share::take(&path).map_err(OpenError::io("read the spool's metadata"))?;
         Self::lay(
             connect(&path)?,
             dir,
@@ -298,6 +349,7 @@ impl IntakeSpool {
             Some(live),
             Some(above),
         )
+        .map(|handle| handle.or_share(share))
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
@@ -319,6 +371,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
+            index_share: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -343,7 +396,7 @@ impl IntakeSpool {
         synced(above.as_ref(), PARENT_SYNC)?;
         write_layout(&connection, base).map_err(OpenError::engine(LAYOUT))?;
         synced(connection.live.as_ref(), DIR_SYNC)?;
-        let LiveConnection { db, live } = connection;
+        let LiveConnection { db, live, .. } = connection;
         Self::adopt(db, &dir.join(FILE_NAME), live, Some(base), &|_| Ok(()))
     }
 
@@ -390,10 +443,17 @@ impl IntakeSpool {
     ///
     /// `open` returns `NoSpoolFile`, `ModeBits`, `ApplicationId`, `Layout`, or `Schema` for the corresponding
     /// validation errors. For other failures, `Failed` identifies the step. In `empty_log`, a busy `BEGIN IMMEDIATE` or
-    /// checkpoint, or a `PRAGMA main.wal_checkpoint(NOOP)` result with a nonzero busy flag or a negative frame count,
-    /// returns `Failed` at "empty the spool's log" with code 5; another engine error of that pragma,
+    /// checkpoint returns `Failed` at "empty the spool's log" with code 5; another engine error of
     /// `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK` or the checkpoint returns `Failed` there with the
-    /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
+    /// engine's code. Under the write lock `rewrite` compares the log with the engine's index header: its admitted
+    /// count is the word at byte 16 of the index, and its copied count the word at byte 96. A log whose header
+    /// salts or `checksum` over the admitted frames differ from the index header's, a log shorter than those
+    /// frames, a copied count above an admitted count of 1 or more, two copies of the index header that differ,
+    /// an index header whose version word is not 3007000, whose byte 12 is not 1 or whose `checksum` over its
+    /// first 40 bytes differs from its words at 40 and 44, and an index header that `indexed` cannot read return
+    /// `Failed` at "compare the log with the engine's index" with code 0 before log sync or checkpointing. A
+    /// failed open, read, write or sync
+    /// of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
     /// The mode checks resolve entries by name, so the
@@ -479,6 +539,9 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
+                // `attempt` keeps the share count for `identity(&file)` above zero across opening and admission.
+                // On success, the kept connection retains its admission share or inherits `attempt`.
+                let attempt = Share::keyed(identity(&file));
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
                         let log = sidecar(&path, "-wal");
@@ -503,14 +566,15 @@ impl IntakeSpool {
                                 }
                                 return Err(error);
                             }
-                            Ok(handle) => return Ok(handle),
+                            Ok(handle) => return Ok(handle.or_share(attempt)),
                         }
                     }
                     Ok((base, log)) => {
                         if let Some(kept) = joined(&connect, &path, user)? {
                             let owed = if log == 0 { Owed::Nothing } else { Owed::Bytes };
                             let live = &mut Some(live);
-                            return Self::admit(kept, &path, live, Some(base), sync, true, owed);
+                            return Self::admit(kept, &path, live, Some(base), sync, true, owed)
+                                .map(|handle| handle.or_share(attempt));
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
@@ -519,7 +583,8 @@ impl IntakeSpool {
                         if !exclusive && code & 0xff == 5 =>
                     {
                         if let Some(kept) = joined(&connect, &path, user)? {
-                            return Self::adopt(kept, &path, Some(live), None, sync);
+                            return Self::adopt(kept, &path, Some(live), None, sync)
+                                .map(|handle| handle.or_share(attempt));
                         }
                         live.unlock().map_err(OpenError::io(LIVE))?;
                     }
@@ -538,6 +603,15 @@ impl IntakeSpool {
         }
     }
 
+    /// `or_share` gives the kept connection `attempt` where its admission took no share of its own.
+    fn or_share(mut self, attempt: Share) -> Self {
+        let connection = self.connection.get_mut();
+        if let Some(connection) = connection.unwrap_or_else(PoisonError::into_inner) {
+            connection.index_share.get_or_insert(attempt);
+        }
+        self
+    }
+
     /// `adopt` uses `Owed::Nothing` for the newly created spool and for a join beside a live connection.
     fn adopt(
         connection: Connection,
@@ -550,6 +624,8 @@ impl IntakeSpool {
         Self::admit(connection, path, live, expected, sync, true, Owed::Nothing)
     }
 
+    /// `admit` keeps the share that `Share::take(path)` returns in the `LiveConnection` until after `db` closes.
+    /// `LiveConnection` drops `db` before `live`, so the connection closes before the directory's lock is released.
     /// When `empty_log` returns an error, `admit` drops the connection before clearing `HOLD`.
     /// An error before the `live.try_lock_shared()` call leaves the file in `held`, so the caller still holds its
     /// lock. If `shared` is `Err`, `connection` owns the file and drops it as `admit` returns the error. When `share`
@@ -566,6 +642,7 @@ impl IntakeSpool {
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
+            index_share: Share::take(path).ok(),
             db: connection,
             live: None,
         };
@@ -611,7 +688,13 @@ impl IntakeSpool {
                 }
                 return Err(OpenError::io(DIR_SYNC)(error));
             }
-            empty_log(&mut connection.db, path, owed, sync)?;
+            empty_log(
+                &mut connection.db,
+                connection.index_share.as_ref(),
+                path,
+                owed,
+                sync,
+            )?;
             if share {
                 let started = std::time::Instant::now();
                 let shared = until(|| started.elapsed(), || live.try_lock_shared());
@@ -1152,6 +1235,7 @@ fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {
 
 fn empty_log(
     connection: &mut Connection,
+    share: Option<&Share>,
     path: &Path,
     owed: Owed,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
@@ -1179,7 +1263,7 @@ fn empty_log(
         return Err(OpenError::Failed { step: LOG, code: 0 });
     }
     if log.read_at(&mut [0], 0).map_err(OpenError::io(LOG_SYNC))? != 0 {
-        rewrite(connection, &log, sync)?;
+        rewrite(connection, share, path, &log, sync)?;
         match checkpoint(connection, "PRAGMA main.wal_checkpoint(TRUNCATE)", true) {
             Ok(Checkpoint::Complete) => {}
             Ok(Checkpoint::Held) => {
@@ -1199,6 +1283,8 @@ fn empty_log(
 
 fn rewrite(
     connection: &Connection,
+    share: Option<&Share>,
+    path: &Path,
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
@@ -1206,44 +1292,108 @@ fn rewrite(
     use std::os::unix::fs::FileExt;
     #[cfg(test)]
     use tests::recorded::FileExt;
-    let size = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(1 << 20);
-    let (held, frames) = connection
-        .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-        })
-        .map_err(OpenError::engine(EMPTY))?;
-    let (0, Ok(frames)) = (held, u64::try_from(frames)) else {
-        return Err(OpenError::Failed {
-            step: EMPTY,
-            code: 5,
-        });
-    };
     let page: i64 = connection
         .query_row("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(EMPTY))?;
-    let end = 32 + frames * (24 + page.unsigned_abs());
+    let frame = 24 + page.unsigned_abs();
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
-    let written = (|| {
-        let mut piece = vec![0; size(end)];
-        let mut at = 0;
-        while at < end {
-            let read = log.read_at(&mut piece[..size(end - at)], at)?;
-            if read == 0 && frames > 0 {
-                return Err(ErrorKind::UnexpectedEof.into());
-            } else if read == 0 {
-                break;
-            }
-            log.write_all_at(&piece[..read], at)?;
-            at += read as u64;
+    let held = (|| {
+        let Some(index) = share.and_then(|share| indexed(share, path)) else {
+            return Ok(false);
+        };
+        let word = |at: usize| u32::from_ne_bytes(index.as_chunks::<4>().0[at / 4]);
+        let sealed = checksum((0, 0), &index[..40], cfg!(target_endian = "big"));
+        if index[..48] != index[48..96]
+            || (word(0), index[12], sealed) != (3_007_000, 1, (word(40), word(44)))
+        {
+            return Ok(false);
         }
-        sync(log)
+        let frames = u64::from(word(16));
+        if frames == 0 {
+            return Ok(true);
+        }
+        let end = 32 + frames * frame;
+        if u64::from(word(96)) > frames || log.metadata()?.len() < end {
+            return Ok(false);
+        }
+        let mut header = [0; 32];
+        log.read_exact_at(&mut header, 0)?;
+        if header[16..24] != index[32..40] {
+            return Ok(false);
+        }
+        log.write_all_at(&header, 0)?;
+        let big = header[3] & 1 == 1;
+        let mut sum = checksum((0, 0), &header[..24], big);
+        let most = frame * ((1 << 20) / frame).max(1);
+        let size = |left: u64| usize::try_from(most.min(left)).unwrap_or(usize::MAX);
+        let (mut piece, each) = (vec![0; size(end - 32)], size(frame));
+        let mut at = 32;
+        while at < end {
+            let piece = &mut piece[..size(end - at)];
+            log.read_exact_at(piece, at)?;
+            for one in piece.chunks(each) {
+                sum = checksum(checksum(sum, &one[..8], big), &one[24..], big);
+            }
+            log.write_all_at(piece, at)?;
+            at += piece.len() as u64;
+        }
+        if sum != (word(24), word(28)) {
+            return Ok(false);
+        }
+        sync(log).map(|()| true)
     })();
     let ended = connection.execute_batch("ROLLBACK");
-    written.map_err(OpenError::io(LOG_SYNC))?;
+    if !held.map_err(OpenError::io(LOG_SYNC))? {
+        return Err(OpenError::Failed {
+            step: COMPARE,
+            code: 0,
+        });
+    }
     ended.map_err(OpenError::engine(EMPTY))
+}
+
+/// `checksum` continues the sum `(first, second)` over each whole 8-byte pair of `bytes`, reading the pair's two
+/// 32-bit words in big-endian order when `big` is true and little-endian order otherwise.
+fn checksum((mut first, mut second): (u32, u32), bytes: &[u8], big: bool) -> (u32, u32) {
+    for pair in bytes.as_chunks::<8>().0 {
+        let word = |at: usize| {
+            let bytes = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
+            if big {
+                u32::from_be_bytes(bytes)
+            } else {
+                u32::from_le_bytes(bytes)
+            }
+        };
+        first = first.wrapping_add(word(0)).wrapping_add(second);
+        second = second.wrapping_add(word(4)).wrapping_add(first);
+    }
+    (first, second)
+}
+
+fn indexed(share: &Share, path: &Path) -> Option<[u8; 100]> {
+    use std::os::unix::fs::FileExt;
+    let name = sidecar(path, "-shm");
+    let named = entry(&name, fs::Metadata::is_file).ok()?;
+    let mut list = indexes();
+    let descriptors = &mut list.get_mut(&share.0)?.descriptors;
+    let mut header = [0; 100];
+    for held in &*descriptors {
+        #[cfg(test)]
+        tests::refused("stat", 0).ok()?;
+        if identity(&held.metadata().ok()?) == identity(&named) {
+            held.read_exact_at(&mut header, 0).ok()?;
+            return Some(header);
+        }
+    }
+    let held = descriptors.push_mut(File::open(name).ok()?);
+    if identity(&held.metadata().ok()?) != identity(&named) {
+        return None;
+    }
+    held.read_exact_at(&mut header, 0).ok()?;
+    Some(header)
 }
 
 fn begin(connection: &Connection) -> Result<Transaction<'_>, Fault> {
@@ -1716,11 +1866,7 @@ fn header_page(path: &Path, log: u64) -> Result<Option<u64>, OpenError> {
     };
     // The magic's low bit names the byte order of the checksum's words; the sums are stored big-endian.
     let big = word(0, true) & 1 == 1;
-    let (mut first, mut second) = (0_u32, 0_u32);
-    for at in (0..24).step_by(8) {
-        first = first.wrapping_add(word(at, big)).wrapping_add(second);
-        second = second.wrapping_add(word(at + 4, big)).wrapping_add(first);
-    }
+    let (first, second) = checksum((0, 0), &header[..24], big);
     let accepted = found.len() == log
         && word(0, true) & !1 == 0x377F_0682
         && word(4, true) == 3_007_000
