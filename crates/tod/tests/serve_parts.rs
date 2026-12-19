@@ -1011,6 +1011,89 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_root_under_restore_is_refused_ahead_of_the_lease_and_of_the_build() {
+        let case = Case::new("setup-restoring-built");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (mark, data, built) = (
+            case.tod().join("restoring"),
+            case.data(),
+            listing(&case.tod()),
+        );
+        symlink(case.dir().join("absent"), &mark).expect("the mark as a link to no target");
+        let text = format!(
+            "stores: {}: the mark of a root under restore",
+            mark.display()
+        );
+        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
+        let watched = [&[data.clone()][..], &parts[..]].concat();
+        let before = listing(&case.tod());
+        let (refused, used) = uses(&case, &watched, || named(&case, fns()));
+        assert_eq!(refused, Some(text), "a built root");
+        assert_eq!(
+            used,
+            Vec::new(),
+            "no open of data or of a store, the lease's look among them"
+        );
+        assert_eq!(listing(&case.tod()), before, "a built root");
+        fs::remove_file(&mark).expect("the mark is removed");
+        drop(set_up(&case, &no_stops()).expect("the built root opens in place"));
+        assert_eq!(listing(&case.tod()), built, "data keeps its inode");
+        case.finish(&[], &[]);
+
+        let case = Case::new("setup-restoring-none");
+        let mark = make_tod(&case).join("restoring");
+        fs::create_dir(&mark).expect("the mark as a directory");
+        let text = format!(
+            "stores: {}: the mark of a root under restore",
+            mark.display()
+        );
+        let before = listing(&case.tod());
+        assert_eq!(named(&case, fns()), Some(text), "a root with no data");
+        assert_eq!(listing(&case.tod()), before, "no staging directory is made");
+        fs::remove_dir(&mark).expect("the mark is removed");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_start_beside_an_entry_that_no_start_makes_builds_nothing_and_names_it() {
+        let rows: [(&[&str], &[&str], usize, &str); 5] = [
+            (&["data.old"], &[], 0, "data.old"),
+            (&["data.new"], &[], 0, "data.new"),
+            (&["data.old", "data.new"], &[], 0, "data.new"),
+            (&[], &["copy"], 0, "copy"),
+            (&["setup-cut-0"], &[], 7, "setup-cut-0"),
+        ];
+        for (dirs, files, staged, first) in rows {
+            let case = Case::new("setup-foreign");
+            let (_, mut made) = leftovers(&case, staged, 0);
+            let tod = case.tod();
+            for dir in dirs {
+                fs::create_dir(tod.join(dir)).expect("a directory that no start makes");
+                made.push(tod.join(dir));
+            }
+            let planted: Vec<PathBuf> = files.iter().map(|file| tod.join(file)).collect();
+            for file in &planted {
+                fs::write(file, "a copy\n").expect("a file that no start makes");
+            }
+            let at = tod.join(first);
+            let text = format!(
+                "stores: {}: an entry that no start makes, beside an absent data",
+                at.display()
+            );
+            let (before, stood) = (listing(&tod), contents(&tod));
+            let left = [&planted[..], &made[..]].concat();
+            let (refused, used) = uses(&case, &left, || named(&case, fns()));
+            assert_eq!(refused, Some(text), "{dirs:?} {files:?} {staged}");
+            assert_eq!(used, Vec::new(), "the refusal opens no planted entry");
+            assert_eq!(listing(&tod), before, "no data and no staging directory");
+            assert_eq!(contents(&tod), stood, "each entry keeps its bytes");
+            case.finish(&planted, &made);
+        }
+    }
+
+    #[test]
     fn a_standing_data_opens_in_place_with_its_sink_bytes_and_leftovers_beside_it_are_not_counted()
     {
         use tod_core::ports::destination::Destination;

@@ -1004,6 +1004,24 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_start_over_a_root_under_restore_ends_unhealthy_and_names_the_entry() {
+        let case = Case::new("serve-setup-restoring");
+        assert_eq!(start(&case), 0);
+        let layout = case.layout();
+        let mark = layout.tod().join("restoring");
+        std::fs::write(&mark, "").expect("the mark as a regular file");
+        let started = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(started.status.code(), Some(1), "{started:?}");
+        let named = format!("{}: the mark of a root under restore", mark.display());
+        assert_eq!(stderr(&started), format!("tod serve: stores: {named}\n"));
+        assert_eq!(support::status(&layout), support::unhealthy("stores"));
+        std::fs::remove_file(&mark).expect("the mark is removed");
+        assert_eq!(start(&case), 0, "the start behind the mark's removal");
+        assert_eq!(support::status(&layout), support::healthy());
+        case.finish();
+    }
+
+    #[test]
     fn a_refusal_of_the_set_up_reaches_standard_error_as_one_line() {
         use std::os::unix::fs::PermissionsExt;
         let case = Case::new("serve-setup-named");
@@ -7222,6 +7240,33 @@ mod cq_17_a_root_has_one_owning_process {
         let err = String::from_utf8_lossy(&absent.stderr);
         assert_eq!(err, "tod status: the stores did not open\n");
         assert!(absent.stdout.is_empty(), "{absent:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn a_word_beside_the_entry_restoring_ends_at_status_1_and_opens_nothing() {
+        let case = Case::new("serve-own-restoring");
+        let layout = case.layout();
+        assert_eq!(start(&case), 0);
+        let data = layout.data().to_path_buf();
+        let mark = layout.tod().join("restoring");
+        std::fs::write(&mark, "").expect("the mark as a regular file");
+        let words = ["status", "pause", "resume", "cancel"];
+        let (ran, events) = watched(&case, &[layout.tod()], || {
+            words.map(|word| command(word, &data))
+        });
+        for (word, ran) in words.iter().zip(&ran) {
+            assert_eq!(ran.status.code(), Some(1), "{word}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{word}: {ran:?}");
+            let err = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(err, format!("tod {word}: the stores did not open\n"));
+        }
+        assert_eq!(events, Vec::new(), "no word opens or changes an entry");
+        std::fs::remove_file(&mark).expect("the mark is removed");
+        succeeded(
+            &command("status", &data),
+            "the status behind the mark's removal",
+        );
         case.finish();
     }
 

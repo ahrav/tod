@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ pub const CLIENT: &str = "client";
 pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
+pub(crate) const RESTORING: &str = "restoring";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
@@ -90,6 +92,21 @@ impl Layout {
         Ok(count)
     }
 
+    /// `foreign` lists `self.tod` and returns the first name in byte order outside `DATA`, `HEALTH`, `HEALTH_NEW`,
+    /// `CLIENT` and the staging names. The listing's descriptor closes before `foreign` returns.
+    pub(crate) fn foreign(&self) -> io::Result<Option<OsString>> {
+        let kept = [DATA, HEALTH, HEALTH_NEW, CLIENT];
+        let mut first: Option<OsString> = None;
+        for entry in fs::read_dir(&self.tod)? {
+            let name = entry?.file_name();
+            let own = kept.iter().any(|kept| name == *kept) || staging(&name);
+            if !own && first.as_ref().is_none_or(|first| name < *first) {
+                first = Some(name);
+            }
+        }
+        Ok(first)
+    }
+
     /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
     /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
     /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
@@ -109,4 +126,12 @@ impl Layout {
         let text = layout.crowded().ok()??;
         Some(format!("{}: {text}", layout.tod().display()))
     }
+}
+
+/// `staging` holds for `setup-` followed by 32 lowercase hexadecimal digits, the name that a first start gives its
+/// staging directory.
+fn staging(name: &OsStr) -> bool {
+    let hex = name.as_encoded_bytes().strip_prefix(b"setup-");
+    let digit = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    hex.is_some_and(|hex| hex.len() == 32 && hex.iter().all(digit))
 }
