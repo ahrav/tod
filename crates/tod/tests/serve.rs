@@ -1292,6 +1292,14 @@ mod sv_16_the_peer_asks_twice {
                 .expect("the answer");
             let step = Step::new(events.clone(), Vec::new(), Vec::new(), StepEnd::Finish);
             assert_eq!(ask(2), RunRequest::CommitStep(step));
+            assert_eq!(
+                runner.log(run),
+                [
+                    RunEvent::Asked(1),
+                    RunEvent::Answered(1, RunReply::WakeContext(context.clone())),
+                    RunEvent::Asked(2),
+                ]
+            );
             runner
                 .answer(run, task, 2, RunReply::Stepped)
                 .expect("the answer");
@@ -1299,16 +1307,7 @@ mod sv_16_the_peer_asks_twice {
                 runner.poll(run, task).expect("a poll"),
                 RunPoll::Ended(RunEnd::Exited)
             );
-            assert_eq!(
-                runner.log(run),
-                [
-                    RunEvent::Asked(1),
-                    RunEvent::Answered(1, RunReply::WakeContext(context)),
-                    RunEvent::Asked(2),
-                    RunEvent::Answered(2, RunReply::Stepped),
-                    RunEvent::Ended(RunEnd::Exited),
-                ]
-            );
+            assert_eq!(runner.log(run), Vec::<RunEvent>::new());
         }
         assert!(matches!(
             FixedPeer.next(Some(&RunReply::Stepped)),
