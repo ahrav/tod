@@ -42,6 +42,8 @@ mod soak;
 mod standins;
 #[path = "../service/support.rs"]
 mod support;
+#[path = "word.rs"]
+mod word;
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -1589,6 +1591,7 @@ fn main() {
             Some("soak-feed") => soak::feed(&root),
             Some("soak-backup") => std::process::exit(copy::backup(&root)),
             Some("soak-check") => std::process::exit(copy::check(&root)),
+            Some("soak-word") => std::process::exit(word::word(&root)),
             Some("soak-report") => soak::report(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),
