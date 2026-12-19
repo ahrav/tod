@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use job_wire::backend::Backend;
 use job_wire::rig::{self as jobs, Controls, Figures};
 use model_wire::rig as models;
 use model_wire::wire::{Outcome, Provider, Rule, WireRequest};
@@ -30,8 +31,11 @@ pub const PASSES: usize = 4_000;
 pub struct Made {
     pub provider: Provider,
     pub controls: Arc<dyn Controls>,
+    pub backend: Option<Arc<Backend>>,
     pub runner: Arc<InMemoryRunner>,
     pub heard: Heard,
+    pub end_instances: bool,
+    pub pause_behind: Option<(&'static str, usize)>,
 }
 
 fn rule() -> Rule {
@@ -57,8 +61,11 @@ pub fn wire(site: &mut Site, parts: Parts, adapters: bool) -> Made {
     Made {
         provider: model.provider,
         controls: pair.controls,
+        backend: pair.backend,
         runner,
         heard,
+        end_instances: false,
+        pause_behind: None,
     }
 }
 
@@ -74,16 +81,18 @@ pub struct Ticker {
     controls: Arc<dyn Controls>,
     finished: Vec<CorrelationId>,
     now: u64,
+    end_instances: bool,
 }
 
 impl Ticker {
     #[must_use]
-    pub fn new(site: Arc<Site>, controls: Arc<dyn Controls>) -> Self {
+    pub fn new(site: Arc<Site>, made: &Made) -> Self {
         Self {
             site,
-            controls,
+            controls: Arc::clone(&made.controls),
             finished: Vec::new(),
             now: site::START,
+            end_instances: made.end_instances,
         }
     }
 
@@ -92,7 +101,7 @@ impl Ticker {
         self.site.set_clock(self.now);
         self.controls.set_clock(self.now);
         let output: Vec<u8> = (0..OUTPUT).map(|n| b"<ok>\xff\n"[n % 6]).collect();
-        for (job, _) in self.controls.submitted() {
+        for (job, instance) in self.controls.submitted() {
             if self.finished.contains(&job) {
                 continue;
             }
@@ -100,6 +109,9 @@ impl Ticker {
             if let Some(arrival) = self.controls.finish(job, b"done") {
                 self.site.push(arrival);
                 self.finished.push(job);
+            }
+            if self.end_instances {
+                self.controls.end(instance);
             }
         }
     }
@@ -134,14 +146,20 @@ pub fn own_loop(site: &Arc<Site>, made: &Made, policy: Option<ModelPolicy>) -> D
         Some(policy) => worker.with_model(policy, Cost::from_billionths(0)),
         None => worker,
     };
-    let mut ticker = Ticker::new(Arc::clone(site), Arc::clone(&made.controls));
+    let mut ticker = Ticker::new(Arc::clone(site), made);
     let mut drive = Drive::default();
-    let (mut rest, started) = (0, Instant::now());
+    let (mut rest, mut met, started) = (0, 0, Instant::now());
     for _ in 0..PASSES {
         match name(&worker.pass().did) {
             Some(name) => {
                 rest = 0;
+                let at = made.pause_behind.filter(|(pass, _)| *pass == name);
                 drive.passes.push(name);
+                met += usize::from(at.is_some());
+                if at.is_some_and(|(_, nth)| nth == met) {
+                    let paused = tod::operator::pause(&site.ports).is_ok();
+                    drive.passes.push(format!("(a pause lands: {paused})"));
+                }
             }
             None => {
                 rest += 1;
@@ -181,7 +199,7 @@ pub fn service_loop(site: &Arc<Site>, made: &Made) -> Drive {
     let mut health = HealthFile::new(&disk.layout, region, clock, stops.clone());
     let runner: Arc<dyn Runner> = made.runner.clone();
     let stepper = Stepper::new(site.ports.clone(), runner).expect("a stepper");
-    let mut ticker = Ticker::new(Arc::clone(site), Arc::clone(&made.controls));
+    let mut ticker = Ticker::new(Arc::clone(site), made);
     let counted = Arc::clone(&passes);
     let mut rest = (0_usize, 0_usize);
     let wait: Wait = Box::new(move |_| {

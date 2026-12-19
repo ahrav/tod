@@ -19,6 +19,7 @@ pub struct Parts {
     pub model: bool,
     pub tool: bool,
     pub effect: bool,
+    pub from: u64,
 }
 
 impl Parts {
@@ -26,16 +27,15 @@ impl Parts {
         model: true,
         tool: true,
         effect: true,
+        from: 0,
     };
     pub const NO_MODEL: Self = Self {
         model: false,
-        tool: true,
-        effect: true,
+        ..Self::ALL
     };
     pub const NO_TOOL: Self = Self {
-        model: true,
         tool: false,
-        effect: true,
+        ..Self::ALL
     };
 }
 
@@ -73,7 +73,7 @@ impl Script {
             asked: Asked::Context,
             pending: Vec::new(),
             job: None,
-            from: 0,
+            from: parts.from,
             reads: 0,
             completed: false,
         }

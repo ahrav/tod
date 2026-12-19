@@ -181,6 +181,27 @@ fn the_entry_serves_an_arrival_through_its_own_peer() {
     assert!(rows["operations"].is_empty() && sink.is_empty());
 }
 
+#[test]
+fn the_entry_starts_a_root_by_the_publish_set_of_its_scope_and_reads_no_cap() {
+    use host_wire::site::{Grant, Site};
+
+    let grants = [
+        ("a publish grant", true, 0, 1),
+        ("a raised cap", false, 1 << 50, 0),
+    ];
+    for (label, publish, cap, expected) in grants {
+        let case = Case::new();
+        drop(Site::disk(&case.root, Grant { publish, cap }));
+        let host = case.host(Box::new(|_, _| {}));
+        let (words, references) = (Case::words(), Case::references());
+        let status = tod::serve::entry(words, &case.root, host, references, &case.client);
+        let label = format!("the entry over a root with {label}");
+        let (rows, _) = case.read(&label, status);
+        assert_eq!(status, expected, "{label}: the entry's status");
+        assert_eq!(rows["tasks"].len(), usize::from(expected == 0), "{label}");
+    }
+}
+
 #[cfg(entry_with)]
 #[test]
 fn an_entry_that_takes_the_adapters_serves_an_arrival_to_its_receipt() {
