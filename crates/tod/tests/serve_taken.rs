@@ -75,6 +75,7 @@ const PAGE_BYTES: usize = 4096;
 const VOLUME_KIB: usize = 64 * 1024;
 const ROUNDS: usize = 12;
 const STARTS: usize = 3;
+const RESTED_STARTS: usize = 8;
 const HOST_DEADLINE: Duration = Duration::from_secs(120);
 
 fn spool_dir(layout: &Layout) -> PathBuf {
@@ -887,7 +888,13 @@ fn full_child(spec: &str) {
     let again = resent(&layout, &sent, len);
     kill::report(&format!("sent again: {}", answers(&again)));
     let freed_at = clock.now();
-    let starts = restarted(&root, &clock, &keys, STARTS);
+    let mut starts = restarted(&root, &clock, &keys, STARTS);
+    let whole = format!("ended {count} of {count}; ");
+    let mut further = 0;
+    while further < RESTED_STARTS && !seen(&layout, &clock, &sent).contains(&whole) {
+        starts.extend(restarted(&root, &clock, &keys, 1));
+        further += 1;
+    }
     let last = LAST_FINISH.load(Ordering::SeqCst).saturating_sub(freed_at) / TERM;
     kill::report(&format!(
         "new starts: {starts:?}; health {}; the last finish {last} lease terms behind the freed space",
@@ -1275,46 +1282,30 @@ fn a_volume_that_fills_under_64_senders_loses_no_taken_delivery_and_heals_with_t
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_volume_that_stays_full_under_restarts_leaves_a_taken_delivery_at_the_restart_bound() {
+fn a_volume_that_stays_full_under_restarts_rests_a_taken_delivery_and_a_later_start_ends_it_done() {
     if !namespaces() {
         return support::waived("taken-full-volume", NAMESPACE);
     }
     let case = Case::new("serve-taken-stuck");
-    let stuck = format!(", 1 at the bound, {RESTART_BOUND} grants at most on an open task");
-    let mut held = Vec::new();
+    let mut rested = Vec::new();
     for free in 31..=36 {
         let role = format!("{FULL}{free} 2 2 0 20");
         let lines = on_a_volume(&case, &format!("vol-{free}"), &role);
         let (freed, end) = (found(&lines, "freed: "), found(&lines, "at the end: "));
         let starts = found(&lines, "new starts: ");
-        judged_whole(freed);
-        if !freed.contains(&stuck) {
-            ended_whole(&format!("{starts}; {end}"), 2);
-            continue;
-        }
-        held.push(free);
         let spent = found(&lines, "starts while full: ");
-        assert!(starts.starts_with("new starts: [\"status 0;"), "{starts}");
-        let holds = [
-            "absent 0, ",
-            "doubled 0, ",
-            "ended 1 of 2; ",
-            "spool: 0 positions behind the last, 0 deliveries, 0 keys; ",
-            "records: 2 keys under events, 2 tasks, 1 done",
-            stuck.as_str(),
-        ];
-        for held in holds {
-            assert!(end.contains(held), "{held}: {end}");
+        eprintln!("taken: rested: free {free}: {spent}; {freed}; {starts}; {end}");
+        judged_whole(freed);
+        ended_whole(&format!("{starts}; {end}"), 2);
+        if freed.contains(", 1 at the bound, ") {
+            rested.push(free);
         }
-        assert_eq!(end.matches("alert kind=restarts ").count(), 1, "{end}");
-        eprintln!("taken: stuck: free {free}: {spent}; {starts}; {end}");
     }
     assert!(
-        !held.is_empty(),
+        !rested.is_empty(),
         "a count of free pages spends a task's grants"
     );
-    eprintln!("taken: stuck: a task stands at the restart bound at {held:?} free pages");
+    eprintln!("taken: rested: a task rested at the restart bound at {rested:?} free pages");
     case.finish();
 }
 

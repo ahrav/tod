@@ -1067,6 +1067,7 @@ impl ScriptedPeer for GivesUp {
 }
 
 const ROUNDS: usize = RESTART_BOUND as usize + 16;
+const RESTED_ROUNDS: usize = 11;
 
 fn restart_alerts(rig: &Rig) -> Vec<(Key, bool)> {
     let status = rig.kernel.status().expect("status");
@@ -1080,8 +1081,7 @@ fn restart_alerts(rig: &Rig) -> Vec<(Key, bool)> {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_and_held() {
+fn past_the_limit_a_run_that_ends_with_no_step_takes_eight_grants_and_a_ninth_behind_the_rest() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "past-limit-bound");
     let now = Arc::new(AtomicU64::new(LATE));
     let (rig, _family, [task, other]) = open(&mut case, "bound", &now);
@@ -1102,7 +1102,7 @@ fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_a
     let mut worker = worker.with_model(policy(), Cost::from_billionths(ROOMY));
     rig.take();
     let (mut ends, mut idle, mut whole) = (Vec::new(), 0, NONE);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         now.fetch_add(NEXT_WAKE_MS, Ordering::Relaxed);
         let mut quiet = 0;
         while quiet < 2 {
@@ -1110,7 +1110,7 @@ fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_a
             whole = whole.and(&rig.take(), 1);
             match pass.did {
                 PassKind::Ended(cause) => {
-                    ends.push(cause);
+                    ends.push((round, cause));
                     break;
                 }
                 PassKind::Idle => quiet += 1,
@@ -1119,8 +1119,14 @@ fn past_the_limit_a_run_that_ends_with_no_step_is_granted_to_the_restart_bound_a
         }
         idle += usize::from(quiet == 2);
     }
-    let granted = RESTART_BOUND as usize;
-    assert_eq!(ends, vec![EndCause::PeerGone; granted], "the runs");
+    let bound = RESTART_BOUND as usize;
+    let rested = bound - 1 + RESTED_ROUNDS;
+    let granted = bound + 1;
+    let rounds: Vec<(usize, EndCause)> = (0..bound)
+        .chain([rested])
+        .map(|round| (round, EndCause::PeerGone))
+        .collect();
+    assert_eq!(ends, rounds, "the runs");
     let replies = replies.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(*replies, vec![REFUSED; granted], "each run's one reply");
     assert_eq!(idle, ROUNDS - granted, "the rounds behind the bound");

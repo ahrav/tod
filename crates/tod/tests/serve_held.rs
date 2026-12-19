@@ -957,6 +957,10 @@ fn child() {
 
 const LIMITED: &str = "limit";
 const LIMITED_ROUNDS: usize = RESTART_BOUND as usize + 4;
+
+/// If a claim at wait `w` brings a task to `RESTART_BOUND`, the tests expect its next claim at
+/// `w + REST_WAITS`.
+const REST_WAITS: usize = 11;
 const LIMIT: usize = 16 * 1024 * 1024;
 const FITS: usize = 100;
 const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -982,8 +986,7 @@ fn append_to(layout: &Layout, bytes: &[u8]) {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_file_size_limit_inside_the_sinks_line_brings_the_task_to_the_restart_bound() {
+fn a_file_size_limit_inside_the_sinks_line_rests_the_task_and_the_repaired_line_ends_it_done() {
     let (case, clock) = publishing("serve-held-limit", &["a"]);
     let empty = sink_line(ZEROS, "", ZEROS, 1).len();
     let fill = "0".repeat(LIMIT - FITS - empty);
@@ -1037,23 +1040,24 @@ fn a_file_size_limit_inside_the_sinks_line_brings_the_task_to_the_restart_bound(
     append_to_sink(&case, &whole.as_bytes()[FITS..]);
     let (steps, later) = looped(&case, &clock, &Plan::straight(), RESTART_BOUND as usize);
     let (fresh, held) = (passes(&steps), Held::read(&case, &clock));
-    let open = (OperationState::Unknown, None, true);
-    assert_eq!(held.stands(operation), open, "behind the repair");
-    assert_eq!(
-        (fresh.claimed, later.len()),
-        (0, 0),
-        "the task stands at the bound"
-    );
-    let by_hand = reconciled_by_hand(&case, &clock, operation);
-    assert_eq!(by_hand, OperationState::Confirmed);
-    let held = Held::read(&case, &clock);
-    let confirmed = (OperationState::Confirmed, Some("line-2".to_owned()), true);
-    assert_eq!(held.stands(operation), confirmed, "by hand");
     eprintln!(
-        "held: limit: behind the repair and {} lease terms more the operation stands Unknown with its \
-         line held and 0 claims; by hand it is Confirmed with line-2",
-        RESTART_BOUND
+        "held: limit: behind the repair and {} lease terms more: claims behind waits {:?}, started {}, \
+         finished {}; runs answered {later:?}; the operation {:?}; the task {:?} with {} grants",
+        RESTART_BOUND,
+        claim_waits(&steps),
+        fresh.started,
+        fresh.finished,
+        held.stands(operation),
+        held.tasks[0].state,
+        held.tasks[0].grants_since_step
     );
+    let confirmed = (OperationState::Confirmed, Some("line-2".to_owned()), true);
+    assert_eq!(held.stands(operation), confirmed, "behind the repair");
+    let rested = RESTART_BOUND as usize - 1 + REST_WAITS - LIMITED_ROUNDS;
+    assert_eq!(claim_waits(&steps), [rested], "the claim behind the rest");
+    assert_eq!((fresh.started, fresh.finished), (1, 1));
+    assert_eq!(held.tasks[0].state, TaskState::Done);
+    assert_eq!(held.lines(), 2, "the sink's lines");
     case.finish();
 }
 
@@ -1247,8 +1251,7 @@ fn alerts(lines: &[String], kind: &str) -> usize {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_partial_line_in_the_sink_brings_its_task_to_the_restart_bound_with_the_operation_open() {
+fn a_partial_line_in_the_sink_rests_both_tasks_and_the_repaired_line_ends_them_done() {
     let (case, clock) = publishing("serve-held-partial", &["a", "b"]);
     let bound = RESTART_BOUND as usize;
     let plan = Plan::of(Bend::Partial, Then::Exit);
@@ -1309,21 +1312,35 @@ fn a_partial_line_in_the_sink_brings_its_task_to_the_restart_bound_with_the_oper
     let file = file.as_mut().expect("the sink's file opens");
     file.write_all(rest.as_bytes()).expect("the line's rest");
     file.sync_data().expect("the repair is synced");
-    let (steps, later) = looped(&case, &clock, &Plan::straight(), bound);
+    let later_rounds = bound + 12;
+    let (steps, later) = looped(&case, &clock, &Plan::straight(), later_rounds);
     let (fresh, held) = (passes(&steps), Held::read(&case, &clock));
-    assert_eq!(held.stands(torn.id), (OperationState::Unknown, None, true));
+    let states: Vec<TaskState> = held.tasks.iter().map(|task| task.state).collect();
     eprintln!(
-        "held: partial: behind the repair and {bound} lease terms more the operation stands Unknown, \
-         receipt stored: false, line held: true; claimed {}, started {}; runs answered {later:?}",
-        fresh.claimed, fresh.started
+        "held: partial: behind the repair and {later_rounds} lease terms more: claims behind waits {:?}, \
+         started {}, finished {}; runs answered {later:?}; the partial line's operation {:?}, the other \
+         {:?}; the tasks {states:?}; the sink holds {} lines",
+        claim_waits(&steps),
+        fresh.started,
+        fresh.finished,
+        held.stands(torn.id),
+        held.stands(other.id),
+        held.lines()
     );
+    let confirmed = (OperationState::Confirmed, Some(LINE.to_owned()), true);
+    assert_eq!(held.stands(torn.id), confirmed, "behind the repair");
+    let second = (OperationState::Confirmed, Some("line-2".to_owned()), true);
+    assert_eq!(held.stands(other.id), second, "behind the repair");
+    let rested = bound - 1 + REST_WAITS - (bound + 4);
+    let claims = [rested, rested, rested + REST_WAITS];
     assert_eq!(
-        (fresh.claimed, fresh.started),
-        (0, 0),
-        "both tasks stand at the bound"
+        claim_waits(&steps),
+        claims,
+        "the second task sends, rests again and finishes"
     );
-    let by_hand = reconciled_by_hand(&case, &clock, torn.id);
-    assert_eq!(by_hand, OperationState::Confirmed);
+    assert_eq!((fresh.started, fresh.finished), (3, 2));
+    assert_eq!(states, [TaskState::Done; 2]);
+    assert_eq!(held.lines(), 2, "the sink's lines");
     case.finish();
 }
 
@@ -1653,14 +1670,15 @@ fn a_grant_ahead_of_the_bound_sends_once_and_the_refused_finish_passes() {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_grant_behind_the_bound_reaches_no_wake_of_a_task_whose_finish_was_refused() {
+fn a_grant_behind_the_bound_reaches_the_wake_behind_the_rest_of_a_task_whose_finish_was_refused() {
     let bound = RESTART_BOUND as usize;
     let (rounds, at) = (bound + 20, bound);
     let name = "serve-held-grant-finish-late";
     let found = granted_as_wired(name, Then::Finish, rounds, &[(at, true)]);
-    assert_eq!(found.claims, (0..bound).collect::<Vec<usize>>());
-    held_at_the_bound(&found);
+    let rested = bound - 1 + REST_WAITS;
+    let claims: Vec<usize> = (0..bound).chain([rested]).collect();
+    assert_eq!(found.claims, claims);
+    sent_once_and_done(&found, rested);
 }
 
 #[test]
@@ -1673,8 +1691,7 @@ fn a_grant_inside_a_park_sends_at_the_parks_deadline() {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_grant_reaches_a_continuing_run_ahead_of_the_bound_and_no_run_behind_it() {
+fn a_grant_reaches_a_continuing_run_ahead_of_the_bound_and_the_run_behind_the_rest() {
     let bound = RESTART_BOUND as usize;
     for at in [3, bound] {
         let name = format!("serve-held-grant-steps-{at}");
@@ -1685,8 +1702,10 @@ fn a_grant_reaches_a_continuing_run_ahead_of_the_bound_and_no_run_behind_it() {
     let (rounds, at) = (bound + 21, bound + 1);
     let name = "serve-held-grant-steps-late";
     let late = granted_as_wired(name, Then::StepOrFinish, rounds, &[(at, true)]);
-    assert_eq!(late.claims, (0..=bound).collect::<Vec<usize>>());
-    held_at_the_bound(&late);
+    let rested = bound + REST_WAITS;
+    let claims: Vec<usize> = (0..=bound).chain([rested]).collect();
+    assert_eq!(late.claims, claims);
+    sent_once_and_done(&late, rested);
 }
 
 #[test]

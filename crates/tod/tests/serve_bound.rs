@@ -1217,26 +1217,28 @@ fn cancelled_inside_a_stand(name: &str, rest: u64) -> (usize, Row) {
     (due, row)
 }
 
-fn stands(row: &Row) {
+fn rested(row: &Row, at: usize, grants: u64) {
     assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
-    assert_eq!(row.claims(), Vec::<usize>::new());
-    assert_eq!((row.held.at_bound(), row.held.done()), (1, 0));
-    assert_eq!(alerts(&row.lines, "restarts"), 1, "{:?}", row.lines);
+    assert_eq!(row.claims(), vec![at]);
+    assert_eq!((row.held.at_bound(), row.held.done()), (0, 1));
+    assert_eq!(
+        row.held.tasks[0].fencing_token.get(),
+        u64::from(RESTART_BOUND) + grants
+    );
+    assert_eq!(alerts(&row.lines, "restarts"), 0, "{:?}", row.lines);
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_record_lock_inside_a_stand_takes_no_claim() {
-    let (_, row) = record_lock_inside_a_stand("serve-stand-records", TEN_TERMS);
-    stands(&row);
+fn a_record_lock_across_a_rests_end_holds_the_claim_to_the_locks_end() {
+    let (freed, row) = record_lock_inside_a_stand("serve-stand-records", TEN_TERMS);
+    rested(&row, freed, 1);
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_pause_inside_a_stand_takes_no_claim() {
+fn a_pause_inside_a_rest_holds_the_claim_to_the_later_of_the_rests_end_and_the_resume() {
     for lift in [-2, 3] {
-        let (_, lift, row) = paused_inside_a_stand("serve-stand-paused", TEN_TERMS, lift);
-        stands(&row);
+        let (due, lift, row) = paused_inside_a_stand("serve-stand-paused", TEN_TERMS, lift);
+        rested(&row, due.max(lift), 1);
         assert_eq!(passes(&row.steps).paused, lift - 1);
     }
 }
@@ -1330,8 +1332,7 @@ fn killed_at_eight_starts(name: &str, terms: usize) -> (Case, StoreClock, Vec<bo
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_kill_behind_the_claim_of_each_of_eight_starts_leaves_the_task_at_the_bound() {
+fn a_kill_behind_the_claim_of_each_of_eight_starts_rests_the_task_ten_lease_terms() {
     let (case, clock, later) = killed_at_eight_starts("serve-stand-killed", 12);
     let held = Held::read(&case.layout(), &clock);
     let lines = status(&case, &clock);
@@ -1346,9 +1347,12 @@ fn a_kill_behind_the_claim_of_each_of_eight_starts_leaves_the_task_at_the_bound(
         held.notes,
         alerts(&lines, "restarts"),
     );
-    assert_eq!(later, vec![false; 12]);
+    let mut claimed = vec![false; 12];
+    claimed[10] = true;
+    assert_eq!(later, claimed);
     assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
-    assert_eq!(task.fencing_token.get(), u64::from(RESTART_BOUND));
+    assert_eq!(task.grants_since_step, RESTART_BOUND + 1);
+    assert_eq!(task.fencing_token.get(), u64::from(RESTART_BOUND) + 1);
     assert_eq!(alerts(&lines, "restarts"), 1, "{lines:?}");
     case.finish();
 }
@@ -1373,23 +1377,25 @@ fn a_day_under(name: &str, shape: Shape) -> Row {
     row
 }
 
+const DAY_CLAIMS: [usize; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 18, 29, 50, 91, 172, 333, 654, 975, 1296, 1617, 1938, 2259, 2580,
+];
+
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_fault_that_stands_a_day_takes_eight_claims() {
-    let bound = RESTART_BOUND as usize;
+fn a_fault_that_stands_a_day_takes_twenty_one_claims() {
     for (shape, entries) in [
         (Shape::BlobLock, 0),
-        (Shape::Submit(Answer::Unavailable), bound),
+        (Shape::Submit(Answer::Unavailable), DAY_CLAIMS.len()),
     ] {
         let row = a_day_under("serve-stand-day", shape);
         assert_eq!((row.ended, row.health.as_str()), (0, "healthy"));
+        assert_eq!(row.claims(), DAY_CLAIMS, "{shape:?}");
+        let count = passes(&row.steps);
         assert_eq!(
-            row.claims(),
-            (0..bound).collect::<Vec<usize>>(),
+            (count.not_started, count.started),
+            (DAY_CLAIMS.len(), 0),
             "{shape:?}"
         );
-        let count = passes(&row.steps);
-        assert_eq!((count.not_started, count.started), (bound, 0), "{shape:?}");
         let ended = (row.held.at_bound(), row.held.done(), row.held.entries());
         assert_eq!(ended, (1, 0, entries), "{shape:?}");
         assert_eq!(alerts(&row.lines, "restarts"), 1, "{:?}", row.lines);
@@ -1551,16 +1557,11 @@ fn a_grant_whose_answer_is_lost_spends_a_grant_and_eight_leave_the_task_at_the_b
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_lost_grant_inside_a_stand_changes_nothing() {
-    for loss in [Loss::Refused, Loss::Unanswered] {
-        let (_, row) = grants_lost_inside_a_stand("serve-stand-lost", loss, TEN_TERMS);
-        stands(&row);
-        assert_eq!(
-            row.held.tasks[0].fencing_token.get(),
-            u64::from(RESTART_BOUND)
-        );
-    }
+fn a_grant_lost_at_a_rests_end_comes_at_the_faults_end_or_behind_one_more_rest() {
+    let (due, row) = grants_lost_inside_a_stand("serve-stand-lost", Loss::Refused, TEN_TERMS);
+    rested(&row, due + 2, 1);
+    let (due, row) = grants_lost_inside_a_stand("serve-stand-lost", Loss::Unanswered, TEN_TERMS);
+    rested(&row, due + 11, 2);
 }
 
 /// Two workers of distinct ids step over one root, each to its first idle step in every round, and the worker
@@ -1647,17 +1648,19 @@ fn two_workers_under_a_blob_lock(
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_between_them() {
+fn two_workers_under_a_blob_lock_take_one_grant_a_lease_term_and_one_behind_the_rest() {
     let bound = RESTART_BOUND as usize;
     let (claims, held) = two_workers_under_a_blob_lock("serve-stand-two", bound - 1, CALM);
     assert_eq!(claims[0].len() + claims[1].len(), bound, "{claims:?}");
     assert_eq!((held.at_bound(), held.done()), (0, 1));
 
     let (claims, held) = two_workers_under_a_blob_lock("serve-stand-two", bound, 3 * CALM);
-    assert_eq!(claims, [vec![0, 2, 4, 6], vec![1, 3, 5, 7]]);
-    assert_eq!((held.at_bound(), held.done(), held.entries()), (1, 0, 0));
-    assert_eq!(held.tasks[0].fencing_token.get(), u64::from(RESTART_BOUND));
+    assert_eq!(claims, [vec![0, 2, 4, 6, 18], vec![1, 3, 5, 7]]);
+    assert_eq!((held.at_bound(), held.done(), held.entries()), (0, 1, 1));
+    assert_eq!(
+        held.tasks[0].fencing_token.get(),
+        u64::from(RESTART_BOUND) + 1
+    );
 }
 
 /// The runner returns `Unavailable` on submit for `RESTART_BOUND` rounds, leaving all `stood` tasks at the
@@ -1709,34 +1712,32 @@ fn arrivals_behind_stood_tasks(stood: usize, waits: usize) -> (BTreeMap<usize, u
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn a_page_of_tasks_at_the_bound_holds_each_later_claim_one_idle_wait_a_page() {
+fn a_batch_behind_one_or_two_pages_of_resting_tasks_is_claimed_whole_one_idle_wait_a_page() {
     let page = tod::serve::run::PAGE.get();
     let (claims, row) = arrivals_behind_stood_tasks(page - 1, 4);
     assert_eq!(claims, BTreeMap::from([(0, 4)]), "below a page, one round");
     assert_eq!((row.held.at_bound(), row.held.done()), (page - 1, 4));
 
     let (claims, row) = arrivals_behind_stood_tasks(page, 8);
-    let expected = BTreeMap::from([(1, 1), (2, 1), (3, 1), (4, 1)]);
-    assert_eq!(claims, expected, "one page, one claim a wait");
+    assert_eq!(claims, BTreeMap::from([(1, 4)]), "one page, one wait");
     assert_eq!((row.held.at_bound(), row.held.done()), (page, 4));
 
-    let (claims, row) = arrivals_behind_stood_tasks(2 * page, 12);
-    let expected = BTreeMap::from([(2, 1), (4, 1), (6, 1), (8, 1)]);
-    assert_eq!(claims, expected, "two pages, one claim in two waits");
+    let (claims, row) = arrivals_behind_stood_tasks(2 * page, 8);
+    assert_eq!(claims, BTreeMap::from([(2, 4)]), "two pages, two waits");
     assert_eq!((row.held.at_bound(), row.held.done()), (2 * page, 4));
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
-fn four_and_eight_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_one_idle_wait_a_page() {
+fn a_batch_behind_three_and_four_pages_of_resting_tasks_waits_three_and_five_to_eight_idle_waits() {
     let page = tod::serve::run::PAGE.get();
-    for pages in [4, 8] {
-        let (claims, row) = arrivals_behind_stood_tasks(pages * page, 4 * pages + 4);
-        let expected: BTreeMap<usize, usize> = (1..=4).map(|nth| (nth * pages, 1)).collect();
-        assert_eq!(claims, expected, "{pages} pages");
-        assert_eq!((row.held.at_bound(), row.held.done()), (pages * page, 4));
-    }
+    let (claims, row) = arrivals_behind_stood_tasks(3 * page, 9);
+    assert_eq!(claims, BTreeMap::from([(3, 4)]), "three pages");
+    assert_eq!((row.held.at_bound(), row.held.done()), (3 * page, 4));
+
+    let (claims, row) = arrivals_behind_stood_tasks(4 * page, 9);
+    let expected = BTreeMap::from([(5, 1), (6, 1), (7, 1), (8, 1)]);
+    assert_eq!(claims, expected, "four pages");
+    assert_eq!((row.held.at_bound(), row.held.done()), (4 * page, 4));
 }
 
 /// One task arrives inside each wait of `lands`, after all `stood` tasks reach the restart bound. Each returned
@@ -1777,7 +1778,7 @@ const LANDS: [usize; 6] = [1, 14, 27, 40, 53, 66];
 const LATER: [usize; 6] = [1, 14, 28, 41, 55, 68];
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn one_arrival_behind_a_page_of_tasks_at_the_bound_waits_one_or_two_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     let pairs = lone_arrivals_behind_stood_tasks(page, &LATER, 74);
@@ -1785,7 +1786,7 @@ fn one_arrival_behind_a_page_of_tasks_at_the_bound_waits_one_or_two_idle_waits()
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn one_arrival_behind_a_page_and_a_half_of_tasks_at_the_bound_waits_one_idle_wait_or_none() {
     let page = tod::serve::run::PAGE.get();
     let pairs = lone_arrivals_behind_stood_tasks(page + page / 2, &LATER, 74);
@@ -1793,7 +1794,7 @@ fn one_arrival_behind_a_page_and_a_half_of_tasks_at_the_bound_waits_one_idle_wai
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn one_arrival_behind_two_pages_of_tasks_at_the_bound_waits_two_to_five_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     let pairs = lone_arrivals_behind_stood_tasks(2 * page, &LANDS, 78);
@@ -1801,7 +1802,7 @@ fn one_arrival_behind_two_pages_of_tasks_at_the_bound_waits_two_to_five_idle_wai
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn one_arrival_behind_two_pages_and_two_tasks_at_the_bound_waits_up_to_two_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     let pairs = lone_arrivals_behind_stood_tasks(2 * page + 2, &LANDS, 78);
@@ -1809,7 +1810,7 @@ fn one_arrival_behind_two_pages_and_two_tasks_at_the_bound_waits_up_to_two_idle_
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn one_arrival_behind_four_pages_of_tasks_at_the_bound_waits_four_to_eleven_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     let lands: Vec<usize> = (0..20).map(|nth| 1 + 21 * nth).collect();
@@ -1880,7 +1881,7 @@ fn two_workers_behind_stood_tasks(
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn two_workers_behind_two_pages_of_tasks_at_the_bound_take_two_claims_in_two_idle_rounds() {
     let page = tod::serve::run::PAGE.get();
     let (claims, held) = two_workers_behind_stood_tasks(2 * page, 8, 12);
@@ -2193,7 +2194,7 @@ fn a_completion_behind_two_pages_of_parked_tasks_waits_up_to_two_idle_waits() {
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn a_completion_behind_a_page_at_the_bound_wakes_its_task_one_or_two_idle_waits_later() {
     let page = tod::serve::run::PAGE.get();
     assert_eq!(
@@ -2203,7 +2204,7 @@ fn a_completion_behind_a_page_at_the_bound_wakes_its_task_one_or_two_idle_waits_
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn a_completion_of_a_task_parked_behind_a_page_at_the_bound_waits_one_or_two_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     assert_eq!(
@@ -2213,7 +2214,7 @@ fn a_completion_of_a_task_parked_behind_a_page_at_the_bound_waits_one_or_two_idl
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn a_completion_behind_two_pages_at_the_bound_wakes_its_task_two_to_five_idle_waits_later() {
     let page = tod::serve::run::PAGE.get();
     assert_eq!(
@@ -2223,7 +2224,7 @@ fn a_completion_behind_two_pages_at_the_bound_wakes_its_task_two_to_five_idle_wa
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn a_completion_of_a_task_parked_behind_two_pages_at_the_bound_waits_two_to_five_idle_waits() {
     let page = tod::serve::run::PAGE.get();
     assert_eq!(
@@ -2367,7 +2368,7 @@ fn idle_pass_reads(case: &Case, clock: &StoreClock, passes: usize) -> Vec<[usize
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the reads of the seek ahead of ticket 337, which reads on past a page of resting tasks"]
 fn an_idle_pass_behind_tasks_at_the_bound_takes_five_point_reads_a_task_of_its_page() {
     let page = tod::serve::run::PAGE.get();
     let (case, clock) = set_up("serve-stand-reads", &[]);
@@ -2494,7 +2495,7 @@ fn one_parked_task_with_its_event_pending_keeps_its_source_busy_under_a_pending_
 }
 
 #[test]
-#[ignore = "pins a task that stands at the restart bound; ticket 337 ends that stand by time"]
+#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
 fn tasks_that_reach_the_bound_in_turn_hold_later_claims_from_the_sixty_fourth_on() {
     let page = tod::serve::run::PAGE.get();
     let lands = [9, 11, 13, 15, 18, 22, 26, 30];
