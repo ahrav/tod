@@ -15,9 +15,9 @@ the function answers nothing, and the lease's open judges the root. A root that 
 and the stores' open refuses such a root. Where the name is not found the function answers nothing. Where an entry
 stands it answers the refusal `stores: <the entry's path>: the mark of a root under restore`. Where the read fails
 for another cause it answers the refusal with the error's own text as its last field, so a read that cannot tell
-refuses. The function opens nothing and lists nothing. It is the one public item of this decision, since the binary
-calls it; the constants `layout::RESTORING` and `layout::STAGING`, which supplies the prefix of a staging name, and
-the function `Layout::foreign` are visible inside the crate.
+refuses. The function opens nothing and lists nothing. It and the method `stores::Lock::holds` are the public items
+of this decision, since the binary calls both; the constants `layout::RESTORING` and `layout::STAGING`, which
+supplies the prefix of a staging name, and the function `Layout::foreign` are visible inside the crate.
 
 **The start.** In `setup::set_up_named`, behind the making of `var` and `var/tod` (`Layout::made`) and ahead of the
 read of `data`'s kind, the set-up calls the function with the layout's `data` and returns its refusal. The read so
@@ -88,13 +88,21 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
   lease, which it drops, and ahead of any open of a store. A word whose lease stands at the laying holds an open of
   the directory `data` itself, which may be its one descriptor under the root, so the put-back's read counts it only
   where that read counts an open of the directory itself.
-- A word that takes its lease behind the put-back's read of the holders is not counted by that read, which sees no
-  later open. Where such a word makes its second read after the put-back has exchanged `data` and taken the entry
-  away, it finds no entry: its lease stands on the retired directory, and `stores::open` opens the laid copy by the
-  name `data`, as `305-a-root-has-one-owning-process.md` states for a `data` replaced between the lease and the
-  open. A start that finds `data` standing has the same order, a lease on the directory and then opens by the name.
-  The second read answers whether the entry stands at that instant and shows nothing of which directory the lease
-  holds.
+- A word compares its lease with its root behind the second read and ahead of `stores::open`, by
+  `stores::Lock::holds`: the method answers whether the root, resolved as `stores::lock` resolves it, names the
+  directory that the lease's own descriptor holds, by device and inode. Where it answers no or its read fails, the
+  word drops the lease and ends as the second read ends it, with the fixed line `tod <word>: the stores did not
+  open`, and opens no store. So a word that takes its lease behind the put-back's read of the holders and makes its
+  second read after the put-back has exchanged `data` and taken the entry away refuses: its lease stands on the
+  retired directory, and `data` names the laid copy. A start that finds `data` standing makes the same check behind
+  its lease and ahead of `open`, which reads the root's parts and opens the stores, and refuses with
+  `tod serve: stores: <root>/var/tod/data: a directory other than the one the lease holds`, or with the error's own
+  text as the last field where a read fails, and ends `unhealthy` with `stores` at status 1. A replacement of `data`
+  by a directory of the same device and inode cannot be told from the directory the lease holds. A replacement
+  behind the check and ahead of the open goes unseen, as `305-a-root-has-one-owning-process.md` states for a `data`
+  replaced between the lease and the open. Until the word or the start drops its lease, a put-back that reads the
+  holders still sees it: on the retired directory where the check refused, and on the directory that `data` names
+  where the check passed.
 - A start through the wiring reads the entry once, ahead of its lease. From the service's lock, which the wiring
   takes ahead of that read, until the lease, the start holds an open of `var/tod` itself and no open of `data`, so a
   put-back's read of the holders counts a start begun ahead of the laying only where that read counts an open of
