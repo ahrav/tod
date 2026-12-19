@@ -380,7 +380,10 @@ impl Inner {
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
         if !connection.is_autocommit() {
-            drop(self.connection.take().map(Connection::close));
+            let closed = self.connection.take().map(Connection::close);
+            if closed.is_some_and(|closed| closed.is_ok()) {
+                self._share = None;
+            }
         }
         Err(found)
     }

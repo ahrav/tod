@@ -28,6 +28,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
@@ -126,10 +127,10 @@ struct Inner {
 
 /// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
 /// the entry's index descriptor, if present, under the `SHARES` lock when `count` reaches 0.
-static SHARES: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
+static SHARES: Mutex<BTreeMap<(u64, u64), Entry>> = Mutex::new(BTreeMap::new());
 
-struct Shared {
-    key: (u64, u64),
+#[derive(Default)]
+struct Entry {
     count: usize,
     index: Option<File>,
 }
@@ -139,15 +140,7 @@ struct Share((u64, u64));
 impl Share {
     fn take(found: &fs::Metadata) -> Self {
         let key = (found.dev(), found.ino());
-        let mut list = shares();
-        match list.iter_mut().find(|entry| entry.key == key) {
-            Some(entry) => entry.count += 1,
-            None => list.push(Shared {
-                key,
-                count: 1,
-                index: None,
-            }),
-        }
+        shares().entry(key).or_default().count += 1;
         Self(key)
     }
 }
@@ -155,16 +148,16 @@ impl Share {
 impl Drop for Share {
     fn drop(&mut self) {
         let mut list = shares();
-        if let Some(at) = list.iter().position(|entry| entry.key == self.0) {
-            list[at].count -= 1;
-            if list[at].count == 0 {
-                drop(list.swap_remove(at));
+        if let Some(entry) = list.get_mut(&self.0) {
+            entry.count -= 1;
+            if entry.count == 0 {
+                list.remove(&self.0);
             }
         }
     }
 }
 
-fn shares() -> MutexGuard<'static, Vec<Shared>> {
+fn shares() -> MutexGuard<'static, BTreeMap<(u64, u64), Entry>> {
     SHARES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -358,7 +351,6 @@ impl SqliteStore {
     /// When `truncate` reads `Pass::Held` and the sync passes, `open` returns `OpenError::Failed` at `EMPTY_LOG`, "empty the store's log", with class `ErrorClass::Busy` and code `SQLITE_BUSY`.
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
-    /// Before the checkpoint, `rewrite` marks the pages of the log's first `end` bytes dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
     /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
@@ -567,7 +559,7 @@ impl SqliteStore {
     /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
-    /// During `from_connection`, `rewrite` marks the pages of the log's first `end` bytes dirty so `sync` retries writeback. If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
+    /// During `from_connection`, if `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -1108,7 +1100,9 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     let header = index_header(main).map_err(|_| REFUSED)?;
     let word = |at: usize| u32::from_ne_bytes(header.as_chunks::<4>().0[at / 4]);
     let (frames, copied) = (word(16), word(96));
-    if header[..48] != header[48..96] {
+    let sealed =
+        checksum([0, 0], &header[..40], cfg!(target_endian = "big")) == [word(40), word(44)];
+    if header[..48] != header[48..96] || header[12] == 0 || !sealed {
         return Err(REFUSED);
     }
     if frames == 0 {
@@ -1119,8 +1113,12 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     if copied > frames || length < end {
         return Err(REFUSED);
     }
-    let sum = rewrite_prefix(log, end, frame, &header[32..40]).map_err(OpenError::io(SYNC_LOG))?;
-    if sum != Some([word(24), word(28)]) {
+    let salts = &header[32..40];
+    let written = rewrite_prefix(log, end, frame, salts).map_err(OpenError::io(SYNC_LOG))?;
+    let Some(sum) = written else {
+        return Err(REFUSED);
+    };
+    if sum != [word(24), word(28)] {
         return Err(REFUSED);
     }
     sync(log).map_err(OpenError::io(SYNC_LOG))
@@ -1132,10 +1130,10 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     let index = sidecar(main, "-shm");
     let mut list = shares();
     let key = (found.dev(), found.ino());
-    let entry = list.iter_mut().find(|entry| entry.key == key);
-    let entry = entry.ok_or(ErrorKind::NotFound)?;
+    let entry = list.get_mut(&key).ok_or(ErrorKind::NotFound)?;
     let named = fs::symlink_metadata(&index)?;
     let held = match &mut entry.index {
+        _ if !named.is_file() => return Err(ErrorKind::NotFound.into()),
         Some(held) => held,
         empty => empty.insert(File::open(&index)?),
     };

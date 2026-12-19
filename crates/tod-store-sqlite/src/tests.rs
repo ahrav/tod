@@ -8081,8 +8081,25 @@ mod directory_sync {
             );
             let main = read_live(&dir.join(FILE_NAME));
             let (at, copy) = (dir.clone(), device_copy(&earlier, &live));
-            let call = stopped(&dir, move || write_over(&at, &copy));
+            let stop = Arc::new(Mutex::new(None));
+            let count = Arc::clone(&stop);
+            let call = stopped(&dir, move || {
+                write_over(&at, &copy);
+                *count.lock().expect("the count") = written_by_this_thread();
+            });
+            let ended = written_by_this_thread();
+            let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
             refused(&dir, call, &main);
+            let moved = time.ok().map(|time| time != fixed());
+            assert_eq!(moved, Some(true), "the log's time moved");
+            let started = stop.lock().expect("the count").take();
+            let wrote = started.zip(ended).map(|(started, ended)| ended - started);
+            let wrote = wrote.or(no_proc_io().then_some(3_914_032));
+            assert_eq!(
+                wrote,
+                Some(3_914_032),
+                "the step wrote back the admitted range"
+            );
             let store = SqliteStore::open(&dir, clock()).expect("the later open");
             sound(&store);
             whole(&store, subject(1));
@@ -8192,6 +8209,30 @@ mod directory_sync {
                 && spilled[place.clone()] != logged[place.clone()]
                 && spilled[place.clone()].iter().any(|&byte| byte != 0);
             assert!(guard, "a spilled frame stands at record 3's place");
+            let frame = |at: usize| &spilled[32 + at * 4_120..32 + (at + 1) * 4_120];
+            let big = spilled[3] & 1 == 1;
+            let mut sum = crate::checksum([0, 0], &spilled[..24], big);
+            for at in 0..2 {
+                sum = crate::checksum(
+                    crate::checksum(sum, &frame(at)[..8], big),
+                    &frame(at)[24..],
+                    big,
+                );
+            }
+            let stored = |at: usize| {
+                let word = [
+                    frame(1)[at],
+                    frame(1)[at + 1],
+                    frame(1)[at + 2],
+                    frame(1)[at + 3],
+                ];
+                u32::from_be_bytes(word)
+            };
+            let chained = frame(1)[8..16] == spilled[16..24] && sum == [stored(16), stored(20)];
+            assert!(
+                chained,
+                "the spilled frame holds the log's salts and its own chain"
+            );
             let main = read_live(&dir.join(FILE_NAME));
             let (at, copy) = (dir.clone(), device_copy(&spilled, &logged));
             let call = stopped(&dir, move || write_over(&at, &copy));
@@ -8393,7 +8434,7 @@ mod directory_sync {
             let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
             let key = (found.dev(), found.ino());
             let list = crate::shares();
-            let entry = list.iter().find(|entry| entry.key == key);
+            let entry = list.get(&key);
             entry.map(|entry| (entry.count, entry.index.is_some()))
         }
 
@@ -8535,6 +8576,167 @@ mod directory_sync {
                 );
                 remove(&dir);
             }
+        }
+
+        fn index_bytes(init: u8, frames: u32, copied: u32) -> Vec<u8> {
+            let mut copy = [0; 48];
+            copy[12] = init;
+            copy[16..20].copy_from_slice(&frames.to_ne_bytes());
+            let sum = crate::checksum([0, 0], &copy[..40], cfg!(target_endian = "big"));
+            copy[40..44].copy_from_slice(&sum[0].to_ne_bytes());
+            copy[44..48].copy_from_slice(&sum[1].to_ne_bytes());
+            [&copy[..], &copy[..], &copied.to_ne_bytes()].concat()
+        }
+
+        #[test]
+        fn the_comparison_takes_an_index_header_only_where_the_engine_would() {
+            let words = [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4];
+            let big = crate::checksum([0, 0], &words, true);
+            assert_eq!(big, [7, 14], "the sum of big-endian words");
+            let little = crate::checksum([0, 0], &words, false);
+            assert_eq!(
+                little,
+                [7 << 24, 14 << 24],
+                "the sum of little-endian words"
+            );
+            let dir = fresh("index-header");
+            fs::create_dir(&dir).expect("make the store directory");
+            let main = dir.join(FILE_NAME);
+            File::create(&main).expect("make the store file");
+            fs::write(log(&dir), [1; 64]).expect("make the log");
+            let file = File::open(log(&dir)).expect("open the log");
+            let syncs = std::cell::Cell::new(0);
+            let sync = |_: &File| {
+                syncs.set(syncs.get() + 1);
+                Ok(())
+            };
+            let (step, class, code) = (COMPARE, ErrorClass::Other, 0);
+            let refusal = Err(OpenError::Failed { step, class, code });
+            let compare = || crate::compare(&main, &file, 4_120, &sync);
+            let call = |index: &[u8]| {
+                fs::write(shm(&dir), index).expect("write the index");
+                compare()
+            };
+            assert_eq!(call(&index_bytes(1, 0, 0)), refusal, "no entry");
+            assert_eq!(entry(&dir), None, "the call makes no entry");
+            let found = fs::symlink_metadata(&main).expect("read the store file");
+            let share = crate::Share::take(&found);
+            let answer = call(&index_bytes(1, 0, 5));
+            assert_eq!(answer, Ok(()), "a count of 0 beside a copied count of 5");
+            assert_eq!(syncs.get(), 0, "no sync at a count of 0");
+            assert_eq!(entry(&dir), Some((1, true)), "one share and one descriptor");
+            assert_eq!(call(&[0; 100]), refusal, "a header of zeros");
+            assert_eq!(
+                call(&index_bytes(0, 0, 0)),
+                refusal,
+                "an uninitialized header"
+            );
+            let mut sealed = index_bytes(1, 0, 0);
+            sealed[40] ^= 1;
+            sealed[88] ^= 1;
+            assert_eq!(
+                call(&sealed),
+                refusal,
+                "two equal copies of another checksum"
+            );
+            let mut unequal = index_bytes(1, 0, 0);
+            unequal[68] ^= 1;
+            assert_eq!(call(&unequal), refusal, "two copies that differ");
+            assert_eq!(call(&index_bytes(1, 0, 0)), Ok(()), "the held descriptor");
+            let other = dir.join(format!("{FILE_NAME}-journal"));
+            fs::write(&other, index_bytes(1, 0, 0)).expect("write another file");
+            fs::rename(&other, shm(&dir)).expect("another file at the index's name");
+            assert_eq!(compare(), refusal, "another file at the index's name");
+            assert_eq!(
+                entry(&dir),
+                Some((1, true)),
+                "the entry keeps its descriptor"
+            );
+            fs::remove_file(shm(&dir)).expect("remove the index's name");
+            assert_eq!(compare(), refusal, "the index's name gone");
+            drop(share);
+            assert_eq!(entry(&dir), None, "no entry behind the share's drop");
+            fs::write(&other, index_bytes(1, 0, 0)).expect("write another file");
+            std::os::unix::fs::symlink(&other, shm(&dir)).expect("a link at the index's name");
+            let share = crate::Share::take(&found);
+            assert_eq!(compare(), refusal, "a link at the index's name");
+            assert_eq!(
+                entry(&dir),
+                Some((1, false)),
+                "no descriptor behind the link"
+            );
+            assert_eq!(syncs.get(), 0, "no sync");
+            drop(share);
+            fs::remove_file(shm(&dir)).expect("remove the link");
+            fs::remove_file(&other).expect("remove the other file");
+            drop(file);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_handle_that_closes_its_connection_behind_an_ignored_rollback_drops_its_share() {
+            let dir = logged_store("retired-share");
+            let store = SqliteStore::open(&dir, clock()).expect("the open runs the step");
+            assert_eq!(entry(&dir), Some((1, true)), "one share and one descriptor");
+            let hook = |context: AuthContext<'_>| match context.action {
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            };
+            {
+                let mut inner = store.raw();
+                let connection = inner.connection.as_mut().expect("a live connection");
+                let begun = connection.execute_batch("BEGIN IMMEDIATE");
+                begun.expect("leave a transaction open");
+                connection
+                    .authorizer(Some(hook))
+                    .expect("install the authorizer");
+            }
+            let answer = store.commit(put(2));
+            assert_eq!(answer, Err(CommitError::Unavailable), "the commit");
+            assert_eq!(entry(&dir), None, "no entry behind the close");
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&dir), 0, "no descriptor names the index");
+            let writer = writer(&dir);
+            writer.commit(put(3)).expect("commit record 3");
+            drop(writer);
+            let later = SqliteStore::open(&dir, clock()).expect("a later open beside the log");
+            whole(&later, subject(3));
+            drop((later, store));
+            remove(&dir);
+        }
+
+        #[test]
+        fn the_last_share_stands_through_its_connection_s_close() {
+            use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+            let (dir, _) = two_commits("share-through-close");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (kept, at) = (Arc::clone(&seen), dir.clone());
+            let trace = move |event: TraceEvent<'_>| {
+                if matches!(event, TraceEvent::Close(_)) {
+                    kept.lock().expect("the entries").push(entry(&at));
+                }
+            };
+            let mut connection = connect(&dir);
+            connection
+                .trace_v2(TraceEventCodes::SQLITE_TRACE_CLOSE, Some(trace))
+                .expect("install the close trace");
+            let store = SqliteStore::from_connection(connection, clock());
+            let store = store.expect("the adoption runs the step");
+            assert_eq!(entry(&dir), Some((1, true)), "one share and one descriptor");
+            drop(store);
+            let closing = seen.lock().expect("the entries").clone();
+            assert_eq!(
+                closing,
+                [Some((1, true))],
+                "the share and its descriptor through the connection's close"
+            );
+            assert_eq!(entry(&dir), None, "no entry behind the drop");
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&dir), 0, "no descriptor names the index");
+            remove(&dir);
         }
     }
 
