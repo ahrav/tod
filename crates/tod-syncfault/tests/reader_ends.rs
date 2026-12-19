@@ -5,14 +5,14 @@
 //! call. The port has one word for a read that did not answer, so a damaged row and a store out of reach are one
 //! answer here; `reader_ends_made.rs` plants damage in the files of the file adapters.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod::cli::Command;
 use tod::operator::{self, Exit};
 use tod::serve::peer;
-use tod::serve::run::{LIMITS, Stepped, Stepper};
+use tod::serve::run::{GateCounts, LIMITS, Stepped, Stepper};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::{BlobStore, BoundedBlob};
 use tod_core::ports::intake::Arrival;
@@ -36,6 +36,7 @@ use tod_core::verbs::{
     EffectRequest, HealthState, LEASE_TERM_MS, Lease, ModelPolicy, RESTART_BOUND, SANDBOX_TERM_MS,
     Step, StepEnd, ToolRequest, WaitRequest,
 };
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::{CheckStage, EndCause, Kernel, KernelError, PassKind, SourceState, Worker};
 
 const START: u64 = 1_000_000;
@@ -492,14 +493,14 @@ fn an_event_run_over_blobs_that_answer(answer: Answer) -> (Vec<PassKind>, Event)
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: no reader meets the lost payload, and its event ends handled"]
+#[ignore = "fails on main at da761b47: no reader meets the lost payload, and its event ends handled"]
 fn an_event_whose_payload_reads_absent_stays_unhandled() {
     let (kinds, event) = an_event_run_over_blobs_that_answer(Answer::Absent);
     assert_ne!(event.status, EventStatus::Handled, "{kinds:?}");
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: no reader meets the failed read, and its event ends handled"]
+#[ignore = "fails on main at da761b47: no reader meets the failed read, and its event ends handled"]
 fn an_event_whose_payload_read_fails_stays_unhandled() {
     let (kinds, event) = an_event_run_over_blobs_that_answer(Answer::Failed);
     assert_ne!(event.status, EventStatus::Handled, "{kinds:?}");
@@ -835,7 +836,7 @@ fn a_parked_call_whose_stored_command_reads_absent_is_never_made_and_ends_as_a_t
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the walk answers Ok for an absent stored command, so the call is never made and its wait stays open with no line that tells it"]
+#[ignore = "fails on main at da761b47: the walk answers Ok for an absent stored command, so the call is never made and its wait stays open with no line that tells it"]
 fn a_parked_call_whose_stored_command_reads_absent_does_not_stay_open_and_unmade() {
     let (world, job) = a_parked_call_that_the_sandbox_lost();
     *locked(&world.blobs.answer) = Some(Answer::Absent);
@@ -1081,7 +1082,7 @@ fn a_model_call_whose_checkpoint_read_fails_is_told_invalid_today() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the model path answers a failed read of a stored part as Invalid, the word of a request that can never pass, where every other reader of the relay answers OutcomeUnknown or Busy"]
+#[ignore = "fails on main at da761b47: the model path answers a failed read of a stored part as Invalid, the word of a request that can never pass, where every other reader of the relay answers OutcomeUnknown or Busy"]
 fn a_model_call_whose_checkpoint_read_fails_is_told_a_word_that_a_run_tries_again() {
     let (_, reply, _) = a_model_call_over_blobs_that_answer(Some(Answer::Failed));
     let again = [RunRefusal::OutcomeUnknown, RunRefusal::Busy];
@@ -1148,7 +1149,7 @@ fn the_take_in_settles_a_wait_by_its_completion_and_reads_no_payload() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the take-in settles a wait by a completion whose payload the store no longer holds, and the completion ends handled with no run between"]
+#[ignore = "fails on main at da761b47: the take-in settles a wait by a completion whose payload the store no longer holds, and the completion ends handled with no run between"]
 fn a_completion_whose_payload_is_lost_leaves_its_wait_open() {
     let (world, job, payload) = a_pending_completion();
     locked(&world.blobs.lost).push(payload);
@@ -1191,7 +1192,7 @@ fn a_repeat_of_a_delivery_is_a_duplicate_and_leaves_its_lost_payload_absent() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the take-in drops a repeat of a delivery as a duplicate with no look at the stored payload, so the repeat's bytes do not bring a lost payload back"]
+#[ignore = "fails on main at da761b47: the take-in drops a repeat of a delivery as a duplicate with no look at the stored payload, so the repeat's bytes do not bring a lost payload back"]
 fn a_repeat_of_a_delivery_brings_its_lost_payload_back() {
     let (_, _, read) = a_repeat_behind_a_lost_payload();
     assert_eq!(read, Some(b"a".to_vec()));
@@ -1278,4 +1279,51 @@ fn a_parked_call_whose_note_reads_absent_is_passed_by_the_walk() {
     assert!(world.records.changed.load(Ordering::SeqCst) > 0);
     assert_eq!(submits(&world), before);
     assert_eq!(world.wait(job).state, WaitState::Open);
+}
+
+// The place: the health document that the service's loop posts behind each pass.
+
+/// A spool of the case's own for the figures' read of the accepted count, with one delivery appended.
+fn a_spool(name: &str) -> IntakeSpool {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("make the spool's parent");
+    let at = Timestamp::from_millis(START);
+    let spool = IntakeSpool::create(&dir.join("spool"), at).expect("create the spool");
+    let appended = spool.append(&tod::serve::setup::source(), &arrival("a"));
+    appended.expect("the spool takes the delivery");
+    spool
+}
+
+/// The source's state in the figures of a stepper's last pass over stores under `rules`.
+fn the_documents_state_under(name: &str, rules: &[(Read, Answer)]) -> &'static str {
+    let world = World::new();
+    world.push("a");
+    world.records.set(rules);
+    let mut stepper = world.stepper();
+    let stepped = stepper.step();
+    assert!(stepped.idle() || rules.is_empty(), "{stepped:?}");
+    let figures = stepper.figures(&a_spool(name), GateCounts::default());
+    figures.state
+}
+
+/// Told by the health document: where the cursor's row or the store's own scope fails, or the cursor reads
+/// absent, the document's source reads `unreadable`. The health file's status is no part of the figures.
+#[test]
+fn the_health_document_reads_unreadable_where_the_cursor_or_the_stores_scope_does_not_read() {
+    let cursor = RecordKind::SourceCursor;
+    let whole = the_documents_state_under("document-whole", &[]);
+    assert_ne!(whole, "unreadable");
+    let failed = [(Read::Row(cursor), Answer::Failed)];
+    let state = the_documents_state_under("document-cursor-failed", &failed);
+    assert_eq!(state, "unreadable");
+    let scope = [(Read::Row(RecordKind::Scope), Answer::Failed)];
+    let state = the_documents_state_under("document-scope-failed", &scope);
+    assert_eq!(state, "unreadable");
+    let absent = [
+        (Read::Row(cursor), Answer::Absent),
+        (Read::Page(cursor), Answer::Absent),
+    ];
+    let state = the_documents_state_under("document-cursor-absent", &absent);
+    assert_eq!(state, "unreadable");
 }

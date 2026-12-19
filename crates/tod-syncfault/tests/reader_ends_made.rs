@@ -22,7 +22,7 @@ use tod::serve::args;
 use tod::serve::health::{HealthFile, Status};
 use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
-use tod::serve::run::{Faults, Stepper, Woke, run};
+use tod::serve::run::{Board, Faults, GateCounts, Refused, Stepper, Woke, run};
 use tod::serve::setup::{self, Opened, source};
 use tod::serve::wire::{Fixed, service_ports};
 use tod::serve::{Host, READ_DEADLINE, References, Stops, entry};
@@ -37,6 +37,7 @@ use tod_core::records::{
     EventStatus, Key, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::Kernel;
 use tod_store_sqlite::HostClock;
 
@@ -150,6 +151,7 @@ impl Root {
         let host = Host {
             store_clock: store_clock(),
             wait: Box::new(|_| Woke::Done),
+            wake: Arc::new(|| {}),
             stops: quiet(),
             fns: fns(),
             read_deadline: READ_DEADLINE,
@@ -166,14 +168,17 @@ impl Root {
     }
 
     /// The service's loop over the root with the fixed peer, from a health file that reads `healthy`, until
-    /// the fourth idle wait. Returns the loop's status, the health file's line, the stored events and
+    /// the fourth idle wait. Returns the loop's status, the health file's line, the health document that the
+    /// loop posted last, the stored events and
     /// whether a store's handle holds a fault at the end.
     fn serve(&self) -> Served {
         let opened = self.open();
         let fixed = Fixed::default();
         let ports = self.ports(&opened, &fixed);
         let stepper = Stepper::new(ports.clone(), fixed.runner.clone()).expect("a stepper");
-        let faults = Faults::of(&opened);
+        let producer = IntakeSpool::open(&self.layout.data().join(SPOOL));
+        let producer = Arc::new(producer.expect("a producer's handle on the spool"));
+        let faults = Faults::of(&opened, &producer);
         let words = LINE.iter().map(OsString::from);
         let region = args::parse(words).expect("the service's line");
         let region = region.region().clone();
@@ -188,7 +193,11 @@ impl Root {
                 Woke::Done
             }
         });
-        let status = run(stepper, &faults, wait, &quiet(), &mut health);
+        let counts: Refused = Box::new(GateCounts::default);
+        let board = Board::new(&stepper, &health, opened.spool.clone(), counts);
+        board.post(&stepper, &health);
+        let status = run(stepper, &faults, wait, &quiet(), &mut health, &board);
+        let document = String::from_utf8_lossy(&board.shown.bytes()).into_owned();
         let rows = opened.records.scan(RecordKind::Event);
         let event = |row: tod_core::ports::record_store::Versioned| match row.into_record() {
             Record::Event(event) => event,
@@ -198,6 +207,7 @@ impl Root {
         Served {
             status,
             health: self.health(),
+            document,
             events: events.unwrap_or_default(),
             faulted: faults.any(),
             opened,
@@ -208,6 +218,8 @@ impl Root {
 struct Served {
     status: u8,
     health: String,
+    /// The document that the loop posted last for the health endpoint.
+    document: String,
     events: Vec<Event>,
     faulted: bool,
     opened: Opened,
@@ -308,6 +320,21 @@ fn a_start_ends_with_stores(name: &str, plant: impl FnOnce(&Root)) {
     assert!(health.contains(STORES), "{health}");
 }
 
+const QUIET: &str = "\"state\":\"quiet\"";
+const UNREADABLE: &str = "\"state\":\"unreadable\"";
+const NONE_PENDING: &str = "\"pending\":0";
+
+/// Whether the health document holds each of `members`; a document that lacks one fails the case with its
+/// text.
+fn reads(document: &str, members: &[&str]) -> bool {
+    let missing: Vec<&&str> = members
+        .iter()
+        .filter(|member| !document.contains(**member))
+        .collect();
+    assert!(missing.is_empty(), "{document} lacks {missing:?}");
+    true
+}
+
 const CURSOR: &str = "kind = (SELECT max(kind) FROM record)";
 
 /// Removes the row of the source's cursor, the record of the greatest kind in a root that holds its scope and
@@ -400,6 +427,7 @@ fn the_loop_finishes_a_pending_event_over_a_whole_root() {
     let served = root.serve();
     assert_eq!(served.status, 0);
     assert!(served.health.contains(HEALTHY), "{}", served.health);
+    assert!(reads(&served.document, &[HEALTHY, QUIET, NONE_PENDING]));
     assert!(served.handled(), "{:?}", served.events);
     assert!(!served.faulted);
     let (compartment, hash) = served.payload();
@@ -445,9 +473,8 @@ fn a_read_of_a_payload_of_other_bytes_answers_refused_and_sets_no_fault() {
 /// `stores` behind its next step.
 #[test]
 fn a_read_of_a_payload_with_a_page_of_zeros_answers_unavailable_and_sets_the_fault() {
-    let (served, behind) = served_over("made-read-damaged", damage_the_payload);
+    let (_, behind) = served_over("made-read-damaged", damage_the_payload);
     assert_eq!(behind, (Err(PortErrorKind::Unavailable), true));
-    assert!(Faults::of(&served.opened).any());
 }
 
 fn told(served: &Served) -> bool {
@@ -455,7 +482,7 @@ fn told(served: &Served) -> bool {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the loop ends 0 and healthy with the event handled over a payload the compartment's file no longer holds"]
+#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload the compartment's file no longer holds"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
     let (served, _) = served_over("made-loop-absent", remove_the_payload);
     let Served { status, health, .. } = &served;
@@ -463,7 +490,7 @@ fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the loop ends 0 and healthy with the event handled over a payload whose stored bytes changed"]
+#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload whose stored bytes changed"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
     let (served, _) = served_over("made-loop-changed", change_the_payload);
     let Served { status, health, .. } = &served;
@@ -471,7 +498,7 @@ fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the loop ends 0 and healthy with the event handled over a payload that the engine reads as corrupt"]
+#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload that the engine reads as corrupt"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_has_a_page_of_zeros() {
     let (served, _) = served_over("made-loop-damaged", damage_the_payload);
     let Served { status, health, .. } = &served;
@@ -505,6 +532,14 @@ fn the_status_word_over_a_cursor_whose_body_is_damaged_exits_1_with_one_line() {
     let said = word(&root, "status");
     let line = "tod status: the status read failed\n";
     assert_eq!(said, (Some(1), String::new(), line.to_owned()));
+}
+
+/// What the health document of the loop's last pass reads today behind a lost payload: `healthy`, the source
+/// `quiet`, nothing pending.
+#[test]
+fn the_health_document_reads_healthy_and_quiet_behind_an_event_whose_payload_is_absent() {
+    let (served, _) = served_over("made-document-absent", remove_the_payload);
+    assert!(reads(&served.document, &[HEALTHY, QUIET, NONE_PENDING]));
 }
 
 #[test]
@@ -558,6 +593,7 @@ fn the_loop_over_a_spool_ends_with_stores(name: &str, plant: fn(&Path)) {
     let served = root.serve();
     assert_eq!(served.status, 1);
     assert!(served.health.contains(STORES), "{}", served.health);
+    assert!(reads(&served.document, &[STORES, UNREADABLE]));
     assert!(served.events.is_empty(), "{:?}", served.events);
     assert!(served.opened.spool.is_dead());
     drop(served);
@@ -659,26 +695,30 @@ fn a_repeat_of_a_delivery_over_a_made_root_leaves_its_lost_payload_absent() {
 // The place: the take-in and the worker's first reads, over the record store's file and the service's loop.
 
 /// Told by a health line: the loop's first read of a row whose body is damaged sets the record store's fault,
-/// and the loop ends with status 1 and `stores`.
-fn the_loop_over_a_damaged_row_ends_with_stores(root: &Root, row: &str) {
+/// and the loop ends with status 1 and `stores` in the health file and in the health document, whose source
+/// reads `state`.
+fn the_loop_over_a_damaged_row_ends_with_stores(root: &Root, row: &str, state: &str) {
     let sql = format!("UPDATE record SET body = x'00' WHERE {row}");
     assert_eq!(change(&root.records_file(), &sql), 1);
     let served = root.serve();
     assert_eq!(served.status, 1);
     assert!(served.health.contains(STORES), "{}", served.health);
+    assert!(reads(&served.document, &[STORES, state]));
     assert!(served.opened.records.fault().is_some());
 }
 
 #[test]
 fn the_loop_over_a_cursor_whose_body_is_damaged_ends_with_stores() {
     let root = Root::made("made-loop-cursor-damaged");
-    the_loop_over_a_damaged_row_ends_with_stores(&root, CURSOR);
+    the_loop_over_a_damaged_row_ends_with_stores(&root, CURSOR, UNREADABLE);
 }
 
+/// The document's figures read on behind the fault: the source stands `busy` with its one pending event.
 #[test]
 fn the_loop_over_a_pending_event_whose_body_is_damaged_ends_with_stores() {
     let root = a_root_with_a_pending_event("made-loop-event-damaged");
-    the_loop_over_a_damaged_row_ends_with_stores(&root, "pending_source IS NOT NULL");
+    let row = "pending_source IS NOT NULL";
+    the_loop_over_a_damaged_row_ends_with_stores(&root, row, "\"state\":\"busy\"");
 }
 
 /// No line tells it: over a root whose pending event's row is gone the loop finds no work, ends 0 and reads
@@ -695,6 +735,7 @@ fn the_loop_over_a_root_whose_pending_event_is_absent_idles_healthy() {
     let served = root.serve();
     assert_eq!(served.status, 0);
     assert!(served.health.contains(HEALTHY), "{}", served.health);
+    assert!(reads(&served.document, &[HEALTHY, QUIET, NONE_PENDING]));
     assert!(served.events.is_empty());
     assert!(!served.faulted);
     let hash = ContentHash::of(&[b'b'; LETTERS]);
@@ -793,7 +834,7 @@ fn the_loop_settles_a_wait_by_its_pending_completion_over_a_whole_root() {
 }
 
 #[test]
-#[ignore = "fails on main at 50ee4aed: the loop ends 0 and healthy with the wait completed and its completion handled over a payload the compartment's file no longer holds"]
+#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the wait completed and its completion handled over a payload the compartment's file no longer holds"]
 fn the_loop_leaves_open_a_wait_whose_completions_payload_is_absent() {
     let (root, job) = a_root_with_a_pending_completion("made-completion-absent");
     remove_the_payload(&root);

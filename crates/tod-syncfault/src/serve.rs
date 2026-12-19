@@ -102,6 +102,7 @@ pub fn serve(args: &[&str]) -> ExitCode {
     let host = Host {
         store_clock: Arc::new(tod_store_sqlite::system_clock),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns,
         read_deadline: READ_DEADLINE,
