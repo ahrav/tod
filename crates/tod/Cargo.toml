@@ -54,6 +54,10 @@ name = "driver_ids"
 required-features = ["intake-spool", "store-sqlite", "blob-fs"]
 
 [[test]]
+name = "take_in_pages"
+required-features = ["store-sqlite", "blob-fs"]
+
+[[test]]
 name = "serve_taken"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
