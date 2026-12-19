@@ -6160,16 +6160,16 @@ pub(super) mod recorded {
     use std::fs::File;
 
     pub(crate) trait FileExt {
-        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize>;
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
     }
 
     impl FileExt for File {
-        fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("read");
-            let read = std::os::unix::fs::FileExt::read_at(self, buf, offset)?;
-            super::note((call, offset, read));
-            Ok(read)
+            std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
+            super::note((call, offset, buf.len()));
+            Ok(())
         }
 
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
@@ -6215,11 +6215,13 @@ fn positioned() -> Vec<(&'static str, u64, usize)> {
     POSITIONED.replace(Some(Vec::new())).unwrap_or_default()
 }
 
-fn pieces(end: u64) -> Vec<(&'static str, u64, usize)> {
-    let piece = 1 << 20;
-    let mut calls = Vec::new();
-    for at in (0..end).step_by(piece) {
-        let length = usize::try_from((end - at).min(piece as u64)).expect("a piece");
+/// `pieces` returns the expected log I/O sequence for `rewrite`.
+fn pieces(end: u64, page: u64) -> Vec<(&'static str, u64, usize)> {
+    let frame = page + 24;
+    let most = (1 << 20) / frame * frame;
+    let mut calls = vec![("read", 0, 32), ("write", 0, 32)];
+    for at in (32..end).step_by(usize::try_from(most).expect("a piece")) {
+        let length = usize::try_from((end - at).min(most)).expect("a piece");
         calls.extend([("read", at, length), ("write", at, length)]);
     }
     calls
@@ -9238,7 +9240,6 @@ fn an_open_under_the_shared_lock_holds_its_own_lock_through_the_step() {
         record,
         [
             ("directory", OWN_SHARED, found),
-            ("checkpoint", OWN_SHARED, found),
             ("log", OWN_SHARED, found),
             ("checkpoint", OWN_SHARED, found),
             ("log", OWN_SHARED, 0),
@@ -9303,8 +9304,8 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
         assert_eq!(refused.map(drop), Err(busy), "{leg}: the busy answer");
         assert_eq!(
             statements.load(Ordering::Relaxed),
-            if writer { 1 } else { 2 },
-            "{leg}: the refused open compiles the reading, and the truncating statement where it took the write lock alone"
+            if writer { 0 } else { 1 },
+            "{leg}: the refused open compiles the truncating statement where it took the write lock alone"
         );
         let length = u64::try_from(before.1.len()).expect("a length");
         let synced = if writer {
@@ -9339,7 +9340,7 @@ fn a_busy_step_answers_busy_at_its_step_and_the_next_open_runs_it_again() {
             IntakeSpool::enter(&dir, counting(&count, false), hold, &sync).expect("the next open");
         assert_eq!(
             (count.load(Ordering::Relaxed), calls.take()),
-            (2, vec![("directory", length), ("log", length), ("log", 0)]),
+            (1, vec![("directory", length), ("log", length), ("log", 0)]),
             "{leg}: the next open runs the step again and empties the log"
         );
         assert_eq!(
@@ -9506,8 +9507,8 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     };
     assert_eq!(
         (refused.map(drop), count.load(Ordering::Relaxed)),
-        (Err(denied), 2),
-        "the denied truncating statement refuses the open behind the reading"
+        (Err(denied), 1),
+        "the denied truncating statement refuses the open"
     );
     let length = u64::try_from(before.1.len()).expect("a length");
     assert_eq!(
@@ -9518,7 +9519,7 @@ fn a_denied_checkpoint_refuses_the_open_at_the_step_and_copies_no_frame() {
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        2,
+        1,
         &[("directory", length), ("log", length), ("log", 0)],
         "the denied statement",
     );
@@ -9581,7 +9582,6 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             ("sync level", HELD, found),
             ("sync level", HELD, found),
             ("directory", HELD, found),
-            ("reading", HELD, found),
             ("log", HELD, found),
             ("checkpoint", HELD, found),
             ("log", HELD, 0),
@@ -9598,7 +9598,7 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
         };
         assert_eq!(
             (opened.map(drop), record(), log_length(&dir)),
-            (Err(failed.clone()), order[..5].to_vec(), found),
+            (Err(failed.clone()), order[..4].to_vec(), found),
             "a failed first sync of the log refuses the open ahead of the checkpoint"
         );
         refuse.set(Some(0));
@@ -9651,10 +9651,11 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
     let main = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
     let (cut, at_log) = (found - 100, super::sidecar(&dir.join(FILE_NAME), "-wal"));
     let behind = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&behind);
+    let (counted, armed) = (Arc::clone(&behind), Arc::new(AtomicBool::new(false)));
+    let synced = Arc::clone(&armed);
     let hooked = move |at: &Path| {
-        let (log, counted) = (at_log.clone(), Arc::clone(&counted));
-        let (mut read, mut short) = (false, false);
+        let (log, counted, read) = (at_log.clone(), Arc::clone(&counted), Arc::clone(&synced));
+        let mut short = false;
         watching(at, move |action| {
             match action {
                 AuthAction::Pragma { pragma_name, .. }
@@ -9662,14 +9663,9 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
                 {
                     counted.fetch_add(1, Ordering::Relaxed);
                 }
-                AuthAction::Pragma {
-                    pragma_name,
-                    pragma_value,
-                } if checkpoint_mode(pragma_name, pragma_value, "noop") => read = true,
                 AuthAction::Transaction {
                     operation: TransactionOperation::Begin,
-                } if read => {
-                    read = false;
+                } if read.swap(false, Ordering::Relaxed) => {
                     short = true;
                     set_len(&log, cut);
                 }
@@ -9679,34 +9675,31 @@ fn a_log_cut_short_of_its_counted_frames_under_the_lock_refuses_the_open_and_cop
         })
     };
     let calls = Calls::default();
-    let sync = recording(&calls, &dir);
+    let recorded = recording(&calls, &dir);
+    let sync = |handle: &File| {
+        if handle.metadata().is_ok_and(|found| found.is_dir()) {
+            armed.store(true, Ordering::Relaxed);
+        }
+        recorded(handle)
+    };
     settled(&dir);
     PROBED.set(Some(dir.clone()));
     drop(positioned());
     let refused = IntakeSpool::enter(&dir, hooked, |at: &Path| File::open(at), &sync).map(drop);
     PROBED.set(None);
     let short = OpenError::Failed {
-        step: "sync the spool's log",
+        step: "compare the log with the engine's index",
         code: 0,
     };
     assert_eq!(
         (refused, calls.take()),
         (Err(short), vec![("directory", found)]),
-        "a log cut short of the reading's frames refuses the open ahead of the log's sync"
+        "a log cut short of its admitted frames at the step's BEGIN refuses the open at the comparison"
     );
-    let kept = usize::try_from(cut).expect("a length");
     assert_eq!(
         (behind.load(Ordering::Relaxed), positioned()),
-        (
-            0,
-            under_lock(vec![
-                ("read", 0, kept),
-                ("write", 0, kept),
-                ("read", cut, 0)
-            ])
-        ),
-        "no checkpoint statement is compiled behind the cut, and the write lock is held ahead of the read of \
-         the log's prefix, of its write and of the read that meets the log's end"
+        (0, vec![]),
+        "no checkpoint statement is compiled behind the cut, and the step makes no positioned call of the log"
     );
     assert_eq!(
         (
@@ -9773,13 +9766,8 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
                 }
                 _ => return Authorization::Allow,
             };
-            match name {
-                "reading" => {
-                    drop(positioned());
-                    PROBED.set(Some(dir.clone()));
-                }
-                "BEGIN" => note(("BEGIN", 0, 0)),
-                _ => {}
+            if name == "BEGIN" {
+                note(("BEGIN", 0, 0));
             }
             let event = (name, log_length(&dir));
             seen.lock().expect("the events' lock").push(event);
@@ -9789,6 +9777,11 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     let sync = |handle: &File| {
         let (name, length) = synced(handle, &dir);
         let name = match name {
+            "directory" => {
+                drop(positioned());
+                PROBED.set(Some(dir.clone()));
+                name
+            }
             "log" if length == found => {
                 PROBED.set(None);
                 *written.lock().expect("the calls' lock") = positioned();
@@ -9814,27 +9807,27 @@ fn a_first_open_writes_the_log_again_under_the_write_lock_ahead_of_its_checkpoin
     let record = std::mem::take(&mut *events.lock().expect("the events' lock"));
     let from = record
         .iter()
-        .position(|(name, _)| *name == "reading")
-        .expect("the step reads the log's frame count");
+        .position(|(name, _)| *name == "directory")
+        .expect("the open syncs the directory");
     assert_eq!(
         record[from..],
         [
-            ("reading", found),
+            ("directory", found),
             ("BEGIN", found),
             ("log under the write lock", found),
             ("ROLLBACK", found),
             ("truncating statement", found),
             ("log", 0),
         ],
-        "the reading, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
+        "the directory's sync, the write lock, the log's sync at its length, the lock's release, then the checkpoint"
     );
     let written = std::mem::take(&mut *written.lock().expect("the calls' lock"));
     assert_eq!(
         written,
-        [vec![("BEGIN", 0, 0)], under_lock(pieces(frames))].concat(),
-        "from the reading to the log's sync: BEGIN, then each piece of the header and the counted frames read and \
-         written back at its own offset with the write lock held ahead of each call, and nothing of the zeros \
-         past them"
+        [vec![("BEGIN", 0, 0)], under_lock(pieces(frames, 4_096))].concat(),
+        "from the directory's sync to the log's sync: BEGIN, then the header's read and write and each piece of \
+         whole frames read and written back at its own offset with the write lock held ahead of each call, and \
+         nothing of the zeros past them"
     );
     let (_, acked, mut deliveries) = second_commit(false);
     deliveries.extend(std::iter::repeat_n(large, 5));
@@ -9864,11 +9857,10 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
         step: super::LOG_SYNC,
         code: 5,
     };
-    let all = ["reading", "page size", "BEGIN", "log", "ROLLBACK"];
+    let all = ["page size", "BEGIN", "log", "ROLLBACK"];
     for (fault, fails, answer, seen) in [
-        ("reading", false, &denied, &all[..1]),
-        ("page size", false, &denied, &all[..2]),
-        ("BEGIN", false, &denied, &all[..3]),
+        ("page size", false, &denied, &all[..1]),
+        ("BEGIN", false, &denied, &all[..2]),
         ("ROLLBACK", false, &denied, &all[..]),
         ("log", true, &failed, &all[..]),
         ("ROLLBACK", true, &failed, &all[..]),
@@ -9879,9 +9871,10 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
         let before = files(&dir);
         let found = u64::try_from(before.1.len()).expect("a length");
         let events = Arc::new(Mutex::new(Vec::new()));
-        let noted = Arc::clone(&events);
+        let (noted, armed) = (Arc::clone(&events), Arc::new(AtomicBool::new(false)));
+        let arming = Arc::clone(&armed);
         let hooked = move |at: &Path| {
-            let (noted, mut armed) = (Arc::clone(&noted), false);
+            let (noted, armed) = (Arc::clone(&noted), Arc::clone(&arming));
             watching(at, move |action| {
                 let name = match action {
                     AuthAction::Pragma {
@@ -9903,8 +9896,7 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
                     },
                     _ => return Authorization::Allow,
                 };
-                armed |= name == "reading";
-                if !armed {
+                if !armed.load(Ordering::Relaxed) {
                     return Authorization::Allow;
                 }
                 noted.lock().expect("the events' lock").push(name);
@@ -9916,11 +9908,15 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
             })
         };
         let sync = |handle: &File| {
-            if synced(handle, &dir).0 == "log" {
-                events.lock().expect("the events' lock").push("log");
-                if fails {
-                    return Err(std::io::Error::from_raw_os_error(5));
+            match synced(handle, &dir).0 {
+                "directory" => armed.store(true, Ordering::Relaxed),
+                "log" => {
+                    events.lock().expect("the events' lock").push("log");
+                    if fails {
+                        return Err(std::io::Error::from_raw_os_error(5));
+                    }
                 }
+                _ => {}
             }
             handle.sync_all()
         };
@@ -9932,7 +9928,7 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
                 events.lock().expect("the events' lock").clone()
             ),
             (Err(answer.clone()), seen.to_vec()),
-            "{leg}: the answer, and the write's statements and syncs from the reading on"
+            "{leg}: the answer, and the write's statements and syncs from the directory's sync on"
         );
         assert_eq!(
             files(&dir),
@@ -9941,7 +9937,7 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
         );
         reopens(
             &dir,
-            2,
+            1,
             &[("directory", found), ("log", found), ("log", 0)],
             &leg,
         );
@@ -9951,7 +9947,6 @@ fn a_refused_statement_or_sync_of_the_write_refuses_the_open_and_runs_no_checkpo
 
 #[test]
 fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_calls() {
-    use std::os::unix::fs::FileExt;
     let key = DeliveryKey::new("large").expect("a valid key");
     let kind = EventKind::new("failure-bundle").expect("a valid kind");
     let large = Arrival::new(key, kind, Vec::new(), vec![7; MAX_BODY_LEN]);
@@ -9989,11 +9984,7 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         step: super::LOG_SYNC,
         code: 9,
     };
-    let countless = OpenError::Failed {
-        step: super::EMPTY,
-        code: 5,
-    };
-    let memory = Connection::open_in_memory().expect("open a connection with no log");
+    let spool = dir.join(FILE_NAME);
     let single = case.path().join("single.db");
     let single = case.database(single);
     let one = Connection::open(&single).expect("open a database of one table");
@@ -10002,6 +9993,11 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
          PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (1)",
     )
     .expect("commit one frame into an emptied log");
+    let shares = (super::Share::take(&spool), super::Share::take(&single));
+    assert!(
+        shares.0.is_some() && shares.1.is_some(),
+        "a share of each file whose index a leg reads"
+    );
     let single_log = super::sidecar(&single, "-wal");
     let whole = std::fs::metadata(&single_log)
         .expect("read the one-frame log")
@@ -10012,31 +10008,33 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         "the log holds its header and one frame"
     );
     set_len(&single_log, whole - 100);
-    let cut = usize::try_from(whole - 100).expect("a length");
     let short = OpenError::Failed {
-        step: super::LOG_SYNC,
+        step: super::COMPARE,
         code: 0,
     };
     let one_frame = File::options().read(true).write(true).open(&single_log);
-    for (on, descriptor, answer, synced, after, leg) in [
+    for (on, file, descriptor, answer, synced, after, leg) in [
         (
             &connection,
+            &spool,
             opened(true, true),
             Ok(()),
-            vec![pieces(extent)],
+            vec![pieces(extent, 8_192)],
             vec![],
             "a descriptor that reads and writes",
         ),
         (
             &connection,
+            &spool,
             opened(true, false),
             Err(failed.clone()),
             vec![],
-            vec![("read", 0, 1 << 20)],
+            vec![("read", 0, 32)],
             "a descriptor that refuses writes",
         ),
         (
             &connection,
+            &spool,
             opened(false, true),
             Err(failed),
             vec![],
@@ -10044,30 +10042,19 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
             "a descriptor that refuses reads",
         ),
         (
-            &memory,
-            opened(true, true),
-            Err(countless),
-            vec![],
-            vec![],
-            "a reading with no frame count",
-        ),
-        (
             &one,
+            &single,
             one_frame.expect("open the one-frame log"),
             Err(short),
             vec![],
-            vec![
-                ("read", 0, cut),
-                ("write", 0, cut),
-                ("read", whole - 100, 0),
-            ],
-            "a log cut short of its one counted frame",
+            vec![],
+            "a log cut short of its one admitted frame",
         ),
     ] {
         drop(positioned());
         assert_eq!(
             (
-                super::rewrite(on, &descriptor, &sync),
+                super::rewrite(on, file, &descriptor, &sync),
                 calls.take(),
                 positioned()
             ),
@@ -10081,53 +10068,8 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
         3,
         "each of the three calls on the spool's connection compiled BEGIN IMMEDIATE once"
     );
-    let writer = other(&dir, Duration::ZERO);
-    writer
-        .set_db_config(super::HOLD, true)
-        .expect("keep the log at the writer's close");
-    writer
-        .execute_batch("BEGIN IMMEDIATE")
-        .expect("take the write lock");
-    let index = File::options()
-        .read(true)
-        .write(true)
-        .open(super::sidecar(&dir.join(FILE_NAME), "-shm"))
-        .expect("open the log's index");
-    let mut copy = [0];
-    index
-        .read_exact_at(&mut copy, 8)
-        .expect("read a byte of the index header's first copy");
-    let set = |byte: u8| index.write_all_at(&[byte], 8);
-    set(!copy[0]).expect("change a byte of the index header's first copy");
-    let reading = connection.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-    });
-    drop(positioned());
-    let refused = super::rewrite(&connection, &opened(true, true), &sync);
-    set(copy[0]).expect("put the byte back");
-    let busy = OpenError::Failed {
-        step: super::EMPTY,
-        code: 5,
-    };
-    assert_eq!(
-        (
-            reading,
-            refused,
-            begins.load(Ordering::Relaxed),
-            calls.take(),
-            positioned()
-        ),
-        (Ok((1, -1)), Err(busy), 0, vec![], vec![]),
-        "beside a writer and an index header whose two copies differ, the engine's reading answers busy with no \
-         frame count, and the write answers busy ahead of BEGIN IMMEDIATE and of any read, write or sync"
-    );
-    assert!(
-        connection.is_autocommit(),
-        "a busy reading: no transaction stays open"
-    );
-    drop(writer);
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
-    drop((connection, one));
+    drop((connection, one, shares));
     case.remove();
 }
 
@@ -10183,7 +10125,7 @@ fn a_writer_that_takes_the_lock_behind_the_write_holds_the_checkpoint_back() {
     drop(writer);
     reopens(
         &dir,
-        2,
+        1,
         &[("directory", found), ("log", found), ("log", 0)],
         "behind the writer",
     );
@@ -10235,11 +10177,11 @@ fn the_write_waits_for_a_writer_under_the_kept_connections_busy_handler() {
         ),
         (
             Ok(()),
-            1,
+            0,
             true,
             vec![("directory", found), ("log", found), ("log", 0)]
         ),
-        "beside a writer that holds the write lock at the reading, BEGIN IMMEDIATE runs under the kept \
+        "beside a writer that holds the write lock ahead of the step, BEGIN IMMEDIATE runs under the kept \
          connection's busy handler, the writer leaves inside it, and the open writes, syncs and empties the log"
     );
     let handle = opened.expect("the open beside a writer that leaves");
@@ -10372,7 +10314,7 @@ fn the_step_refuses_a_log_whose_entry_changes_behind_its_check() {
         }
         reopens(
             &dir,
-            2,
+            1,
             &[("directory", found), ("log", found), ("log", 0)],
             leg,
         );
@@ -10604,7 +10546,7 @@ fn a_refused_read_of_the_busy_timeout_refuses_the_open_at_the_step() {
             );
             reopens(
                 &dir,
-                2,
+                1,
                 &[("directory", length), ("log", length), ("log", 0)],
                 leg,
             );
@@ -10648,7 +10590,7 @@ fn a_failed_read_of_the_logs_entry_refuses_the_open_at_the_step() {
     assert_eq!(files(&dir), before, "the file and the log keep their bytes");
     reopens(
         &dir,
-        2,
+        1,
         &[("directory", length), ("log", length), ("log", 0)],
         "the failed read",
     );
@@ -10779,7 +10721,7 @@ fn a_failed_read_of_the_logs_entry_ahead_of_the_kept_connection_refuses_the_open
     let length = u64::try_from(before.1.len()).expect("a length");
     reopens(
         &dir,
-        2,
+        1,
         &[("directory", length), ("log", length), ("log", 0)],
         "the failed read ahead of the kept connection",
     );
@@ -10819,8 +10761,8 @@ fn a_first_open_empties_a_log_that_gains_bytes_behind_its_read_of_an_absent_entr
     assert!(length > 0, "the peer's commit stands in the log");
     assert_eq!(
         (count.load(Ordering::Relaxed), calls.take()),
-        (2, vec![("directory", length), ("log", length), ("log", 0)]),
-        "the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
+        (1, vec![("directory", length), ("log", length), ("log", 0)]),
+        "the checkpoint statement, the directory's sync, the log's and the emptied log's"
     );
     assert_eq!(log_length(&dir), 0, "the open emptied the log");
     let batch = handle.read(&name, Position::START, 4).expect("read");
@@ -10839,12 +10781,6 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
         let mut case = case("header-only");
         let (dir, _) = two_commits(&mut case, false);
         set_len(&super::sidecar(&dir.join(FILE_NAME), "-wal"), length);
-        let past = std::time::UNIX_EPOCH + Duration::from_secs(1 << 30);
-        File::options()
-            .write(true)
-            .open(super::sidecar(&dir.join(FILE_NAME), "-wal"))
-            .and_then(|log| log.set_modified(past))
-            .expect("set the log's modification time");
         let holder = File::open(&dir).expect("open the spool directory");
         if shared {
             holder
@@ -10854,29 +10790,17 @@ fn an_open_empties_a_log_that_holds_its_header_alone() {
             settled(&dir);
         }
         let (count, calls) = (Arc::new(AtomicU64::new(0)), Calls::default());
-        let moved = std::cell::Cell::new(None);
-        let sync = |handle: &File| {
-            let call = synced(handle, &dir);
-            if call == ("log", length) {
-                let time = handle.metadata().and_then(|found| found.modified());
-                moved.set(Some(time.expect("read the log's time") != past));
-            }
-            calls.borrow_mut().push(call);
-            handle.sync_all()
-        };
+        let sync = recording(&calls, &dir);
         let hold = |at: &Path| File::open(at);
+        drop(positioned());
         let handle = IntakeSpool::enter(&dir, counting(&count, false), hold, &sync)
             .expect("open beside a log of its header or less");
         let leg = format!("shared {shared}, a log of {length} bytes");
         assert_eq!(
-            moved.get(),
-            Some(true),
-            "{leg}: the step writes the log's bytes ahead of the log's sync at its length"
-        );
-        assert_eq!(
-            (count.load(Ordering::Relaxed), calls.take()),
-            (2, vec![("directory", length), ("log", length), ("log", 0)]),
-            "{leg}: the reading and the checkpoint statement, the directory's sync, the log's and the emptied log's"
+            (count.load(Ordering::Relaxed), calls.take(), positioned()),
+            (1, vec![("directory", length), ("log", 0)], vec![]),
+            "{leg}: the checkpoint statement, the directory's sync and the emptied log's, and no positioned call of \
+             the log"
         );
         assert_eq!(log_length(&dir), 0, "{leg}: the open emptied the log");
         assert_eq!(
@@ -10943,7 +10867,7 @@ fn a_log_that_refuses_its_open_refuses_the_open_at_the_logs_sync() {
         assert_eq!(files(&dir), before, "the file and the log keep their bytes");
         reopens(
             &dir,
-            2,
+            1,
             &[("directory", length), ("log", length), ("log", 0)],
             "the log's refused open",
         );
