@@ -6,9 +6,9 @@ SQLite chooses the indexes an `UPDATE` writes when it compiles the statement, fr
 and inserts it again, whatever the values. The present statement `UPDATE` of
 `crates/tod-store-sqlite/src/store.rs` names all thirteen index columns, so every later version of an event
 (bound, handled) wrote its leaf of `record_delivery` again, though no put of the kernel changes an event's
-delivery. Delivery keys come from outside and are random, so that leaf is a page of its own for each event, and
-a handling commit of 30 events wrote more pages as the store grew. A trial for ticket 388 over the kernel's
-take-in read a mean of 12.16, 27.84 and 34.25 pages a handling commit at 1,920, 19,200 and 192,000 stored
+delivery. Random delivery keys can place events from one chunk on different leaves. A leaf can hold several
+events, and a handling commit of 30 events wrote more distinct pages as the store grew. A trial for ticket 388
+over the kernel's take-in read a mean of 12.16, 27.84 and 34.25 pages a handling commit at 1,920, 19,200 and 192,000 stored
 events, against 5.00 at each size under this decision.
 
 A put under `Version(n)` takes three steps. First the narrow statement `UPDATE_KEPT` runs: the text of `UPDATE`

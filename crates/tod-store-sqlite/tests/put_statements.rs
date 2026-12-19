@@ -82,26 +82,37 @@ fn event(draw: u128, delivery: DeliveryId) -> Event {
     Event::new(id, delivery, kind, hash, scope(), compartment, at(AT))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
     Full,
     Kept,
     Version,
+    Unexpected(String),
 }
 
-fn step(sql: &str) -> Option<Step> {
-    if sql.starts_with("SELECT version FROM main.record") {
-        return Some(Step::Version);
+fn step(sql: &str) -> Step {
+    if sql == "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2" {
+        return Step::Version;
     }
-    let set = sql.strip_prefix("UPDATE main.record SET ")?;
-    let set = set.split(" WHERE ").next()?;
+    let Some((set, _)) = sql
+        .strip_prefix("UPDATE main.record SET ")
+        .and_then(|s| s.split_once(" WHERE "))
+    else {
+        return Step::Unexpected(sql.to_owned());
+    };
     let full = set
         .split(',')
         .any(|assignment| assignment.trim_start().starts_with("delivery ="));
-    Some(if full { Step::Full } else { Step::Kept })
+    if full { Step::Full } else { Step::Kept }
 }
 
 type Texts = Arc<Mutex<Vec<String>>>;
+
+#[test]
+fn the_trace_counts_an_unexpected_read_in_a_put() {
+    let read = "SELECT delivery FROM main.record WHERE kind = ?1 AND key = ?2";
+    assert_eq!(step(read), Step::Unexpected(read.to_owned()));
+}
 
 fn traced(dir: &Path) -> (SqliteStore, Texts) {
     adopted(Connection::open(dir.join(FILE_NAME)).expect("open the store file"))
@@ -131,8 +142,29 @@ fn put(
     texts.lock().expect("the trace's texts").clear();
     let answer = store.commit(Transaction::new().put(record, Expect::Version(held)));
     let texts = texts.lock().expect("the trace's texts");
-    assert!(!texts.is_empty(), "the trace holds the commit's statements");
-    (answer, texts.iter().filter_map(|sql| step(sql)).collect())
+    let schema =
+        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+    let start = texts
+        .iter()
+        .position(|sql| sql == schema)
+        .expect("the schema check before the put")
+        + 1;
+    let end = texts
+        .iter()
+        .rposition(|sql| sql == if answer.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .expect("the transaction ends");
+    let mut statements = &texts[start..end];
+    if answer.is_ok() {
+        let (mark, puts) = statements
+            .split_last()
+            .expect("the clock mark after the put");
+        assert_eq!(
+            mark,
+            "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND clock_mark < ?1"
+        );
+        statements = puts;
+    }
+    (answer, statements.iter().map(|sql| step(sql)).collect())
 }
 
 fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
