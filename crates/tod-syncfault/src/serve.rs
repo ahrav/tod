@@ -44,7 +44,8 @@ fn note(path: &Path, line: &str) {
 /// a line to `NOTES`, each wait of the loop rewrites `NOTES.waits` with the count of waits, a wait stays
 /// while the file `NOTES.hold` exists and rewrites `NOTES.held` there, and a wait
 /// returns `Woke::Done` once `STOP` exists. A trailing `fixed` argument makes `HostFns` report XFS as
-/// the file system and 0o022 as the mask.
+/// the file system and 0o022 as the mask. `SYNCFAULT_ANCHOR` names a file whose path is the reference of
+/// the trust anchor, the start's third read.
 pub fn serve(args: &[&str]) -> ExitCode {
     let (args, fns) = match args {
         [rest @ .., "fixed"] => (
@@ -68,7 +69,9 @@ pub fn serve(args: &[&str]) -> ExitCode {
     let references = References {
         key: named(key),
         chain: named(chain),
-        anchor: None,
+        anchor: std::env::var("SYNCFAULT_ANCHOR")
+            .ok()
+            .and_then(|path| named(&path)),
     };
     let program = std::env::var_os("SYNCFAULT_CLIENT").map(PathBuf::from);
     let program = program.unwrap_or_else(|| std::env::current_exe().expect("this program's path"));
