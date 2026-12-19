@@ -342,6 +342,7 @@ impl Served {
         let settled = Arc::new(AtomicBool::new(true));
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
+            spool: Arc::clone(&opened.spool),
             wake,
             stops: support::no_stops(),
             shown: board.shown.clone(),
