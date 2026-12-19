@@ -2,11 +2,13 @@
 //! `schema_rows` reads the SQL text SQLite retains for schema objects in `main.sqlite_schema`, and the
 //! schema check compares those rows with a scratch build of the steps the store has run. An edit to the
 //! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
-//! in a new step.
+//! in a new step. `apply` runs `STEP_3` and then `fill` in the same transaction.
 
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Transaction, params};
+use tod_core::ports::record_store::{IndexEntry, Record, RecordKind, index_entries};
 use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
+use tod_core::records::decode;
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
@@ -14,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 /// The store's form level this binary writes and raises a lower store to.
 pub(crate) const FORM_LEVEL: i64 = CORE_FORM_LEVEL.get() as i64;
 
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
 
 /// The least layout at which `open` takes a store that holds a record. The second step's columns of a row written
 /// before that step hold null, so a store below this layout moves while its record table is empty.
@@ -55,6 +57,14 @@ CREATE INDEX record_pending_event_task ON record (pending_event_task) WHERE pend
 CREATE INDEX record_wait_task ON record (wait_task) WHERE wait_task IS NOT NULL;
 CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimable_from IS NOT NULL;
 CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
+";
+
+/// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`.
+const STEP_3: &str = "\
+ALTER TABLE record ADD COLUMN pending_compartment BLOB;
+DROP INDEX record_pending_source;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since, pending_event_task,
+  pending_correlation, pending_compartment) WHERE pending_source IS NOT NULL;
 ";
 
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
@@ -146,6 +156,9 @@ pub(crate) fn apply(
     }
     for step in &steps[from..] {
         connection.execute_batch(step)?;
+        if *step == STEP_3 {
+            fill(connection)?;
+        }
     }
     if from == 0 {
         connection.execute(
@@ -156,6 +169,40 @@ pub(crate) fn apply(
         connection.execute("UPDATE main.meta SET layout = ?1 WHERE id = 1", [layout])?;
     }
     connection.execute_batch(&format!("PRAGMA main.user_version = {layout}"))
+}
+
+/// `fill` writes the decoded event's compartment scope to `pending_compartment` only when the event ID matches
+/// `key` and a `PendingSource` entry matches `pending_source`.
+fn fill(connection: &Transaction<'_>) -> rusqlite::Result<()> {
+    const PENDING: &str = "SELECT key, pending_source, body FROM main.record \
+        WHERE kind = ?1 AND pending_source IS NOT NULL";
+    const FILL: &str =
+        "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
+    let kind = RecordKind::Event;
+    let mut filled = Vec::new();
+    let mut read = connection.prepare(PENDING)?;
+    let mut rows = read.query([kind.code()])?;
+    while let Some(row) = rows.next()? {
+        let (ValueRef::Blob(key), ValueRef::Blob(source), ValueRef::Blob(body)) =
+            (row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?)
+        else {
+            continue;
+        };
+        let Ok(record @ Record::Event(event)) = &decode(kind, body) else {
+            continue;
+        };
+        let pending = index_entries(record).into_iter().any(|entry| {
+            matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
+        });
+        if pending && event.id.to_bytes()[..] == *key {
+            filled.push((key.to_vec(), event.compartment.scope().to_bytes()));
+        }
+    }
+    let mut write = connection.prepare(FILL)?;
+    for (key, compartment) in filled {
+        write.execute(params![compartment, kind.code(), key])?;
+    }
+    Ok(())
 }
 
 pub(crate) const RAISE: &str =

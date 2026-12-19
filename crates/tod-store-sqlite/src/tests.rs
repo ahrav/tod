@@ -201,7 +201,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (3, (1, 3, 2, MARK)));
+    assert_eq!((user_version, meta), (4, (1, 4, 2, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -210,7 +210,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     drop(again);
     assert_eq!(
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
-        OpenError::NewerLayout { found: 3, known: 2 }
+        OpenError::NewerLayout { found: 4, known: 3 }
     );
     remove(&dir);
 }
@@ -257,7 +257,7 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
     };
     let files = (bytes(FILE_NAME), bytes(&format!("{FILE_NAME}-wal")));
     let steps = after_steps(&[SECOND_STEP]);
-    assert_eq!(steps.len(), 3);
+    assert_eq!(steps.len(), 4);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a populated store"),
         OpenError::PopulatedOlderLayout { found: 1, least: 2 }
@@ -295,7 +295,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 2, 2, MARK));
+    assert_eq!(before.2, (1, 3, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 2");
@@ -614,11 +614,11 @@ fn migrate_judges_the_store_under_the_write_lock() {
     writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
         migrate(&stale, &two, &dir.join(FILE_NAME)),
-        Err(OpenError::NewerLayout { found: 4, known: 3 })
+        Err(OpenError::NewerLayout { found: 5, known: 4 })
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (4, (1, 4, 2, MARK)));
+    assert_eq!((moved.1, moved.2), (5, (1, 5, 2, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -629,7 +629,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((4, 2)),
+        Ok((5, 2)),
         "the store already at layout 4 needs no step"
     );
     assert_eq!(
@@ -654,10 +654,10 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         raised,
-        Ok((4, 2)),
+        Ok((5, 2)),
         "a store lowered to level 1 with no pending step is raised"
     );
-    assert_eq!(state(&connect(&dir)).2, (1, 4, 2, MARK + 1));
+    assert_eq!(state(&connect(&dir)).2, (1, 5, 2, MARK + 1));
     assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
@@ -768,7 +768,7 @@ fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
     let before = state(&connect(&dir));
-    assert_eq!(before.2, (1, 3, 1, MARK));
+    assert_eq!(before.2, (1, 4, 1, MARK));
     let ignored = connect(&dir)
         .execute(layout::RAISE, [layout::FORM_LEVEL])
         .expect("an ignored raise");
@@ -802,7 +802,7 @@ fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
     let before = state(&connect(&dir));
-    assert_eq!(before.2, (1, 3, 1, MARK));
+    assert_eq!(before.2, (1, 4, 1, MARK));
     let refused = OpenError::Failed {
         step: PENDING_STEPS,
         class: ErrorClass::Other,
@@ -1056,7 +1056,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 2, 2, 0),
+        (1, 3, 2, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1335,7 +1335,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let edits = [
         "DELETE FROM meta",
-        "UPDATE meta SET layout = 3",
+        "UPDATE meta SET layout = 4",
         "UPDATE meta SET form_level = 3",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
@@ -1512,6 +1512,75 @@ mod adapter {
         rewrite(from, to);
         sql(dir, edit);
         rewrite(to, from);
+    }
+
+    #[test]
+    fn a_cell_of_another_storage_class_fails_the_third_step_and_the_store_stays_at_layout_2() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        use rusqlite::TransactionBehavior;
+
+        use crate::{OpenError, PENDING_STEPS, layout, transaction};
+
+        let dir = fresh("third-step-text-cell");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("make the store directory");
+        let file = dir.join(FILE_NAME);
+        let connection = Connection::open(&file).expect("create the store file");
+        super::record_file(
+            &dir,
+            std::fs::canonicalize(&file).expect("resolve the store file"),
+            std::fs::symlink_metadata(&file).expect("stat the store file"),
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
+        connection
+            .execute_batch("PRAGMA journal_mode = WAL")
+            .expect("switch to the log");
+        let second = transaction(
+            &connection,
+            TransactionBehavior::Immediate,
+            "layout 2",
+            |guard| {
+                layout::apply(guard, &layout::STEPS[..2], 0).map_err(OpenError::engine("layout 2"))
+            },
+        );
+        second.expect("write layout 2");
+        drop(connection);
+        let edit = "INSERT INTO record (kind, key, version, body) VALUES (3, x'01', 1, 'text')";
+        unstrict(
+            &dir,
+            "record",
+            ") STRICT, WITHOUT ROWID",
+            ") WITHOUT ROWID",
+            edit,
+        );
+        let before = super::state(&connect(&dir));
+        assert_eq!(
+            (before.1, (before.2).1),
+            (2, 2),
+            "the store stands at layout 2"
+        );
+        let code = if layout::STEPS[2].contains("record_rows") {
+            rusqlite::ffi::SQLITE_CONSTRAINT_DATATYPE
+        } else {
+            rusqlite::ffi::SQLITE_ERROR
+        };
+        assert_eq!(
+            SqliteStore::open(&dir, clock()).expect_err("the step meets a text cell"),
+            OpenError::Failed {
+                step: PENDING_STEPS,
+                class: ErrorClass::Other,
+                code,
+            }
+        );
+        assert_eq!(
+            super::state(&connect(&dir)),
+            before,
+            "the store stays at layout 2"
+        );
+        remove(&dir);
     }
 
     type Plant<'a> = &'a dyn Fn(&Path);
@@ -6070,7 +6139,7 @@ mod directory_sync {
             let user_version: i64 = live(&store.raw())
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read the layout");
-            assert_eq!(user_version, 3, "the call ran the pending step");
+            assert_eq!(user_version, 4, "the call ran the pending step");
             let calls = syncs.calls();
             let grown = Some(32 + 4 * (24 + 4_096));
             assert_eq!(
