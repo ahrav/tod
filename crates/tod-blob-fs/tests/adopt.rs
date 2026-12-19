@@ -714,4 +714,63 @@ mod adopt {
         drop(store);
         dir.finish();
     }
+
+    #[test]
+    fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
+        use std::os::unix::fs::MetadataExt;
+        let at = compartment(312);
+        let payload: &[u8] = b"the payload of the adopted file";
+        let linked = OpenError::Unsupported {
+            check: "refuse a linked compartment's file",
+        };
+        for (row, name, inside) in [
+            ("alias.db in the root", "alias.db", true),
+            ("alias.db outside the root", "alias.db", false),
+            ("a name of another form", ".new-x.db", true),
+            ("a builder's private name", ".new-12-34.db", true),
+        ] {
+            let (dir, root) = stored(&format!("adopt_beside_{name}_{inside}"), at, payload);
+            let outside = dir.owner_dir(dir.join("outside"));
+            let file = file_of(&root, at);
+            let second = dir.made_file(if inside { &root } else { &outside }.join(name));
+            fs::hard_link(&file, &second).expect("link a second name to the file");
+            let before = (
+                crate::scratch::listing(&root),
+                crate::scratch::listing(&outside),
+            );
+            let store = open(&root);
+            let answered = store.adopt(at, engine_open(&file));
+            let links = fs::symlink_metadata(&file).expect("read the file").nlink();
+            if name == ".new-12-34.db" {
+                assert_eq!(answered, Ok(()), "{row}");
+                assert!(
+                    fs::symlink_metadata(&second).is_err(),
+                    "{row}: the name is gone"
+                );
+                assert_eq!(links, 1, "{row}: the file keeps one name");
+            } else {
+                assert_eq!(answered, Err(linked.clone()), "{row}");
+                assert!(
+                    (
+                        crate::scratch::listing(&root),
+                        crate::scratch::listing(&outside)
+                    ) == before,
+                    "{row}: every name and byte as found"
+                );
+                fs::remove_file(&second).expect("remove the second name");
+                assert_eq!(
+                    store.adopt(at, engine_open(&file)),
+                    Ok(()),
+                    "{row}: one name"
+                );
+            }
+            assert_eq!(
+                store.get(at, &ContentHash::of(payload)),
+                Ok(Some(payload.to_vec())),
+                "{row}: the payload reads"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
 }

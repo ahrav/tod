@@ -4160,5 +4160,222 @@ mod acceptance {
                 dir.finish();
             }
         }
+
+        mod another_owner {
+            use std::fs::{self, OpenOptions};
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            use std::path::{Path, PathBuf};
+            use std::process::{Command, Stdio};
+
+            use rusqlite::{Connection, OpenFlags};
+            use tod_blob_fs::{Durability, FsBlobStore, OpenError};
+            use tod_core::port_error::{PortError, PortErrorKind};
+            use tod_core::ports::blob_store::BlobStore;
+            use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+            use crate::engine_mutex::waived_arm;
+            use crate::scratch::{Scratch, listing};
+
+            const CASE: &str =
+                "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused";
+            const CHILD: &str = "TOD_BLOB_FS_OTHER_OWNER_ROOT";
+            const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+            const OTHER: &str = "/etc/passwd";
+            const PAYLOAD: &[u8] = b"the payload of a compartment of this process's user";
+            const OWNER: &str = "refuse a file of another owner";
+
+            fn compartment(draw: u128) -> CompartmentId {
+                let scope = ScopeId::mint(Timestamp::from_millis(11), draw).expect("an id");
+                CompartmentId::of(scope)
+            }
+
+            fn file_of(root: &Path, at: CompartmentId) -> PathBuf {
+                let hex: String = at
+                    .scope()
+                    .to_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                root.join(hex + ".db")
+            }
+
+            fn log_of(root: &Path, at: CompartmentId) -> PathBuf {
+                let mut name = file_of(root, at).into_os_string();
+                name.push("-wal");
+                PathBuf::from(name)
+            }
+
+            fn refused() -> PortError {
+                let error = OpenError::Unsupported { check: OWNER };
+                PortError::new(
+                    PortErrorKind::Refused,
+                    &format!("the compartment's file: {error}"),
+                )
+            }
+
+            fn reads(store: &FsBlobStore, at: CompartmentId) {
+                assert_eq!(
+                    store.get(at, &ContentHash::of(PAYLOAD)),
+                    Ok(Some(PAYLOAD.to_vec()))
+                );
+            }
+
+            fn ran(program: &str, args: &[&std::ffi::OsStr]) -> bool {
+                Command::new(program)
+                    .args(args)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }
+
+            fn foreign(found: &fs::Metadata, own: u32) -> bool {
+                found.is_file() && found.uid() != own && found.mode() & 0o077 != 0
+            }
+
+            fn bind(target: &Path) {
+                let bound = ran(
+                    "mount",
+                    &["--bind".as_ref(), OTHER.as_ref(), target.as_ref()],
+                );
+                assert!(bound, "bind {OTHER} over {}", target.display());
+            }
+
+            fn unmount(target: &Path) {
+                assert!(
+                    ran("umount", &[target.as_ref()]),
+                    "unmount {}",
+                    target.display()
+                );
+            }
+
+            fn handed(named: &std::ffi::OsStr) -> PathBuf {
+                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the base");
+                let resolved = fs::canonicalize(named).expect("resolve the child's root");
+                let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+                let mapped = map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"];
+                assert!(
+                    resolved.starts_with(&base) && resolved != base && mapped,
+                    "refused handoff: the root {named:?} beneath {base:?} in a mapped user namespace"
+                );
+                PathBuf::from(named)
+            }
+
+            fn child(root: &Path, [file, logged]: [CompartmentId; 2]) {
+                let store = FsBlobStore::open(root).expect("open the store in the namespace");
+                let own = fs::symlink_metadata(root).expect("read the root").uid();
+                let main = file_of(root, file);
+                bind(&main);
+                let found = fs::symlink_metadata(&main).expect("read the bound file");
+                assert!(
+                    foreign(&found, own),
+                    "a file of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(store.get(file, &ContentHash::of(PAYLOAD)), Err(refused()));
+                assert_eq!(store.put(file, b"refused"), Err(refused()));
+                let caller = Connection::open_with_flags(&main, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                    .expect("open the caller's connection");
+                assert_eq!(
+                    store.adopt(file, caller),
+                    Err(OpenError::Unsupported { check: OWNER })
+                );
+                assert_eq!(store.fault(), None);
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the refusals"
+                );
+                unmount(&main);
+                reads(&store, file);
+                let log = log_of(root, logged);
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&log)
+                    .expect("make an empty log");
+                bind(&log);
+                let found = fs::symlink_metadata(&log).expect("read the bound log");
+                assert!(
+                    foreign(&found, own),
+                    "a log of another owner with a group or other bit"
+                );
+                let bound = listing(root);
+                assert_eq!(store.get(logged, &ContentHash::of(PAYLOAD)), Err(refused()));
+                assert_eq!(store.put(logged, b"refused"), Err(refused()));
+                assert!(
+                    listing(root) == bound,
+                    "the root as found behind the log's refusals"
+                );
+                unmount(&log);
+                reads(&store, logged);
+            }
+
+            #[test]
+            fn a_file_or_a_log_of_another_owner_is_refused() {
+                let compartments = [compartment(14), compartment(15)];
+                if let Some(named) = std::env::var_os(CHILD) {
+                    child(&handed(&named), compartments);
+                    return;
+                }
+                let dir = Scratch::new(
+                    Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    "another-owner",
+                    None,
+                );
+                let root = dir.made_dir(dir.join("root"));
+                dir.made_file(root.join("LAYOUT"));
+                for at in compartments {
+                    dir.made_database(file_of(&root, at));
+                }
+                let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+                dir.made_dir(&root);
+                for at in compartments {
+                    assert_eq!(store.put(at, PAYLOAD), Ok(ContentHash::of(PAYLOAD)));
+                }
+                drop(store);
+                let before = listing(&root);
+                let own = fs::symlink_metadata(&*dir)
+                    .expect("read the case's directory")
+                    .uid();
+                let other = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
+                let probe = [
+                    NAMESPACE.map(std::ffi::OsStr::new).as_slice(),
+                    &["true".as_ref()],
+                ]
+                .concat();
+                if other && ran("unshare", &probe) {
+                    let run = Command::new("unshare")
+                        .args(NAMESPACE)
+                        .arg(std::env::current_exe().expect("the test binary"))
+                        .args([CASE, "--exact", "--nocapture", "--test-threads=1"])
+                        .env(CHILD, &root)
+                        .stdin(Stdio::null())
+                        .output()
+                        .expect("run the child");
+                    let out = String::from_utf8_lossy(&run.stdout);
+                    assert!(
+                        run.status.success() && out.contains("test result: ok. 1 passed"),
+                        "the case in the namespace: {out}\n{}",
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    assert!(
+                        listing(&root) == before,
+                        "the root as found around the child"
+                    );
+                } else {
+                    waived_arm!(
+                        "other-owner",
+                        "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused: a file of another owner at a compartment's names: the host gives no user namespace with a mount or no file of another owner to bind"
+                    );
+                }
+                let store = FsBlobStore::open(&root).expect("open the store");
+                for at in compartments {
+                    reads(&store, at);
+                }
+                drop(store);
+                dir.finish();
+            }
+        }
     }
 }
