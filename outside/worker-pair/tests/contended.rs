@@ -30,6 +30,7 @@ struct Losing {
     streak: usize,
     spend_commits: AtomicUsize,
     lost: AtomicUsize,
+    commits: AtomicUsize,
 }
 
 impl RecordStore for Losing {
@@ -96,6 +97,7 @@ impl RecordStore for Losing {
     }
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
+        self.commits.fetch_add(1, Ordering::SeqCst);
         let spend = transaction
             .puts()
             .iter()
@@ -146,6 +148,13 @@ impl ScriptedPeer for Asker {
 }
 
 fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
+    let (rows, _, _) = staged(streak, disk, true);
+    rows
+}
+
+type Played = (Spent, u64, Vec<String>, usize, Vec<String>);
+
+fn staged(streak: usize, disk: bool, arrives: bool) -> (Played, usize, usize) {
     let memory = InMemoryPorts::new(7);
     let shelf = Shelf::of(disk, &memory, Path::new(env!("CARGO_TARGET_TMPDIR")));
     let at = Timestamp::from_millis(START);
@@ -165,9 +174,11 @@ fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<Str
     }
     let key = DeliveryKey::new("k-0").expect("a valid key");
     let kind = EventKind::new("feed.a").expect("a valid label");
-    let _ = memory
-        .intake()
-        .push(&feed, Arrival::new(key, kind, Vec::new(), rows::payload(0)));
+    if arrives {
+        let _ = memory
+            .intake()
+            .push(&feed, Arrival::new(key, kind, Vec::new(), rows::payload(0)));
+    }
     let subject = rig::sound();
     subject.provider.warm(TEXT);
     subject.provider.rule(Arc::new(|request: &WireRequest| {
@@ -193,6 +204,7 @@ fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<Str
         streak,
         spend_commits: AtomicUsize::new(0),
         lost: AtomicUsize::new(0),
+        commits: AtomicUsize::new(0),
     });
     let (model, store) = (Arc::clone(&subject.model), Arc::clone(&losing));
     let policy = ModelPolicy::new(rig::model("large"), rig::rules(), TEXT.to_vec(), 8);
@@ -208,7 +220,7 @@ fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<Str
             ports.record_store = store.clone();
         }),
     };
-    drive(&site, Crew::new(1, Order::Seeded(0)).on(disk), &mut |_| {});
+    let trace = drive(&site, Crew::new(1, Order::Seeded(0)).on(disk), &mut |_| {});
     let store = site.shelf.store();
     let spent = rows::spent(&*store, scope);
     let billed = subject.provider.billed().iter().sum();
@@ -228,7 +240,8 @@ fn played(streak: usize, disk: bool) -> (Spent, u64, Vec<String>, usize, Vec<Str
     }
     entries.sort();
     let lost = losing.lost.load(Ordering::SeqCst);
-    (spent, billed, heard, lost, entries)
+    let commits = losing.commits.load(Ordering::SeqCst);
+    ((spent, billed, heard, lost, entries), commits, trace.passes)
 }
 
 #[test]
@@ -246,5 +259,26 @@ fn a_settle_that_loses_eight_commits_in_a_row_leaves_its_hold() {
             assert_eq!(lost, streak, "the made store refused that many commits");
             assert_eq!(spent.holds, usize::from(streak == 8), "holds left");
         }
+    }
+}
+
+#[test]
+fn the_commits_of_a_worker_with_no_arrival() {
+    for (store, disk) in [("memory", false), ("SQLite", true)] {
+        if disk && !on_disk() {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let (_, commits, passes) = staged(0, disk, false);
+        let took = started.elapsed().as_millis();
+        println!(
+            "{store}: no arrival: {passes} passes, {commits} commits through the worker's handle, {took} ms"
+        );
+        let started = std::time::Instant::now();
+        let (_, commits, passes) = staged(0, disk, true);
+        let took = started.elapsed().as_millis();
+        println!(
+            "{store}: one arrival, two model calls: {passes} passes, {commits} commits, {took} ms"
+        );
     }
 }

@@ -709,7 +709,14 @@ fn many_workers_in_one_scope() {
     let reply = count("PAIR_REPLY_MS", 0);
     let store = if on_disk() { "SQLite" } else { "memory" };
     let each = std::env::var_os("PAIR_EACH").is_some();
+    let wanted = std::env::var("PAIR_PLAY").ok();
     for (name, play) in [("many", MANY), ("many, met", MANY_MET)] {
+        if wanted
+            .as_deref()
+            .is_some_and(|wanted| wanted != "both" && wanted != name)
+        {
+            continue;
+        }
         let label = format!("{name}\t{store}, {workers} workers, a reply takes {reply} ms");
         let (mut busy, mut left, mut held, mut short) = (0, 0, 0, 0);
         let (mut undone, mut faults, mut unavailable, mut log) = (0, 0, 0, 0);

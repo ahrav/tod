@@ -116,6 +116,7 @@ pub struct Trace {
     pub ledger: Ledger,
     pub upsets: usize,
     pub unavailable: usize,
+    pub by_worker: Vec<usize>,
 }
 
 #[must_use]
@@ -166,6 +167,7 @@ struct Hand {
     asleep_until: Option<u64>,
     upset: bool,
     unavailable: usize,
+    passes: usize,
     runs: Vec<String>,
     current: Vec<String>,
 }
@@ -181,6 +183,7 @@ impl Hand {
             asleep_until: None,
             upset: false,
             unavailable: 0,
+            passes: 0,
             runs: Vec::new(),
             current: Vec::new(),
         }
@@ -195,6 +198,7 @@ impl Hand {
             return;
         };
         let did = worker.pass().did;
+        self.passes += 1;
         self.idle = did == PassKind::Idle;
         self.stuck = matches!(did, PassKind::Idle | PassKind::Quiet);
         if !self.idle {
@@ -342,6 +346,7 @@ fn seeded(site: &Site, crew: Crew, seed: u64, tick: &mut Tick<'_>) -> Trace {
     }
     let upsets = hands.iter().filter(|hand| hand.upset).count();
     let unavailable = hands.iter().map(|hand| hand.unavailable).sum();
+    let by_worker = hands.iter().map(|hand| hand.passes).collect();
     let runs = hands.into_iter().map(Hand::lines).collect();
     let ledger = ledger
         .lock()
@@ -355,6 +360,7 @@ fn seeded(site: &Site, crew: Crew, seed: u64, tick: &mut Tick<'_>) -> Trace {
         ledger,
         upsets,
         unavailable,
+        by_worker,
     }
 }
 
@@ -375,7 +381,11 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
     let passes = AtomicUsize::new(0);
     let unavailable = AtomicUsize::new(0);
     let flags: Vec<Flags> = (0..crew.workers).map(|_| Flags::default()).collect();
-    let lines: Mutex<Vec<(usize, Vec<String>)>> = Mutex::default();
+    let lines: Mutex<Vec<(usize, usize, Vec<String>)>> = Mutex::default();
+    let nap = std::env::var("PAIR_NAP_US")
+        .ok()
+        .and_then(|text| text.parse().ok());
+    let nap = Duration::from_micros(nap.unwrap_or(if crew.disk { 2_000 } else { 100 }));
     let started = Instant::now();
     let (mut now, mut steps) = (START, 0);
     let mut early: Vec<Option<Hand>> = (0..crew.workers)
@@ -404,14 +414,14 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
                     mine.asleep.store(!hand.awake(now), Ordering::SeqCst);
                     if hand.stuck {
                         mine.stuck_in.store(began_in, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_micros(100));
+                        std::thread::sleep(nap);
                     } else {
                         mine.stuck_in.store(0, Ordering::SeqCst);
                     }
                 }
                 unavailable.fetch_add(hand.unavailable, Ordering::SeqCst);
                 let mut lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
-                lines.push((index, hand.lines()));
+                lines.push((index, hand.passes, hand.lines()));
             });
         }
         let mut streaks = vec![0_usize; crew.workers];
@@ -451,7 +461,8 @@ fn threaded(site: &Site, crew: Crew, tick: &mut Tick<'_>) -> Trace {
         .iter()
         .filter(|mine| mine.upset.load(Ordering::SeqCst));
     Trace {
-        runs: lines.into_iter().map(|(_, runs)| runs).collect(),
+        by_worker: lines.iter().map(|(_, passes, _)| *passes).collect(),
+        runs: lines.into_iter().map(|(_, _, runs)| runs).collect(),
         passes: passes.load(Ordering::SeqCst),
         steps,
         now,

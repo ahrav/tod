@@ -125,6 +125,7 @@ pub struct Kept {
     pub wall_ms: u64,
     pub busy_opens: u64,
     pub open_ms: u64,
+    pub by_worker: Vec<usize>,
 }
 
 #[must_use]
@@ -139,5 +140,6 @@ pub fn kept(shelf: &Shelf, trace: &Trace, started: Instant) -> Kept {
         wall_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         busy_opens,
         open_ms,
+        by_worker: trace.by_worker.clone(),
     }
 }
