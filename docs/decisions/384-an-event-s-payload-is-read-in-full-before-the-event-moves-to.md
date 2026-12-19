@@ -96,8 +96,10 @@ commit of its own, every other assertion kept.
 - `engine::tests::the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound`: its lap at seed
   450 reads `liveness-bound` (the taskless bound of 24 port calls) at each of the counts 7, 8 and 10, where the
   base passes; the other fifteen seeds of 2 + 64k pass. The walk takes the first sixteen seeds of 2 + 64k other
-  than 450, so 1026 joins it. This narrows the case's claim by one seed, and the landed case names that seed; a
-  request to the lead asks whether the rig's taskless budget grows by the guard's read instead.
+  than 450, so 1026 joins it. This narrows the case's claim by one seed, and the landed case names that seed. By
+  the lead's answer to request `384-restart-bound-seed`, the move stands and the rig's taskless budget keeps its
+  bytes in this ticket; at that lap the liveness phase makes 23 counted port calls for the one arrival, of which
+  one is the guard's read, against 22 on the base.
 - `engine::tests::waves::a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound`: the passing
   leg makes 124 liveness calls where it made 123, `PLANNED + INTAKE - 2` in place of `- 3`; the failing leg's
   text stands.
