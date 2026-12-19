@@ -546,3 +546,33 @@ pub const SIDES: [(&str, Case); 4] = [
     ("P an odd stop word", p_odd_stop),
     ("Q a closed line", q_closed_line),
 ];
+
+#[cfg(billed_cost)]
+pub fn r_bill_whole(h: &Harness<'_>) -> Verdict {
+    let cuts = [CUT, PROMPT.len() as u64];
+    let request = ModelRequest {
+        model: h.dear,
+        ..h.request(PROMPT, &cuts, 4)
+    };
+    let quote = h.quote(&request).billionths();
+    let before = (h.billed)();
+    let got = h.after(Event::Overrun, h.id(18, 0), &request);
+    let billed = (h.billed)() - before;
+    let rule = format!("R: the provider billed {billed} under a quote of {quote}");
+    ensure!(
+        billed > quote,
+        "{rule}, so the reply plays no bill above it"
+    );
+    let reported = match &got {
+        Ok(answer) => Some(answer.cost.billionths()),
+        Err(error) => error.cost().map(Cost::billionths),
+    };
+    ensure!(
+        reported == Some(billed),
+        "{rule} and the call reports {reported:?}"
+    );
+    Ok(())
+}
+
+#[cfg(billed_cost)]
+pub const RULED: [(&str, Case); 1] = [("R a bill reported whole", r_bill_whole)];

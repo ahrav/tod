@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::model_access::{
-    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelRequest, Submitted,
+    InMemoryModelAccess, ModelAccess, ModelAnswer, ModelError, ModelFault, ModelRequest, Submitted,
 };
 use tod_core::ports::record_store::{
     CommitError, DueIndex, Expect, IndexEntry, PageLimit, PendingSummary, Record, RecordKind,
@@ -40,6 +40,7 @@ enum Refusal {
     EntryCommit,
     EntryTaken,
     HoldTaken,
+    NoteTaken,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +192,13 @@ impl RecordStore for Staged {
             if self.takes(Refusal::NoteCommit) {
                 return Err(CommitError::Unavailable);
             }
+            if self.takes(Refusal::NoteTaken) {
+                let rows = transaction.puts().iter().map(|put| put.record().clone());
+                let first = rows.fold(Transaction::new(), |first, row| {
+                    first.put(row, Expect::Absent)
+                });
+                assert_eq!(self.inner.commit(first), Ok(()));
+            }
             if self.takes(Refusal::ScopeMoves) {
                 let scope = transaction
                     .puts()
@@ -237,6 +245,7 @@ struct Twice {
     store: Arc<Staged>,
     seen: Mutex<Vec<(Cost, Cost)>>,
     other: Option<(Kernel, ScopeId)>,
+    fault: Mutex<Option<ModelFault>>,
 }
 
 impl ModelAccess for Twice {
@@ -267,7 +276,11 @@ impl ModelAccess for Twice {
             assert_eq!(kernel.settle_spend(*scope, correlation, nothing), Ok(()));
         }
         self.store.answered();
-        Ok(answer)
+        let fault = *self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        match fault {
+            Some(class) => Err(ModelError::new(class, "made").with_cost(answer.cost)),
+            None => Ok(answer),
+        }
     }
 }
 
@@ -289,6 +302,16 @@ fn world(refusal: Refusal, created: Timestamp) -> World {
     let memory = InMemoryPorts::new(7);
     memory.record_store().set(at());
     place(memory, refusal, created, 0)
+}
+
+fn faulting(refusal: Refusal, class: ModelFault) -> World {
+    let world = world(refusal, at());
+    *world
+        .model
+        .fault
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(class);
+    world
 }
 
 fn place(memory: InMemoryPorts, refusal: Refusal, created: Timestamp, base: u128) -> World {
@@ -317,6 +340,7 @@ fn place(memory: InMemoryPorts, refusal: Refusal, created: Timestamp, base: u128
         store: store.clone(),
         seen: Mutex::default(),
         other: (refusal == Refusal::HoldTaken).then_some((other, scope)),
+        fault: Mutex::new(None),
     });
     ports.blob_store = Arc::new(Blobs {
         inner: ports.blob_store.clone(),
@@ -369,14 +393,17 @@ impl World {
         seen.iter().map(|call| call.1.billionths()).sum()
     }
 
-    fn answered_whole(&self, n: usize) -> (Cost, Cost) {
+    fn settles_whole(&self, n: usize) -> (Cost, Cost) {
         let outcome = self.turn(n);
         let (quote, cost) = self.last();
         assert!(cost > quote);
-        assert!(
-            matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == cost),
-            "turn {n}: {outcome:?}"
-        );
+        let charge = match outcome {
+            Ok(ModelOutcome::Answered { charge, .. } | ModelOutcome::Faulted { charge, .. }) => {
+                charge
+            }
+            other => panic!("turn {n}: {other:?}"),
+        };
+        assert_eq!(charge, cost, "turn {n}");
         let spend = self.spend();
         assert_eq!(
             (spend.settled.billionths(), spend.holds.len()),
@@ -432,9 +459,9 @@ const FAILED: [Refusal; 5] = [
 fn a_refused_step_of_the_note_leaves_the_turn_and_its_charge_whole() {
     for refusal in FAILED {
         let world = world(refusal, at());
-        world.answered_whole(0);
+        world.settles_whole(0);
         assert_eq!(world.notes().len(), 0, "{refusal:?}");
-        let second = world.answered_whole(1);
+        let second = world.settles_whole(1);
         let texts = world.texts();
         println!("{refusal:?}\t{texts:?}");
         assert_eq!(texts.len(), 1, "{refusal:?}");
@@ -445,14 +472,14 @@ fn a_refused_step_of_the_note_leaves_the_turn_and_its_charge_whole() {
 #[test]
 fn a_scope_row_that_moves_under_the_note_leaves_the_note_to_the_next_answer() {
     let world = world(Refusal::ScopeMoves, at());
-    world.answered_whole(0);
+    world.settles_whole(0);
     assert_eq!(world.notes().len(), 0);
-    let second = world.answered_whole(1);
+    let second = world.settles_whole(1);
     let texts = world.texts();
     println!("{texts:?}");
     assert_eq!(texts.len(), 1);
     assert!(states(&texts[0], second), "{texts:?}");
-    world.answered_whole(2);
+    world.settles_whole(2);
     assert_eq!(world.notes().len(), 1);
 }
 
@@ -460,7 +487,7 @@ fn a_scope_row_that_moves_under_the_note_leaves_the_note_to_the_next_answer() {
 fn a_scope_created_past_the_id_range_takes_no_note() {
     let world = world(Refusal::None, Timestamp::from_millis(1 << 48));
     for n in 0..3 {
-        world.answered_whole(n);
+        world.settles_whole(n);
         assert_eq!(world.notes().len(), 0, "turn {n}");
     }
 }
@@ -569,7 +596,7 @@ fn a_late_output_above_its_quote_settles_whole_and_is_noted_once() {
 #[test]
 fn the_note_text_is_the_fixed_words_then_the_quote_then_the_cost() {
     let world = world(Refusal::None, at());
-    let (quote, cost) = world.answered_whole(0);
+    let (quote, cost) = world.settles_whole(0);
     let text = format!(
         "tod alert v1: over quote: quote {} cost {}",
         quote.billionths(),
@@ -586,7 +613,7 @@ fn the_note_text_is_the_fixed_words_then_the_quote_then_the_cost() {
 fn two_scopes_at_one_version_each_take_a_note_of_their_own() {
     let first = world(Refusal::None, at());
     let second = place(first.memory.worker(), Refusal::None, at(), 10);
-    let pair = [first.answered_whole(0), second.answered_whole(0)];
+    let pair = [first.settles_whole(0), second.settles_whole(0)];
     let notes = first.notes();
     let sources: Vec<Vec<Key>> = notes.iter().map(|note| note.sources.clone()).collect();
     println!("{:?}", first.texts());
@@ -601,9 +628,61 @@ fn two_scopes_at_one_version_each_take_a_note_of_their_own() {
 #[test]
 fn status_lists_no_alert_for_a_store_that_holds_the_note() {
     let world = world(Refusal::None, at());
-    world.answered_whole(0);
+    world.settles_whole(0);
     assert_eq!(world.notes().len(), 1);
     let status = world.kernel.status().expect("the status read");
     println!("{:?}", status.alerts);
     assert!(status.alerts.is_empty());
+}
+
+#[test]
+fn a_note_that_another_writer_put_first_stands_as_the_one_note() {
+    let world = world(Refusal::NoteTaken, at());
+    let first = world.settles_whole(0);
+    let texts = world.texts();
+    assert_eq!(texts.len(), 1);
+    assert!(states(&texts[0], first), "{texts:?}");
+    world.settles_whole(1);
+    assert_eq!(world.notes().len(), 1);
+}
+
+#[test]
+fn a_fault_above_its_quote_meets_each_refusal_as_an_answer_does() {
+    for class in [ModelFault::Server, ModelFault::Throttled] {
+        for refusal in FAILED.into_iter().chain([Refusal::ScopeMoves]) {
+            let world = faulting(refusal, class);
+            world.settles_whole(0);
+            assert_eq!(world.notes().len(), 0, "{class:?} {refusal:?}");
+            let second = world.settles_whole(1);
+            let texts = world.texts();
+            assert_eq!(texts.len(), 1, "{class:?} {refusal:?}");
+            assert!(
+                states(&texts[0], second),
+                "{class:?} {refusal:?}: {texts:?}"
+            );
+        }
+        let world = faulting(Refusal::SettleCommit, class);
+        let outcome = world.turn(0);
+        let (quote, cost) = world.last();
+        assert!(
+            matches!(outcome, Ok(ModelOutcome::Faulted { charge, .. }) if charge == quote),
+            "{class:?}: {outcome:?}"
+        );
+        let spend = world.spend();
+        let holds: Vec<Cost> = spend.holds.iter().map(|hold| hold.amount).collect();
+        assert_eq!((spend.settled.billionths(), holds), (0, vec![quote]));
+        let texts = world.texts();
+        assert_eq!(texts.len(), 1, "{class:?}");
+        assert!(states(&texts[0], (quote, cost)), "{class:?}: {texts:?}");
+        let world = faulting(Refusal::EntryCommit, class);
+        let outcome = world.turn(0);
+        let (quote, cost) = world.last();
+        println!("{class:?}\t{outcome:?}");
+        assert!(matches!(outcome, Err(KernelError::Trace(_))), "{outcome:?}");
+        let spend = world.spend();
+        assert_eq!((spend.settled, spend.holds.len()), (cost, 0), "{class:?}");
+        let texts = world.texts();
+        assert_eq!(texts.len(), 1, "{class:?}");
+        assert!(states(&texts[0], (quote, cost)), "{class:?}: {texts:?}");
+    }
 }

@@ -134,3 +134,24 @@ fn reds_of(flaw: Flaw, at: u64) -> Vec<(&'static str, String)> {
     }
     reds
 }
+
+#[cfg(billed_cost)]
+#[test]
+fn a_bill_above_the_quote_is_reported_whole_over_the_adapter_and_each_variant() {
+    use model_wire::further::RULED;
+    let [(name, case)] = RULED;
+    for round in 0..3 {
+        let verdict = rig::judge(&rig::sound(), case, 900 + round);
+        assert_eq!(verdict, Ok(()), "{name}, round {round}");
+    }
+    let mut reds = Vec::new();
+    for (at, &(flaw, sentence)) in (0..).zip(FLAWS.iter()) {
+        if let Err(text) = rig::judge(&rig::broken(flaw), case, 2_000 + at) {
+            println!("{sentence:?}\t{flaw:?}\tred in R\t{text}");
+            reds.push(flaw);
+        }
+    }
+    println!("variants red in R: {reds:?}");
+    assert!(reds.contains(&Flaw::OverBillIsAnAnswerCutToTheQuote));
+    assert!(!reds.contains(&Flaw::PassesABillAboveTheQuote));
+}
