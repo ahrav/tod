@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rusqlite::Connection;
-use tod::serve::Stops;
 use tod::serve::args;
 use tod::serve::health::{HealthFile, Status};
 use tod::serve::host::{HostFns, XFS};
@@ -18,6 +17,7 @@ use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Board, Faults, GateCounts, LIMITS, Refused, Stepper, Woke, run};
 use tod::serve::setup::{self, Opened, source};
 use tod::serve::wire::{Fixed, service_ports};
+use tod::serve::{Host, READ_DEADLINE, References, Stops, entry};
 use tod::stores::{BLOBS, RECORDS};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
@@ -128,10 +128,19 @@ impl Root {
     }
 
     fn made(name: &str) -> Self {
+        Self::made_with(name, false)
+    }
+
+    /// With `entered` the root's scope may publish nowhere, as the service's entry registers it, and the
+    /// file `entered` of the case's directory says so to each later open.
+    fn made_with(name: &str, entered: bool) -> Self {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("root")).expect("make the root's directory");
         fs::create_dir_all(dir.join("reads")).expect("make the fault's directory");
+        if entered {
+            fs::write(dir.join("entered"), "").expect("mark the root");
+        }
         let root = Self::at(&dir, 7);
         drop(root.open(0));
         root
@@ -141,7 +150,12 @@ impl Root {
     fn try_open(&self, ahead: u64) -> Result<Opened, String> {
         let ports = self.mem.ports();
         let ids = (&*ports.clock, &*ports.entropy);
-        let publish = BTreeSet::from([tracker()]);
+        let entered = self.dir.join("entered").exists();
+        let publish = if entered {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([tracker()])
+        };
         self.ahead.store(ahead, Ordering::SeqCst);
         let ahead = self.ahead.clone();
         let clock: HostClock = Arc::new(move || {
@@ -446,28 +460,62 @@ fn faults(opened: &Opened) -> String {
 
 /// The loop takes `feed` deliveries of `size` letters at its second idle wait and ends at its tenth. With
 /// `armed_first` the fault stands ahead of the appends, and behind them otherwise.
+/// Makes the row's fault. A line `tail STORE BYTES` shortens that store's main file by `BYTES` through the
+/// `truncate` command, and every other line becomes the file `arm` of the read fault.
+fn strike(dir: &Path, root: &Root, line: &str) {
+    let words: Vec<&str> = line.split(' ').collect();
+    let ["tail", store, bytes] = words[..] else {
+        fs::write(dir.join("reads/arm"), line).expect("arm the fault");
+        return;
+    };
+    let file = root.file(store);
+    let length = fs::metadata(&file).expect("the file's length").len();
+    let short = length - bytes.parse::<u64>().expect("a count of bytes");
+    let mut command = Command::new("truncate");
+    command.arg("-s").arg(short.to_string()).arg(&file);
+    let status = command.status().expect("start truncate");
+    assert!(status.success(), "truncate ended with {status}");
+    say(dir, &format!("tail\t{store} {length} to {short}"));
+}
+
 fn child_loop(dir: &Path, arm: &str, feed: usize, size: usize, when: usize) {
     let armed_first = when == 1;
     let root = Root::at(dir, 11);
-    let opened = root.open(0);
+    if when == 3 {
+        strike(dir, &root, arm);
+    }
+    let opened = match root.try_open(0) {
+        Ok(opened) => opened,
+        Err(error) => {
+            say(dir, &format!("open\t{error}"));
+            return;
+        }
+    };
     let producer = root.producer();
     if when == 2 {
-        fs::write(dir.join("reads/arm"), arm).expect("arm the fault");
+        strike(dir, &root, arm);
     }
     let waits = AtomicUsize::new(0);
     let (feeder, line, at) = (producer.clone(), arm.to_owned(), dir.to_path_buf());
+    let again = Root::at(dir, 11);
     let wait: Wait = Box::new(move |_| {
         let seen = waits.fetch_add(1, Ordering::SeqCst);
-        if seen == 1 && when != 2 {
+        if seen == 1 && when < 2 {
             if armed_first {
-                fs::write(at.join("reads/arm"), &line).expect("arm the fault");
+                strike(&at, &again, &line);
             }
             for number in 0..feed {
                 let appended = feeder.append(&source(), &arrival(&format!("n{number}"), size));
                 say(&at, &format!("append\t{number}\t{}", kind_of(&appended)));
             }
             if !armed_first {
-                fs::write(at.join("reads/arm"), &line).expect("arm the fault");
+                strike(&at, &again, &line);
+            }
+        }
+        if seen == 1 && when >= 2 {
+            for number in 0..feed {
+                let appended = feeder.append(&source(), &arrival(&format!("n{number}"), size));
+                say(&at, &format!("append\t{number}\t{}", kind_of(&appended)));
             }
         }
         if seen >= 9 { Woke::Done } else { Woke::Again }
@@ -744,7 +792,8 @@ fn rows_named_by_the_environment() {
         let parts: Vec<&str> = row.split('|').collect();
         let arm = parts[1].replace("RECORDS", "store.db");
         let name = format!("read-faults-row-{}-{number}", std::process::id());
-        let root = Root::made(&name);
+        let entered = std::env::var_os("READ_FAULT_START").is_some();
+        let root = Root::made_with(&name, entered);
         let mut fill = parts.get(3).unwrap_or(&"60 2000").split(' ');
         let mut next = || fill.next().and_then(|word| word.parse().ok());
         let (count, size) = (next().unwrap_or(60), next().unwrap_or(2000));
@@ -792,6 +841,10 @@ fn rows_named_by_the_environment() {
         let mut keys: Vec<(String, usize)> =
             (0..count).map(|at| (format!("f{at}"), size)).collect();
         keys.extend(fed.iter().cloned());
+        if entered {
+            let _ = fs::remove_file(root.dir.join("reads/arm"));
+            println!("  start  {}", root.start());
+        }
         println!("  judged {}", judged(&root, &keys).line());
     }
 }
@@ -1183,4 +1236,63 @@ fn a_model_call_over_the_scope_of_the_services_set_up_is_denied_for_its_budget()
     let call = call.expect("the call's line");
     assert!(call.contains("reply=Some(Refused(Denied))"), "{call}");
     assert!(call.contains("refused=Some(Denied(Budget))"), "{call}");
+}
+
+impl Root {
+    /// One start of the service through its entry with no reference of a key: a start whose reads of the
+    /// stores pass ends at the listener, and one whose reads fail ends ahead of it. Returns the status and
+    /// the health file's line.
+    fn start(&self) -> String {
+        let host = Host {
+            store_clock: Arc::new(tod_store_sqlite::system_clock),
+            wait: Box::new(|_| Woke::Done),
+            wake: Arc::new(|| {}),
+            stops: quiet(),
+            fns: fns(),
+            read_deadline: READ_DEADLINE,
+            read_wait: Box::new(tod_reference_reader::Ended::within),
+        };
+        let references = References {
+            key: None,
+            chain: None,
+            anchor: None,
+        };
+        let words: Vec<OsString> = LINE.iter().map(OsString::from).collect();
+        let root = self.dir.join("root");
+        let status = entry(words, &root, host, references, Path::new("/bin/false"));
+        let health = fs::read_to_string(self.layout.health()).unwrap_or_default();
+        let reason = health.split("\"reason\":").nth(1).unwrap_or("");
+        let reason = reason.split(',').next().unwrap_or("");
+        format!("status {status} reason {reason}")
+    }
+}
+
+/// A root that the service's entry starts over, with `FILLED` handled deliveries, whose `store` file the
+/// `truncate` command then shortens by `bytes` with every handle closed.
+fn a_root_whose_file_lost_its_tail(name: &str, store: &str, bytes: u64) -> Root {
+    let root = Root::made_with(name, true);
+    assert_eq!(root.fill("f", FILLED, SIZE, 0).status, 0);
+    strike(&root.dir, &root, &format!("tail {store} {bytes}"));
+    root
+}
+
+/// Told to a start: the record store's open compares its file's length with the page count.
+#[test]
+fn a_start_ends_with_stores_over_a_record_store_whose_file_lost_its_last_page() {
+    let root = a_root_whose_file_lost_its_tail("read-faults-tail-records", "records", 4096);
+    assert_eq!(root.start(), "status 1 reason \"stores\"");
+}
+
+/// Told to a start: its read of the empty payload meets a compartment whose file lost a whole page.
+#[test]
+fn a_start_ends_with_stores_over_a_compartment_whose_file_lost_its_last_page() {
+    let root = a_root_whose_file_lost_its_tail("read-faults-tail-blobs-page", "blobs", 512);
+    assert_eq!(root.start(), "status 1 reason \"stores\"");
+}
+
+#[test]
+#[ignore = "fails on main at 97f853ec: the blob store admits a compartment whose file ends inside a page, and the start's reads of the stores pass"]
+fn a_start_ends_with_stores_over_a_compartment_whose_file_lost_half_a_page() {
+    let root = a_root_whose_file_lost_its_tail("read-faults-tail-blobs-half-red", "blobs", 256);
+    assert_eq!(root.start(), "status 1 reason \"stores\"");
 }
