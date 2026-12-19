@@ -231,11 +231,11 @@ fn eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_t
         let seen = hold(&seen, "seen");
         assert_eq!(
             seen.calls,
-            [57, 31, 0],
+            [57, 32, 0],
             "{at}: the pump's eight calls for the first delivery and seven for each repeat, and the \
-             worker's bind, claim, step, dispatch and finish"
+             worker's bind, claim, step with its payload read, dispatch and finish"
         );
-        assert_eq!(report.liveness_calls, 88, "{at}");
+        assert_eq!(report.liveness_calls, 89, "{at}");
         assert_eq!(PLANNED, 56);
         assert!(
             report.liveness_calls > PLANNED,
