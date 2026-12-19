@@ -1483,10 +1483,19 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
         events.is_sorted_by_key(|event| event.id),
         "the events stand in key order"
     );
-    let rows: Vec<(Record, u64)> = events
+    let mut rows: Vec<(Record, u64)> = events
         .iter()
         .map(|event| (Record::Event(event.clone()), 1))
         .collect();
+    let mut twin = mint.task(None, TaskState::Pending, at(AT));
+    let Ok(Key::Task(id_of_an_event)) =
+        Key::from_bytes(RecordKind::Task, &events[CUT + 1].id.to_bytes())
+    else {
+        panic!("an event's 16 bytes are a task's id");
+    };
+    twin.id = id_of_an_event;
+    let twin = Record::Task(twin);
+    rows.push((twin.clone(), 1));
     layout_2(&dir, &rows);
     let mut handled = events[by_status].clone();
     handled.status = EventStatus::Handled;
@@ -1531,6 +1540,11 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
         .iter()
         .map(|event| compartment_cell(&reader, event.id))
         .collect();
+    assert_eq!(
+        index_cells(&reader, &twin.key()),
+        layout_2_cells(&twin),
+        "a task whose key holds a filled event's bytes keeps its cells"
+    );
     drop(reader);
     let expected: Vec<Value> = events
         .iter()

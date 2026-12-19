@@ -1753,6 +1753,22 @@ mod adapter {
         std::fs::metadata(log).map_or(0, |found| found.len())
     }
 
+    fn traced(connection: &mut Connection) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&statements);
+        let record = move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                sink.lock().expect("the trace").push(sql.trim().to_owned());
+            }
+        };
+        connection
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
+            .expect("install the trace");
+        statements
+    }
+
     #[test]
     fn the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens() {
         let dir = layout_2_subjects("budget-fits", 2_000);
@@ -1794,6 +1810,15 @@ mod adapter {
             budget,
             admitted: 32 + 536 * frames,
         };
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "budget the third step's log: the step's log could reach {budget} bytes, above the {} bytes \
+                 the frame guard admits",
+                32 + 536 * frames
+            ),
+            "the refusal's text"
+        );
         for open in ["the first open", "a second open"] {
             let answer = SqliteStore::open(&dir, clock()).map(drop);
             assert_eq!(answer, Err(refused.clone()), "{open}");
@@ -1802,6 +1827,38 @@ mod adapter {
             let layout = super::state(&connect(&dir));
             assert_eq!((layout.1, (layout.2).1), (2, 2), "{open}: layout 2");
         }
+        let mut connection = Connection::open(&file).expect("open the store file");
+        let statements = traced(&mut connection);
+        let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+        assert_eq!(answer, Err(refused), "an adopted connection");
+        let seen = statements.lock().expect("the trace").clone();
+        assert!(
+            seen.iter().any(|sql| sql == crate::PEAK),
+            "an adopted connection: the call read the step's budget: {seen:#?}"
+        );
+        let wrote: Vec<&String> = seen
+            .iter()
+            .filter(|sql| {
+                ["CREATE", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER"]
+                    .contains(&super::leading_keyword(sql).as_str())
+            })
+            .collect();
+        assert_eq!(
+            wrote,
+            Vec::<&String>::new(),
+            "an adopted connection: the refused call ran no statement that writes"
+        );
+        let read = std::fs::read(&file).expect("read the store file");
+        assert!(
+            read == bytes,
+            "an adopted connection: the store file keeps its bytes"
+        );
+        let layout = super::state(&connect(&dir));
+        assert_eq!(
+            (layout.1, (layout.2).1),
+            (2, 2),
+            "an adopted connection: layout 2"
+        );
         remove(&dir);
     }
 
@@ -1885,6 +1942,85 @@ mod adapter {
             ],
             "a page behind its cursor"
         );
+    }
+
+    #[test]
+    fn the_fill_writes_each_page_ahead_of_its_next_read_inside_the_step_s_one_transaction() {
+        use rusqlite::params;
+        use tod_core::records::encode;
+
+        const EVENTS: u128 = 130;
+        let dir = layout_2_subjects("fill-pages", 3);
+        let writer = connect(&dir);
+        let insert = "INSERT INTO record (kind, key, version, body, delivery, pending_source, \
+            pending_since) VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6)";
+        for draw in 1..=EVENTS {
+            let arrival = event(draw, &format!("paged-{draw}"));
+            let pending = Record::Event(arrival.clone());
+            let values = params![
+                RecordKind::Event.code(),
+                pending.key().to_bytes(),
+                encode(&pending).expect("the event encodes"),
+                arrival.delivery_id.to_bytes(),
+                arrival.delivery_id.source().as_str().as_bytes().to_vec(),
+                arrival.created_at.as_millis().cast_signed()
+            ];
+            writer
+                .execute(insert, values)
+                .expect("a pending event of layout 2");
+        }
+        drop(writer);
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let statements = traced(&mut connection);
+        let store = SqliteStore::from_connection(connection, clock()).expect("the step runs");
+        let seen = statements.lock().expect("the trace").clone();
+        let [first, next] = crate::layout::FILL_PENDING;
+        let marks: String = seen
+            .iter()
+            .filter_map(|sql| match super::leading_keyword(sql).as_str() {
+                _ if sql == "BEGIN IMMEDIATE" => Some('B'),
+                "COMMIT" | "END" | "ROLLBACK" | "BEGIN" | "SAVEPOINT" | "RELEASE" => Some('T'),
+                _ if sql.starts_with("CREATE TABLE record_rows") => Some('S'),
+                _ if sql == first => Some('F'),
+                _ if sql == next => Some('N'),
+                _ if sql.starts_with("UPDATE main.record SET pending_compartment") => Some('w'),
+                _ => None,
+            })
+            .collect();
+        let step = format!("BSF{0}N{0}N{1}T", "w".repeat(64), "w".repeat(2));
+        let begin = marks
+            .find("BS")
+            .expect("the step starts right behind the write lock");
+        assert!(
+            marks[begin..].starts_with(&step),
+            "the step, each page and its writes, and the commit: {marks}"
+        );
+        let outside = [&marks[..begin], &marks[begin + step.len()..]].concat();
+        assert!(
+            !outside.contains(['S', 'F', 'N', 'w']),
+            "no statement of the step or the fill outside that transaction: {marks}"
+        );
+        let reader = connect(&dir);
+        let filled: i64 = reader
+            .query_row(
+                "SELECT count(*) FROM record WHERE length(pending_compartment) = 16",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count the filled rows");
+        assert_eq!(
+            u128::try_from(filled),
+            Ok(EVENTS),
+            "every pending event is filled"
+        );
+        let layout = super::state(&reader);
+        assert_eq!(
+            (layout.1, (layout.2).1),
+            (3, 3),
+            "the store stands at layout 3"
+        );
+        drop((reader, store));
+        remove(&dir);
     }
 
     #[test]
@@ -1980,6 +2116,28 @@ mod adapter {
             }
             remove(&dir);
         }
+        for (leg, made, adopted, _) in legs.into_iter().filter(|leg| !leg.3) {
+            let dir = layout_subjects("budget-pager-log", 2, 200, made);
+            kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            assert!(log_bytes(&dir) > 32, "{leg}: the log holds a commit");
+            let both = || {
+                let log = std::fs::read(dir.join(format!("{FILE_NAME}-wal"))).ok();
+                let file = std::fs::read(dir.join(FILE_NAME)).expect("read the store file");
+                (file, log)
+            };
+            let before = both();
+            let connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+            connection
+                .execute_batch(adopted)
+                .expect("set the pager mode");
+            let answer = SqliteStore::from_connection(connection, clock()).map(drop);
+            assert_eq!(answer, refused, "{leg} beside a log that holds a commit");
+            assert!(
+                both() == before,
+                "{leg} beside a log that holds a commit: both files keep their bytes"
+            );
+            remove(&dir);
+        }
     }
 
     /// `kept` preserves the committed WAL and returns the third step's base budget.
@@ -2048,6 +2206,69 @@ mod adapter {
                 remove(&dir);
             }
         }
+    }
+
+    #[test]
+    fn a_store_file_that_does_not_write_is_refused_ahead_of_the_third_step_s_budget() {
+        use std::os::unix::fs::FileExt;
+
+        use crate::OpenError;
+
+        for call in ["open", "from_connection"] {
+            let dir = layout_2_subjects("budget-behind-writable", 2_000);
+            let base = kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            let frames = (base - 32).div_ceil(536) - 1;
+            crate::FRAMES.with(|bound| bound.set(frames));
+            assert!(
+                log_bytes(&dir) > 32 && 32 + 536 * frames < base,
+                "{call}: the budget passes the bound beside a log that holds a commit"
+            );
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(FILE_NAME))
+                .expect("open the store file");
+            file.write_all_at(&[3], 18)
+                .expect("raise the header's write version");
+            drop(file);
+            let before = files(&dir);
+            let answer = if call == "open" {
+                SqliteStore::open(&dir, clock()).map(drop)
+            } else {
+                let connection =
+                    Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+                SqliteStore::from_connection(connection, clock()).map(drop)
+            };
+            let refused = OpenError::setting("check that the store file writes");
+            assert_eq!(answer, Err(refused), "{call}");
+            assert!(files(&dir) == before, "{call}: both files keep their bytes");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_listing_settles_ahead_of_its_read() {
+        use tod_core::ports::record_store::{PageLimit, PendingEvent};
+
+        let arrival = event(1, "settled");
+        let source = arrival.delivery_id.source().clone();
+        let (dir, store) = store_with("listing-settles", Record::Event(arrival.clone()));
+        super::live(&store.raw())
+            .execute_batch("BEGIN IMMEDIATE; UPDATE meta SET clock_mark = 99;")
+            .expect("leave a transaction open");
+        let listed = store.pending_of(&source, None, PageLimit::MAX);
+        assert_eq!(
+            listed,
+            Ok(vec![PendingEvent::of(&arrival)]),
+            "the listing answers behind its settle"
+        );
+        assert_eq!(
+            fault_of(&store),
+            Some((Phase::Rollback, ErrorClass::Other, 0)),
+            "the settle quarantines"
+        );
+        assert_eq!(super::mark(&dir), 0, "the open transaction's write is gone");
+        drop(store);
+        remove(&dir);
     }
 
     #[test]
