@@ -120,7 +120,9 @@ pub enum EndCause {
 }
 
 /// `stored`, `bound` and `retired` count events of one take-in. `offered` counts its `settle_wait` calls with
-/// a completion, and `settled` counts its `settle_wait` calls that return `Settled`.
+/// a completion, and `settled` counts its `settle_wait` calls that return `Settled`. `lost` holds each key at
+/// most once: `Key::Event(event)` where `settle_event` returned `PayloadMissing` for that completion, or
+/// `Key::Wait` where `serve_parked` returned `PayloadMissing` for that wait.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct TakeIn {
@@ -129,6 +131,7 @@ pub struct TakeIn {
     pub offered: usize,
     pub retired: usize,
     pub settled: usize,
+    pub lost: Vec<Key>,
 }
 
 enum Phase {
@@ -159,6 +162,7 @@ pub struct Worker {
     walk_after: Option<(Timestamp, Key)>,
     walk_through: Timestamp,
     walk_ended: Option<Timestamp>,
+    lost: Vec<Key>,
     limits: RunLimits,
     model: Option<Arc<relay::Policy>>,
     phase: Phase,
@@ -210,6 +214,7 @@ impl Worker {
             walk_after: None,
             walk_through: Timestamp::from_millis(0),
             walk_ended: None,
+            lost: Vec::new(),
             limits,
             model: None,
             phase: Phase::Seeking,
