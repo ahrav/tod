@@ -376,16 +376,10 @@ impl Unit {
     }
 
     fn service(hint: &str, bounds: &[&str], root: &Path, side: &Side, client: &Path) -> Self {
-        let (unit, made) = Self::asked(hint, bounds, root, side, client);
-        assert!(made, "the unit {} is made", unit.name);
-        unit
-    }
-
-    fn asked(hint: &str, bounds: &[&str], root: &Path, side: &Side, client: &Path) -> (Self, bool) {
         let name = Self::named(hint, "service");
         let exe = std::env::current_exe().expect("the test binary's path");
         let mut command = Command::new("systemd-run");
-        command.args(["--user", "--quiet", "-p", "Type=exec"]);
+        command.args(["--user", "--quiet", "--no-block", "-p", "Type=exec"]);
         command.arg(format!("--unit={name}"));
         command.arg(format!("--working-directory={}", root.display()));
         for (stream, name) in [("StandardOutput", "out"), ("StandardError", "err")] {
@@ -400,7 +394,9 @@ impl Unit {
         }
         command.arg(exe).args(words()).stdin(Stdio::null());
         let output = command.output().expect("systemd-run runs");
-        (Self { name }, output.status.success())
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "the unit {name} is made: {said}");
+        Self { name }
     }
 
     fn scope(
@@ -709,9 +705,9 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     if !manager() {
         return;
     }
-    let (bound, backlog) = (knob("TOD_UNIT_BOUND_MB", 6), knob("TOD_UNIT_BACKLOG", 900));
+    let (bound, backlog) = (knob("TOD_UNIT_BOUND_MB", 5), knob("TOD_UNIT_BACKLOG", 700));
     let limit = Duration::from_secs(knob("TOD_UNIT_LIMIT_S", 1_200));
-    let ahead = knob("TOD_UNIT_AHEAD", 300).min(backlog);
+    let ahead = knob("TOD_UNIT_AHEAD", 200).min(backlog);
     let (case, held) = (Case::new("unit-life-root"), Case::new("unit-life-side"));
     let (root, side) = (case.root(), Side::new(held.root(), case.root()));
     build(root, &side);
@@ -946,13 +942,10 @@ fn a_start_under_a_bound_on_open_files_ends_by_itself_or_handles_a_page() {
         feed(root, &mut fed, 2 * PAGE);
         let (before, lines, said) = (side.lives().len(), side.lines(), side.text("err").len());
         let limit = format!("LimitNOFILE={bound}");
-        let (unit, made) = Unit::asked("files", &[&limit], root, &side, &side.client);
+        let unit = Unit::service("files", &[&limit], root, &side, &side.client);
         let (began, mut seen, mut most) = (Instant::now(), Vec::new(), 0);
         let outcome = loop {
             let state = watch(&unit, &mut seen, began, "");
-            if !made {
-                break "unmade";
-            }
             most = most.max(open_files(&unit.of("MainPID")));
             let lives = side.lives();
             let life = lives.get(before);
@@ -960,7 +953,8 @@ fn a_start_under_a_bound_on_open_files_ends_by_itself_or_handles_a_page() {
                 break "page";
             }
             let left = life.is_some_and(|life| life.left.is_some());
-            if left || state.starts_with("failed") || state.starts_with("inactive") {
+            let rests = state.starts_with("inactive") && began.elapsed() > Duration::from_secs(2);
+            if left || state.starts_with("failed") || rests {
                 break "ended";
             }
             assert!(began.elapsed() < Duration::from_secs(60), "no page, no end");
@@ -1093,9 +1087,11 @@ fn a_signal_by_hand(arm: &'static str, policy: &str, signal: i32, back: bool) {
         || side.lives().len() > before && side.settled(fed.len()),
     );
     let pid: u32 = unit.of("MainPID").parse().expect("the unit's main process");
+    let lines = side.lines();
     assert!(support::signal(pid, signal), "the signal is sent");
     let (began, mut seen) = (Instant::now(), Vec::new());
-    while began.elapsed() < Duration::from_secs(3) {
+    let watched = Duration::from_secs(if back { 20 } else { 3 });
+    while began.elapsed() < watched && !(back && side.lines() > lines) {
         watch(&unit, &mut seen, began, &health_of(root));
         std::thread::sleep(POLL);
     }
