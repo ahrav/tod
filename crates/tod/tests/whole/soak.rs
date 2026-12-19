@@ -50,6 +50,8 @@ const ANY_FS: &str = "TOD_WHOLE_SOAK_ANY_FS";
 const DOWN_MS: &str = "TOD_WHOLE_SOAK_DOWN_MS";
 const APPENDS: &str = "TOD_WHOLE_SOAK_APPENDS";
 const REOPEN: &str = "TOD_WHOLE_SOAK_REOPEN";
+const REOPEN_DROP: &str = "TOD_WHOLE_SOAK_REOPEN_DROP";
+const OPEN_LIMIT_S: &str = "TOD_WHOLE_SOAK_OPEN_LIMIT_S";
 const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
 const AGAIN: &str = "soak.again";
 const FEED_STOP: &str = "soak.feed.stop";
@@ -331,14 +333,32 @@ pub fn serve(root: &Path) -> i32 {
     i32::from(status)
 }
 
-fn spool_of(root: &Path, limit: Duration) -> IntakeSpool {
+/// `slowest` includes time spent waiting for the spool file and retrying failed opens.
+#[derive(Default)]
+struct Opens {
+    made: u64,
+    refused: u64,
+    slowest: Duration,
+}
+
+fn spool_of(root: &Path, limit: Duration, opens: &mut Opens) -> IntakeSpool {
     let dir = layout(root).data().join(SPOOL);
     let started = Instant::now();
     loop {
-        if dir.join(tod_intake_spool::FILE_NAME).exists()
-            && let Ok(spool) = IntakeSpool::open(&dir)
-        {
-            return spool;
+        if dir.join(tod_intake_spool::FILE_NAME).exists() {
+            match IntakeSpool::open(&dir) {
+                Ok(spool) => {
+                    opens.made += 1;
+                    opens.slowest = opens.slowest.max(started.elapsed());
+                    return spool;
+                }
+                Err(error) => {
+                    opens.refused += 1;
+                    if opens.refused <= 20 || opens.refused % 1_000 == 0 {
+                        eprintln!("soak-feed: open {} refused at {}: {error:?}", opens.refused, unix_ms());
+                    }
+                }
+            }
         }
         if started.elapsed() > limit {
             eprintln!("soak-feed: no spool inside {} s", limit.as_secs());
@@ -437,8 +457,12 @@ pub fn feed(root: &Path) {
     let rate = number(RATE).unwrap_or(10) as u128;
     let ahead = number(AHEAD).unwrap_or(64) as u64;
     let (hold, finished) = (root.join(HOLD), root.join(FINISHED));
-    let limit = Duration::from_secs(180);
-    let mut spool = spool_of(root, limit);
+    let limit = Duration::from_secs(number(OPEN_LIMIT_S).map_or(180, |seconds| seconds as u64));
+    // With `TOD_WHOLE_SOAK_REOPEN_DROP` set, the feeder closes its spool handle before reopening the spool.
+    // Otherwise the previous handle stays open until the next open returns.
+    let drop_first = std::env::var_os(REOPEN_DROP).is_some();
+    let mut opens = Opens::default();
+    let mut spool = Some(spool_of(root, limit, &mut opens));
     let count = counter(&root.join(APPENDED));
     let mut log = append_to(&root.join("soak-feed.log"));
     let mut lines = number(APPENDS).map(|_| append_to(&root.join("soak-appends.log")));
@@ -467,7 +491,10 @@ pub fn feed(root: &Path) {
             appended = from;
             keep(&count, appended);
             if open {
-                spool = spool_of(root, limit);
+                if drop_first {
+                    spool = None;
+                }
+                spool = Some(spool_of(root, limit, &mut opens));
                 held = spool_file(root);
                 line(format!("o t_ms={} ino={held} why=order", unix_ms()));
             }
@@ -496,10 +523,20 @@ pub fn feed(root: &Path) {
         };
         let goal = usize::try_from(number).expect("a goal's number");
         if reopen.is_some_and(|every| calls % every == 0) {
-            spool = spool_of(root, limit);
+            let (before, began) = (opens.refused, Instant::now());
+            if drop_first {
+                spool = None;
+            }
+            spool = Some(spool_of(root, limit, &mut opens));
             held = spool_file(root);
+            let (refused, took) = (opens.refused - before, began.elapsed());
+            if refused > 0 || took >= Duration::from_millis(20) {
+                let took = took.as_micros();
+                line(format!("o t_ms={} ino={held} why=each refused={refused} took_us={took}", unix_ms()));
+            }
         }
-        match spool.append(&source(), &arrival(goal, bytes)) {
+        let handle = spool.as_ref().expect("the feeder's handle");
+        match handle.append(&source(), &arrival(goal, bytes)) {
             Ok(at) => {
                 line(format!("a t_ms={} goal={goal} ok={} ino={held}", unix_ms(), at.get()));
                 if again {
@@ -516,7 +553,10 @@ pub fn feed(root: &Path) {
                     eprintln!("soak-feed: goal {goal}: {:?} {}", error.kind(), error.detail());
                 }
                 std::thread::sleep(Duration::from_millis(5));
-                spool = spool_of(root, limit);
+                if drop_first {
+                    spool = None;
+                }
+                spool = Some(spool_of(root, limit, &mut opens));
                 held = spool_file(root);
                 line(format!("o t_ms={} ino={held} why=refused", unix_ms()));
             }
@@ -524,8 +564,11 @@ pub fn feed(root: &Path) {
     }
     writeln!(
         log,
-        "f t_ms={} done appended={appended} refused={refused} repeats={repeats}",
-        unix_ms()
+        "f t_ms={} done appended={appended} refused={refused} repeats={repeats} opens={} open_refused={} slowest_open_us={}",
+        unix_ms(),
+        opens.made,
+        opens.refused,
+        opens.slowest.as_micros()
     )
     .expect("the feeder's log takes a line");
     fs::write(root.join(FED), appended.to_string()).expect("the feeder's mark");

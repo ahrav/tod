@@ -26,6 +26,10 @@ const LOCK_WAIT_MS: &str = "TOD_WHOLE_COPY_LOCK_WAIT_MS";
 const LOCK_STORES: &str = "TOD_WHOLE_COPY_LOCK_STORES";
 const FIT: &str = "TOD_WHOLE_COPY_FIT";
 const CHECK: &str = "TOD_WHOLE_CHECK";
+const LOOP_PAUSE_MS: &str = "TOD_WHOLE_LOOP_PAUSE_MS";
+const LOOP_HOLD: &str = "TOD_WHOLE_LOOP_HOLD";
+const LOOP_STORES: &str = "TOD_WHOLE_LOOP_STORES";
+const LOOP_STOP: &str = "soak.loops.stop";
 const ENGINE_FILE: &str = ".db";
 const STORES: &str = "records,blobs,spool";
 
@@ -37,10 +41,16 @@ fn data_of(root: &Path) -> PathBuf {
 /// `source` opens an engine file that another process may serve. The connection waits up to `wait` for a lock
 /// and leaves the file's log in place when it closes.
 fn source(path: &Path, wait: Duration) -> rusqlite::Result<Connection> {
+    client(path, wait, true)
+}
+
+/// With `hold` false the connection runs the engine's close checkpoint, which removes the log and its index
+/// when no other connection holds the file.
+fn client(path: &Path, wait: Duration, hold: bool) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let connection = Connection::open_with_flags(path, flags)?;
     connection.busy_timeout(wait)?;
-    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, hold)?;
     Ok(connection)
 }
 
@@ -83,11 +93,15 @@ fn private(path: &Path, like: &Path) {
 
 pub fn backup(root: &Path) -> i32 {
     let to = PathBuf::from(std::env::var_os(TO).expect("the copy's root"));
+    backup_to(root, &to)
+}
+
+fn backup_to(root: &Path, to: &Path) -> i32 {
     let order = std::env::var(ORDER).unwrap_or_else(|_| STORES.to_owned());
     let pauses = std::env::var(PAUSES).unwrap_or_default();
     let pauses: Vec<u64> = pauses.split(',').filter_map(|text| text.parse().ok()).collect();
     let wait = Duration::from_millis(number(LOCK_WAIT_MS).map_or(30_000, |millis| millis as u64));
-    let (data, copy) = (data_of(root), data_of(&to));
+    let (data, copy) = (data_of(root), data_of(to));
     let mut made = DirBuilder::new();
     made.recursive(true).mode(0o700);
     made.create(&copy).expect("the copy's data directory");
@@ -186,7 +200,11 @@ fn fits(copy: &Path) -> bool {
 }
 
 fn checked(file: &Path, pragma: &str) -> (String, usize) {
-    let lines = source(file, Duration::from_secs(30)).and_then(|connection| {
+    checked_by(file, pragma, true)
+}
+
+fn checked_by(file: &Path, pragma: &str, hold: bool) -> (String, usize) {
+    let lines = client(file, Duration::from_secs(30), hold).and_then(|connection| {
         let mut statement = connection.prepare(&format!("PRAGMA {pragma}"))?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<rusqlite::Result<Vec<String>>>()
@@ -219,4 +237,63 @@ pub fn check(root: &Path) -> i32 {
     }
     println!("check form={form} took_us={} refused={refused}", began.elapsed().as_micros());
     i32::from(refused > 0)
+}
+
+/// `check_loop` runs `integrity_check` on each engine file in the stores listed by `TOD_WHOLE_LOOP_STORES`
+/// until `soak.loops.stop` exists in `root`. Each pass resolves the data directory from `root`.
+pub fn check_loop(root: &Path) -> i32 {
+    let pause = Duration::from_millis(number(LOOP_PAUSE_MS).unwrap_or(0) as u64);
+    let hold = std::env::var(LOOP_HOLD).map_or(true, |value| value != "0");
+    let stores = std::env::var(LOOP_STORES).unwrap_or_else(|_| SPOOL.to_owned());
+    let stop = root.join(LOOP_STOP);
+    let (began, mut runs, mut faults, mut errors) = (Instant::now(), 0_u64, 0_u64, 0_u64);
+    while !stop.exists() {
+        let data = data_of(root);
+        for store in stores.split(',') {
+            for file in engine_files(&data.join(store)).0 {
+                let (result, lines) = checked_by(&file, "integrity_check", hold);
+                runs += 1;
+                if lines == 0 {
+                    continue;
+                }
+                let error = result.starts_with("error");
+                errors += u64::from(error);
+                faults += u64::from(!error);
+                if faults + errors <= 40 {
+                    println!("check-loop t_ms={} store={store} run={runs} result={result}", unix_ms());
+                }
+            }
+        }
+        std::thread::sleep(pause);
+    }
+    let took = began.elapsed().as_millis();
+    println!("check-loop hold={hold} stores={stores} runs={runs} faults={faults} errors={errors} took_ms={took}");
+    i32::from(faults > 0)
+}
+
+/// `backup_loop` calls `backup_to` with destinations `c0`, `c1`, … under `TOD_WHOLE_COPY_TO` until
+/// `soak.loops.stop` exists in `root`. On status 0, `backup_loop` attempts to remove the copy and ignores
+/// removal errors; otherwise, it keeps the copy.
+pub fn backup_loop(root: &Path) -> i32 {
+    let to = PathBuf::from(std::env::var_os(TO).expect("the copies' directory"));
+    let pause = Duration::from_millis(number(LOOP_PAUSE_MS).unwrap_or(0) as u64);
+    let stop = root.join(LOOP_STOP);
+    let (began, mut runs, mut kept) = (Instant::now(), 0_u64, 0_u64);
+    let mut by_status = [0_u64; 5];
+    while !stop.exists() {
+        let copy = to.join(format!("c{runs}"));
+        let status = backup_to(root, &copy);
+        runs += 1;
+        by_status[usize::try_from(status).unwrap_or(1).min(4)] += 1;
+        if status == 0 {
+            let _ = fs::remove_dir_all(&copy);
+        } else {
+            kept += 1;
+            println!("backup-loop t_ms={} run={runs} status={status} kept={}", unix_ms(), copy.display());
+        }
+        std::thread::sleep(pause);
+    }
+    let took = began.elapsed().as_millis();
+    println!("backup-loop runs={runs} by_status={by_status:?} kept={kept} took_ms={took}");
+    i32::from(kept > 0)
 }
