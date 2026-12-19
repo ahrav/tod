@@ -2,7 +2,7 @@
 //! `schema_rows` reads the SQL text SQLite retains for schema objects in `main.sqlite_schema`, and the
 //! schema check compares those rows with a scratch build of the steps the store has run. An edit to the
 //! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
-//! in a new step.
+//! in a new step. `apply` runs `STEP_3` and then `fill` in the same transaction.
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Transaction, params};

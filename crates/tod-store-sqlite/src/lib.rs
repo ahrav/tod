@@ -144,7 +144,7 @@ impl SqliteStore {
     /// it, opens the existing file read-write, sets a 5-second busy timeout, `synchronous=FULL` and
     /// `wal_autocheckpoint=0` to disable automatic WAL checkpoints, switches to
     /// the write-ahead log, runs one `BEGIN IMMEDIATE` transaction that sets the application id, runs every
-    /// layout step, inserts the `meta` row at the layout the steps reach, `(1, 2, 2, 0)` at layout 2, and sets
+    /// layout step, inserts the `meta` row for the resulting layout, and sets
     /// `user_version`. The caller keeps `dir` and its ancestors in place, writable by the owner alone, for the call
     /// and the life of the returned handle.
     ///
