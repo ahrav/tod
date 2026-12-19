@@ -143,7 +143,7 @@ impl ScriptedPeer for Asker {
     }
 }
 
-fn played(streak: usize) -> (Spent, u64, Vec<String>, usize) {
+fn played(streak: usize) -> (Spent, u64, Vec<String>, usize, Vec<String>) {
     let memory = InMemoryPorts::new(7);
     let at = Timestamp::from_millis(START);
     memory.record_store().set(at);
@@ -209,16 +209,31 @@ fn played(streak: usize) -> (Spent, u64, Vec<String>, usize) {
     let spent = rows::spent(&*ports.record_store, scope);
     let billed = subject.provider.billed().iter().sum();
     let heard = heard.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    (spent, billed, heard, losing.lost.load(Ordering::SeqCst))
+    let mut entries = Vec::new();
+    for record in rows::records(&*ports.record_store, RecordKind::TraceEntry) {
+        let Record::TraceEntry(entry) = record else {
+            continue;
+        };
+        if matches!(entry.kind.as_str(), "fault" | "output") {
+            entries.push(format!(
+                "{} {}",
+                entry.kind.as_str(),
+                entry.cost.billionths()
+            ));
+        }
+    }
+    entries.sort();
+    let lost = losing.lost.load(Ordering::SeqCst);
+    (spent, billed, heard, lost, entries)
 }
 
 #[test]
 fn a_settle_that_loses_eight_commits_in_a_row_leaves_its_hold() {
     for streak in [7, 8] {
-        let (spent, billed, heard, lost) = played(streak);
+        let (spent, billed, heard, lost, entries) = played(streak);
         println!(
             "{streak} conflicts in a row at the first turn's settle\t{spent:?}\tbilled {billed}\tcommits lost \
-             {lost}\theard {heard:?}"
+             {lost}\theard {heard:?}\tthe costs the entries hold {entries:?}"
         );
         assert_eq!(lost, streak, "the made store refused that many commits");
         assert_eq!(spent.holds, usize::from(streak == 8), "holds left");
