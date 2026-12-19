@@ -744,7 +744,11 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     let appended = feed(root, &mut fed, ahead);
     println!("life: bound_mb={bound} backlog={backlog} ahead={ahead} append_ms={appended}");
     let max = format!("MemoryMax={bound}M");
-    let bounds = [max.as_str(), "MemorySwapMax=0", "Restart=on-failure"];
+    let policy = std::env::var("TOD_UNIT_POLICY");
+    let policy = policy.unwrap_or_else(|_| STEADY_ALWAYS.to_owned());
+    let mut bounds = vec![max.as_str(), "MemorySwapMax=0"];
+    bounds.extend(policy.split(',').map(str::trim));
+    println!("life: policy={policy}");
     let unit = Unit::service("life", &bounds, root, &side, &side.client);
     let (began, mut seen) = (Instant::now(), Vec::new());
     let mut memory: BTreeMap<String, Sampled> = BTreeMap::new();
@@ -1176,6 +1180,8 @@ const SPACED: [&str; 4] = [
     "StartLimitIntervalSec=10s",
     "StartLimitBurst=5",
 ];
+
+const STEADY_ALWAYS: &str = "Restart=always,RestartSec=5s,StartLimitIntervalSec=0";
 
 const STEADY: [&str; 3] = [
     "Restart=on-failure",
