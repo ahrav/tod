@@ -1853,13 +1853,7 @@ mod adapter {
             let (dir, store) = store_with("damaged-version", Record::Task(owner.clone()));
             drop(store);
             if name == "text" {
-                unstrict(
-                    &dir,
-                    "record",
-                    ") STRICT, WITHOUT ROWID",
-                    ") WITHOUT ROWID",
-                    edit,
-                );
+                unstrict(&dir, "record", "\n) STRICT", "\n)", edit);
             } else {
                 sql(&dir, edit);
             }
@@ -2245,13 +2239,7 @@ mod adapter {
                 .commit(put(pending.clone()))
                 .expect("the pending event lands");
             drop(store);
-            unstrict(
-                &dir,
-                "record",
-                ") STRICT, WITHOUT ROWID",
-                ") WITHOUT ROWID",
-                edit,
-            );
+            unstrict(&dir, "record", "\n) STRICT", "\n)", edit);
             let store = SqliteStore::open(&dir, clock()).expect("open");
             let read = if by_get {
                 store.get(&subject(1).key()).map(|_| ())
@@ -2479,13 +2467,7 @@ mod adapter {
             if edit.starts_with("PRAGMA") {
                 sql(&dir, &edit);
             } else {
-                unstrict(
-                    &dir,
-                    "record",
-                    ") STRICT, WITHOUT ROWID",
-                    ") WITHOUT ROWID",
-                    &edit,
-                );
+                unstrict(&dir, "record", "\n) STRICT", "\n)", &edit);
             }
             let store = SqliteStore::open(&dir, clock()).expect("open");
             let summary = store
@@ -6072,11 +6054,11 @@ mod directory_sync {
                 .expect("read the layout");
             assert_eq!(user_version, 4, "the call ran the pending step");
             let calls = syncs.calls();
-            let grown = Some(32 + 4 * (24 + 4_096));
+            let grown = Some(32 + 5 * (24 + 4_096));
             assert_eq!(
                 calls,
                 [("log", grown), ("log", Some(0)), ("directory", Some(0))],
-                "the log at its header, record 2's frame and the pending step's three, the emptied log, then the directory"
+                "the log at its header, record 2's two frames and the pending step's three, the emptied log, then the directory"
             );
             assert!(holds(&store, 2), "the handle reads record 2");
             drop(store);
@@ -7012,8 +6994,8 @@ mod directory_sync {
                 .checked_sub(expected.len())
                 .map(|at| &found[at..]);
             assert_eq!(
-                full, 4_152,
-                "the fixture's log holds its header and one frame"
+                full, 8_272,
+                "the fixture's log holds its header and two frames"
             );
             assert_eq!(
                 tail,
