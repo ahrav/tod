@@ -62,6 +62,10 @@ name = "take_in_pages"
 required-features = ["blob-fs", "store-sqlite"]
 
 [[test]]
+name = "handled_payload"
+required-features = ["blob-fs", "store-sqlite"]
+
+[[test]]
 name = "serve_taken"
 required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 

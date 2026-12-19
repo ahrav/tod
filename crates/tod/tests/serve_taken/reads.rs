@@ -345,12 +345,13 @@ fn served(case: &Case, clock: &StoreClock, keys: &Keys, wait: Wait, traced: bool
     };
     let wired = wire::wire(&args, case.root(), &clock.host(), &stops, reads, fns);
     let wired = wired.expect("the service wires");
-    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let mut ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let reads = Arc::new(Reads::new(ports.record_store.clone(), traced));
     ports.record_store = reads.clone();
     assert!(slot.set(reads.clone()).is_ok(), "the slot is set once");
     let stepper = Stepper::new(ports, wired.fixed.runner.clone()).expect("a worker");
+    let board = support::board(&stepper, &health, &wired.opened.spool);
     let settled = if wired.listener.wired() {
         Status::Healthy
     } else {
@@ -360,7 +361,7 @@ fn served(case: &Case, clock: &StoreClock, keys: &Keys, wait: Wait, traced: bool
     let _serving = wired.listener.serve(unavailable());
     reads.close("the start");
     let (began, before) = (Instant::now(), io());
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     let after = io();
     Served {
         status,

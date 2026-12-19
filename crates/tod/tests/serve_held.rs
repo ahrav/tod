@@ -439,8 +439,9 @@ fn looped_from(
     let mut health = HealthFile::new(layout, region, host_clock, support::no_stops());
     health.write(Status::Starting).expect("the starting line");
     health.write(Status::Healthy).expect("the healthy line");
-    let faults = Faults::of(&opened);
+    let faults = Faults::of(&opened, &opened.spool);
     let stepper = Stepper::new(ports, runner).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let steps: Arc<Mutex<Vec<Stepped>>> = Arc::default();
     let (seen, spun) = (Arc::clone(&steps), Arc::new(AtomicUsize::new(0)));
     let since = Arc::clone(&spun);
@@ -466,7 +467,7 @@ fn looped_from(
         }
     });
     ready();
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     (status, taken(&steps), taken(&log))
 }
 

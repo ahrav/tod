@@ -280,11 +280,12 @@ fn entered(
         return (1, "unwired".to_owned());
     };
     let line = faults_line(&wired.opened);
-    let (faults, mut health) = (Faults::of(&wired.opened), wired.health);
+    let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let Ok(stepper) = Stepper::new(ports, wired.fixed.runner.clone()) else {
         return (run::unhealthy(&mut health), format!("{} no worker", line()));
     };
+    let board = support::board(&stepper, &health, &wired.opened.spool);
     let settled = if wired.listener.wired() {
         Status::Healthy
     } else {
@@ -299,7 +300,7 @@ fn entered(
         return (1, format!("{} no listener", line()));
     };
     let _ = up.send(Up { address, refusals });
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     (status, line())
 }
 
@@ -2014,6 +2015,7 @@ fn entry_child(spec: &str) {
     let host = Host {
         store_clock: clock.host(),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns,
         read_deadline: tod::serve::READ_DEADLINE,

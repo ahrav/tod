@@ -296,6 +296,7 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
         fixed,
         clock: host_clock,
         entropy,
+        producer,
         ..
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
@@ -353,8 +354,9 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
     if from == Some(0) {
         begin();
     }
-    let faults = Faults::of(&opened);
+    let faults = Faults::of(&opened, &producer);
     let stepper = Stepper::new(ports, runner).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let (mut wait, stops, steps) = hooks(clock, (from, rounds, calm), begin, end);
     let mut waited = 0;
     let wait: Wait = Box::new(move |period| {
@@ -362,7 +364,7 @@ fn coursed(case: &Case, clock: &StoreClock, course: Course) -> (u8, Vec<Stepped>
         each(waited);
         wait(period)
     });
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     (status, taken(&steps))
 }
 
@@ -373,6 +375,7 @@ fn entered(case: &Case, clock: &StoreClock, rounds: usize) -> Vec<Stepped> {
     let host = Host {
         store_clock: clock.host(),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: support::fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -727,6 +730,7 @@ fn ended_behind_claim(case: &Case, clock: &StoreClock) -> bool {
         let host = Host {
             store_clock: clock.host(),
             wait: support::done_at_first_wait(),
+            wake: Arc::new(|| {}),
             stops,
             fns: support::fns(),
             read_deadline: tod::serve::READ_DEADLINE,
@@ -748,6 +752,7 @@ fn run_to_the_end(case: &Case, clock: &StoreClock) -> Passes {
     let host = Host {
         store_clock: clock.host(),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: support::fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -899,6 +904,7 @@ fn real_time(case: &Case, fault: Duration, total: Duration) -> Vec<(u128, String
     let host = Host {
         store_clock: Arc::new(|| Timestamp::from_millis(wall())),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: support::fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -972,6 +978,7 @@ fn start_with_refused_blob_commit(case: &Case, clock: &StoreClock) -> (u8, Passe
         fixed,
         clock: host_clock,
         entropy,
+        producer,
         ..
     } = support::wired(case, clock);
     health.write(Status::Healthy).expect("the healthy line");
@@ -986,8 +993,9 @@ fn start_with_refused_blob_commit(case: &Case, clock: &StoreClock) -> (u8, Passe
     blobs.adopt(at, own).expect("the adopted connection");
     opened.blobs = Arc::new(blobs);
     let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
-    let faults = Faults::of(&opened);
+    let faults = Faults::of(&opened, &producer);
     let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+    let board = support::board(&stepper, &health, &opened.spool);
     let steps: Steps = Arc::default();
     let seen = Arc::clone(&steps);
     let stops = support::stops(move |stop| {
@@ -1002,7 +1010,7 @@ fn start_with_refused_blob_commit(case: &Case, clock: &StoreClock) -> (u8, Passe
             .push(stepped.clone());
     });
     let wait = support::done_at_first_wait();
-    let status = run::run(stepper, &faults, wait, &stops, &mut health);
+    let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
     (status, passes(&taken(&steps)))
 }
 
@@ -1275,6 +1283,7 @@ fn child() {
     let host = Host {
         store_clock: clock.host(),
         wait: support::done_at_first_wait(),
+        wake: Arc::new(|| {}),
         stops,
         fns: support::fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -2532,6 +2541,7 @@ fn in_real_time_two_pages_of_tasks_at_the_bound_hold_each_claim_of_a_batch_ten_s
     let host = Host {
         store_clock: Arc::new(|| Timestamp::from_millis(wall())),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: support::fns(),
         read_deadline: tod::serve::READ_DEADLINE,
