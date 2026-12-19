@@ -4388,6 +4388,21 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     }
 
     #[test]
+    fn a_failed_read_of_the_spools_positions_ends_the_start_unhealthy_with_spool() {
+        let case = Case::new("serve-positions-unread");
+        assert_eq!(start(&case), 0);
+        drop(support::orphan(&case.layout()));
+        let read = spool_handle(&case).last(&support::source());
+        assert!(read.is_err(), "the last position does not read");
+        refused_with(&case, "spool");
+        refused_line(
+            &case,
+            "unavailable: the source's stored deliveries are damaged",
+        );
+        case.finish();
+    }
+
+    #[test]
     fn a_failed_lookup_of_an_event_under_the_cursor_ends_the_start_unhealthy_with_stores() {
         use tod_core::ports::record_store::RecordKind;
         let clock = StoreClock::at(START);

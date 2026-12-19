@@ -3262,7 +3262,13 @@ mod the_file_limit_at_the_set_up {
 
     #[test]
     fn a_finite_limit_or_one_that_does_not_read_is_refused_ahead_of_every_open() {
-        for (limit, found) in [(Some(4096), "4096 bytes"), (None, "unreadable")] {
+        let rows = [
+            (Some(4096), "4096 bytes"),
+            (Some(0), "0 bytes"),
+            (Some(u64::MAX - 1), "18446744073709551614 bytes"),
+            (None, "unreadable"),
+        ];
+        for (limit, found) in rows {
             let case = Case::new("setup-file-limit");
             let refused = set_up_under(&case, limit).err();
             assert_eq!(

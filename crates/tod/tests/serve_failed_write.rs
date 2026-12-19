@@ -593,6 +593,45 @@ fn a_start_under_a_file_size_limit_is_refused_with_stores_and_builds_no_data() {
     case.finish();
 }
 
+const SET_UPS: i32 = 40;
+
+#[test]
+fn limited_set_ups_child() {
+    if support::role().is_none() {
+        return;
+    }
+    let dir = std::env::current_dir().expect("the child's working directory");
+    let load = match tod::load::set_up(&dir, &tod::load::host_clock()) {
+        Ok(_) => 1,
+        Err(tod::load::Word::Workload) => 0,
+        Err(_) => 4,
+    };
+    let world = tod::drill::world::World::build(&dir, tod::drill::Drill::StopIntake, 0);
+    std::process::exit(SET_UPS + load + 2 * i32::from(world.is_some()));
+}
+
+#[test]
+fn the_load_and_a_drill_under_a_file_size_limit_set_nothing_up() {
+    let case = Case::new("serve-limit-set-ups");
+    let role = "limited set-ups";
+    let command = support::rerun("limited_set_ups_child", role, case.root(), &LINE);
+    let ran = support::ran(shelled(&[], &limited(1 << 30), &command), role);
+    assert_eq!(
+        ran.status.code(),
+        Some(SET_UPS),
+        "under a limit the load answers workload and no world is built: {}",
+        text(&ran)
+    );
+    let ran = support::ran(shelled(&[], "true", &command), role);
+    assert_eq!(
+        ran.status.code(),
+        Some(SET_UPS + 3),
+        "with no limit the load sets up and a world is built: {}",
+        text(&ran)
+    );
+    case.finish();
+}
+
 const RECORDS_ON_DISK: &str =
     "a_record_store_write_on_a_full_file_system_ends_the_host_and_the_next_host_settles_the_rest";
 const BLOBS_ON_DISK: &str =

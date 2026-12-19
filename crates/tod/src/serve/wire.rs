@@ -364,11 +364,13 @@ mod tests {
             ((0, B, B + 2, range - 2), true),
             ((B, B, B, range), true),
             ((B + 2, B, B + 2, range - 2), true),
+            ((B + 2, B + 2, B + 4, range - 4), true),
             ((B - (2 << 20) + 7, B, B, range), true),
             ((0, B, B + range, 0), true),
             ((B + 1, B + 2, B + 2, range - 2), false),
             ((0, B + 2, B + 2, range - 2), false),
             ((B, B + 3, B + 3, range - 3), false),
+            ((0, B + range / 2, B + range / 2, range / 2), false),
             ((0, B + range, B + range, 0), false),
         ];
         for ((cursor, acked, last, left), answer) in rows {
