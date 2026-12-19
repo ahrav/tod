@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use tod::serve::Stops;
 use tod::serve::host::HostFns;
-use tod::serve::layout::{Layout, SINK};
+use tod::serve::layout::{Layout, SINK, SPOOL};
 use tod::serve::run::Faults;
 use tod::serve::setup::{self, Opened};
 use tod::serve::wire::{Fixed, service_ports};
@@ -20,6 +20,7 @@ use tod_core::records::{
     Authority, Budget, CompartmentId, Cost, DestinationId, Key, Scope, ScopeId, SourceCursor,
     SourceId, Timestamp,
 };
+use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::HostClock;
 
 pub const START: u64 = 1_800_000_000_000;
@@ -39,6 +40,7 @@ impl Grant {
 }
 
 pub struct Disk {
+    producer: OnceLock<IntakeSpool>,
     pub layout: Layout,
     pub opened: Opened,
     pub fixed: Fixed,
@@ -151,6 +153,7 @@ impl Site {
         let fixed = Fixed::default();
         let ports = service_ports(&opened, &fixed, Arc::new(ids), Arc::new(entropy));
         let disk = Disk {
+            producer: OnceLock::new(),
             layout,
             opened,
             fixed,
@@ -164,6 +167,15 @@ impl Site {
             scope,
             sink: sink(),
         }
+    }
+
+    #[must_use]
+    pub fn with_producer(self) -> Self {
+        if let Stores::Disk(disk) = &self.stores {
+            let spool = IntakeSpool::open(&disk.layout.data().join(SPOOL));
+            let _ = disk.producer.set(spool.expect("a producer's handle"));
+        }
+        self
     }
 
     #[must_use]
@@ -187,7 +199,8 @@ impl Site {
                 let _ = memory.intake().push(&self.source, arrival);
             }
             Stores::Disk(disk) => {
-                let appended = disk.opened.spool.append(&self.source, &arrival);
+                let spool = disk.producer.get().unwrap_or(&*disk.opened.spool);
+                let appended = spool.append(&self.source, &arrival);
                 appended.expect("the spool takes the arrival");
             }
         }

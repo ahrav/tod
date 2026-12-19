@@ -109,8 +109,13 @@ fn left_intended(rows: &Rows) -> bool {
 }
 
 fn many(disk: bool, tasks: usize) -> (Rows, Drive) {
+    several(disk, tasks, false)
+}
+
+fn several(disk: bool, tasks: usize, producer: bool) -> (Rows, Drive) {
     let root = disk.then(root);
     let mut site = match &root {
+        Some(root) if producer => Site::disk(root, OPEN).with_producer(),
         Some(root) => Site::disk(root, OPEN),
         None => Site::memory(OPEN),
     };
@@ -147,6 +152,28 @@ fn eight_tasks_leave_the_rows_of_the_in_memory_wiring() {
     }
     println!(
         "eight tasks: {differing} of {} runs on disk leave other rows",
+        runs()
+    );
+    assert_eq!(differing, 0, "runs on disk that leave other rows");
+}
+
+#[test]
+fn a_producer_handle_of_its_own_leaves_the_rows_of_the_readers_handle() {
+    let (base, _) = many(false, 1);
+    let mut differing = 0;
+    for run in 0..runs() {
+        let (rows, drive) = several(true, 1, true);
+        println!(
+            "a producer's own handle, run {run}\t{} ms\tpasses [{}]",
+            drive.wall_ms,
+            drive.passes.join(", ")
+        );
+        assert!(done(&rows) && confirmed(&rows), "arrival to receipt");
+        assert!(!drive.faults, "no store names a fault");
+        differing += usize::from(rows != base);
+    }
+    println!(
+        "a producer's own handle: {differing} of {} runs on disk leave other rows",
         runs()
     );
     assert_eq!(differing, 0, "runs on disk that leave other rows");
