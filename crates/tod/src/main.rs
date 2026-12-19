@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli::{self, Line};
+use tod::cli::{self, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
@@ -36,6 +36,7 @@ fn main() -> ExitCode {
                 drill::seed(),
                 &parent(),
                 Recovery::Played,
+                &drill::kill::image(),
                 &mut out,
                 &mut err,
             ) {
@@ -44,6 +45,17 @@ fn main() -> ExitCode {
                     let _ = writeln!(err, "tod drill: standard output failed");
                     Exit::Failed
                 }
+            }
+        }
+        Ok(Line::Hold(hold)) => {
+            drop(out);
+            match drill::kill::hold(&hold.dir, hold.at, hold.seed) {
+                Ok(()) => Exit::Ran,
+                Err(drill::kill::Held::Usage) => {
+                    let _ = writeln!(err, "{USAGE}");
+                    Exit::Usage
+                }
+                Err(drill::kill::Held::Failed) => Exit::Failed,
             }
         }
         Ok(Line::Operator(command)) => match leased(command.root()) {
