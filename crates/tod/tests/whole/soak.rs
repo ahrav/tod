@@ -523,16 +523,19 @@ pub fn feed(root: &Path) {
         };
         let goal = usize::try_from(number).expect("a goal's number");
         if reopen.is_some_and(|every| calls % every == 0) {
-            let (before, began) = (opens.refused, Instant::now());
+            let (before, began, named) = (opens.refused, Instant::now(), spool_file(root));
             if drop_first {
                 spool = None;
             }
             spool = Some(spool_of(root, limit, &mut opens));
             held = spool_file(root);
             let (refused, took) = (opens.refused - before, began.elapsed());
-            if refused > 0 || took >= Duration::from_millis(20) {
+            if refused > 0 || took >= Duration::from_millis(20) || named != held {
                 let took = took.as_micros();
-                line(format!("o t_ms={} ino={held} why=each refused={refused} took_us={took}", unix_ms()));
+                line(format!(
+                    "o t_ms={} ino={held} why=each refused={refused} took_us={took} named_before={named}",
+                    unix_ms()
+                ));
             }
         }
         let handle = spool.as_ref().expect("the feeder's handle");
