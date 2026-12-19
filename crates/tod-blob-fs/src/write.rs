@@ -1,5 +1,6 @@
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -9,8 +10,8 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::records::{CompartmentId, ContentHash};
 
 use crate::error::{ErrorClass, Failure, Fault, extended_code, settle, write_failure};
-use crate::file::sidecar;
-use crate::{Durability, FsBlobStore, State};
+use crate::file::{LINKED_ENGINE, regular, second_name, sidecar};
+use crate::{Durability, FsBlobStore, OpenError, State};
 
 /// The probe answers only for a row whose own stored hash is the payload's. Unary `+` disqualifies
 /// `+b.hash=?1` as an index lookup constraint.
@@ -29,8 +30,10 @@ const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: u64 = 1_000;
 pub(crate) const LOG_BOUND: u64 = 1 << 28;
+pub(crate) const LOG_HEADER: u64 = 32;
+pub(crate) const FRAME_HEADER: u64 = 24;
 /// Multiplying the frame-count threshold by `SMALLEST_FRAME` gives the byte threshold.
-const SMALLEST_FRAME: u64 = 536;
+pub(crate) const SMALLEST_FRAME: u64 = 512 + FRAME_HEADER;
 const PAUSE: Duration = Duration::from_millis(1);
 const UNCOUNTED: (i64, i64, i64) = (1, -1, -1);
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
@@ -102,23 +105,19 @@ impl FsBlobStore {
             self.sync_root()
                 .map_err(|fault| fault.quarantine(PortErrorKind::Unavailable))?;
             if self.durability == Durability::Full {
-                let failed = |error: std::io::Error| {
-                    Fault::io("sync the compartment's log", &error)
-                        .quarantine(PortErrorKind::Unavailable)
-                };
                 let path = sidecar(&self.path(compartment), "-wal");
-                let log = File::options().read(true).write(true).open(path);
-                let log = log.map_err(failed)?;
-                let held = log.read_at(&mut [0; 1], 0).map_err(failed)? > 0;
+                let open = |path: &Path| File::options().read(true).write(true).open(path);
+                let log = open_log_entry(&path, &open)?;
+                let held = log.read_at(&mut [0; 1], 0).map_err(log_failure)? > 0;
                 let step = if held {
-                    rewrite(&entry.connection, &log, failed)
+                    rewrite(&entry.connection, &log, self.sync_log)
                         .and_then(|()| empty(&mut entry.connection))
                 } else {
                     Ok(())
                 };
                 #[cfg(test)]
                 let log = crate::tests::final_sync_file(log);
-                let step = step.and_then(|()| log.sync_all().map_err(failed));
+                let step = step.and_then(|()| (self.sync_log)(&log).map_err(log_failure));
                 if held && step.as_ref().is_err_and(|failure| failure.fault.is_some()) {
                     drop(entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, true));
                 }
@@ -201,6 +200,30 @@ impl FsBlobStore {
         }
         Ok(())
     }
+}
+
+/// `open_log_entry` returns a handle only if it identifies the same file, of one name, as the directory entry checked before `open`.
+pub(crate) fn open_log_entry(
+    path: &Path,
+    open: &dyn Fn(&Path) -> std::io::Result<File>,
+) -> Result<File, Failure> {
+    let found = regular(path)?;
+    if found.as_ref().is_some_and(second_name) {
+        return Err(OpenError::unsupported(LINKED_ENGINE).into());
+    }
+    let log = open(path).map_err(log_failure)?;
+    let held = log.metadata().map_err(log_failure)?;
+    if found.is_none_or(|found| (found.dev(), found.ino()) != (held.dev(), held.ino())) {
+        return Err(OpenError::NotRegularFile.into());
+    }
+    if second_name(&held) {
+        return Err(OpenError::unsupported(LINKED_ENGINE).into());
+    }
+    Ok(log)
+}
+
+fn log_failure(error: std::io::Error) -> Failure {
+    Fault::io("sync the compartment's log", &error).quarantine(PortErrorKind::Unavailable)
 }
 
 /// Whether the file holds a row of `hash` whose bytes equal `bytes`.
@@ -359,7 +382,7 @@ const fn busy(step: &'static str) -> Fault {
 fn rewrite(
     connection: &Connection,
     log: &File,
-    failed: impl Fn(std::io::Error) -> Failure,
+    sync: fn(&File) -> std::io::Result<()>,
 ) -> Result<(), Failure> {
     let engine = |error: rusqlite::Error| {
         if busy_class(&error) {
@@ -373,8 +396,8 @@ fn rewrite(
     let page: u32 = connection
         .query_one("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(engine)?;
-    let frame = u64::from(page) + 24;
-    let end = frames.saturating_mul(frame).saturating_add(32);
+    let frame = u64::from(page) + FRAME_HEADER;
+    let end = frames.saturating_mul(frame).saturating_add(LOG_HEADER);
     connection
         .execute_batch("BEGIN IMMEDIATE")
         .map_err(engine)?;
@@ -391,7 +414,7 @@ fn rewrite(
             log.write_all_at(piece, at)
         })
     });
-    let written = written.and_then(|()| log.sync_all()).map_err(failed);
+    let written = written.and_then(|()| sync(log)).map_err(log_failure);
     let rolled = connection.execute_batch("ROLLBACK").map_err(engine);
     written.and(rolled)
 }

@@ -137,7 +137,7 @@ mod acceptance {
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
 
-            fn seed() -> u64 {
+            pub(super) fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
                     Err(std::env::VarError::NotPresent) => 0,
                     Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
@@ -211,17 +211,13 @@ mod acceptance {
             fn child_dir() -> PathBuf {
                 let named =
                     std::env::var_os(CASE_DIR).expect("the parent names the case's directory");
-                let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR"))
-                    .expect("resolve the scratch root");
-                let dir = fs::canonicalize(&named).unwrap_or_else(|error| {
-                    panic!("resolve the case's directory {named:?}: {error}")
-                });
-                if dir == base || !dir.starts_with(&base) {
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                let Some(dir) = crate::scratch::resolved_below(base, Path::new(&named)) else {
                     eprintln!(
                         "the case's directory {named:?} resolves to no strict descendant of the scratch root {base:?}"
                     );
                     std::process::exit(OUTSIDE);
-                }
+                };
                 dir
             }
 
@@ -3977,6 +3973,276 @@ mod acceptance {
                 );
                 assert_eq!(open(&root).put(home, &bytes), Ok(hash));
                 assert_eq!(rows(&root, home), model_rows([&bytes]));
+                dir.finish();
+            }
+        }
+
+        mod another_owner {
+            use std::ffi::OsString;
+            use std::fs;
+            use std::os::unix::fs::MetadataExt;
+            use std::path::{Path, PathBuf};
+            use std::process::{Command, Stdio};
+            use std::sync::Arc;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            use rusqlite::hooks::{AuthContext, Authorization};
+            use rusqlite::{Connection, OpenFlags};
+            use tod_blob_fs::{Durability, FsBlobStore, OpenError};
+            use tod_core::port_error::{PortError, PortErrorKind};
+            use tod_core::ports::blob_store::BlobStore;
+            use tod_core::records::{CompartmentId, ContentHash, ScopeId, Timestamp};
+
+            use crate::scratch::{Scratch, listing};
+
+            const TEST: &str =
+                "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused";
+            const CHILD: &str = "TOD_BLOB_OTHER_OWNER_CHILD";
+            const PARENT: &str = "TOD_BLOB_OTHER_OWNER_PARENT";
+            const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
+            const OTHER: &str = "/etc/passwd";
+            const OWNER: &str = "refuse a file of another owner";
+            const PAYLOAD: &[u8] = b"the payload beside another owner's file";
+
+            fn at() -> CompartmentId {
+                CompartmentId::of(
+                    ScopeId::mint(Timestamp::from_millis(11), 320)
+                        .expect("time 11 lies inside the id range"),
+                )
+            }
+
+            fn file_of(root: &Path) -> PathBuf {
+                let hex: String = at()
+                    .scope()
+                    .to_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                root.join(hex + ".db")
+            }
+
+            fn log_of(root: &Path) -> PathBuf {
+                let mut name = file_of(root).into_os_string();
+                name.push("-wal");
+                PathBuf::from(name)
+            }
+
+            fn mount_namespace() -> Option<OsString> {
+                fs::read_link("/proc/self/ns/mnt")
+                    .ok()
+                    .map(PathBuf::into_os_string)
+            }
+
+            fn mapped() -> bool {
+                let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
+                let fields: Vec<&str> = map.split_whitespace().collect();
+                !fields.is_empty() && fields != ["0", "0", "4294967295"]
+            }
+
+            fn foreign(found: &fs::Metadata, own: u32) -> bool {
+                found.is_file() && found.uid() != own && found.mode() & 0o004 != 0
+            }
+
+            fn refused<T: std::fmt::Debug>(answer: Result<T, PortError>, row: &str) {
+                let error = answer.expect_err(row);
+                assert_eq!(error.kind(), PortErrorKind::Refused, "{row}: {error}");
+                assert!(error.to_string().contains(OWNER), "{row}: {error}");
+            }
+
+            fn reads(store: &FsBlobStore, row: &str) {
+                assert_eq!(
+                    store.get(at(), &ContentHash::of(PAYLOAD)),
+                    Ok(Some(PAYLOAD.to_vec())),
+                    "{row}"
+                );
+            }
+
+            fn bind(target: &Path) {
+                let ran = Command::new("mount")
+                    .args(["--bind".as_ref(), OTHER.as_ref(), target.as_os_str()])
+                    .status()
+                    .expect("run mount");
+                assert!(ran.success(), "mount --bind {OTHER} {target:?}");
+            }
+
+            fn unmount(target: &Path) {
+                let ran = Command::new("umount")
+                    .arg(target)
+                    .status()
+                    .expect("run umount");
+                assert!(ran.success(), "umount {target:?}");
+            }
+
+            fn child(case: &Path) {
+                let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+                assert!(
+                    crate::scratch::resolved_below(base, case).is_some(),
+                    "refused handoff: the case's directory {} lies outside the scratch root {}",
+                    case.display(),
+                    base.display()
+                );
+                let (parent, own) = (std::env::var_os(PARENT), mount_namespace());
+                assert!(
+                    mapped() && parent.is_some() && own.is_some() && own != parent,
+                    "refused handoff: the child runs in a mapped user namespace with a mount namespace of its own"
+                );
+                let (file_root, log_root) = (case.join("file"), case.join("log"));
+                let (file, log) = (file_of(&file_root), log_of(&log_root));
+                bind(&file);
+                let found = fs::symlink_metadata(&file).expect("read the bound file");
+                let own = fs::symlink_metadata(case)
+                    .expect("read the case's directory")
+                    .uid();
+                assert!(
+                    foreign(&found, own),
+                    "the bound file is of another owner, with a group or other bit"
+                );
+                let store = FsBlobStore::open(&file_root).expect("open the store");
+                let before = listing(&file_root);
+                refused(
+                    store.get(at(), &ContentHash::of(PAYLOAD)),
+                    "get of another owner's file",
+                );
+                refused(
+                    store.put(at(), b"another payload"),
+                    "put of another owner's file",
+                );
+                let mut caller =
+                    Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                        .expect("open the caller's connection");
+                let statements = Arc::new(AtomicUsize::new(0));
+                let seen = Arc::clone(&statements);
+                caller
+                    .authorizer(Some(move |_: AuthContext<'_>| {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        Authorization::Allow
+                    }))
+                    .expect("install the authorizer");
+                assert_eq!(
+                    store.adopt(at(), caller),
+                    Err(OpenError::Unsupported { check: OWNER }),
+                    "adopt of a connection on another owner's file"
+                );
+                assert_eq!(
+                    statements.load(Ordering::SeqCst),
+                    0,
+                    "the owner's refusal comes ahead of the admission's first statement"
+                );
+                assert!(listing(&file_root) == before, "the root as found");
+                assert_eq!(store.fault(), None);
+                unmount(&file);
+                reads(&store, "behind the unmount the same handle reads");
+                bind(&log);
+                let leftover = log_root.join(".new-7-7.db");
+                fs::hard_link(file_of(&log_root), &leftover).expect("link a builder's leftover");
+                let store = FsBlobStore::open(&log_root).expect("open the store");
+                let before = listing(&log_root);
+                refused(
+                    store.get(at(), &ContentHash::of(PAYLOAD)),
+                    "get beside another owner's log",
+                );
+                refused(
+                    store.put(at(), b"another payload"),
+                    "put beside another owner's log",
+                );
+                assert!(
+                    listing(&log_root) == before,
+                    "the root as found, the leftover with it"
+                );
+                unmount(&log);
+                reads(&store, "behind the unmount the same handle reads");
+                assert!(
+                    fs::symlink_metadata(&leftover).is_err(),
+                    "the read behind the unmount sweeps the leftover"
+                );
+            }
+
+            fn stored(dir: &Scratch, name: &str) -> PathBuf {
+                let root = dir.made_dir(dir.join(name));
+                dir.made_file(root.join("LAYOUT"));
+                dir.made_database(file_of(&root));
+                let store = FsBlobStore::create(&root, Durability::Full).expect("create a store");
+                dir.made_dir(&root);
+                assert_eq!(store.put(at(), PAYLOAD), Ok(ContentHash::of(PAYLOAD)));
+                root
+            }
+
+            #[test]
+            fn a_file_or_a_log_of_another_owner_is_refused() {
+                let seed = super::repeated_payload_stored_once::seed();
+                if let Some(case) = std::env::var_os(CHILD) {
+                    child(Path::new(&case));
+                    return;
+                }
+                let dir = Scratch::new(
+                    Path::new(env!("CARGO_TARGET_TMPDIR")),
+                    "another_owner",
+                    Some(seed),
+                );
+                let (file_root, log_root) = (stored(&dir, "file"), stored(&dir, "log"));
+                let log = log_of(&log_root);
+                fs::File::create_new(&log).expect("make an empty log");
+                fs::set_permissions(&log, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                    .expect("set the log's mode");
+                let listings = || [listing(&file_root), listing(&log_root)];
+                let before = listings();
+                let probe = Command::new("unshare")
+                    .args(NAMESPACE)
+                    .args(["mount", "--bind", OTHER])
+                    .arg(file_of(&file_root))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                let own = fs::symlink_metadata(&*dir)
+                    .expect("read the case's directory")
+                    .uid();
+                let another = fs::symlink_metadata(OTHER).is_ok_and(|found| foreign(&found, own));
+                if let (true, Some(parent)) = (probe && another, mount_namespace()) {
+                    let run = Command::new("unshare")
+                        .args(NAMESPACE)
+                        .arg(std::env::current_exe().expect("the test binary's path"))
+                        .args([TEST, "--exact", "--nocapture", "--test-threads=1"])
+                        .env(CHILD, &*dir)
+                        .env(PARENT, parent)
+                        .stdin(Stdio::null())
+                        .output()
+                        .expect("run the child");
+                    let out = String::from_utf8_lossy(&run.stdout);
+                    assert!(
+                        run.status.success() && out.contains("test result: ok. 1 passed"),
+                        "the case in the namespace: {out}\n{}",
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                } else {
+                    crate::engine_mutex::waived_arm!(
+                        "other-owner",
+                        "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused: a file of another owner at a compartment's names: the host gives no user namespace with a mount or no file of another owner to bind"
+                    );
+                }
+                let named = |listed: &[crate::scratch::Listed]| {
+                    let wal = log.file_name().expect("the log's name").to_owned();
+                    listed
+                        .iter()
+                        .filter(|entry| entry.0 != wal)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                let after = listings();
+                assert!(
+                    after[0] == before[0],
+                    "the file's root as found around the child"
+                );
+                assert!(
+                    named(&after[1]) == named(&before[1]),
+                    "the log's root as found around the child, but for the empty log that the child's last read closes"
+                );
+                for root in [&file_root, &log_root] {
+                    reads(
+                        &FsBlobStore::open(root).expect("open the store"),
+                        "the parent reads",
+                    );
+                }
                 dir.finish();
             }
         }

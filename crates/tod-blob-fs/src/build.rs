@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -19,8 +20,7 @@ impl FsBlobStore {
     pub(crate) fn build(&self, compartment: CompartmentId) -> Result<(), Failure> {
         let (private, file) = loop {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".new-{}-{counter}.db", std::process::id());
-            let private = self.root.join(name);
+            let private = self.root.join(private_name(std::process::id(), counter));
             let mut options = OpenOptions::new();
             match options
                 .write(true)
@@ -49,7 +49,7 @@ impl FsBlobStore {
                 _ => Ok(()),
             }
         });
-        let removed = fs::remove_file(&private);
+        let removed = self.remove_private_name(&private);
         if built.is_err() {
             for suffix in ENGINE_FILES {
                 let _ = fs::remove_file(sidecar(&private, suffix));
@@ -58,6 +58,32 @@ impl FsBlobStore {
         built?;
         removed.map_err(|error| Fault::io("remove the private name", &error).usable())
     }
+
+    pub(crate) fn remove_private_name(&self, name: &Path) -> std::io::Result<()> {
+        match (self.remove)(name) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
+    }
+}
+
+const PREFIX: &str = ".new-";
+const SUFFIX: &str = ".db";
+
+pub(crate) fn private_name(id: u32, counter: u64) -> String {
+    format!("{PREFIX}{id}-{counter}{SUFFIX}")
+}
+
+/// `is_private_name` recognizes the `.new-<pid>-<counter>.db` filename pattern that `build` uses.
+pub(crate) fn is_private_name(name: &OsStr) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    name.to_str()
+        .and_then(|name| {
+            name.strip_prefix(PREFIX)?
+                .strip_suffix(SUFFIX)?
+                .split_once('-')
+        })
+        .is_some_and(|(id, counter)| digits(id) && digits(counter))
 }
 
 const CHECKPOINT: &str = "checkpoint the private file";

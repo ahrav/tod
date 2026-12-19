@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
-use std::fs::{self, Metadata, Permissions};
+use std::fs::{self, File, Metadata, Permissions};
 use std::io::ErrorKind;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,9 @@ use rusqlite::{
 };
 use tod_core::records::CompartmentId;
 
+use crate::build::is_private_name;
 use crate::root::OWNER_FILE;
+use crate::write::{LOG_HEADER, SMALLEST_FRAME};
 use crate::{Compartment, Durability, FsBlobStore, OpenError, State};
 
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6442;
@@ -41,6 +44,15 @@ const WRITES: &str = "check that the files write";
 const CAP: &str = "bound the file's pages";
 const CHUNK: &str = "clear the chunk size";
 const AUTOMATIC: &str = "turn the automatic checkpoint off";
+const OWNER: &str = "refuse a file of another owner";
+const USER: &str = "read this process's user";
+const LINKED: &str = "refuse a linked compartment's file";
+const SWEEP: &str = "remove a builder's private name";
+const ROOT: &str = "read the root";
+const LOG_LENGTH: &str = "check the log's length";
+pub(crate) const LINKED_ENGINE: &str = "refuse a linked engine file";
+/// `MAX_FRAMES` in `crates/tod-store-sqlite/src/lib.rs` uses the same bound.
+const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 impl FsBlobStore {
@@ -177,13 +189,16 @@ impl FsBlobStore {
             };
             let mut mode = file.permissions().mode();
             let (mut journal, mut protected, mut linked) = (false, mode & 0o200 == 0, false);
-            let mut masked = Vec::new();
+            let (mut log, mut masked) = (None, Vec::new());
             for suffix in ENGINE_FILES {
                 if let Some(found) = regular(&sidecar(&path, suffix))? {
                     let bits = found.permissions().mode();
                     mode |= bits;
-                    linked |= found.nlink() > 1;
+                    linked |= second_name(&found);
                     journal |= suffix == "-journal";
+                    if suffix == "-wal" {
+                        log = Some(found.clone());
+                    }
                     if found.len() == 0 && bits & 0o777 != OWNER_FILE {
                         masked.push((sidecar(&path, suffix), found));
                     } else {
@@ -191,10 +206,15 @@ impl FsBlobStore {
                     }
                 }
             }
+            owned(&file, log.as_ref())?;
             if mode & 0o077 != 0 {
                 return Err(OpenError::ModeBits);
             }
             self.bound.length(file.len())?;
+            if let Some(log) = &log {
+                bounded(log)?;
+                protected |= log.len() > 0 && log.mode() & 0o400 == 0;
+            }
             if journal {
                 return Err(OpenError::unsupported("refuse a rollback journal"));
             }
@@ -202,8 +222,9 @@ impl FsBlobStore {
                 return Err(OpenError::unsupported(WRITES));
             }
             if linked {
-                return Err(OpenError::unsupported("refuse a linked engine file"));
+                return Err(OpenError::unsupported(LINKED_ENGINE));
             }
+            self.sweep_or_refuse(&path, &file)?;
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
@@ -277,11 +298,14 @@ impl FsBlobStore {
             return Err(OpenError::OtherFile);
         }
         if adopted {
-            self.bound.length(
-                fs::symlink_metadata(self.path(compartment))
-                    .map_err(OpenError::io(METADATA))?
-                    .len(),
-            )?;
+            let path = self.path(compartment);
+            let file = fs::symlink_metadata(&path).map_err(OpenError::io(METADATA))?;
+            if !file.is_file() {
+                return Err(OpenError::NotRegularFile);
+            }
+            owned(&file, None)?;
+            self.bound.length(file.len())?;
+            self.sweep_or_refuse(&path, &file)?;
         }
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
@@ -370,6 +394,44 @@ impl FsBlobStore {
             held.unsigned_abs().saturating_mul(page.unsigned_abs()),
             page,
         )
+    }
+
+    /// `sweep_or_refuse` admits `file` when names in the root that `is_private_name` accepts account for every hard link other than `path`, and unlinks those names.
+    pub(crate) fn sweep_or_refuse(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
+        if !second_name(file) {
+            return Ok(());
+        }
+        let mut leftovers = Vec::new();
+        for entry in fs::read_dir(&self.root).map_err(OpenError::io(ROOT))? {
+            let entry = entry.map_err(OpenError::io(ROOT))?;
+            if !is_private_name(&entry.file_name()) {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(found) if (found.dev(), found.ino()) == (file.dev(), file.ino()) => {
+                    leftovers.push(entry.path());
+                }
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(OpenError::io(METADATA)(error));
+                }
+                _ => {}
+            }
+        }
+        let names = u64::try_from(leftovers.len()).map_or(u64::MAX, |count| count + 1);
+        if names != file.nlink() {
+            let again = fs::symlink_metadata(path).map_err(OpenError::io(METADATA))?;
+            if !again.is_file() {
+                return Err(OpenError::NotRegularFile);
+            }
+            if (again.dev(), again.ino()) != (file.dev(), file.ino()) || names != again.nlink() {
+                return Err(OpenError::unsupported(LINKED));
+            }
+        }
+        for leftover in leftovers {
+            self.remove_private_name(&leftover)
+                .map_err(OpenError::io(SWEEP))?;
+        }
+        Ok(())
     }
 }
 
@@ -528,13 +590,41 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
+pub(crate) fn regular(path: &Path) -> Result<Option<Metadata>, OpenError> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_file() => Ok(Some(found)),
         Ok(_) => Err(OpenError::NotRegularFile),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(OpenError::io(METADATA)(error)),
     }
+}
+
+pub(crate) fn second_name(found: &Metadata) -> bool {
+    found.nlink() > 1
+}
+
+fn owned(file: &Metadata, log: Option<&Metadata>) -> Result<(), OpenError> {
+    let user = run_user().map_err(OpenError::io(USER))?;
+    if file.uid() != user || log.is_some_and(|log| log.uid() != user) {
+        return Err(OpenError::unsupported(OWNER));
+    }
+    Ok(())
+}
+
+/// A new pipe's owner is the user under which this process creates files.
+fn run_user() -> std::io::Result<u32> {
+    let (read, _) = std::io::pipe()?;
+    Ok(File::from(OwnedFd::from(read)).metadata()?.uid())
+}
+
+/// `bounded` returns `OpenError::unsupported(LOG_LENGTH)` when the log holds more than `MAX_FRAMES` whole
+/// frames after its 32-byte header. It counts frames at the engine's smallest frame, a 512-byte page and its
+/// 24-byte header, so the count is at least the engine's.
+fn bounded(log: &Metadata) -> Result<(), OpenError> {
+    if log.len().saturating_sub(LOG_HEADER) / SMALLEST_FRAME > MAX_FRAMES {
+        return Err(OpenError::unsupported(LOG_LENGTH));
+    }
+    Ok(())
 }
 
 /// `owner_only` sets 0600 by path when a second metadata read finds an empty, singly linked file with
