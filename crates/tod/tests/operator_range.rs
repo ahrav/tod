@@ -2146,10 +2146,12 @@ fn a_kept_root_reads_each_arrival_as_one_event() {
 
 const RANGE: u64 = 1 << 20;
 
-const NEW_EACH: u64 = 64;
+fn new_each() -> u64 {
+    knob("TOD_RANGE_NEW_EACH", 64).max(1)
+}
 
 fn range_id(nth: u64) -> String {
-    format!("range-{}", nth - nth % NEW_EACH)
+    format!("range-{}", nth - nth % new_each())
 }
 
 #[derive(Default)]
@@ -2170,6 +2172,8 @@ struct Posts {
     halt: AtomicBool,
     bound: u64,
     each: u64,
+    pace_ms: u64,
+    stagger_ms: u64,
 }
 
 impl Posts {
@@ -2183,16 +2187,23 @@ impl Posts {
             halt: AtomicBool::new(false),
             bound,
             each,
+            pace_ms: 0,
+            stagger_ms: 0,
         }
     }
 }
 
 fn range_sender(side: &Side, posts: &Posts) -> Sent {
     let mut sent = Sent::default();
+    let mut first = true;
     'posts: while !posts.halt.load(Ordering::SeqCst) {
         let nth = posts.next.fetch_add(1, Ordering::SeqCst);
         if nth >= posts.bound {
             break;
+        }
+        if first {
+            first = false;
+            std::thread::sleep(Duration::from_millis(nth.min(64) * posts.stagger_ms));
         }
         let id = format!("range-{}", nth - nth % posts.each);
         let request = post("/v1/intake", &event(&id));
@@ -2207,6 +2218,7 @@ fn range_sender(side: &Side, posts: &Posts) -> Sent {
                 }
                 posts.taken.fetch_add(1, Ordering::SeqCst);
                 sent.slowest = sent.slowest.max(now_ms() - from);
+                std::thread::sleep(Duration::from_millis(posts.pace_ms));
                 break;
             }
             let cause = answered.map_or_else(|cause| cause, |(code, _)| code.to_string());
@@ -2462,7 +2474,7 @@ fn the_range_ends_through_the_listener_and_no_read_ahead_of_it_names_the_end() {
         .unwrap_or_else(|| side_case.root().to_path_buf());
     build(root, &side);
     let process = start(root, &side);
-    let posts = Posts::new(bound, NEW_EACH);
+    let posts = Posts::new(bound, new_each());
     let began = now_ms();
     let (sent, docs, said, mut held) = std::thread::scope(|scope| {
         let running: Vec<_> = (0..senders)
@@ -2501,7 +2513,7 @@ fn the_range_ends_through_the_listener_and_no_read_ahead_of_it_names_the_end() {
     if first != 0 {
         told_around(&docs, &said, first);
     }
-    let rested = rests(&side, Duration::from_secs(600));
+    let rested = rests(&side, Duration::from_secs(knob("TOD_RANGE_REST_S", 600)));
     let last = health_through(&side);
     println!(
         "range: the service rests={rested}; the document reads {:?}",
@@ -2518,7 +2530,10 @@ fn the_range_ends_through_the_listener_and_no_read_ahead_of_it_names_the_end() {
     } else {
         taken.min(RANGE)
     };
-    let ids: Vec<String> = (0..end).step_by(NEW_EACH as usize).map(range_id).collect();
+    let ids: Vec<String> = (0..end)
+        .step_by(new_each() as usize)
+        .map(range_id)
+        .collect();
     if whole && high < RANGE {
         held.insert(0, range_id(RANGE));
     }
@@ -2572,7 +2587,7 @@ fn posted(side: &Side, ids: &[String]) -> BTreeMap<String, u64> {
 }
 
 fn stood_root(root: &Path, side: &Side, label: &str) -> Stood {
-    let old: Vec<String> = (0..32).map(|nth| range_id(nth * NEW_EACH)).collect();
+    let old: Vec<String> = (0..32).map(|nth| range_id(nth * new_each())).collect();
     if let Some(kept) = std::env::var_os("TOD_RANGE_ROOT").map(PathBuf::from) {
         let mut copy = Command::new("cp");
         copy.args(["-a", "--reflink=auto"]);
@@ -2842,7 +2857,10 @@ fn early_round(round: u64, senders: u64, feed_ms: u64) -> (u64, u64) {
     let (root, side) = (case.root(), Side::new(side_case.root(), case.root()));
     build(root, &side);
     let mut process = Some(start(root, &side));
-    let posts = Posts::new(u64::MAX, 1);
+    let mut posts = Posts::new(u64::MAX, 1);
+    posts.pace_ms = knob("TOD_EARLY_PACE_MS", 0);
+    posts.stagger_ms = posts.pace_ms / senders.max(1);
+    let posts = posts;
     let sent: Vec<Sent> = std::thread::scope(|scope| {
         let running: Vec<_> = (0..senders)
             .map(|_| scope.spawn(|| range_sender(&side, &posts)))
@@ -2895,7 +2913,7 @@ fn a_replacement_made_inside_a_feed_leaves_what_the_old_spool_held_unread() {
     let feed_ms = knob("TOD_EARLY_FEED_MS", 1_500);
     let (mut with_unread, mut lost) = (0_u64, 0_u64);
     for round in 0..rounds {
-        let (unread, missing) = early_round(round, senders, feed_ms);
+        let (unread, missing) = early_round(round, senders, feed_ms + (round * 37) % 100);
         assert!(
             missing <= unread,
             "an arrival with a 202 and no event is one that the old spool held unread"
