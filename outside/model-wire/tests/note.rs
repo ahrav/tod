@@ -322,6 +322,11 @@ fn place(memory: InMemoryPorts, refusal: Refusal, created: Timestamp, base: u128
     let row = Record::Scope(Scope::new(scope, authority, budget, home, created));
     let put = Transaction::new().put(row, Expect::Absent);
     assert_eq!(memory.record_store().commit(put), Ok(()));
+    seat(memory, scope, refusal, base)
+}
+
+fn seat(memory: InMemoryPorts, scope: ScopeId, refusal: Refusal, base: u128) -> World {
+    let home = CompartmentId::of(scope);
     let task = TaskId::mint(at(), base + 2).expect("a time inside the id range");
     let row = Record::Task(Task::new(task, Serves::Goal, scope, home, at()));
     let put = Transaction::new().put(row, Expect::Absent);
@@ -684,5 +689,40 @@ fn a_fault_above_its_quote_meets_each_refusal_as_an_answer_does() {
         let texts = world.texts();
         assert_eq!(texts.len(), 1, "{class:?}");
         assert!(states(&texts[0], (quote, cost)), "{class:?}: {texts:?}");
+    }
+}
+
+#[test]
+fn two_threads_above_their_quotes_in_one_scope_leave_one_note() {
+    for round in 0..8 {
+        let first = world(Refusal::None, at());
+        let second = seat(first.memory.worker(), first.scope, Refusal::None, 20);
+        let start = std::sync::Barrier::new(2);
+        let turns = |world: &World| -> usize {
+            start.wait();
+            let whole = |n: &usize| {
+                let outcome = world.turn(*n);
+                let (_, cost) = world.last();
+                matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == cost)
+            };
+            (0..16).filter(whole).count()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| turns(&first));
+            let b = scope.spawn(|| turns(&second));
+            (a.join().expect("a thread"), b.join().expect("a thread"))
+        });
+        let spend = first.spend();
+        let billed = first.billed() + second.billed();
+        let settled = spend.settled.billionths();
+        let notes = first.notes().len();
+        println!(
+            "round {round}\t{a} and {b} of 16 turns whole\tsettled {settled}\tbilled {billed}\t{} holds\t{notes} notes",
+            spend.holds.len()
+        );
+        assert_eq!(notes, 1, "round {round}");
+        if a + b == 32 {
+            assert_eq!((settled, spend.holds.len()), (billed, 0), "round {round}");
+        }
     }
 }
