@@ -668,8 +668,16 @@ fn sync(fd: c_int, kind: &str, real: unsafe extern "C" fn(c_int) -> c_int) -> c_
             }
             answer
         }
+        None if untracked_skipped() => 0,
         None => unsafe { real(fd) },
     }
+}
+
+/// When `SYNCFAULT_UNTRACKED` is `skip` at first check, the wrapper simulates a successful sync on untracked
+/// descriptors by returning 0.
+fn untracked_skipped() -> bool {
+    static SKIPPED: OnceLock<bool> = OnceLock::new();
+    *SKIPPED.get_or_init(|| std::env::var("SYNCFAULT_UNTRACKED").is_ok_and(|word| word == "skip"))
 }
 
 /// Stops the calling thread where `hold.arm` names it and `kind`, until `hold.release` stands.

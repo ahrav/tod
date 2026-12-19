@@ -38,14 +38,19 @@ fn start(root: &Path) -> Result<Started, String> {
 }
 
 fn hex(hash: &ContentHash) -> String {
-    hash.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    hash.as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Arrival `n` with `n >= 4` and `n % 5 == 4` repeats the key and bytes of arrival `n - 3`.
 fn arrival(n: usize) -> (String, Vec<u8>) {
     let first = if n >= 4 && n % 5 == 4 { n - 3 } else { n };
     let length = [120, 700, 2_400, 300, 5_000, 90][first % 6] + first;
-    let bytes = (0..length).map(|at| ((at * 31 + first * 7) % 251) as u8).collect();
+    let bytes = (0..length)
+        .map(|at| ((at * 31 + first * 7) % 251) as u8)
+        .collect();
     (format!("chunk-{first}"), bytes)
 }
 
@@ -67,9 +72,13 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
     let mut record = OpenOptions::new().create(true).append(true).open(record);
     let mut line = |text: String| {
         let file = record.as_mut().expect("open the record");
-        file.write_all(format!("{text}\n").as_bytes()).expect("write the record");
+        file.write_all(format!("{text}\n").as_bytes())
+            .expect("write the record");
     };
-    let Started { opened, mut stepper } = start(root)?;
+    let Started {
+        opened,
+        mut stepper,
+    } = start(root)?;
     line(format!("B\t{}", numbered()));
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
     let (mut next, mut finished, mut stood) = (0, 0, positions(&opened));
@@ -89,7 +98,8 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         while idle < IDLE {
             let stepped = stepper.step();
             idle = if stepped.idle() { idle + 1 } else { 0 };
-            if matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Ended(EndCause::Finished)) {
+            if matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Ended(EndCause::Finished))
+            {
                 finished += 1;
                 line(format!("F\t{finished}"));
             }
@@ -146,6 +156,29 @@ fn image(case: &Path, into: &Path, mask: &str) {
     overlay(&case.join("world"), into, mask.as_bytes(), None);
 }
 
+/// `fresh` treats the presence of `<dir>.chunk-<word>` as permission to remove `dir` recursively.
+fn fresh(dir: &Path, word: &str) -> Result<(), String> {
+    let mut marker = dir.as_os_str().to_owned();
+    marker.push(format!(".chunk-{word}"));
+    let marker = PathBuf::from(marker);
+    if dir.exists() {
+        if !marker.exists() {
+            return Err(format!("{} stands with no marker", dir.display()));
+        }
+        fs::remove_dir_all(dir).map_err(|error| format!("remove {}: {error}", dir.display()))?;
+    }
+    fs::write(&marker, word).map_err(|error| format!("mark {}: {error}", dir.display()))
+}
+
+fn case(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fresh(dir, "case")?;
+    crate::sweep::scratch(dir);
+    let world = dir.join("world");
+    fs::set_permissions(&world, fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("set the world's mode: {error}"))
+}
+
 struct Recorded {
     appends: Vec<(u64, String, String)>,
     finished: usize,
@@ -154,13 +187,19 @@ struct Recorded {
 
 fn recorded(record: &Path) -> Recorded {
     let text = fs::read_to_string(record).unwrap_or_default();
-    let mut found = Recorded { appends: Vec::new(), finished: 0, acked: 0 };
+    let mut found = Recorded {
+        appends: Vec::new(),
+        finished: 0,
+        acked: 0,
+    };
     for line in text.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         match fields.as_slice() {
             ["A", at, key, hash, _] => {
                 let at = at.parse().expect("a position");
-                found.appends.push((at, (*key).to_owned(), (*hash).to_owned()));
+                found
+                    .appends
+                    .push((at, (*key).to_owned(), (*hash).to_owned()));
             }
             ["F", count] => found.finished = count.parse().expect("a count"),
             ["K", acked, _] => found.acked = acked.parse().expect("a position"),
@@ -173,7 +212,12 @@ fn recorded(record: &Path) -> Recorded {
 type Stored = BTreeMap<String, Vec<(ContentHash, tod_core::records::CompartmentId)>>;
 
 fn stored(opened: &Opened) -> Result<(Stored, usize, usize), String> {
-    let scan = |kind| opened.records.scan(kind).map_err(|error| format!("scan: {error:?}"));
+    let scan = |kind| {
+        opened
+            .records
+            .scan(kind)
+            .map_err(|error| format!("scan: {error:?}"))
+    };
     let (mut by_key, mut handled) = (Stored::new(), 0);
     for row in scan(RecordKind::Event)? {
         if let Record::Event(event) = row.record() {
@@ -198,7 +242,10 @@ fn judge(root: &Path, record: &Path) -> Result<bool, String> {
             Err(second) => return Err(format!("NOSTART\t{first}\t{second}")),
         },
     };
-    let Started { opened, mut stepper } = started;
+    let Started {
+        opened,
+        mut stepper,
+    } = started;
     let (before, handled, _) = stored(&opened)?;
     let (acked, cursor) = positions(&opened).ok_or("the positions read failed")?;
     let mut faults = Vec::new();
@@ -255,11 +302,15 @@ pub fn run(args: &[&str]) -> ExitCode {
             serve(&PathBuf::from(root), &PathBuf::from(record), &batches).map(|()| true)
         }
         ["image", case, into, mask] if mask.len() == 3 => {
-            image(&PathBuf::from(case), &PathBuf::from(into), mask);
-            Ok(true)
+            let into = PathBuf::from(into);
+            fresh(&into, "image").map(|()| {
+                image(&PathBuf::from(case), &into, mask);
+                true
+            })
         }
+        ["case", dir] => case(&PathBuf::from(dir)).map(|()| true),
         ["judge", root, record] => judge(&PathBuf::from(root), &PathBuf::from(record)),
-        _ => Err("usage: chunk serve ROOT RECORD BATCH.. | image CASE INTO MASK | judge ROOT RECORD".to_owned()),
+        _ => Err("usage: chunk case DIR | serve ROOT RECORD BATCH.. | image CASE INTO MASK | judge ROOT RECORD".to_owned()),
     };
     match answer {
         Ok(true) => ExitCode::SUCCESS,
