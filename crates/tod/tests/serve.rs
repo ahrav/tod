@@ -2457,6 +2457,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ("healthy".into(), 0.into()),
             "the settled start's document"
         );
+        support::append(&layout, &["a"]);
         let (dying, mut waits) = ((layout.clone(), opened.spool.clone()), 0);
         let wait = Box::new(move |_| {
             waits += 1;
@@ -2468,19 +2469,30 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let (noted, at_step) = (Arc::clone(&seen), read.clone());
         let stops = support::stops(move |stop| {
-            if let Stop::Stepped(_) = stop {
+            if let Stop::Stepped(step) = stop {
                 let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
-                noted.push(at_step().1);
+                noted.push((at_step().1, support::idle(step)));
             }
         });
         let (wait, stops) = support::guarded(wait, stops);
         let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
         assert_eq!(status, 1, "the loop ends on the dead spool");
         let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
+        let counts: Vec<serde_json::Value> = seen.iter().map(|(count, _)| count.clone()).collect();
+        let steps: Vec<serde_json::Value> = (1..=seen.len()).map(Into::into).collect();
+        assert_eq!(counts, steps, "n behind the nth pass");
+        let idle = seen.iter().filter(|(_, idle)| *idle).count();
+        assert_eq!(
+            idle, 3,
+            "one idle pass ahead of each of three waits: {seen:?}"
+        );
+        assert!(
+            idle < seen.len(),
+            "a pass that takes the arrival in counts one as well: {seen:?}"
+        );
         assert_eq!(
             read(),
-            ("unhealthy".into(), 3.into()),
+            ("unhealthy".into(), seen.len().into()),
             "the document of the loop's end"
         );
         drop((health, faults, producer, stops, opened, board));
