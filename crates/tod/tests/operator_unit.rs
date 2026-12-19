@@ -815,9 +815,9 @@ fn a_life_under_a_memory_bound_ends_by_a_kill_and_the_lives_behind_it_finish_the
     for (at, ended, sample) in &trace {
         let rate = (ended - before.1) * 10 / (at - before.0).max(1);
         println!(
-            "life: trace at_s={at} ended={ended} tenths_a_second={rate} anon={} cache={} \
-             at_max={}",
-            sample.anon, sample.cache, sample.high,
+            "life: trace at_s={at} ended={ended} tenths_a_second={rate} current={} anon={} \
+             cache={} at_max={}",
+            sample.current, sample.anon, sample.cache, sample.high,
         );
         before = (*at, *ended);
     }
@@ -1004,22 +1004,29 @@ fn stop_in_a_drain() {
     build(root, &side);
     let mut fed = Vec::new();
     feed(root, &mut fed, knob("TOD_UNIT_DRAIN", 600));
-    let unit = Unit::service("drain", &["TimeoutStopSec=5s"], root, &side, &side.client);
+    let bounds = ["TimeoutStopSec=5s", "Restart=always"];
+    let unit = Unit::service("drain", &bounds, root, &side, &side.client);
     until("a third of the drain", Duration::from_secs(120), || {
         side.ended() * 3 >= fed.len() as u64
     });
-    let (pid, ended) = (unit.of("MainPID"), side.ended());
+    let (pid, ended, lives) = (unit.of("MainPID"), side.ended(), side.lives().len());
     let rss = rss_kb(&pid);
     let stopped = unit.stop();
     let alive = Path::new(&format!("/proc/{pid}")).exists();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let later = side.lives().len() - lives;
     println!(
         "stop: arm=drain ended={ended} rss_kb={rss} stop_ms={stopped} unit={} alive={alive} \
-         health={} status={}",
+         lives_behind_the_stop={later} health={} status={}",
         unit.state(),
         health_of(root),
         status_of(root),
     );
     assert!(stopped < 5_000 && !alive, "the stop waited: {stopped} ms");
+    assert_eq!(
+        later, 0,
+        "a stop by the manager stands under Restart=always"
+    );
     drop(unit);
     finish(root, &side, &fed, "stop drain");
     case.finish();
@@ -1133,7 +1140,7 @@ const QUICK: [&str; 4] = [
 ];
 
 const SPACED: [&str; 4] = [
-    "Restart=on-failure",
+    "Restart=always",
     "RestartSec=3s",
     "StartLimitIntervalSec=10s",
     "StartLimitBurst=5",
