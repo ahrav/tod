@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -22,12 +22,14 @@ use tod::stores::{BLOBS, RECORDS};
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Arrival;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
+};
 use tod_core::ports::runner::{InMemoryRunner, PeerMove, ScriptedPeer};
 use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    ContentHash, Cost, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind,
+    Budget, ContentHash, Cost, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind,
     EventStatus, InstructionVersion, Key, ModelVersion, Timestamp, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
@@ -86,6 +88,7 @@ struct Root {
     dir: PathBuf,
     layout: Layout,
     mem: InMemoryPorts,
+    ahead: Arc<AtomicU64>,
 }
 
 struct Ran {
@@ -115,7 +118,13 @@ impl Root {
         let mem = InMemoryPorts::new(seed);
         mem.clock().set(tod_store_sqlite::system_clock());
         let dir = dir.to_path_buf();
-        Self { dir, layout, mem }
+        let ahead = Arc::new(AtomicU64::new(0));
+        Self {
+            dir,
+            layout,
+            mem,
+            ahead,
+        }
     }
 
     fn made(name: &str) -> Self {
@@ -133,9 +142,11 @@ impl Root {
         let ports = self.mem.ports();
         let ids = (&*ports.clock, &*ports.entropy);
         let publish = BTreeSet::from([tracker()]);
+        self.ahead.store(ahead, Ordering::SeqCst);
+        let ahead = self.ahead.clone();
         let clock: HostClock = Arc::new(move || {
             let now = tod_store_sqlite::system_clock().as_millis();
-            Timestamp::from_millis(now + ahead)
+            Timestamp::from_millis(now + ahead.load(Ordering::SeqCst))
         });
         let opened = setup::set_up(&self.layout, &clock, &publish, ids, &quiet(), fns());
         opened.map_err(|reason| format!("set-up:{reason:?}"))
@@ -536,8 +547,6 @@ fn wait_state(opened: &Opened, job: tod_core::records::CorrelationId) -> String 
     }
 }
 
-/// A parked tool call whose submit the sandbox lost, the stores closed and opened again, then one walk under
-/// the fault, one behind it in the same period, and one a lease term later.
 fn child_walk(dir: &Path, arm: &str) {
     let root = Root::at(dir, 11);
     let fixed = Fixed::default();
@@ -566,31 +575,33 @@ fn child_walk(dir: &Path, arm: &str) {
     kernel.commit_step(&lease, park).expect("the park");
     drop(kernel);
     drop(opened);
-    let walk = |ahead: u64, arm: Option<&str>| {
-        let opened = root.open(ahead);
-        let ports = root.ports(&opened, &fixed);
-        let sources = vec![source()];
-        let worker = Worker::new(ports, fixed.runner.clone(), sources, LIMITS);
-        let mut worker = worker.expect("a worker");
-        if let Some(arm) = arm {
-            fs::write(dir.join("reads/arm"), arm).expect("arm the fault");
-        }
+    let walked = |name: &str, worker: &mut Worker, opened: &Opened| {
         let before = fixed.sandbox.submitted().len();
-        let took = worker.take_in();
+        worker.take_in();
         let made = fixed.sandbox.submitted().len() - before;
-        let held = faults(&opened);
+        let held = faults(opened);
         let _ = fs::remove_file(dir.join("reads/arm"));
-        let state = wait_state(&opened, job);
-        let mut took = format!("{took:?}");
-        took.truncate(200);
+        let state = wait_state(opened, job);
         say(
             dir,
-            &format!("walk\tahead={ahead} made={made} wait={state} {held} {took}"),
+            &format!("walk\t{name} made={made} wait={state} {held}"),
         );
     };
-    walk(0, Some(arm));
-    walk(0, None);
-    walk(31_000, None);
+    let worker = |opened: &Opened| {
+        let ports = root.ports(opened, &fixed);
+        let worker = Worker::new(ports, fixed.runner.clone(), vec![source()], LIMITS);
+        worker.expect("a worker")
+    };
+    let opened = root.open(0);
+    let mut first = worker(&opened);
+    fs::write(dir.join("reads/arm"), arm).expect("arm the fault");
+    walked("faulted", &mut first, &opened);
+    root.ahead.store(31_000, Ordering::SeqCst);
+    walked("same-handles", &mut first, &opened);
+    drop(first);
+    drop(opened);
+    let opened = root.open(62_000);
+    walked("later-start", &mut worker(&opened), &opened);
 }
 
 struct ModelPeer {
@@ -624,7 +635,7 @@ impl ScriptedPeer for ModelPeer {
 
 /// One event run by a peer that makes a model call. Behind the wake context's relay the child puts `filler`
 /// payloads of 1 MiB into the event's compartment and arms the fault ahead of the pass that relays the call.
-fn child_model(dir: &Path, arm: &str, filler: usize) {
+fn child_model(dir: &Path, arm: &str, filler: usize, funded: bool) {
     let root = Root::at(dir, 11);
     let said = Arc::new(Mutex::new(Vec::new()));
     let kept = said.clone();
@@ -642,6 +653,17 @@ fn child_model(dir: &Path, arm: &str, filler: usize) {
     };
     let opened = root.open(0);
     let ports = root.ports(&opened, &fixed);
+    let (_, mut scope) = setup::intake_root(&*opened.records).expect("the service's scope");
+    let row = opened.records.get(&Key::Scope(scope.id));
+    let version = row
+        .expect("the scope's row reads")
+        .expect("a scope")
+        .version();
+    if funded {
+        scope.budget = Budget::capped_at(Cost::from_billionths(1 << 50));
+        let put = Transaction::new().put(Record::Scope(scope), Expect::Version(version));
+        assert_eq!(opened.records.commit(put), Ok(()));
+    }
     let appended = opened.spool.append(&source(), &arrival("m1", 2000));
     appended.expect("the spool takes the delivery");
     let model = ModelVersion::new("model-1").expect("a model's name");
@@ -706,7 +728,7 @@ fn child_entry() {
         "loop" => child_loop(&dir, lines[1], count(0), count(1), count(2)),
         "send" => child_send(&dir, lines[1]),
         "walk" => child_walk(&dir, lines[1]),
-        "model" => child_model(&dir, lines[1], count(0)),
+        "model" => child_model(&dir, lines[1], count(0), count(1) == 1),
         other => panic!("no child body is named {other}"),
     }
 }
@@ -1050,4 +1072,115 @@ fn the_loop_ends_with_stores_where_a_read_of_the_spools_log_fails_once() {
     assert!(row.said("document\t").contains("\"state\":\"unreadable\""));
     let judged = row.judged();
     assert!(judged.whole(ALL), "{}", judged.line());
+}
+
+impl Row {
+    /// A root with `FILLED` handled deliveries, and one verb's child over it under `arm`.
+    fn verb(name: &str, place: &str, arm: &str) -> Self {
+        let root = Root::made(name);
+        assert_eq!(root.fill("f", FILLED, SIZE, 0).status, 0);
+        let blob = root.file("blobs");
+        let blob = blob.file_name().expect("a file's name").to_string_lossy();
+        let arm = arm.replace("BLOBS", &blob);
+        let lines = child(&root.dir, &format!("{place}\n{arm}\n3 1"));
+        let log = fault_log(&root.dir);
+        Self { root, lines, log }
+    }
+
+    /// The child's lines that start with `head`, each with `head` cut off.
+    fn all(&self, head: &str) -> Vec<&str> {
+        let lines = self.lines.iter().filter(|line| line.starts_with(head));
+        lines.map(|line| &line[head.len()..]).collect()
+    }
+}
+
+const NO_FAULT: &str = "records=None blobs=None spool=false";
+
+/// Told to the caller and by the handle's fault: the send answers `Unavailable` ahead of its mark, and the
+/// faulted handle answers the next send so too.
+#[test]
+fn a_send_answers_unavailable_and_sets_the_fault_where_a_read_of_the_record_stores_file_fails_once()
+{
+    let row = Row::verb("read-faults-send-eio", "send", "store.db eio 1 once");
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let sends = row.all("send\t");
+    assert_eq!(sends, ["Err(Unavailable)", "Err(Unavailable)"]);
+    assert!(row.said("faults\t").contains("class: Corrupt, code: 11"));
+    assert_eq!(row.said("operation\t"), "Intended");
+}
+
+/// Told to the caller and retried by it: an error number other than `EIO` sets no fault, and the next send
+/// confirms.
+#[test]
+fn a_send_confirms_at_the_next_send_where_a_read_of_the_record_stores_file_fails_with_another_error()
+ {
+    let row = Row::verb(
+        "read-faults-send-errno",
+        "send",
+        "store.db errno:116 1 once",
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let sends = row.all("send\t");
+    assert_eq!(sends, ["Err(Unavailable)", "Ok(Confirmed)"]);
+    assert_eq!(row.said("faults\t"), NO_FAULT);
+    assert_eq!(row.said("operation\t"), "Confirmed");
+}
+
+/// What the short end costs a send today: a row that stands reads absent from the page that the engine
+/// keeps. Each send answers that no task stands at the id, or that the scope may publish nowhere, and the
+/// handle holds no fault.
+#[test]
+fn a_send_reads_a_standing_row_as_absent_where_a_read_of_the_record_stores_file_ends_short() {
+    let row = Row::verb("read-faults-send-cut", "send", "store.db@4096 cut 1 once");
+    assert_eq!(row.log.len(), 2, "{:?}", row.log);
+    let mut sends = row.all("send\t");
+    sends.push(row.said("behind\t"));
+    let absent =
+        |sent: &&str| sent.starts_with("Err(NotFound(Task(") || *sent == "Err(Denied(Publish))";
+    assert!(sends.iter().all(absent), "{sends:?}");
+    assert_eq!(row.said("faults\t"), NO_FAULT);
+}
+
+/// Told by the handle's fault and retried: a failed read of the stored command leaves the call unmade at
+/// that walk, and the walk a lease term later makes it on the same handles.
+#[test]
+fn the_walk_makes_a_parked_call_a_lease_term_later_where_a_read_of_its_command_fails_once() {
+    let row = Row::verb("read-faults-walk-eio", "walk", "BLOBS eio 6 once");
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let walks = row.all("walk\t");
+    assert!(
+        walks[0].starts_with("faulted made=0 wait=Open"),
+        "{walks:?}"
+    );
+    assert!(walks[0].contains("class: Corrupt, code: 11"), "{walks:?}");
+    assert!(
+        walks[1].starts_with("same-handles made=1 wait=Open"),
+        "{walks:?}"
+    );
+}
+
+/// Told to the run with the word of a request that can never pass, and by the handle's fault.
+#[test]
+fn a_model_call_is_told_invalid_where_a_read_of_the_compartments_file_fails_once() {
+    let row = Row::verb("read-faults-model-eio", "model", "BLOBS eio 1 once");
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let call = row.said("call\t");
+    assert!(call.starts_with("reply=Some(Refused(Invalid))"), "{call}");
+    assert!(
+        call.contains("Trace(Port(PortError { kind: Unavailable"),
+        "{call}"
+    );
+    assert!(row.said("faults\t").contains("class: Corrupt, code: 11"));
+}
+
+/// The scope that the service's set-up registers holds a budget of 0, so a run's model call over it is
+/// refused for its budget.
+#[test]
+fn a_model_call_over_the_scope_of_the_services_set_up_is_denied_for_its_budget() {
+    let root = Root::made("read-faults-model-budget");
+    let lines = child(&root.dir, "model\nstore.db eio 999999 once\n0 0");
+    let call = lines.iter().find(|line| line.starts_with("call\t"));
+    let call = call.expect("the call's line");
+    assert!(call.contains("reply=Some(Refused(Denied))"), "{call}");
+    assert!(call.contains("refused=Some(Denied(Budget))"), "{call}");
 }
