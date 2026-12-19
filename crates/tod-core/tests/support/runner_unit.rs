@@ -1079,13 +1079,7 @@ fn polls_over(fault: Option<Fault>) {
         seen: Mutex::default(),
     };
     let arm = |script| {
-        wrong.inner.on_submit(Box::new(move |_| {
-            Box::new(Script {
-                script,
-                replies: 0,
-                first: None,
-            })
-        }));
+        wrong.inner.on_submit(Box::new(move |_| peer(script)));
     };
     conformance_polls(&wrong, &arm, &|| {}, 1, tasks(), 1);
 }
