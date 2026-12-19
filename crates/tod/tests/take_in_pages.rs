@@ -614,8 +614,11 @@ fn a_table_of_the_pages_a_chunk_s_take_in_writes() {
     take.remove();
 }
 
+fn both(counts: &Counts, tree: &str) -> u64 {
+    counts.of(tree, "leaf") + counts.of(tree, "interior")
+}
+
 fn row(window: &Window) -> [u64; 5] {
-    let both = |counts: &Counts, tree: &str| counts.of(tree, "leaf") + counts.of(tree, "interior");
     [
         both(&window.records, "record"),
         both(&window.records, "record_delivery"),
@@ -623,6 +626,33 @@ fn row(window: &Window) -> [u64; 5] {
         both(&window.blobs, "blob"),
         both(&window.blobs, "sqlite_autoindex_blob_1"),
     ]
+}
+
+#[test]
+fn the_commit_that_puts_a_chunk_s_events_back_as_handled_writes_their_pages_of_the_delivery_index()
+{
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut take = Take::new(root, 0, Keys::Random, Form::Bundle, SOURCES);
+    take.handled = true;
+    let trees = ["record", "record_delivery", "record_pending_source"];
+    let rows = [1_920, 19_200].map(|stored| {
+        take.fill_to(stored);
+        let window = take.window();
+        let handling = trees.map(|tree| both(&window.handling, tree));
+        assert_eq!(window.handling.total, handling.iter().sum::<u64>());
+        (trees.map(|tree| both(&window.records, tree)), handling)
+    });
+    take.remove();
+    assert_eq!(
+        rows[0],
+        ([235, 281, 32], [128, 229, 32]),
+        "the take-in and the handling behind 1,920 events"
+    );
+    assert_eq!(
+        rows[1],
+        ([235, 910, 32], [128, 731, 32]),
+        "the take-in and the handling behind 19,200 events"
+    );
 }
 
 #[test]
