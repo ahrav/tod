@@ -99,6 +99,8 @@ impl Kernel {
     /// `Intended` destination and the requested destination is `owner`.
     /// For a new or replacement intent to `owner`, `request_effect` requires matching task and scope-row
     /// compartments for envelope storage and returns `Unavailable` on a mismatch.
+    /// `request_effect` returns `IllegalTransition` for a task that is not `Running` only if the task version
+    /// that `leased` read still matches at the version check, and plans again from new reads otherwise.
     ///
     /// If the stored operation's compartment differs from the task's, `request_effect` returns `WrongTask`.
     ///
@@ -125,7 +127,7 @@ impl Kernel {
                 return Ok(Plan::Done(id));
             }
             if task.state != TaskState::Running {
-                return Err(KernelError::IllegalTransition);
+                return self.answer_under(task.id, version, Err(KernelError::IllegalTransition));
             }
             let held = current.as_ref().map(|(_, expect)| *expect);
             let planned = self.plan_effect(&task, &request, current);
