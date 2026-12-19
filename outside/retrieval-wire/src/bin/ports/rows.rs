@@ -14,7 +14,7 @@ pub fn unnamed() {
         ("names no binding", silent),
     ];
     for (provider, sides) in providers {
-        for (name, ports) in [PAIRS[0], PAIRS[3]] {
+        for (name, ports) in [("sound", SOUND), ("both made ports", BOTH)] {
             for player in [PORTED, UNNAMED, BY_ID_ALONE] {
                 for at in FORMS {
                     let cell = cell(ports.0, ports.1, sides, player, at);
@@ -32,7 +32,7 @@ pub fn unnamed() {
         }
     }
     let by_names = Sides::only(10);
-    for (name, ports) in [PAIRS[0], PAIRS[3]] {
+    for (name, ports) in [("sound", SOUND), ("both made ports", BOTH)] {
         for player in [PORTED, BY_ID_ALONE] {
             for at in FORMS {
                 let cell = cell(ports.0, ports.1, by_names, player, at);

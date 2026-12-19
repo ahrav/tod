@@ -98,7 +98,7 @@ fn replies_that_name_no_binding_serve_the_ruled_consumer_nothing() {
 }
 
 #[test]
-fn seeded_steps_of_the_ruled_consumer_equal_the_second_world_under_every_pair_of_ports() {
+fn seeded_steps_of_the_ruled_consumer_equal_the_second_world_under_the_ports_of_the_restart_case() {
     for ports in [SOUND, CLOCK_ALONE, SOURCE_ALONE, BOTH, OWN_ANEW] {
         for third in [false, true] {
             for player in [PORTED, PORTED_LOCAL] {
@@ -113,4 +113,46 @@ fn seeded_steps_of_the_ruled_consumer_equal_the_second_world_under_every_pair_of
             assert_eq!(alone.differ > 0, both, "{ports:?} {third}");
         }
     }
+}
+
+#[test]
+fn of_210_pairs_of_ports_nine_are_red_and_only_for_pairing_by_the_id_alone() {
+    let sound_clocks = [
+        ClockKind::Host,
+        ClockKind::Os,
+        ClockKind::Wall,
+        ClockKind::Unmoved,
+    ];
+    let wrong_clocks = ClockFault::ALL.map(ClockKind::Broken);
+    let sound_sources = [
+        DrawKind::Shared,
+        DrawKind::Os,
+        DrawKind::Device,
+        DrawKind::SameSeed,
+    ];
+    let by_run = |fault: &DrawFault| *fault != DrawFault::SeedIsTheStartSecond;
+    let wrong_sources = DrawFault::ALL
+        .into_iter()
+        .filter(by_run)
+        .map(DrawKind::Broken);
+    let sources: Vec<DrawKind> = sound_sources.into_iter().chain(wrong_sources).collect();
+    let micros = ClockKind::Broken(ClockFault::Micros);
+    let (mut pairs, mut red, mut unserved) = (0, Vec::new(), 0);
+    for clock in sound_clocks.into_iter().chain(wrong_clocks) {
+        for source in &sources {
+            pairs += 1;
+            for player in [PORTED, BY_ID_ALONE] {
+                for at in FORMS {
+                    let cell = cell(clock, *source, Sides::FIRST, player, at);
+                    match (cell.green(), clock == micros) {
+                        (true, _) => {}
+                        (false, true) => unserved += usize::from(cell.learned == "nothing"),
+                        (false, false) => red.push((player.name, at)),
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((pairs, unserved, red.len()), (210, 90, 9));
+    assert!(red.iter().all(|cell| *cell == (BY_ID_ALONE.name, FORMS[1])));
 }
