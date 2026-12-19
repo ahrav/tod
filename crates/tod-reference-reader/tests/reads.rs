@@ -1619,6 +1619,11 @@ fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
         assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
     }
 
+    let killed = scratch.client("client-killed", &[PID, "kill -9 $$\n"].concat());
+    let read = guarded(&killed, &home).operate(FRONT, REQUEST);
+    assert!(read == Ok(ended(None, b"")), "a signal reads no status");
+    assert!(gone(scratch.pid()), "the reader reaped the stand-in");
+
     let killed = scratch.client(
         "client-killed",
         &[PID, "printf signalled\nkill -9 $$\n"].concat(),
