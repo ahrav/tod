@@ -164,6 +164,14 @@ fn child() {
             });
             (dir.clone(), support::no_stops())
         }
+        "unread" => {
+            let mut waits = 0;
+            wait = Box::new(move |_| {
+                waits += 1;
+                if waits < 8 { Woke::Again } else { Woke::Done }
+            });
+            (dir.clone(), support::no_stops())
+        }
         "fault" => {
             let mut waits = 0;
             wait = Box::new(move |_| {
@@ -1840,6 +1848,73 @@ mod sv_19_the_step_reads_the_pause_first {
         case.finish();
     }
 
+    fn misshapen() -> Record {
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        Record::Scope(row)
+    }
+
+    #[test]
+    fn a_read_that_passes_starts_the_count_again() {
+        let case = Case::new("serve-pause-unread-count");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &clock);
+        let plant = Transaction::new().put(misshapen(), Expect::Absent);
+        records.commit(plant).expect("the planted row");
+        drop(records);
+        let log = Log::default();
+        let (layout, at) = (case.layout(), clock.clone());
+        let twelfth = Arc::new(Mutex::new(None));
+        let seen = Arc::clone(&twelfth);
+        let status = run_logged(&case, &clock, &log, move |waits| {
+            if waits == 4 || waits == 5 {
+                let records = support::open_records(&layout, &at);
+                let key = Key::Scope(tod_core::records::ScopeId::STORE);
+                let row = records.get(&key).expect("a read").expect("the row");
+                let put = match waits {
+                    4 => Record::Scope(Scope::store(Timestamp::from_millis(START))),
+                    _ => misshapen(),
+                };
+                let write = Transaction::new().put(put, Expect::Version(row.version()));
+                records.commit(write).expect("the row is written");
+            }
+            if waits == 12 {
+                *seen.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(support::status(&layout));
+            }
+            if waits < 13 { Woke::Again } else { Woke::Done }
+        });
+        assert_eq!(status, 1);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        let steps = log.steps();
+        let kinds: Vec<&str> = steps
+            .iter()
+            .map(|stepped| match stepped {
+                Stepped::Unread => "unread",
+                Stepped::Passed(pass) if pass.did == PassKind::Idle => "idle",
+                Stepped::Passed(_) | Stepped::Paused(_) => "other",
+            })
+            .collect();
+        let expected = [&["unread"; 4][..], &["idle"], &["unread"; 8]].concat();
+        assert_eq!(kinds, expected, "{steps:?}");
+        let waits = log
+            .seen()
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Waited(_)))
+            .count();
+        assert_eq!(waits, 12, "no wait behind the eighth unread step in a row");
+        assert_eq!(
+            *twelfth.lock().unwrap_or_else(PoisonError::into_inner),
+            Some(support::healthy()),
+            "the file inside the twelfth wait"
+        );
+        case.finish();
+    }
+
     #[test]
     fn a_run_held_when_the_pause_lands_ends_by_its_own_finishing_step() {
         let case = Case::new("serve-pause-held");
@@ -2792,6 +2867,31 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let records = case.layout().data().join("records");
         let fault = "read failed: corrupt error, code 0";
         let line = format!("tod serve: stores: {}: {fault}\n", records.display());
+        assert_eq!(stderr(&output), line);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn the_eighth_failed_read_ends_the_loop_with_one_line() {
+        use tod_core::ports::record_store::{Expect, Record};
+        use tod_core::records::{Budget, Cost, Scope, Timestamp};
+        let case = Case::new("serve-unread-named");
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let mut row = Scope::store(Timestamp::from_millis(START));
+        row.budget = Budget::capped_at(Cost::from_billionths(1));
+        let plant = Transaction::new().put(Record::Scope(row), Expect::Absent);
+        records.commit(plant).expect("the planted row");
+        drop(records);
+        let output = support::spawn("child", "unread", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let records = case.layout().data().join("records");
+        let found = "the store's scope did not read at 8 steps in a row";
+        let line = format!("tod serve: stores: {}: {found}\n", records.display());
         assert_eq!(stderr(&output), line);
         assert_eq!(
             support::status(&case.layout()),
