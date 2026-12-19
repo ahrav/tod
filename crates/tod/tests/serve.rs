@@ -5997,6 +5997,7 @@ mod the_stand_in_of_the_client {
 mod cq_17_a_root_has_one_owning_process {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+    use std::panic::catch_unwind;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use support::watch::{self, Event};
@@ -6014,6 +6015,8 @@ mod cq_17_a_root_has_one_owning_process {
     const SIGSTOP: i32 = SIGSTOP_SIGCONT.0;
     const SIGCONT: i32 = SIGSTOP_SIGCONT.1;
     const TASK: &str = "0123456789abcdef0123456789abcdef";
+    const ALONE: &str = "TOD_SERVE_CQ17_ALONE";
+    const ENTERED: &str = "@cq17 alone";
 
     fn holder(case: &Case, role: &str) -> Child {
         let mut command = support::rerun("child", role, case.root(), &LINE);
@@ -6067,8 +6070,6 @@ mod cq_17_a_root_has_one_owning_process {
     }
 
     fn reran_alone(name: &str) -> bool {
-        const ALONE: &str = "TOD_SERVE_CQ17_ALONE";
-        const ENTERED: &str = "@cq17 alone";
         let (_, module) = module_path!().split_once("::").expect("the case's module");
         let name = format!("{module}::{name}");
         let thread = std::thread::current();
@@ -6082,19 +6083,49 @@ mod cq_17_a_root_has_one_owning_process {
             return false;
         }
         let ran = Command::new(std::env::current_exe().expect("the test binary's path"))
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .args(["--exact", &name, "--include-ignored"])
+            .args(["--nocapture", "--test-threads=1"])
             .env(ALONE, &name)
             .output()
             .expect("the isolated case runs");
         let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
         let entered = out.lines().filter(|line| *line == ENTERED).count();
         assert_eq!(
             (ran.status.code(), entered),
             (Some(0), 1),
-            "{name}: {out}\n{}",
-            String::from_utf8_lossy(&ran.stderr)
+            "{name}: {}\n{out}\n{err}",
+            ran.status
         );
+        eprint!("{err}");
         true
+    }
+
+    fn failed(ran: std::thread::Result<bool>, texts: &[&str]) {
+        let payload = ran.expect_err("the guard fails its case");
+        let message = *payload.downcast::<String>().expect("a formatted panic");
+        assert!(texts.iter().all(|text| message.contains(text)), "{message}");
+    }
+
+    #[test]
+    fn a_guard_fails_a_red_body_and_another_case_s_name() {
+        let ran = catch_unwind(|| reran_alone("a_guard_fails_a_red_body_and_another_case_s_name"));
+        match ran {
+            Ok(false) => panic!("a red body"),
+            ran => failed(ran, &["left: (Some(101), 1)", "a red body"]),
+        }
+        let other = "a_command_meets_the_lease_of_its_own_root_alone";
+        let other = catch_unwind(|| reran_alone(other));
+        failed(other, &["the guard names its own case"]);
+    }
+
+    #[test]
+    fn a_guard_fails_a_child_that_enters_its_body_twice() {
+        let ran = catch_unwind(|| reran_alone("a_guard_fails_a_child_that_enters_its_body_twice"));
+        match ran {
+            Ok(false) => println!("\n{ENTERED}"),
+            ran => failed(ran, &["left: (Some(0), 2)"]),
+        }
     }
 
     fn second_start(case: &Case, file: &Path) -> Ran {
