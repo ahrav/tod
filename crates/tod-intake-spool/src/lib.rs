@@ -133,7 +133,7 @@ pub struct IntakeSpool {
 struct LiveConnection {
     db: Connection,
     // `LiveConnection` keeps its `INDEXES` share until after `db` closes.
-    _share: Option<Share>,
+    indexed: Option<Share>,
     // Drop the SQLite connection before releasing its directory's live-handle lock.
     live: Option<File>,
 }
@@ -330,6 +330,7 @@ impl IntakeSpool {
                 "sync the spool file",
             ],
         )?;
+        // `_made` keeps the entry's index descriptor open through `connect` and `Self::lay`.
         let _made = Share::take(&path);
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
         Self::lay(
@@ -361,7 +362,7 @@ impl IntakeSpool {
         // The connection closes before `live` releases the directory's lock on every return.
         let connection = LiveConnection {
             db: connection,
-            _share: None,
+            indexed: None,
             live,
         };
         let synced = |handle: Option<&File>, step| match handle {
@@ -441,7 +442,8 @@ impl IntakeSpool {
     /// engine's code. A failed open, read, write or sync of the log returns `Failed` at "sync the spool's log" with
     /// the system's code, and a log whose opened file differs from its checked entry or has a second name returns
     /// `Failed` at "find the spool's log as a regular file" with code 0.
-    /// When `compare` refuses a log, it returns `Failed` at "compare the log with the engine's index" with code 0.
+    /// When `compare` detects a log/index header mismatch or `index_header(share, path)` returns `None`, the open
+    /// returns `Failed` at "compare the log with the engine's index" with code 0.
     /// The mode checks resolve entries by name, so the
     /// caller must keep `dir` and its entries stable throughout the call and the handle's lifetime, under
     /// the directory-lock and ownership contract of [`Self::create`].
@@ -525,6 +527,8 @@ impl IntakeSpool {
                 if elapsed() >= BUSY_TIMEOUT {
                     return Err(answer);
                 }
+                // `_attempt` keeps the entry's descriptor open across the attempt's connections: an entry's last
+                // `Share` closes it, and that close ends every record lock the process holds on the index.
                 let _attempt = Share::take(&path);
                 match check_quiescent(&path, user) {
                     Ok((base, _)) if exclusive => {
@@ -615,7 +619,7 @@ impl IntakeSpool {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
             db: connection,
-            _share: Share::take(path),
+            indexed: Share::take(path),
             live: None,
         };
         connection
@@ -662,7 +666,7 @@ impl IntakeSpool {
             }
             empty_log(
                 &mut connection.db,
-                connection._share.as_ref(),
+                connection.indexed.as_ref(),
                 path,
                 owed,
                 sync,
@@ -1278,6 +1282,8 @@ const MISMATCH: OpenError = OpenError::Failed {
     code: 0,
 };
 
+/// `compare` reads the index header's `mxFrame` at byte 16, `aFrameCksum` at bytes 24 and 28 and `aCksum` at
+/// bytes 40 and 44 in host byte order, and its `aSalt` at bytes 32 to 39 as stored.
 fn compare(
     share: Option<&Share>,
     path: &Path,
@@ -1294,7 +1300,8 @@ fn compare(
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     let frames = u64::from(word(16));
-    if index[..48] != index[48..96] {
+    let own = checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]);
+    if index[..48] != index[48..96] || index[12] == 0 || own != (word(40), word(44)) {
         return Err(MISMATCH);
     }
     if frames == 0 {
@@ -1331,25 +1338,31 @@ fn compare(
     sync(log).map_err(&io)
 }
 
+/// `index_header` requires an `INDEXES` entry keyed by `share.0` and reuses `entry.index` only when its device
+/// and inode match those observed at the `-shm` path.
 fn index_header(share: Option<&Share>, path: &Path) -> Option<[u8; 100]> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let identity = |found: fs::Metadata| (found.dev(), found.ino());
     let name = sidecar(path, "-shm");
     let mut list = INDEXES.lock().unwrap_or_else(PoisonError::into_inner);
     let entry = list.get_mut(&share?.0)?;
-    let named = identity(fs::symlink_metadata(&name).ok()?);
+    let found = fs::symlink_metadata(&name).ok();
+    let named = identity(found.filter(|found| found.is_file() && !has_second_link(found))?);
     let held = match &entry.index {
         Some(index) => Some(identity(index.metadata().ok()?)),
         None => None,
     };
     if held != Some(named) {
-        entry.index = Some(File::open(&name).ok()?);
+        let opened = File::open(&name).ok()?;
+        (identity(opened.metadata().ok()?) == named).then_some(())?;
+        entry.index = Some(opened);
     }
     let mut header = [0; 100];
     entry.index.as_ref()?.read_exact_at(&mut header, 0).ok()?;
     Some(header)
 }
 
+/// `checksum` continues the checksum from (`first`, `second`) over complete 8-byte chunks of `bytes`.
 fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
     let word = |four: [u8; 4]| {
         if big {
