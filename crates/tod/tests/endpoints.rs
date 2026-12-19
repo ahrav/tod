@@ -3074,7 +3074,29 @@ mod held_words_go_through_the_front {
             let line = format!("tod pause: {UNSENT}\n");
             assert_eq!(held(client), (Exit::Held, String::new(), line));
         }
+        let scratch = front.scratch.root().canonicalize();
+        let scratch = scratch.expect("the scratch resolves");
+        let outside = !scratch.starts_with(root.canonicalize().expect("the root resolves"));
+        assert!(outside, "the scratch lies outside the root");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode;
+        std::fs::set_permissions(&scratch, mode(0o777)).expect("the scratch's mode");
+        let line = format!("tod pause: {UNSENT}\n");
+        assert_eq!(
+            held(front.client()),
+            (Exit::Held, String::new(), line),
+            "a scratch that others can write, with no sticky bit"
+        );
+        std::fs::set_permissions(&scratch, mode(0o700)).expect("the scratch's mode");
         assert_eq!(front.starts(), 0, "the made front saw no call");
+        let given = (named(&root), front.client());
+        let command = word(&["pause", &root.display().to_string()]);
+        let ran = front.ran(&command, given, |_| Some((254, Vec::new())));
+        assert_eq!(
+            ran,
+            failed("pause", REFUSAL),
+            "the control: the scratch at 0700"
+        );
+        assert_eq!(front.starts(), 1, "the control's client started");
         front.finish();
     }
 
