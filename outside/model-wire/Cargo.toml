@@ -31,4 +31,5 @@ required-features = ["mutants"]
 
 [lints.rust]
 # `--cfg billed_cost` in RUSTFLAGS selects the code and the cases for a tree whose `ModelError` has `with_cost`.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(billed_cost)'] }
+# `--cfg note_in_settle` beside it selects the cases for a tree that puts the over-quote note in the settle's commit.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(billed_cost)', 'cfg(note_in_settle)'] }

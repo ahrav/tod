@@ -56,6 +56,7 @@ struct Staged {
     refusal: Refusal,
     stage: Mutex<Stage>,
     fired: AtomicBool,
+    settled: AtomicBool,
 }
 
 impl Staged {
@@ -111,6 +112,9 @@ impl RecordStore for Staged {
         };
         if refusal != Refusal::None && self.takes(refusal) {
             return Err(refused());
+        }
+        if matches!(key, Key::Spend(_)) && self.stage() == Stage::Answered {
+            self.set(Stage::Settled);
         }
         self.inner.get(key)
     }
@@ -181,12 +185,14 @@ impl RecordStore for Staged {
                 assert_eq!(self.inner.commit(taken), Ok(()));
             }
         }
-        if answered && puts(&transaction, RecordKind::Spend) {
-            self.set(Stage::Settled);
+        let after = self.stage() != Stage::Idle && puts(&transaction, RecordKind::Spend);
+        if after && !self.settled.swap(true, Ordering::SeqCst) {
+            if self.stage() == Stage::Answered {
+                self.set(Stage::Settled);
+            }
             if self.refusal == Refusal::SettleCommit {
                 return Err(CommitError::Unavailable);
             }
-            return self.inner.commit(transaction);
         }
         if puts(&transaction, RecordKind::Note) {
             if self.takes(Refusal::NoteCommit) {
@@ -194,6 +200,7 @@ impl RecordStore for Staged {
             }
             if self.takes(Refusal::NoteTaken) {
                 let rows = transaction.puts().iter().map(|put| put.record().clone());
+                let rows = rows.filter(|row| row.kind() == RecordKind::Note);
                 let first = rows.fold(Transaction::new(), |first, row| {
                     first.put(row, Expect::Absent)
                 });
@@ -337,6 +344,7 @@ fn seat(memory: InMemoryPorts, scope: ScopeId, refusal: Refusal, base: u128) -> 
         refusal,
         stage: Mutex::new(Stage::Idle),
         fired: AtomicBool::new(false),
+        settled: AtomicBool::new(false),
     });
     let other = WorkerId::mint(at(), base + 5).expect("a time inside the id range");
     let other = Kernel::new(memory.ports(), other);
@@ -452,6 +460,7 @@ fn states(text: &str, (quote, cost): (Cost, Cost)) -> bool {
     figures.contains(&quote.billionths()) && figures.contains(&cost.billionths())
 }
 
+#[cfg(not(note_in_settle))]
 const FAILED: [Refusal; 5] = [
     Refusal::ScopeRead,
     Refusal::NoteRead,
@@ -459,6 +468,18 @@ const FAILED: [Refusal; 5] = [
     Refusal::Clock,
     Refusal::NoteCommit,
 ];
+#[cfg(not(note_in_settle))]
+const MOVED: [Refusal; 1] = [Refusal::ScopeMoves];
+
+#[cfg(note_in_settle)]
+const FAILED: [Refusal; 4] = [
+    Refusal::ScopeRead,
+    Refusal::NoteRead,
+    Refusal::BlobWrite,
+    Refusal::Clock,
+];
+#[cfg(note_in_settle)]
+const MOVED: [Refusal; 0] = [];
 
 #[test]
 fn a_refused_step_of_the_note_leaves_the_turn_and_its_charge_whole() {
@@ -474,6 +495,7 @@ fn a_refused_step_of_the_note_leaves_the_turn_and_its_charge_whole() {
     }
 }
 
+#[cfg(not(note_in_settle))]
 #[test]
 fn a_scope_row_that_moves_under_the_note_leaves_the_note_to_the_next_answer() {
     let world = world(Refusal::ScopeMoves, at());
@@ -498,10 +520,10 @@ fn a_scope_created_past_the_id_range_takes_no_note() {
 }
 
 #[test]
-fn an_answer_above_its_quote_is_noted_where_its_settle_was_refused() {
+fn an_answer_above_its_quote_takes_no_note_where_its_settle_was_refused() {
     let world = world(Refusal::SettleCommit, at());
     let outcome = world.turn(0);
-    let (quote, cost) = world.last();
+    let (quote, _) = world.last();
     assert!(
         matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == quote),
         "{outcome:?}"
@@ -510,17 +532,27 @@ fn an_answer_above_its_quote_is_noted_where_its_settle_was_refused() {
     let holds: Vec<Cost> = spend.holds.iter().map(|hold| hold.amount).collect();
     println!("{outcome:?}\tsettled {:?}\tholds {holds:?}", spend.settled);
     assert_eq!((spend.settled.billionths(), holds), (0, vec![quote]));
+    assert_eq!(world.notes().len(), 0);
+    let outcome = world.turn(1);
+    let second = world.last();
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == second.1),
+        "{outcome:?}"
+    );
+    let spend = world.spend();
+    let holds: Vec<Cost> = spend.holds.iter().map(|hold| hold.amount).collect();
+    assert_eq!((spend.settled, holds), (second.1, vec![quote]));
     let texts = world.texts();
     println!("{texts:?}");
     assert_eq!(texts.len(), 1);
-    assert!(states(&texts[0], (quote, cost)), "{texts:?}");
+    assert!(states(&texts[0], second), "{texts:?}");
 }
 
 #[test]
-fn an_answer_above_its_quote_is_noted_where_another_writer_took_its_hold() {
+fn an_answer_above_its_quote_takes_no_note_where_another_writer_took_its_hold() {
     let world = world(Refusal::HoldTaken, at());
     let outcome = world.turn(0);
-    let (quote, cost) = world.last();
+    let (quote, _) = world.last();
     assert!(
         matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == quote),
         "{outcome:?}"
@@ -528,10 +560,7 @@ fn an_answer_above_its_quote_is_noted_where_another_writer_took_its_hold() {
     let spend = world.spend();
     println!("{outcome:?}\tsettled {:?}", spend.settled);
     assert_eq!((spend.settled.billionths(), spend.holds.len()), (0, 0));
-    let texts = world.texts();
-    println!("{texts:?}");
-    assert_eq!(texts.len(), 1);
-    assert!(states(&texts[0], (quote, cost)), "{texts:?}");
+    assert_eq!(world.notes().len(), 0);
 }
 
 #[test]
@@ -654,7 +683,7 @@ fn a_note_that_another_writer_put_first_stands_as_the_one_note() {
 #[test]
 fn a_fault_above_its_quote_meets_each_refusal_as_an_answer_does() {
     for class in [ModelFault::Server, ModelFault::Throttled] {
-        for refusal in FAILED.into_iter().chain([Refusal::ScopeMoves]) {
+        for refusal in FAILED.into_iter().chain(MOVED) {
             let world = faulting(refusal, class);
             world.settles_whole(0);
             assert_eq!(world.notes().len(), 0, "{class:?} {refusal:?}");
@@ -668,7 +697,7 @@ fn a_fault_above_its_quote_meets_each_refusal_as_an_answer_does() {
         }
         let world = faulting(Refusal::SettleCommit, class);
         let outcome = world.turn(0);
-        let (quote, cost) = world.last();
+        let (quote, _) = world.last();
         assert!(
             matches!(outcome, Ok(ModelOutcome::Faulted { charge, .. }) if charge == quote),
             "{class:?}: {outcome:?}"
@@ -676,9 +705,7 @@ fn a_fault_above_its_quote_meets_each_refusal_as_an_answer_does() {
         let spend = world.spend();
         let holds: Vec<Cost> = spend.holds.iter().map(|hold| hold.amount).collect();
         assert_eq!((spend.settled.billionths(), holds), (0, vec![quote]));
-        let texts = world.texts();
-        assert_eq!(texts.len(), 1, "{class:?}");
-        assert!(states(&texts[0], (quote, cost)), "{class:?}: {texts:?}");
+        assert_eq!(world.notes().len(), 0, "{class:?}");
         let world = faulting(Refusal::EntryCommit, class);
         let outcome = world.turn(0);
         let (quote, cost) = world.last();
@@ -725,4 +752,43 @@ fn two_threads_above_their_quotes_in_one_scope_leave_one_note() {
             assert_eq!((settled, spend.holds.len()), (billed, 0), "round {round}");
         }
     }
+}
+
+#[cfg(note_in_settle)]
+#[test]
+fn a_scope_row_that_moves_under_the_settle_is_read_again_and_the_note_stands() {
+    let world = world(Refusal::ScopeMoves, at());
+    let first = world.settles_whole(0);
+    let texts = world.texts();
+    println!("{texts:?}");
+    assert_eq!(texts.len(), 1);
+    assert!(states(&texts[0], first), "{texts:?}");
+    world.settles_whole(1);
+    assert_eq!(world.notes().len(), 1);
+}
+
+#[cfg(note_in_settle)]
+#[test]
+fn a_commit_refused_with_the_note_in_it_leaves_the_hold_and_no_note() {
+    let world = world(Refusal::NoteCommit, at());
+    let outcome = world.turn(0);
+    let (quote, _) = world.last();
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == quote),
+        "{outcome:?}"
+    );
+    let spend = world.spend();
+    let holds: Vec<Cost> = spend.holds.iter().map(|hold| hold.amount).collect();
+    println!("{outcome:?}\tsettled {:?}\tholds {holds:?}", spend.settled);
+    assert_eq!((spend.settled.billionths(), holds), (0, vec![quote]));
+    assert_eq!(world.notes().len(), 0);
+    let outcome = world.turn(1);
+    let second = world.last();
+    assert!(
+        matches!(outcome, Ok(ModelOutcome::Answered { charge, .. }) if charge == second.1),
+        "{outcome:?}"
+    );
+    let texts = world.texts();
+    assert_eq!(texts.len(), 1);
+    assert!(states(&texts[0], second), "{texts:?}");
 }
