@@ -7984,6 +7984,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_held_word_reads_the_fronts_three_names_and_forwards_for_its_own_root_alone() {
+        if reran_alone(
+            "a_held_word_reads_the_fronts_three_names_and_forwards_for_its_own_root_alone",
+        ) {
+            return;
+        }
+
         let (case, other) = (
             Case::new("serve-front-names"),
             Case::new("serve-front-other"),
@@ -8029,6 +8035,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn the_held_arm_is_one_call_and_hands_the_three_names_in_their_order() {
+        if reran_alone("the_held_arm_is_one_call_and_hands_the_three_names_in_their_order") {
+            return;
+        }
+
         let main = include_str!("../src/main.rs");
         assert!(
             guarded(main),
