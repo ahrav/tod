@@ -128,21 +128,30 @@ fn child() {
     let wake: Wake = Arc::new(move || {
         let _ = waker.send(());
     });
+    let slept = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sleeps = Arc::clone(&slept);
     let wait: Wait = Box::new(move |period| {
         waited += 1;
         note(&mut waits, &format!("wait {waited}"));
+        let from = Instant::now();
         let _ = woken.recv_timeout(period);
         while woken.try_recv().is_ok() {}
+        let micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        sleeps.fetch_add(micros, Ordering::SeqCst);
         Woke::Again
     });
-    let hooked = Mutex::new((open(), 0_u64, 0_u64, [0_u64; 7]));
+    let hooked = Mutex::new((open(), 0_u64, 0_u64, [0_u64; 7], [0_u64; 7], Instant::now()));
     let dies = side.join(DIES);
     let stops = support::stops(move |stop| {
         let Stop::Stepped(stepped) = stop else {
             return;
         };
         let mut hooked = hooked.lock().expect("the notes of the hook");
-        let (notes, claimed, ended, kinds) = &mut *hooked;
+        let (notes, claimed, ended, kinds, micros, last) = &mut *hooked;
+        let turn = u64::try_from(last.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let turn = turn.saturating_sub(slept.swap(0, Ordering::SeqCst));
+        *last = Instant::now();
+        micros[kind_of(stepped)] += turn;
         let Stepped::Passed(pass) = stepped else {
             kinds[6] += 1;
             return;
@@ -160,11 +169,13 @@ fn child() {
                 kinds[5] += 1;
                 *ended += 1;
                 let [idle, claims, started, quiet, relayed, ends, other] = *kinds;
+                let spent: Vec<String> = micros.iter().map(u64::to_string).collect();
                 note(
                     notes,
                     &format!(
                         "ended {ended} {cause:?} passes {idle} {claims} {started} {quiet} \
-                         {relayed} {ends} {other}"
+                         {relayed} {ends} {other} micros {}",
+                        spent.join(" ")
                     ),
                 );
             }
@@ -3369,14 +3380,84 @@ fn kind_of(stepped: &Stepped) -> usize {
     }
 }
 
+struct TimedIntake {
+    inner: Arc<dyn tod_core::ports::intake::Intake>,
+    spent: Arc<[std::sync::atomic::AtomicU64; 4]>,
+}
+
+impl TimedIntake {
+    fn timed<T>(&self, nth: usize, call: impl FnOnce() -> T) -> T {
+        let from = Instant::now();
+        let answer = call();
+        let nanos = u64::try_from(from.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.spent[nth].fetch_add(1, Ordering::Relaxed);
+        self.spent[nth + 1].fetch_add(nanos, Ordering::Relaxed);
+        answer
+    }
+}
+
+impl tod_core::ports::intake::Intake for TimedIntake {
+    fn read(
+        &self,
+        source: &tod_core::records::SourceId,
+        after: tod_core::records::Position,
+        max: usize,
+    ) -> Result<tod_core::ports::intake::Batch, tod_core::port_error::PortError> {
+        self.timed(0, || self.inner.read(source, after, max))
+    }
+
+    fn ack(
+        &self,
+        source: &tod_core::records::SourceId,
+        through: tod_core::records::Position,
+    ) -> Result<(), tod_core::port_error::PortError> {
+        self.timed(2, || self.inner.ack(source, through))
+    }
+}
+
+const APPENDERS: u64 = 16;
+
+fn appended(producer: &tod_intake_spool::IntakeSpool, a_second: u64, halt: &AtomicBool) -> u64 {
+    let (began, source) = (now_ms(), support::source());
+    let arrival = support::arrival("pace-repeat");
+    let append = |sender: u64| {
+        let mut made = 0_u64;
+        for nth in (sender..).step_by(APPENDERS as usize) {
+            let due = began + nth * 1_000 / a_second.max(1);
+            std::thread::sleep(Duration::from_millis(due.saturating_sub(now_ms())));
+            if halt.load(Ordering::SeqCst) {
+                break;
+            }
+            made += u64::from(producer.append(&source, &arrival).is_ok());
+        }
+        made
+    };
+    std::thread::scope(|scope| {
+        let senders: Vec<_> = (0..APPENDERS)
+            .map(|sender| scope.spawn(move || append(sender)))
+            .collect();
+        let made = senders
+            .into_iter()
+            .map(|sender| sender.join().expect("an appender ends"));
+        made.sum()
+    })
+}
+
 /// `replay` measures record-store calls for the step loop and `status` with a shared `Tally`.
-fn replay(root: &Path, tasks: u64, label: &str) {
+fn replay(root: &Path, tasks: u64, label: &str, appends: u64) {
     let opened = tod::load::set_up(root, &tod::load::host_clock());
     let opened = opened.unwrap_or_else(|word| panic!("{label}: the stores open: {word:?}"));
+    let spool = data(root).join(tod::serve::layout::SPOOL);
+    let producer = tod_intake_spool::IntakeSpool::open(&spool).expect("a producer's handle");
     let fixed = wire::Fixed::default();
     let entropy = OsEntropy::system().expect("the random device opens");
     let clock = Arc::new(OsClock::system());
     let mut ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+    let spent: Arc<[std::sync::atomic::AtomicU64; 4]> = Arc::default();
+    ports.intake = Arc::new(TimedIntake {
+        inner: ports.intake.clone(),
+        spent: Arc::clone(&spent),
+    });
     let tally = Arc::new(counted::Tally::default());
     let store: Arc<dyn RecordStore> = Arc::new(counted::Counting {
         inner: ports.record_store.clone(),
@@ -3390,25 +3471,47 @@ fn replay(root: &Path, tasks: u64, label: &str) {
     let before = tally.read();
     let (from, mut ended, mut kinds) = (Instant::now(), 0_u64, [0_u64; 7]);
     let (mut in_step, mut in_figures) = (Duration::ZERO, Duration::ZERO);
-    while ended < tasks && kinds[0] < 64 {
-        let _ = setup::intake_root(&*store);
-        let began = Instant::now();
-        let stepped = stepper.step();
-        in_step += began.elapsed();
-        let _ = store.now();
-        let began = Instant::now();
-        let _ = figures(&stepper);
-        in_figures += began.elapsed();
-        let kind = kind_of(&stepped);
-        kinds[kind] += 1;
-        ended += u64::from(kind == 5);
-        if stepped.idle() {
+    let (mut in_faults, halt) = (Duration::ZERO, AtomicBool::new(appends == 0));
+    let made = std::thread::scope(|scope| {
+        let feed = scope.spawn(|| appended(&producer, appends, &halt));
+        while ended < tasks && kinds[0] < 64 {
             let _ = setup::intake_root(&*store);
+            let began = Instant::now();
+            let stepped = stepper.step();
+            in_step += began.elapsed();
+            let _ = store.now();
+            let began = Instant::now();
+            let _ = figures(&stepper);
+            in_figures += began.elapsed();
+            let began = Instant::now();
+            let _ = opened.spool.is_dead() || producer.is_dead();
+            in_faults += began.elapsed();
+            let kind = kind_of(&stepped);
+            kinds[kind] += 1;
+            ended += u64::from(kind == 5);
+            if stepped.idle() {
+                let _ = setup::intake_root(&*store);
+            }
         }
-    }
+        halt.store(true, Ordering::SeqCst);
+        feed.join().expect("the appenders end")
+    });
     let took = from.elapsed();
     let [idle, claimed, started, quiet, relayed, ends, other] = kinds;
     let each = |time: Duration| time.as_secs_f64() * 1e3 / ended.max(1) as f64;
+    let spool_ms =
+        |nth: usize| spent[nth].load(Ordering::Relaxed) as f64 / 1e6 / ended.max(1) as f64;
+    let spool_calls = |nth: usize| spent[nth].load(Ordering::Relaxed) as f64 / ended.max(1) as f64;
+    println!(
+        "{label}: replay beside {appends} appends a second asked ({made} made, {:.0} a second): \
+         ms a task: in_faults={:.2} spool_read={:.2} ({:.2} calls) spool_ack={:.2} ({:.2} calls)",
+        made as f64 / took.as_secs_f64(),
+        each(in_faults),
+        spool_ms(1),
+        spool_calls(0),
+        spool_ms(3),
+        spool_calls(2)
+    );
     println!(
         "{label}: replay pending_at_start={first:?} pending_at_end={:?} tasks={ended} \
          a_second={:.1} ms_a_task={:.2} in_step_ms={:.2} in_figures_ms={:.2} passes: idle={idle} \
@@ -3594,7 +3697,9 @@ fn paced(side: &Side, a_second: u64, each: u64, seconds: u64, halt: &AtomicBool)
     fed
 }
 
-fn ends(side: &Side) -> Vec<(u64, [u64; 7])> {
+type Ended = (u64, [u64; 7], [u64; 7]);
+
+fn ends(side: &Side) -> Vec<Ended> {
     let mut found = Vec::new();
     for line in side.text("notes").lines() {
         let mut words = line.split(' ');
@@ -3602,13 +3707,45 @@ fn ends(side: &Side) -> Vec<(u64, [u64; 7])> {
         if words.next() != Some("ended") {
             continue;
         }
-        let counts = words.skip_while(|word| *word != "passes").skip(1);
-        let counts: Vec<u64> = counts.filter_map(|word| word.parse().ok()).collect();
-        if let (Some(at), Ok(kinds)) = (at, <[u64; 7]>::try_from(counts)) {
-            found.push((at, kinds));
+        let behind = |name: &'static str| {
+            let words = line.split(' ').skip_while(move |word| *word != name);
+            let counts: Vec<u64> = words
+                .skip(1)
+                .take(7)
+                .map_while(|word| word.parse().ok())
+                .collect();
+            <[u64; 7]>::try_from(counts).ok()
+        };
+        if let (Some(at), Some(kinds), Some(micros)) = (at, behind("passes"), behind("micros")) {
+            found.push((at, kinds, micros));
         }
     }
     found
+}
+
+fn turns_told(label: &str, low: &Ended, high: &Ended, tasks: f64) {
+    let each = |nth: usize| high.1[nth].saturating_sub(low.1[nth]) as f64 / tasks;
+    let spent = |nth: usize| high.2[nth].saturating_sub(low.2[nth]) as f64 / 1e3 / tasks;
+    println!(
+        "{label}: turns of the loop a task, by the pass each made: idle={:.2} claimed={:.2} \
+         started={:.2} quiet={:.2} relayed={:.2} ended={:.2} other={:.2}; milliseconds a task in \
+         those turns, waits left out: idle={:.2} claimed={:.2} started={:.2} quiet={:.2} \
+         relayed={:.2} ended={:.2} other={:.2}",
+        each(0),
+        each(1),
+        each(2),
+        each(3),
+        each(4),
+        each(5),
+        each(6),
+        spent(0),
+        spent(1),
+        spent(2),
+        spent(3),
+        spent(4),
+        spent(5),
+        spent(6)
+    );
 }
 
 fn unread_now(side: &Side, limit: Duration) -> Option<u64> {
@@ -3688,10 +3825,14 @@ fn cell_told(label: &str, span: (u64, u64), reads: &Reads, side: &Side) -> bool 
     let mut status_ms: Vec<u64> = reads.words.iter().map(|word| word.took).collect();
     let mut health_ms: Vec<u64> = reads.ticks.iter().map(|tick| tick.took).collect();
     let ended = ends(side);
-    let inside = ended
+    let inside: Vec<&Ended> = ended
         .iter()
-        .filter(|(at, _)| (began..=fed_end).contains(at));
-    let inside = inside.count();
+        .filter(|(at, _, _)| (began..=fed_end).contains(at))
+        .collect();
+    if let (Some(low), Some(high)) = (inside.first(), inside.last()) {
+        turns_told(label, low, high, (inside.len() as f64 - 1.0).max(1.0));
+    }
+    let inside = inside.len();
     let rising = |mid: Option<u64>, last: Option<u64>, slack: u64| {
         last.unwrap_or(0) > mid.unwrap_or(0) + slack
     };
@@ -3868,7 +4009,7 @@ fn settled_at(side: &Side, depth: u64, label: &str) -> u64 {
 struct Window {
     tasks: u64,
     ms: u64,
-    passes: [u64; 7],
+    turns: Option<(Ended, Ended)>,
     pending: (Option<u64>, Option<u64>),
 }
 
@@ -3877,11 +4018,11 @@ fn window(side: &Side, tasks: u64) -> Window {
     let (first, before, from) = (ends(side).len(), pending(), Instant::now());
     let tasks = tasks.min(before.unwrap_or(0) / 2);
     if tasks == 0 {
-        let (ms, passes, pending) = (0, [0; 7], (before, before));
+        let (ms, turns, pending) = (0, None, (before, before));
         return Window {
             tasks,
             ms,
-            passes,
+            turns,
             pending,
         };
     }
@@ -3898,31 +4039,25 @@ fn window(side: &Side, tasks: u64) -> Window {
     Window {
         tasks,
         ms: high.0 - low.0,
-        passes: std::array::from_fn(|nth| high.1[nth] - low.1[nth]),
+        turns: Some((low, high)),
         pending: (before, pending()),
     }
 }
 
 fn window_told(label: &str, seen: &Window) {
-    let each = |nth: usize| seen.passes[nth] as f64 / seen.tasks.max(1) as f64;
     println!(
         "{label}: the service ended {} tasks in {} ms: a_second={:.1} ms_a_task={:.2} \
-         pending {:?} to {:?}; passes a task: idle={:.2} claimed={:.2} started={:.2} \
-         quiet={:.2} relayed={:.2} ended={:.2} other={:.2}",
+         pending {:?} to {:?}",
         seen.tasks,
         seen.ms,
         seen.tasks as f64 * 1e3 / seen.ms.max(1) as f64,
         seen.ms as f64 / seen.tasks.max(1) as f64,
         seen.pending.0,
         seen.pending.1,
-        each(0),
-        each(1),
-        each(2),
-        each(3),
-        each(4),
-        each(5),
-        each(6)
     );
+    if let Some((low, high)) = &seen.turns {
+        turns_told(label, low, high, seen.tasks.max(1) as f64);
+    }
 }
 
 fn status_cost(side: &Side, count: u64, label: &str) {
@@ -4034,7 +4169,10 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
             ended_by_term(process);
             let copy = Case::new("depth-copy");
             copied(root, copy.root());
-            replay(copy.root(), replayed, &label);
+            let rates = std::env::var("TOD_PACE_APPENDS").unwrap_or_else(|_| "0,200".to_owned());
+            for appends in rates.split(',').filter_map(|rate| rate.trim().parse().ok()) {
+                replay(copy.root(), replayed, &label, appends);
+            }
             engine_steps(copy.root(), &label);
             copy.finish();
             process = plain(root, &side);
