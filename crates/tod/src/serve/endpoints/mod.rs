@@ -40,7 +40,11 @@ pub fn handler(endpoints: Endpoints) -> Handler {
             unavailable()
         }
         Action::Intake => intake::answer(&endpoints, admission, body),
-        Action::Operator => operator::answer(&endpoints, admission, body),
+        Action::Operator => {
+            let answer = operator::answer(&endpoints, admission, body);
+            (endpoints.wake)();
+            answer
+        }
         Action::Health => health::answer(&endpoints.shown),
         Action::Reports => reports::answer(&endpoints.sink),
     })

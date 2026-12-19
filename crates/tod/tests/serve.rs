@@ -798,8 +798,12 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] =
-        [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
+    const READS: [(&str, &str); 4] = [
+        ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
+    ];
 
     fn two_arms(text: &str) -> bool {
         crate::parent_arms::two_arms(&outside_tests(text))
@@ -854,7 +858,10 @@ mod sv_02_args_refused_line {
         );
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
-        assert_eq!(counts, [1], "each read of the list stands once in its file");
+        assert_eq!(
+            counts, [1; 4],
+            "each read of the list stands once in its file"
+        );
         let read = READS[0].1;
         let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
         let main = found.iter().find(|(path, _)| *path == at("src/main.rs"));
@@ -930,7 +937,7 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2], "a second read in its file counts");
+        assert_eq!(counts, [2, 0, 0, 0], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -7518,7 +7525,10 @@ mod cq_17_a_root_has_one_owning_process {
     fn refused(ran: &Ran, word: &str) {
         assert_eq!(ran.status.code(), Some(3), "{word}: {ran:?}");
         let err = String::from_utf8_lossy(&ran.stderr);
-        assert_eq!(err, format!("tod {word}: the service holds the root\n"));
+        assert_eq!(
+            err,
+            format!("tod {word}: another process holds the root, and no front is named for it\n")
+        );
         assert!(ran.stdout.is_empty(), "{word}: {ran:?}");
     }
 
@@ -8352,6 +8362,95 @@ mod cq_17_a_root_has_one_owning_process {
                     .any(|(path, mask, _)| parts.contains(path) && mask & closes != 0),
             "the sink and the stores close, then the lease, then the service's lock: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_held_word_reads_the_fronts_three_names_and_forwards_for_its_own_root_alone() {
+        if reran_alone(
+            "a_held_word_reads_the_fronts_three_names_and_forwards_for_its_own_root_alone",
+        ) {
+            return;
+        }
+
+        let (case, other) = (
+            Case::new("serve-front-names"),
+            Case::new("serve-front-other"),
+        );
+        let data = case.layout().data().to_path_buf();
+        let mut holder = holder(&case, "hold");
+        holder.line(OUT, "@waiting");
+        let mut queue = queue(&case, &[]);
+        let names = |root: &Path, address: &str| {
+            let root = root.as_os_str().to_owned();
+            [
+                ("TOD_FRONT_FOR", root),
+                ("TOD_FRONT", address.into()),
+                ("TOD_FRONT_REGION", "test-1".into()),
+            ]
+        };
+        let rows = [
+            names(other.root(), "https://front.invalid/stage"),
+            names(&data, "http://front.invalid/stage"),
+        ];
+        for names in &rows {
+            for word in ["status", "pause", "resume", "cancel"] {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                command.arg(word).arg(&data).stdin(Stdio::null());
+                if word == "cancel" {
+                    command.arg(TASK);
+                }
+                command.envs(names.iter().map(|(name, value)| (name, value)));
+                let ran = support::ran(command, word);
+                let events = queue.drain();
+                refused(&ran, word);
+                assert_eq!(
+                    events,
+                    watch::looked(&data),
+                    "{word}: the lease's look alone"
+                );
+            }
+        }
+        released(holder);
+        other.finish();
+        case.finish();
+    }
+
+    #[test]
+    fn the_held_arm_is_one_call_and_hands_the_three_names_in_their_order() {
+        if reran_alone("the_held_arm_is_one_call_and_hands_the_three_names_in_their_order") {
+            return;
+        }
+
+        let main = include_str!("../src/main.rs");
+        assert!(
+            guarded(main),
+            "the held arm and held stand as the guard reads them"
+        );
+        let (first, second) = (
+            "std::env::var_os(\"TOD_FRONT_FOR\"),",
+            "std::env::var_os(\"TOD_FRONT\"),",
+        );
+        let refused = [
+            main.replace(
+                "Err(Exit::Held) => held(&command, &mut out, &mut err),",
+                "Err(Exit::Held) => { let _ = held(&command, &mut out, &mut err); leased(command.root()).err().unwrap_or(Exit::Held) }",
+            ),
+            main.replace(&format!("{first}\n        {second}"), &format!("{second}\n        {first}")),
+            main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
+        ];
+        for planted in &refused {
+            assert_ne!(planted, main, "the plant changes the source");
+            assert!(!guarded(planted), "{planted}");
+        }
+    }
+
+    fn guarded(main: &str) -> bool {
+        let kept: String = main.split_whitespace().collect();
+        let arm = "Err(Exit::Held)=>held(&command,&mutout,&muterr),Err(_)=>{";
+        let body = "fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),];forward::held(command,values,Client::system(),out,err)}";
+        kept.matches(arm).count() == 1
+            && kept.matches(body).count() == 1
+            && kept.matches("held(").count() == 3
     }
 }
 
