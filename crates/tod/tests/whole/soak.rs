@@ -51,6 +51,7 @@ const DOWN_MS: &str = "TOD_WHOLE_SOAK_DOWN_MS";
 const APPENDS: &str = "TOD_WHOLE_SOAK_APPENDS";
 const REOPEN: &str = "TOD_WHOLE_SOAK_REOPEN";
 const REOPEN_DROP: &str = "TOD_WHOLE_SOAK_REOPEN_DROP";
+const REOPEN_CLOSE: &str = "TOD_WHOLE_SOAK_REOPEN_CLOSE";
 const OPEN_LIMIT_S: &str = "TOD_WHOLE_SOAK_OPEN_LIMIT_S";
 const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
 const AGAIN: &str = "soak.again";
@@ -461,6 +462,7 @@ pub fn feed(root: &Path) {
     // With `TOD_WHOLE_SOAK_REOPEN_DROP` set, the feeder closes its spool handle before reopening the spool.
     // Otherwise the previous handle stays open until the next open returns.
     let drop_first = std::env::var_os(REOPEN_DROP).is_some();
+    let close_after = std::env::var_os(REOPEN_CLOSE).is_some();
     let mut opens = Opens::default();
     let mut spool = Some(spool_of(root, limit, &mut opens));
     let count = counter(&root.join(APPENDED));
@@ -522,7 +524,7 @@ pub fn feed(root: &Path) {
             appended + 1
         };
         let goal = usize::try_from(number).expect("a goal's number");
-        if reopen.is_some_and(|every| calls % every == 0) {
+        if reopen.is_some_and(|every| calls % every == 0) || spool.is_none() {
             let (before, began, named) = (opens.refused, Instant::now(), spool_file(root));
             if drop_first {
                 spool = None;
@@ -563,6 +565,9 @@ pub fn feed(root: &Path) {
                 held = spool_file(root);
                 line(format!("o t_ms={} ino={held} why=refused", unix_ms()));
             }
+        }
+        if close_after {
+            spool = None;
         }
     }
     writeln!(
