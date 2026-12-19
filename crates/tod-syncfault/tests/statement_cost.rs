@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rusqlite::config::DbConfig;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags, StatementStatus};
 use tod_core::ports::clock::InMemoryClock;
@@ -28,6 +29,10 @@ struct Tally {
     time: Duration,
     /// The greatest `StatementStatus::Run` count reported by a finished statement with this text.
     reused: i32,
+    /// The greatest `StatementStatus::RePrepare` count reported by a finished statement with this text.
+    recompiled: i32,
+    /// The greatest `StatementStatus::MemUsed` figure reported by a finished statement with this text.
+    bytes: i32,
 }
 
 type Seen = Arc<Mutex<BTreeMap<String, Tally>>>;
@@ -64,6 +69,9 @@ fn traced(file: &Path, seen: &Seen) -> Connection {
             entry.reused = entry
                 .reused
                 .max(statement.get_status(StatementStatus::Run));
+            let recompiled = statement.get_status(StatementStatus::RePrepare);
+            entry.recompiled = entry.recompiled.max(recompiled);
+            entry.bytes = entry.bytes.max(statement.get_status(StatementStatus::MemUsed));
         }
     };
     connection
@@ -82,6 +90,19 @@ fn compile_micros(connection: &Connection, sql: &str, rounds: u32) -> f64 {
         ));
     }
     micros(begun.elapsed()) / f64::from(rounds)
+}
+
+/// `plan` joins the `EXPLAIN QUERY PLAN` detail rows for a fresh compile of `sql` with every parameter unbound.
+fn plan(connection: &Connection, sql: &str) -> String {
+    let Ok(mut statement) = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}")) else {
+        return "-".to_owned();
+    };
+    let mut rows = statement.raw_query();
+    let mut details = Vec::new();
+    while let Ok(Some(row)) = rows.next() {
+        details.push(row.get::<_, String>(3).unwrap_or_default());
+    }
+    details.join(" | ")
 }
 
 #[test]
@@ -126,20 +147,29 @@ fn the_bursts_statements_counted_under_the_directory_named_by_the_environment() 
     drop(ports);
     let tally = seen.lock().expect("the tally").clone();
     let plain = Connection::open(&file).expect("open the store's file again");
+    let stable = Connection::open(&file).expect("open the store's file a third time");
+    stable
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)
+        .expect("turn the planner's stability guarantee on");
     let stored = reading.stored as f64;
     let (mut runs, mut compiled, mut ran) = (0, 0.0, Duration::ZERO);
     for (sql, seen) in &tally {
         let compile = compile_micros(&plain, sql, 2_000);
+        let (found, fixed) = (plan(&plain, sql), plan(&stable, sql));
         runs += seen.runs;
         compiled += compile * seen.runs as f64;
         ran += seen.time;
         println!(
             "STATEMENT\t{tag}\truns={}\truns_a_stored_event={:.3}\trun_us={:.2}\tcompile_us={compile:.2}\t\
-             most_runs_of_one_compile={}\t{sql}",
+             most_runs_of_one_compile={}\tmost_recompiles_of_one_statement={}\tstatement_bytes={}\t\
+             plan_same_under_qpsg={}\tplan={found}\t{sql}",
             seen.runs,
             seen.runs as f64 / stored,
             micros(seen.time) / seen.runs as f64,
             seen.reused,
+            seen.recompiled,
+            seen.bytes,
+            found == fixed,
         );
     }
     println!(
