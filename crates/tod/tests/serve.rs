@@ -189,6 +189,43 @@ fn child() {
             (dir.clone(), stops)
         }
         #[cfg(target_os = "linux")]
+        "fault behind a full settle" => {
+            let held = Mutex::new((0_u8, None, Vec::new()));
+            let stops = support::stops(move |stop| {
+                let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+                match stop {
+                    Stop::Cleared => {
+                        held.0 += 1;
+                        if held.0 == 2 {
+                            let file = layout
+                                .data()
+                                .join("records")
+                                .join(tod_store_sqlite::FILE_NAME);
+                            let connection =
+                                rusqlite::Connection::open(file).expect("a connection of the case");
+                            connection
+                                .execute("DELETE FROM meta", [])
+                                .expect("the meta row is deleted");
+                            held.1 = Some(connection);
+                            held.2 = filled();
+                        }
+                        if held.0 >= 2 {
+                            println!("\n@cleared full={}", full());
+                        }
+                    }
+                    Stop::Written(_) if held.0 >= 2 => {
+                        let taken = held.2.len();
+                        while let Ok(file) = std::fs::File::open("/dev/null") {
+                            held.2.push(file);
+                        }
+                        println!("\n@written free={}", held.2.len() - taken);
+                    }
+                    _ => {}
+                }
+            });
+            (dir.clone(), stops)
+        }
+        #[cfg(target_os = "linux")]
         "full at bind" => {
             let full_table = Arc::new(Mutex::new(None));
             let freed = Arc::clone(&full_table);
@@ -2387,6 +2424,70 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     #[test]
+    fn the_document_of_the_loops_end_holds_the_count_of_its_last_pass() {
+        let case = Case::new("serve-end-passes");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            reader: _,
+            listener: _,
+            producer,
+        } = support::wired(&case, &clock);
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let shown = board.shown.clone();
+        let read = move || {
+            let document: serde_json::Value =
+                serde_json::from_slice(&shown.bytes()).expect("the shown document");
+            (document["status"].clone(), document["passes"].clone())
+        };
+        assert_eq!(read(), ("healthy".into(), 0.into()), "the first document");
+        board.post(&stepper, &health);
+        assert_eq!(
+            read(),
+            ("healthy".into(), 0.into()),
+            "the settled start's document"
+        );
+        let (dying, mut waits) = ((layout.clone(), opened.spool.clone()), 0);
+        let wait = Box::new(move |_| {
+            waits += 1;
+            if waits == 3 {
+                killed(&dying.0, &dying.1);
+            }
+            Woke::Again
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (noted, at_step) = (Arc::clone(&seen), read.clone());
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+                noted.push(at_step().1);
+            }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        assert_eq!(status, 1, "the loop ends on the dead spool");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
+        assert_eq!(
+            read(),
+            ("unhealthy".into(), 3.into()),
+            "the document of the loop's end"
+        );
+        drop((health, faults, producer, stops, opened, board));
+        case.finish();
+    }
+
+    #[test]
     fn a_fault_named_inside_the_wait_ends_the_loop_before_another_step() {
         let case = Case::new("serve-fault-at-wait");
         assert_eq!(looped(&case, Plant::RecordsAtWait), (1, 1, 1));
@@ -2691,6 +2792,33 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             marks(&out),
             ["cleared full=true"],
             "the table stands full ahead of the create: {out}"
+        );
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("stores"))
+        );
+        case.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stores_fault_behind_a_settle_under_a_full_descriptor_table_ends_unhealthy_with_stores() {
+        let case = Case::new("serve-fault-full-twice");
+        let role = "fault behind a full settle";
+        let command = support::rerun("child", role, case.root(), &LINE);
+        let output = support::ran(capped(&command), role);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            marks(&out),
+            [
+                "cleared full=true",
+                "written free=0",
+                "cleared full=true",
+                "written free=0"
+            ],
+            "the table stands full ahead of each create and again behind each close: {out}"
         );
         let (status, reason) = support::status(&case.layout());
         assert_eq!(

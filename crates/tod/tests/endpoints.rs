@@ -2490,7 +2490,13 @@ mod figures_of_a_pass {
         let mut stepper = stepper(&wired, &calls);
         let passes = |stepper: &Stepper| {
             let counts = tod::serve::run::GateCounts::default();
-            stepper.figures(&wired.opened.spool, counts).passes
+            let figures = stepper.figures(&wired.opened.spool, counts);
+            assert_eq!(
+                published(&wired, &figures)["passes"],
+                figures.passes,
+                "the document holds the figures' count as a number"
+            );
+            figures.passes
         };
         assert_eq!(passes(&stepper), 0, "a new stepper");
         support::pause(&wired.layout, &clock);
@@ -2499,6 +2505,14 @@ mod figures_of_a_pass {
         calls.fail_get(Key::Scope(ScopeId::STORE));
         assert!(matches!(stepper.step(), Stepped::Unread));
         assert_eq!(passes(&stepper), 2, "behind an unread step");
+        for _ in 0..300 {
+            let _ = stepper.step();
+        }
+        assert_eq!(
+            passes(&stepper),
+            302,
+            "behind 300 more steps, past the width of one byte"
+        );
         drop(stepper);
         drop(wired);
         case.finish();

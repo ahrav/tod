@@ -2784,7 +2784,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let document = file.document(&figures(at_ms));
             let value: serde_json::Value =
                 serde_json::from_slice(document.bytes()).expect("the document parses");
-            (value["host_ms"].clone(), value["store_ahead_ms"].clone())
+            let member = |name: &str| {
+                let held = value.get(name).cloned();
+                held.unwrap_or_else(|| panic!("the document holds no member {name}"))
+            };
+            (member("host_ms"), member("store_ahead_ms"))
         };
         assert_eq!(
             read(Some(START + 60_007)),
@@ -2851,6 +2855,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     ))]
     #[test]
     fn the_status_reads_the_health_file_beside_its_data_directory() {
+        use std::os::unix::fs::OpenOptionsExt;
         use tod::operator::{LastWord, Process};
         use tod::serve::health::beside;
         let case = Case::new("health-beside");
@@ -2918,11 +2923,24 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         symlink(&target, path(&case)).expect("a link at the file's name");
         assert_eq!(beside(&data), dashes, "a link to a regular file");
         fs::remove_file(path(&case)).expect("the link is removed");
+        symlink(case.dir().join("absent.json"), path(&case)).expect("a link to no entry");
+        assert_eq!(beside(&data), dashes, "a link to an absent target");
+        fs::remove_file(path(&case)).expect("the link is removed");
         fs::create_dir(path(&case)).expect("a directory at the file's name");
         assert_eq!(beside(&data), dashes, "a directory at the file's name");
         fs::remove_dir(path(&case)).expect("the directory is removed");
         super::sv_05_setup_acts_by_what_it_finds::make_pipe(&path(&case));
         assert_eq!(beside(&data), dashes, "a named pipe with no writer");
+        fs::set_permissions(path(&case), Permissions::from_mode(0o600))
+            .expect("the pipe takes a writer");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o4000)
+            .open(path(&case))
+            .expect("a reader that keeps the pipe's bytes");
+        fs::write(path(&case), line(own)).expect("a line into the pipe");
+        assert_eq!(beside(&data), dashes, "a named pipe that holds a line");
+        drop(reader);
         fs::remove_file(path(&case)).expect("the pipe is removed");
         let padded = |size: usize| {
             let line = line(own);
@@ -2943,6 +2961,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             ),
             ("no reason", line(own).replacen("\"reason\":null,", "", 1)),
             ("no v", line(own).replacen("\"v\":1,", "", 1)),
+            ("no final newline", line(own).trim_end().to_owned()),
             ("v 2", line(own).replacen("\"v\":1,", "\"v\":2,", 1)),
             (
                 "an array",
