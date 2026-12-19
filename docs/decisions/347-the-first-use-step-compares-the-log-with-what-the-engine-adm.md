@@ -328,6 +328,13 @@ the same stop with no drop.
     then drops it, a later read finds the page as the device last held it: zeros, which the engine's recovery
     rebuilds, or an older header, under which the step compares and the pass copies a shorter range. The base has the
     same exposure at every checkpoint; no case or run drops the index's pages.
+12. **A refusal behind a copy outside the step.** It needs a connection that copies the log's frames into the store
+    file outside the adapter's step, by the engine's unchecked read: another program's checkpoint, the engine's
+    automatic checkpoint, or another handle's pass or close. Where such a copy has already carried the frames that
+    now differ, and the step refuses, including at a copied count equal to an admitted count of 1 or more, the log
+    stays, and a later recovery reads older frames over newer pages of the store file; the base truncated that log
+    where its copied count equalled its admitted count. By the lead's ruling of 19 December the form stays, and the
+    state goes to the stores' list to be made and measured ahead of any change of the form.
 
 Also out: the blob store and the intake spool, whose tickets of the same rule stand beside this one; one crate for
 what the three adapters' log functions share; the rewrite ahead of the engine's first read; a rule of the deployment
