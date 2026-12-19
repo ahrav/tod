@@ -23,12 +23,16 @@ at any later moment but a test:
    own `log`, and no file under a crate's `src` or `benches`, under `sim/` or under `crates/xtask` calls
    `InMemoryRunner::log` or names `RunEvent` outside `runner.rs`.
 2. The worker holds `Arc<dyn Runner>` and reaches the four methods alone.
-3. A worker made anew starts with no run held and cannot name an earlier run: the worker mints the run's
-   `CorrelationId` at each wake, and no record stores it. What a restarted worker reads again is the task's
-   rows of the record store, under a new id.
+3. A worker made anew starts with no run held, and the service makes its runner anew at each start, so a
+   restarted service holds no earlier run. The worker mints a run's `CorrelationId` at each wake, and no record
+   stores it; what a restarted worker reads again is the task's rows of the record store. Two port families
+   built from one seed can mint an earlier run's id, and a wake's first `submit` answered `Duplicate` then ends
+   the wake (`82-a-first-submit-answered-duplicate-starts-no-run.md`); a worker reaches any run through the
+   four methods of reason 1 alone, so an id that names an earlier run reaches no log.
 
-The worker's `stop` behind each end was weighed as the moment. For a finished run it comes one statement later
-and carries no more knowledge, and a run that ends with no `stop` behind it would keep its log.
+The worker's `stop` behind each end was weighed as the moment. For a finished run the worker calls `stop` in
+the pass of the `answer` that ends the run, with no port call between the two, and `stop` carries the run's id
+and task alone; a run that ends with no `stop` behind it would keep its log.
 
 On a runner made by the constructor a run keeps its entry of `State::runs` and of `State::order` for the
 value's life, and no log. `runs()` lists the id at its place of acceptance, `submit` answers `Duplicate`,
@@ -46,10 +50,13 @@ settled start and two seconds behind the last end, read:
 | Tree | First reading | Second reading | Bytes a delivery |
 |---|---|---|---|
 | Base, the default branch at `da761b47` | 1,478,656 | 30,765,056 | 4,881 |
-| Head, the runner of `peer::runner` made by the constructor | 1,478,656 | 8,368,128 | 1,148 |
+| `1cc97dfe`, the runner of `peer::runner` made by the constructor | 1,478,656 | 8,368,128 | 1,148 |
+| `f30f0cc1`, the same production code with its tests | 1,478,656 | 8,384,512 | 1,150 |
 
-What stays a delivery beyond the run's record is not attributed by this measurement; the candidates are the
-page caches of the stores' connections and the allocator's own bookkeeping.
+The figure is the second reading less the first, divided by 6,000, so an allocation made once between the two
+readings counts in it beside each delivery's growth. What stays a delivery beyond the run's record is not
+attributed by this measurement; the candidates are the page caches of the stores' connections and the
+allocator's own bookkeeping.
 
 Two sentences of earlier entries narrow:
 

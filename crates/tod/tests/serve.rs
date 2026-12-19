@@ -1316,6 +1316,19 @@ mod sv_16_the_peer_asks_twice {
     }
 
     #[test]
+    fn the_wired_runner_empties_the_log_of_a_stopped_run() {
+        let runner = tod::serve::wire::Fixed::default().runner;
+        let task = TaskId::mint(Timestamp::from_millis(START), 9).expect("a task id");
+        let run = CorrelationId::mint(Timestamp::from_millis(START), 11).expect("a run id");
+        runner.submit(run, task).expect("the run is accepted");
+        runner.poll(run, task).expect("a poll");
+        assert_eq!(runner.log(run), [RunEvent::Asked(1)]);
+        runner.stop(run, task).expect("the stop");
+        assert_eq!(runner.poll(run, task), Ok(RunPoll::Ended(RunEnd::Stopped)));
+        assert_eq!(runner.log(run), Vec::<RunEvent>::new());
+    }
+
+    #[test]
     fn no_command_names_an_item_of_the_child_process_runner() {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut found = Vec::new();

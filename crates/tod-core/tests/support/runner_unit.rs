@@ -1460,6 +1460,7 @@ fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id(
     assert_eq!(answered, Err(refused("the run has ended")));
     assert_eq!(runner.stop(run, task()), Ok(()));
     assert_eq!(runner.log(run), Vec::new(), "the stop logs nothing");
+    assert_eq!(capacity(run), 0, "the stop leaves the list released");
     assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(RunEnd::Exited)));
     let other = runner.poll(run, tasks()[1]);
     assert_eq!(other, Err(refused("no run of this task under this id")));
