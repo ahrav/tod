@@ -252,7 +252,7 @@ fn open(
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = stores::run_user().map_err(|_| Reason::Stores)?;
+    let uid = layout.user();
     if let Some((_, _, reason)) = parts
         .iter()
         .find(|(path, dir, _)| !private(path, *dir, uid))

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::stores;
 
 pub const HEALTH: &str = "health.json";
+pub const TOD: &str = "var/tod";
 pub const HEALTH_NEW: &str = "health.json.new";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
@@ -19,17 +20,20 @@ pub struct Layout {
     health_new: PathBuf,
     data: PathBuf,
     client: PathBuf,
+    user: u32,
 }
 
 impl Layout {
+    /// `make` and `make_client` use the UID that `new` obtains from `stores::run_user`.
     pub fn new(root: &Path) -> io::Result<Self> {
-        let tod = stores::resolve(&root.join("var/tod"))?;
+        let tod = stores::resolve(&root.join(TOD))?;
         Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
             data: tod.join(DATA),
             client: tod.join(CLIENT),
             tod,
+            user: stores::run_user()?,
         })
     }
 
@@ -59,16 +63,20 @@ impl Layout {
         &self.client
     }
 
+    #[must_use]
+    pub const fn user(&self) -> u32 {
+        self.user
+    }
+
     pub fn make(&self) -> io::Result<()> {
         let var = self.tod.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let uid = stores::run_user()?;
-        stores::make_owned_dir(var, uid)?;
-        stores::make_owned_dir(&self.tod, uid)
+        stores::make_owned_dir(var, self.user)?;
+        stores::make_owned_dir(&self.tod, self.user)
     }
 
     pub fn make_client(&self) -> io::Result<()> {
         self.make()?;
-        stores::make_owned_dir(&self.client, stores::run_user()?)
+        stores::make_owned_dir(&self.client, self.user)
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {
