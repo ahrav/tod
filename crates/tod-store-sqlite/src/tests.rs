@@ -553,7 +553,7 @@ fn a_refused_store_with_a_pending_step_stays_unmoved() {
     let steps = after_steps(&[SECOND_STEP]);
     // The same steps move the unchanged store, so each refusal below comes from its schema change.
     let (control, _) = store_with_rows("refused-pending-control");
-    drop(SqliteStore::with_steps(connect(&control), clock(), &steps).expect("move to layout 3"));
+    drop(SqliteStore::with_steps(connect(&control), clock(), &steps).expect("move to layout 4"));
     remove(&control);
     for (name, change) in [
         ("refused-pending", "DROP INDEX record_delivery"),
@@ -2448,7 +2448,7 @@ mod adapter {
         drop(store);
         let steps = super::after_steps(&[super::SECOND_STEP]);
         let stepped =
-            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 3");
+            SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 4");
         assert_eq!(stepped.commit(put(subject(2))), Ok(()));
         assert_eq!(stepped.fault(), None);
         drop(stepped);
