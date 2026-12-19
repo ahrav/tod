@@ -1746,6 +1746,8 @@ mod ep_11_health_is_the_last_pass {
             accepted: Some(11),
             pending: Some(7),
             oldest_pending_age_ms: Some(5),
+            append_failure_kind: None,
+            append_failure_age_ms: None,
             refused_direct: 3,
             refused_verified: 2,
             passes: 4,
