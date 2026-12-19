@@ -63,6 +63,8 @@ impl fmt::Display for Refusal {
     }
 }
 
+impl Error for Refusal {}
+
 /// For `map_err`, `refused` produces a `Refusal` whose `found` text joins the error's text and the text of each
 /// `source` behind it with `: `.
 pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnce(E) -> Refusal {
@@ -75,6 +77,15 @@ pub fn refused<E: Error>(reason: Reason, entry: impl fmt::Display) -> impl FnOnc
         }
         Refusal::new(reason, entry, found)
     }
+}
+
+/// When used with `map_err`, `refused_at` builds the entry path only on `Err`.
+pub fn refused_at<'a, E: Error>(
+    reason: Reason,
+    dir: &'a std::path::Path,
+    part: &'a str,
+) -> impl FnOnce(E) -> Refusal + 'a {
+    move |error| refused(reason, dir.join(part).display())(error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

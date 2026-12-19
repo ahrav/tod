@@ -1,7 +1,11 @@
 use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "listener-https")]
-use std::{collections::BTreeSet, fmt::Display, io::Write, net::IpAddr, net::SocketAddrV4};
+use std::{
+    collections::BTreeSet,
+    fmt::Display,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -121,15 +125,13 @@ pub fn wire(
     };
     let clock = Arc::new(OsClock::system());
     if let Err((dir, error)) = layout.made() {
-        return said(dir.display(), setup::unmade(dir, &error));
+        let (entry, found) = setup::unmade(dir, &error);
+        return said(entry, found);
     }
     let lock = match stores::lock(layout.tod()) {
         Ok(lock) => lock,
         Err(Unlocked::Held) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "tod serve: another process holds the root"
-            );
+            super::said("another process holds the root");
             return None;
         }
         Err(Unlocked::Failed(kind)) => return said(layout.tod().display(), kind),
@@ -165,7 +167,7 @@ pub fn wire(
         }),
         Err(refusal) => {
             let _ = health.write(Status::Unhealthy(refusal.reason()));
-            let _ = writeln!(std::io::stderr(), "tod serve: {refusal}");
+            super::said(refusal);
             None
         }
     }
@@ -173,7 +175,7 @@ pub fn wire(
 
 #[cfg(feature = "listener-https")]
 fn said(entry: impl Display, found: impl Display) -> Option<Wired> {
-    let _ = writeln!(std::io::stderr(), "tod serve: root: {entry}: {found}");
+    super::said(super::rooted(entry, found));
     None
 }
 
@@ -193,19 +195,33 @@ fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound,
         None => Gate::unwired(),
         Some(anchor) => {
             let bundle = read(anchor, Kind::Plain, Reason::Gate, "the anchor reference")?;
-            let refused =
-                |error| Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"));
-            Gate::anchored(&bundle).map_err(refused)?
+            Gate::anchored(&bundle).map_err(|error| {
+                Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"))
+            })?
         }
     };
-    let address = SocketAddrV4::new(args.bind(), args.port());
-    let refusal = |error| match error {
-        ListenerError::Anchor => Refusal::new(Reason::Gate, address, format!("{error:?}")),
-        _ => Refusal::new(Reason::Listener, address, format!("{error:?}")),
+    let asked = SocketAddrV4::new(args.bind(), args.port());
+    let host = if gate.wired() {
+        args.bind()
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let tried = SocketAddrV4::new(host, args.port());
+    let failed = |error| {
+        let (reason, at) = match error {
+            ListenerError::Key => (Reason::Listener, "the key and the chain's leaf".to_owned()),
+            ListenerError::Chain => (Reason::Listener, "the certificate chain".to_owned()),
+            ListenerError::Anchor => (Reason::Gate, "the trust anchor".to_owned()),
+            ListenerError::Bind(_) => (Reason::Listener, tried.to_string()),
+            ListenerError::Address | ListenerError::Spawn(_) => {
+                (Reason::Listener, asked.to_string())
+            }
+        };
+        Refusal::new(reason, at, format!("{error:?}"))
     };
     Listener::new(&key, &chain, gate)
         .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
-        .map_err(refusal)
+        .map_err(failed)
 }
 
 #[cfg(feature = "listener-https")]
@@ -230,6 +246,7 @@ fn open(
         std::fs::File::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     producer_directory
         .try_lock_shared()
+        .map_err(std::io::Error::from)
         .map_err(refused(Reason::Spool, spool.display()))?;
     drop(producer_directory);
     let producer = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
@@ -288,11 +305,12 @@ fn registered_in(
     }
     let spool = at(super::layout::SPOOL);
     let source = setup::source();
-    let unread = || super::health::refused(Reason::Spool, spool.display());
+    let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
     let last = opened.spool.last(&source).map_err(unread())?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
+        let spool = at(super::layout::SPOOL);
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
     let acked = opened.spool.acked(&source).map_err(unread())?.get();
@@ -303,7 +321,7 @@ fn registered_in(
             format!("the acknowledged position {acked} stands above the stored cursor {stored}");
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
-    held(opened, &source, (acked, stored), (&spool, &at(RECORDS)))?;
+    held(opened, &source, (acked, stored), data)?;
     Ok(compartment)
 }
 
@@ -317,14 +335,15 @@ fn held(
     opened: &Opened,
     source: &SourceId,
     (acked, cursor): (u64, u64),
-    (spool, records): (&Path, &Path),
+    data: &Path,
 ) -> Result<(), super::health::Refusal> {
-    use super::health::{Reason, Refusal, refused};
+    use super::health::{Reason, Refusal, refused_at};
+    let spool = data.join(super::layout::SPOOL);
     let (mut after, mut at) = (Position::START, acked);
     while at < cursor {
         let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
         let batch = opened.spool.read(source, after, count);
-        let batch = batch.map_err(refused(Reason::Spool, spool.display()))?;
+        let batch = batch.map_err(refused_at(Reason::Spool, data, super::layout::SPOOL))?;
         let (read, end) = (batch.arrivals().len(), batch.position().get());
         if read != count || end.checked_sub(at) != u64::try_from(count).ok() {
             let found = format!(
@@ -337,7 +356,7 @@ fn held(
             let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
             let event = opened.records.event_by_delivery(&delivery);
             if event
-                .map_err(refused(Reason::Stores, records.display()))?
+                .map_err(refused_at(Reason::Stores, data, crate::stores::RECORDS))?
                 .is_none()
             {
                 let found = format!(

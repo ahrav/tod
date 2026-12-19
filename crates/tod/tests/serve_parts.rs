@@ -3825,3 +3825,45 @@ mod the_set_ups_syncs {
         }
     }
 }
+
+mod the_refusal_s_text {
+    use std::error::Error;
+    use std::fmt;
+
+    use tod::serve::health::{Reason, Refusal, refused};
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl fmt::Display for Layer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Layer {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.1
+                .as_deref()
+                .map(|layer| layer as &(dyn Error + 'static))
+        }
+    }
+
+    fn an_error(_: &impl Error) {}
+
+    #[test]
+    fn refused_joins_the_error_and_each_source_behind_it_in_order() {
+        let inner = Layer("the inner cause", None);
+        let middle = Layer("the middle cause", Some(Box::new(inner)));
+        let chained = Layer("the outer error", Some(Box::new(middle)));
+        let refusal: Refusal = refused(Reason::Spool, "/r/var/tod/data/spool")(chained);
+        assert_eq!(
+            refusal.to_string(),
+            "spool: /r/var/tod/data/spool: the outer error: the middle cause: the inner cause"
+        );
+        assert_eq!(refusal.reason(), Reason::Spool);
+        let alone = refused(Reason::Stores, "the process's mask")(Layer("alone", None));
+        assert_eq!(alone.to_string(), "stores: the process's mask: alone");
+        an_error(&alone);
+    }
+}

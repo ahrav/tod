@@ -19,6 +19,7 @@ use std::{
     fmt::Display,
     io::Write,
     net::SocketAddr,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
@@ -121,14 +122,39 @@ impl Announcer {
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
-    let _ = health.write(Status::Unhealthy(Reason::Listener));
-    said(Refusal::new(Reason::Listener, address, found))
+    let refusal = Refusal::new(Reason::Listener, address, found);
+    let _ = health.write(Status::Unhealthy(refusal.reason()));
+    let _ = std::io::stderr().write_all(worded(refusal).as_bytes());
+    1
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn worded(line: impl Display) -> String {
+    format!("tod serve: {line}\n")
+}
+
+/// `said` limits the caller's wait for stderr to `run::IDLE` even if the write remains blocked.
+/// Only a successfully spawned `writer` can emit the line; `said` returns 1 on either path.
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said(line: impl Display) -> u8 {
-    let _ = writeln!(std::io::stderr(), "tod serve: {line}");
+    let line = worded(line);
+    let (written, acknowledged) = mpsc::channel();
+    let writer = move || {
+        let _ = match std::io::stderr().as_fd().try_clone_to_owned() {
+            Ok(descriptor) => std::fs::File::from(descriptor).write_all(line.as_bytes()),
+            Err(_) => std::io::stderr().write_all(line.as_bytes()),
+        };
+        let _ = written.send(());
+    };
+    if std::thread::Builder::new().spawn(writer).is_ok() {
+        let _ = acknowledged.recv_timeout(run::IDLE);
+    }
     1
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn rooted(entry: impl Display, found: impl Display) -> String {
+    format!("root: {entry}: {found}")
 }
 
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
@@ -170,10 +196,10 @@ pub fn entry(
     let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
         Ok(stepper) => stepper,
         Err(error) => {
-            let status = run::unhealthy(&mut health);
             let records = wired.layout.data().join(crate::stores::RECORDS);
             let found = format!("the worker was not built: {error}");
-            said(Refusal::new(Reason::Stores, records.display(), found));
+            let status = run::unhealthy(&mut health);
+            said(Refusal::new(run::FAULTED, records.display(), found));
             return status;
         }
     };
@@ -212,10 +238,7 @@ pub fn entry(
         Err(error) => return listener_down(&mut health, address, error),
     };
     if let Err(error) = health.write(settled) {
-        return said(format_args!(
-            "root: {}: {error}",
-            wired.layout.health().display()
-        ));
+        return said(rooted(wired.layout.health().display(), error));
     }
     settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
@@ -229,7 +252,8 @@ pub fn entry(
         return status;
     }
     if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
-        return said("root: standard output: the start line was not written inside 100 ms");
+        let found = "the start line was not written inside 100 ms";
+        return said(rooted("standard output", found));
     }
     status
 }
