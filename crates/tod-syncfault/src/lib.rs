@@ -103,6 +103,19 @@
 //! event, one per return of a sync call on a tracked file or directory, and one per name removed from a
 //! tracked directory: the process id, the kind, the file's name and the `CLOCK_MONOTONIC` reading in
 //! nanoseconds.
+//!
+//! `SYNCFAULT_READS` names the read fault's control directory. Its file `arm` holds one line, `SUFFIX KIND
+//! NTH SHAPE`. Each process numbers its `pread` calls through descriptors whose path ends with `SUFFIX`, and
+//! a matching call starts a new count at 1 when `arm` differs from the line the process counted under. With
+//! `SHAPE` set to `once`, call `NTH` takes the answer of `KIND` and the library renames `arm` to `spent`.
+//! With `rest`, call `NTH` and every later call take it. `eio` sets `errno` to `EIO` and returns -1, and
+//! `errno:N` sets `errno` to `N` and returns -1. `short` requests half the byte count and returns the
+//! underlying `pread` result. `zero` returns 0. `cut` answers as `short`, and the next `pread` through that
+//! descriptor at the offset where that result ended returns 0. `log` in the directory holds one line for
+//! each changed call: the process id, the file's name, the offset, the requested count, the call's number
+//! and the answer. A fifth word `trace` in `arm` adds a line for each counted call that passes.
+//! With `SUFFIX` set to `NAME@OFFSET`, the count covers the calls at byte `OFFSET` through descriptors whose
+//! path ends with `NAME`.
 #![allow(clippy::missing_safety_doc)]
 
 use std::cell::Cell;
@@ -691,6 +704,133 @@ fn gate(fd: c_int, kind: &str) {
 
 type ReadAt = unsafe extern "C" fn(c_int, *mut c_void, size_t, off_t) -> ssize_t;
 
+struct Reads {
+    /// `armed` identifies the `arm` contents associated with `count`. A failed read of `arm` clears both
+    /// fields.
+    armed: String,
+    count: usize,
+    /// A `cut` returns 0 at this descriptor and offset.
+    tail: Option<(c_int, off_t)>,
+}
+
+static READS: Mutex<Reads> = Mutex::new(Reads {
+    armed: String::new(),
+    count: 0,
+    tail: None,
+});
+static READS_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// `changed_read` logs and returns injected results, including a pending `cut` end-of-file result. A
+/// returned -1 leaves the fault's error number in `errno`.
+fn changed_read(
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+    call: ReadAt,
+) -> Option<ssize_t> {
+    let dir = READS_DIR
+        .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
+        .as_ref()?;
+    if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
+        return None;
+    }
+    let answer = selected_read(dir, fd, buffer, count, at, call);
+    let _ = BUSY.try_with(|busy| busy.set(false));
+    let (done, errno) = answer?;
+    if done < 0 {
+        unsafe { *libc::__errno_location() = errno };
+    }
+    Some(done)
+}
+
+fn selected_read(
+    dir: &Path,
+    fd: c_int,
+    buffer: *mut c_void,
+    count: size_t,
+    at: off_t,
+    call: ReadAt,
+) -> Option<(ssize_t, c_int)> {
+    let mut state = READS.lock().unwrap_or_else(PoisonError::into_inner);
+    let own = std::process::id();
+    let note = |number: usize, answer: &str| {
+        let name = descriptor_name(fd);
+        let line = format!("{own}\t{name}\t{at}\t{count}\t{number}\t{answer}\n");
+        let log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("log"));
+        let wrote = log.and_then(|mut log| log.write_all(line.as_bytes()));
+        wrote.unwrap_or_else(fatal("append to the read fault's log"));
+    };
+    if state.tail == Some((fd, at)) {
+        state.tail = None;
+        note(state.count, "end 0");
+        return Some((0, 0));
+    }
+    let Ok(text) = fs::read_to_string(dir.join("arm")) else {
+        state.armed.clear();
+        state.count = 0;
+        return None;
+    };
+    let mut words = text.split_whitespace();
+    let (suffix, kind) = (words.next()?, words.next()?);
+    let nth: usize = words.next()?.parse().ok()?;
+    let rest = words.next()? == "rest";
+    let path = fs::read_link(format!("/proc/self/fd/{fd}")).ok()?;
+    let (suffix, offset) = match suffix.split_once('@') {
+        Some((suffix, offset)) => (suffix, Some(offset.parse::<off_t>().ok()?)),
+        None => (suffix, None),
+    };
+    if !path.to_string_lossy().ends_with(suffix) || offset.is_some_and(|offset| offset != at) {
+        return None;
+    }
+    if state.armed != text {
+        state.armed.clone_from(&text);
+        state.count = 0;
+        state.tail = None;
+    }
+    state.count += 1;
+    let number = state.count;
+    if number < nth || (number > nth && !rest) {
+        if words.next() == Some("trace") {
+            note(number, "pass");
+        }
+        return None;
+    }
+    if !rest {
+        fs::rename(dir.join("arm"), dir.join("spent"))
+            .unwrap_or_else(fatal("rename the read fault's arm"));
+    }
+    let failed = |errno: c_int| {
+        note(number, &format!("errno {errno}"));
+        Some((-1, errno))
+    };
+    match kind {
+        "eio" => failed(libc::EIO),
+        "zero" => {
+            note(number, "end 0");
+            Some((0, 0))
+        }
+        "short" | "cut" => {
+            // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
+            let got = unsafe { call(fd, buffer, count / 2, at) };
+            let errno = unsafe { *libc::__errno_location() };
+            if kind == "cut" && got >= 0 {
+                let read = off_t::try_from(got).unwrap_or(0);
+                state.tail = Some((fd, at.saturating_add(read)));
+            }
+            note(number, &format!("{kind} {got}"));
+            Some((got, errno))
+        }
+        other => {
+            let errno = other.strip_prefix("errno:")?.parse().ok()?;
+            failed(errno)
+        }
+    }
+}
+
 /// `read_through` reads `buffer.len()` bytes at `at` through `fd` with the C library's own `pread64`. For a
 /// descriptor opened for writing alone it opens the file a second time for the read.
 fn read_through(fd: c_int, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
@@ -721,10 +861,13 @@ pub unsafe extern "C" fn pread(
     if count == 1 {
         gate(fd, "byte");
     }
+    let call = real!("pread", ReadAt);
+    if let Some(done) = changed_read(fd, buffer, count, at, call) {
+        return done;
+    }
     if let Some(done) = direct_read(fd, buffer, count, at) {
         return done;
     }
-    let call = real!("pread", ReadAt);
     unsafe { call(fd, buffer, count, at) }
 }
 
@@ -739,10 +882,13 @@ pub unsafe extern "C" fn pread64(
     if count == 1 {
         gate(fd, "byte");
     }
+    let call = real!("pread64", ReadAt);
+    if let Some(done) = changed_read(fd, buffer, count, at, call) {
+        return done;
+    }
     if let Some(done) = direct_read(fd, buffer, count, at) {
         return done;
     }
-    let call = real!("pread64", ReadAt);
     unsafe { call(fd, buffer, count, at) }
 }
 
