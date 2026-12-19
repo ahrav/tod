@@ -167,7 +167,12 @@ fn locked(unlocked: Unlocked, dir: &Path, held: &str) -> Refusal {
 
 fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Refusal> {
     let kind = (fns.file_system)(dir);
-    let found = || format!("file system {}", kind.as_deref().unwrap_or("unreadable"));
+    let found = || {
+        if kind.is_none() && fs::symlink_metadata(dir).is_ok_and(|entry| entry.is_symlink()) {
+            return "a link".to_owned();
+        }
+        format!("file system {}", kind.as_deref().unwrap_or("unreadable"))
+    };
     let refusal = || Refusal::new(reason, dir.display(), found());
     (kind.as_deref() == Some(XFS))
         .then_some(())

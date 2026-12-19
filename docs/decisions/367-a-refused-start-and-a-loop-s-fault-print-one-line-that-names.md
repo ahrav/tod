@@ -25,14 +25,16 @@ The cause travels as a value, `health::Refusal`, which holds the reason and the 
 through `setup::set_up_named`; `setup::set_up` keeps its signature and answers the refusal's reason, so
 `tod load concurrent` and the drills, which run the set-up too, print nothing of it. Two functions print: the
 arm of `wire::wire` that writes `unhealthy` prints the refusal's line behind that write, whatever the write
-answered, and the entry prints the line of each of its own ends. Each line goes to standard error in one
-`write_all`. Each line but two is written by a thread of its own that the caller waits on for `run::IDLE`
-(`serve::said`), so a standard error that blocks holds a refused start, or the exit behind the loop, for that
-bound alone, with its lock and its lease. That thread writes through a duplicate of descriptor 2, or through
-`std::io::stderr()` where `try_clone_to_owned` fails, so a caller that holds standard error's lock across the
-entry still receives the line. Where `said` cannot spawn the thread, the end writes no line and returns its
-status at once. The two lines of `listener_down`, whose ends follow a failed spawn of a listener's worker or of
-the start line's thread, are written on the calling thread, as is the base's usage line.
+answered, and the entry prints the line of each of its own ends. All status-1 diagnostics use `serve::said`.
+On Linux, when stderr is a writable pipe that the process can reopen through `/proc/self/fd`, the caller
+writes through a separate nonblocking handle. A full pipe can drain for up to `run::IDLE`. On return the
+handle is closed, even if the pipe is still full. The caller leaves the original descriptor's flags alone.
+Other destinations share one fallback writer slot per process. Waiting for the slot and for the write to
+finish shares the same deadline. A blocked writer can retain the slot after the deadline. The writer uses
+a duplicate of descriptor 2 if available; otherwise it uses the standard library's stderr lock, which may
+itself block. If the slot, the writer thread, or the output is unavailable, delivery is not guaranteed.
+These limits also apply when a listener worker or the start line's thread could not start. The usage line
+for invalid arguments remains a synchronous write on the calling thread.
 `wire::registered` keeps its signature and answers the refusal's reason for the
 drills, as `setup::set_up` does; the wiring reads `registered_in`, which takes the data directory's path for
 its lines. A start that is admitted and a pass of the loop run the same calls as before; each text is built on

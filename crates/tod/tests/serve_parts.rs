@@ -1230,6 +1230,13 @@ mod sv_05_setup_acts_by_what_it_finds {
                 symlink(&away, part).expect("a link at the part");
                 let line = format!("{word}: {at}: a link");
                 assert_eq!(named(&case, fns()), Some(line), "a link at a part");
+                if *dir {
+                    let system = HostFns {
+                        file_system: tod::serve::host::file_system,
+                        ..fns()
+                    };
+                    assert_eq!(named(&case, system), Some(format!("{word}: {at}: a link")));
+                }
                 fs::remove_file(part).expect("the link is removed");
                 fs::rename(&away, part).expect("the part moves back");
             }

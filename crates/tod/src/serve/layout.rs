@@ -105,7 +105,7 @@ impl Layout {
         let absolute = std::path::absolute(data).ok()?;
         let same = absolute.components().eq(layout.data().components());
         let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
-        (same && fs::symlink_metadata(data).is_err_and(gone)).then_some(())?;
+        (same && fs::symlink_metadata(layout.data()).is_err_and(gone)).then_some(())?;
         let text = layout.crowded().ok()??;
         Some(format!("{}: {text}", layout.tod().display()))
     }

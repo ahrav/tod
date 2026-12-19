@@ -312,7 +312,22 @@ fn child() {
         });
     }
     let _held_until_exit = locked.then(|| std::io::stderr().lock());
+    #[cfg(target_os = "linux")]
+    let stderr_handles = || {
+        let target = std::fs::read_link("/proc/self/fd/2").unwrap();
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| std::fs::read_link(entry.path()).ok().as_ref() == Some(&target))
+            .count()
+    };
+    #[cfg(target_os = "linux")]
+    let before = (role == "bind").then(stderr_handles);
     let status = tod::serve::entry(words, &root, host, references, &client);
+    #[cfg(target_os = "linux")]
+    if before.is_some_and(|before| stderr_handles() != before) {
+        std::process::exit(77);
+    }
     if role == "stacks" {
         println!("@released {}", fitting());
     }
@@ -991,6 +1006,9 @@ mod sv_05_setup_acts_by_what_it_finds {
             &["0123456789abcdef0123456789abcdef"],
         );
         fixed("status", &layout.tod().join("elsewhere"), &[]);
+        std::os::unix::fs::symlink("absent", layout.data()).expect("a dangling data link");
+        fixed("status", &layout.data().join(""), &[]);
+        std::fs::remove_file(layout.data()).expect("the dangling link is removed");
         std::fs::create_dir(layout.data()).expect("an empty data directory");
         fixed("status", layout.data(), &[]);
         std::fs::remove_dir(layout.data()).expect("the empty data directory is removed");
@@ -5002,11 +5020,22 @@ fn admitted_form() -> Vec<Vec<u8>> {
 /// `limited` runs the role `stacks` in a child under an address-space limit of `stacks` stacks of 1 GiB each.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn limited(case: &Case, stacks: usize, references: &tod::serve::References) -> support::Ran {
+    let stand_in = support::StandIn::serving(&support::keys());
+    let command = stack_command(case, stacks, &stand_in, references);
+    support::ran_with(command, "stacks", "")
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn stack_command(
+    case: &Case,
+    stacks: usize,
+    stand_in: &support::StandIn,
+    references: &tod::serve::References,
+) -> std::process::Command {
     use std::process::{Command, Stdio};
     const STACK: usize = 1 << 30;
     let mut child = support::rerun("child", "stacks", case.root(), &LINE);
-    let stand_in = support::StandIn::serving(&support::keys());
-    support::give(&mut child, &stand_in, references);
+    support::give(&mut child, stand_in, references);
     let limit = format!("ulimit -v {} && exec \"$0\" \"$@\"", stacks * STACK / 1024);
     let mut limited = Command::new("/bin/sh");
     limited
@@ -5021,7 +5050,7 @@ fn limited(case: &Case, stacks: usize, references: &tod::serve::References) -> s
         .env("RUST_MIN_STACK", STACK.to_string())
         .current_dir(case.root())
         .stdin(Stdio::null());
-    support::ran_with(limited, "stacks", "")
+    limited
 }
 
 #[cfg(target_os = "linux")]
@@ -5031,6 +5060,42 @@ fn marks(out: &str) -> Vec<String> {
 }
 
 mod sv_27_the_listeners_rows {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_without_a_spare_thread() {
+        let case = Case::new("serve-held-no-writer");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let ran = limited(&case, 2, &support::references());
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(
+            String::from_utf8_lossy(&ran.stdout).contains("@fit 0"),
+            "{ran:?}"
+        );
+        assert_eq!(stderr(&ran), "tod serve: another process holds the root\n");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_failed_listener_spawn_returns_with_a_full_stderr_pipe() {
+        let case = Case::new("serve-full-spawn");
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut child = stack_command(&case, 10, &stand_in, &support::references());
+        let (reader, writer) = std::io::pipe().unwrap();
+        support::fill(&writer);
+        child.stderr(writer).stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(child, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        drop(reader);
+        case.finish();
+    }
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
