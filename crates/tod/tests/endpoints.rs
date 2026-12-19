@@ -1222,10 +1222,12 @@ mod ep_8_operator_answer_is_the_command {
     fn binary(case: &Case, clock: &StoreClock, words: &[&str]) -> (u64, Vec<String>, Vec<String>) {
         let command = tod::cli::parse(support::words(words)).expect("the binary's words");
         let ports = support::operator_ports(&case.layout(), clock);
+        let spool = spool(&case.layout());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let zero = tod::operator::Beside {
             host: Some(Box::new(|| Timestamp::from_millis(0))),
             service: None,
+            spooled: Some(tod::serve::status::read(&spool, None, None)),
         };
         let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {
