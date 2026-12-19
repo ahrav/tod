@@ -2616,3 +2616,539 @@ mod figures_of_a_pass {
         case.finish();
     }
 }
+
+mod held_words_go_through_the_front {
+    use super::*;
+    use std::ffi::OsString;
+    use std::time::Duration;
+    use tod::cli::Command;
+    use tod::forward::{self, Client, REFUSAL, UNNAMED, UNREAD, UNSENT};
+    use tod::operator::Exit;
+    use tod_reference_reader::OPERATOR_BOUND;
+
+    const REGION: &str = "test-1";
+    const ADDRESS: &str = "https://front.invalid/stage";
+
+    type Values = [Option<OsString>; 3];
+    type Reply = Option<(u8, Vec<u8>)>;
+    type Ran = (Exit, String, String);
+
+    enum Seen {
+        Opened(std::fs::File),
+        Ended(Exit, String),
+    }
+
+    /// `Front` keeps the stand-in, `starts`, `report`, and the `answer` pipe outside the client's initially empty
+    /// `scratch` directory.
+    struct Front {
+        dir: Case,
+        scratch: Case,
+        marker: String,
+    }
+
+    impl Front {
+        fn new() -> Self {
+            let (dir, scratch) = (Case::new("front"), Case::new("front-scratch"));
+            let marker = format!("caller-text-{}", task_id());
+            let root = dir.root().display();
+            let script = format!(
+                "#!/bin/sh\necho $$ >> \"{root}/starts\"\n{{ printf '%s\\n' \"$HOME\" \"$@\"; }} > \"{root}/report\"\necho {marker} >&2\nexec 3< \"{root}/answer\"\nread -r status <&3 || exit 99\n/bin/cat <&3\nexit \"$status\"\n"
+            );
+            let program = dir.root().join("client");
+            std::fs::write(&program, script).expect("the stand-in");
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(&program, mode).expect("the stand-in's mode");
+            let mut made = std::process::Command::new("mkfifo");
+            let made = made.arg(dir.root().join("answer")).status();
+            assert!(made.expect("mkfifo").success(), "the pipe");
+            Self {
+                dir,
+                scratch,
+                marker,
+            }
+        }
+
+        fn client(&self) -> Client {
+            Client {
+                program: self.dir.root().join("client"),
+                scratch: self.scratch.root().to_path_buf(),
+                deadline: forward::DEADLINE,
+                wait: Box::new(|ended, _| ended.within(Duration::MAX)),
+            }
+        }
+
+        fn starts(&self) -> usize {
+            let starts = std::fs::read_to_string(self.dir.root().join("starts"));
+            starts.map_or(0, |starts| starts.lines().count())
+        }
+
+        fn report(&self) -> Vec<String> {
+            let report = std::fs::read_to_string(self.dir.root().join("report"));
+            report
+                .expect("the report")
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn call(
+            &self,
+            command: &Command,
+            (values, client): (Values, Client),
+            out: &mut (dyn Write + Send),
+            reply: impl FnOnce(&[String]) -> Reply,
+        ) -> (Exit, String) {
+            let pipe = self.dir.root().join("answer");
+            let (sender, seen) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let ended = sender.clone();
+                scope.spawn(move || {
+                    let mut err = Vec::new();
+                    let exit = forward::held(command, values, client, out, &mut err);
+                    let err = String::from_utf8(err).expect("UTF-8");
+                    ended.send(Seen::Ended(exit, err)).expect("the case reads");
+                });
+                let writer = pipe.clone();
+                scope.spawn(move || {
+                    let opened = std::fs::OpenOptions::new().write(true).open(writer);
+                    let _ = sender.send(Seen::Opened(opened.expect("the pipe opens")));
+                });
+                let (mut reply, mut ended, mut opened, mut _reader) =
+                    (Some(reply), None, false, None);
+                while ended.is_none() || !opened {
+                    match seen.recv().expect("each thread sends once") {
+                        Seen::Opened(mut file) => {
+                            opened = true;
+                            let reply = reply.take().filter(|_| ended.is_none());
+                            if let Some((status, output)) =
+                                reply.and_then(|reply| reply(&self.report()))
+                            {
+                                let status = format!("{status}\n").into_bytes();
+                                let _ = file.write_all(&[status, output].concat());
+                            }
+                        }
+                        Seen::Ended(exit, err) => {
+                            if !opened {
+                                let mut reader = std::fs::File::options();
+                                _reader = reader.read(true).write(true).open(&pipe).ok();
+                            }
+                            ended = Some((exit, err));
+                        }
+                    }
+                }
+                ended.expect("held ended")
+            })
+        }
+
+        fn ran(
+            &self,
+            command: &Command,
+            given: (Values, Client),
+            reply: impl FnOnce(&[String]) -> Reply,
+        ) -> Ran {
+            let mut out = Vec::new();
+            let (exit, err) = self.call(command, given, &mut out, reply);
+            (exit, String::from_utf8(out).expect("UTF-8"), err)
+        }
+
+        fn finish(self) {
+            self.scratch.finish();
+            self.dir.finish();
+        }
+    }
+
+    fn named(root: &Path) -> Values {
+        [Some(root.into()), Some(ADDRESS.into()), Some(REGION.into())]
+    }
+
+    fn word(words: &[&str]) -> Command {
+        tod::cli::parse(support::words(words)).expect("the binary's words")
+    }
+
+    fn forwarded<'a>(
+        served: &'a Served,
+        sent: &'a mut Vec<String>,
+    ) -> impl FnOnce(&[String]) -> Reply + 'a {
+        move |report| {
+            sent.clone_from(&report.to_vec());
+            let request = report.last().expect("the request");
+            let answer = served.exchange(&post("/v1/operator", request.as_bytes()));
+            let (status, _, body) = support::parts(&answer);
+            Some(if status == "HTTP/1.1 200 OK" {
+                (0, body)
+            } else {
+                (254, Vec::new())
+            })
+        }
+    }
+
+    fn binary(case: &Case, clock: &StoreClock, words: &[&str]) -> (u64, Vec<String>, Vec<String>) {
+        let command = tod::cli::parse(support::words(words)).expect("the binary's words");
+        let ports = support::operator_ports(&case.layout(), clock);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let exit = tod::operator::run(&command, &ports, &mut out, &mut err);
+        let lines = |text: &[u8]| {
+            String::from_utf8_lossy(text)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        (exit as u64, lines(&out), lines(&err))
+    }
+
+    fn lines(ran: &Ran) -> (u64, Vec<String>, Vec<String>) {
+        let lines = |text: &str| text.lines().map(str::to_owned).collect();
+        (ran.0 as u64, lines(&ran.1), lines(&ran.2))
+    }
+
+    fn failed(word: &str, line: &str) -> Ran {
+        (Exit::Failed, String::new(), format!("tod {word}: {line}\n"))
+    }
+
+    #[test]
+    fn each_word_through_the_front_prints_the_endpoints_lines_and_takes_its_exit() {
+        let case = Case::new("forward-equal");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        assert_eq!(
+            served.exchange(&post("/v1/intake", &event("mail", "a", "x"))),
+            ACCEPTED
+        );
+        served.close();
+        settle(&case);
+        let done = support::tasks(&support::open_records(&case.layout(), &clock))[0]
+            .id
+            .to_string();
+        let served = Served::new(&case, &clock, quiet());
+        let front = Front::new();
+        let root = case.root().display().to_string();
+        let absent = task_id();
+        let rows = [
+            ("status", None),
+            ("pause", None),
+            ("status", None),
+            ("resume", None),
+            ("cancel", Some(absent.as_str())),
+            ("cancel", Some(done.as_str())),
+        ];
+        for (name, task) in rows {
+            let words: Vec<&str> = [name, root.as_str()].into_iter().chain(task).collect();
+            let mut sent = Vec::new();
+            let given = (named(case.root()), front.client());
+            let ran = front.ran(&word(&words), given, forwarded(&served, &mut sent));
+            let due = binary(&case, &clock, &words);
+            assert_eq!(lines(&ran), due, "{name} {task:?}");
+            let task = task
+                .map(|task| format!(r#","task":"{task}""#))
+                .unwrap_or_default();
+            let request = format!(r#"{{"v":1,"command":"{name}"{task}}}"#);
+            let tail = [
+                "--region",
+                REGION,
+                "--endpoint-url",
+                ADDRESS,
+                "--cli-input-json",
+                &request,
+            ];
+            assert_eq!(
+                sent[sent.len() - 6..],
+                tail,
+                "{name}: the stand-in's last six words"
+            );
+            assert!(!ran.1.contains(&front.marker) && !ran.2.contains(&front.marker));
+            let left = std::fs::read_dir(front.scratch.root())
+                .expect("the scratch")
+                .count();
+            assert_eq!(
+                left, 0,
+                "{name}: behind the call the scratch holds no entry"
+            );
+        }
+        let spelled = format!("{root}/");
+        let mut sent = Vec::new();
+        let given = (named(case.root()), front.client());
+        let ran = front.ran(
+            &word(&["status", &spelled]),
+            given,
+            forwarded(&served, &mut sent),
+        );
+        assert_eq!(
+            ran.0,
+            Exit::Ran,
+            "a root with a trailing separator is forwarded: {ran:?}"
+        );
+        assert_eq!(front.starts(), rows.len() + 1, "one start for each word");
+        front.finish();
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_denied_caller_runs_nothing() {
+        let case = Case::new("forward-denied");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let served = Served::new(&case, &clock, quiet());
+        let records = support::open_records(&served.layout, &clock);
+        let (before, calls) = (support::versioned(&records), served.calls.count());
+        let front = Front::new();
+        let given = (named(case.root()), front.client());
+        let ran = front.ran(
+            &word(&["pause", &case.root().display().to_string()]),
+            given,
+            |_| Some((254, Vec::new())),
+        );
+        assert_eq!(ran, failed("pause", REFUSAL));
+        assert_eq!(served.calls.count(), calls, "no store call");
+        assert_eq!(support::versioned(&records), before, "the rows as before");
+        front.finish();
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_lost_answer_says_so_and_the_command_stands() {
+        let case = Case::new("forward-lost");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let served = Served::new(&case, &clock, quiet());
+        let front = Front::new();
+        let root = case.root().display().to_string();
+        let mut sent = Vec::new();
+        let forwarded = forwarded(&served, &mut sent);
+        let given = (named(case.root()), front.client());
+        let ran = front.ran(&word(&["pause", &root]), given, move |report| {
+            forwarded(report).map(|_| (255, Vec::new()))
+        });
+        assert_eq!(ran, failed("pause", UNREAD));
+        let (_, out, _) = binary(&case, &clock, &["status", &root]);
+        assert!(out[0].contains(" paused=yes "), "the pause stands: {out:?}");
+        assert_eq!(front.starts(), 1, "the stand-in started once");
+        front.finish();
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_call_past_its_deadline_kills_the_client() {
+        let case = Case::new("forward-late");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let served = Served::new(&case, &clock, quiet());
+        let front = Front::new();
+        let pipe = front.dir.root().join("answer");
+        let mut client = front.client();
+        client.wait = Box::new(move |_, _| {
+            drop(std::fs::OpenOptions::new().write(true).open(&pipe));
+            false
+        });
+        let given = (named(case.root()), client);
+        let ran = front.ran(
+            &word(&["pause", &case.root().display().to_string()]),
+            given,
+            |_| None,
+        );
+        assert_eq!(ran, failed("pause", UNREAD));
+        let pid = std::fs::read_to_string(front.dir.root().join("starts")).expect("the start");
+        let proc = Path::new("/proc").join(pid.trim());
+        assert!(!proc.exists(), "the reader killed and reaped the stand-in");
+        assert!(
+            served.reads.try_recv().is_err(),
+            "the listener handled no request"
+        );
+        front.finish();
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn an_output_that_is_no_answer_reads_as_no_answer() {
+        let front = Front::new();
+        let root = front.scratch.root().to_path_buf();
+        let rows: [(u8, Vec<u8>); 8] = [
+            (0, Vec::new()),
+            (0, b"no JSON".to_vec()),
+            (0, br#"{"v":2,"exit":0,"out":[],"err":[]}"#.to_vec()),
+            (0, br#"{"v":1,"exit":7,"out":[],"err":[]}"#.to_vec()),
+            (0, br#"{"v":1,"exit":0,"out":[]}"#.to_vec()),
+            (0, vec![b' '; OPERATOR_BOUND + 1]),
+            (252, Vec::new()),
+            (253, Vec::new()),
+        ];
+        for (status, output) in rows {
+            let shown = String::from_utf8_lossy(&output[..output.len().min(40)]).into_owned();
+            let given = (named(&root), front.client());
+            let ran = front.ran(
+                &word(&["status", &root.display().to_string()]),
+                given,
+                |_| Some((status, output)),
+            );
+            assert_eq!(ran, failed("status", UNREAD), "{status} {shown}");
+        }
+        front.finish();
+    }
+
+    #[test]
+    fn nothing_sent_keeps_status_3() {
+        let front = Front::new();
+        let root = front.scratch.root().to_path_buf();
+        let held = |client: Client| {
+            let given = (named(&root), client);
+            front.ran(
+                &word(&["pause", &root.display().to_string()]),
+                given,
+                |_| panic!("a call"),
+            )
+        };
+        let mut absent = front.client();
+        absent.program = front.dir.root().join("absent");
+        let mut unmade = front.client();
+        unmade.scratch = front.dir.root().join("absent");
+        for client in [absent, unmade] {
+            let line = format!("tod pause: {UNSENT}\n");
+            assert_eq!(held(client), (Exit::Held, String::new(), line));
+        }
+        assert_eq!(front.starts(), 0, "the made front saw no call");
+        front.finish();
+    }
+
+    #[test]
+    fn a_root_with_no_front_named_keeps_status_3_and_starts_no_client() {
+        let (front, other) = (Front::new(), Case::new("forward-other"));
+        let root = front.scratch.root().to_path_buf();
+        let [served, address, region] = named(&root);
+        let with = |at: usize, value: Option<&str>| {
+            let mut values = [served.clone(), address.clone(), region.clone()];
+            values[at] = value.map(OsString::from);
+            values
+        };
+        let rows = [
+            [None, None, None],
+            with(0, other.root().to_str()),
+            with(1, Some("http://front.invalid/stage")),
+            with(1, Some("https://front .invalid")),
+            with(1, Some("https://caller@front.invalid")),
+            with(2, Some("")),
+            with(2, Some("test 1")),
+            with(2, Some("-x")),
+            with(1, None),
+        ];
+        for values in rows {
+            let shown = format!("{values:?}");
+            let given = (values, front.client());
+            let ran = front.ran(
+                &word(&["resume", &root.display().to_string()]),
+                given,
+                |_| None,
+            );
+            let line = format!("tod resume: {UNNAMED}\n");
+            assert_eq!(ran, (Exit::Held, String::new(), line), "{shown}");
+        }
+        assert_eq!(front.starts(), 0, "no client started");
+        other.finish();
+        front.finish();
+    }
+
+    #[test]
+    fn a_forwarded_word_touches_no_entry_of_its_root() {
+        let (front, case) = (Front::new(), Case::new("forward-untouched"));
+        let parts = ["records", "blobs", "spool"].map(|part| case.root().join(part));
+        for part in &parts {
+            std::fs::create_dir(part).expect("a part of the root");
+        }
+        let mut dirs = vec![case.root().to_path_buf()];
+        dirs.extend(parts);
+        let mut queue = support::watch::Queue::new(dirs, support::watch::ALL_EVENTS);
+        let document = br#"{"v":1,"exit":1,"out":["own out"],"err":["own err"],"more":0}"#;
+        let given = (named(case.root()), front.client());
+        let root = case.root().display().to_string();
+        let ran = front.ran(&word(&["cancel", &root, &task_id()]), given, |_| {
+            Some((0, document.to_vec()))
+        });
+        assert_eq!(queue.drain(), Vec::new(), "no event under the root");
+        assert_eq!(ran, (Exit::Failed, "own out\n".into(), "own err\n".into()));
+        case.finish();
+        front.finish();
+    }
+
+    struct Refused;
+
+    impl Write for Refused {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_of_standard_output_is_one_line_at_status_1() {
+        let front = Front::new();
+        let root = front.scratch.root().to_path_buf();
+        let document = br#"{"v":1,"exit":0,"out":["a line"],"err":["kept back"]}"#;
+        let given = (named(&root), front.client());
+        let command = word(&["status", &root.display().to_string()]);
+        let ran = front.call(&command, given, &mut Refused, |_| {
+            Some((0, document.to_vec()))
+        });
+        let line = "tod status: standard output failed\n".to_owned();
+        assert_eq!(ran, (Exit::Failed, line));
+        front.finish();
+    }
+
+    #[test]
+    fn the_systems_client_is_the_constant_path_under_var_tmp_with_40_seconds() {
+        let client = Client::system();
+        assert_eq!(client.program, Path::new(tod::serve::CLIENT_PROGRAM));
+        assert_eq!(client.scratch, Path::new("/var/tmp"));
+        assert_eq!(client.deadline, Duration::from_secs(40));
+    }
+}
+
+mod ep_8_the_wake_follows_each_command {
+    use super::*;
+
+    #[test]
+    fn each_command_wakes_the_loop_once_behind_its_return() {
+        let case = Case::new("ep-8-wake");
+        let clock = StoreClock::at(START);
+        settle(&case);
+        let records = Arc::new(support::open_records(&case.layout(), &clock));
+        let woken = Arc::new(Mutex::new(Vec::new()));
+        let (read, seen) = (Arc::clone(&records), Arc::clone(&woken));
+        let wake: Wake = Arc::new(move || {
+            let rows = support::versioned(&*read);
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(rows);
+        });
+        let served = Served::new(&case, &clock, wake);
+        let id = task_id();
+        let bodies = [
+            operator("status", None),
+            operator("pause", None),
+            operator("resume", None),
+            operator("cancel", Some(&id)),
+            post("/v1/operator", br#"{"v":1,"command":"stat"}"#),
+        ];
+        let mut rows = Vec::new();
+        for body in &bodies {
+            let ahead = support::versioned(&*records);
+            let _ = served.exchange(body);
+            rows.push((ahead, support::versioned(&*records)));
+        }
+        let woken = woken.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(woken.len(), bodies.len(), "one wake for each request");
+        for (at, (woke, (_, behind))) in woken.iter().zip(&rows).enumerate() {
+            assert_eq!(woke, behind, "wake {at} reads the rows behind its answer");
+        }
+        assert_ne!(
+            rows[1].0, rows[1].1,
+            "the rows behind pause differ from those ahead of it"
+        );
+        served.close();
+        case.finish();
+    }
+}

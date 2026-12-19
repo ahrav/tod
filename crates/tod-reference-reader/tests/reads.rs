@@ -20,6 +20,7 @@ use serde_json::json;
 use tod_reference_reader::{
     ARGUMENTS, BOUND, ENVIRONMENT, Ended, Fault, Kind, OVERRIDES, Reader, SEALED, Wait, Zeroizing,
 };
+use tod_reference_reader::{MODEL, MODEL_PATH, OPERATOR_ARGUMENTS, OPERATOR_BOUND, Operated};
 
 const REGION: &str = "eu-north-1";
 
@@ -1337,4 +1338,301 @@ fn after_a_read_no_file_holds_the_key() {
         scanned.is_err(),
         "the control: the search refuses a pipe of no case"
     );
+}
+
+const FRONT: &str = "https://front.invalid/stage";
+
+const REQUEST: &str = r#"{"v":1,"command":"status"}"#;
+
+/// The stand-in copies `pipes/operator` to stdout as the operator response.
+const CALL: &str = "/bin/cat \"{root}/pipes/operator\"\n";
+
+fn operated(read: Result<Operated, Fault>) -> Operated {
+    read.expect("the operator child's end")
+}
+
+#[test]
+fn operate_hands_the_child_its_fixed_words_and_the_fixed_environment() {
+    const CASE: &str = "operate_hands_the_child_its_fixed_words_and_the_fixed_environment";
+    if std::env::var_os(PIPED).is_none() {
+        let ran = Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", CASE, "--nocapture"])
+            .env(PIPED, "1")
+            .stdin(Stdio::piped())
+            .output()
+            .expect("the case's child starts");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && out.contains("test result: ok. 1 passed"),
+            "the case passes in a process whose standard input is a pipe: {out}"
+        );
+        return;
+    }
+    let scratch = Scratch::new("operator-words");
+    let report = "for argument; do printf '%s\\n' \"$argument\"; done > \"{root}/arguments\"\n/bin/cat /proc/$$/environ > \"{root}/environ\"\n/usr/bin/readlink /proc/$$/fd/0 /proc/$$/fd/2 > \"{root}/descriptors\"\n";
+    let client = scratch.client("client", &[report, CALL].concat());
+    let home = scratch.home();
+    let writer = answer(&scratch.pipe("operator"), b"the answer".to_vec());
+    let ended = operated(guarded(&client, &home).operate(FRONT, REQUEST));
+    written(writer);
+    assert_eq!(ended.0, Some(0));
+    assert_eq!(&**ended.1, b"the answer");
+
+    let fixed = "tod-front operator --output json --no-cli-pager --cli-connect-timeout 2 --cli-read-timeout 30 --region";
+    assert_eq!(
+        OPERATOR_ARGUMENTS.join(" "),
+        fixed,
+        "the constant names the words"
+    );
+    let mut due: Vec<&str> = fixed.split(' ').collect();
+    due.extend([REGION, "--endpoint-url", FRONT, "--cli-input-json", REQUEST]);
+    let report = fs::read_to_string(scratch.path("arguments")).expect("the stand-in's arguments");
+    assert_eq!(report.lines().collect::<Vec<_>>(), due);
+
+    let mut fixed: Vec<String> = ENVIRONMENT
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    fixed.push(format!("HOME={}", home.display()));
+    let environ = fs::read_to_string(scratch.path("environ")).expect("the stand-in's environment");
+    let mut held: Vec<&str> = environ
+        .split('\0')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    held.sort_unstable();
+    fixed.sort_unstable();
+    assert_eq!(
+        held, fixed,
+        "the fixed environment with HOME, each name once"
+    );
+    let descriptors =
+        fs::read_to_string(scratch.path("descriptors")).expect("the stand-in's descriptors");
+    assert_eq!(
+        descriptors, "/dev/null\n/dev/null\n",
+        "standard input and standard error are the null device"
+    );
+}
+
+#[test]
+fn operate_writes_the_model_where_the_client_looks_and_removes_it() {
+    let scratch = Scratch::new("operator-model");
+    let report = "/bin/cat \"$HOME/.aws/models/tod-front/2026-12-19/service-2.json\" > \"{root}/model\"\n/bin/ls -A \"$HOME/.aws/models\" > \"{root}/models\"\n";
+    let client = scratch.client("client", &[report, CALL].concat());
+    let home = scratch.home();
+    let writer = answer(&scratch.pipe("operator"), Vec::new());
+    let ended = operated(guarded(&client, &home).operate(FRONT, REQUEST));
+    written(writer);
+    assert_eq!(ended.0, Some(0));
+    assert_eq!(
+        MODEL_PATH,
+        ".aws/models/tod-front/2026-12-19/service-2.json"
+    );
+    let model = fs::read(scratch.path("model")).expect("the model the child read");
+    assert_eq!(
+        model,
+        MODEL.as_bytes(),
+        "the child reads the constant's bytes"
+    );
+    let models = fs::read_to_string(scratch.path("models")).expect("the listing");
+    assert_eq!(models, "tod-front\n", "one model under .aws/models");
+    let entries = fs::read_dir(&home).expect("the home").count();
+    assert_eq!(entries, 0, "behind the call the home holds no entry");
+
+    let model: serde_json::Value = serde_json::from_str(MODEL).expect("the model is JSON");
+    let rows = [
+        ("/metadata/protocol", "rest-json"),
+        ("/metadata/signatureVersion", "v4"),
+        ("/metadata/signingName", "execute-api"),
+        ("/metadata/endpointPrefix", "execute-api"),
+        ("/metadata/apiVersion", "2026-12-19"),
+        ("/operations/Operator/http/method", "POST"),
+        ("/operations/Operator/http/requestUri", "/v1/operator"),
+        ("/operations/Operator/input/shape", "OperatorRequest"),
+        ("/operations/Operator/output/shape", "OperatorAnswer"),
+        ("/shapes/OperatorRequest/members/v/shape", "Integer"),
+        ("/shapes/OperatorRequest/members/command/shape", "String"),
+        ("/shapes/OperatorRequest/members/task/shape", "String"),
+        ("/shapes/OperatorAnswer/members/v/shape", "Integer"),
+        ("/shapes/OperatorAnswer/members/exit/shape", "Integer"),
+        ("/shapes/OperatorAnswer/members/out/shape", "Lines"),
+        ("/shapes/OperatorAnswer/members/err/shape", "Lines"),
+        ("/shapes/Lines/type", "list"),
+        ("/shapes/Lines/member/shape", "String"),
+        ("/shapes/Integer/type", "integer"),
+        ("/shapes/String/type", "string"),
+    ];
+    for (pointer, value) in rows {
+        assert_eq!(model.pointer(pointer), Some(&json!(value)), "{pointer}");
+    }
+    let names = |pointer: &str| -> Vec<String> {
+        let members = model
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_object);
+        members.expect("members").keys().cloned().collect()
+    };
+    assert_eq!(names("/operations"), ["Operator"]);
+    assert_eq!(
+        names("/shapes/OperatorRequest/members"),
+        ["command", "task", "v"]
+    );
+    assert_eq!(
+        names("/shapes/OperatorAnswer/members"),
+        ["err", "exit", "out", "v"]
+    );
+    assert!(!MODEL.contains("://"), "the model names no address");
+}
+
+#[test]
+fn operate_refuses_a_home_that_holds_an_alias_a_model_or_a_link() {
+    let scratch = Scratch::new("operator-steered");
+    let client = scratch.client("client", &[MARK, CALL].concat());
+    let (home, marker) = (scratch.home(), scratch.path("marker"));
+    let reader = guarded(&client, &home);
+    for tail in [
+        "home/.aws",
+        "home/.aws/cli",
+        "home/.aws/models",
+        "elsewhere",
+    ] {
+        scratch.own(tail);
+    }
+    let listing = |dir: &Path| -> BTreeSet<PathBuf> {
+        let mut found = BTreeSet::new();
+        let mut open = vec![dir.to_path_buf()];
+        while let Some(dir) = open.pop() {
+            for entry in fs::read_dir(&dir).expect("a directory") {
+                let path = entry.expect("an entry").path();
+                if fs::symlink_metadata(&path).expect("a kind").is_dir() {
+                    open.push(path.clone());
+                }
+                found.insert(path);
+            }
+        }
+        found
+    };
+    fs::create_dir_all(home.join(".aws/cli")).expect("the client's directory");
+    fs::write(home.join(".aws/cli/alias"), "[toplevel]\n").expect("an alias file");
+    let before = listing(&home);
+    fault_of(reader.operate(FRONT, REQUEST), Fault::Home);
+    assert!(!marker.exists(), "no child started beside an alias file");
+    assert_eq!(
+        listing(&home),
+        before,
+        "nothing written beside an alias file"
+    );
+    fs::remove_file(home.join(".aws/cli/alias")).expect("the alias file removed");
+
+    fs::create_dir(home.join(".aws/models")).expect("a models directory");
+    let before = listing(&home);
+    fault_of(reader.operate(FRONT, REQUEST), Fault::Home);
+    assert!(
+        !marker.exists(),
+        "no child started beside a models directory"
+    );
+    assert_eq!(
+        listing(&home),
+        before,
+        "nothing written beside a models directory"
+    );
+    fs::remove_dir(home.join(".aws/models")).expect("the models directory removed");
+    fs::remove_dir(home.join(".aws/cli")).expect("the client's directory removed");
+    fs::remove_dir(home.join(".aws")).expect("the directory removed");
+
+    let elsewhere = scratch.path("elsewhere");
+    fs::create_dir(&elsewhere).expect("a directory");
+    let linked = scratch.own("linked");
+    std::os::unix::fs::symlink(&elsewhere, &linked).expect("a link to a directory");
+    fault_of(
+        guarded(&client, &linked).operate(FRONT, REQUEST),
+        Fault::Home,
+    );
+    assert!(
+        !marker.exists(),
+        "no child started in a home that is a link"
+    );
+    assert_eq!(
+        listing(&elsewhere),
+        BTreeSet::new(),
+        "nothing written behind a link"
+    );
+
+    let writer = answer(&scratch.pipe("operator"), Vec::new());
+    let control = reader.operate(FRONT, REQUEST);
+    written(writer);
+    assert_eq!(operated(control).0, Some(0), "the control: an empty home");
+    assert!(marker.exists(), "the control's child started");
+}
+
+fn fault_of(read: Result<Operated, Fault>, due: Fault) {
+    assert_eq!(read.err(), Some(due));
+}
+
+#[test]
+fn each_end_of_an_operator_child_reads_as_its_status_or_its_fault() {
+    let scratch = Scratch::new("operator-ends");
+    let home = scratch.home();
+    let pipe = scratch.pipe("operator");
+    let exits = |status: u8| {
+        let body = format!("{PID}{CALL}exit {status}\n");
+        scratch.client(&format!("client-{status}"), &body)
+    };
+    let past = vec![b'x'; OPERATOR_BOUND + 1];
+    let whole = vec![b'y'; OPERATOR_BOUND];
+    let rows: [(u8, Vec<u8>, Result<Operated, Fault>); 6] = [
+        (0, b"zero".to_vec(), Ok(ended(Some(0), b"zero"))),
+        (254, Vec::new(), Ok(ended(Some(254), b""))),
+        (7, b"seven".to_vec(), Ok(ended(Some(7), b"seven"))),
+        (0, whole.clone(), Ok(ended(Some(0), &whole))),
+        (0, past.clone(), Err(Fault::Long)),
+        (254, past, Err(Fault::Long)),
+    ];
+    assert_eq!(OPERATOR_BOUND, 1_048_576);
+    for (status, output, due) in rows {
+        let client = exits(status);
+        let length = output.len();
+        let writer = answer(&pipe, output);
+        let read = guarded(&client, &home).operate(FRONT, REQUEST);
+        let _ = writer.ended();
+        assert!(read == due, "status {status} behind {length} bytes");
+        assert!(gone(scratch.pid()), "the reader reaped the stand-in");
+        assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
+    }
+
+    let killed = scratch.client("client-killed", &[PID, "kill -9 $$\n"].concat());
+    let read = guarded(&killed, &home).operate(FRONT, REQUEST);
+    assert!(read == Ok(ended(None, b"")), "a signal reads no status");
+    assert!(gone(scratch.pid()), "the reader reaped the stand-in");
+
+    let absent = scratch.path("absent");
+    fault_of(
+        guarded(&absent, &home).operate(FRONT, REQUEST),
+        Fault::Start,
+    );
+    assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
+
+    let started = scratch.fifo("late-pid");
+    let body = ["echo $$ > \"{root}/late-pid\"\n", CALL].concat();
+    let late = scratch.client("client-late", &body);
+    let seen = Arc::new(Mutex::new(String::new()));
+    let wait: Wait = {
+        let (path, seen) = (started.path.clone(), Arc::clone(&seen));
+        Box::new(move |_: &Ended, _: Duration| {
+            let mut line = String::new();
+            let _ = File::open(&path).and_then(|file| BufReader::new(file).read_line(&mut line));
+            *seen.lock().expect("the record") = line;
+            false
+        })
+    };
+    let reader = Reader::new(late, REGION.to_owned(), home.clone(), GUARD, wait);
+    fault_of(reader.operate(FRONT, REQUEST), Fault::Late);
+    let pid = seen.lock().expect("the record").trim().parse::<u32>();
+    assert!(
+        gone(pid.expect("the stand-in ran while the wait judged it")),
+        "the reader killed and reaped the stand-in"
+    );
+    assert_eq!(fs::read_dir(&home).expect("the home").count(), 0);
+}
+
+fn ended(status: Option<i32>, output: &[u8]) -> Operated {
+    (status, Zeroizing::new(output.to_vec()))
 }
