@@ -6073,19 +6073,21 @@ mod cq_17_a_root_has_one_owning_process {
         let (_, module) = module_path!().split_once("::").expect("the case's module");
         let name = format!("{module}::{name}");
         let thread = std::thread::current();
-        assert_eq!(
-            thread.name(),
-            Some(name.as_str()),
-            "the guard names its own case"
-        );
-        if std::env::var(ALONE).as_deref() == Ok(name.as_str()) {
+        let caller = thread.name().expect("the test case's name");
+        let flags = ["--include-ignored", "--nocapture", "--test-threads=1"];
+        let exact = ["--exact", caller].into_iter().chain(flags);
+        if let Ok(parent) = std::env::var(ALONE)
+            && std::env::args_os().skip(1).eq(exact)
+        {
+            assert_eq!(parent, caller, "the guard names its own case");
+            assert_eq!(name, caller, "the guard names its own case");
             println!("\n{ENTERED}");
             return false;
         }
         let ran = Command::new(std::env::current_exe().expect("the test binary's path"))
-            .args(["--exact", &name, "--include-ignored"])
-            .args(["--nocapture", "--test-threads=1"])
-            .env(ALONE, &name)
+            .args(["--exact", &name])
+            .args(flags)
+            .env(ALONE, caller)
             .output()
             .expect("the isolated case runs");
         let out = String::from_utf8_lossy(&ran.stdout);
@@ -6114,9 +6116,10 @@ mod cq_17_a_root_has_one_owning_process {
             Ok(false) => panic!("a red body"),
             ran => failed(ran, &["left: (Some(101), 1)", "a red body"]),
         }
-        let other = "a_command_meets_the_lease_of_its_own_root_alone";
-        let other = catch_unwind(|| reran_alone(other));
-        failed(other, &["the guard names its own case"]);
+        let other = || reran_alone("a_command_meets_the_lease_of_its_own_root_alone");
+        failed(catch_unwind(other), &["the guard names its own case"]);
+        let missing = catch_unwind(|| reran_alone("a_case_of_no_name"));
+        failed(missing, &["left: (Some(0), 0)", "right: (Some(0), 1)"]);
     }
 
     #[test]
