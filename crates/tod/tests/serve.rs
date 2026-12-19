@@ -6044,7 +6044,10 @@ mod cq_17_a_root_has_one_owning_process {
     fn refused(ran: &Ran, word: &str) {
         assert_eq!(ran.status.code(), Some(3), "{word}: {ran:?}");
         let err = String::from_utf8_lossy(&ran.stderr);
-        assert_eq!(err, format!("tod {word}: the service holds the root\n"));
+        assert_eq!(
+            err,
+            format!("tod {word}: another process holds the root, and no front is named for it\n")
+        );
         assert!(ran.stdout.is_empty(), "{word}: {ran:?}");
     }
 
