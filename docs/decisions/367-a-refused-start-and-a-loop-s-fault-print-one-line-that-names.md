@@ -46,7 +46,7 @@ The lines, with the root `/r`, behind `tod serve: `:
 |---|---|
 | the root does not resolve | `root: /r: <the error>` |
 | `var` or `var/tod` cannot be made or is refused (in the wiring, and again in the set-up with the word `stores`) | `root: /r/var: a directory, mode 0750, user 1000: permission denied` |
-| the read of the run's user (in the wiring, and in the set-up with the word `stores`) | `root: the run's user: <the error>` |
+| the read of the run's user (once, as the layout is built; the wiring prints it) | `root: the run's user: <the error>` |
 | the service's lock's call failed | `root: /r/var/tod: <the kind>` |
 | the write of `starting`, or the settled write | `root: /r/var/tod/health.json: <the error>` |
 | `var/tod/client` cannot be made | `listener: /r/var/tod/client: <the error>` |
@@ -89,9 +89,11 @@ Under a limit of 8 to 28 open files a start meets "too many open files" (error 2
 needs a descriptor it cannot get. Each such end is one of the refusals above and prints its line: the system's
 error where the call hands one on, and the fixed text where the call hands on a category alone (`unreadable`
 for the host's reads of the mask and of the file system, the reader's fault word for a reference, the kind for
-the bind, the fixed text for the registration's first three reads). With `stores`: the random device, the
-host's reads of the mask and of the file system, the sync and the listing of `var/tod`, the read of the run's
-user, the stores' open, the blob root's handle and the registration's reads. With `spool`: the spool's open in
+the bind, the fixed text for the registration's first three reads). With `root`, at status 1 ahead of the first
+health file: the read of the run's user (once, as the layout is built; the wiring prints it), where the start
+cannot get the two descriptors of the pipe that the read makes. With `stores`: the random device, the
+host's reads of the mask and of the file system, the sync and the listing of `var/tod`, the stores' open, the
+blob root's handle and the registration's reads. With `spool`: the spool's open in
 the set-up, and the open and the shared lock of the spool's directory and the producer's handle. With
 `listener`: the making of `var/tod/client`, the reads of the key and of the chain reference, and the bind. With
 `sink` or `gate`: the sink's pin and its open, and the read of the anchor reference. At status 1 behind
