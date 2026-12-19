@@ -1,4 +1,4 @@
-use super::{ALL, ANA, BEN, Case, Outcome, config, make, provider, same};
+use super::{ALL, ANA, BEN, Case, NOTES, Outcome, config, make, provider, same};
 use crate::consumer::{BindEnd, FindEnd, Why};
 use crate::flaw::Flaw;
 use crate::provider::Outage;
@@ -63,9 +63,57 @@ fn a_bind_with_no_reply_ends_at_its_wait(flaw: Flaw) -> Outcome {
     Ok(())
 }
 
+fn a_refusal_states_its_cause(flaw: Flaw) -> Outcome {
+    let refusal = |lay: fn(&mut World), principal| {
+        let mut world = World::new(provider());
+        lay(&mut world);
+        let mut consumer = make(config(&[]), flaw);
+        let end = consumer.bind(&mut world, principal, &ALL, None);
+        (end, consumer.binding().is_some())
+    };
+    let untrusted = refusal(|world| world.provider.workspaces.clear(), ANA);
+    same!(untrusted, (BindEnd::Refused(Refusal::Workspace), false));
+    let unknown = refusal(|_| {}, "eve");
+    same!(unknown, (BindEnd::Refused(Refusal::Principal), false));
+    let ungranted = refusal(
+        |world| drop(world.provider.grants.insert(ANA, [].into())),
+        ANA,
+    );
+    same!(ungranted, (BindEnd::Refused(Refusal::Scope), false));
+    let mut world = World::new(provider());
+    world.provider.needs_session = true;
+    let mut consumer = make(config(&[]), flaw);
+    let end = consumer.bind(&mut world, ANA, &ALL, None);
+    same!(end, BindEnd::Refused(Refusal::Session));
+    let end = consumer.bind(&mut world, ANA, &ALL, Some("s1"));
+    same!(end, BindEnd::Bound);
+    Ok(())
+}
+
+fn a_binding_wider_than_asked_is_passed_over(flaw: Flaw) -> Outcome {
+    let mut world = World::new(provider());
+    world.provider.controls.widens = true;
+    let mut consumer = make(config(&[]), flaw);
+    let end = consumer.bind(&mut world, ANA, &[NOTES], None);
+    same!(end, BindEnd::NoReply);
+    same!(consumer.binding(), None);
+    same!(world.now, 5);
+    Ok(())
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, lays, run| Case { name, lays, run };
     vec![
+        case(
+            "a_refusal_states_its_cause",
+            "a refusal at Bind for another cause",
+            a_refusal_states_its_cause,
+        ),
+        case(
+            "a_binding_wider_than_asked_is_passed_over",
+            "a binding wider than asked",
+            a_binding_wider_than_asked_is_passed_over,
+        ),
         case(
             "an_unsupported_version_is_refused",
             "an incompatible version at Bind, refused",

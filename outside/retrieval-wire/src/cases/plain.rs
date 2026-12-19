@@ -2,7 +2,7 @@ use super::{
     ALL, ANA, BEN, Case, MAIL, NOTES, ORION, Outcome, bound, config, found, keys, make, need,
     provider, same, shown,
 };
-use crate::consumer::{BindEnd, FindEnd, ReadEnd};
+use crate::consumer::{BindEnd, FindEnd, ReadEnd, Why};
 use crate::flaw::Flaw;
 use crate::step::{Evidence, Verdict};
 use crate::wire::{
@@ -163,6 +163,16 @@ fn another_principal_starts_with_nothing_kept(flaw: Flaw) -> Outcome {
     Ok(())
 }
 
+fn an_own_record_that_was_not_offered_is_rejected(flaw: Flaw) -> Outcome {
+    let mut world = World::new(provider());
+    world.provider.controls.offers_all = true;
+    let mut consumer = make(config(&[Key("o2")]), flaw);
+    same!(consumer.bind(&mut world, ANA, &ALL, None), BindEnd::Bound);
+    let end = consumer.find(&mut world, "orion", &ALL, 9, 5);
+    same!(end, FindEnd::Rejected(Why::Unoffered));
+    Ok(())
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, lays, run| Case { name, lays, run };
     vec![
@@ -208,6 +218,11 @@ pub fn cases() -> Vec<Case> {
             "another_principal_starts_with_nothing_kept",
             "own: a second principal",
             another_principal_starts_with_nothing_kept,
+        ),
+        case(
+            "an_own_record_that_was_not_offered_is_rejected",
+            "own: a record the principal may not see, returned though it was not offered",
+            an_own_record_that_was_not_offered_is_rejected,
         ),
     ]
 }

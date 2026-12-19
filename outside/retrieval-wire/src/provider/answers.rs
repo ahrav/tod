@@ -101,7 +101,10 @@ impl Provider {
             Some(lower) => lower,
             None => return BindReply::Refused(Refusal::Version),
         };
-        let sources: Vec<Source> = asked.sources.intersection(granted).copied().collect();
+        let sources: Vec<Source> = match self.controls.widens {
+            true => granted.iter().copied().collect(),
+            false => asked.sources.intersection(granted).copied().collect(),
+        };
         if sources.is_empty() {
             return BindReply::Refused(Refusal::Scope);
         }
@@ -167,6 +170,7 @@ impl Provider {
                 let reached = unreached.is_none_or(|part| !part.contains(key));
                 let shown = !self.hidden.contains(&(scope.principal, source, *key));
                 let offered = source != OWN || find.candidates.contains(key);
+                let offered = offered || self.controls.offers_all;
                 let score = score(find.query, &doc.text);
                 if reached && shown && offered && score > 0 {
                     let hit = Hit {

@@ -25,7 +25,7 @@ fn the_cases_with_no_control_show_one_flaw() {
 #[test]
 fn the_cases_on_the_consumers_own_inputs_show_three_flaws() {
     let (_, own) = split();
-    assert_eq!(own.len(), 2);
+    assert_eq!(own.len(), 3);
     let shown = [
         Flaw::OffersEveryOwnRecord,
         Flaw::KeepsAcrossBind,
@@ -37,7 +37,7 @@ fn the_cases_on_the_consumers_own_inputs_show_three_flaws() {
 #[test]
 fn the_control_cases_show_every_flaw_but_the_offer_of_every_own_record() {
     let controls = controls();
-    assert_eq!(controls.len(), 29);
+    assert_eq!(controls.len(), 33);
     let passed = |(flaw, _, _): &&(Flaw, &str, bool)| red(&controls, *flaw).is_empty();
     let passed: Vec<Flaw> = FLAWS.iter().filter(passed).map(|entry| entry.0).collect();
     assert_eq!(passed, [Flaw::OffersEveryOwnRecord]);
@@ -103,10 +103,12 @@ fn a_consumer_that_sees_the_rows_alone_fails_these_cases() {
     cases.extend(controls());
     let both = [
         "find_keeps_the_limit",
+        "a_refusal_states_its_cause",
         "an_unsupported_version_is_refused",
         "a_reply_to_an_earlier_bind_is_passed_over",
     ];
     let again = [
+        "a_source_outside_the_grant_answers_as_denied",
         "a_denial_is_told_and_asked_once",
         "a_gap_of_an_unneeded_source_is_recorded",
     ];

@@ -49,6 +49,8 @@ pub struct Controls {
     pub stray: Stray,
     pub delay: Tick,
     pub echo: bool,
+    pub widens: bool,
+    pub offers_all: bool,
     pub silent_change: bool,
     pub hidden_reads_denied: bool,
     pub overfull: bool,

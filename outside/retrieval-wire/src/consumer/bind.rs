@@ -29,15 +29,16 @@ impl Consumer {
         };
         link.send(Request::Bind(bind));
         let until = link.now() + self.config.bind_wait;
+        let rows_alone = self.rows_alone().is_some();
         loop {
             let binding = match link.wait(until) {
                 Event::Deadline => return BindEnd::NoReply,
                 Event::Cancel => return BindEnd::Cancelled,
+                Event::Reply(Reply::Bind(BindReply::Refused(_))) if rows_alone => {
+                    return BindEnd::Refused(Refusal::Scope);
+                }
                 Event::Reply(Reply::Bind(BindReply::Refused(cause))) => {
-                    return BindEnd::Refused(match self.rows_alone() {
-                        Some(_) => Refusal::Scope,
-                        None => cause,
-                    });
+                    return BindEnd::Refused(cause);
                 }
                 Event::Reply(Reply::Bind(BindReply::Bound(binding))) => binding,
                 Event::Reply(reply) => {
@@ -49,7 +50,7 @@ impl Consumer {
             let same = granted.workspace == asked.workspace && granted.principal == principal;
             let within = granted.sources.is_subset(&asked.sources)
                 && granted.operations.is_subset(&asked.operations);
-            let ours = (same || self.rows_alone().is_some()) && within;
+            let ours = (same || rows_alone) && within;
             if self.flaw != Flaw::AnyBinding && !ours {
                 self.record.push(Entry::Ignored(None));
                 continue;

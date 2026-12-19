@@ -1,7 +1,8 @@
 use super::{
-    ALL, Case, MAIL, NOTES, ORION, Outcome, bound, found, keys, need, passed_over, provider, same,
+    ALL, ANA, Case, MAIL, NOTES, ORION, Outcome, bound, config, found, keys, make, need,
+    passed_over, provider, same,
 };
-use crate::consumer::{Entry, FindEnd, Lack, Lacking, Why};
+use crate::consumer::{BindEnd, Entry, FindEnd, Lack, Lacking, Why};
 use crate::flaw::Flaw;
 use crate::provider::{Outage, Stray};
 use crate::step::{Evidence, Verdict};
@@ -204,10 +205,45 @@ fn a_gap_of_an_unneeded_source_is_recorded(flaw: Flaw) -> Outcome {
     Ok(())
 }
 
+fn a_reply_at_the_deadline_is_in_time(flaw: Flaw) -> Outcome {
+    let (mut world, mut consumer) = bound(flaw, provider())?;
+    world.provider.controls.delay = 4;
+    let start = world.now;
+    let found = found(consumer.find(&mut world, "orion", &ALL, 9, 5))?;
+    same!(keys(&found.hits), ORION.to_vec());
+    same!(world.now, start + 5);
+    Ok(())
+}
+
+fn a_source_outside_the_grant_answers_as_denied(flaw: Flaw) -> Outcome {
+    let mut world = crate::world::World::new(provider());
+    world.provider.grants.insert(ANA, [NOTES, OWN].into());
+    let mut consumer = make(config(&[]), flaw);
+    same!(consumer.bind(&mut world, ANA, &ALL, None), BindEnd::Bound);
+    let granted = consumer
+        .binding()
+        .map(|binding| binding.scope.sources.clone());
+    same!(granted, Some([NOTES, OWN].into()));
+    let found = found(consumer.find(&mut world, "orion", &ALL, 9, 5))?;
+    same!(found.gaps, vec![gap(MAIL, Cause::Denied)]);
+    same!(found.sources[&MAIL], NO_COVER);
+    Ok(())
+}
+
 pub fn cases() -> Vec<Case> {
     let case = |name, lays, run| Case { name, lays, run };
     let other_id = "a reply with another request id";
     vec![
+        case(
+            "a_reply_at_the_deadline_is_in_time",
+            "a reply at its deadline",
+            a_reply_at_the_deadline_is_in_time,
+        ),
+        case(
+            "a_source_outside_the_grant_answers_as_denied",
+            "a denial, by a grant narrower than asked",
+            a_source_outside_the_grant_answers_as_denied,
+        ),
         case(
             "a_part_is_told_from_the_whole",
             "partial coverage of one source",
