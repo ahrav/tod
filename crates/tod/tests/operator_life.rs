@@ -100,7 +100,6 @@ fn child() {
     let root = std::env::current_dir().expect("the child's working directory");
     let notes = std::env::var(NOTES).expect("the parent names the notes file");
     let base = std::env::var(BASE).ok().and_then(|text| text.parse().ok());
-    let tls = support::read_tls();
     let open = || {
         let mut options = File::options();
         let file = options.create(true).append(true).open(&notes);
@@ -143,9 +142,12 @@ fn child() {
         wait,
         stops,
         fns: HostFns::system(),
+        read_deadline: tod::serve::READ_DEADLINE,
+        read_wait: Box::new(tod_reference_reader::Ended::within),
     };
+    let (references, client) = support::given();
     note(&mut open(), "entry");
-    let status = tod::serve::entry(words, &root, host, tls);
+    let status = tod::serve::entry(words, &root, host, references, &client);
     std::process::exit(i32::from(status));
 }
 
@@ -227,11 +229,13 @@ struct Live {
     child: Child,
     spawned: u64,
     lined: u64,
+    _stand_in: support::StandIn,
 }
 
 fn start(root: &Path, notes: &Path, base: u64) -> Live {
-    let keys = support::keys().text();
+    let stand_in = support::StandIn::serving(&support::keys());
     let mut command = support::rerun(CHILD, UP, root, &support::LINE);
+    support::give(&mut command, &stand_in, &support::references());
     command
         .env(NOTES, notes)
         .env(BASE, base.to_string())
@@ -240,7 +244,6 @@ fn start(root: &Path, notes: &Path, base: u64) -> Live {
         .stderr(Stdio::piped());
     let spawned = now_ms();
     let mut child = Child::within(command, UP, LIFE);
-    child.feed(keys.as_bytes());
     loop {
         let line = child.read_line(OUT, "");
         let line = line.unwrap_or_else(|stopped| panic!("the start: {}", stopped.why));
@@ -250,6 +253,7 @@ fn start(root: &Path, notes: &Path, base: u64) -> Live {
                 child,
                 spawned,
                 lined,
+                _stand_in: stand_in,
             };
         }
     }
