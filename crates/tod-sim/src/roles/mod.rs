@@ -444,6 +444,19 @@ pub(crate) fn found(ctx: &mut SlotContext, answer: Found) -> Result<(), Failure>
     stands(answer, window)
 }
 
+pub(crate) fn settled(
+    ctx: &mut SlotContext,
+    sent: Option<&Result<OperationState, KernelError>>,
+) -> Result<(), Failure> {
+    match sent {
+        Some(Ok(state)) => found(ctx, Found::Settled(*state)),
+        Some(Err(KernelError::OutcomeUnknown)) => {
+            found(ctx, Found::Settled(OperationState::Unknown))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// For `FOUNDS` values other than `0` and `1`, `stands` requires the answer's row to have held at the call's
 /// last new read. A stale row triggers `answer.found`.
 pub(crate) fn stands(answer: Found, window: Window) -> Result<(), Failure> {

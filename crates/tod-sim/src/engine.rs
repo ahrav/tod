@@ -39,7 +39,7 @@ use crate::ports::{
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
-use crate::roles::{Did, Role, classify, fenced};
+use crate::roles::{Did, Role, classify, fenced, settled};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
@@ -1131,6 +1131,7 @@ impl Run {
         let sent = fenced(&mut seat.ctx, Verb::Dispatch(operation), |kernel, lease| {
             kernel.dispatch(lease, operation)
         });
+        let verdict = settled(&mut seat.ctx, sent.as_ref());
         let words = seat.ctx.take_changed();
         {
             let mut core = self.core();
@@ -1141,8 +1142,10 @@ impl Run {
             core.changed();
             core.count(witness::REFUSAL_SENT_AGAIN);
         }
-        if let Some(Err(error)) = sent
-            && let Err(failure) = classify(&error, false)
+        let refused = sent
+            .and_then(Result::err)
+            .map(|error| classify(&error, false));
+        if let Some(failure) = verdict.err().or_else(|| refused.and_then(Result::err))
             && !self.fail_at_bound()
         {
             self.fail(failure);
@@ -1923,7 +1926,8 @@ impl Engine for Run {
                 core.lost_send = None;
             }
             Self::watch_stale(&mut core, slot, call, outcome);
-            if applied
+            let reached = matches!(call.method, Method::Deliver | Method::Lookup);
+            if (applied || reached)
                 && core.flights.contains_key(&slot)
                 && let Some(held) = core.windows.get_mut(&slot)
             {

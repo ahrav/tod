@@ -1239,6 +1239,85 @@ fn the_window_of_a_found_wait_ends_where_its_call_applies_a_commit() {
     assert_eq!((*second, *found), (Some(Open), expected), "{text}");
 }
 
+/// The host commits `Dispatched` before `reconcile(id)`, so reconciliation starts with an already-dispatched
+/// operation.
+#[test]
+fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_destination() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    use tod_core::records::OperationState::{Confirmed, Dispatched, Failed, Unknown};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut calls) = (None, 0);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if calls == 3 {
+            return None;
+        }
+        calls += 1;
+        let looked = calls == 1;
+        if looked {
+            let host = ctx.world().host().record_store();
+            let key = Key::Operation(id);
+            let intent = host.get(&key).expect("a read").expect("the intent");
+            let Record::Operation(mut operation) = intent.record().clone() else {
+                panic!("an operation row");
+            };
+            operation.state = Dispatched;
+            let expect = Expect::Version(intent.version());
+            let mark = Transaction::new().put(Record::Operation(operation), expect);
+            host.commit(mark).expect("the mark");
+        }
+        let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+            if looked {
+                kernel.reconcile(id)
+            } else {
+                kernel.dispatch(&lease, id)
+            }
+        });
+        let stages = [Confirmed, Failed, Unknown].map(Stage::Settled);
+        let state = answer.as_ref().ok().copied();
+        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
+        Some(taken(answer.map(|_| ())))
+    });
+    let mut dispatched = scenario(vec![vec![pump(), role]], one_arrival());
+    dispatched.profile.drawn_crashes = false;
+    let report = run(dispatched, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |held: bool| Window {
+        passed: !held,
+        refused: held,
+        fresh: at(held, true),
+        ahead: at(held, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let [(looked, reached), (first, marked), (second, found)] = &windows[..] else {
+        panic!("three dispatches: {windows:?} {text}");
+    };
+    let standing = |windows: &[Option<Window>; 3]| windows.map(|window| window.is_some());
+    assert_eq!(
+        (*looked, standing(reached)),
+        (Some(Dispatched), [false; 3]),
+        "{text}"
+    );
+    assert_eq!(
+        (*first, standing(marked)),
+        (Some(Confirmed), [false; 3]),
+        "{text}"
+    );
+    let expected = [true, false, false].map(|held| Some(window(held)));
+    assert_eq!((*second, *found), (Some(Confirmed), expected), "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

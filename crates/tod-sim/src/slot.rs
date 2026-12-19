@@ -12,8 +12,8 @@ use tod_core::ports::record_store::{
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, Event, EventStatus, EvidenceRef, FencingToken, Key,
-    Link, OperationId, OperationState::Intended, Origin, Scope, ScopeId, Serves, SourceId, Task,
-    TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
+    Link, Operation, OperationId, OperationState, OperationState::Intended, Origin, Scope, ScopeId,
+    Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -578,11 +578,12 @@ pub enum Ground {
 }
 
 /// `Found::Sent` witnesses a matching operation past `Intended`; `Found::Stored` carries the matching wait's
-/// state.
+/// state; `Found::Settled` carries the `Confirmed`, `Failed` or `Unknown` state of the dispatched operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Found {
     Sent,
     Stored(WaitState),
+    Settled(OperationState),
 }
 
 impl Found {
@@ -593,11 +594,18 @@ impl Found {
         Self::Stored(WaitState::Cancelled),
     ];
 
+    pub const SETTLED: [Self; 3] = [
+        Self::Settled(OperationState::Confirmed),
+        Self::Settled(OperationState::Failed),
+        Self::Settled(OperationState::Unknown),
+    ];
+
     #[must_use]
     pub const fn stage(self) -> Stage {
         match self {
             Self::Sent => Stage::Sent,
             Self::Stored(state) => Stage::Stored(state),
+            Self::Settled(state) => Stage::Settled(state),
         }
     }
 }
@@ -609,7 +617,9 @@ fn fenced(held: &Task, token: FencingToken) -> bool {
 }
 
 /// Under a lease that `fenced` accepts, `found` returns `Sent` for a request whose operation of `task` at the
-/// destination is past `Intended`, and `Stored` with the state of the wait that `task` registered.
+/// destination is past `Intended`, `Stored` with the state of the wait that `task` registered, and `Settled`
+/// with the state of a dispatched operation of `task` in the task's compartment that is `Confirmed`, `Failed`
+/// or `Unknown`.
 #[must_use]
 pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Found> {
     let held = view.task(task)?;
@@ -626,6 +636,12 @@ pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) ->
         Verb::RegisterWait(id) => {
             let stored = view.wait(*id).filter(|stored| stored.task == task);
             stored.map(|stored| Found::Stored(stored.state))
+        }
+        Verb::Dispatch(id) => {
+            let own =
+                |stored: &&Operation| stored.task == task && stored.compartment == held.compartment;
+            let answer = Found::Settled(view.operation(*id).filter(own)?.state);
+            Found::SETTLED.contains(&answer).then_some(answer)
         }
         _ => None,
     }
@@ -915,6 +931,7 @@ pub fn grounds(
     let answers: &[Found] = match verb {
         Verb::RequestEffect(_) => &[Found::Sent],
         Verb::RegisterWait(_) => &Found::STORED,
+        Verb::Dispatch(_) => &Found::SETTLED,
         _ => &[],
     };
     if let Some(lease) = lease {
@@ -2500,6 +2517,79 @@ mod tests {
                 answer: Stored(WaitState::Open),
             };
             assert_eq!(holding, [ground]);
+        }
+
+        #[test]
+        fn found_gives_the_settled_state_of_a_dispatched_operation_of_the_leased_task() {
+            use tod_core::records::OperationState::{
+                Confirmed, Dispatched, Failed, Intended, Unknown,
+            };
+            use tod_core::records::TaskState::Running;
+            let token = FencingToken::INITIAL.successor().expect("a token");
+            let leased = |holder: bool| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = Running;
+                held.fencing_token = token;
+                if holder {
+                    held.lease_holder = tod_core::records::WorkerId::mint(START, 40);
+                    held.lease_expires_at = Some(START);
+                }
+                Record::Task(held)
+            };
+            let stored = |state, edit: fn(&mut Operation)| {
+                let mut held = operation();
+                held.state = state;
+                edit(&mut held);
+                Record::Operation(held)
+            };
+            let verb = Verb::Dispatch(operation().id);
+            let of = |rows: Vec<Record>| found(&snapshot(rows), task(), token, &verb);
+            let own = |state| stored(state, |_| ());
+            for state in [Confirmed, Failed, Unknown] {
+                let settled = Some(Found::Settled(state));
+                assert_eq!(of(vec![leased(true), own(state)]), settled);
+                assert_eq!(of(vec![own(state)]), None);
+                assert_eq!(of(vec![leased(false), own(state)]), None);
+                let next = token.successor().expect("a token");
+                let view = snapshot(vec![leased(true), own(state)]);
+                assert_eq!(found(&view, task(), next, &verb), None);
+                let foreign = stored(state, |held| {
+                    held.task = TaskId::mint(START, 30).expect("a time inside the id range");
+                });
+                assert_eq!(of(vec![leased(true), foreign]), None);
+                let elsewhere = stored(state, |held| {
+                    let other = ScopeId::mint(START, 31).expect("a time inside the id range");
+                    held.compartment = CompartmentId::of(other);
+                });
+                assert_eq!(of(vec![leased(true), elsewhere]), None);
+            }
+            assert_eq!(of(vec![leased(true)]), None);
+            assert_eq!(of(vec![leased(true), own(Intended)]), None);
+            assert_eq!(of(vec![leased(true), own(Dispatched)]), None);
+            let lease = Lease::new(task(), token, START);
+            let held = snapshot(vec![leased(true), own(Failed)]);
+            let opened = grounds(&verb, Some(&lease), &held, false);
+            let answers: Vec<_> = opened.iter().map(Ground::stage).collect();
+            let states = Found::SETTLED.map(Found::stage);
+            assert_eq!(answers[answers.len() - 3..], states);
+            let found = |ground: &&Ground| matches!(ground, Ground::Found { .. });
+            let holding: Vec<_> = opened.iter().filter(found).collect();
+            let holding: Vec<_> = holding
+                .into_iter()
+                .filter(|ground| ground.holds(&held))
+                .collect();
+            let ground = Ground::Found {
+                task: task(),
+                token,
+                verb: verb.clone(),
+                answer: Found::Settled(Failed),
+            };
+            assert_eq!(holding, [&ground]);
+            assert!(
+                !grounds(&verb, None, &held, false)
+                    .iter()
+                    .any(|ground| found(&ground))
+            );
         }
 
         fn finding() -> SubjectId {

@@ -25,7 +25,7 @@ use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
-    finish, found, planned, step_verb, unclassified, windowed,
+    finish, found, planned, settled, step_verb, unclassified, windowed,
 };
 use crate::slot::{Attempt, Found, Phase, SlotContext};
 
@@ -825,6 +825,7 @@ impl Run {
                 kernel.dispatch(lease, operation)
             });
             hold(&self.sending, SENDING).remove(&operation);
+            settled(ctx, sent.as_ref())?;
             if failed && sent == Some(Ok(OperationState::Failed)) {
                 ctx.count(witness::FAILED_AGAIN);
             }

@@ -6,6 +6,7 @@ use tod_sim::engine::witness::{
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS};
 use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::FAILED_AGAIN;
+use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED};
 use tod_sim::scenarios::refusals::{I2_FAILED, I2_REFUSED, cases};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
@@ -52,6 +53,17 @@ fn every_dev_seed_passes_and_a_refused_send_stores_failed_under_its_own_mark() {
     }
     assert!(
         counted[REFUSAL_FAILED] < counted[REFUSED_SEND],
+        "{counted:?}"
+    );
+}
+
+#[test]
+fn every_dev_seed_holds_each_settled_answer_at_the_last_new_read_of_its_call() {
+    let counted = swept(I2_REFUSED, &[FAILED_AGAIN, FOUND_STALE, FOUND_UNREPEATED]);
+    assert!(counted[FAILED_AGAIN] >= 2, "{counted:?}");
+    assert_eq!(
+        counted[FOUND_STALE] + counted[FOUND_UNREPEATED],
+        0,
         "{counted:?}"
     );
 }
