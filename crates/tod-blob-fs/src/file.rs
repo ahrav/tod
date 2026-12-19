@@ -196,14 +196,14 @@ impl FsBlobStore {
                     mode |= bits;
                     linked = linked.and(single(&found));
                     journal |= suffix == "-journal";
-                    let read = suffix == "-wal" && bits & 0o400 == 0;
+                    let unreadable = suffix == "-wal" && bits & 0o400 == 0;
                     if suffix == "-wal" {
                         log = Some((found.uid(), found.len()));
                     }
                     if found.len() == 0 && bits & 0o777 != OWNER_FILE {
                         masked.push((sidecar(&path, suffix), found));
                     } else {
-                        protected |= bits & 0o200 == 0 || read;
+                        protected |= bits & 0o200 == 0 || unreadable;
                     }
                 }
             }
@@ -636,7 +636,8 @@ impl FsBlobStore {
         let count = u64::try_from(found.len()).unwrap_or(u64::MAX);
         if file.nlink().saturating_sub(1) != count {
             let again = fs::symlink_metadata(path).map_err(OpenError::io(METADATA))?;
-            if again.nlink().saturating_sub(1) != count {
+            let moved = (again.dev(), again.ino()) != (file.dev(), file.ino());
+            if moved || again.nlink().saturating_sub(1) != count {
                 return Err(OpenError::unsupported(LINKED_FILE));
             }
         }

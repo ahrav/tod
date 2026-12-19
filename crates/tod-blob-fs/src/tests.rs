@@ -10451,6 +10451,79 @@ mod admission {
     }
 
     #[test]
+    fn a_refusal_that_changes_nothing_answers_ahead_of_the_sweep() {
+        const BOUND: u64 = 32 + (4_096 * (u16::MAX as u64 - 8) + 4_062) * 536;
+        let rows = [
+            ("mode bits", answer(OpenError::ModeBits)),
+            (
+                "journal",
+                answer(OpenError::Unsupported {
+                    check: "refuse a rollback journal",
+                }),
+            ),
+            (
+                "log without its write bit",
+                answer(OpenError::Unsupported { check: WRITES }),
+            ),
+            (
+                "log past the bound",
+                answer(OpenError::Failed {
+                    step: "check the log's length",
+                    class: ErrorClass::Other,
+                    code: 0,
+                }),
+            ),
+        ];
+        for (row, expected) in rows {
+            let (dir, root, at, file) = fixture(&format!("ahead_of_the_sweep_{row}"), 311);
+            let leftover = linked_to(&dir, &file, root.join(".new-5-0.db"));
+            let (log, journal) = (sidecar(&file, "-wal"), sidecar(&file, "-journal"));
+            match row {
+                "mode bits" => mode(&file, 0o640),
+                "journal" => owner_file(&journal, b"a rollback journal"),
+                "log without its write bit" => {
+                    framed(&file);
+                    mode(&log, 0o400);
+                }
+                _ => {
+                    owner_file(&log, b"");
+                    let sparse = OpenOptions::new().write(true).open(&log);
+                    let sparse = sparse.expect("open the log");
+                    sparse
+                        .set_len(BOUND + 536)
+                        .expect("set the log past the bound");
+                }
+            }
+            let before = listing(&root);
+            let store = open(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(PAYLOAD)),
+                Err(expected),
+                "{row}"
+            );
+            assert_eq!(store.fault(), None, "{row}");
+            assert!(
+                listing(&root) == before,
+                "{row}: the leftover and every byte stay"
+            );
+            match row {
+                "mode bits" => mode(&file, 0o600),
+                "journal" => fs::remove_file(&journal).expect("remove the journal"),
+                "log without its write bit" => mode(&log, 0o600),
+                _ => fs::remove_file(&log).expect("remove the long log"),
+            }
+            reads(&store, at, PAYLOAD);
+            assert!(
+                gone(&leftover),
+                "{row}: the sweep runs once the refusal ends"
+            );
+            assert_eq!(links(&file), 1, "{row}");
+            drop(store);
+            dir.finish();
+        }
+    }
+
+    #[test]
     fn a_sweep_stopped_at_a_removal_is_finished_by_the_next_handle() {
         for failed in [0, 1] {
             let (dir, root, at, file) = fixture(&format!("a_sweep_stopped_at_{failed}"), 302);
@@ -10905,8 +10978,13 @@ mod admission {
         for row in ENTRIES {
             calls.set(0);
             let (refusal, held, second) = plant(&dir, &log, &aside, row);
+            let before = (listing(&root), listing(&dir));
             assert_eq!(log_entry(&log, opener).err(), Some(refusal), "{row}");
             assert_eq!(calls.get(), 0, "{row}: the refusal opens nothing");
+            assert!(
+                (listing(&root), listing(&dir)) == before,
+                "{row}: every name and byte as found"
+            );
             drop(held);
             unplant(&log, &aside, row, second);
         }
@@ -10989,12 +11067,21 @@ mod admission {
             store.get(at, &ContentHash::of(PAYLOAD)),
             Err(refused.clone())
         );
-        assert_eq!(store.put(at, LATER), Err(refused));
+        assert_eq!(store.put(at, LATER), Err(refused.clone()));
         assert_eq!(store.fault(), None);
         assert!(
             listing(&root) == before,
             "the file and the log stay as found"
         );
+        mode(&file, 0o200);
+        let unreadable = listing(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Err(refused),
+            "the log's length answers ahead of the engine's failed open of a file at 0200"
+        );
+        assert!(listing(&root) == unreadable, "the files stay as found");
+        mode(&file, 0o600);
         sparse.set_len(BOUND).expect("set the log to the bound");
         drop(sparse);
         reads(&store, at, PAYLOAD);
