@@ -4481,12 +4481,12 @@ mod directory_sync {
                 .expect("adopt beside the emptied log");
             let mut expected = unfilled.order();
             expected.retain(|name| name != "page_count");
-            let reading = ["wal_checkpoint = noop", "page_size"];
+            let reading = ["page_size"];
             let pass = ["busy_timeout", "wal_checkpoint", "busy_timeout"];
             expected.extend(reading.into_iter().chain(pass).map(str::to_owned));
             assert_eq!(
                 order, expected,
-                "the pragmas of a call beside an empty log, less the length check's page count, then the second write's reading and page size, then one checkpoint between the two reads of the busy timeout"
+                "the pragmas of a call beside an empty log, less the length check's page count, then the second write's page size, then one checkpoint between the two reads of the busy timeout"
             );
             drop((second, store, peer));
             remove(&dir);
@@ -5030,14 +5030,12 @@ mod directory_sync {
             assert_eq!(
                 observed,
                 [
-                    "wal_checkpoint = noop",
-                    "a row of wal_checkpoint",
                     "busy_timeout",
                     "wal_checkpoint",
                     "a row of wal_checkpoint",
                     "busy_timeout"
                 ],
-                "the reading's row, then the statement's row beside the waiting peer, ahead of the denied read"
+                "the statement answers a row beside the waiting peer, ahead of the denied read"
             );
             remove(&dir);
 
@@ -5652,15 +5650,10 @@ mod directory_sync {
         #[test]
         fn a_refused_read_of_the_timeout_or_statement_refuses_the_step_and_keeps_the_bytes() {
             let legs: [(&str, &[&str]); 2] = [
-                ("busy_timeout", &["wal_checkpoint = noop", "busy_timeout"]),
+                ("busy_timeout", &["busy_timeout"]),
                 (
                     "wal_checkpoint",
-                    &[
-                        "wal_checkpoint = noop",
-                        "busy_timeout",
-                        "wal_checkpoint",
-                        "busy_timeout",
-                    ],
+                    &["busy_timeout", "wal_checkpoint", "busy_timeout"],
                 ),
             ];
             for (name, runs) in legs {
@@ -6192,13 +6185,13 @@ mod directory_sync {
                 let store = store.expect("the call");
                 assert_eq!(
                     syncs.calls(),
-                    [("log", Some(1)), ("log", Some(0)), ("directory", Some(0))],
-                    "the log's one byte written back and synced, the emptied log, then the directory; adopted: {adopted}"
+                    [("log", Some(0)), ("directory", Some(0))],
+                    "the emptied log, then the directory; adopted: {adopted}"
                 );
                 assert_eq!(
                     moved.get(),
                     Some(true),
-                    "the log's time has moved at its first sync, so its one byte was written; adopted: {adopted}"
+                    "the log's time has moved at its first sync, by the pass's truncation; adopted: {adopted}"
                 );
                 assert!(holds(&store, 1), "the record reads; adopted: {adopted}");
                 drop(store);
@@ -7005,7 +6998,7 @@ mod directory_sync {
                 "a peer's BEGIN IMMEDIATE with no busy wait answers busy at the sync of the log written again, and takes the write lock at the sync of the emptied log"
             );
             let expected = [
-                "wal_checkpoint(NOOP)".to_owned(),
+                "Unknown".to_owned(),
                 "Begin".to_owned(),
                 format!("the log at {full}, moved: true"),
                 "Rollback".to_owned(),
@@ -7024,7 +7017,7 @@ mod directory_sync {
             assert_eq!(
                 tail,
                 Some(&expected[..]),
-                "the reading, the write lock, the written log's sync, the rollback, the pass and its sync, then the directory: {found:?}"
+                "the checks' last transaction statement, the write lock, the written log's sync, the rollback, the pass and its sync, then the directory: {found:?}"
             );
             drop(store);
             remove(&dir);
@@ -7085,18 +7078,18 @@ mod directory_sync {
 
         #[test]
         fn a_denied_statement_of_the_second_write_refuses_the_step_ahead_of_the_pass() {
-            for statement in ["reading", "page size", "begin", "rollback"] {
+            for statement in ["page size", "begin", "rollback"] {
                 let dir = logged_store("second-write-denied");
                 let mut connection = connect(&dir);
                 let (mut read, mut denied) = (false, false);
                 let hook = move |context: AuthContext<'_>| {
                     let at = match context.action {
                         AuthAction::Pragma {
-                            pragma_name: "wal_checkpoint",
-                            pragma_value: Some("NOOP"),
+                            pragma_name: "journal_mode",
+                            ..
                         } => {
                             read = true;
-                            "reading"
+                            ""
                         }
                         AuthAction::Pragma {
                             pragma_name: "page_size",
@@ -7246,8 +7239,8 @@ mod directory_sync {
                     let hook = move |context: AuthContext<'_>| {
                         match context.action {
                             AuthAction::Pragma {
-                                pragma_name: "wal_checkpoint",
-                                pragma_value: Some("NOOP"),
+                                pragma_name: "journal_mode",
+                                ..
                             } => read = true,
                             AuthAction::Transaction {
                                 operation: TransactionOperation::Begin,
@@ -7299,7 +7292,7 @@ mod directory_sync {
         }
 
         #[test]
-        fn the_second_write_puts_each_piece_back_at_its_own_offset() {
+        fn a_refusal_by_the_salts_writes_nothing_into_a_file_of_holes() {
             let dir = closed_store("second-write-offsets");
             let writer = connect(&dir);
             writer
@@ -7329,28 +7322,30 @@ mod directory_sync {
                     .expect("give the file the length of the log's frames");
                 file
             };
-            let (written, control) = (holes("written"), holes("control"));
-            for at in (0..covered).step_by(crate::PIECE) {
-                let length = usize::try_from((covered - at).min(piece)).expect("a piece's length");
-                control
-                    .write_all_at(&vec![0; length], at)
-                    .expect("write a piece of the control at its own offset");
-            }
-            control.sync_all().expect("sync the control");
+            let written = holes("written");
+            let blocks = |file: &File| file.metadata().expect("read the file's entry").blocks();
+            let before = blocks(&written);
+            let main = dir.join(FILE_NAME);
+            let found = fs::symlink_metadata(&main).expect("read the store file's entry");
+            let share = crate::Share::take(&found);
             let connection = connect(&dir);
             let sync = |handle: &File| handle.sync_all();
-            let answer = crate::rewrite(&connection, &written, &sync);
-            assert_eq!(answer, Ok(()), "the second write over a file of holes");
-            let blocks = |file: &File| file.metadata().expect("read the file's entry").blocks();
-            let (found, expected) = (blocks(&written), blocks(&control));
-            assert!(
-                found.abs_diff(expected) * 512 < piece,
-                "the second write leaves blocks where a write of each piece at its own offset leaves them: {found} against {expected}"
+            let answer = crate::rewrite(&connection, &main, &written, &sync);
+            assert_eq!(
+                answer,
+                Err(OpenError::setting(
+                    "compare the log with the engine's index"
+                )),
+                "a file of holes holds salts unlike the index's"
+            );
+            assert_eq!(
+                blocks(&written),
+                before,
+                "the refusal leaves the file's count of blocks unchanged"
             );
             drop(connection);
-            for name in ["written", "control"] {
-                fs::remove_file(dir.join(name)).expect("remove the file beside the store");
-            }
+            drop(share);
+            fs::remove_file(dir.join("written")).expect("remove the file beside the store");
             remove(&dir);
         }
 
@@ -7382,59 +7377,16 @@ mod directory_sync {
                 }
             }
             let file = ShortFile::default();
-            let end = 2 * MIB as u64 + 4097;
-            crate::rewrite_prefix(&file, end).expect("rewrite with short writes");
+            let frame = 4_096 + 24;
+            let end = 32 + 600 * frame;
+            let sum = crate::rewrite_prefix(&file, end, frame, &[0; 8]);
+            let sum = sum.expect("rewrite with short writes");
+            assert_eq!(
+                sum,
+                Some([0, 0]),
+                "the sum over a header and 600 frames of zeros"
+            );
             assert_eq!((file.read.get(), file.written.get()), (end, end));
-        }
-
-        #[test]
-        fn a_reading_with_no_frame_count_writes_the_whole_file_back() {
-            let dir = closed_store("second-write-no-count");
-            let plain = Connection::open(dir.join("plain")).expect("open a main file of its own");
-            assert_eq!(
-                reading(&plain),
-                (0, -1, -1),
-                "a main file outside the log's mode gives no frame count"
-            );
-            let path = dir.join("bytes");
-            fs::write(&path, vec![7; 5_000]).expect("write the file");
-            let file = File::options().read(true).write(true).open(&path);
-            let file = file.expect("open the file");
-            let fixed = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-            file.set_modified(fixed)
-                .expect("set the file's modification time");
-            let moved = std::cell::Cell::new(None);
-            let wrote = std::cell::Cell::new(None);
-            let sync = |handle: &File| {
-                wrote.set(Some(written_by_this_thread()));
-                moved.set(Some(handle.metadata()?.modified()? != fixed));
-                handle.sync_all()
-            };
-            let start = written_by_this_thread();
-            let answer = crate::rewrite(&plain, &file, &sync);
-            assert_eq!(answer, Ok(()), "the second write");
-            match (start, wrote.get().expect("the file's sync ran")) {
-                (Some(start), Some(wrote)) => assert!(
-                    wrote.checked_sub(start).is_some_and(|count| count >= 5_000),
-                    "the bytes written between the call's start and the file's sync cover the whole file: {start} to {wrote}"
-                ),
-                _ => assert!(no_proc_io(), "a reading of the bytes written failed"),
-            }
-            assert_eq!(
-                moved.get(),
-                Some(true),
-                "the file's time has moved at its sync"
-            );
-            assert_eq!(
-                fs::read(&path).ok(),
-                Some(vec![7; 5_000]),
-                "the file's bytes"
-            );
-            drop(plain);
-            for name in ["plain", "bytes"] {
-                fs::remove_file(dir.join(name)).expect("remove the file beside the store");
-            }
-            remove(&dir);
         }
 
         #[test]
@@ -7474,7 +7426,7 @@ mod directory_sync {
                     .expect("commit behind the snapshot");
                 if step {
                     let before = bytes(&dir);
-                    let answer = crate::rewrite(&connection, &file, &sync);
+                    let answer = crate::rewrite(&connection, &dir.join(FILE_NAME), &file, &sync);
                     assert_eq!(
                         answer,
                         Err(busy()),
@@ -7630,6 +7582,9 @@ mod directory_sync {
                 let name = leg.name;
                 let dir = logged_store("second-write-ends");
                 let log = dir.join(format!("{FILE_NAME}-wal"));
+                let main = dir.join(FILE_NAME);
+                let found = fs::symlink_metadata(&main).expect("read the store file's entry");
+                let share = crate::Share::take(&found);
                 let mut connection = if name == "read-only" {
                     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -7737,7 +7692,7 @@ mod directory_sync {
                     }
                 };
                 let before = bytes(&dir);
-                let answer = crate::rewrite(&connection, &file, &sync);
+                let answer = crate::rewrite(&connection, &main, &file, &sync);
                 let open = !connection.is_autocommit();
                 let found = (
                     count.load(Ordering::SeqCst),
@@ -7762,6 +7717,7 @@ mod directory_sync {
                         .expect("end the transaction");
                 }
                 drop((peer, connection));
+                drop(share);
                 let (step, class, code) = leg.refused;
                 let refused = OpenError::Failed { step, class, code };
                 assert_eq!(answer, Err(refused), "the refusal; {name}");
@@ -7823,84 +7779,6 @@ mod directory_sync {
         }
 
         #[test]
-        fn a_busy_reading_answers_busy_with_no_write_lock_taken_and_no_byte_written() {
-            use std::os::unix::fs::FileExt as _;
-            let dir = logged_store("second-write-busy-reading");
-            let log = dir.join(format!("{FILE_NAME}-wal"));
-            let mut connection = connect(&dir);
-            let first: i64 = connection
-                .query_row("SELECT count(*) FROM main.record", [], |row| row.get(0))
-                .expect("the connection's first read");
-            assert_eq!(first, 2, "the log's commit reads");
-            let fixed = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-            File::options()
-                .write(true)
-                .open(&log)
-                .and_then(|file| file.set_modified(fixed))
-                .expect("set the log's modification time");
-            let begins = Arc::new(AtomicUsize::new(0));
-            let counted = Arc::clone(&begins);
-            let hook = move |context: AuthContext<'_>| {
-                if let AuthAction::Transaction {
-                    operation: TransactionOperation::Begin,
-                } = context.action
-                {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                }
-                Authorization::Allow
-            };
-            connection
-                .authorizer(Some(hook))
-                .expect("install the authorizer");
-            let peer = connect(&dir);
-            peer.execute_batch("BEGIN IMMEDIATE")
-                .expect("the peer takes the write lock");
-            let index = File::options()
-                .read(true)
-                .write(true)
-                .open(dir.join(format!("{FILE_NAME}-shm")))
-                .expect("open the index");
-            let mut byte = [0];
-            index
-                .read_exact_at(&mut byte, 56)
-                .expect("read a byte of the index header's second copy");
-            index
-                .write_all_at(&[byte[0] ^ 0xff], 56)
-                .expect("make the index header's two copies differ");
-            let synced = std::cell::Cell::new(0);
-            let sync = |handle: &File| {
-                synced.set(synced.get() + 1);
-                handle.sync_all()
-            };
-            let file = File::options().read(true).write(true).open(&log);
-            let answer = crate::rewrite(&connection, &file.expect("open the log"), &sync);
-            index
-                .write_all_at(&byte, 56)
-                .expect("restore the index header's second copy");
-            peer.execute_batch("ROLLBACK")
-                .expect("end the peer's transaction");
-            let moved = fs::metadata(&log)
-                .and_then(|found| found.modified())
-                .expect("read the log's modification time")
-                != fixed;
-            connection
-                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
-                .expect("remove the authorizer");
-            drop((peer, connection));
-            assert_eq!(
-                answer,
-                Err(busy()),
-                "the busy reading answers the step's busy answer"
-            );
-            assert_eq!(
-                (begins.load(Ordering::SeqCst), synced.get(), moved),
-                (0, 0, false),
-                "no BEGIN behind the reading, no sync and no byte of the log written"
-            );
-            remove(&dir);
-        }
-
-        #[test]
         fn a_peer_that_empties_the_log_between_the_reading_and_the_lock_leaves_no_byte_to_write() {
             let dir = logged_store("second-write-emptied");
             let mut connection = connect(&dir);
@@ -7909,8 +7787,8 @@ mod directory_sync {
             let hook = move |context: AuthContext<'_>| {
                 match context.action {
                     AuthAction::Pragma {
-                        pragma_name: "wal_checkpoint",
-                        pragma_value: Some("NOOP"),
+                        pragma_name: "journal_mode",
+                        ..
                     } => read = true,
                     AuthAction::Transaction {
                         operation: TransactionOperation::Begin,
@@ -7963,8 +7841,8 @@ mod directory_sync {
             let store = store.expect("the call");
             assert_eq!(
                 calls.into_inner(),
-                ["the log at 0", "the log at 0", "the directory"],
-                "the second write's sync of the emptied log, the pass's, then the directory"
+                ["the log at 0", "the directory"],
+                "the pass's sync of the emptied log, then the directory"
             );
             assert_eq!(len(&dir), Some(0), "the log stands empty");
             assert!(holds(&store, 2), "record 2 reads");
