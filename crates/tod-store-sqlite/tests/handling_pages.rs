@@ -79,9 +79,11 @@ impl Events {
 }
 
 fn commit(store: &SqliteStore, events: Vec<Event>, expect: Expect) {
-    let transaction = events.into_iter().fold(Transaction::new(), |transaction, event| {
-        transaction.put(Record::Event(event), expect)
-    });
+    let transaction = events
+        .into_iter()
+        .fold(Transaction::new(), |transaction, event| {
+            transaction.put(Record::Event(event), expect)
+        });
     store.commit(transaction).expect("the commit lands");
 }
 
@@ -90,8 +92,14 @@ fn frames(log: &Path) -> u64 {
     if length == 0 {
         return 0;
     }
-    let body = length.checked_sub(LOG_HEADER).expect("a log holds its header");
-    assert_eq!(body % FRAME, 0, "the log holds whole frames of 4,096-byte pages");
+    let body = length
+        .checked_sub(LOG_HEADER)
+        .expect("a log holds its header");
+    assert_eq!(
+        body % FRAME,
+        0,
+        "the log holds whole frames of 4,096-byte pages"
+    );
     body / FRAME
 }
 
@@ -125,7 +133,10 @@ fn handling_frames(stored: u64) -> u64 {
         sum += frames(&log) - before;
     }
     let held = frames(&log);
-    assert!(held < COPIED_AT, "the log holds {held} frames, below {COPIED_AT}");
+    assert!(
+        held < COPIED_AT,
+        "the log holds {held} frames, below {COPIED_AT}"
+    );
     assert!(sum >= ROUNDS, "each handling commit adds a frame: {sum}");
     drop(store);
     case.remove();
@@ -141,8 +152,12 @@ fn the_commit_that_handles_a_chunk_s_events_writes_as_many_pages_behind_ten_time
 
 #[test]
 #[ignore = "fills 6,400 commits, about a minute in a debug build; run it by name for the line a pull request states"]
-fn the_commit_that_handles_a_chunk_s_events_writes_as_many_pages_behind_a_hundred_times_the_events() {
+fn the_commit_that_handles_a_chunk_s_events_writes_as_many_pages_behind_a_hundred_times_the_events()
+{
     let (few, more) = (handling_frames(1_920), handling_frames(192_000));
     println!("handling frames behind 1,920 and 192,000 stored events: {few} and {more}");
-    assert_eq!(few, more, "as many frames behind a hundred times the events");
+    assert_eq!(
+        few, more,
+        "as many frames behind a hundred times the events"
+    );
 }

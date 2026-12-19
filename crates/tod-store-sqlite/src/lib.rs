@@ -6,7 +6,7 @@
 //! `now` reads the store's clock.
 //!
 //! `SqliteStore` implements the core's `RecordStore`: each commit is one SQL transaction, and the indexed
-//! reads use index columns whose values match the corresponding record fields after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
+//! reads use the index columns, which hold each stored record's `index_entries` after a successful commit. When `checkpoint` returns `Pass::Held`, or the NOOP read
 //! returns `SQLITE_BUSY`, the handle stays usable. A handle is quarantined when its commit meets an engine
 //! error other than a busy start, a `BEGIN`, `COMMIT` or `ROLLBACK` that leaves the transaction state as it
 //! was, a `meta` row or schema that moved since the handle's checks, or damaged stored data; when a read meets

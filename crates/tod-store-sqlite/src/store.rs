@@ -688,7 +688,10 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
             if kept > 0 {
                 return Ok(());
             }
-            if !put.expect.holds(version_of(connection, &put.key, Phase::Put)?) {
+            if !put
+                .expect
+                .holds(version_of(connection, &put.key, Phase::Put)?)
+            {
                 return Err(conflict());
             }
             connection.execute(UPDATE, row.as_slice())
