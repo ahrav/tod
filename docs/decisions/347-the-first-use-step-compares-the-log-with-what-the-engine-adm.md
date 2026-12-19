@@ -379,7 +379,8 @@ one writer, with its close checkpoint held, filled in two or more acts, and the 
 stood between two of them. The device's copy is that earlier state with zeros up to the live log's length, which the
 case writes over the log at the stop. The helper `refused` holds a refused call by five equalities: the answer at
 `compare the log with the engine's index` with the class `Other` and the code 0, no sync, no checkpoint statement
-compiled behind the stop, the store file's bytes of before the call, and the log's bytes as the case left them.
+compiled behind the stop, the store file's bytes of before the call, and the log's bytes as the case left them. Each
+later `open` that a case names passes the engine's integrity check before it reads the records.
 
 - `a_drop_ahead_of_the_step_s_read_is_refused_and_the_same_stop_with_no_drop_passes`: beside a log of 2 admitted
   frames in 8,272 bytes, the same stop with no drop answers `Ok` with the log's sync at 8,272 bytes with its time
@@ -392,9 +393,10 @@ compiled behind the stop, the store file's bytes of before the call, and the log
 - `the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte`, a moved case, passes with every equality as it
   stands, among them the bytes written between the step's `BEGIN` and the log's first sync.
 - `a_drop_beside_a_peer_that_keeps_the_index_is_refused_until_the_peer_ends`: beside a second connection that has read
-  the file and holds its close checkpoint, the same stop with no drop answers `Ok`; with the drop the call is refused,
-  a further `open` while the peer stands answers the same refusal and copies nothing, and once the peer has ended an
-  `open` reads records 1 and 2 whole and no record 3.
+  the file, holds its close checkpoint and stands under a share of its own, the same stop with no drop answers `Ok`
+  with the control's syncs and one checkpoint statement; with the drop the call is refused, the kernel's lock table
+  still lists the peer's shared byte on the index, a further `open` while the peer stands answers the same refusal and
+  copies nothing, and once the peer has ended an `open` reads records 1 and 2 whole and no record 3.
 - `a_refused_commit_s_frames_in_the_place_of_a_later_commit_s_are_refused`: through the store's own calls a batch of
   four large records whose last put conflicts answers `Conflict` and leaves frames that the engine's cache spilled;
   record 3's commit takes the place of the first of them, and the device's copy holds the spilled frame there, as the
@@ -451,3 +453,11 @@ cell); against the second write's earlier head, a release build of this form rea
 frames and 1,662 ms against 1,687 beside 255.6 MiB (medians of 7 runs a side on a loaded host), the checksum alone
 0.56 ms and 36 ms; and at the log's bound, 65,215 frames, all admitted and none copied, a first use took 4.03 s on the
 default branch and 6.09 s under a prototype of the comparison.
+
+The builder read the figure again on this entry's build: a release program outside the workspace times
+`SqliteStore::open` over a copy of a cleanly closed store beside a log of one-frame commits, all admitted and none
+copied, built once against the base and once against the head, on an aarch64 host with a load average of 1 to 3. Two
+alternating rounds of 7 runs a side read, as medians of each round: beside 1,000 frames (4,120,032 bytes) 62.0 and
+62.2 ms on the base against 62.1 and 62.1 ms on the head, and beside 65,215 frames (268,685,832 bytes) 4,097.7 and
+4,101.5 ms on the base against 4,098.1 and 4,101.3 ms on the head. No difference between the two sides stands outside
+the spread of the runs at either size; the runs did not time the checksum apart from the open.
