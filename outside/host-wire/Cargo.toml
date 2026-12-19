@@ -25,3 +25,6 @@ tod-intake-spool = { path = "../../crates/tod-intake-spool" }
 
 [profile.dev]
 opt-level = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(entry_with)'] }
