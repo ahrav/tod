@@ -1,6 +1,7 @@
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -8,8 +9,10 @@ use tod_core::ports::clock::Clock;
 
 use super::Stops;
 use super::args::Region;
-use super::layout::Layout;
+use super::layout::{DATA, HEALTH, Layout};
 use super::stop::Stop;
+use crate::operator::{LastWord, Process};
+use crate::stores;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -60,6 +63,7 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
+    kept: Option<File>,
 }
 
 impl HealthFile {
@@ -72,6 +76,7 @@ impl HealthFile {
             region,
             stops,
             last: None,
+            kept: None,
         }
     }
 
@@ -83,12 +88,16 @@ impl HealthFile {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.layout.make()?;
+        if self.kept.is_none() {
+            self.kept = File::open(self.layout.tod()).ok();
+        }
         let line = self.line(status, self.clock.now().as_millis());
         match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         (self.stops)(Stop::Cleared);
+        drop(self.kept.take());
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -97,6 +106,7 @@ impl HealthFile {
         file.set_permissions(Permissions::from_mode(0o600))?;
         file.write_all(line.as_bytes())?;
         drop(file);
+        self.kept = File::open(self.layout.tod()).ok();
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -132,6 +142,70 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
     }
 }
 
+const WORD_BYTES: u64 = 4_096;
+
+#[derive(serde::Deserialize)]
+struct Word {
+    status: String,
+    reason: Option<String>,
+    at_ms: u64,
+    pid: u32,
+}
+
+#[must_use]
+pub fn beside(data: &Path) -> Option<LastWord> {
+    let data = stores::resolve(data).ok()?;
+    if !data.ends_with(Path::new("var/tod").join(DATA)) {
+        return None;
+    }
+    let health = data.parent()?.join(HEALTH);
+    if fs::symlink_metadata(&health).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    Some(last_word(&health).unwrap_or_default())
+}
+
+fn last_word(health: &Path) -> Option<LastWord> {
+    let flags = super::setup::SINK_FLAGS?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(health)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    if !found.is_file() || found.len() > WORD_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(WORD_BYTES).read_to_string(&mut text).ok()?;
+    let line = text
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n'))?;
+    let word: Word = serde_json::from_str(line).ok()?;
+    Some(LastWord {
+        status: Some(word.status),
+        reason: word.reason,
+        pid: Some(word.pid),
+        process: process(word.pid),
+        at_ms: Some(word.at_ms),
+    })
+}
+
+fn process(pid: u32) -> Process {
+    if !cfg!(target_os = "linux") {
+        return Process::Unknown;
+    }
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Process::Gone,
+        Err(_) => Process::Unknown,
+        Ok(stat) => match stat.rsplit_once(')').map(|(_, state)| state.trim_start()) {
+            Some(state) if state.starts_with(['Z', 'X']) => Process::Gone,
+            Some(state) if !state.is_empty() => Process::Live,
+            _ => Process::Unknown,
+        },
+    }
+}
+
 /// The figures of one pass of the loop that the health document holds beside the file's members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Figures {
@@ -144,6 +218,7 @@ pub struct Figures {
     pub oldest_pending_age_ms: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
+    pub passes: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -152,12 +227,15 @@ struct Document<'a> {
     status: &'a str,
     reason: Option<&'a str>,
     at_ms: Option<u64>,
+    host_ms: u64,
+    store_ahead_ms: Option<u64>,
     started_at_ms: u64,
     pid: u32,
     mode: &'a str,
     region: &'a str,
     paused: Option<bool>,
     leases_held: u8,
+    passes: u64,
     sources: [Source<'a>; 1],
     gate: Gate,
 }
@@ -196,17 +274,21 @@ impl HealthFile {
             Status::Unhealthy(reason) => Some(reason.word()),
             Status::Starting | Status::Healthy => None,
         };
+        let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
             status: status.word(),
             reason,
             at_ms: figures.at_ms,
+            host_ms,
+            store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
             started_at_ms: self.started_at_ms,
             pid: std::process::id(),
             mode: "shadow",
             region: self.region.as_str(),
             paused: figures.paused,
             leases_held: figures.leases_held,
+            passes: figures.passes,
             sources: [Source {
                 source: super::setup::SOURCE,
                 state: figures.state,

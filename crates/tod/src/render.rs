@@ -4,6 +4,8 @@ use tod_core::port_error::PortErrorKind;
 use tod_core::records::{Alert, ScopeId, TaskId, TaskState, Timestamp};
 use tod_kernel::{FleetStatus, SourceStatus, StandingAlert};
 
+use crate::operator::LastWord;
+
 /// `escape` keeps a source's name on one line and inside its field.
 #[must_use]
 pub fn escape(text: &str) -> String {
@@ -89,15 +91,34 @@ pub fn task(id: TaskId, state: TaskState) -> String {
 }
 
 #[must_use]
-pub fn fleet(status: &FleetStatus) -> Vec<String> {
+pub fn fleet(status: &FleetStatus, host: Option<Timestamp>) -> Vec<String> {
     let mut lines = vec![header(
         status.at,
         status.paused_at,
         Some(status.sources.len()),
     )];
+    if let Some(host) = host.map(Timestamp::as_millis) {
+        let ahead = status.at.as_millis().saturating_sub(host);
+        let _ = write!(lines[0], " host_ms={host} store_ahead_ms={ahead}");
+    }
     lines.extend(status.sources.iter().map(|one| source(one, status.at)));
     lines.extend(status.alerts.iter().map(alert));
     lines
+}
+
+#[must_use]
+pub fn service(word: &LastWord, host: Option<Timestamp>) -> String {
+    let at_age = host
+        .zip(word.at_ms)
+        .map(|(host, at)| host.as_millis().saturating_sub(at));
+    format!(
+        "service status={} reason={} pid={} process={} at_age_ms={}",
+        dash(word.status.as_deref().map(escape)),
+        dash(word.reason.as_deref().map(escape)),
+        dash(word.pid),
+        word.process.word(),
+        dash(at_age),
+    )
 }
 
 #[cfg(test)]
@@ -110,7 +131,8 @@ mod tests {
     use tod_core::verbs::{HealthState, IntakeHealth};
     use tod_kernel::{SourceState, SourceStatus, StandingAlert};
 
-    use super::{alert, escape, header, source, task};
+    use super::{alert, escape, header, service, source, task};
+    use crate::operator::{LastWord, Process};
 
     fn at(millis: u64) -> Timestamp {
         Timestamp::from_millis(millis)
@@ -247,6 +269,40 @@ mod tests {
         assert_eq!(
             alert(&StandingAlert::new(restarts, false)),
             "alert kind=restarts subject=00000000000100000000000000000002 onset_ms=9 recorded=no"
+        );
+    }
+
+    #[test]
+    fn the_service_line_holds_its_five_fields_in_order() {
+        let word = LastWord {
+            status: Some("healthy".to_owned()),
+            reason: None,
+            pid: Some(4242),
+            process: Process::Gone,
+            at_ms: Some(1_000),
+        };
+        assert_eq!(
+            service(&word, Some(at(74_211))),
+            "service status=healthy reason=- pid=4242 process=gone at_age_ms=73211"
+        );
+        let word = LastWord {
+            status: Some("un healthy".to_owned()),
+            reason: Some("spool".to_owned()),
+            process: Process::Live,
+            ..word
+        };
+        assert_eq!(
+            service(&word, Some(at(900))),
+            "service status=un\\x20healthy reason=spool pid=4242 process=live at_age_ms=0",
+            "a word is escaped and an age saturates at zero"
+        );
+        assert_eq!(
+            service(&word, None),
+            "service status=un\\x20healthy reason=spool pid=4242 process=live at_age_ms=-"
+        );
+        assert_eq!(
+            service(&LastWord::default(), Some(at(9))),
+            "service status=- reason=- pid=- process=- at_age_ms=-"
         );
     }
 }
