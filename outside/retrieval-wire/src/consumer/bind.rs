@@ -13,6 +13,7 @@ impl Consumer {
     ) -> BindEnd {
         self.held = None;
         self.bound_as = Some((principal, sources.to_vec(), session));
+        self.sent.clear();
         if !matches!(self.flaw, Flaw::KeepsAcrossBind | Flaw::ResumesRevisions) {
             self.seen.clear();
             self.kept.clear();

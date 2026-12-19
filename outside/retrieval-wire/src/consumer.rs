@@ -101,6 +101,7 @@ pub struct Consumer {
     ids: u64,
     drawn: u64,
     ports: Option<Ports>,
+    sent: BTreeSet<RequestId>,
     seen: BTreeMap<(Source, Key), Revision>,
     kept: BTreeMap<(Source, Key), Kept>,
     pub record: Vec<Entry>,
@@ -198,10 +199,16 @@ impl Consumer {
         }
     }
 
-    fn ported(&self) -> Option<RequestId> {
-        let ports = self.ports.as_ref()?;
-        let id = CorrelationId::mint(ports.clock.now(), ports.entropy.next_u128())?;
-        Some(RequestId(u128::from_be_bytes(id.to_bytes())))
+    fn ported(&mut self) -> Option<RequestId> {
+        let ports = self.ports.clone()?;
+        for _ in 0..3 {
+            let id = CorrelationId::mint(ports.clock.now(), ports.entropy.next_u128())?;
+            let id = RequestId(u128::from_be_bytes(id.to_bytes()));
+            if !self.picks.new_id_in_binding || self.sent.insert(id) {
+                return Some(id);
+            }
+        }
+        None
     }
 
     fn reads_tick(&self, link: &dyn Link) -> Tick {
@@ -220,6 +227,7 @@ impl Consumer {
         self.held = None;
         self.seen.clear();
         self.kept.clear();
+        self.sent.clear();
     }
 
     fn next_id(&mut self, binding: BindingId, now: Tick) -> Option<RequestId> {

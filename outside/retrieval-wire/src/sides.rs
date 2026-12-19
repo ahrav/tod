@@ -106,6 +106,7 @@ pub struct Picks {
     pub ends_by_clock: bool,
     pub rebinds_ahead: bool,
     pub ends_as_ruled: bool,
+    pub new_id_in_binding: bool,
 }
 
 impl Picks {
@@ -130,6 +131,7 @@ impl Picks {
         ends_by_clock: false,
         rebinds_ahead: false,
         ends_as_ruled: false,
+        new_id_in_binding: false,
     };
 
     pub const RULED: Picks = Picks {
@@ -178,5 +180,6 @@ impl Picks {
         ends_by_clock: false,
         rebinds_ahead: false,
         ends_as_ruled: false,
+        new_id_in_binding: false,
     };
 }

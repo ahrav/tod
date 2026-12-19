@@ -1,121 +1,101 @@
-use retrieval_wire::cases::NOTES;
-use retrieval_wire::consumer::Consumer;
-use retrieval_wire::host::{ClockKind, DrawKind};
-use retrieval_wire::ported::{
-    FORMS, Laid, PORTED_LOCAL, cell_of, ending_of, seeded_by_rule, twinned,
-};
-use retrieval_wire::ruled::Ruled;
-use retrieval_wire::sides::Sides;
-use wall_clock_urandom::broken::{ClockFault, DrawFault};
+use retrieval_wire::cases::{Case, controls, plain, run, under};
+use retrieval_wire::consumer::BindEnd;
+use retrieval_wire::flaw::Flaw;
+use retrieval_wire::handed::Tag;
+use retrieval_wire::restart::rows_for;
+use retrieval_wire::scenes::{RULED, scenes};
+use retrieval_wire::seeded::judged::judged;
+use retrieval_wire::seeded::sweep;
+use retrieval_wire::sides::{CHOICES, Sides};
 
-type Ports = (ClockKind, DrawKind);
+fn red(sides: Sides) -> usize {
+    let mut cases: Vec<Case> = plain();
+    cases.extend(controls());
+    let fails = |case: &&Case| under(sides, RULED.picks, || run(case, Flaw::None)).is_err();
+    cases.iter().filter(fails).count()
+}
 
-const SOUND: Ports = (ClockKind::Host, DrawKind::Shared);
-const CLOCK_ALONE: Ports = (ClockKind::Broken(ClockFault::SinceStart), DrawKind::Device);
-const SOURCE_ALONE: Ports = (
-    ClockKind::Wall,
-    DrawKind::Broken(DrawFault::SameSeedEveryValue),
-);
-const BOTH: Ports = (
-    ClockKind::Broken(ClockFault::SinceStart),
-    DrawKind::Broken(DrawFault::SameSeedEveryValue),
-);
-const OWN_ANEW: Ports = (ClockKind::Unmoved, DrawKind::SameSeed);
-const PAIRS: [Ports; 5] = [SOUND, CLOCK_ALONE, SOURCE_ALONE, BOTH, OWN_ANEW];
-
-#[test]
-fn the_consumer_by_rule_sends_the_requests_and_gives_the_outcomes_of_the_flagged_one() {
-    for ports in PAIRS {
-        for sides in [Sides::FIRST, Sides::only(10)] {
-            for third in [false, true] {
-                let twins = twinned(ports, sides, third, 1, 300);
-                assert_eq!(twins.steps, 1_800);
-                assert!(twins.requests > 5_000, "{}", twins.requests);
-                assert_eq!(twins.steps_that_differ, 0, "{ports:?} {third}");
-                assert_eq!(
-                    twins.sequences_whose_requests_differ, 0,
-                    "{ports:?} {third}"
-                );
-            }
-        }
-    }
+fn wrong(sides: fn(u8) -> Sides) -> Vec<(u8, &'static str)> {
+    let wrong = |scene: &retrieval_wire::scenes::Scene| {
+        let sides = sides(scene.choice);
+        !(scene.right)(sides, &(scene.play)(sides, RULED))
+    };
+    let named = |scene: retrieval_wire::scenes::Scene| (scene.choice, scene.name);
+    scenes().into_iter().filter(wrong).map(named).collect()
 }
 
 #[test]
-fn seeded_steps_of_the_consumer_by_rule_equal_the_second_world() {
-    for ports in PAIRS {
-        for third in [false, true] {
-            let counts = seeded_by_rule(ports, Sides::FIRST, third, 1, 300);
-            assert_eq!(counts.steps, 1_800);
-            assert_eq!(counts.unserved, 0);
-            assert_eq!(counts.handed_wrongly(), 0, "{ports:?} {third}");
-            assert_eq!(counts.differ, 0, "{ports:?} {third}");
-        }
-    }
-    let by_names = seeded_by_rule(BOTH, Sides::only(10), true, 1, 300);
-    assert!(by_names.differ > 0);
+fn the_ruled_consumer_passes_every_case_and_scene_over_the_first_provider() {
+    assert_eq!(red(Sides::FIRST), 0);
+    assert_eq!(scenes().len(), 15);
+    assert_eq!(wrong(|_| Sides::FIRST), []);
 }
 
 #[test]
-fn the_consumer_by_rule_is_green_in_the_case_of_the_two_made_ports() {
-    for ports in PAIRS {
-        for at in FORMS {
-            let by_rule = cell_of::<Ruled>(ports, Sides::FIRST, PORTED_LOCAL, at);
-            let flagged = cell_of::<Consumer>(ports, Sides::FIRST, PORTED_LOCAL, at);
-            assert!(by_rule.green(), "{ports:?} {at:?}");
-            assert_eq!(by_rule, flagged, "{ports:?} {at:?}");
-        }
-    }
-    let repeats = |at| cell_of::<Ruled>(BOTH, Sides::FIRST, PORTED_LOCAL, at).twice;
-    assert_eq!(FORMS.map(repeats), [5, 1, 0]);
+fn the_ruled_consumer_fails_these_counts_of_cases_over_each_other_side() {
+    let counts = CHOICES.map(|(choice, _)| red(Sides::only(choice)));
+    assert_eq!(counts, [41, 0, 6, 15, 2, 2, 0, 1]);
 }
 
 #[test]
-fn the_consumer_by_rule_ends_a_step_as_the_flagged_one_does() {
-    let off = Laid::default();
-    let scenes = [
-        Laid { ends: true, ..off },
-        Laid {
-            ends: true,
-            ends_next: 1,
-            ..off
-        },
-        Laid {
-            end_after_finds: 2,
-            ..off
-        },
-        Laid {
-            ends: true,
-            refuses: true,
-            ..off
-        },
-        Laid {
-            term: Some(10),
-            idle: 20,
-            ..off
-        },
-        Laid {
-            term: Some(7),
-            ..off
-        },
+fn six_scenes_show_a_provider_on_the_other_side_to_the_ruled_consumer() {
+    let shown = [
+        (1, "a late reply to an earlier Bind for another principal"),
+        (
+            10,
+            "two consumers at once under one directory and session name",
+        ),
+        (14, "a denial of a needed source"),
+        (15, "every source whole"),
+        (27, "a key hidden between the Find and the Read"),
+        (
+            30,
+            "a write between the Find and a Read from a lagging view",
+        ),
     ];
-    let clocks = [
-        ClockKind::Host,
-        ClockKind::Skewed(-50),
-        ClockKind::Skewed(50),
-    ];
-    for laid in scenes {
-        for needed in [&[][..], &[NOTES][..]] {
-            for clock in clocks {
-                let by_rule = ending_of::<Ruled>(clock, PORTED_LOCAL, laid, needed);
-                let flagged = ending_of::<Consumer>(clock, PORTED_LOCAL, laid, needed);
-                assert_eq!(by_rule, flagged, "{laid:?} {clock:?}");
-            }
+    assert_eq!(wrong(Sides::only), shown);
+}
+
+#[test]
+fn the_ruled_consumer_holds_the_row_with_a_restart_over_the_first_provider() {
+    let rows = rows_for(&[RULED]);
+    assert_eq!(rows.len(), 42);
+    let first: Vec<_> = rows.iter().filter(|row| row.provider == "first").collect();
+    assert_eq!(first.len(), 3);
+    for row in first {
+        assert_eq!(
+            (row.bind, row.verdict, row.items),
+            (BindEnd::Bound, "go", 5)
+        );
+        assert_eq!(row.learned, "nothing");
+    }
+    assert!(rows.iter().all(|row| row.learned == "nothing"));
+}
+
+#[test]
+fn the_ruled_consumer_hands_on_no_harm_over_the_first_provider() {
+    let harms = |sides: Sides| {
+        let counts = judged(1, 2_000, sides, RULED);
+        let tag = |tag: Tag| counts.tags.get(&tag).copied().unwrap_or(0);
+        [
+            tag(Tag::OthersRecord),
+            tag(Tag::OthersKey),
+            tag(Tag::WrongRecord),
+            tag(Tag::StaleContent),
+            tag(Tag::PartAsWhole),
+        ]
+    };
+    assert_eq!(harms(Sides::FIRST), [0, 2, 0, 0, 0]);
+    assert_eq!(harms(Sides::only(30)), [0, 2, 142, 38, 1]);
+    assert_eq!(harms(Sides::only(27)), [0, 70, 0, 0, 0]);
+}
+
+#[test]
+fn the_ruled_consumer_keeps_the_fourteen_rules_where_binding_ids_repeat() {
+    for sides in [Sides::FIRST, Sides::only(10)] {
+        for upsets in [false, true] {
+            let tally = under(sides, RULED.picks, || sweep(1, 2_000, Flaw::None, upsets));
+            assert_eq!(tally.broken, 0);
         }
     }
-    let second = ending_of::<Ruled>(ClockKind::Host, PORTED_LOCAL, scenes[1], &[]);
-    assert_eq!(
-        (second.verdict, second.ended, second.bound),
-        ("stop", 3, false)
-    );
 }

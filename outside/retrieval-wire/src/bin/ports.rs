@@ -112,6 +112,8 @@ fn counted(counts: &Counts) -> String {
     )
 }
 
+#[path = "ports/ids.rs"]
+mod ids;
 #[path = "ports/more.rs"]
 mod more;
 #[path = "ports/rows.rs"]
@@ -148,8 +150,14 @@ fn main() {
     if runs("field") {
         more::field();
     }
+    if runs("inside") {
+        ids::inside_rows();
+    }
     if runs("rule") {
         rule::by_rule(sequences, seeds);
+    }
+    if runs("ids") {
+        ids::ids(sequences, seeds);
     }
     if runs("seeded") {
         more::seeded_rows(sequences, seeds);
