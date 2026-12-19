@@ -2697,6 +2697,7 @@ mod figures_of_a_pass {
         let document = support::document(&served.exchange(&get("/v1/health")));
         assert_eq!(intake(&document)["append_failure_age_ms"], 0);
         assert_eq!(posted(&served), failing(7_000));
+        assert_eq!(spool_line(&served), line);
         lock.execute_batch("ROLLBACK")
             .expect("the lock is released");
         drop(lock);
