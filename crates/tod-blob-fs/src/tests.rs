@@ -7694,6 +7694,7 @@ mod first_use {
             marks.lock().expect("lock the marks").clear();
             calls.lock().expect("lock the calls").clear();
             assert_eq!(store.put(peer.at, B), Ok(ContentHash::of(B)));
+            let end = written();
             let marks = marks.lock().expect("lock the marks").clone();
             assert_eq!(
                 marks
@@ -7703,6 +7704,7 @@ mod first_use {
                 Some(log),
                 "between BEGIN and ROLLBACK the thread writes as many bytes as the log holds: {marks:?}"
             );
+            let checkpoint_bytes = end - marks[1];
             let calls = calls.lock().expect("lock the calls").clone();
             let pieces = calls
                 .get(1)
@@ -7749,9 +7751,10 @@ mod first_use {
                 0,
                 "the first use of the lazy open empties the log"
             );
-            assert!(
-                wrote >= log,
-                "the first put of the lazy open writes the log's {log} bytes back: {wrote} bytes"
+            assert_eq!(
+                wrote,
+                log + checkpoint_bytes,
+                "the lazy put rewrites the whole log and checkpoints the same pages as the adopted put"
             );
             drop((store, lazy.connection));
             let reader = open(&lazy.root);
