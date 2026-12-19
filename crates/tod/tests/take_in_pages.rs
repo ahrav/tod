@@ -33,7 +33,7 @@ const WINDOW: usize = 4 * SOURCES;
 const LOG_HEADER: u64 = 32;
 const FRAME_HEADER: u64 = 24;
 const RECORD_PAGE: u64 = 4_096;
-const BLOB_PAGE: u64 = 1_024;
+const BLOB_PAGE: u64 = 512;
 
 struct Ticking(AtomicU64);
 
@@ -618,13 +618,14 @@ fn both(counts: &Counts, tree: &str) -> u64 {
     counts.of(tree, "leaf") + counts.of(tree, "interior")
 }
 
-fn row(window: &Window) -> [u64; 5] {
+fn row(window: &Window) -> [u64; 6] {
     [
         both(&window.records, "record"),
         both(&window.records, "record_delivery"),
         both(&window.records, "record_pending_source"),
         both(&window.blobs, "blob"),
         both(&window.blobs, "sqlite_autoindex_blob_1"),
+        window.blobs.of("blob", "overflow"),
     ]
 }
 
@@ -679,12 +680,18 @@ fn a_window_of_chunks_writes_more_index_pages_behind_ten_times_the_events_where_
     let (rising, random) = (rows(Keys::Rising), rows(Keys::Random));
     assert_eq!(
         rising,
-        [[243, 151, 141, 610, 769], [254, 161, 146, 605, 1_507]],
+        [
+            [243, 151, 141, 793, 1_295, 322],
+            [254, 161, 146, 776, 2_066, 335]
+        ],
         "delivery keys that rise, behind 1,920 and 19,200 events"
     );
     assert_eq!(
         random,
-        [[243, 286, 141, 610, 769], [254, 924, 146, 605, 1_507]],
+        [
+            [243, 286, 141, 793, 1_295, 322],
+            [254, 924, 146, 776, 2_066, 335]
+        ],
         "random delivery keys, behind 1,920 and 19,200 events"
     );
     let [few, many] = rising;
