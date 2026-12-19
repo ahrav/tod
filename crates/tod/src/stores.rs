@@ -62,7 +62,7 @@ impl fmt::Display for Error {
             Self::Quarantined(fault) => {
                 write!(f, "the record store's handle is quarantined: {fault}")
             }
-            Self::Held(main) => write!(f, "another descriptor holds {}", main.display()),
+            Self::Held(main) => write!(f, "no sole lease stood on {} or its log", main.display()),
             Self::Log(main, kind) => {
                 write!(f, "the advice on the log of {}: {kind}", main.display())
             }

@@ -3939,15 +3939,31 @@ mod the_set_ups_syncs {
         }
         let unproven: Sole = |_| Ok(None);
         let plain: Sole = |path| fs::File::open(path).map(Some);
+        let spool_unproven: Sole = |path| match path.ends_with("spool/spool.db") {
+            true => Ok(None),
+            false => fs::File::open(path).map(Some),
+        };
         let taken: Asked = |_| advised(Ok(true));
         let refused: Asked = |_| advised(Err(std::io::ErrorKind::Other.into()));
         let unasked: Asked = |_| advised(Ok(false));
+        let spool_refused: Asked = |log| {
+            use std::os::fd::AsRawFd;
+            let target = fs::read_link(format!("/proc/self/fd/{}", log.as_raw_fd()))?;
+            match target.ends_with("spool/spool.db-wal") {
+                true => advised(Err(std::io::ErrorKind::Other.into())),
+                false => advised(Ok(true)),
+            }
+        };
         let (standing, lost): (Asked, Asked) = (|_| Ok(true), |_| Ok(false));
+        let failed: Asked = |_| Err(std::io::ErrorKind::Other.into());
         let legs = [
             (unproven, taken, standing, None, 0),
+            (spool_unproven, taken, standing, None, 0),
             (plain, refused, standing, Some(Reason::Stores), 1),
+            (plain, spool_refused, standing, Some(Reason::Spool), 3),
             (plain, unasked, standing, None, 3),
             (plain, taken, lost, Some(Reason::Stores), 3),
+            (plain, taken, failed, Some(Reason::Stores), 3),
         ];
         for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
             let case = held_root(&format!("step-own-{at}"), CASE);
