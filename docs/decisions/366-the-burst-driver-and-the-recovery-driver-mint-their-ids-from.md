@@ -42,8 +42,9 @@ bits, a chunk's ids can span several milliseconds, and a later start reads a clo
 not measure the difference between the two orders.
 
 Before this change every id that the kernel minted in one driver's run held one millisecond, so those ids sorted by
-their random bits. The record table, keyed by kind and key, took each new row at a random place among the keys of
-its kind. An index orders its entries by its own columns and then by the key, so a minted id placed an entry at a
+their random bits. The record table orders rows by kind and key. Rows keyed by those ids sorted by their random
+bits within each kind. Source cursors sorted by source name under either clock. An index orders its entries by
+its own columns and then by the key, so a minted id placed an entry at a
 random place where the index's leading column holds a minted id, and otherwise only among the entries that share
 its leading columns. Four indexes lead with a column that the worker clock does not give: `record_delivery` with
 the delivery, whose key the burst draws in no order under either clock, and `record_pending_source`,
@@ -55,8 +56,9 @@ drivers.
 
 ## The readings
 
-The measure gate's five runs of each bench on the hardware class, this change's base `da761b47` against its last code
-head `f0777ddb`:
+The measure gate ran each bench five times on the hardware class at base `da761b47` and driver commit `f0777ddb`.
+The table and the distances below use those readings. The gate has no reading here for the later code head
+`2bb38f25`, which also includes the clock's `set` and `advance` test assertions.
 
 | Measure | Base | Head | Word |
 |---|---|---|---|
