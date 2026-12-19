@@ -1,6 +1,10 @@
 //! Tod's file destination: a file that holds one line for each operation id it accepted. The service's sink and
 //! the wired tests use it.
 //!
+//! [`HookedDestination`] wraps the file destination for the drill `kill-after-accept`: it records each `deliver`,
+//! `lookup` and append's sync, and runs the drill's closure after each newly appended line. The service's sink
+//! is the plain [`FileDestination`].
+//!
 //! One held write is one line of ASCII with no space, followed by one line end:
 //!
 //! ```text
@@ -10,19 +14,23 @@
 //! `<K>` is the operation id and `<H>` the payload hash, each as 64 lowercase hex digits; `<D>` and `<P>` are the
 //! lowercase hex of the destination text's bytes and of the payload; `<n>` is the line's ordinal from 1.
 //!
-//! Each `deliver` and `lookup` reads the whole file under the file's lock, and under contention it waits for that
-//! lock with no bound.
+//! The plain destination may scan the whole file while holding its lock. The hooked destination rejects scans
+//! of files larger than [`HookedDestination::BOUND`] and appends that would exceed that bound. Both forms may
+//! wait indefinitely for the lock.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::destination::Destination;
+use tod_core::records::OperationId;
 use tod_core::records::{Operation, Receipt};
 
 /// Handles opened on the same file share one destination store, and the file holds at most one line for each
@@ -198,12 +206,20 @@ enum Found {
 }
 
 /// Reads the whole file and matches `key` among its complete lines. A found line is synced before its receipt
-/// returns, which covers a line whose appender stopped between its write and its sync.
-fn find(mut file: &File, key: &[u8]) -> Result<Found, PortError> {
+/// returns, which covers a line whose appender stopped between its write and its sync. When `HOOKED` is true,
+/// `find` reads at most `HookedDestination::BOUND + 1` bytes and returns `Unavailable` if it reaches that limit.
+fn find<const HOOKED: bool>(mut file: &File, key: &[u8]) -> Result<Found, PortError> {
     let mut text = Vec::new();
+    let limit = HookedDestination::BOUND + 1;
     file.seek(SeekFrom::Start(0))
-        .and_then(|_| file.read_to_end(&mut text))
+        .and_then(|_| match HOOKED {
+            true => file.take(limit).read_to_end(&mut text),
+            false => file.read_to_end(&mut text),
+        })
         .map_err(|error| failed(PortErrorKind::Unavailable, "read", &error))?;
+    if HOOKED {
+        within(text.len() as u64)?;
+    }
     let end = text
         .iter()
         .rposition(|&byte| byte == b'\n')
@@ -273,18 +289,22 @@ enum Delivery {
 
 /// The receipt of the write held under `key`, or of the line this call appends and syncs. A file whose last line
 /// is partial takes no further line.
-fn append_once(
+fn append_once<const HOOKED: bool>(
     file: &File,
     operation: &Operation,
     key: &str,
     payload: &[u8],
 ) -> Result<Delivery, PortError> {
-    let lines = match find(file, key.as_bytes())? {
+    let length = if HOOKED { bounded(file)? } else { 0 };
+    let lines = match find::<HOOKED>(file, key.as_bytes())? {
         Found::Held(receipt) => return Ok(Delivery::Held(receipt)),
         Found::Absent { lines } => lines,
         Found::Torn | Found::TornUnderKey => return Err(partial_line()),
     };
     let receipt = receipt(lines + 1);
+    if HOOKED {
+        within(length.saturating_add((payload.len() as u64).saturating_mul(2)))?;
+    }
     let line = format!(
         concat!(
             "{}",
@@ -298,6 +318,9 @@ fn append_once(
         hex(operation.payload_hash.as_bytes()),
         receipt.as_str(),
     );
+    if HOOKED {
+        within(length.saturating_add(line.len() as u64))?;
+    }
     append_synced(file, line.as_bytes(), |file| file.sync_data())?;
     Ok(Delivery::Appended(receipt))
 }
@@ -309,7 +332,7 @@ impl Destination for FileDestination {
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let delivered = append_once(file, operation, &key, payload);
+        let delivered = append_once::<false>(file, operation, &key, payload);
         let released = file.unlock();
         // A line this call appended and synced stands whatever the release answers.
         let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
@@ -319,12 +342,22 @@ impl Destination for FileDestination {
     }
 
     fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.lookup_locked::<false>(operation, |_| Ok(()))
+    }
+}
+
+impl FileDestination {
+    fn lookup_locked<const HOOKED: bool>(
+        &self,
+        operation: &Operation,
+        check: impl FnOnce(&File) -> Result<(), PortError>,
+    ) -> Result<Option<Receipt>, PortError> {
         let key = key_prefix(operation);
         let mut handle = self.handle();
         let file = handle.as_ref().ok_or_else(retired)?;
         file.lock_shared()
             .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
-        let found = find(file, key.as_bytes());
+        let found = check(file).and_then(|()| find::<HOOKED>(file, key.as_bytes()));
         let released = file.unlock();
         match settle(&mut handle, released, found, |_| false)? {
             Found::Held(receipt) => Ok(Some(receipt)),
@@ -334,14 +367,198 @@ impl Destination for FileDestination {
     }
 }
 
+/// [`HookedDestination`] records these events in the order they occur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// `deliver` records the operation id on entry.
+    Deliver(OperationId),
+    /// `lookup` records the operation id on entry.
+    Lookup(OperationId),
+    /// `deliver` records the operation id once its line's append and data sync return success, under the file's
+    /// exclusive lock.
+    Synced(OperationId),
+}
+
+/// After each accepted write, [`HookedDestination`] passes this closure the operation, the receipt and a snapshot
+/// of its record.
+pub type Accepted = Box<dyn Fn(&Operation, &Receipt, &[Call]) + Send + Sync>;
+
+/// [`HookedDestination`] records the `deliver` and `lookup` calls on a [`FileDestination`] and runs `accepted`
+/// after each accepted write.
+///
+/// `deliver` runs `accepted` only when it appends its key's line: it records `Synced` after the line's sync
+/// returns, releases the file's exclusive lock and the handle's mutex, and then runs `accepted` once with the
+/// record through that `Synced`. After [`HookedDestination::arm`], the next `deliver` that appends answers
+/// `OutcomeUnknown` once `accepted` returns, and its synced line stays in the file. The append holds the
+/// record's lock from recording `Synced` through taking the armed answer.
+pub struct HookedDestination {
+    plain: Arc<FileDestination>,
+    calls: Mutex<Vec<Call>>,
+    armed: AtomicBool,
+    accepted: Accepted,
+}
+
+impl fmt::Debug for HookedDestination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookedDestination")
+            .field("plain", &self.plain)
+            .field("calls", &self.calls)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HookedDestination {
+    /// `read`, `deliver` and `lookup` accept files up to this length in bytes.
+    pub const BOUND: u64 = 1 << 20;
+
+    /// The record starts empty whatever lines the file already holds, and `accepted` runs after each accepted
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`FileDestination::open`].
+    pub fn open(path: &Path, accepted: Accepted) -> Result<Self, OpenError> {
+        FileDestination::open(path).map(|plain| Self::over(Arc::new(plain), accepted))
+    }
+
+    /// The hook shares the open `FileDestination` with other holders of `plain`.
+    #[must_use]
+    pub fn over(plain: Arc<FileDestination>, accepted: Accepted) -> Self {
+        Self {
+            plain,
+            calls: Mutex::new(Vec::new()),
+            armed: AtomicBool::new(false),
+            accepted,
+        }
+    }
+
+    /// `calls` returns a snapshot of the record in recording order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<Call> {
+        self.record().clone()
+    }
+
+    /// The next `deliver` that appends its line answers `OutcomeUnknown` once its closure returns.
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn record(&self) -> MutexGuard<'_, Vec<Call>> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `read` returns the metadata of the handle's descriptor and the file's bytes from its start, read through
+    /// that descriptor under the file's shared lock. The shared lock excludes an append through another handle
+    /// for the length of the read. The read is positional, so the descriptor's offset stays where the call
+    /// found it.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` for a retired handle, for a failed lock, read or release, and for a file longer than
+    /// [`Self::BOUND`].
+    pub fn read(&self) -> Result<(fs::Metadata, Vec<u8>), PortError> {
+        let mut handle = self.plain.handle();
+        let file = handle.as_ref().ok_or_else(retired)?;
+        file.lock_shared()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let mut bytes = Vec::new();
+        let read = file.metadata().and_then(|found| {
+            bytes.resize(found.len().min(Self::BOUND + 1) as usize, 0);
+            file.read_exact_at(&mut bytes, 0)?;
+            Ok(found)
+        });
+        let read = read.map_err(|error| failed(PortErrorKind::Unavailable, "read", &error));
+        let read = read.and_then(|found| within(bytes.len() as u64).map(|()| found));
+        let released = file.unlock();
+        settle(&mut handle, released, read, |_| false).map(|found| (found, bytes))
+    }
+
+    /// `delivered` records `Synced` after the data sync succeeds and before it releases the file's lock. For an
+    /// appended line it also returns the record through that `Synced` and whether the write took the armed
+    /// answer, both read under the record's lock.
+    fn delivered(
+        &self,
+        operation: &Operation,
+        payload: &[u8],
+    ) -> Result<(Delivery, Option<Taken>), PortError> {
+        let key = key_prefix(operation);
+        let mut handle = self.plain.handle();
+        let file = handle.as_ref().ok_or_else(retired)?;
+        file.lock()
+            .map_err(|error| failed(PortErrorKind::Unavailable, "lock", &error))?;
+        let delivered = append_once::<true>(file, operation, &key, payload);
+        let mut taken = None;
+        if let Ok(Delivery::Appended(_)) = delivered {
+            let mut record = self.record();
+            record.push(Call::Synced(operation.id));
+            let lost = self.armed.swap(false, Ordering::SeqCst);
+            taken = Some(Taken {
+                calls: record.clone(),
+                lost,
+            });
+        }
+        let released = file.unlock();
+        let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
+        let delivery = settle(&mut handle, released, delivered, appended)?;
+        Ok((delivery, taken))
+    }
+}
+
+fn within(length: u64) -> Result<(), PortError> {
+    if length > HookedDestination::BOUND {
+        let detail = "the requested length exceeds the hooked destination's bound";
+        return Err(PortError::new(PortErrorKind::Unavailable, detail));
+    }
+    Ok(())
+}
+
+fn bounded(file: &File) -> Result<u64, PortError> {
+    let found = file.metadata();
+    let found = found.map_err(|error| failed(PortErrorKind::Unavailable, "length read", &error))?;
+    within(found.len()).map(|()| found.len())
+}
+
+/// What an appending `deliver` read under the record's lock: the record through its `Synced`, and whether it took
+/// the armed answer.
+struct Taken {
+    calls: Vec<Call>,
+    lost: bool,
+}
+
+impl Destination for HookedDestination {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        self.record().push(Call::Deliver(operation.id));
+        let (receipt, taken) = match self.delivered(operation, payload)? {
+            (Delivery::Appended(receipt), Some(taken)) => (receipt, taken),
+            (Delivery::Held(receipt) | Delivery::Appended(receipt), _) => return Ok(receipt),
+        };
+        (self.accepted)(operation, &receipt, &taken.calls);
+        if taken.lost {
+            let detail = "the hooked destination lost the answer of an accepted write";
+            return Err(PortError::new(PortErrorKind::OutcomeUnknown, detail));
+        }
+        Ok(receipt)
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.record().push(Call::Lookup(operation.id));
+        self.plain
+            .lookup_locked::<true>(operation, |file| bounded(file).map(|_| ()))
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::fs::{self, File, TryLockError};
-    use std::io::{self, ErrorKind, Write};
+    use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::Arc;
 
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::destination::Destination;
@@ -437,8 +654,6 @@ mod tests {
         assert_eq!(synced(Ok(())), (Ok(()), line));
     }
 
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-
     /// A new directory under the system's temporary directory with one empty file in it. `finish` removes
     /// both by name.
     struct Scratch {
@@ -448,14 +663,7 @@ mod tests {
 
     impl Scratch {
         fn new(case: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("a time after the epoch")
-                .as_nanos();
-            let (pid, count) = (std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
-            let name = format!("tod-destination-file-unit-{case}-{pid}-{count}-{nanos}");
-            let dir = std::env::temp_dir().join(name);
-            fs::create_dir(&dir).expect("make the case's new directory");
+            let dir = super::common::scratch_dir(&std::env::temp_dir(), &format!("unit-{case}"));
             let file = dir.join("destination.jsonl");
             File::create_new(&file).expect("make the case's new file");
             Self { dir, file }
@@ -504,6 +712,74 @@ mod tests {
         Lookup,
     }
 
+    #[test]
+    fn lookup_checks_length_while_holding_the_shared_lock() {
+        let scratch = Scratch::new("lookup-length");
+        let destination = scratch.open();
+        let probe = File::options()
+            .read(true)
+            .write(true)
+            .open(&scratch.file)
+            .unwrap();
+        probe.set_len(super::HookedDestination::BOUND + 1).unwrap();
+        let checked = destination.lookup_locked::<true>(&operation("fresh", b""), |file| {
+            assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+            probe.try_lock_shared().expect("lookups may share the lock");
+            probe.unlock().unwrap();
+            super::bounded(file).map(|_| ())
+        });
+        assert_eq!(
+            checked.map_err(|error| error.kind()),
+            Err(PortErrorKind::Unavailable)
+        );
+        assert!(lock_is_free(&scratch.file));
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_hooked_lookup_refuses_a_sink_that_grew_one_byte_past_the_bound_behind_its_length_check() {
+        let scratch = Scratch::new("lookup-scan");
+        let plain = Arc::new(scratch.open());
+        let hooked = super::HookedDestination::over(plain.clone(), Box::new(|_, _, _| {}));
+        let held = operation("post", b"one");
+        let line_1 = hooked.deliver(&held, b"one").expect("a write");
+        let grown = File::options().write(true).open(&scratch.file).unwrap();
+        let shared = plain.handle().as_ref().map(File::try_clone);
+        let mut shared = shared.expect("a live handle").expect("a clone");
+        let bound = super::HookedDestination::BOUND;
+        let refused = PortErrorKind::Unavailable;
+        for (past, answer) in [(0, Ok(Some(line_1))), (1, Err(refused)), (2, Err(refused))] {
+            grown.set_len(bound - 1).unwrap();
+            let scanned = plain.lookup_locked::<true>(&held, |file| {
+                let checked = super::bounded(file).map(|_| ());
+                grown.set_len(bound + past).unwrap();
+                checked
+            });
+            let scanned = scanned.map_err(|error| error.kind());
+            assert_eq!(scanned, answer, "{past} past the bound behind the check");
+            let read = shared.stream_position().unwrap();
+            assert_eq!(read, bound + past.min(1), "{past} past: the scan's bytes");
+        }
+        scratch.finish();
+    }
+
+    #[test]
+    fn a_hooked_read_leaves_the_shared_offset_of_its_descriptor_at_7() {
+        let scratch = Scratch::new("read-offset");
+        let plain = Arc::new(scratch.open());
+        let hooked = super::HookedDestination::over(plain.clone(), Box::new(|_, _, _| {}));
+        hooked
+            .deliver(&operation("post", b"one"), b"one")
+            .expect("a write");
+        let held = plain.handle().as_ref().map(File::try_clone);
+        let mut shared = held.expect("a live handle").expect("a clone");
+        shared.seek(SeekFrom::Start(7)).unwrap();
+        let (_, bytes) = hooked.read().expect("a read");
+        assert_eq!(shared.stream_position().unwrap(), 7, "shared sink offset");
+        assert_eq!(bytes, fs::read(&scratch.file).unwrap(), "from the start");
+        scratch.finish();
+    }
+
     /// `settle` receives the simulated release error while the descriptor still holds the file lock.
     fn settle_a_failed_release(
         destination: &FileDestination,
@@ -517,7 +793,7 @@ mod tests {
         let answer = match verb {
             Verb::Deliver => {
                 file.lock().expect("take the exclusive lock");
-                let delivered = append_once(file, operation, &key, payload);
+                let delivered = append_once::<false>(file, operation, &key, payload);
                 let appended = |delivery: &Delivery| matches!(delivery, Delivery::Appended(_));
                 settle(&mut handle, failed_release(), delivered, appended).map(|delivery| {
                     match delivery {
@@ -527,7 +803,7 @@ mod tests {
             }
             Verb::Lookup => {
                 file.lock_shared().expect("take the shared lock");
-                let found = find(file, key.as_bytes());
+                let found = find::<false>(file, key.as_bytes());
                 settle(&mut handle, failed_release(), found, |_| false).map(|found| match found {
                     Found::Held(receipt) => Some(receipt),
                     Found::Absent { .. } | Found::Torn | Found::TornUnderKey => None,
