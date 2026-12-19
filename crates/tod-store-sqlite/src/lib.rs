@@ -117,6 +117,9 @@ struct Inner {
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
     fault: Option<Fault>,
+    /// The count of further starts a commit makes after a busy start. `asking_again` sets it, and it is 0
+    /// on every other handle.
+    again: u32,
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
@@ -630,12 +633,27 @@ impl SqliteStore {
                 last: 0,
                 meta,
                 fault: None,
+                again: 0,
                 threshold: store::THRESHOLD,
                 bound: store::BOUND,
                 main,
             }),
             clock,
         }
+    }
+
+    /// A commit of the returned handle whose `BEGIN IMMEDIATE` fails busy and begins nothing starts again,
+    /// up to `rounds` further times, and returns `Unavailable` once the last start fails busy. Each start
+    /// waits for the write lock under the connection's busy rule, so a commit's longest wait for the lock is
+    /// `rounds + 1` times that rule's wait.
+    ///
+    /// This is a prototype for a measured comparison. "A failed writer is quarantined" in `docs/decisions/`
+    /// keeps the adapter at one start for each commit, and every handle the workspace builds keeps that
+    /// default; the whole-system test alone sets `rounds`.
+    #[must_use]
+    pub fn asking_again(self, rounds: u32) -> Self {
+        self.raw().again = rounds;
+        self
     }
 
     fn raw(&self) -> MutexGuard<'_, Inner> {
