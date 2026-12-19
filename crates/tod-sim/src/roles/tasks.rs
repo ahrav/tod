@@ -25,9 +25,9 @@ use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
     BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
-    finish, planned, step_verb, unclassified, windowed,
+    finish, found, planned, step_verb, unclassified, windowed,
 };
-use crate::slot::{Attempt, Phase, SlotContext};
+use crate::slot::{Attempt, Found, Phase, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
 // kind's candidate count into the high 32 bits and the chosen ordinal into the low 32 bits.
@@ -758,6 +758,7 @@ impl Run {
             };
             match answer {
                 Some(Ok(())) => {
+                    found(ctx, Found::Sent)?;
                     if again {
                         self.again.insert((held.at, row));
                         let now = ctx.world().snapshot();

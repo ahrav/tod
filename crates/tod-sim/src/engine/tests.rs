@@ -1185,6 +1185,60 @@ fn the_window_of_a_plan_refusal_is_cut_at_the_last_new_read_of_its_call() {
     assert_eq!(windows, [expected], "{text}");
 }
 
+/// The first registration commits the wait and ends that call's `Stored` windows. The second registration
+/// finds the wait `Open` at each of its reads.
+#[test]
+fn the_window_of_a_found_wait_ends_where_its_call_applies_a_commit() {
+    use tod_core::records::WaitState::{Completed, Open};
+
+    use crate::ports::{Cut, Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let mut calls = 0;
+    let role = holder(move |ctx, _, lease| {
+        if calls == 2 {
+            return None;
+        }
+        calls += 1;
+        let request = wait_request(ctx);
+        let verb = Verb::RegisterWait(correlation());
+        let answer = ctx.call(verb, Some(&lease), |kernel| {
+            kernel.register_wait(&lease, request)
+        });
+        let stages = [
+            Stage::Stored(Open),
+            Stage::Stored(Completed),
+            Stage::Illegal,
+        ];
+        let state = answer.as_ref().ok().copied();
+        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
+        Some(taken(answer.map(|_| ())))
+    });
+    let mut registered = scenario(vec![vec![pump(), role]], one_arrival());
+    registered.profile.drawn_crashes = false;
+    let report = run(registered, CASE, 0, Oracle::On);
+    let at = |held, repeated| Cut { held, repeated };
+    let window = |held: bool| Window {
+        passed: !held,
+        refused: held,
+        fresh: at(held, true),
+        ahead: at(held, false),
+    };
+    let windows = hold(&seen, "the windows").clone();
+    let text = report.failure_text().unwrap_or_default();
+    let [(first, stored), (second, found)] = &windows[..] else {
+        panic!("two registrations: {windows:?} {text}");
+    };
+    let standing = stored.map(|window| window.is_some());
+    assert_eq!(
+        (*first, standing),
+        (Some(Open), [false, false, true]),
+        "{text}"
+    );
+    let expected = [true, false, false].map(|held| Some(window(held)));
+    assert_eq!((*second, *found), (Some(Open), expected), "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

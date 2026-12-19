@@ -12,8 +12,8 @@ use tod_core::ports::record_store::{
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, Event, EventStatus, EvidenceRef, FencingToken, Key,
-    Link, OperationId, OperationState::Intended, Origin, Scope, ScopeId, Serves, SourceId, TaskId,
-    TaskState, Timestamp, Wait, WaitState, WorkerId,
+    Link, OperationId, OperationState::Intended, Origin, Scope, ScopeId, Serves, SourceId, Task,
+    TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -568,6 +568,67 @@ pub enum Ground {
         verb: Verb,
         refusal: Refusal,
     },
+    /// `Ground::Found` holds when `found` derives `answer` from a single snapshot.
+    Found {
+        task: TaskId,
+        token: FencingToken,
+        verb: Verb,
+        answer: Found,
+    },
+}
+
+/// `Found::Sent` witnesses a matching operation past `Intended`; `Found::Stored` carries the matching wait's
+/// state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Sent,
+    Stored(WaitState),
+}
+
+impl Found {
+    pub const STORED: [Self; 4] = [
+        Self::Stored(WaitState::Open),
+        Self::Stored(WaitState::Completed),
+        Self::Stored(WaitState::TimedOut),
+        Self::Stored(WaitState::Cancelled),
+    ];
+
+    #[must_use]
+    pub const fn stage(self) -> Stage {
+        match self {
+            Self::Sent => Stage::Sent,
+            Self::Stored(state) => Stage::Stored(state),
+        }
+    }
+}
+
+/// `planned` and `found` use the same lease check for an existing task.
+fn fenced(held: &Task, token: FencingToken) -> bool {
+    let granted = (1..u64::MAX).contains(&token.get());
+    held.fencing_token == token && granted && held.lease_holder.is_some() && held.is_well_formed()
+}
+
+/// Under a lease that `fenced` accepts, `found` returns `Sent` for a request whose operation of `task` at the
+/// destination is past `Intended`, and `Stored` with the state of the wait that `task` registered.
+#[must_use]
+pub fn found(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) -> Option<Found> {
+    let held = view.task(task)?;
+    if !fenced(held, token) {
+        return None;
+    }
+    match verb {
+        Verb::RequestEffect(to) => {
+            let mut stored = view.operations();
+            let past = stored
+                .any(|held| held.task == task && held.destination == *to && held.state != Intended);
+            past.then_some(Found::Sent)
+        }
+        Verb::RegisterWait(id) => {
+            let stored = view.wait(*id).filter(|stored| stored.task == task);
+            stored.map(|stored| Found::Stored(stored.state))
+        }
+        _ => None,
+    }
 }
 
 /// `Refusal` classifies errors from planning `CommitStep`, `RegisterWait`, and `RequestEffect`.
@@ -609,9 +670,7 @@ pub fn planned(view: &Snapshot, task: TaskId, token: FencingToken, verb: &Verb) 
     let Some(held) = view.task(task) else {
         return Some(Absent);
     };
-    let granted = (1..u64::MAX).contains(&token.get());
-    let leased = granted && held.lease_holder.is_some() && held.is_well_formed();
-    if held.fencing_token != token || !leased {
+    if !fenced(held, token) {
         return None;
     }
     let idle = held.state != TaskState::Running;
@@ -706,6 +765,7 @@ impl Ground {
             Self::TooLarge { .. } => Stage::Size,
             Self::Step { .. } => Stage::Step,
             Self::Plan { refusal, .. } => refusal.stage(),
+            Self::Found { answer, .. } => answer.stage(),
         }
     }
 
@@ -744,6 +804,12 @@ impl Ground {
                 verb,
                 refusal,
             } => planned(snapshot, *task, *token, verb) == Some(*refusal),
+            Self::Found {
+                task,
+                token,
+                verb,
+                answer,
+            } => found(snapshot, *task, *token, verb) == Some(*answer),
         }
     }
 }
@@ -844,6 +910,19 @@ pub fn grounds(
             token: lease.token,
             verb: verb.clone(),
             refusal,
+        }));
+    }
+    let answers: &[Found] = match verb {
+        Verb::RequestEffect(_) => &[Found::Sent],
+        Verb::RegisterWait(_) => &Found::STORED,
+        _ => &[],
+    };
+    if let Some(lease) = lease {
+        grounds.extend(answers.iter().map(|&answer| Ground::Found {
+            task: lease.task,
+            token: lease.token,
+            verb: verb.clone(),
+            answer,
         }));
     }
     grounds
@@ -1907,9 +1986,9 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            COMPOSED, Counted, Ground, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED, Unproven,
-            admitted, commit_step, counted, denied, finished, finished_by, grounds, planned,
-            registration, reread, unproven,
+            COMPOSED, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
+            Unproven, admitted, commit_step, counted, denied, finished, finished_by, found,
+            grounds, planned, registration, reread, unproven,
         };
         use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -2346,6 +2425,81 @@ mod tests {
             let finish = step(Finish, &[], &[], 0);
             assert_eq!(of(&running(vec![open]), &finish), Some(Illegal));
             assert_eq!(of(&running(vec![settled]), &finish), None);
+        }
+
+        #[test]
+        fn found_gives_the_sent_operation_of_a_request_and_the_stored_wait_of_a_registration() {
+            use Found::{Sent, Stored};
+            use tod_core::records::OperationState::Dispatched;
+            use tod_core::records::TaskState::{Running, Waiting};
+            let token = FencingToken::INITIAL.successor().expect("a token");
+            let row = |state| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                held.fencing_token = token;
+                held.lease_holder = tod_core::records::WorkerId::mint(START, 40);
+                held.lease_expires_at = Some(START);
+                Record::Task(held)
+            };
+            let view = |state, rows: Vec<Record>| snapshot([vec![row(state)], rows].concat());
+            let of = |view: &Snapshot, verb: &Verb| found(view, task(), token, verb);
+            let (request, register) = (
+                Verb::RequestEffect(to(0)),
+                Verb::RegisterWait(correlation()),
+            );
+            let mut sent = operation();
+            let intended = Record::Operation(sent.clone());
+            sent.state = Dispatched;
+            let sent = Record::Operation(sent);
+            let open = Record::Wait(wait(WaitState::Open));
+            let settled = Record::Wait(wait(WaitState::Completed));
+            let mut foreign = wait(WaitState::Open);
+            foreign.task = TaskId::mint(START, 30).expect("a time inside the id range");
+            let foreign = Record::Wait(foreign);
+            let rows = vec![sent.clone(), open.clone()];
+            let next = token.successor().expect("a token");
+            let mut made = Task::new(task(), Serves::Goal, scope(), home(), START);
+            made.fencing_token = token;
+            let loose = snapshot([vec![Record::Task(made)], rows.clone()].concat());
+            for verb in [&request, &register] {
+                assert_eq!(of(&snapshot(rows.clone()), verb), None);
+                assert_eq!(of(&view(Running, Vec::new()), verb), None);
+                let held = view(Running, rows.clone());
+                assert_eq!(found(&held, task(), next, verb), None);
+                assert_eq!(of(&loose, verb), None);
+                assert!(of(&held, verb).is_some());
+            }
+            assert_eq!(of(&view(Running, vec![intended]), &request), None);
+            let elsewhere = Verb::RequestEffect(to(1));
+            for state in [Running, Waiting] {
+                assert_eq!(of(&view(state, vec![sent.clone()]), &request), Some(Sent));
+                assert_eq!(of(&view(state, vec![sent.clone()]), &elsewhere), None);
+                let stored = |row: &Record| of(&view(state, vec![row.clone()]), &register);
+                assert_eq!(stored(&open), Some(Stored(WaitState::Open)));
+                assert_eq!(stored(&settled), Some(Stored(WaitState::Completed)));
+                assert_eq!(stored(&foreign), None);
+            }
+            let lease = Lease::new(task(), token, START);
+            let held = view(Running, vec![open]);
+            let stages = |verb: &Verb| -> Vec<_> {
+                let of = grounds(verb, Some(&lease), &held, false);
+                of.iter().map(Ground::stage).collect()
+            };
+            let plans = Refusal::ALL.map(Refusal::stage);
+            assert_eq!(stages(&request), [&plans[..], &[Sent.stage()]].concat());
+            let states = Found::STORED.map(Found::stage);
+            assert_eq!(stages(&register), [&plans[..], &states[..]].concat());
+            let holding: Vec<_> = grounds(&register, Some(&lease), &held, false)
+                .into_iter()
+                .filter(|ground| ground.holds(&held))
+                .collect();
+            let ground = Ground::Found {
+                task: task(),
+                token,
+                verb: register,
+                answer: Stored(WaitState::Open),
+            };
+            assert_eq!(holding, [ground]);
         }
 
         fn finding() -> SubjectId {

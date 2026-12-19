@@ -20,7 +20,7 @@ use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 use crate::ports::{Cut, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
-use crate::slot::{Attempt, Refusal, SlotContext, Unproven, unproven};
+use crate::slot::{Attempt, Found, Refusal, SlotContext, Unproven, unproven};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
@@ -424,6 +424,35 @@ pub(crate) fn unclassified(error: &KernelError) -> Failure {
         id: FailureId::UnclassifiedError,
         detail: format!("{error:?}"),
     }
+}
+
+const FOUNDS: u8 = 2;
+
+pub const FOUND_STALE: &str = "found.stale";
+pub const FOUND_UNREPEATED: &str = "found.unrepeated";
+
+pub(crate) fn found(ctx: &mut SlotContext, answer: Found) -> Result<(), Failure> {
+    let Some(window) = ctx.window(answer.stage()) else {
+        return Ok(());
+    };
+    if !window.fresh.repeated {
+        ctx.count(FOUND_UNREPEATED);
+    }
+    if window.refused && !window.fresh.held {
+        ctx.count(FOUND_STALE);
+    }
+    let held = match FOUNDS {
+        0 => true,
+        1 => window.refused,
+        _ => window.fresh.held,
+    };
+    if held {
+        return Ok(());
+    }
+    Err(Failure {
+        id: FailureId::Clause("answer.found".to_owned()),
+        detail: format!("{answer:?}"),
+    })
 }
 
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is

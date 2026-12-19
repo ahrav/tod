@@ -1923,6 +1923,12 @@ impl Engine for Run {
                 core.lost_send = None;
             }
             Self::watch_stale(&mut core, slot, call, outcome);
+            if applied
+                && core.flights.contains_key(&slot)
+                && let Some(held) = core.windows.get_mut(&slot)
+            {
+                held.retain(|held| !matches!(held.ground, Ground::Found { .. }));
+            }
             let Some(flight) = core.flights.get_mut(&slot) else {
                 drop(core);
                 self.judged(changed, None, Rules::default());

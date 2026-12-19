@@ -427,6 +427,8 @@ pub enum Stage {
     Illegal,
     Foreign,
     Absent,
+    Sent,
+    Stored(WaitState),
 }
 
 /// A valid refusal requires one store state during the call that contains all rows supporting the refusal.

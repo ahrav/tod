@@ -16,9 +16,9 @@ use crate::ports::Verb;
 use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::{Held, Host, class_of, event_at, not_running, step_form};
 use crate::roles::{
-    Class as Answer, Did, attempt, classify, fenced, planned, step_verb, unclassified,
+    Class as Answer, Did, attempt, classify, fenced, found, planned, step_verb, unclassified,
 };
-use crate::slot::{Attempt, Phase, SlotContext};
+use crate::slot::{Attempt, Found, Phase, SlotContext};
 
 /// Settle form 0 offers the row's completion, 1 a due timeout, 2 a timeout one millisecond before the
 /// deadline, and 3 a due timeout to a completed wait.
@@ -241,7 +241,14 @@ pub(crate) fn register(
                 let answer = fenced(ctx, verb, |kernel, lease| {
                     kernel.register_wait(lease, request)
                 });
-                answer.map(|answer| answer.map(|_| ()))
+                match answer {
+                    Some(Ok(state)) => {
+                        found(ctx, Found::Stored(state))?;
+                        Some(Ok(()))
+                    }
+                    Some(Err(error)) => Some(Err(error)),
+                    None => None,
+                }
             }
         };
         match answer {
