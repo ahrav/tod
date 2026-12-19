@@ -6,6 +6,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,18 +21,11 @@ use tod::serve::stop::Stop;
 use tod::serve::{Host, References, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::InMemoryCompute;
-use tod_core::ports::destination::InMemoryDestination;
-use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::intake::{Arrival, InMemoryIntake};
-use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{
     ContentHash, DeliveryId, DeliveryKey, Event, EventKind, EventStatus, SourceId, Task, TaskState,
-    Timestamp,
 };
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
@@ -307,18 +301,7 @@ pub fn source() -> SourceId {
 
 pub fn operator_ports(layout: &Layout, clock: &StoreClock) -> Ports {
     let opened = stores::open_on(layout.data(), clock.host()).expect("the stores open");
-    let compute = Arc::new(InMemoryCompute::default());
-    Ports {
-        record_store: Arc::new(opened.records),
-        blob_store: Arc::new(opened.blobs),
-        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
-        entropy: Arc::new(InMemoryEntropy::new(0)),
-        intake: Arc::new(InMemoryIntake::new()),
-        destination: Arc::new(InMemoryDestination::new()),
-        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
-        compute,
-        model_access: Arc::new(InMemoryModelAccess::default()),
-    }
+    tod::operator::ports(Arc::new(opened.records), Arc::new(opened.blobs))
 }
 
 pub fn pause(layout: &Layout, clock: &StoreClock) {
@@ -327,6 +310,16 @@ pub fn pause(layout: &Layout, clock: &StoreClock) {
 
 pub fn resume(layout: &Layout, clock: &StoreClock) {
     operator::resume(&operator_ports(layout, clock)).expect("the resume commits");
+}
+
+/// `board` shows the loop's documents in a slot of its own, with the gate's counts at 0.
+pub fn board(
+    stepper: &tod::serve::run::Stepper,
+    health: &tod::serve::health::HealthFile,
+    spool: &Arc<IntakeSpool>,
+) -> tod::serve::run::Board {
+    let counts = Box::new(tod::serve::run::GateCounts::default);
+    tod::serve::run::Board::new(stepper, health, Arc::clone(spool), counts)
 }
 
 const ROLE: &str = "TOD_SERVE_ROLE";
@@ -938,6 +931,7 @@ pub fn host(clock: &StoreClock, wait: Wait, stops: Stops) -> Host {
     Host {
         store_clock: clock.host(),
         wait,
+        wake: Arc::new(|| {}),
         stops,
         fns: fns(),
         read_deadline: tod::serve::READ_DEADLINE,
@@ -1109,6 +1103,38 @@ pub fn ended_by(
     (answer, read.err())
 }
 
+/// `parts` splits an answer into its status line, its header lines in order and its body.
+pub fn parts(answer: &[u8]) -> (String, Vec<String>, Vec<u8>) {
+    let end = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "an answer with a head: {:?}",
+                String::from_utf8_lossy(answer)
+            )
+        });
+    let head = String::from_utf8_lossy(&answer[..end]).into_owned();
+    let mut lines = head.split("\r\n").map(str::to_owned);
+    let status = lines.next().unwrap_or_default();
+    (status, lines.collect(), answer[end + 4..].to_vec())
+}
+
+/// `document` returns the body of a 200 that holds `Content-Type: application/json` and a `Content-Length` equal
+/// to its bytes, parsed as one JSON document.
+pub fn document(answer: &[u8]) -> serde_json::Value {
+    let (status, headers, body) = parts(answer);
+    assert_eq!(status, "HTTP/1.1 200 OK", "{headers:?}");
+    let length = format!("Content-Length: {}", body.len());
+    let set = [
+        length.as_str(),
+        "Content-Type: application/json",
+        "Connection: close",
+    ];
+    assert_eq!(headers, set, "the header set of a 200");
+    serde_json::from_slice(&body).expect("one JSON document")
+}
+
 pub fn refused(answer: &[u8]) -> bool {
     let Some(end) = answer.windows(4).position(|window| window == b"\r\n\r\n") else {
         return false;
@@ -1183,6 +1209,140 @@ impl Up {
         self.0.close_input();
         self.0.ended()
     }
+}
+
+pub fn spool_file(layout: &Layout) -> rusqlite::Connection {
+    let file = layout.data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    rusqlite::Connection::open_with_flags(file, flags).expect("a connection of the case")
+}
+
+/// When `spool.last(&source())` encounters the orphaned delivery, it returns an error and leaves the spool handle
+/// dead.
+pub fn orphan(layout: &Layout) -> rusqlite::Connection {
+    let connection = spool_file(layout);
+    connection
+        .execute(
+            "INSERT INTO delivery (source, position, key, kind, subjects, payload)
+             VALUES (?1, 1, x'6b', x'6b', x'', x'')",
+            [source().as_str().as_bytes()],
+        )
+        .expect("a delivery with no source row");
+    connection
+}
+
+pub fn repaired(layout: &Layout) {
+    let connection = spool_file(layout);
+    connection
+        .execute("DELETE FROM delivery WHERE position = 1", [])
+        .expect("the damage goes");
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let digit = |word: u32, at: u32| char::from(DIGITS[(word >> (18 - 6 * at) & 63) as usize]);
+    let (groups, _) = bytes.as_chunks::<3>();
+    let words = groups
+        .iter()
+        .map(|[a, b, c]| u32::from_be_bytes([0, *a, *b, *c]));
+    words
+        .flat_map(|word| (0..4).map(move |at| digit(word, at)))
+        .collect()
+}
+
+pub fn spellings(marker: &[u8]) -> Vec<Vec<u8>> {
+    let mut spellings = vec![marker.to_vec(), hex(marker).into_bytes()];
+    spellings.push(hex(marker).to_ascii_uppercase().into_bytes());
+    for lead in 0..3 {
+        let led = [&[0_u8; 2][..lead], marker].concat();
+        let text = base64(&led[..led.len() / 3 * 3]);
+        spellings.push(text.as_bytes()[4 * lead.min(1)..].to_vec());
+    }
+    spellings
+}
+
+pub fn found(bytes: &[u8], needles: &[Vec<u8>]) -> bool {
+    needles.iter().any(|needle| {
+        bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_slice())
+    })
+}
+
+/// The scan accepts files up to `SCANNED` bytes and reads one extra byte to detect an oversized file.
+pub const SCANNED: u64 = 16 * 1024 * 1024;
+
+fn kind(kind: fs::FileType) -> &'static str {
+    use std::os::unix::fs::FileTypeExt;
+    if kind.is_symlink() {
+        "a link"
+    } else if kind.is_fifo() {
+        "a FIFO"
+    } else if kind.is_socket() {
+        "a socket"
+    } else if kind.is_block_device() || kind.is_char_device() {
+        "a device"
+    } else {
+        "an entry of another kind"
+    }
+}
+
+/// `scanned` returns the files that `files_under` lists under `root` and that hold a needle.
+///
+/// # Errors
+///
+/// `scanned` returns the path and the kind of a listed entry that `symlink_metadata` reports as other than a
+/// regular file, the path of a file whose open handle differs in device or inode from the listed entry, and
+/// the path of a file longer than `SCANNED`.
+pub fn scanned(root: &Path, needles: &[Vec<u8>]) -> Result<Vec<PathBuf>, String> {
+    scanned_beside(root, needles, |_| false)
+}
+
+/// # Errors
+///
+/// `scanned_beside` applies the error checks documented for `scanned` even to paths that `kept` matches.
+pub fn scanned_beside(
+    root: &Path,
+    needles: &[Vec<u8>],
+    kept: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>, String> {
+    const NONBLOCK: i32 = 0o4000;
+    let mut files = Vec::new();
+    files_under(root, &mut files);
+    let mut held = Vec::new();
+    for file in files {
+        let (at, listed) = (
+            file.display(),
+            fs::symlink_metadata(&file).expect("an entry under the root"),
+        );
+        if !listed.is_file() {
+            let kind = kind(listed.file_type());
+            return Err(format!(
+                "{at}: {kind}, where the scan reads regular files alone"
+            ));
+        }
+        let mut options = fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::custom_flags(options.read(true), NONBLOCK);
+        let opened = options.open(&file).expect("a file under the root");
+        let read = opened.metadata().expect("the open file");
+        if (read.dev(), read.ino()) != (listed.dev(), listed.ino()) {
+            return Err(format!("{at}: another file than the listed one opened"));
+        }
+        let mut bytes = Vec::new();
+        let taken = opened.take(SCANNED + 1).read_to_end(&mut bytes);
+        if taken.expect("a file under the root") as u64 > SCANNED {
+            return Err(format!("{at}: longer than the scan's {SCANNED} bytes"));
+        }
+        if !kept(&file) && found(&bytes, needles) {
+            held.push(file);
+        }
+    }
+    Ok(held)
 }
 
 #[path = "watch.rs"]

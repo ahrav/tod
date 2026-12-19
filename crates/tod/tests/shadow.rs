@@ -288,12 +288,14 @@ fn shadow_child() {
     let Wired {
         layout,
         health,
+        producer,
         opened:
             Opened {
                 records,
                 blobs,
                 spool,
                 sink,
+                sink_identity: _,
                 lease,
             },
         fixed:
@@ -344,7 +346,7 @@ fn shadow_child() {
         ["client", "data", "health.json"],
         "var/tod after a start"
     );
-    drop((health, records, blobs, spool, sink, lease));
+    drop((health, records, blobs, spool, sink, producer, lease));
     drop((
         runner,
         model_access,
