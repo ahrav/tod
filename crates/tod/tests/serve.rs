@@ -4169,6 +4169,34 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
     }
 
     #[test]
+    fn an_older_record_store_beside_a_full_drained_spool_ends_the_start_unhealthy_with_spool() {
+        let case = Case::new("serve-older-records-full");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let cursor = stored(&case, &clock);
+        let full = cursor.get() + (1 << 20);
+        let ceiling = i64::try_from(full).expect("a position");
+        let filled = support::spool_file(&case.layout()).execute(
+            "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+            rusqlite::params![support::source().as_str().as_bytes(), ceiling],
+        );
+        assert_eq!(filled.expect("the source's row"), 1, "a full source");
+        let (spool, source) = (spool_handle(&case), support::source());
+        let acked = spool.acked(&source).expect("the acknowledged position");
+        assert_eq!(acked.get(), full, "each position is acknowledged");
+        assert_eq!(spool.left(&source).ok(), Some(0), "no position is left");
+        drop(spool);
+        refused_with(&case, "spool");
+        let stood = cursor.get();
+        let found =
+            format!("the acknowledged position {full} stands above the stored cursor {stood}");
+        refused_line(&case, &found);
+        recursored(&case, &clock, |cursor| cursor.position = acked);
+        assert_eq!(start(&case), 0, "a cursor at the acknowledged position");
+        case.finish();
+    }
+
+    #[test]
     fn an_older_spool_put_back_and_appended_past_the_cursor_ends_the_start_unhealthy_with_spool() {
         use tod_core::ports::intake::Intake;
         use tod_core::records::{DeliveryId, DeliveryKey};
