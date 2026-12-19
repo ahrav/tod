@@ -1881,11 +1881,10 @@ fn two_workers_behind_stood_tasks(
 }
 
 #[test]
-#[ignore = "pins the seek ahead of ticket 337; its course outlasts the rest of the tasks it brings to the bound"]
-fn two_workers_behind_two_pages_of_tasks_at_the_bound_take_two_claims_in_two_idle_rounds() {
+fn two_workers_behind_two_pages_of_resting_tasks_claim_a_batch_whole_in_the_third_round() {
     let page = tod::serve::run::PAGE.get();
-    let (claims, held) = two_workers_behind_stood_tasks(2 * page, 8, 12);
-    assert_eq!(claims, [vec![2, 4, 6, 8], vec![2, 4, 6, 8]]);
+    let (claims, held) = two_workers_behind_stood_tasks(2 * page, 8, 8);
+    assert_eq!(claims, [vec![2; 8], vec![]]);
     assert_eq!((held.at_bound(), held.done()), (2 * page, 8));
 }
 
