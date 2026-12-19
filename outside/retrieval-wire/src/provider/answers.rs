@@ -75,11 +75,14 @@ impl Provider {
                 (Reply::Read(reply), Reply::Read(stray))
             }
         };
-        match self.controls.stray {
+        let echo = self.controls.echo.then(|| (at + 1, reply.clone()));
+        let mut replies = match self.controls.stray {
             Stray::None => vec![(at, reply)],
             Stray::Instead => vec![(at, renumbered(reply))],
             Stray::Ahead => vec![(at, stray), (at + 1, reply)],
-        }
+        };
+        replies.extend(echo);
+        replies
     }
 
     fn bind(&mut self, bind: &Bind) -> BindReply {

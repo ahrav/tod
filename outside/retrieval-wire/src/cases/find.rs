@@ -1,9 +1,11 @@
-use super::{ALL, Case, MAIL, NOTES, ORION, Outcome, bound, found, keys, need, provider, same};
+use super::{
+    ALL, Case, MAIL, NOTES, ORION, Outcome, bound, found, keys, need, passed_over, provider, same,
+};
 use crate::consumer::{Entry, FindEnd, Lack, Lacking, Why};
 use crate::flaw::Flaw;
 use crate::provider::{Outage, Stray};
 use crate::step::{Evidence, Verdict};
-use crate::wire::{Cause, Coverage, Freshness, Gap, Key, OWN, RequestId, Source, SourceReport};
+use crate::wire::{Cause, Coverage, Freshness, Gap, Key, OWN, Source, SourceReport};
 
 const NO_COVER: SourceReport = SourceReport {
     coverage: Coverage::None,
@@ -121,7 +123,7 @@ fn a_reply_under_another_id_is_passed_over(flaw: Flaw) -> Outcome {
         consumer.find(&mut world, "orion", &ALL, 9, 5),
         FindEnd::NoReply
     );
-    same!(consumer.record, vec![Entry::Ignored(Some(RequestId(7920)))]);
+    same!(passed_over(&consumer.record), (1, 1));
     world.provider.controls.stray = Stray::Ahead;
     let found = found(consumer.find(&mut world, "orion", &ALL, 9, 5))?;
     same!(keys(&found.hits), ORION.to_vec());
@@ -141,7 +143,7 @@ fn a_late_reply_is_passed_over(flaw: Flaw) -> Outcome {
     world.provider.put(NOTES, Key("n5"), "orion orion orion");
     let found = found(consumer.find(&mut world, "orion", &ALL, 9, 5))?;
     same!(keys(&found.hits)[0], (NOTES, "n5"));
-    same!(consumer.record, vec![Entry::Ignored(Some(RequestId(1)))]);
+    same!(passed_over(&consumer.record), (1, 1));
     Ok(())
 }
 

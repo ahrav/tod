@@ -16,6 +16,7 @@ pub enum Flaw {
     AnyVersion,
     AnyBinding,
     ReusesIds,
+    CounterAlone,
     CachesReads,
     KeepsOldRevision,
     KeepsAcrossBind,
@@ -44,7 +45,7 @@ pub const SOURCES: &str = "a find covers the sources asked";
 pub const BIND_ROW: &str = "a binding holds for the scope it was made for";
 
 /// Each `FLAWS` entry identifies the contract requirement its flaw violates.
-pub const FLAWS: [(Flaw, &str, bool); 26] = [
+pub const FLAWS: [(Flaw, &str, bool); 27] = [
     (Flaw::PartAsWhole, TOLD, true),
     (Flaw::AnyRequestId, REJECTED, true),
     (Flaw::WaitsPastDeadline, IGNORED, true),
@@ -59,6 +60,7 @@ pub const FLAWS: [(Flaw, &str, bool); 26] = [
     (Flaw::AnyVersion, REJECTED, false),
     (Flaw::AnyBinding, REJECTED, false),
     (Flaw::ReusesIds, REJECTED, false),
+    (Flaw::CounterAlone, REJECTED, false),
     (Flaw::CachesReads, READ_ROW, false),
     (Flaw::KeepsOldRevision, READ_ROW, false),
     (Flaw::KeepsAcrossBind, BIND_ROW, false),

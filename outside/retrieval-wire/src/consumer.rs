@@ -118,11 +118,14 @@ impl Consumer {
         }
     }
 
-    fn next_id(&mut self) -> RequestId {
+    fn next_id(&mut self, binding: BindingId) -> RequestId {
         if self.flaw != Flaw::ReusesIds || self.ids == 0 {
             self.ids += 1;
         }
-        RequestId(self.ids)
+        match self.flaw {
+            Flaw::CounterAlone => RequestId(self.ids),
+            _ => RequestId((binding.0 << 32) | self.ids),
+        }
     }
 
     pub(crate) fn await_reply(

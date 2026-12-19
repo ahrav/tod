@@ -37,7 +37,7 @@ fn the_cases_on_the_consumers_own_inputs_show_three_flaws() {
 #[test]
 fn the_control_cases_show_every_flaw_but_the_offer_of_every_own_record() {
     let controls = controls();
-    assert_eq!(controls.len(), 27);
+    assert_eq!(controls.len(), 29);
     let passed = |(flaw, _, _): &&(Flaw, &str, bool)| red(&controls, *flaw).is_empty();
     let passed: Vec<Flaw> = FLAWS.iter().filter(passed).map(|entry| entry.0).collect();
     assert_eq!(passed, [Flaw::OffersEveryOwnRecord]);
@@ -52,12 +52,15 @@ fn each_named_flaw_turns_red_under_these_controls() {
         "a_reply_behind_a_cancel_is_passed_over",
         "a_read_reply_under_another_id_is_passed_over",
         "a_late_read_reply_is_passed_over",
+        "a_second_copy_of_a_reply_is_passed_over",
+        "a_late_reply_to_a_consumer_before_is_passed_over",
     ];
     let late = [
         "a_silent_outage_ends_at_the_deadline",
         "a_late_reply_is_passed_over",
         "an_unavailable_read_is_told",
         "a_late_read_reply_is_passed_over",
+        "a_late_reply_to_a_consumer_before_is_passed_over",
     ];
     let count = [
         "a_missing_key_is_told",

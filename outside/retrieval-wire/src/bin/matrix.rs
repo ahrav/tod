@@ -1,9 +1,30 @@
 use retrieval_wire::cases::{Case, controls, plain, run};
 use retrieval_wire::flaw::{FLAWS, Flaw};
 
-fn red(cases: &[&Case], flaw: Flaw) -> Vec<&'static str> {
+fn red<'a>(cases: &[&'a Case], flaw: Flaw) -> Vec<&'a Case> {
     let fails = |case: &&&Case| run(case, flaw).is_err();
-    cases.iter().filter(fails).map(|case| case.name).collect()
+    cases.iter().filter(fails).copied().collect()
+}
+
+fn list(items: Vec<&str>) -> String {
+    match items.is_empty() {
+        true => "-".to_owned(),
+        false => items.join(","),
+    }
+}
+
+fn names(cases: &[&Case]) -> String {
+    list(cases.iter().map(|case| case.name).collect())
+}
+
+fn lays(cases: &[&Case]) -> String {
+    let mut lays: Vec<&str> = cases.iter().map(|case| case.lays).collect();
+    lays.sort_unstable();
+    lays.dedup();
+    match lays.is_empty() {
+        true => "-".to_owned(),
+        false => lays.join("; "),
+    }
 }
 
 fn main() {
@@ -26,16 +47,13 @@ fn main() {
         for (count, red) in passed.iter_mut().zip(&reds) {
             *count += usize::from(red.is_empty());
         }
-        let list = |red: &Vec<&str>| match red.is_empty() {
-            true => "-".to_owned(),
-            false => red.join(","),
-        };
         println!(
             "flaw\t{flaw:?}\tnamed {named}\talone {}\town {}\tcontrol {}\t{breaks}",
-            list(&reds[0]),
-            list(&reds[1]),
-            list(&reds[2])
+            names(&reds[0]),
+            names(&reds[1]),
+            names(&reds[2])
         );
+        println!("lays\t{flaw:?}\t{}", lays(&reds[2]));
     }
     println!(
         "passed\tof {}\talone {}\town {}\tcontrol {}",

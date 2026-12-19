@@ -24,3 +24,7 @@ opt-level = 1
 [[bin]]
 name = "matrix"
 required-features = ["mutants"]
+
+[[bin]]
+name = "sweep"
+required-features = ["mutants"]

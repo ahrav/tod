@@ -48,6 +48,7 @@ pub struct Controls {
     pub lower_version: Option<Version>,
     pub stray: Stray,
     pub delay: Tick,
+    pub echo: bool,
     pub silent_change: bool,
     pub hidden_reads_denied: bool,
     pub overfull: bool,

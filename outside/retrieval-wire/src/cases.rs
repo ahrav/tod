@@ -1,4 +1,4 @@
-use crate::consumer::{BindEnd, Config, Consumer, FindEnd, Found};
+use crate::consumer::{BindEnd, Config, Consumer, Entry, FindEnd, Found};
 use crate::flaw::Flaw;
 use crate::provider::Provider;
 use crate::step::{Need, Verdict};
@@ -9,6 +9,7 @@ mod bind;
 mod find;
 mod plain;
 mod read;
+mod replay;
 
 pub const NOTES: Source = Source("notes");
 pub const MAIL: Source = Source("mail");
@@ -91,6 +92,11 @@ pub fn found(end: FindEnd) -> Result<Found, String> {
     }
 }
 
+pub fn passed_over(record: &[Entry]) -> (usize, usize) {
+    let ignored = |entry: &&Entry| matches!(entry, Entry::Ignored(Some(_)));
+    (record.iter().filter(ignored).count(), record.len())
+}
+
 pub fn keys(hits: &[Hit]) -> Vec<(Source, &'static str)> {
     hits.iter().map(|hit| (hit.source, hit.key.0)).collect()
 }
@@ -134,6 +140,7 @@ pub fn controls() -> Vec<Case> {
     let mut cases = bind::cases();
     cases.extend(find::cases());
     cases.extend(read::cases());
+    cases.extend(replay::cases());
     cases
 }
 

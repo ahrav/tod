@@ -40,7 +40,7 @@ impl Consumer {
                 provenance: provenance.clone(),
             };
         }
-        let id = self.next_id();
+        let id = self.next_id(binding.id);
         let deadline = link.now() + wait;
         let read = Read {
             binding: binding.id,
