@@ -496,7 +496,7 @@ fn health_line(client: &Client) -> String {
     let document: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let (source, gate) = (&document["sources"][0], &document["gate"]);
     format!(
-        "h t_ms={began} took_us={took} code={code} status={} at_ms={} state={} accepted={} pending={} oldest={} leases={} direct={} verified={}",
+        "h t_ms={began} took_us={took} code={code} status={} at_ms={} state={} accepted={} pending={} oldest={} leases={} direct={} verified={} passes={} host_ms={} ahead={}",
         document["status"],
         document["at_ms"],
         source["state"],
@@ -505,7 +505,10 @@ fn health_line(client: &Client) -> String {
         source["oldest_pending_age_ms"],
         document["leases_held"],
         gate["refused_direct"],
-        gate["refused_verified"]
+        gate["refused_verified"],
+        document["passes"],
+        document["host_ms"],
+        document["store_ahead_ms"]
     )
 }
 
@@ -525,13 +528,14 @@ fn sample(health: &Path) -> String {
     let socket = |path: &PathBuf| fs::read_link(path).is_ok_and(|to| to.to_string_lossy().starts_with("socket:"));
     let sockets = held.iter().filter(|path| socket(path)).count();
     format!(
-        "s t_ms={} pid={pid} file={} rss_kb={} hwm_kb={} threads={} fds={} sockets={sockets}",
+        "s t_ms={} pid={pid} file={} rss_kb={} hwm_kb={} threads={} fds={} sockets={sockets} file_at_ms={}",
         unix_ms(),
         document["status"],
         of("VmRSS:"),
         of("VmHWM:"),
         of("Threads:"),
-        held.len()
+        held.len(),
+        document["at_ms"]
     )
 }
 
