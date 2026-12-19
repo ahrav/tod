@@ -2959,7 +2959,11 @@ mod held_words_go_through_the_front {
         let command = tod::cli::parse(support::words(words)).expect("the binary's words");
         let ports = support::operator_ports(&case.layout(), clock);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let exit = tod::operator::run(&command, &ports, &mut out, &mut err);
+        let zero = tod::operator::Beside {
+            host: Some(Box::new(|| Timestamp::from_millis(0))),
+            service: None,
+        };
+        let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {
             String::from_utf8_lossy(text)
                 .lines()
