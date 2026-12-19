@@ -4164,6 +4164,22 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
             window_told(&format!("{label}, {wait} s on"), &window(&side, tasks));
         }
         status_cost(&side, statuses, &label);
+        if replayed > 0 {
+            let lines = side.lines();
+            ended_by_term(process);
+            let copy = Case::new("depth-copy");
+            copied(root, copy.root());
+            let rates = std::env::var("TOD_PACE_APPENDS").unwrap_or_else(|_| "0,200".to_owned());
+            for appends in rates.split(',').filter_map(|rate| rate.trim().parse().ok()) {
+                replay(copy.root(), replayed, &label, appends);
+            }
+            engine_steps(copy.root(), &label);
+            copy.finish();
+            process = plain(root, &side);
+            until("the next start line", Duration::from_secs(60), || {
+                side.lines() > lines
+            });
+        }
         let fed = knob("TOD_PACE_FED_STATUSES", 0);
         if fed > 0 {
             posts.halt.store(false, Ordering::SeqCst);
@@ -4180,22 +4196,6 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
                 sent.flat_map(|sent| sent.took).collect()
             });
             taken.extend(sent);
-        }
-        if replayed > 0 {
-            let lines = side.lines();
-            ended_by_term(process);
-            let copy = Case::new("depth-copy");
-            copied(root, copy.root());
-            let rates = std::env::var("TOD_PACE_APPENDS").unwrap_or_else(|_| "0,200".to_owned());
-            for appends in rates.split(',').filter_map(|rate| rate.trim().parse().ok()) {
-                replay(copy.root(), replayed, &label, appends);
-            }
-            engine_steps(copy.root(), &label);
-            copy.finish();
-            process = plain(root, &side);
-            until("the next start line", Duration::from_secs(60), || {
-                side.lines() > lines
-            });
         }
     }
     let level = drained(&side, drain, keep.as_deref(), "drain");
