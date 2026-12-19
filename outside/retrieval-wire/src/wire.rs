@@ -114,6 +114,7 @@ pub enum Cause {
     Unavailable,
     Stale,
     Unstated,
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -158,6 +159,7 @@ pub enum ReadOutcome {
     Missing,
     Denied,
     Unavailable,
+    Ended,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

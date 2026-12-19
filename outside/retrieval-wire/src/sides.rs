@@ -17,6 +17,7 @@ pub struct Sides {
     pub reads_lag: bool,
     pub stale_among_gaps: bool,
     pub stale_without_freshness: bool,
+    pub ended_as_denied: bool,
     pub rebind: Rebind,
 }
 
@@ -42,6 +43,7 @@ impl Sides {
         reads_lag: false,
         stale_among_gaps: false,
         stale_without_freshness: false,
+        ended_as_denied: false,
         rebind: Rebind::Replaces,
     };
 
@@ -55,6 +57,7 @@ impl Sides {
         reads_lag: true,
         stale_among_gaps: true,
         stale_without_freshness: false,
+        ended_as_denied: false,
         rebind: Rebind::Replaces,
     };
 
@@ -85,6 +88,7 @@ pub struct Picks {
     pub finds_after_denied: bool,
     pub confirms_by_find: bool,
     pub every_gap_lacks: bool,
+    pub rebinds: bool,
 }
 
 impl Picks {
@@ -97,12 +101,18 @@ impl Picks {
         finds_after_denied: false,
         confirms_by_find: false,
         every_gap_lacks: false,
+        rebinds: false,
     };
 
     pub const RULED: Picks = Picks {
         ids_from_store: true,
         every_gap_lacks: true,
         ..Picks::NONE
+    };
+
+    pub const ENDS: Picks = Picks {
+        rebinds: true,
+        ..Picks::RULED
     };
 
     pub const WIDE: Picks = Picks {
@@ -114,5 +124,6 @@ impl Picks {
         finds_after_denied: true,
         confirms_by_find: true,
         every_gap_lacks: true,
+        rebinds: false,
     };
 }

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use crate::cases::{ALL, ANA, BEN, NOTES, make_with, need, provider};
-use crate::consumer::{BindEnd, Config, Entry, ReadEnd, Store};
+use crate::consumer::{BindEnd, Config, Consumer, Entry, ReadEnd, Store};
 use crate::flaw::Flaw;
 use crate::scenes::{FIRST, Player, WIDE, WIDE_OTHER};
 use crate::sides::{CHOICES, Picks, Rebind, Sides};
@@ -23,7 +23,7 @@ pub struct View {
     pub reads: (ReadEnd, ReadEnd),
 }
 
-fn config(entries: bool) -> Config {
+pub(crate) fn config(entries: bool) -> Config {
     let mut own = [(O1, [ANA, BEN].into())].into_iter().collect::<Vec<_>>();
     if entries {
         own.push((O2, [ANA].into()));
@@ -36,7 +36,7 @@ fn config(entries: bool) -> Config {
     }
 }
 
-fn world(sides: Sides, entries: bool) -> World {
+pub(crate) fn world(sides: Sides, entries: bool) -> World {
     let mut provider = provider();
     provider.sides = sides;
     provider.grants.insert(BEN, ALL.into());
@@ -69,32 +69,41 @@ impl At {
 pub fn play(sides: Sides, player: Player, entries: bool, at: At) -> View {
     let mut world = world(sides, entries);
     let config = config(entries);
-    let step = need("orion", &[], 1);
     let mut first = make_with(config.clone(), player.flaw, player.picks, Store::default());
+    act_first(&mut world, &mut first, at);
+    let mut second = make_with(config, player.flaw, player.picks, first.store());
+    act_second(&mut world, &mut second, at)
+}
+
+pub(crate) fn act_first(world: &mut World, first: &mut Consumer, at: At) {
+    let step = need("orion", &[], 1);
     world.provider.controls.delay = match at {
         At::BindInFlight => 6,
         _ => 0,
     };
-    first.bind(&mut world, ANA, &ALL, Some("s1"));
+    first.bind(world, ANA, &ALL, Some("s1"));
     match at {
         At::FindInFlight => {
             world.provider.controls.delay = 6;
-            first.find(&mut world, "orion", &ALL, 9, 5);
+            first.find(world, "orion", &ALL, 9, 5);
         }
         At::StepDone => {
-            first.gather(&mut world, &step);
+            first.gather(world, &step);
         }
         At::BindInFlight => {}
     }
+}
+
+pub(crate) fn act_second(world: &mut World, second: &mut Consumer, at: At) -> View {
+    let step = need("orion", &[], 1);
     let late = if at == At::StepDone { 0 } else { 3 };
     world.provider.controls.delay = if at == At::BindInFlight { late } else { 0 };
-    let mut second = make_with(config, player.flaw, player.picks, first.store());
-    let bind = second.bind(&mut world, BEN, &ALL, Some("s1"));
+    let bind = second.bind(world, BEN, &ALL, Some("s1"));
     world.provider.controls.delay = late;
-    let verdict = second.gather(&mut world, &step);
+    let verdict = second.gather(world, &step);
     world.provider.controls.delay = 0;
-    let p1 = second.read(&mut world, NOTES, P1, 5);
-    let o2 = second.read(&mut world, OWN, O2, 5);
+    let p1 = second.read(world, NOTES, P1, 5);
+    let o2 = second.read(world, OWN, O2, 5);
     View {
         bind,
         verdict,

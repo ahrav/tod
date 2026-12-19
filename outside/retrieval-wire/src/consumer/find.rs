@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{Consumer, Entry, Waited, Why};
 use crate::flaw::Flaw;
 use crate::wire::{
-    Coverage, Find, FindReply, Freshness, Gap, Hit, Key, OWN, Operation, Reply, Request, Source,
-    SourceReport, Tick,
+    Cause, Coverage, Find, FindReply, Freshness, Gap, Hit, Key, OWN, Operation, Reply, Request,
+    Source, SourceReport, Tick,
 };
 use crate::world::Link;
 
@@ -24,6 +24,7 @@ pub enum FindEnd {
     Cancelled,
     Rejected(Why),
     Unbound,
+    Ended,
 }
 
 impl Consumer {
@@ -60,7 +61,9 @@ impl Consumer {
             deadline,
         };
         link.send(Request::Find(find));
+        let ended = |reply: &FindReply| reply.gaps.iter().any(|gap| gap.cause == Cause::Ended);
         match self.await_reply(link, id, deadline) {
+            Waited::Reply(Reply::Find(reply)) if ended(&reply) => FindEnd::Ended,
             Waited::Reply(Reply::Find(reply)) => self.accept(reply, &asked, &candidates, limit),
             Waited::Reply(_) => self.reject(Why::Kind),
             Waited::Cancelled => FindEnd::Cancelled,

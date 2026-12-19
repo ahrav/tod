@@ -12,6 +12,7 @@ impl Consumer {
         session: Option<&'static str>,
     ) -> BindEnd {
         self.held = None;
+        self.bound_as = Some((principal, sources.to_vec(), session));
         if !matches!(self.flaw, Flaw::KeepsAcrossBind | Flaw::ResumesRevisions) {
             self.seen.clear();
             self.kept.clear();
@@ -78,5 +79,12 @@ impl Consumer {
             self.acts_for = principal;
             return BindEnd::Bound;
         }
+    }
+
+    pub(crate) fn rebind(&mut self, link: &mut dyn Link) -> Option<BindEnd> {
+        let (principal, sources, session) = self.bound_as.clone()?;
+        let slot = (self.config.workspace, session.unwrap_or_default());
+        self.store.bindings.remove(&slot);
+        Some(self.bind(link, principal, &sources, session))
     }
 }

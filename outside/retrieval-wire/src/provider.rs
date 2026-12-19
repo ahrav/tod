@@ -38,6 +38,7 @@ pub enum Edit {
     Down(Source),
     Up(Source),
     LagReads(Source),
+    End,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -75,6 +76,7 @@ pub struct Provider {
     pub sides: Sides,
     pub at_find: BTreeMap<(Source, Key), Doc>,
     pub log: Vec<Request>,
+    pub ended: BTreeSet<BindingId>,
     bindings: BTreeMap<BindingId, Binding>,
     writes: u64,
 }
@@ -126,7 +128,12 @@ impl Provider {
                 let view = self.truth(source);
                 self.controls.read_lag.insert(source, view);
             }
+            Edit::End => self.end_all(),
         }
+    }
+
+    pub fn end_all(&mut self) {
+        self.ended.extend(self.bindings.keys().copied());
     }
 
     pub fn finds(&self) -> usize {

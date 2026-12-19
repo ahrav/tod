@@ -44,6 +44,7 @@ pub enum Lacking {
     NoReply,
     Rejected,
     Changed,
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,7 @@ pub struct Consumer {
     pub(crate) picks: Picks,
     store: Store,
     held: Option<Binding>,
+    bound_as: Option<(&'static str, Vec<Source>, Option<&'static str>)>,
     acts_for: &'static str,
     ids: u64,
     seen: BTreeMap<(Source, Key), Revision>,

@@ -150,6 +150,9 @@ impl Provider {
     }
 
     fn allows(&self, binding: BindingId, source: Source, operation: Operation) -> Option<&Scope> {
+        if self.ended.contains(&binding) {
+            return None;
+        }
         let scope = &self.bindings.get(&binding)?.scope;
         let within = scope.sources.contains(&source) && scope.operations.contains(&operation);
         (within && !self.controls.denied.contains(&source)).then_some(scope)
@@ -159,7 +162,24 @@ impl Provider {
         self.controls.outage == Outage::Stated || self.controls.down.contains(&source)
     }
 
+    fn states_end(&self, binding: BindingId) -> bool {
+        self.ended.contains(&binding) && !self.sides.ended_as_denied
+    }
+
     fn find(&self, find: &Find) -> FindReply {
+        if self.states_end(find.binding) {
+            let ended = |source: &Source| Gap {
+                source: *source,
+                cause: Cause::Ended,
+            };
+            return FindReply {
+                id: find.id,
+                hits: Vec::new(),
+                sources: find.sources.iter().map(|at| (*at, NO_COVER)).collect(),
+                gaps: find.sources.iter().map(ended).collect(),
+                cut: false,
+            };
+        }
         let mut scored = Vec::new();
         let mut sources = BTreeMap::new();
         let mut gaps = Vec::new();
@@ -264,6 +284,9 @@ impl Provider {
     }
 
     fn read(&self, read: &Read) -> ReadOutcome {
+        if self.states_end(read.binding) {
+            return ReadOutcome::Ended;
+        }
         let Some(scope) = self.allows(read.binding, read.source, Operation::Read) else {
             return ReadOutcome::Denied;
         };

@@ -1,4 +1,4 @@
-use crate::consumer::{Consumer, Entry, FindEnd, Lack, Lacking, ReadEnd};
+use crate::consumer::{BindEnd, Consumer, Entry, FindEnd, Lack, Lacking, ReadEnd};
 use crate::flaw::Flaw;
 use crate::wire::{Key, Provenance, Revision, Source, Tick};
 use crate::world::Link;
@@ -39,11 +39,23 @@ pub enum Verdict {
 impl Consumer {
     pub fn gather(&mut self, link: &mut dyn Link, need: &Need) -> Verdict {
         let mut tries = need.tries.max(1);
+        let mut rebinds = u32::from(self.picks.rebinds);
         loop {
             tries -= 1;
             let Some((evidence, lacks)) = self.attempt(link, need) else {
                 return Verdict::Cancelled;
             };
+            if rebinds > 0 && lacks.iter().any(|lack| lack.why == Lacking::Ended) {
+                rebinds -= 1;
+                match self.rebind(link) {
+                    Some(BindEnd::Bound) => {
+                        tries += 1;
+                        continue;
+                    }
+                    Some(BindEnd::Cancelled) => return Verdict::Cancelled,
+                    _ => {}
+                }
+            }
             let needed = |lack: &Lack| need.needed.contains(&lack.source);
             let denied = |lack: &Lack| lack.why == Lacking::Denied && needed(lack);
             let settled = lacks.iter().any(denied) && self.flaw != Flaw::RetriesDenial;
@@ -78,6 +90,7 @@ impl Consumer {
             FindEnd::NoReply => return every(Lacking::NoReply),
             FindEnd::Rejected(_) => return every(Lacking::Rejected),
             FindEnd::Unbound => return every(Lacking::Denied),
+            FindEnd::Ended => return every(Lacking::Ended),
         };
         let mut lacks = crate::lacks::of_sources(self.picks, &need.sources, &found);
         let mut items = Vec::new();
@@ -104,12 +117,16 @@ impl Consumer {
                 ReadEnd::Unavailable => Lacking::Unavailable,
                 ReadEnd::NoReply => Lacking::NoReply,
                 ReadEnd::Rejected(_) | ReadEnd::Unseen => Lacking::Rejected,
+                ReadEnd::Ended => Lacking::Ended,
             };
             lacks.push(Lack {
                 source: hit.source,
                 key: Some(hit.key),
                 why,
             });
+            if why == Lacking::Ended {
+                break;
+            }
         }
         let denied_read = |lack: &Lack| lack.key.is_some() && lack.why == Lacking::Denied;
         let blocked = lacks.iter().any(|lack| need.needed.contains(&lack.source));

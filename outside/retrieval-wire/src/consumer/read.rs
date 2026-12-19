@@ -19,6 +19,7 @@ pub enum ReadEnd {
     Rejected(Why),
     Unbound,
     Unseen,
+    Ended,
 }
 
 impl Consumer {
@@ -110,6 +111,7 @@ impl Consumer {
             (ReadOutcome::Denied, _) => ReadEnd::Denied,
             (ReadOutcome::Unavailable, Flaw::UnavailableAsMissing) => ReadEnd::Missing,
             (ReadOutcome::Unavailable, _) => ReadEnd::Unavailable,
+            (ReadOutcome::Ended, _) => ReadEnd::Ended,
         }
     }
 }
