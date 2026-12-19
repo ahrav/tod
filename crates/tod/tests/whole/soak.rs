@@ -717,6 +717,15 @@ pub fn report(root: &Path) -> Vec<String> {
     let twice = by_delivery.values().filter(|count| **count > 1).count();
     let (first, last) = (absent.first().copied(), absent.last().copied());
     lines.push(format!("goals absent first={first:?} last={last:?} deliveries twice={twice}"));
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for goal in &absent {
+        match runs.last_mut() {
+            Some(run) if run.1 + 1 == *goal => run.1 = *goal,
+            _ => runs.push((*goal, *goal)),
+        }
+    }
+    let shown: Vec<String> = runs.iter().take(12).map(|(from, to)| format!("{from}-{to}")).collect();
+    lines.push(format!("goals absent runs={} {}", runs.len(), shown.join(",")));
     let spool = IntakeSpool::open(&data.join(SPOOL));
     let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
     let cursor = match store.get(&Key::SourceCursor(source())) {
