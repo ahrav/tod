@@ -1394,6 +1394,41 @@ pub fn changed(mark: &Mark, same: &[Key]) -> Tally {
     tally
 }
 
+/// `wakes` returns the expected post-settlement task given its pre-commit value: a `Waiting` task stands
+/// `Pending`, a `Running` task has `woken = true`, and tasks in other states retain their values. Every other
+/// field keeps its value.
+#[must_use]
+pub fn wakes(ahead: &Task) -> Task {
+    let mut task = ahead.clone();
+    match task.state {
+        TaskState::Waiting => task.state = TaskState::Pending,
+        TaskState::Running => task.woken = true,
+        _ => {}
+    }
+    task
+}
+
+/// `woke` judges an applied commit that moves a wait from `Open` to `Completed` or `TimedOut`. `ahead` and
+/// `behind` are the wait's task before and after the commit. `puts` lists the IDs of tasks the commit wrote.
+/// Clause `woke.task` fails at the task's key when `behind != ahead.map(wakes)`. Clause `woke.put` fails at
+/// the key of each written task, except the wait's task when `ahead.map(wakes) != ahead`. Each judged commit
+/// counts one premise.
+pub fn woke(task: TaskId, ahead: Option<&Task>, behind: Option<&Task>, puts: &[TaskId]) -> Tally {
+    const NAME: &str = "woke";
+    let mut tally = rule(NAME, true);
+    let stated = ahead.map(wakes);
+    if stated.as_ref() != behind {
+        fail(&mut tally, NAME, "woke.task", Key::Task(task));
+    }
+    let written = stated.as_ref() != ahead;
+    for put in puts {
+        if *put != task || !written {
+            fail(&mut tally, NAME, "woke.put", Key::Task(*put));
+        }
+    }
+    tally
+}
+
 fn settles(
     correlation: CorrelationId,
     lease: &Lease,
@@ -2105,7 +2140,7 @@ mod tests {
         use super::super::{
             COMPOSED, Counted, Found, Ground, Kept, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
             Unproven, admitted, changed, commit_step, counted, denied, finished, finished_by,
-            found, grounds, kept, planned, registration, reread, unproven,
+            found, grounds, kept, planned, registration, reread, unproven, wakes, woke,
         };
         use crate::ports::{Reading, SlotId, Stage, Verb};
         use crate::world::testing::{START, to};
@@ -2334,6 +2369,56 @@ mod tests {
                 let tally = changed(&other, &same);
                 assert_eq!((concerns(&tally), tally.premises["changed"]), (vec![], 0));
             }
+        }
+
+        #[test]
+        fn woke_fails_a_task_the_settlement_leaves_unwoken_and_a_put_that_wakes_no_task() {
+            use tod_core::records::TaskState::{Cancelled, Done, Pending, Running, Waiting};
+            let held = |state, woken| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                (held.state, held.woken) = (state, woken);
+                held
+            };
+            let other = TaskId::mint(START, 9).expect("a time inside the id range");
+            let fails = |clause, task| (clause, Concern::Key(Key::Task(task)));
+            let (parked, ran) = (held(Waiting, false), held(Running, false));
+            assert_eq!(wakes(&parked), held(Pending, false));
+            assert_eq!(wakes(&ran), held(Running, true));
+            for (ahead, behind) in [(&parked, held(Pending, false)), (&ran, held(Running, true))] {
+                let tally = woke(task(), Some(ahead), Some(&behind), &[task()]);
+                assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 1));
+                let tally = woke(task(), Some(ahead), Some(ahead), &[]);
+                assert_eq!(concerns(&tally), [fails("woke.task", task())]);
+                let tally = woke(task(), Some(ahead), Some(&behind), &[task(), other]);
+                assert_eq!(concerns(&tally), [fails("woke.put", other)]);
+                let mut moved = behind.clone();
+                moved.grants_since_step += 1;
+                let tally = woke(task(), Some(ahead), Some(&moved), &[task()]);
+                assert_eq!(concerns(&tally), [fails("woke.task", task())]);
+            }
+            let kept = [
+                held(Pending, false),
+                held(Running, true),
+                held(Done, false),
+                held(Cancelled, false),
+            ];
+            for ahead in &kept {
+                assert_eq!(wakes(ahead), *ahead);
+                let tally = woke(task(), Some(ahead), Some(ahead), &[]);
+                assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 1));
+                let tally = woke(task(), Some(ahead), Some(ahead), &[task()]);
+                assert_eq!(concerns(&tally), [fails("woke.put", task())]);
+                let mut set = ahead.clone();
+                set.woken = !ahead.woken;
+                let tally = woke(task(), Some(ahead), Some(&set), &[task()]);
+                let both = [fails("woke.task", task()), fails("woke.put", task())];
+                assert_eq!(concerns(&tally), both);
+            }
+            let tally = woke(task(), None, None, &[]);
+            assert_eq!((concerns(&tally), tally.premises["woke"]), (vec![], 1));
+            let tally = woke(task(), None, Some(&parked), &[task()]);
+            let both = [fails("woke.task", task()), fails("woke.put", task())];
+            assert_eq!(concerns(&tally), both);
         }
 
         #[test]

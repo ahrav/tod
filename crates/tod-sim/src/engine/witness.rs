@@ -136,6 +136,45 @@ pub fn same(verb: Option<&Verb>, kind: RecordKind) -> &'static str {
     SAME[row][column.unwrap_or_default()]
 }
 
+macro_rules! slept_names {
+    ($($verb:literal),* $(,)?) => {
+        [$([
+            concat!("settle.", $verb, ".absent"),
+            concat!("settle.", $verb, ".pending"),
+            concat!("settle.", $verb, ".running"),
+            concat!("settle.", $verb, ".woken"),
+            concat!("settle.", $verb, ".waiting"),
+            concat!("settle.", $verb, ".done"),
+            concat!("settle.", $verb, ".cancelled"),
+        ]),*]
+    };
+}
+
+const SLEPT: [[&str; 7]; 4] = slept_names!("settle_wait", "register_wait", "commit_step", "other");
+
+/// `slept` returns the counter name of a settlement's commit: the verb of its mark and the state the wait's
+/// task held ahead of the commit. For a `Running` task, `task.woken` selects the counter suffix: `true`
+/// selects `woken`; `false` selects `running`.
+#[must_use]
+pub fn slept(verb: Option<&Verb>, ahead: Option<&Task>) -> &'static str {
+    let row = match verb {
+        Some(Verb::SettleWait(..)) => 0,
+        Some(Verb::RegisterWait(_)) => 1,
+        Some(Verb::CommitStep { .. }) => 2,
+        _ => 3,
+    };
+    let column = match ahead.map(|task| (task.state, task.woken)) {
+        None => 0,
+        Some((TaskState::Pending, _)) => 1,
+        Some((TaskState::Running, false)) => 2,
+        Some((TaskState::Running, true)) => 3,
+        Some((TaskState::Waiting, _)) => 4,
+        Some((TaskState::Done, _)) => 5,
+        Some((TaskState::Cancelled, _)) => 6,
+    };
+    SLEPT[row][column]
+}
+
 pub(crate) type Stored<'a> = &'a dyn Fn(&Key) -> Option<Versioned>;
 
 pub(crate) fn stores_an_outcome(put: &OperationPut) -> bool {
@@ -320,6 +359,8 @@ pub(crate) struct Ahead {
     free: Vec<DestinationId>,
     positions: Vec<(SourceId, u64)>,
     rows: Vec<(Key, Record)>,
+    /// The first `Open` wait among the commit's puts, with its task as the store holds it.
+    slept: Option<(CorrelationId, TaskId, Option<Task>)>,
 }
 
 impl Ahead {
@@ -351,6 +392,12 @@ impl Ahead {
             .collect();
         let held = |key: &Key| world.read(key).map(|record| (key.clone(), record));
         ahead.rows = puts.iter().filter_map(held).collect();
+        ahead.slept = ahead.rows.iter().find_map(|(_, record)| match record {
+            Record::Wait(wait) if wait.state == WaitState::Open => {
+                Some((wait.correlation_id, wait.task, world.task(wait.task)))
+            }
+            _ => None,
+        });
         let Some(mark) = mark else {
             return ahead;
         };
@@ -406,6 +453,18 @@ pub(crate) struct Applied {
     /// When `acked` is true, `same` is empty. Otherwise, `same` holds the put keys whose records exist before
     /// and after the commit and compare equal.
     pub(crate) same: Vec<Key>,
+    /// The commit moved a wait from `Open` to `Completed` or `TimedOut`.
+    pub(crate) settled: Option<Settled>,
+}
+
+/// `ahead` and `behind` capture the wait's task before and after the settlement commit. `puts` holds the tasks
+/// the commit put.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub(crate) task: TaskId,
+    pub(crate) ahead: Option<Task>,
+    pub(crate) behind: Option<Task>,
+    pub(crate) puts: Vec<TaskId>,
 }
 
 impl Applied {
@@ -428,9 +487,30 @@ impl Applied {
             let stands = !acked && world.read(&key).is_some_and(|held| held == record);
             stands.then_some(key)
         };
+        let closed = |id: CorrelationId| match world.read(&Key::Wait(id)) {
+            Some(Record::Wait(wait)) => {
+                matches!(wait.state, WaitState::Completed | WaitState::TimedOut)
+            }
+            _ => false,
+        };
+        let put = |key: &Key| match key {
+            Key::Task(task) => Some(*task),
+            _ => None,
+        };
+        let tasks = |keys: &Keys| match keys {
+            Keys::Puts(puts) => puts.iter().filter_map(put).collect(),
+            _ => Vec::new(),
+        };
+        let settled = ahead.slept.filter(|(id, ..)| closed(*id));
         let mut shown = Self {
             advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
             same: ahead.rows.into_iter().filter_map(same).collect(),
+            settled: settled.map(|(_, task, held)| Settled {
+                task,
+                ahead: held,
+                behind: world.task(task),
+                puts: tasks(&call.keys),
+            }),
             ..Self::default()
         };
         let (Some(mark), Keys::Puts(puts)) = (mark, &call.keys) else {

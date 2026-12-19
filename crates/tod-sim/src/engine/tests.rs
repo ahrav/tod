@@ -1034,6 +1034,78 @@ fn a_settlement_that_puts_a_task_as_the_store_holds_it_fails_the_call_rule() {
     assert_ne!(failed, Some(FailureId::Clause("changed.put".to_owned())));
 }
 
+fn settling(wakes: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, WaitState};
+    use tod_core::verbs::Settlement;
+    let key = Attempt("register", 0, 0);
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        let host = ctx.world().host().record_store();
+        let Some(row) = host.get(&Key::Wait(correlation())).expect("a read") else {
+            if ctx.tried(key) {
+                return None;
+            }
+            let stamp = ctx.stamp();
+            ctx.remember(key, stamp);
+            let (id, due) = (correlation(), ctx.world().store_time());
+            let request = WaitRequest::new(id, Trigger::CompletionEvent, due, CancelRule::WithTask);
+            let registered = ctx.call(Verb::RegisterWait(id), Some(&lease), |kernel| {
+                kernel.register_wait(&lease, request)
+            });
+            return Some(taken(registered.map(|_| ())));
+        };
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let verb = Verb::SettleWait(correlation(), Settlement::Timeout);
+        if wakes {
+            let settled = ctx.call(verb, None, |kernel| {
+                kernel.settle_wait(correlation(), Settlement::Timeout)
+            });
+            return Some(taken(settled.map(|_| ())));
+        }
+        let Record::Wait(mut wait) = row.record().clone() else {
+            panic!("a wait row");
+        };
+        wait.state = WaitState::TimedOut;
+        let put = Transaction::new().put(Record::Wait(wait), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(verb, None, |_| {
+            store.commit(put).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_settlement_that_leaves_a_running_task_unwoken_fails_the_call_rule() {
+    let ran = "settle.settle_wait.running";
+    let report = run(settling(false), CASE, 0, Oracle::On);
+    let failure = report
+        .failure
+        .as_ref()
+        .expect("the call rule fails the run");
+    assert_eq!(
+        failure.id,
+        FailureId::Clause("woke.task".to_owned()),
+        "{}",
+        failure.detail
+    );
+    assert_eq!((report.premises["woke"], counted(&report, ran)), (1, 1));
+    let unjudged = run(settling(false), CASE, 0, Oracle::Off);
+    assert_eq!(counted(&unjudged, ran), 1);
+    let failed = unjudged.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("woke.task".to_owned())));
+    let woken = run(settling(true), CASE, 0, Oracle::On);
+    assert_eq!((woken.premises["woke"], counted(&woken, ran)), (1, 1));
+    let failed = woken.failure.map(|failure| failure.id);
+    assert_ne!(failed, Some(FailureId::Clause("woke.task".to_owned())));
+}
+
 fn finishing() -> Verb {
     Verb::CommitStep {
         then: StepEnd::Finish,

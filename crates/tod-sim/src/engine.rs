@@ -44,7 +44,7 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, changed,
-    commit_step, counted, finished_by, grounds, registration,
+    commit_step, counted, finished_by, grounds, registration, woke,
 };
 use crate::world::World;
 
@@ -1353,6 +1353,11 @@ impl Run {
         if let Some((mark, same)) = &rules.changed {
             fold(&mut scratch, ordinal, &after, changed(mark, same), None);
         }
+        if let Some(settled) = &rules.woke {
+            let (ahead, behind) = (settled.ahead.as_ref(), settled.behind.as_ref());
+            let tally = woke(settled.task, ahead, behind, &settled.puts);
+            fold(&mut scratch, ordinal, &after, tally, None);
+        }
         if let Some((mark, room, reads)) = &rules.finished {
             let (passing, states) = passing.unwrap_or_default();
             let tally = finished_by(mark, &after, &passing, &states, *room, reads.as_deref());
@@ -1511,6 +1516,7 @@ struct Rules {
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
     changed: Option<(Mark, Vec<Key>)>,
+    woke: Option<witness::Settled>,
     finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
 }
 
@@ -1875,6 +1881,9 @@ impl Engine for Run {
             for key in &shown.same {
                 core.count(witness::same(verb, key.kind()));
             }
+            if let Some(settled) = &shown.settled {
+                core.count(witness::slept(verb, settled.ahead.as_ref()));
+            }
             for _ in shown.advanced {
                 if acked {
                     core.count(witness::ROW_1_ACKED);
@@ -1957,7 +1966,12 @@ impl Engine for Run {
             }
             let Some(flight) = core.flights.get_mut(&slot) else {
                 drop(core);
-                self.judged(changed, None, Rules::default());
+                let woke = shown.settled;
+                let rules = Rules {
+                    woke,
+                    ..Rules::default()
+                };
+                self.judged(changed, None, rules);
                 return;
             };
             flight.has_applied |= applied;
@@ -1975,6 +1989,7 @@ impl Engine for Run {
             let mark = flight.mark.clone();
             let start = flight.start.clone();
             let mut rules = Rules::default();
+            rules.woke.clone_from(&shown.settled);
             if applied && matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
                 rules.changed = Some((mark.clone(), shown.same.clone()));
             }
