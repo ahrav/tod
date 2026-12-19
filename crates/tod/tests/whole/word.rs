@@ -7,7 +7,7 @@ use tod::stores::{self, BLOBS, RECORDS, Stores};
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::intake::Intake;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{DeliveryId, Key, Position};
+use tod_core::records::{DeliveryId, Key, PayloadRef, Position};
 use tod_intake_spool::IntakeSpool;
 use tod_store_sqlite::SqliteStore;
 
@@ -15,6 +15,8 @@ const RANGE: u64 = (1 << 20) - 1;
 const ENGINE_REFUSED: i32 = 1;
 const UNFIT: i32 = 2;
 const PAYLOAD_ABSENT: i32 = 4;
+const DELIVERY_UNREAD: i32 = 8;
+const PAGE: usize = 64;
 
 fn engine_files(dir: &Path) -> usize {
     let entries = fs::read_dir(dir).into_iter().flatten().flatten();
@@ -65,23 +67,64 @@ fn fits(records: &SqliteStore, spool: &IntakeSpool) -> bool {
 }
 
 fn payloads(opened: &Stores) -> bool {
-    let Ok(rows) = opened.records.scan(RecordKind::Event) else {
-        println!("word payloads scan=refused");
-        return false;
-    };
-    let (mut events, mut absent, mut errors) = (0_u64, 0_u64, 0_u64);
-    for row in &rows {
-        if let Record::Event(event) = row.record() {
-            events += 1;
-            match opened.blobs.get(event.compartment, &event.payload_hash) {
+    let mut present = true;
+    for kind in [RecordKind::Note, RecordKind::TraceEntry, RecordKind::Event] {
+        let Ok(rows) = opened.records.scan(kind) else {
+            println!("word payloads kind={kind:?} scan=refused");
+            return false;
+        };
+        let (mut named, mut absent, mut errors) = (0_u64, 0_u64, 0_u64);
+        for row in &rows {
+            let blob = match row.record() {
+                Record::Event(event) => Some((event.compartment, event.payload_hash)),
+                Record::Note(note) => Some((note.compartment, note.body)),
+                Record::TraceEntry(entry) => match entry.payload_ref {
+                    PayloadRef::Stored(hash) => Some((entry.compartment, hash)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((compartment, hash)) = blob else {
+                continue;
+            };
+            named += 1;
+            match opened.blobs.get(compartment, &hash) {
                 Ok(Some(_)) => {}
                 Ok(None) => absent += 1,
                 Err(_) => errors += 1,
             }
         }
+        if kind == RecordKind::Event {
+            println!("word payloads events={named} absent={absent} errors={errors}");
+        } else {
+            println!("word named kind={kind:?} blobs={named} absent={absent} errors={errors}");
+        }
+        present &= absent == 0 && errors == 0;
     }
-    println!("word payloads events={events} absent={absent} errors={errors}");
-    absent == 0 && errors == 0
+    present
+}
+
+fn deliveries(spool: &IntakeSpool) -> bool {
+    let Ok(mut after) = spool.acked(&source()) else {
+        println!("word deliveries ends=unread");
+        return false;
+    };
+    let mut held = 0_usize;
+    loop {
+        match Intake::read(spool, &source(), after, PAGE) {
+            Ok(batch) if batch.arrivals().is_empty() => break,
+            Ok(batch) => {
+                held += batch.arrivals().len();
+                after = batch.position();
+            }
+            Err(error) => {
+                println!("word deliveries held={held} read={:?}", error.kind());
+                return false;
+            }
+        }
+    }
+    println!("word deliveries held={held} read=ok");
+    true
 }
 
 pub fn word(root: &Path) -> i32 {
@@ -104,13 +147,18 @@ pub fn word(root: &Path) -> i32 {
         said(spool.as_ref().err().map(|error| format!("{error:?}")))
     );
     let first = engine == 0 && opened.is_ok() && spool.is_ok();
-    let (second, third) = match (&opened, &spool) {
-        (Ok(opened), Ok(spool)) => (Some(fits(&opened.records, spool)), Some(payloads(opened))),
-        _ => (None, None),
+    let (second, third, fourth) = match (&opened, &spool) {
+        (Ok(opened), Ok(spool)) => (
+            Some(fits(&opened.records, spool)),
+            Some(payloads(opened)),
+            Some(deliveries(spool)),
+        ),
+        _ => (None, None, None),
     };
-    println!("word first={first} second={second:?} payloads={third:?}");
+    println!("word first={first} second={second:?} payloads={third:?} deliveries={fourth:?}");
     let refused = |passed: bool, status: i32| if passed { 0 } else { status };
     refused(first, ENGINE_REFUSED)
         + refused(second == Some(true), UNFIT)
         + refused(third == Some(true), PAYLOAD_ABSENT)
+        + refused(fourth == Some(true), DELIVERY_UNREAD)
 }
