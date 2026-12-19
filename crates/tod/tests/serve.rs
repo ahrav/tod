@@ -4052,11 +4052,22 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             .expect("the planted cursor");
     }
 
+    fn stored(case: &Case, clock: &StoreClock) -> Position {
+        let records = support::open_records(&case.layout(), clock);
+        let key = Key::SourceCursor(support::source());
+        let row = records.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            panic!("a cursor")
+        };
+        cursor.position
+    }
+
     #[test]
     fn a_cursor_above_the_spools_last_position_ends_the_start_unhealthy_with_spool() {
         let case = Case::new("serve-cursor-above");
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
+        let held = stored(&case, &clock);
         support::append(&case.layout(), &["a"]);
         let spool = case.layout().data().join(tod::serve::layout::SPOOL);
         let spool = tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle");
@@ -4076,6 +4087,10 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "the refused start reads no reference and holds no listening socket"
         );
         recursored(&case, &clock, |cursor| cursor.position = last);
+        refused_with(&case, "spool");
+        recursored(&case, &clock, |cursor| cursor.position = held);
+        assert_eq!(start(&case), 0, "the start takes the delivery in");
+        assert_eq!(stored(&case, &clock), last);
         assert_eq!(start(&case), 0, "at the last position the start goes on");
         assert_eq!(support::status(&case.layout()), support::healthy());
         case.finish();
