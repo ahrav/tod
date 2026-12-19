@@ -1545,7 +1545,7 @@ fn pinned_schema() -> Vec<(String, String, String, Option<String>)> {
         .collect()
 }
 
-/// A hand-built empty store of layout 1 opens and moves to layout 2, in either UTF-16 encoding.
+/// A hand-built empty store of layout 1 opens and moves to layout 3, in either UTF-16 encoding.
 #[test]
 fn a_store_in_utf16_opens() {
     let mut case =
@@ -1562,7 +1562,7 @@ fn a_store_in_utf16_opens() {
         assert_eq!(
             layout_of(&path),
             (pinned_schema(), 3, (1, 3, 2, 0)),
-            "{encoding}: the empty store moves to layout 2"
+            "{encoding}: the empty store moves to layout 3"
         );
     }
     case.remove();
