@@ -72,9 +72,7 @@ impl Events {
         let hash = ContentHash::of(&n.to_le_bytes());
         let compartment = CompartmentId::of(self.scope);
         let at = Timestamp::from_millis(AT);
-        let mut event = Event::new(id, delivery, kind, hash, self.scope, compartment, at);
-        event.status = EventStatus::Pending;
-        event
+        Event::new(id, delivery, kind, hash, self.scope, compartment, at)
     }
 }
 
@@ -130,7 +128,12 @@ fn handling_frames(stored: u64) -> u64 {
             event
         });
         commit(&store, handled.collect(), Expect::Version(1));
-        sum += frames(&log) - before;
+        let after = frames(&log);
+        assert!(
+            after > before,
+            "a handling commit adds a frame: {before} then {after}"
+        );
+        sum += after - before;
     }
     let held = frames(&log);
     assert!(
