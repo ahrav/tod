@@ -23,6 +23,7 @@ impl FsBlobStore {
         let (private, file) = loop {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
             let name = format!("{HEAD}{}-{counter}{TAIL}", std::process::id());
+            debug_assert!(private(OsStr::new(&name)), "{name} has the private form");
             let private = self.root.join(name);
             let mut options = OpenOptions::new();
             match options
@@ -52,19 +53,14 @@ impl FsBlobStore {
                 _ => Ok(()),
             }
         });
-        let removed = (self.remove)(&private);
+        let removed = self.unlink(&private);
         if built.is_err() {
             for suffix in ENGINE_FILES {
                 let _ = fs::remove_file(sidecar(&private, suffix));
             }
         }
         built?;
-        match removed {
-            Err(error) if error.kind() != ErrorKind::NotFound => {
-                Err(Fault::io("remove the private name", &error).usable())
-            }
-            _ => Ok(()),
-        }
+        removed.map_err(|error| Fault::io("remove the private name", &error).usable())
     }
 }
 

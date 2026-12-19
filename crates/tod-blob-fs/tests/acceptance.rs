@@ -137,7 +137,7 @@ mod acceptance {
             /// `MODE_BITS` lists each group and other permission bit separately.
             const MODE_BITS: [u32; 6] = [0o040, 0o020, 0o010, 0o004, 0o002, 0o001];
 
-            fn seed() -> u64 {
+            pub(super) fn seed() -> u64 {
                 match std::env::var("TOD_SEED") {
                     Err(std::env::VarError::NotPresent) => 0,
                     Ok(text) => text.parse().expect("TOD_SEED must be a decimal u64"),
@@ -4176,9 +4176,12 @@ mod acceptance {
             use crate::engine_mutex::waived_arm;
             use crate::scratch::{Scratch, listing};
 
+            use super::repeated_payload_stored_once::seed;
+
             const CASE: &str =
                 "acceptance::p1::another_owner::a_file_or_a_log_of_another_owner_is_refused";
             const CHILD: &str = "TOD_BLOB_FS_OTHER_OWNER_ROOT";
+            const PARENT_MOUNTS: &str = "TOD_BLOB_FS_OTHER_OWNER_PARENT_MOUNTS";
             const NAMESPACE: [&str; 3] = ["--user", "--map-root-user", "--mount"];
             const OTHER: &str = "/etc/passwd";
             const PAYLOAD: &[u8] = b"the payload of a compartment of this process's user";
@@ -4224,7 +4227,7 @@ mod acceptance {
                 Command::new(program)
                     .args(args)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::inherit())
                     .status()
                     .is_ok_and(|status| status.success())
             }
@@ -4249,14 +4252,24 @@ mod acceptance {
                 );
             }
 
+            fn mounts() -> std::ffi::OsString {
+                fs::read_link("/proc/self/ns/mnt")
+                    .expect("read this process's mount namespace")
+                    .into_os_string()
+            }
+
             fn handed(named: &std::ffi::OsStr) -> PathBuf {
                 let base = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).expect("resolve the base");
                 let resolved = fs::canonicalize(named).expect("resolve the child's root");
-                let map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
-                let mapped = map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"];
+                let map =
+                    fs::read_to_string("/proc/self/uid_map").expect("read the child's user map");
+                let fields = map.split_whitespace().collect::<Vec<_>>();
+                let mapped = !fields.is_empty() && fields != ["0", "0", "4294967295"];
+                let parent = std::env::var_os(PARENT_MOUNTS).expect("the parent's mount namespace");
+                let own = mounts();
                 assert!(
-                    resolved.starts_with(&base) && resolved != base && mapped,
-                    "refused handoff: the root {named:?} beneath {base:?} in a mapped user namespace"
+                    resolved.starts_with(&base) && resolved != base && mapped && own != parent,
+                    "refused handoff: the root {named:?} beneath {base:?} in a mapped user namespace, with the mount namespace {own:?} apart from the parent's {parent:?}"
                 );
                 PathBuf::from(named)
             }
@@ -4313,6 +4326,7 @@ mod acceptance {
 
             #[test]
             fn a_file_or_a_log_of_another_owner_is_refused() {
+                let seed = seed();
                 let compartments = [compartment(14), compartment(15)];
                 if let Some(named) = std::env::var_os(CHILD) {
                     child(&handed(&named), compartments);
@@ -4321,7 +4335,7 @@ mod acceptance {
                 let dir = Scratch::new(
                     Path::new(env!("CARGO_TARGET_TMPDIR")),
                     "another-owner",
-                    None,
+                    Some(seed),
                 );
                 let root = dir.made_dir(dir.join("root"));
                 dir.made_file(root.join("LAYOUT"));
@@ -4350,6 +4364,7 @@ mod acceptance {
                         .arg(std::env::current_exe().expect("the test binary"))
                         .args([CASE, "--exact", "--nocapture", "--test-threads=1"])
                         .env(CHILD, &root)
+                        .env(PARENT_MOUNTS, mounts())
                         .stdin(Stdio::null())
                         .output()
                         .expect("run the child");

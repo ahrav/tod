@@ -229,9 +229,7 @@ impl FsBlobStore {
                 return Err(OpenError::unsupported(WRITES));
             }
             linked?;
-            if file.nlink() > 1 {
-                self.sweep(&path, &file)?;
-            }
+            self.sweep(&path, &file)?;
             for (at, found) in masked {
                 owner_only(&at, &found)?;
             }
@@ -312,9 +310,7 @@ impl FsBlobStore {
                 return Err(OpenError::unsupported(OWNER));
             }
             self.bound.length(file.len())?;
-            if file.nlink() > 1 {
-                self.sweep(&path, &file)?;
-            }
+            self.sweep(&path, &file)?;
         }
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
@@ -645,15 +641,20 @@ impl FsBlobStore {
     }
 
     fn sweep(&self, path: &Path, file: &Metadata) -> Result<(), OpenError> {
+        if file.nlink() <= 1 {
+            return Ok(());
+        }
         for at in self.leftovers(path, file)? {
-            match (self.remove)(&at) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    return Err(OpenError::io(SWEEP)(error));
-                }
-                _ => {}
-            }
+            self.unlink(&at).map_err(OpenError::io(SWEEP))?;
         }
         Ok(())
+    }
+
+    pub(crate) fn unlink(&self, at: &Path) -> std::io::Result<()> {
+        match (self.remove)(at) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            removed => removed,
+        }
     }
 }
 

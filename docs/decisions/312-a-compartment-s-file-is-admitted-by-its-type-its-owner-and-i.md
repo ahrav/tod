@@ -102,9 +102,10 @@ name and no byte changed.
 ## The log's entry at a first use
 
 A handle's first put in a compartment syncs the root and, under `Durability::Full`, opens the log's entry by
-its name to sync it. Between the lazy open and that put, a named pipe at the log's name would block that open
-under the handle's lock, a directory would be opened and synced as if it were the log, a symbolic link would be
-followed, and a second name of another file would be synced in the log's place. So, in the first use's one
+its name to sync it. Between the lazy open and that put, the entry at that name can change. On the default
+branch, a directory there quarantined the handle, since a read-write open of a directory fails, as did a named
+pipe, whose read-write open on Linux passes and whose positioned read fails; a symbolic link was followed, and
+a second name of another file was synced in the log's place. So, in the first use's one
 block and ahead of that open, the block reads the entry's metadata with no link followed and judges it by the
 functions that the lazy open uses for an engine file: an entry that is no regular file answers
 `NotRegularFile`, and a regular file with a second name answers `Unsupported` at `refuse a linked engine file`.
@@ -114,7 +115,9 @@ and stands at the open (a peer's connection can make the log in that span; the h
 landed precedent is the root's marker, whose one answer covers a marker of another type and one whose opened
 file differs from the entry read; a new check string under `Unsupported` was weighed against it.
 
-Each such refusal leaves the handle usable, sets no fault, opens nothing and changes no file, and the handle's
+Each such refusal leaves the handle usable, sets no fault and changes no file. A refusal judged from the
+metadata read ahead of the open opens nothing; a refusal of an entry replaced or made behind that read reads the
+opened descriptor's metadata alone and closes it, with no byte read, written or synced. The handle's
 next put judges the entry again: the state is one that another program made, not a fault of the handle's own
 write. A log that is absent at the read and at the open keeps its landed answer, the quarantine of a failed
 sync with the system's code 2. The judgment runs under `Durability::Full` alone, where the open by name is.
@@ -144,7 +147,7 @@ itself first as a peer would, or that reports and waits so that the parent kills
 and the spool take their sync functions as arguments of a private constructor; a first use is a call on a live
 handle, so the blob store's seam is a field. The function that judges and opens the log's entry, `log_entry`,
 takes the open as an argument, in the landed form of the opener of the root, so that a unit case observes that a
-refusal opens nothing and replaces the entry inside the open.
+refusal ahead of the open opens nothing and replaces the entry inside the open.
 
 ## The new answers and what they were weighed against
 
@@ -183,6 +186,9 @@ Each landed entry keeps its bytes; this entry reads each quoted sentence as its 
 | `38-a-compartment-s-file-is-checked-as-the-record-store-s-file-i.md`: "the compartment's file may have a second link, which a builder killed between steps 5 and 6 leaves" | It may have one only where every other name is a private name of the builder in the root, which the admission removes; every other second name is refused. |
 | `38-two-named-limits-of-the-owner-only-modes.md`: "one that kept the write bit and lost the read bit passes those checks, and the engine's open of it fails" | For the blob store's log that holds bytes, the lazy open refuses it ahead of the engine. |
 | `244-an-arm-the-host-cannot-run-fails-its-case-unless-tod-p1-waiv.md`: "Six keys name arms:" | As `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md` reads it: a further key, `other-owner`, names the arm of a case that plants a file of another owner, and this entry's acceptance case reads that key too. |
+| `294-the-first-use-writes-the-log-again-before-it-copies-a-frame.md`: "The first-use block opens the log by its name for reading and writing, with links followed, as the read-only open of "A handle's first use empties a log that holds bytes" did" | Under `Full` the block reads the entry's metadata by its name with no link followed, refuses a symbolic link, an entry of another type and a second name, and then opens the entry by its name for reading and writing. The name can change between that read and the open; the comparison of device and inode behind the open shows that the opened file is the entry read by name. |
+| The same entry, limit 6: "The edited case `a_failed_sync_behind_the_checkpoint_quarantines_the_handle` links the log's name to `/dev/zero`, so the second write writes no byte and the device refuses the sync" | The case leaves the log at its own name and fails the sync through the handle's `sync` field with the system's code 22. It shows that a failed sync of the descriptor opened at the log's name stops the pass; the injected error stands for a failed sync and shows no device's answer. |
+| `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`: "The log opened by name, links followed, is the line the step keeps, and the descriptor it opens now also gives the byte that gates the step; closing it turns the landed case of a failing log sync red, which needs the link, so it takes a decision of its own." | The log is opened by name behind the judgment of its entry, which refuses a link at that name. The cases of a failing log sync fail it through the handle's `sync` field and plant no link. |
 
 ## The way out of each refusal
 
@@ -195,7 +201,7 @@ Each runs while no handle is open on the root.
   owner has put it under the user that the store's processes run as.
 - A log that holds bytes without its owner's read bit: its owner sets the bit.
 - A log past the frame bound: the compartment stays unopened and its files are kept as found for a person to
-  read with the engine's own tools, since no writer of this store makes that log.
+  read with the engine's own tools.
 - An entry at the log's name that is no sound log: the entry is put right by hand, and the handle's next put
   judges it again.
 
@@ -208,20 +214,23 @@ Each runs while no handle is open on the root.
 3. A second name in the root of the private form is taken for a leftover and removed at the next admission;
    the root's namespace is the store's own by the crate's text.
 4. The checks read names. A name that changes between a check and the engine's open, or between the first
-   use's judgment and its open of the entry, is met unchecked but for the comparison behind that open; a named
-   pipe put at the log's name in that span can still block the open.
+   use's judgment and its open of the entry, is met unchecked but for the comparison behind that open.
 5. A sweep can remove a private name between another process's link and its own removal; that builder passes.
-   No other state of a live builder is touched, since the sweep removes only names of the admitted file's inode.
+   The sweep removes only names that held the admitted file's inode at its metadata read.
 6. A file's owner is read from its metadata by name. Where the root stands behind a mount that maps owners, the
    check judges the owner as that view shows it.
-7. The sweep removes by name, and the count trusts the metadata. A private name could come to hold another file
-   between its metadata read and its removal only if its builder removed it, that process ended and a new
-   process of the same id built with the same counter in that span; that builder's put would then fail with the
-   handle usable. A second name that the count of names does not show, such as the same file behind a second
-   mount, is outside the check.
+7. The sweep removes by name, and the count trusts the metadata. A private name can come to hold another file
+   between the sweep's metadata read and its removal: once a peer's sweep or the name's builder has removed
+   it, a process of the same id can create it again with the same counter, such as a process in another pid
+   namespace on the same root or a restarted process that holds the dead builder's id. The builder's own
+   removal of its private name behind its link meets the same reuse. The builder whose private name is then
+   removed fails its put with the handle usable, and no stored byte is lost, since a builder builds a
+   compartment whose file was absent. A second name that the count of names does not show, such as the same
+   file behind a second mount, is outside the check.
 8. The first use's judgment shows a regular file of one name at the log's name, and that the block syncs that
    very entry. It does not show that the entry is the log that the handle's connection holds.
-9. On the adopted route no engine file's owner or mode is judged; the caller keeps that duty.
+9. On the adopted route no engine file's owner, mode or length is judged, the log's frame bound among them; the
+   caller keeps that duty, which `adopt`'s doc states as the lazy open's checks of the engine files.
 10. The second read of the metadata stands behind the listing, so a name that is removed between the two is
     counted by neither. (a) A file with two leftovers that a peer's sweep removes one by one around this
     handle's listing is refused once at `refuse a linked compartment's file`, and the next call passes. No
@@ -236,3 +245,18 @@ Each runs while no handle is open on the root.
     namespace as a file of another owner with the source's mode; the cases bind `/etc/passwd`, whose group and
     other bits show the owner's refusal ahead of `ModeBits`, and no case binds a file of another owner that the
     process cannot read.
+12. The lazy open counts a log's length at the engine's smallest frame, a page of 512 bytes and its header of
+    24 bytes, so its count is never below the engine's. A sound log of pages larger than 512 bytes is refused
+    from the same length on, although the engine counts fewer frames in it. A log's length up to 535 bytes past
+    a whole frame adds no frame to the count. The check judges the physical length of the log that stands at the
+    open; the write path's check of the log's standing length before a batch does not bound the log that one
+    batch or a peer leaves.
+13. A compartment's file refused for a second name that is no leftover, or whose sweep stopped at a failed
+    removal, is judged again at each call that reaches the count of names: under the handle's lock that call
+    lists every entry of the root, reads the metadata of each name of the private form, and on a mismatch reads
+    the file's metadata once more. An installed compartment and a file of one name make none of these reads, and
+    a repair of the root is met at the next call. A memo of the refused file by its device, inode, count of
+    names and change time comes back when a run shows that listing in a call's cost.
+14. No case makes the root's listing fail, makes a private name's metadata read fail, or removes a private name
+    between the listing and its metadata read; those three answers of the sweep's listing rest on a read of the
+    code. A case of them needs a seam on the listing or on the metadata read beside the handle's two seams.

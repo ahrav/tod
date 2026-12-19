@@ -10263,6 +10263,23 @@ mod admission {
     const LATER: &[u8] = b"a payload put behind the admission";
     const LINKED_FILE: &str = "refuse a linked compartment's file";
     const WRITES: &str = "check that the files write";
+    const BOUND: u64 = 32 + (4_096 * (u16::MAX as u64 - 8) + 4_062) * 536;
+
+    fn long_log(log: &Path, len: u64) -> File {
+        owner_file(log, b"");
+        let sparse = OpenOptions::new().write(true).open(log);
+        let sparse = sparse.expect("open the log");
+        sparse.set_len(len).expect("set the log's length");
+        sparse
+    }
+
+    fn log_length() -> PortError {
+        answer(OpenError::Failed {
+            step: "check the log's length",
+            class: ErrorClass::Other,
+            code: 0,
+        })
+    }
 
     fn answer(error: OpenError) -> PortError {
         let kind = match error {
@@ -10452,7 +10469,6 @@ mod admission {
 
     #[test]
     fn a_refusal_that_changes_nothing_answers_ahead_of_the_sweep() {
-        const BOUND: u64 = 32 + (4_096 * (u16::MAX as u64 - 8) + 4_062) * 536;
         let rows = [
             ("mode bits", answer(OpenError::ModeBits)),
             (
@@ -10465,12 +10481,11 @@ mod admission {
                 "log without its write bit",
                 answer(OpenError::Unsupported { check: WRITES }),
             ),
+            ("log past the bound", log_length()),
             (
-                "log past the bound",
-                answer(OpenError::Failed {
-                    step: "check the log's length",
-                    class: ErrorClass::Other,
-                    code: 0,
+                "linked engine file",
+                answer(OpenError::Unsupported {
+                    check: "refuse a linked engine file",
                 }),
             ),
         ];
@@ -10478,6 +10493,8 @@ mod admission {
             let (dir, root, at, file) = fixture(&format!("ahead_of_the_sweep_{row}"), 311);
             let leftover = linked_to(&dir, &file, root.join(".new-5-0.db"));
             let (log, journal) = (sidecar(&file, "-wal"), sidecar(&file, "-journal"));
+            let outside = dir.owner_dir(dir.join("outside"));
+            let second = outside.join("log");
             match row {
                 "mode bits" => mode(&file, 0o640),
                 "journal" => owner_file(&journal, b"a rollback journal"),
@@ -10485,14 +10502,12 @@ mod admission {
                     framed(&file);
                     mode(&log, 0o400);
                 }
-                _ => {
+                "log past the bound" => drop(long_log(&log, BOUND + 536)),
+                "linked engine file" => {
                     owner_file(&log, b"");
-                    let sparse = OpenOptions::new().write(true).open(&log);
-                    let sparse = sparse.expect("open the log");
-                    sparse
-                        .set_len(BOUND + 536)
-                        .expect("set the log past the bound");
+                    linked_to(&dir, &log, second.clone());
                 }
+                other => panic!("no plant for the row {other}"),
             }
             let before = listing(&root);
             let store = open(&root);
@@ -10510,7 +10525,11 @@ mod admission {
                 "mode bits" => mode(&file, 0o600),
                 "journal" => fs::remove_file(&journal).expect("remove the journal"),
                 "log without its write bit" => mode(&log, 0o600),
-                _ => fs::remove_file(&log).expect("remove the long log"),
+                "log past the bound" => fs::remove_file(&log).expect("remove the long log"),
+                "linked engine file" => {
+                    fs::remove_file(&second).expect("remove the log's second name")
+                }
+                other => panic!("no clean-up for the row {other}"),
             }
             reads(&store, at, PAYLOAD);
             assert!(
@@ -10601,8 +10620,12 @@ mod admission {
             names.iter().all(|name| !private(name)),
             "the root holds no private name: {names:?}"
         );
+        assert_eq!(
+            removed[0].parent(),
+            Some(root.as_path()),
+            "the builder removes a name of the root"
+        );
         drop(store);
-        dir.made_file(removed[0].clone());
         dir.finish();
     }
 
@@ -10647,7 +10670,7 @@ mod admission {
             .env(KILLED, &root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .expect("start the child");
         let pid = child.id();
@@ -10707,6 +10730,22 @@ mod admission {
         );
         assert!(listing(&root) == before, "the refusal removes nothing");
         fs::remove_file(&alias).expect("remove the second name");
+        let leftover = linked_to(&dir, &file, leftover);
+        let read = fs::symlink_metadata(&file).expect("read the file's metadata");
+        fs::remove_file(&leftover).expect("the builder removes its private name");
+        let copy = dir.made_file(root.join("copy.db"));
+        fs::copy(&file, &copy).expect("copy the compartment's file");
+        fs::rename(&copy, &file).expect("put the copy at the compartment's name");
+        let again = fs::symlink_metadata(&file).expect("read the copy's metadata");
+        assert_eq!(again.nlink(), 1, "the copy counts one name");
+        assert_ne!(again.ino(), read.ino(), "the copy is another inode");
+        let before = listing(&root);
+        assert_eq!(
+            store.leftovers(&file, &read),
+            Err(OpenError::Unsupported { check: LINKED_FILE }),
+            "a file replaced behind the read is refused by its identity"
+        );
+        assert!(listing(&root) == before, "the refusal removes nothing");
         reads(&store, at, PAYLOAD);
         drop(store);
         dir.finish();
@@ -10958,7 +10997,6 @@ mod admission {
             reads(&store, at, LATER);
             drop(store);
         }
-        dir.made_file(dir.join("second"));
         dir.finish();
     }
 
@@ -11039,30 +11077,17 @@ mod admission {
         fs::rename(&aside, &log).expect("restore the log");
         reads(&store, at, PAYLOAD);
         drop(store);
-        dir.made_file(dir.join("second"));
         dir.finish();
     }
 
     #[test]
     fn a_log_past_the_frame_bound_is_refused_ahead_of_the_engine() {
-        const BOUND: u64 = 32 + (4_096 * (u16::MAX as u64 - 8) + 4_062) * 536;
         let (dir, root, at, file) = fixture("a_log_past_the_frame_bound", 310);
         let log = sidecar(&file, "-wal");
-        owner_file(&log, b"");
-        let sparse = OpenOptions::new()
-            .write(true)
-            .open(&log)
-            .expect("open the log");
-        sparse
-            .set_len(BOUND + 536)
-            .expect("set the log past the bound");
+        let sparse = long_log(&log, BOUND + 536);
         let before = listing(&root);
         let store = open(&root);
-        let refused = answer(OpenError::Failed {
-            step: "check the log's length",
-            class: ErrorClass::Other,
-            code: 0,
-        });
+        let refused = log_length();
         assert_eq!(
             store.get(at, &ContentHash::of(PAYLOAD)),
             Err(refused.clone())
@@ -11077,15 +11102,120 @@ mod admission {
         let unreadable = listing(&root);
         assert_eq!(
             store.get(at, &ContentHash::of(PAYLOAD)),
-            Err(refused),
+            Err(refused.clone()),
             "the log's length answers ahead of the engine's failed open of a file at 0200"
         );
         assert!(listing(&root) == unreadable, "the files stay as found");
+        mode(&file, 0o640);
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Err(answer(OpenError::ModeBits)),
+            "a group bit answers ahead of the log's length"
+        );
         mode(&file, 0o600);
+        let journal = sidecar(&file, "-journal");
+        owner_file(&journal, b"a rollback journal");
+        let journaled = listing(&root);
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Err(refused),
+            "the log's length answers ahead of a rollback journal"
+        );
+        assert!(listing(&root) == journaled, "the files stay as found");
+        fs::remove_file(&journal).expect("remove the journal");
+        assert_eq!(store.fault(), None);
         sparse.set_len(BOUND).expect("set the log to the bound");
         drop(sparse);
         reads(&store, at, PAYLOAD);
         drop(store);
+        let edge = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&log);
+        let edge = edge.expect("open the log again");
+        edge.set_len(BOUND + 535)
+            .expect("set the log to a partial frame past the bound");
+        drop(edge);
+        let next = open(&root);
+        reads(&next, at, PAYLOAD);
+        drop(next);
+        dir.finish();
+    }
+
+    #[test]
+    fn a_builders_failed_removal_leaves_the_handle_usable_and_the_next_put_sweeps() {
+        let at = compartment(306);
+        let dir = fresh("a_builders_failed_removal");
+        let root = dir.join("root");
+        made_store(&dir, &root, &[at]);
+        let mut store = created(&dir, &root, Durability::Full);
+        store.remove = counted_removal;
+        REMOVALS.set(0);
+        FAIL_AT.set(Some(0));
+        let answered = store.put(at, PAYLOAD);
+        FAIL_AT.set(None);
+        let failed = crate::Fault {
+            step: "remove the private name",
+            class: ErrorClass::Io,
+            code: 5,
+        };
+        assert_eq!(answered, Err(failed.port(PortErrorKind::Unavailable)));
+        assert_eq!(REMOVALS.get(), 1, "the builder's removal is the first");
+        assert_eq!(store.fault(), None, "a failed removal sets no fault");
+        let file = root.join(crate::hex(at) + ".db");
+        let published = fs::symlink_metadata(&file).expect("read the published file");
+        let held: Vec<PathBuf> = fs::read_dir(&root)
+            .expect("list the root")
+            .map(|entry| entry.expect("read an entry").path())
+            .filter(|at| at.file_name().is_some_and(private))
+            .collect();
+        assert_eq!(held.len(), 1, "the builder's private name stays: {held:?}");
+        let private_name = dir.made_file(held[0].clone());
+        let found = fs::symlink_metadata(&private_name).expect("read the private name");
+        assert_eq!(published.nlink(), 2, "the published file counts two names");
+        assert_eq!(
+            (found.dev(), found.ino()),
+            (published.dev(), published.ino())
+        );
+        assert_eq!(store.put(at, PAYLOAD), Ok(ContentHash::of(PAYLOAD)));
+        assert_eq!(REMOVALS.get(), 2, "the next put sweeps through the seam");
+        assert!(gone(&private_name), "the next put sweeps the private name");
+        assert_eq!(links(&file), 1, "the file keeps one name");
+        reads(&store, at, PAYLOAD);
+        drop(store);
+        dir.finish();
+    }
+
+    #[test]
+    fn an_adopt_refused_ahead_of_the_count_of_names_keeps_the_leftover() {
+        let (dir, root, at, file) = fixture("an_adopt_refused_ahead_of_the_count", 312);
+        let leftover = linked_to(&dir, &file, root.join(".new-5-0.db"));
+        let len = fs::symlink_metadata(&file).expect("read the file").len();
+        let mut store = open(&root);
+        store.bound = crate::file::Bound {
+            longest: len - 1,
+            most: crate::file::BOUND.most,
+        };
+        let connection = open_file(&file).expect("open the caller's connection");
+        let before = listing(&root);
+        assert_eq!(
+            store.adopt(at, connection),
+            Err(OpenError::Length { found: len })
+        );
+        assert!(
+            listing(&root) == before,
+            "the length bound answers ahead of the sweep"
+        );
+        assert!(!gone(&leftover), "the leftover stands");
+        assert_eq!(links(&file), 2);
+        drop(store);
+        let next = open(&root);
+        reads(&next, at, PAYLOAD);
+        assert!(gone(&leftover), "the lazy open sweeps the leftover");
+        assert_eq!(links(&file), 1);
+        drop(next);
         dir.finish();
     }
 }
