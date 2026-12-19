@@ -17,6 +17,7 @@ use scratch::Scratch;
 
 thread_local! {
     static FAIL_FINAL_LOG_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SYNCED: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn final_sync_file(log: fs::File) -> fs::File {
@@ -27,8 +28,16 @@ pub(super) fn final_sync_file(log: fs::File) -> fs::File {
     }
 }
 
-fn failed_sync(_: &fs::File) -> std::io::Result<()> {
+fn failed_sync(file: &fs::File) -> std::io::Result<()> {
+    let held = file.metadata()?;
+    SYNCED.with_borrow_mut(|synced| synced.push((held.dev(), held.ino())));
     Err(std::io::Error::from_raw_os_error(22))
+}
+
+fn entry_at(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path)
+        .ok()
+        .map(|found| (found.dev(), found.ino()))
 }
 
 /// The unit tests' scratch base, found at compile time.
@@ -507,7 +516,15 @@ fn the_first_put_syncs_the_compartments_log_under_full_alone() {
             Ok(Some(b"w".to_vec()))
         );
         store.sync = failed_sync;
+        let log = root.join(crate::hex(at) + ".db-wal");
+        let entry = entry_at(&log).filter(|_| durability == Durability::Full);
+        SYNCED.take();
         let put = store.put(at, b"w");
+        assert_eq!(
+            SYNCED.take(),
+            entry.into_iter().collect::<Vec<_>>(),
+            "under Full the first use syncs the entry at the log's name, read ahead of the put; NoSync syncs nothing"
+        );
         if durability == Durability::Full {
             let error = put.expect_err("a device refuses the sync");
             assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
