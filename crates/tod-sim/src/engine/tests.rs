@@ -1464,6 +1464,65 @@ fn an_unleased_answer_fails_answer_kept_where_the_store_at_its_call_names_anothe
     assert_eq!(*hold(&seen, "the verdicts"), expected, "{text}");
 }
 
+#[test]
+fn a_window_opens_on_the_last_judged_snapshot_until_a_commit_passes_the_slots_stores() {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::Key;
+    use tod_core::records::OperationState::{Confirmed, Intended};
+
+    use crate::roles::stored;
+    let built = Arc::new(AtomicU64::new(0));
+    let builds = Arc::clone(&built);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut judged) = (None, false);
+    let role = holder(move |ctx, _, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut judged, true) {
+            return None;
+        }
+        let mut rows = Vec::new();
+        let mut answer = |ctx: &mut SlotContext, said| {
+            let before = builds.load(Ordering::Relaxed);
+            let answer = ctx.call(Verb::Reconcile(id), None, |_| Ok(said));
+            let opened = builds.load(Ordering::Relaxed) - before;
+            rows.push((opened, stored(ctx, &answer).is_ok()));
+        };
+        answer(ctx, Intended);
+        answer(ctx, Confirmed);
+        let host = ctx.world().host().record_store();
+        let row = host.get(&Key::Operation(id)).expect("a read");
+        let row = row.expect("the requested operation");
+        let Record::Operation(mut held) = row.record().clone() else {
+            panic!("an operation row");
+        };
+        held.state = Confirmed;
+        let put = Record::Operation(held);
+        let put = Transaction::new().put(put, Expect::Version(row.version()));
+        host.commit(put).expect("the host's commit");
+        answer(ctx, Intended);
+        answer(ctx, Confirmed);
+        hold(&sink, "the rows").extend(rows);
+        Some(Ok(None))
+    });
+    let mut answered = scenario(vec![vec![pump(), role]], one_arrival());
+    answered.profile.drawn_crashes = false;
+    let hooks = Hooks {
+        built: Some(built),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(answered, CASE, 0, Oracle::On, hooks);
+    let text = report.failure_text().unwrap_or_default();
+    let expected = [(0, true), (0, false), (1, false), (1, true)];
+    assert_eq!(*hold(&seen, "the rows"), expected, "{text}");
+}
+
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.
 /// Slot 1 can run `inner` during slot 0's `intake` call only in the fault phase. In the liveness phase slot 0
 /// runs `intake` while source 0 holds a delivery to read or to acknowledge, and idles once it holds none.

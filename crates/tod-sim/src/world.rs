@@ -1,6 +1,7 @@
 //! The world of a run: the fixture, the observer's reads, the snapshot builder and the slot fill.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
@@ -137,6 +138,8 @@ pub struct World {
     judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
+    /// `retired` holds the applied commits of each seat that `wire` replaced.
+    retired: AtomicU64,
     names: Arc<Mutex<Names>>,
     refusals: Mutex<BTreeMap<OperationId, bool>>,
     pub(crate) no_cause: bool,
@@ -319,6 +322,7 @@ impl World {
             judged,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
+            retired: AtomicU64::new(0),
             names: Arc::new(Mutex::new(names)),
             refusals: Mutex::new(BTreeMap::new()),
             no_cause: false,
@@ -526,8 +530,24 @@ impl World {
         let engine = Arc::new(Watch { engine, names });
         let (ports, gate) = wired(slot, Arc::clone(&adapters), engine, self.no_cause);
         let seat = Seat { adapters, offset };
-        hold(&self.seats, "the world's seats").insert(slot, seat);
+        let replaced = hold(&self.seats, "the world's seats").insert(slot, seat);
+        if let Some(replaced) = replaced {
+            let commits = replaced.adapters.record_store().commits();
+            self.retired.fetch_add(commits, Ordering::Relaxed);
+        }
         (ports, gate, worker)
+    }
+
+    /// `commits` sums applied commits from the host and current seat handles, plus each replaced seat
+    /// handle's count at replacement.
+    pub(crate) fn commits(&self) -> u64 {
+        let seats = hold(&self.seats, "the world's seats");
+        let seated = seats.values();
+        let seated: u64 = seated
+            .map(|seat| seat.adapters.record_store().commits())
+            .sum();
+        let retired = self.retired.load(Ordering::Relaxed);
+        self.host.record_store().commits() + seated + retired
     }
 
     /// The store clock, read through the host's in-memory record store.

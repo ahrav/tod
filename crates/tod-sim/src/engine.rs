@@ -222,6 +222,8 @@ struct Core {
     overtaking: BTreeMap<SlotId, (SlotId, TaskId, OperationId)>,
     stale: Option<StaleWatch>,
     last: Option<Arc<Snapshot>>,
+    /// `last_commits` holds the world's count of applied commits read when `last` was built.
+    last_commits: u64,
     snapshots: u64,
     /// Applied commits, applied acknowledgements and deliveries that reached their adapter.
     effects: u64,
@@ -507,6 +509,7 @@ fn launch(
         overtaking: BTreeMap::new(),
         stale: None,
         last: None,
+        last_commits: 0,
         snapshots: 0,
         effects: 0,
         changes: 0,
@@ -1303,10 +1306,12 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
+        let commits = self.world.commits();
         let (before, ordinal, paths, passing) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
+            core.last_commits = commits;
             for held in core.windows.values_mut().flatten() {
                 held.take(&after);
             }
@@ -2136,7 +2141,7 @@ impl Engine for Run {
         let judged = self.world.judged().is_some();
         let finish = finish && judged && self.oracle == Oracle::On;
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
-            let state = Arc::new(self.world.snapshot());
+            let state = self.standing();
             let grounds = grounds(verb, lease, &state, judged);
             let open = |ground| Held::open(ground, &state);
             grounds.into_iter().map(open).collect()
@@ -2266,6 +2271,17 @@ impl Engine for Run {
 }
 
 impl Run {
+    /// `standing` returns the last judged snapshot when the world's count of applied commits equals the count
+    /// read when that snapshot was built. Otherwise it builds a snapshot of the world.
+    fn standing(&self) -> Arc<Snapshot> {
+        let (last, commits) = {
+            let core = self.core();
+            (core.last.clone(), core.last_commits)
+        };
+        last.filter(|_| commits == self.world.commits())
+            .unwrap_or_else(|| Arc::new(self.world.snapshot()))
+    }
+
     fn judged(&self, changed: bool, fence: Option<Lease>, rules: Rules) {
         if changed && self.oracle == Oracle::On {
             self.judge(fence, rules);
