@@ -157,6 +157,9 @@ fn fns() -> HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
         sync: fs::File::sync_all,
+        sole: |_| Ok(None),
+        advise: |_| Ok(false),
+        leased: |_| Ok(false),
     }
 }
 
@@ -3377,7 +3380,16 @@ mod the_set_ups_syncs {
         Synced((u64, u64), Vec<PathBuf>),
         Asked(PathBuf),
         Stop(&'static str),
+        #[cfg(feature = "host-os")]
+        Sole(PathBuf, Result<bool, std::io::ErrorKind>),
+        #[cfg(feature = "host-os")]
+        Advised(Log, Vec<PathBuf>, Vec<String>),
+        #[cfg(feature = "host-os")]
+        ReadBack((u64, u64), Result<bool, std::io::ErrorKind>),
     }
+
+    #[cfg(feature = "host-os")]
+    type Log = ((u64, u64), u64);
 
     thread_local! {
         static SEEN: RefCell<Vec<Seen>> = const { RefCell::new(Vec::new()) };
@@ -3509,6 +3521,448 @@ mod the_set_ups_syncs {
             assert!(child.status.success(), "{mask:o}: {out} {err}");
             let line = format!("{MASKED} 600 700 700\n");
             assert!(out.contains(&line), "{mask:o}: {out}");
+        }
+    }
+
+    const ROLE: &str = "serve-parts-step-role";
+
+    fn role() -> Option<(String, PathBuf)> {
+        let mut args = std::env::args().skip_while(|arg| arg != ROLE).skip(1);
+        Some((args.next()?, PathBuf::from(args.next()?)))
+    }
+
+    fn announced(role: &str) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "\n{ROLE} {role}")
+            .and_then(|()| out.flush())
+            .expect("the line");
+    }
+
+    fn waited() {
+        let mut rest = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut rest);
+    }
+
+    fn hold_root(dir: &Path) {
+        let layout = Layout::new(dir).expect("the case root resolves");
+        let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+        let entropy = InMemoryEntropy::new(SEED);
+        let ids = (
+            &clock as &dyn tod_core::ports::clock::Clock,
+            &entropy as &dyn Entropy,
+        );
+        let publish = BTreeSet::new();
+        let at = store_clock(START);
+        let opened = setup::set_up(&layout, &at, &publish, ids, &no_stops(), fns());
+        let opened = opened.expect("the held root's set-up");
+        let (_, scope) = setup::intake_root(&*opened.records).expect("the registration");
+        let now = opened.records.now().expect("the store's clock");
+        let other = ScopeId::mint(Timestamp::from_millis(IDS), 1).expect("an id");
+        let compartment = CompartmentId::of(other);
+        let authority = Authority::empty().with_read(compartment);
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let record = Scope::new(other, authority, budget, compartment, now);
+        let commit = Transaction::new().put(Record::Scope(record), Expect::Absent);
+        opened.records.commit(commit).expect("a record commits");
+        opened
+            .blobs
+            .put(scope.compartment, b"held")
+            .expect("a payload");
+        let envelope =
+            r#"{"v":1,"feed":"mail","port":"p","source":"s","id":"held","at":1,"body":"b"}"#;
+        let arrival = tod_core::ports::intake::Arrival::new(
+            tod_core::records::DeliveryKey::new("held").expect("a delivery key"),
+            tod_core::records::EventKind::new("feed.mail").expect("an event kind"),
+            Vec::new(),
+            envelope.as_bytes().to_vec(),
+        );
+        let appended = opened.spool.append(&setup::source(), &arrival);
+        appended.expect("an arrival");
+        announced("held");
+        waited();
+        drop(opened);
+    }
+
+    fn child(role: &str, path: &Path) {
+        match role {
+            "held" => hold_root(path),
+            "file" => {
+                let file = fs::File::open(path).expect("the held file opens");
+                announced(role);
+                waited();
+                drop(file);
+            }
+            _ => {
+                let connection = rusqlite::Connection::open(path).expect("a connection");
+                let tables: i64 = connection
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+                    .expect("the connection reads");
+                assert!(tables > 0, "the store's tables");
+                announced(role);
+                waited();
+                drop(connection);
+            }
+        }
+    }
+    fn started(test: &str, role: &str, path: &Path) -> std::process::Child {
+        use std::io::BufRead;
+        let mut child =
+            std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args([
+                    "--exact",
+                    test,
+                    "--nocapture",
+                    "--test-threads=1",
+                    ROLE,
+                    role,
+                ])
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("the child starts");
+        let out = child.stdout.take().expect("the child's output");
+        let mark = format!("{ROLE} {role}");
+        let mut lines = std::io::BufReader::new(out).lines();
+        let found = lines.any(|line| line.is_ok_and(|line| line == mark));
+        assert!(found, "{role}: the child writes its line");
+        child
+    }
+
+    fn killed(mut child: std::process::Child) {
+        child.kill().expect("the kill is sent");
+        let ended = child.wait().expect("the child ends");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&ended),
+            Some(9)
+        );
+    }
+
+    fn files(case: &Case) -> [PathBuf; 6] {
+        let data = case.data();
+        let bytes = CompartmentId::of(case.scope()).scope().to_bytes();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let compartment = data.join("blobs").join(format!("{hex}.db"));
+        let records = data.join("records").join("store.db");
+        let spool = data.join("spool").join("spool.db");
+        let log = |main: &PathBuf| PathBuf::from(format!("{}-wal", main.display()));
+        [
+            compartment.clone(),
+            log(&compartment),
+            records.clone(),
+            log(&records),
+            spool.clone(),
+            log(&spool),
+        ]
+    }
+
+    fn length(path: &Path) -> u64 {
+        fs::symlink_metadata(path).expect("the file's length").len()
+    }
+
+    fn held_root(name: &str, test: &str) -> Case {
+        let case = Case::new(name);
+        killed(started(test, "held", case.dir()));
+        for log in files(&case).iter().skip(1).step_by(2) {
+            assert!(length(log) > 0, "{log:?} holds bytes behind the kill");
+        }
+        case
+    }
+    #[cfg(feature = "host-os")]
+    fn logged_sole(path: &Path) -> std::io::Result<Option<fs::File>> {
+        let answer = tod_host_os::cache::sole(path);
+        let seen = answer
+            .as_ref()
+            .map(Option::is_some)
+            .map_err(std::io::Error::kind);
+        SEEN.with_borrow_mut(|log| log.push(Seen::Sole(path.to_path_buf(), seen)));
+        answer
+    }
+
+    #[cfg(feature = "host-os")]
+    fn logged_advice(log: &fs::File) -> std::io::Result<bool> {
+        let found = log.metadata()?;
+        let held = DATA.with_borrow(|data| store_descriptors(data));
+        let at = ((found.dev(), found.ino()), found.len());
+        let leases = own_leases(&held);
+        let seen = Seen::Advised(at, held, leases);
+        SEEN.with_borrow_mut(|log| log.push(seen));
+        tod_host_os::cache::drop_cached(log)
+    }
+
+    #[cfg(feature = "host-os")]
+    fn logged_read_back(file: &fs::File) -> std::io::Result<bool> {
+        let found = file.metadata()?;
+        let answer = tod_host_os::cache::leased(file);
+        let seen = answer.as_ref().copied().map_err(std::io::Error::kind);
+        let read = Seen::ReadBack((found.dev(), found.ino()), seen);
+        SEEN.with_borrow_mut(|log| log.push(read));
+        answer
+    }
+
+    #[cfg(feature = "host-os")]
+    fn store_descriptors(data: &Path) -> Vec<PathBuf> {
+        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
+        let mut held: Vec<PathBuf> = parts
+            .iter()
+            .flat_map(|dir| watch::descriptors_under(dir))
+            .collect();
+        held.sort();
+        held
+    }
+
+    #[cfg(feature = "host-os")]
+    fn own_leases(files: &[PathBuf]) -> Vec<String> {
+        let table = fs::read_to_string("/proc/locks").expect("the kernel's table of locks");
+        let pid = std::process::id().to_string();
+        let inodes: Vec<String> = files
+            .iter()
+            .map(|file| identity(file).1.to_string())
+            .collect();
+        let mut held: Vec<String> = table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .filter(|fields| {
+                fields.get(1) == Some(&"LEASE") && fields.get(4) == Some(&pid.as_str())
+            })
+            .filter(|fields| {
+                inodes
+                    .iter()
+                    .any(|inode| fields[5].ends_with(&format!(":{inode}")))
+            })
+            .map(|fields| {
+                let inode = fields[5].rsplit(':').next().unwrap_or_default();
+                format!("{} {} {inode}", fields[2], fields[3])
+            })
+            .collect();
+        held.sort();
+        held
+    }
+
+    #[cfg(feature = "host-os")]
+    fn own_files(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+        let table = fs::read_dir("/proc/self/fd").expect("the descriptor table");
+        let mut found = Vec::new();
+        for entry in table {
+            let entry = entry.expect("an entry");
+            let Ok(target) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            if paths.contains(&target) {
+                let info = format!("/proc/self/fdinfo/{}", entry.file_name().to_string_lossy());
+                found.push((
+                    target,
+                    fs::read_to_string(info).expect("the descriptor's fdinfo"),
+                ));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[cfg(feature = "host-os")]
+    fn read_only(info: &str) -> bool {
+        let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+        let flags = flags.map(|flags| u32::from_str_radix(flags.trim(), 8));
+        flags.expect("the flags line").expect("octal flags") & 0o3 == 0
+    }
+
+    #[cfg(feature = "host-os")]
+    fn shared_lock(info: &str) -> bool {
+        info.lines()
+            .filter(|line| line.starts_with("lock:"))
+            .any(|line| {
+                line.contains("POSIX") && line.contains("ADVISORY") && line.contains("READ")
+            })
+    }
+    #[cfg(feature = "host-os")]
+    fn step_set_up(case: &Case) -> (Result<Opened, Reason>, Vec<Seen>) {
+        DATA.set(case.data());
+        SEEN.with_borrow_mut(Vec::clear);
+        let fns = HostFns {
+            sync: logged,
+            file_system: asked,
+            sole: logged_sole,
+            advise: logged_advice,
+            leased: logged_read_back,
+            ..fns()
+        };
+        let opened = set_up_with(case, START, fns, &no_stops());
+        (opened, SEEN.take())
+    }
+
+    #[cfg(feature = "host-os")]
+    fn opening(case: &Case) -> Vec<Seen> {
+        let synced = Seen::Synced(identity(&case.tod()), vec![case.data()]);
+        let asks = the_file_system_at_the_set_up::dirs(case).map(Seen::Asked);
+        [&[synced][..], &asks[..]].concat()
+    }
+
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn beside_another_process_that_holds_a_file_of_a_store_the_start_advises_no_log_and_refuses() {
+        const CASE: &str = "the_set_ups_syncs::beside_another_process_that_holds_a_file_of_a_store_the_start_advises_no_log_and_refuses";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let legs = [
+            ("file", 0, Reason::Stores),
+            ("file", 2, Reason::Stores),
+            ("file", 4, Reason::Spool),
+            ("connection", 2, Reason::Stores),
+            ("file", 3, Reason::Stores),
+        ];
+        for (role, at, reason) in legs {
+            let case = held_root(&format!("step-held-{role}-{at}"), CASE);
+            let files = files(&case);
+            let holder = started(CASE, role, &files[at]);
+            if role == "connection" {
+                assert!(
+                    length(&files[3]) > 0,
+                    "the log holds bytes beside the connection"
+                );
+            }
+            let (refused, seen) = step_set_up(&case);
+            assert_eq!(refused.err(), Some(reason), "{role} {at}");
+            let granted = files[..at]
+                .iter()
+                .map(|file| Seen::Sole(file.clone(), Ok(true)));
+            let held = Seen::Sole(files[at].clone(), Err(std::io::ErrorKind::WouldBlock));
+            let expected: Vec<Seen> = opening(&case)
+                .into_iter()
+                .chain(granted)
+                .chain([held])
+                .collect();
+            assert_eq!(seen, expected, "{role} {at}: no advice beside the holder");
+            killed(holder);
+            let (opened, seen) = step_set_up(&case);
+            let opened = opened.expect("the set-up behind the holder's kill");
+            let advised = seen.iter().filter(|seen| matches!(seen, Seen::Advised(..)));
+            assert_eq!(advised.count(), 3, "{role} {at}: behind the holder's kill");
+            drop(opened);
+            case.finish(&[], &[]);
+        }
+    }
+    #[cfg(feature = "host-os")]
+    #[test]
+    fn alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open()
+     {
+        const CASE: &str = "the_set_ups_syncs::alone_behind_a_kill_a_start_leases_every_store_advises_reads_back_and_releases_ahead_of_the_first_open";
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let case = held_root("step-alone", CASE);
+        let files = files(&case);
+        let ids = files.clone().map(|file| identity(&file));
+        let logs = [1, 3, 5].map(|at| (ids[at], length(&files[at])));
+        let sorted = |files: &[PathBuf]| {
+            let mut files = files.to_vec();
+            files.sort();
+            files
+        };
+        let leases = |ids: &[(u64, u64)]| {
+            let mut held: Vec<String> = ids
+                .iter()
+                .map(|(_, ino)| format!("ACTIVE WRITE {ino}"))
+                .collect();
+            held.sort();
+            held
+        };
+        let (opened, seen) = step_set_up(&case);
+        let opened = opened.expect("the set-up comes up");
+        let leased = files.iter().map(|file| Seen::Sole(file.clone(), Ok(true)));
+        let six = (sorted(&files), leases(&ids));
+        let advised = logs.map(|log| Seen::Advised(log, six.0.clone(), six.1.clone()));
+        let read = ids.map(|id| Seen::ReadBack(id, Ok(true)));
+        let expected: Vec<Seen> = opening(&case)
+            .into_iter()
+            .chain(leased)
+            .chain(advised)
+            .chain(read)
+            .collect();
+        assert_eq!(seen, expected);
+        let held = own_files(&files);
+        let read_only: Vec<&PathBuf> = held
+            .iter()
+            .filter(|(_, info)| read_only(info))
+            .map(|(file, _)| file)
+            .collect();
+        assert!(
+            read_only.is_empty(),
+            "no read-only descriptor of a store's file: {read_only:?}"
+        );
+        for main in [&files[2], &files[4]] {
+            let locked = held
+                .iter()
+                .any(|(file, info)| file == main && shared_lock(info));
+            assert!(locked, "{main:?}: the handle's shared lock: {held:?}");
+        }
+        assert_eq!(length(&files[3]), 0, "the record store's log holds no byte");
+        drop(opened);
+        let (opened, seen) = step_set_up(&case);
+        let opened = opened.expect("a later start");
+        let two = (sorted(&files[..2]), leases(&ids[..2]));
+        let compartment = [
+            Seen::Sole(files[0].clone(), Ok(true)),
+            Seen::Sole(files[1].clone(), Ok(true)),
+            Seen::Advised(logs[0], two.0, two.1),
+            Seen::ReadBack(ids[0], Ok(true)),
+            Seen::ReadBack(ids[1], Ok(true)),
+        ];
+        let expected: Vec<Seen> = opening(&case).into_iter().chain(compartment).collect();
+        assert_eq!(seen, expected, "a later start: the compartment's log alone");
+        drop(opened);
+        case.finish(&[], &[]);
+    }
+
+    thread_local! {
+        static ADVICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn advised(answer: std::io::Result<bool>) -> std::io::Result<bool> {
+        ADVICES.set(ADVICES.get() + 1);
+        answer
+    }
+
+    #[test]
+    fn a_call_that_proves_nothing_lets_the_start_go_on_and_a_failed_advice_or_a_lost_lease_ends_it()
+    {
+        const CASE: &str = "the_set_ups_syncs::a_call_that_proves_nothing_lets_the_start_go_on_and_a_failed_advice_or_a_lost_lease_ends_it";
+        type Sole = fn(&Path) -> std::io::Result<Option<fs::File>>;
+        type Asked = fn(&fs::File) -> std::io::Result<bool>;
+        if let Some((role, path)) = role() {
+            child(&role, &path);
+            return;
+        }
+        let unproven: Sole = |_| Ok(None);
+        let plain: Sole = |path| fs::File::open(path).map(Some);
+        let taken: Asked = |_| advised(Ok(true));
+        let refused: Asked = |_| advised(Err(std::io::ErrorKind::Other.into()));
+        let unasked: Asked = |_| advised(Ok(false));
+        let (standing, lost): (Asked, Asked) = (|_| Ok(true), |_| Ok(false));
+        let legs = [
+            (unproven, taken, standing, None, 0),
+            (plain, refused, standing, Some(Reason::Stores), 1),
+            (plain, unasked, standing, None, 3),
+            (plain, taken, lost, Some(Reason::Stores), 3),
+        ];
+        for (at, (sole, advise, leased, reason, advices)) in legs.into_iter().enumerate() {
+            let case = held_root(&format!("step-own-{at}"), CASE);
+            ADVICES.set(0);
+            let fns = HostFns {
+                sole,
+                advise,
+                leased,
+                ..fns()
+            };
+            let answer = set_up_with(&case, START, fns, &no_stops());
+            let refusal = answer.as_ref().err().copied();
+            assert_eq!((refusal, ADVICES.get()), (reason, advices), "leg {at}");
+            drop(answer);
+            case.finish(&[], &[]);
         }
     }
 }

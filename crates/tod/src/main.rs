@@ -7,6 +7,7 @@ use tod::cli::{self, Line, USAGE};
 use tod::drill::{self, Recovery};
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::serve::host::HostFns;
 use tod::stores::{self, Lock, Stores, Unlocked};
 
 fn parent() -> PathBuf {
@@ -87,6 +88,9 @@ fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
         Unlocked::Held => Exit::Held,
         Unlocked::Failed(_) => Exit::Failed,
     })?;
+    let fns = HostFns::system();
+    let mains = stores::main_files(root).map_err(|_| Exit::Failed)?;
+    stores::drop_logs(&mains, fns.sole, fns.advise, fns.leased).map_err(|_| Exit::Failed)?;
     let stores = stores::open(root).map_err(|_| Exit::Failed)?;
     Ok((stores, lease))
 }

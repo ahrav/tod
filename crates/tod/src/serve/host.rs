@@ -10,6 +10,9 @@ pub struct HostFns {
     pub file_system: fn(&Path) -> Option<String>,
     pub umask: fn() -> Option<u32>,
     pub sync: fn(&File) -> io::Result<()>,
+    pub sole: fn(&Path) -> io::Result<Option<File>>,
+    pub advise: fn(&File) -> io::Result<bool>,
+    pub leased: fn(&File) -> io::Result<bool>,
 }
 
 impl HostFns {
@@ -19,6 +22,18 @@ impl HostFns {
             file_system,
             umask,
             sync: File::sync_all,
+            #[cfg(feature = "host-os")]
+            sole: tod_host_os::cache::sole,
+            #[cfg(feature = "host-os")]
+            advise: tod_host_os::cache::drop_cached,
+            #[cfg(feature = "host-os")]
+            leased: tod_host_os::cache::leased,
+            #[cfg(not(feature = "host-os"))]
+            sole: |_| Ok(None),
+            #[cfg(not(feature = "host-os"))]
+            advise: |_| Ok(false),
+            #[cfg(not(feature = "host-os"))]
+            leased: |_| Ok(false),
         }
     }
 }

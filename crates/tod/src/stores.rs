@@ -5,6 +5,8 @@
 //!
 //! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
 //! to their caller.
+//!
+//! The caller holds the root's lock while it runs `drop_logs` before `open` or `open_on`.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -42,6 +44,11 @@ pub enum Error {
     Root(ErrorKind),
     /// The record store's adapter returned a handle whose `fault()` names this fault.
     Quarantined(tod_store_sqlite::Fault),
+    /// `drop_logs` returns `Held` with the main file when `sole` returns an error for the main file or its log,
+    /// or when `leased` returns `Ok(false)` or `Err(_)` for either file.
+    Held(PathBuf),
+    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on its log.
+    Log(PathBuf, ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -54,6 +61,10 @@ impl fmt::Display for Error {
             Self::Root(kind) => write!(f, "the root: {kind}"),
             Self::Quarantined(fault) => {
                 write!(f, "the record store's handle is quarantined: {fault}")
+            }
+            Self::Held(main) => write!(f, "another descriptor holds {}", main.display()),
+            Self::Log(main, kind) => {
+                write!(f, "the advice on the log of {}: {kind}", main.display())
             }
         }
     }
@@ -147,6 +158,63 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
 /// `create` and `open` return `Error::Quarantined` when the adapter returns a faulted handle.
 pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
     records.fault().map(Error::Quarantined).map_or(Ok(()), Err)
+}
+
+pub fn main_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut mains = Vec::new();
+    match fs::read_dir(root.join(BLOBS)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        listing => {
+            for entry in listing? {
+                let name = entry?.file_name();
+                if tod_blob_fs::is_compartment_file(&name) {
+                    mains.push(root.join(BLOBS).join(name));
+                }
+            }
+        }
+    }
+    mains.sort();
+    mains.push(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+    Ok(mains)
+}
+
+pub fn drop_logs(
+    mains: &[PathBuf],
+    sole: fn(&Path) -> io::Result<Option<File>>,
+    advise: fn(&File) -> io::Result<bool>,
+    leased: fn(&File) -> io::Result<bool>,
+) -> Result<(), Error> {
+    let mut held = Vec::new();
+    for main in mains {
+        let log = log_of(main);
+        if !fs::symlink_metadata(&log).is_ok_and(|found| found.len() > 0) {
+            continue;
+        }
+        let mut pair = Vec::with_capacity(2);
+        for path in [main, &log] {
+            match sole(path) {
+                Ok(Some(file)) => pair.push(file),
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(Error::Held(main.clone())),
+            }
+        }
+        held.push((main, pair));
+    }
+    for (main, pair) in &held {
+        advise(&pair[1]).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+    }
+    for (main, pair) in &held {
+        if !pair.iter().all(|file| leased(file).unwrap_or(false)) {
+            return Err(Error::Held((*main).clone()));
+        }
+    }
+    Ok(())
+}
+
+fn log_of(main: &Path) -> PathBuf {
+    let mut log = main.as_os_str().to_owned();
+    log.push("-wal");
+    PathBuf::from(log)
 }
 
 fn root_error(error: io::Error) -> Error {

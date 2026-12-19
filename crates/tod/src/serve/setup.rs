@@ -270,6 +270,15 @@ fn open(
     if !compartments(&data.join(BLOBS), uid) {
         return Err(Reason::Stores);
     }
+    let mut mains = stores::main_files(data).map_err(|_| Reason::Stores)?;
+    let spool_main = spool.join(tod_intake_spool::FILE_NAME);
+    mains.push(spool_main.clone());
+    stores::drop_logs(&mains, fns.sole, fns.advise, fns.leased).map_err(|error| match error {
+        stores::Error::Held(main) | stores::Error::Log(main, _) if main == spool_main => {
+            Reason::Spool
+        }
+        _ => Reason::Stores,
+    })?;
     let opened = stores::open_on(data, store_clock.clone()).map_err(|_| Reason::Stores)?;
     if opened.blobs.root_fault().is_some() {
         return Err(Reason::Stores);

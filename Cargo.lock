@@ -654,6 +654,7 @@ dependencies = [
 name = "tod-host-os"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "tod-core",
 ]
 

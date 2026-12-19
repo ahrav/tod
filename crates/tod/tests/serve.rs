@@ -42,6 +42,17 @@ fn child() {
     let clock = StoreClock::at(START);
     let layout = tod::serve::layout::Layout::new(&dir).expect("the case root resolves");
     let mut wait = support::done_at_first_wait();
+    if role == "file" {
+        let main = layout
+            .data()
+            .join("records")
+            .join(tod_store_sqlite::FILE_NAME);
+        let file = std::fs::File::open(main).expect("the record store's file opens");
+        println!("\n@opened");
+        held();
+        drop(file);
+        std::process::exit(0);
+    }
     let (root, stops) = match role.as_str() {
         "panic" => (
             dir.clone(),
@@ -6299,6 +6310,32 @@ mod cq_17_a_root_has_one_owning_process {
         assert!(stopped.signal(SIGCONT), "the signal to go on is sent");
         released(stopped);
         succeeded(&command("status", &data), "behind the holder's end");
+        case.finish();
+    }
+
+    #[test]
+    fn a_word_beside_a_process_that_holds_the_record_stores_file_does_not_open_the_stores() {
+        let case = Case::new("serve-own-file");
+        let data = case.layout().data().to_path_buf();
+        let mut first = holder(&case, "hold");
+        first.line(OUT, "@waiting");
+        let killed = first.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        let log = format!("{}-wal", tod_store_sqlite::FILE_NAME);
+        let log = std::fs::metadata(data.join("records").join(log));
+        let length = log.expect("the record store's log").len();
+        assert!(length > 0, "the killed holder leaves bytes in the log");
+        let mut file = holder(&case, "file");
+        file.line(OUT, "@opened");
+        let beside = command("status", &data);
+        assert_eq!(beside.status.code(), Some(1), "{beside:?}");
+        let err = String::from_utf8_lossy(&beside.stderr);
+        assert_eq!(err, "tod status: the stores did not open\n");
+        let ended = file.kill();
+        assert_eq!(ended.status.signal(), Some(9), "{ended:?}");
+        let behind = command("status", &data);
+        succeeded(&behind, "behind the holder's kill");
+        assert!(behind.stderr.is_empty(), "{behind:?}");
         case.finish();
     }
 
