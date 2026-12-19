@@ -53,6 +53,7 @@ const REOPEN: &str = "TOD_WHOLE_SOAK_REOPEN";
 const GOALS_TO: &str = "TOD_WHOLE_SOAK_GOALS_TO";
 const AGAIN: &str = "soak.again";
 const FEED_STOP: &str = "soak.feed.stop";
+const POST: &str = "TOD_WHOLE_SOAK_POST";
 const DOWN: &str = "soak.down";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
@@ -312,7 +313,12 @@ pub fn serve(root: &Path) -> i32 {
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: crate::support::guarded_read(),
     };
-    let stand_in = crate::support::StandIn::serving(&crate::support::keys());
+    let keys = crate::support::keys();
+    let stand_in = crate::support::StandIn::serving(&keys);
+    if let Some(rate) = number(POST) {
+        let (root, client) = (root.to_path_buf(), crate::support::client(&keys, true));
+        std::thread::spawn(move || post(&root, &client, rate as u128));
+    }
     let references = crate::support::references();
     {
         let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
@@ -345,6 +351,75 @@ fn spool_of(root: &Path, limit: Duration) -> IntakeSpool {
 fn spool_file(root: &Path) -> u64 {
     let path = layout(root).data().join(SPOOL).join(tod_intake_spool::FILE_NAME);
     fs::metadata(path).map_or(0, |found| found.ino())
+}
+
+fn post_goal(
+    at: std::net::SocketAddr,
+    client: &Arc<rustls::ClientConfig>,
+    goal: usize,
+) -> Result<String, String> {
+    let body = format!(r#"{{"v":1,"feed":"mail","port":"p","source":"s","id":"goal-{goal}","at":1,"body":"b"}}"#);
+    let head = "POST /v1/intake HTTP/1.1\r\nHost: localhost\r\nx-tod-principal: case-front-caller\r\n";
+    let request = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+    let name = rustls::pki_types::ServerName::try_from("localhost").map_err(|error| error.to_string())?;
+    let tls = rustls::ClientConnection::new(Arc::clone(client), name).map_err(|error| error.to_string())?;
+    let limit = Duration::from_secs(5);
+    let socket = std::net::TcpStream::connect_timeout(&at, limit)
+        .map_err(|error| format!("connect:{:?}", error.kind()))?;
+    let timed = socket.set_read_timeout(Some(limit)).and_then(|()| socket.set_write_timeout(Some(limit)));
+    timed.map_err(|error| format!("timeout:{:?}", error.kind()))?;
+    let mut stream = rustls::StreamOwned::new(tls, socket);
+    let sent = stream.write_all(request.as_bytes()).and_then(|()| stream.flush());
+    sent.map_err(|error| format!("write:{:?}", error.kind()))?;
+    let mut answer = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut stream, &mut answer);
+    let text = String::from_utf8_lossy(&answer);
+    Ok(text.lines().next().unwrap_or("no-answer").to_owned())
+}
+
+fn post(root: &Path, client: &Arc<rustls::ClientConfig>, rate: u128) {
+    let at = loop {
+        match crate::support::listeners().first() {
+            Some(at) => break std::net::SocketAddr::V4(*at),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let held = spool_file(root);
+    let count = counter(&root.join(APPENDED));
+    let mut lines = append_to(&root.join("soak-appends.log"));
+    let mut line = |text: String| writeln!(lines, "{text}").expect("the appends' log takes a line");
+    let mut appended = count_of(&root.join(APPENDED));
+    let (began, base) = (Instant::now(), appended);
+    line(format!("o t_ms={} ino={held} why=listener", unix_ms()));
+    loop {
+        if let Some((from, _)) = order(root) {
+            line(format!("g t_ms={} again from={from} had={appended} open=false", unix_ms()));
+            appended = from;
+            keep(&count, appended);
+        }
+        let paced = began.elapsed().as_micros() * rate / 1_000_000;
+        let due = base + u64::try_from(paced).unwrap_or(u64::MAX) + 1;
+        if appended >= due || root.join(FEED_STOP).exists() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let goal = usize::try_from(appended + 1).expect("a goal's number");
+        match post_goal(at, client, goal) {
+            Ok(status) if status.contains(" 202 ") => {
+                line(format!("a t_ms={} goal={goal} ok=202 ino={held}", unix_ms()));
+                appended += 1;
+                keep(&count, appended);
+            }
+            Ok(status) => {
+                line(format!("a t_ms={} goal={goal} err={}", unix_ms(), status.replace(' ', "_")));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                line(format!("a t_ms={} goal={goal} err={}", unix_ms(), error.replace(' ', "_")));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn order(root: &Path) -> Option<(u64, bool)> {
