@@ -2495,6 +2495,92 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             ("unhealthy".into(), seen.len().into()),
             "the document of the loop's end"
         );
+        let rows: Vec<(u64, bool)> = seen
+            .iter()
+            .map(|(count, idle)| (count.as_u64().expect("a count"), *idle))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (1, false),
+                (2, false),
+                (3, false),
+                (4, false),
+                (5, true),
+                (6, true),
+                (7, true)
+            ],
+            "the rows of the run with one arrival, whole"
+        );
+        assert_eq!(
+            read(),
+            ("unhealthy".into(), 7.into()),
+            "the end's count as a number"
+        );
+        drop((health, faults, producer, stops, opened, board));
+        case.finish();
+    }
+
+    #[test]
+    fn the_document_of_the_end_of_three_idle_passes_holds_three() {
+        let case = Case::new("serve-end-idle-passes");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            reader: _,
+            listener: _,
+            producer,
+        } = support::wired(&case, &clock);
+        health.write(Status::Healthy).expect("the settled line");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let shown = board.shown.clone();
+        let read = move || {
+            let document: serde_json::Value =
+                serde_json::from_slice(&shown.bytes()).expect("the shown document");
+            (document["status"].clone(), document["passes"].clone())
+        };
+        assert_eq!(read(), ("healthy".into(), 0.into()), "the first document");
+        board.post(&stepper, &health);
+        assert_eq!(
+            read(),
+            ("healthy".into(), 0.into()),
+            "the settled start's document"
+        );
+        let (dying, mut waits) = ((layout.clone(), opened.spool.clone()), 0);
+        let wait = Box::new(move |_| {
+            waits += 1;
+            if waits == 3 {
+                killed(&dying.0, &dying.1);
+            }
+            Woke::Again
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (noted, at_step) = (Arc::clone(&seen), read.clone());
+        let stops = support::stops(move |stop| {
+            if let Stop::Stepped(_) = stop {
+                let mut noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+                noted.push(at_step().1);
+            }
+        });
+        let (wait, stops) = support::guarded(wait, stops);
+        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        assert_eq!(status, 1, "the loop ends on the dead spool");
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, [1, 2, 3], "n behind the nth pass");
+        assert_eq!(
+            read(),
+            ("unhealthy".into(), 3.into()),
+            "the document of the loop's end"
+        );
         drop((health, faults, producer, stops, opened, board));
         case.finish();
     }
