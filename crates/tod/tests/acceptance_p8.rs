@@ -1090,6 +1090,7 @@ mod acceptance {
                 let beside = operator::Beside {
                     host: Some(host),
                     service: None,
+                    spooled: None,
                 };
                 let (mut out, mut err) = (Vec::new(), Vec::new());
                 let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
