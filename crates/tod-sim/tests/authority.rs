@@ -1,5 +1,6 @@
 use tod_sim::engine::witness::{
-    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED, WALK_BIND, WALK_MARK,
+    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, FINISH_REFUSED, MARK_REFUSED, STEP_REFUSED,
+    WALK_BIND, WALK_MARK,
 };
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
 use tod_sim::roles::operator::witness::{HUNG, NARROWED, PAUSED, RESTORED, SPANNED, UNHUNG};
@@ -290,8 +291,10 @@ fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
 }
 
 #[test]
-fn the_first_finish_that_the_store_refuses_on_a_scope_key_passes() {
-    let (seed, report) = first_run_counting_in(I4_ROOM, STEP_REFUSED);
-    let text = report.failure_text().unwrap_or_default();
-    assert_eq!(report.failure, None, "seed {seed}: {text}");
+fn the_first_finish_that_the_store_refuses_on_a_scope_key_and_on_a_result_key_passes() {
+    for (name, witness) in [(I4_ROOM, STEP_REFUSED), (I4_LINKS, FINISH_REFUSED)] {
+        let (seed, report) = first_run_counting_in(name, witness);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
+    }
 }
