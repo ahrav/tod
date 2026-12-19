@@ -113,7 +113,8 @@
 //! underlying `pread` result. `zero` returns 0. `cut` answers as `short`, and the next `pread` through that
 //! descriptor at the offset where that result ended returns 0. `other` requests the byte count at the
 //! offset one count below the call's offset, or one count above it for a call whose offset is smaller than
-//! the count, and returns the underlying read result. `log` in the directory holds one line for
+//! the count, and returns the underlying read result. `flip:K` returns the underlying read result and, where
+//! that result exceeds `K`, inverts bit 1 of byte `K` of the caller's buffer. `log` in the directory holds one line for
 //! each changed call: the process id, the file's name, the offset, the requested count, the call's number
 //! and the answer. A fifth word `trace` in `arm` adds a line for each counted call that passes.
 //! With `SUFFIX` set to `NAME@OFFSET`, the count covers the calls at byte `OFFSET` through descriptors whose
@@ -730,6 +731,7 @@ fn changed_read(
     count: size_t,
     at: off_t,
     read: &dyn Fn(size_t, off_t) -> ssize_t,
+    buffer: *mut c_void,
 ) -> Option<ssize_t> {
     let dir = READS_DIR
         .get_or_init(|| std::env::var_os("SYNCFAULT_READS").map(PathBuf::from))
@@ -737,7 +739,7 @@ fn changed_read(
     if BUSY.try_with(|busy| busy.replace(true)).unwrap_or(true) {
         return None;
     }
-    let answer = selected_read(dir, fd, count, at, read);
+    let answer = selected_read(dir, fd, count, at, read, buffer);
     let _ = BUSY.try_with(|busy| busy.set(false));
     let (done, errno) = answer?;
     if done < 0 {
@@ -752,6 +754,7 @@ fn selected_read(
     count: size_t,
     at: off_t,
     read: &dyn Fn(size_t, off_t) -> ssize_t,
+    buffer: *mut c_void,
 ) -> Option<(ssize_t, c_int)> {
     let mut state = READS.lock().unwrap_or_else(PoisonError::into_inner);
     let own = std::process::id();
@@ -832,6 +835,17 @@ fn selected_read(
             note(number, &format!("other {got}"));
             Some((got, errno))
         }
+        flip if flip.starts_with("flip:") => {
+            let index: usize = flip.strip_prefix("flip:")?.parse().ok()?;
+            let got = read(count, at);
+            let errno = unsafe { *libc::__errno_location() };
+            if usize::try_from(got).is_ok_and(|got| index < got) {
+                // SAFETY: The read above wrote `got` bytes into the caller's buffer, and `index` is below `got`.
+                unsafe { *buffer.cast::<u8>().add(index) ^= 2 };
+            }
+            note(number, &format!("flip {got}"));
+            Some((got, errno))
+        }
         other => {
             let errno = other.strip_prefix("errno:")?.parse().ok()?;
             failed(errno)
@@ -872,7 +886,7 @@ pub unsafe extern "C" fn pread(
     let call = real!("pread", ReadAt);
     // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
     let part = |part: size_t, from: off_t| unsafe { call(fd, buffer, part, from) };
-    if let Some(done) = changed_read(fd, count, at, &part) {
+    if let Some(done) = changed_read(fd, count, at, &part, buffer) {
         return done;
     }
     if let Some(done) = direct_read(fd, buffer, count, at) {
@@ -895,7 +909,7 @@ pub unsafe extern "C" fn pread64(
     let call = real!("pread64", ReadAt);
     // SAFETY: The caller supplies `buffer` as writable storage for `count` bytes.
     let part = |part: size_t, from: off_t| unsafe { call(fd, buffer, part, from) };
-    if let Some(done) = changed_read(fd, count, at, &part) {
+    if let Some(done) = changed_read(fd, count, at, &part, buffer) {
         return done;
     }
     if let Some(done) = direct_read(fd, buffer, count, at) {
@@ -927,7 +941,7 @@ pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: size_t) -> 
             got
         };
         if at >= 0
-            && let Some(done) = changed_read(fd, count, at, &part)
+            && let Some(done) = changed_read(fd, count, at, &part, buffer)
         {
             return done;
         }

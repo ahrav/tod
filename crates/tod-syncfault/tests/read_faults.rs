@@ -821,7 +821,7 @@ fn rows_named_by_the_environment() {
         }
         let blob = root.file("blobs");
         let blob = blob.file_name().expect("a file's name").to_string_lossy();
-        let arm = arm.replace("BLOBS", &blob);
+        let arm = arm_at_a_cell(&root, &arm.replace("BLOBS", &blob));
         let spec = format!("{}\n{arm}\n{}", parts[0], parts.get(2).unwrap_or(&""));
         println!("ROW {row}");
         for line in child(&root.dir, &spec) {
@@ -1173,6 +1173,127 @@ fn the_loop_ends_with_stores_where_a_read_of_the_spools_log_fails_once() {
     assert!(row.said("document\t").contains("\"state\":\"unreadable\""));
     let judged = row.judged();
     assert!(judged.whole(ALL), "{}", judged.line());
+}
+
+const STANDING: usize = 3;
+const LONG: usize = 16_000;
+
+fn arm_at_a_cell(root: &Root, arm: &str) -> String {
+    let Some((head, rest)) = arm.split_once("@CELL:") else {
+        return arm.to_owned();
+    };
+    let (cell, tail) = rest.split_once(' ').expect("an answer behind the cell");
+    let (which, key) = cell.split_once(':').expect("a cell and a key");
+    let bytes = fs::read(root.file("spool")).expect("read the spool's file");
+    let find = |from: usize, needle: &str| {
+        let found = bytes[from..]
+            .windows(needle.len())
+            .position(|window| window == needle.as_bytes());
+        from + found.unwrap_or_else(|| panic!("{needle} in the spool's file"))
+    };
+    let row = find(0, &format!("{key}feed.mail"));
+    let at = match which {
+        "key" => row + key.len() - 1,
+        "kind" => row + key.len() + 1,
+        _ => find(row, &format!("{key}:")) + 8,
+    };
+    let tail = tail.replacen("flip", &format!("flip:{}", at % 4096), 1);
+    format!("{head}@{} {tail}", at / 4096 * 4096)
+}
+
+impl Row {
+    fn standing(name: &str, arm: &str) -> Self {
+        let root = Root::made(name);
+        assert_eq!(root.fill("f", FILLED, SIZE, 0).status, 0);
+        let opened = root.open(0);
+        for at in 0..STANDING {
+            let appended = opened
+                .spool
+                .append(&source(), &arrival(&format!("p{at}"), LONG));
+            appended.expect("the spool takes the delivery");
+        }
+        drop(opened);
+        let arm = arm_at_a_cell(&root, arm);
+        let lines = child(&root.dir, &format!("loop\n{arm}\n0 0 2"));
+        let log = fault_log(&root.dir);
+        Self { root, lines, log }
+    }
+
+    fn judged_standing(&self) -> Judged {
+        let mut keys: Vec<(String, usize)> =
+            (0..FILLED).map(|at| (format!("f{at}"), SIZE)).collect();
+        keys.extend((0..STANDING).map(|at| (format!("p{at}"), LONG)));
+        judged(&self.root, &keys)
+    }
+}
+
+const PAYLOAD_PAGE: &str = "spool.db@45056";
+
+#[test]
+fn the_loop_stores_an_event_of_other_bytes_where_a_read_of_the_spools_file_answers_another_pages_bytes()
+ {
+    let row = Row::standing(
+        "read-faults-spool-other",
+        &format!("{PAYLOAD_PAGE} other 1 once"),
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    assert!(row.stayed_healthy(), "{:?}", row.lines);
+    let judged = row.judged_standing();
+    assert_eq!(judged.other, 1, "{}", judged.line());
+    assert_eq!(judged.events, FILLED + STANDING, "{}", judged.line());
+    assert!(judged.integrity.iter().all(|answer| answer == "ok"));
+}
+
+#[test]
+#[ignore = "fails on main at 97f853ec: a whole read of the spool's file that returns another page's bytes inside a standing delivery's payload becomes an event whose bytes no producer appended, and the loop stays healthy"]
+fn a_read_of_the_spools_file_that_answers_another_pages_bytes_inside_a_payload_stores_no_event_of_other_bytes()
+ {
+    let row = Row::standing(
+        "read-faults-spool-other-red",
+        &format!("{PAYLOAD_PAGE} other 1 once"),
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let judged = row.judged_standing();
+    assert!(
+        judged.whole(FILLED + STANDING),
+        "{:?} {}",
+        row.lines,
+        judged.line()
+    );
+}
+
+#[test]
+fn the_loop_takes_a_delivery_in_under_another_key_where_a_read_of_the_spools_file_changes_a_byte_of_its_key()
+ {
+    let row = Row::standing("read-faults-spool-key", "spool.db@CELL:key:p1 flip 1 once");
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    assert!(row.stayed_healthy(), "{:?}", row.lines);
+    let judged = row.judged_standing();
+    assert_eq!(judged.other, 0, "{}", judged.line());
+    assert_eq!(
+        judged.repeated,
+        (FILLED + STANDING + 1).to_string(),
+        "{}",
+        judged.line()
+    );
+}
+
+#[test]
+#[ignore = "fails on main at 97f853ec: a read of the spool's file that changes one byte of a standing delivery's key is taken in under that other key, and the delivery's own key is stored a second time when it arrives again"]
+fn a_read_of_the_spools_file_that_changes_a_byte_of_a_standing_deliverys_key_leaves_the_root_whole()
+{
+    let row = Row::standing(
+        "read-faults-spool-key-red",
+        "spool.db@CELL:key:p1 flip 1 once",
+    );
+    assert_eq!(row.log.len(), 1, "{:?}", row.log);
+    let judged = row.judged_standing();
+    assert!(
+        judged.whole(FILLED + STANDING),
+        "{:?} {}",
+        row.lines,
+        judged.line()
+    );
 }
 
 impl Row {
