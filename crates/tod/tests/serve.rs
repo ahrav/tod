@@ -42,6 +42,7 @@ fn child() {
     let clock = StoreClock::at(START);
     let layout = tod::serve::layout::Layout::new(&dir).expect("the case root resolves");
     let mut wait = support::done_at_first_wait();
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut store_clock: Option<tod_store_sqlite::HostClock> = None;
     let (root, stops) = match role.as_str() {
         "panic" => (
@@ -187,17 +188,24 @@ fn child() {
             });
             (dir.clone(), stops)
         }
+        #[cfg(target_os = "linux")]
         "full at bind" => {
             let full_table = Arc::new(Mutex::new(None));
             let freed = Arc::clone(&full_table);
             let read = clock.host();
             let stops = support::stops(move |stop| {
                 let mut held = freed.lock().unwrap_or_else(PoisonError::into_inner);
+                let filled = held.as_ref().map(Vec::is_empty);
                 match stop {
-                    Stop::Cleared if held.is_some() => println!("\n@cleared full={}", full()),
+                    Stop::Cleared if filled == Some(false) => {
+                        println!("\n@cleared full={}", full())
+                    }
                     Stop::Written(Status::Healthy) => {
-                        let count = held.take().map_or(0, |held: Vec<_>| held.len());
+                        let count = held.as_mut().map_or(0, |held| std::mem::take(held).len());
                         println!("\n@freed {count}");
+                    }
+                    Stop::Stepped(_) if filled == Some(true) => {
+                        println!("\n@stepped full={}", full())
                     }
                     _ => {}
                 }
@@ -353,6 +361,7 @@ fn full() -> bool {
 }
 
 /// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
+#[cfg(target_os = "linux")]
 fn capped(command: &std::process::Command) -> std::process::Command {
     let mut limited = std::process::Command::new("sh");
     limited
@@ -2678,14 +2687,10 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let output = support::ran(capped(&command), "fault full");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
         let out = String::from_utf8_lossy(&output.stdout);
-        let marks: Vec<&str> = out
-            .lines()
-            .filter(|line| line.starts_with("@cleared"))
-            .collect();
         assert_eq!(
-            marks,
-            ["@cleared full=true"],
-            "the table stands full ahead of the create"
+            marks(&out),
+            ["cleared full=true"],
+            "the table stands full ahead of the create: {out}"
         );
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
@@ -2974,22 +2979,23 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         let output = support::ran(capped(&command), "full at bind");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8_lossy(&output.stdout);
-        let marks: Vec<&str> = out
-            .lines()
-            .filter(|line| line.starts_with("@cleared"))
-            .collect();
+        let marks = marks(&out);
+        let (cleared, rest) = marks.split_first().expect("a mark at the clear");
         assert_eq!(
-            marks,
-            ["@cleared full=true"],
-            "the table stands full ahead of the create"
+            cleared, "cleared full=true",
+            "the table stands full ahead of the create: {out}"
         );
-        let freed = out
-            .lines()
-            .find_map(|line| Some(line.split_once("@freed ")?.1));
-        let freed: usize = freed.expect("the fill is freed").parse().expect("a count");
+        let (freed, stepped) = rest.split_first().expect("a mark at the free");
+        let freed = freed.strip_prefix("freed ").expect("the free's mark");
+        let freed: usize = freed.parse().expect("a count");
         assert!(
             freed > 0,
             "the table stood full at the settled write: {out}"
+        );
+        assert!(!stepped.is_empty(), "a step behind the free: {out}");
+        assert!(
+            stepped.iter().all(|mark| mark == "stepped full=false"),
+            "the table stays free behind the free: {out}"
         );
         assert_eq!(support::status(&case.layout()), support::healthy());
         case.finish();
@@ -6459,6 +6465,20 @@ mod cq_17_a_root_has_one_owning_process {
             .map(|value| Some((*value).to_owned()))
             .collect();
         assert_eq!(read, held, "{service}");
+        let mut relative = Command::new(env!("CARGO_BIN_EXE_tod"));
+        let tod = data.parent().expect("var/tod");
+        relative
+            .args(["status", "data"])
+            .current_dir(tod)
+            .stdin(Stdio::null());
+        let again = support::ran(relative, "status");
+        succeeded(&again, "a root named from var/tod");
+        let again = String::from_utf8_lossy(&again.stdout);
+        let again = again.lines().find(|line| line.starts_with("service "));
+        let again = again.expect("a service line for a root named from var/tod");
+        let fields =
+            |line: &str| ["status", "reason", "pid", "process"].map(|name| field(line, name));
+        assert_eq!(fields(again), fields(service), "{again}");
         let age = field(service, "at_age_ms").expect("an age");
         assert!(age.parse::<u64>().is_ok(), "{service}");
         let host = field(lines[0], "host_ms").expect("the header's host_ms");

@@ -2767,7 +2767,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
     #[test]
     fn the_document_holds_the_hosts_clock_and_the_span_of_a_store_ahead() {
         let case = Case::new("health-host");
-        let (file, _) = health(&case, no_stops());
+        let (file, clock) = health(&case, no_stops());
         let figures = |at_ms| tod::serve::health::Figures {
             at_ms,
             paused: Some(false),
@@ -2796,9 +2796,59 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             "a store behind the host"
         );
         assert_eq!(read(None), ((START + 7).into(), serde_json::Value::Null));
+        clock.advance(1_000);
+        assert_eq!(
+            read(Some(START + 60_007)),
+            ((START + 1_007).into(), 59_000.into()),
+            "the host's clock read at the document"
+        );
         case.finish(&[], &[]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_create_that_fails_takes_the_kept_descriptor_again() {
+        let case = Case::new("health-kept");
+        let armed = Arc::new(Mutex::new(false));
+        let (planted, arm) = (temporary(&case), Arc::clone(&armed));
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Cleared = stop
+                && std::mem::take(&mut *locked(&arm))
+            {
+                fs::write(&planted, "planted\n").expect("an entry at the temporary name");
+            }
+        });
+        let (mut file, _) = health(&case, stops);
+        let tod = fs::canonicalize(case.tod()).expect("var/tod resolves");
+        let kept = || {
+            let held = fs::read_dir("/proc/self/fd").expect("the process's descriptors");
+            let held = held.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+            held.filter(|target| *target == tod).count()
+        };
+        file.write(Status::Starting).expect("a first write");
+        assert_eq!(kept(), 1, "the kept descriptor behind a write");
+        *locked(&armed) = true;
+        let refused = file.write(Status::Healthy).expect_err("the create fails");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(kept(), 1, "the kept descriptor behind a failed create");
+        assert_eq!(read(&case)["status"], "starting");
+        fs::remove_file(temporary(&case)).expect("the planted entry is removed");
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        assert_eq!(kept(), 1, "the kept descriptor behind the second write");
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        )
+    ))]
     #[test]
     fn the_status_reads_the_health_file_beside_its_data_directory() {
         use tod::operator::{LastWord, Process};
@@ -2828,6 +2878,17 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         );
         assert_eq!(beside(case.dir()), None, "a root that is no data directory");
         assert_eq!(beside(&case.tod()), None, "var/tod itself");
+        let client = case.tod().join("client");
+        fs::create_dir(&client).expect("a directory beside data");
+        assert_eq!(beside(&client), None, "a directory beside data");
+        let other = case.dir().join("other");
+        fs::create_dir_all(other.join("data")).expect("a directory data outside var/tod");
+        fs::copy(path(&case), other.join("health.json")).expect("a health file beside it");
+        assert_eq!(
+            beside(&other.join("data")),
+            None,
+            "a directory data outside var/tod"
+        );
         let mut reaped = std::process::Command::new("true").spawn().expect("a child");
         let gone = reaped.id();
         assert!(reaped.wait().expect("the child is reaped").success());
@@ -2860,13 +2921,46 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         fs::create_dir(path(&case)).expect("a directory at the file's name");
         assert_eq!(beside(&data), dashes, "a directory at the file's name");
         fs::remove_dir(path(&case)).expect("the directory is removed");
+        super::sv_05_setup_acts_by_what_it_finds::make_pipe(&path(&case));
+        assert_eq!(beside(&data), dashes, "a named pipe with no writer");
+        fs::remove_file(path(&case)).expect("the pipe is removed");
+        let padded = |size: usize| {
+            let line = line(own);
+            format!("{}{line}", " ".repeat(size - line.len()))
+        };
+        fs::write(path(&case), padded(4_096)).expect("a file of 4,096 bytes");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, own, Process::Live)),
+            "a file of 4,096 bytes"
+        );
+        fs::write(path(&case), padded(4_096) + " ").expect("a file of 4,097 bytes");
+        assert_eq!(beside(&data), dashes, "a file of 4,097 bytes");
+        let refused = [
+            (
+                "no pid",
+                line(own).replacen(&format!(",\"pid\":{own}"), "", 1),
+            ),
+            ("no reason", line(own).replacen("\"reason\":null,", "", 1)),
+            ("no v", line(own).replacen("\"v\":1,", "", 1)),
+            ("v 2", line(own).replacen("\"v\":1,", "\"v\":2,", 1)),
+            (
+                "an array",
+                format!("[1,\"healthy\",null,{},{own}]\n", START + 7),
+            ),
+        ];
+        for (name, text) in refused {
+            fs::write(path(&case), text).expect("a line by hand");
+            assert_eq!(beside(&data), dashes, "{name}");
+        }
         fs::write(path(&case), line(own)).expect("a control line");
         assert_eq!(
             beside(&data),
             Some(word("healthy", None, own, Process::Live)),
             "the control"
         );
-        case.finish(&[target], &[data]);
+        let health = other.join("health.json");
+        case.finish(&[target, health], &[data, other.join("data"), other]);
     }
 }
 

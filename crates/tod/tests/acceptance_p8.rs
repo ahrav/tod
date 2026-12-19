@@ -1117,6 +1117,36 @@ mod acceptance {
                 ),
                 "a host 5 ms above the store"
             );
+            let ports = memory.ports(memory.records.worker());
+            let word = operator::LastWord {
+                status: Some("healthy".to_owned()),
+                reason: None,
+                pid: Some(4242),
+                process: operator::Process::Gone,
+                at_ms: Some(behind - 1_000),
+            };
+            let beside = operator::Beside {
+                host: Some(Box::new(move || Timestamp::from_millis(behind))),
+                service: Some(word),
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!((exit, err.len()), (Exit::Ran, 0), "{out}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                lines.len(),
+                3,
+                "the header, one source and the service: {out}"
+            );
+            assert_eq!(
+                lines[0],
+                format!("{} host_ms={behind} store_ahead_ms=60000", header(at))
+            );
+            assert_eq!(
+                lines[2], "service status=healthy reason=- pid=4242 process=gone at_age_ms=1000",
+                "the last line, its age counted from the host's reading"
+            );
             let store = memory.records.worker();
             let moving = Box::new(move || {
                 let read = store.now().unwrap();

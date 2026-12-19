@@ -2482,6 +2482,29 @@ mod figures_of_a_pass {
     }
 
     #[test]
+    fn the_count_of_passes_rises_at_a_paused_step_and_at_an_unread_step() {
+        let case = Case::new("figures-passes");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        let passes = |stepper: &Stepper| {
+            let counts = tod::serve::run::GateCounts::default();
+            stepper.figures(&wired.opened.spool, counts).passes
+        };
+        assert_eq!(passes(&stepper), 0, "a new stepper");
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(_)));
+        assert_eq!(passes(&stepper), 1, "behind a paused step");
+        calls.fail_get(Key::Scope(ScopeId::STORE));
+        assert!(matches!(stepper.step(), Stepped::Unread));
+        assert_eq!(passes(&stepper), 2, "behind an unread step");
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
     fn a_failed_read_of_the_stores_pause_reads_null_paused_and_an_unreadable_state() {
         let case = Case::new("figures-pause");
         let clock = StoreClock::at(START);

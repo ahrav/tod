@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::stores;
 
 pub const HEALTH: &str = "health.json";
+pub const TOD: &str = "var/tod";
 pub const HEALTH_NEW: &str = "health.json.new";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
@@ -25,7 +26,7 @@ pub struct Layout {
 impl Layout {
     /// `make` and `make_client` use the UID that `new` obtains from `stores::run_user`.
     pub fn new(root: &Path) -> io::Result<Self> {
-        let tod = stores::resolve(&root.join("var/tod"))?;
+        let tod = stores::resolve(&root.join(TOD))?;
         Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
