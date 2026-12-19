@@ -6934,6 +6934,16 @@ fn a_refused_request_checks_its_lease_again_after_a_peer_claims_the_task() {
         "two lease reads and a check"
     );
     assert_eq!(
+        store.gets(),
+        vec![
+            Key::Task(task),
+            Key::Operation(id),
+            Key::Task(task),
+            Key::Task(task)
+        ],
+        "the second plan ends at its lease read"
+    );
+    assert_eq!(
         store.commit_attempts(),
         vec![Err(CommitError::Fenced(task))]
     );
