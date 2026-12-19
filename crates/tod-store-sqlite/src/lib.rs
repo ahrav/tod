@@ -121,9 +121,12 @@ struct Inner {
     threshold: i64,
     bound: u64,
     main: Option<PathBuf>,
+    /// Rust drops a struct's fields in order of declaration, so `connection` closes ahead of this share's drop.
     _share: Option<Share>,
 }
 
+/// `SHARES` holds one entry per `(device, inode)` pair with a live `Share` in the process. `Share::drop` closes
+/// the entry's index descriptor, if present, under the `SHARES` lock when `count` reaches 0.
 static SHARES: Mutex<Vec<Shared>> = Mutex::new(Vec::new());
 
 struct Shared {
@@ -357,7 +360,7 @@ impl SqliteStore {
     /// In SQLite 3.54.1 a `Pass::Held` checkpoint beside a reader at the log's end has copied every frame and synced `store.db`, and the log keeps its bytes.
     /// Beside a writer or a reader behind the log's end a `Pass::Held` checkpoint has copied zero frames.
     /// Before the checkpoint, `rewrite` marks log pages dirty so `sync` retries writeback even for pages an earlier failed sync left clean.
-    /// If the kernel drops failed pages before `rewrite` reads them, `rewrite` syncs the device contents and the checkpoint copies those contents unchecked. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
+    /// If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. On a default ext4 mount, affected blocks can remain unwritten even when the retry sync succeeds. Power loss can interrupt the checkpoint after truncation and before `sync` makes the emptied log durable.
     /// If power loss can damage neighbouring bytes in a sector, `rewrite` puts committed frame data at risk wherever it shares a sector with the rewritten log prefix.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process.
     ///
@@ -569,11 +572,12 @@ impl SqliteStore {
     /// first read, and "check that the store file stands at its name" where the connection's file no longer
     /// stands at its name.
     /// When `store::checkpoint` returns `Pass::Held` and the WAL sync succeeds, `from_connection` returns `OpenError::Failed` with step `EMPTY_LOG` ("empty the store's log"), class `ErrorClass::Busy`, and code `SQLITE_BUSY`.
-    /// When `store::NOOP` answers a first column other than 0, or `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
+    /// When `BEGIN IMMEDIATE` returns `ErrorCode::DatabaseBusy`, `from_connection` returns the `EMPTY_LOG` busy error before writing to the log.
     /// After `BEGIN IMMEDIATE` succeeds, `rewrite` returns `OpenError::Failed { step: EMPTY_LOG, class: ErrorClass::Other, code: 0 }` if the state check for `main` yields anything other than `Ok(TransactionState::Write)`. After the write and rollback both succeed, `rewrite` returns the same error if autocommit is off.
+    /// `compare` returns `REFUSED`, `OpenError::setting(COMPARE)`, where `index_header` fails or the index header's two copies differ, and at a frame count above 0 where `copied > frames || length < end`.
     /// When `first_byte` or the WAL sync fails in `gate` or `empty_log`, or the log's read, write or sync fails in `rewrite`, `from_connection` returns `OpenError::Failed` with step `SYNC_LOG` ("sync the store's log") and the class and code of the I/O error.
     /// On Linux, if `rewrite` attempts to write a byte at an offset greater than or equal to the process's soft file-size limit, the kernel sends `SIGXFSZ`, whose default action terminates the process before `from_connection` returns.
-    /// During `from_connection`, `rewrite` marks log pages dirty so `sync` retries writeback. If the kernel drops failed pages before `rewrite` reads them, the checkpoint copies device contents unchecked. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
+    /// During `from_connection`, `rewrite` marks log pages dirty so `sync` retries writeback. If `rewrite_prefix` returns a checksum that differs from the index header words at bytes 24 to 31, `empty_log` returns `REFUSED` before `truncate`. If power loss can damage neighbouring bytes in a sector, committed frame data is at risk wherever it shares a sector with the rewritten log prefix.
     /// When the WAL sync in `empty_log` fails, `from_connection` returns the `SYNC_LOG` error in place of the result of `truncate`, including `Damaged` and the `ErrorClass::Busy` error.
     /// `empty_log` returns immediately if `rewrite` fails. For an empty WAL, `empty_log` proceeds directly to the WAL sync.
     pub fn from_connection(connection: Connection, clock: HostClock) -> Result<Self, OpenError> {
@@ -605,6 +609,7 @@ impl SqliteStore {
     ) -> Result<Self, OpenError> {
         let named = connection.path().map(fs::symlink_metadata);
         let share = named.and_then(Result::ok).map(|found| Share::take(&found));
+        // Locals drop in reverse order of declaration, so this `connection` closes ahead of `share`'s drop.
         let mut connection = connection;
         let keep = hold(&connection)?;
         let named = connection.path().map(Path::new);
@@ -626,6 +631,8 @@ impl SqliteStore {
             .map(|store| store.synced(held, sync))
     }
 
+    /// Rust drops parameters in reverse order of declaration, so on a refusal `connection` closes ahead of the
+    /// drop of `share`.
     #[allow(clippy::too_many_arguments)]
     fn settle(
         share: Option<Share>,
@@ -1105,6 +1112,8 @@ fn rewrite(
     written.and(rolled.map_err(engine)).and(idle)
 }
 
+/// `compare` bounds the rewrite by the admitted frame count at byte 16 of the engine's index header, and syncs
+/// the log only when `rewrite_prefix` returns the two checksum words stored at bytes 24 to 31.
 fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(), OpenError> {
     const REFUSED: OpenError = OpenError::setting(COMPARE);
     let header = index_header(main).map_err(|_| REFUSED)?;
@@ -1130,6 +1139,7 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     sync(log).map_err(OpenError::io(SYNC_LOG))
 }
 
+/// `index_header` reads the header through the index descriptor held by the store file's `SHARES` entry.
 fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     let found = fs::symlink_metadata(main)?;
     let index = sidecar(main, "-shm");
@@ -1152,6 +1162,8 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     Ok(header)
 }
 
+/// `rewrite_prefix` checksums complete frames in each buffer, then writes the entire buffer back at its original
+/// offset. If `header[16..24]` differs from `*salts`, `rewrite_prefix` returns `Ok(None)` before writing.
 fn rewrite_prefix(
     log: &impl FileExt,
     end: u64,
