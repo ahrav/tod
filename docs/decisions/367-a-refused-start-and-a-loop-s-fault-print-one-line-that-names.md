@@ -25,14 +25,16 @@ The cause travels as a value, `health::Refusal`, which holds the reason and the 
 through `setup::set_up_named`; `setup::set_up` keeps its signature and answers the refusal's reason, so
 `tod load concurrent` and the drills, which run the set-up too, print nothing of it. Two functions print: the
 arm of `wire::wire` that writes `unhealthy` prints the refusal's line behind that write, whatever the write
-answered, and the entry prints the line of each of its own ends. Each line goes to standard error in one
-`write_all`. Each line but two is written by a thread of its own that the caller waits on for `run::IDLE`
-(`serve::said`), so a standard error that blocks holds a refused start, or the exit behind the loop, for that
-bound alone, with its lock and its lease. That thread writes through a duplicate of descriptor 2, or through
-`std::io::stderr()` where `try_clone_to_owned` fails, so a caller that holds standard error's lock across the
-entry still receives the line. Where `said` cannot spawn the thread, the end writes no line and returns its
-status at once. The two lines of `listener_down`, whose ends follow a failed spawn of a listener's worker or of
-the start line's thread, are written on the calling thread, as is the base's usage line.
+answered, and the entry prints the line of each of its own ends. All status-1 diagnostics use `serve::said`.
+On Linux, when stderr is a writable pipe that the process can reopen through `/proc/self/fd`, the caller
+writes through a separate nonblocking handle. A full pipe can drain for up to `run::IDLE`. On return the
+handle is closed, even if the pipe is still full. The caller leaves the original descriptor's flags alone.
+Other destinations share one fallback writer slot per process. Waiting for the slot and for the write to
+finish shares the same deadline. A blocked writer can retain the slot after the deadline. The writer uses
+a duplicate of descriptor 2 if available; otherwise it uses the standard library's stderr lock, which may
+itself block. If the slot, the writer thread, or the output is unavailable, delivery is not guaranteed.
+These limits also apply when a listener worker or the start line's thread could not start. The usage line
+for invalid arguments remains a synchronous write on the calling thread.
 `wire::registered` keeps its signature and answers the refusal's reason for the
 drills, as `setup::set_up` does; the wiring reads `registered_in`, which takes the data directory's path for
 its lines. A start that is admitted and a pass of the loop run the same calls as before; each text is built on
@@ -44,7 +46,7 @@ The lines, with the root `/r`, behind `tod serve: `:
 |---|---|
 | the root does not resolve | `root: /r: <the error>` |
 | `var` or `var/tod` cannot be made or is refused (in the wiring, and again in the set-up with the word `stores`) | `root: /r/var: a directory, mode 0750, user 1000: permission denied` |
-| the read of the run's user (in the wiring, and in the set-up with the word `stores`) | `root: the run's user: <the error>` |
+| the read of the run's user (once, as the layout is built; the wiring prints it) | `root: the run's user: <the error>` |
 | the service's lock's call failed | `root: /r/var/tod: <the kind>` |
 | the write of `starting`, or the settled write | `root: /r/var/tod/health.json: <the error>` |
 | `var/tod/client` cannot be made | `listener: /r/var/tod/client: <the error>` |
@@ -87,9 +89,11 @@ Under a limit of 8 to 28 open files a start meets "too many open files" (error 2
 needs a descriptor it cannot get. Each such end is one of the refusals above and prints its line: the system's
 error where the call hands one on, and the fixed text where the call hands on a category alone (`unreadable`
 for the host's reads of the mask and of the file system, the reader's fault word for a reference, the kind for
-the bind, the fixed text for the registration's first three reads). With `stores`: the random device, the
-host's reads of the mask and of the file system, the sync and the listing of `var/tod`, the read of the run's
-user, the stores' open, the blob root's handle and the registration's reads. With `spool`: the spool's open in
+the bind, the fixed text for the registration's first three reads). With `root`, at status 1 ahead of the first
+health file: the read of the run's user (once, as the layout is built; the wiring prints it), where the start
+cannot get the two descriptors of the pipe that the read makes. With `stores`: the random device, the
+host's reads of the mask and of the file system, the sync and the listing of `var/tod`, the stores' open, the
+blob root's handle and the registration's reads. With `spool`: the spool's open in
 the set-up, and the open and the shared lock of the spool's directory and the producer's handle. With
 `listener`: the making of `var/tod/client`, the reads of the key and of the chain reference, and the bind. With
 `sink` or `gate`: the sink's pin and its open, and the read of the anchor reference. At status 1 behind

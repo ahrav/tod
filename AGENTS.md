@@ -19,6 +19,11 @@ A change passes the workspace's checks before its pull request leaves draft. Run
   stands on another file system, the process's mask holds no bit of 0700 and the process holds no file size limit:
   the cases of `tod load concurrent` run the service's set-up on the host's own reads, under `CARGO_TARGET_TMPDIR`
   and the test binary's directory, and one case runs it under `/dev/shm` to read the refusal of a directory off XFS
+
+  The cases of the package `tod` are judged under nextest, which gives each case a process of its own: under plain
+  `cargo test` the cases of one test binary run as threads of one process, where a case that watches a directory or
+  walks the process's descriptors also counts what a sibling case opens or what a sibling's child inherits, so a
+  run of that form is no verdict on such a case.
 - `cargo nextest run -p tod --features runner-child --test start`, the case of the child-process runner's
   descriptor check, whose feature no default build of `tod` holds
 - `cargo test --doc --workspace`

@@ -55,6 +55,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     seeking: bool,
+    passes: u64,
 }
 
 impl Stepper {
@@ -70,10 +71,12 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             seeking: true,
+            passes: 0,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
+        self.passes = self.passes.saturating_add(1);
         if self.seeking {
             match self.reader.store_scope_row() {
                 Err(_) => return Stepped::Unread,
@@ -131,6 +134,7 @@ impl Stepper {
             oldest_pending_age_ms: age,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
+            passes: self.passes,
         }
     }
 

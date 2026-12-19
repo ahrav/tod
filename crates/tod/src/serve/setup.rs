@@ -155,10 +155,7 @@ fn state(found: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn unmade(dir: Option<&Path>, error: &io::Error) -> (String, String) {
-    let Some(dir) = dir else {
-        return ("the run's user".to_owned(), error.to_string());
-    };
+pub(super) fn unmade(dir: &Path, error: &io::Error) -> (String, String) {
     let found = fs::symlink_metadata(dir);
     let text = error.to_string();
     let found = if found.as_ref().is_err_and(|read| read.to_string() == text) {
@@ -178,7 +175,12 @@ fn locked(unlocked: Unlocked, dir: &Path, held: &str) -> Refusal {
 
 fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Refusal> {
     let kind = (fns.file_system)(dir);
-    let found = || format!("file system {}", kind.as_deref().unwrap_or("unreadable"));
+    let found = || {
+        if kind.is_none() && fs::symlink_metadata(dir).is_ok_and(|entry| entry.is_symlink()) {
+            return "a link".to_owned();
+        }
+        format!("file system {}", kind.as_deref().unwrap_or("unreadable"))
+    };
     let refusal = || Refusal::new(reason, dir.display(), found());
     (kind.as_deref() == Some(XFS))
         .then_some(())
@@ -357,7 +359,7 @@ fn open(
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = stores::run_user().map_err(refused(Reason::Stores, "the run's user"))?;
+    let uid = layout.user();
     for (path, dir, reason) in &parts {
         let found = fs::symlink_metadata(path);
         if !found.as_ref().is_ok_and(|found| kept(found, *dir, uid)) {
@@ -419,7 +421,7 @@ fn open(
 #[cfg(test)]
 mod tests {
     use std::fs::{self, DirBuilder, Permissions};
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
     use super::{compartments, private, stated, unmade};
     use crate::stores::{self, Scratch};
@@ -434,24 +436,16 @@ mod tests {
         let making = fs::create_dir(&var).expect_err("no parent of var");
         assert_eq!(read.to_string(), making.to_string());
         let named = var.display().to_string();
-        assert_eq!(
-            unmade(Some(&var), &making),
-            (named.clone(), read.to_string())
-        );
+        assert_eq!(unmade(&var, &making), (named.clone(), read.to_string()));
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            unmade(Some(&var), &denied),
-            (named, format!("{read}: {denied}"))
-        );
+        assert_eq!(unmade(&var, &denied), (named, format!("{read}: {denied}")));
         let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(absent.kind(), read.kind());
         assert_ne!(absent.to_string(), read.to_string());
         assert_eq!(
-            unmade(Some(&var), &absent),
+            unmade(&var, &absent),
             (var.display().to_string(), format!("{read}: {absent}"))
         );
-        let user = ("the run's user".to_owned(), denied.to_string());
-        assert_eq!(unmade(None, &denied), user);
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
@@ -475,13 +469,27 @@ mod tests {
             .expect("a directory");
         fs::set_permissions(&dir, Permissions::from_mode(0o750)).expect("a mode");
         fs::write(&file, "x").expect("a file");
+        let uid = stores::run_user().expect("the run's user");
+        let held = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let held = held.lines().find_map(|line| line.strip_prefix("Groups:"));
+        let mut held = held.unwrap_or_default().split_whitespace();
+        if let Some(group) = held.find_map(|id| id.parse().ok().filter(|id| *id != uid)) {
+            std::os::unix::fs::chown(&file, None, Some(group)).expect("a group of the process");
+            let found = fs::symlink_metadata(&file).expect("the file");
+            assert_ne!(found.gid(), found.uid(), "the file's group is not its user");
+        }
         fs::set_permissions(&file, Permissions::from_mode(0o640)).expect("a mode");
         fs::hard_link(&file, &second).expect("a second name");
         symlink(&file, &link).expect("a link");
-        let uid = stores::run_user().expect("the run's user");
         assert_eq!(
             described(&dir),
             format!("a directory, mode 0750, user {uid}")
+        );
+        fs::set_permissions(&dir, Permissions::from_mode(0o1750)).expect("a mode");
+        assert_eq!(
+            described(&dir),
+            format!("a directory, mode 1750, user {uid}"),
+            "the bits above the nine of the three classes"
         );
         assert_eq!(
             described(&file),
