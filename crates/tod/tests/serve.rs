@@ -6066,6 +6066,31 @@ mod cq_17_a_root_has_one_owning_process {
         (run(), queue.drain())
     }
 
+    fn reran_alone(name: &str) -> bool {
+        const ALONE: &str = "TOD_SERVE_CQ17_ALONE";
+        const ENTERED: &str = "@cq17 alone";
+        let (_, module) = module_path!().split_once("::").expect("the case's module");
+        let name = format!("{module}::{name}");
+        if std::env::var(ALONE).as_deref() == Ok(name.as_str()) {
+            println!("\n{ENTERED}");
+            return false;
+        }
+        let ran = Command::new(std::env::current_exe().expect("the test binary's path"))
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(ALONE, &name)
+            .output()
+            .expect("the isolated case runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let entered = out.lines().filter(|line| *line == ENTERED).count();
+        assert_eq!(
+            (ran.status.code(), entered),
+            (Some(0), 1),
+            "{name}: {out}\n{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        true
+    }
+
     fn second_start(case: &Case, file: &Path) -> Ran {
         let mode = |file: &Path| {
             let found = std::fs::symlink_metadata(file).expect("the health file's metadata");
@@ -6133,6 +6158,12 @@ mod cq_17_a_root_has_one_owning_process {
     #[test]
     fn each_command_beside_a_live_holder_ends_at_status_3_and_opens_no_entry_of_the_data_directory()
     {
+        if reran_alone(
+            "each_command_beside_a_live_holder_ends_at_status_3_and_opens_no_entry_of_the_data_directory",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-commands");
         let data = case.layout().data().to_path_buf();
         let mut holder = holder(&case, "hold");
@@ -6201,6 +6232,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_start_beside_a_live_holder_ends_at_status_1_and_writes_and_opens_nothing() {
+        if reran_alone(
+            "a_second_start_beside_a_live_holder_ends_at_status_1_and_writes_and_opens_nothing",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-second");
         let layout = case.layout();
         let mut holder = holder(&case, "hold");
@@ -6231,6 +6268,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume() {
+        if reran_alone(
+            "a_pause_the_binary_commits_on_a_stopped_root_holds_the_next_arrival_until_a_resume",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-stopped");
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         let data = layout.data().to_path_buf();
@@ -6273,6 +6316,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_killed_holder_leaves_its_lease_to_the_next_process_and_a_stopped_holder_keeps_it() {
+        if reran_alone(
+            "a_killed_holder_leaves_its_lease_to_the_next_process_and_a_stopped_holder_keeps_it",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-kill");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold");
@@ -6304,6 +6353,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making() {
+        if reran_alone(
+            "a_first_start_holds_the_lease_behind_its_rename_and_behind_its_staging_directory_s_making",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-renamed");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold renamed");
@@ -6328,6 +6383,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_first_start_beside_a_first_start_that_builds_writes_nothing() {
+        if reran_alone("a_second_first_start_beside_a_first_start_that_builds_writes_nothing") {
+            return;
+        }
+
         let case = Case::new("serve-own-two-first");
         let layout = case.layout();
         let mut first = holder(&case, "hold staging");
@@ -6362,6 +6421,11 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_second_start_leaves_the_temporary_health_file_of_a_first_start_in_place() {
+        if reran_alone("a_second_start_leaves_the_temporary_health_file_of_a_first_start_in_place")
+        {
+            return;
+        }
+
         let case = Case::new("serve-own-temporary");
         let layout = case.layout();
         let mut first = holder(&case, "hold written");
@@ -6395,6 +6459,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store() {
+        if reran_alone(
+            "a_start_beside_a_held_data_directory_ends_unhealthy_with_stores_and_opens_no_store",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-held-data");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
@@ -6456,6 +6526,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_start_refused_at_either_lock_ends_ahead_of_its_bind_of_a_taken_port() {
+        if reran_alone("a_start_refused_at_either_lock_ends_ahead_of_its_bind_of_a_taken_port") {
+            return;
+        }
+
         let case = Case::new("serve-own-taken-port");
         let layout = case.layout();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").expect("a port on loopback");
@@ -6482,6 +6556,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_held_inside_its_run_keeps_the_lease_to_its_end() {
+        if reran_alone("a_command_held_inside_its_run_keeps_the_lease_to_its_end") {
+            return;
+        }
+
         let case = Case::new("serve-own-held-command");
         let (layout, clock) = (case.layout(), StoreClock::at(START));
         assert_eq!(start(&case), 0);
@@ -6532,6 +6610,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_meets_the_lease_of_its_own_root_alone() {
+        if reran_alone("a_command_meets_the_lease_of_its_own_root_alone") {
+            return;
+        }
+
         let case = Case::new("serve-own-root");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
@@ -6590,6 +6672,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line() {
+        if reran_alone("a_command_whose_stores_do_not_open_releases_the_lease_ahead_of_its_line") {
+            return;
+        }
+
         let case = Case::new("serve-own-failed-open");
         let root = case.root().join("no-stores");
         std::fs::create_dir(&root).expect("a directory with no stores");
@@ -6632,6 +6718,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn the_wired_value_closes_its_stores_then_the_lease_then_the_service_s_lock() {
+        if reran_alone("the_wired_value_closes_its_stores_then_the_lease_then_the_service_s_lock") {
+            return;
+        }
+
         let case = Case::new("serve-own-drop-order");
         let wired = support::wired(&case, &StoreClock::at(START));
         let layout = case.layout();
