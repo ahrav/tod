@@ -1254,66 +1254,71 @@ fn rewrite(
     log: &File,
     sync: &dyn Fn(&File) -> std::io::Result<()>,
 ) -> Result<(), OpenError> {
-    #[cfg(not(test))]
-    use std::os::unix::fs::FileExt;
-    #[cfg(test)]
-    use tests::recorded::FileExt;
     let page: i64 = connection
         .query_row("PRAGMA main.page_size", [], |row| row.get(0))
         .map_err(OpenError::engine(EMPTY))?;
-    let frame = 24 + page.unsigned_abs();
     if let Err(error) = connection.execute_batch("BEGIN IMMEDIATE") {
         let code = if busy(&error) { 5 } else { code(&error) };
         return Err(OpenError::Failed { step: EMPTY, code });
     }
+    let written = compare(path, log, 24 + page.unsigned_abs(), sync);
+    let ended = connection.execute_batch("ROLLBACK");
+    written?;
+    ended.map_err(OpenError::engine(EMPTY))
+}
+
+fn compare(
+    path: &Path,
+    log: &File,
+    frame: u64,
+    sync: &dyn Fn(&File) -> std::io::Result<()>,
+) -> Result<(), OpenError> {
+    #[cfg(not(test))]
+    use std::os::unix::fs::FileExt;
+    #[cfg(test)]
+    use tests::recorded::FileExt;
     let (io, refused) = (OpenError::io(LOG_SYNC), || OpenError::Failed {
         step: COMPARE,
         code: 0,
     });
-    let written = (|| {
-        let index = index_header(path).ok_or_else(refused)?;
-        let word = |at: usize| {
-            u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
-        };
-        let frames = u64::from(word(16));
-        if index[..48] != index[48..96] {
-            return Err(refused());
-        } else if frames == 0 {
-            return Ok(());
+    let index = index_header(path).ok_or_else(refused)?;
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let frames = u64::from(word(16));
+    if index[..48] != index[48..96] {
+        return Err(refused());
+    } else if frames == 0 {
+        return Ok(());
+    }
+    let end = 32 + frames * frame;
+    if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
+        return Err(refused());
+    }
+    let mut header = [0; 32];
+    log.read_exact_at(&mut header, 0).map_err(&io)?;
+    if header[16..24] != index[32..40] {
+        return Err(refused());
+    }
+    log.write_all_at(&header, 0).map_err(&io)?;
+    let big = header[3] & 1 == 1;
+    let mut sum = checksum(big, (0, 0), &header[..24]);
+    let most = ((1 << 20) / frame).max(1) * frame;
+    let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
+    let mut piece = vec![0; size(end - 32)];
+    let mut at = 32;
+    while at < end {
+        let bytes = &mut piece[..size(end - at)];
+        log.read_exact_at(bytes, at).map_err(&io)?;
+        for one in bytes.chunks(usize::try_from(frame).unwrap_or(usize::MAX)) {
+            sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
         }
-        let end = 32 + frames * frame;
-        if u64::from(word(96)) > frames || log.metadata().map_err(&io)?.len() < end {
-            return Err(refused());
-        }
-        let mut header = [0; 32];
-        log.read_exact_at(&mut header, 0).map_err(&io)?;
-        if header[16..24] != index[32..40] {
-            return Err(refused());
-        }
-        log.write_all_at(&header, 0).map_err(&io)?;
-        let big = header[3] & 1 == 1;
-        let mut sum = checksum(big, (0, 0), &header[..24]);
-        let most = ((1 << 20) / frame).max(1) * frame;
-        let size = |left: u64| usize::try_from(left.min(most)).unwrap_or(usize::MAX);
-        let mut piece = vec![0; size(end - 32)];
-        let mut at = 32;
-        while at < end {
-            let bytes = &mut piece[..size(end - at)];
-            log.read_exact_at(bytes, at).map_err(&io)?;
-            for one in bytes.chunks(usize::try_from(frame).unwrap_or(usize::MAX)) {
-                sum = checksum(big, checksum(big, sum, &one[..8]), &one[24..]);
-            }
-            log.write_all_at(bytes, at).map_err(&io)?;
-            at += bytes.len() as u64;
-        }
-        if sum != (word(24), word(28)) {
-            return Err(refused());
-        }
-        sync(log).map_err(&io)
-    })();
-    let ended = connection.execute_batch("ROLLBACK");
-    written?;
-    ended.map_err(OpenError::engine(EMPTY))
+        log.write_all_at(bytes, at).map_err(&io)?;
+        at += bytes.len() as u64;
+    }
+    if sum != (word(24), word(28)) {
+        return Err(refused());
+    }
+    sync(log).map_err(&io)
 }
 
 fn index_header(path: &Path) -> Option<[u8; 100]> {
@@ -1342,8 +1347,12 @@ fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u3
         }
     };
     for [a, b, c, d, e, f, g, h] in bytes.as_chunks::<8>().0 {
-        first = first.wrapping_add(word([*a, *b, *c, *d])).wrapping_add(second);
-        second = second.wrapping_add(word([*e, *f, *g, *h])).wrapping_add(first);
+        first = first
+            .wrapping_add(word([*a, *b, *c, *d]))
+            .wrapping_add(second);
+        second = second
+            .wrapping_add(word([*e, *f, *g, *h]))
+            .wrapping_add(first);
     }
     (first, second)
 }
