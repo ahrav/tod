@@ -68,7 +68,7 @@ mod ends;
 mod inside;
 
 pub use ends::{Ending, Laid, ending, ending_of, seeded, seeded_by_rule, twinned, verdict_items};
-pub use inside::{Inside, inside};
+pub use inside::{Inside, cancelled, inside};
 
 pub const COUNTER_BOUND: Player = Player {
     name: "ids from a counter, paired by the id and the binding",

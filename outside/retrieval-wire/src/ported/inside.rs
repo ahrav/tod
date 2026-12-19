@@ -15,6 +15,19 @@ pub struct Inside {
 }
 
 pub fn inside<C: Plays>(ports: (ClockKind, DrawKind), sides: Sides, player: Player) -> Inside {
+    played::<C>(ports, sides, player, false)
+}
+
+pub fn cancelled<C: Plays>(ports: (ClockKind, DrawKind), sides: Sides, player: Player) -> Inside {
+    played::<C>(ports, sides, player, true)
+}
+
+fn played<C: Plays>(
+    ports: (ClockKind, DrawKind),
+    sides: Sides,
+    player: Player,
+    cancels: bool,
+) -> Inside {
     under(ports.0, ports.1, || {
         let mut world = world(sides, |_| {});
         let mut config = config(&[]);
@@ -25,9 +38,13 @@ pub fn inside<C: Plays>(ports: (ClockKind, DrawKind), sides: Sides, player: Play
         config.own_store = world.provider.docs.iter().filter_map(own).collect();
         let mut consumer = C::start(config.clone(), player, Store::default());
         consumer.bind(&mut world, ANA, &ALL, Some("s1"));
-        world.provider.controls.delay = 6;
+        if cancels {
+            world.cancel_at = Some(world.now);
+        } else {
+            world.provider.controls.delay = 6;
+        }
         consumer.find(&mut world, "orion", &ALL, 9, 5);
-        world.provider.controls.delay = 3;
+        world.provider.controls.delay = if cancels { 0 } else { 3 };
         let asker = Asker {
             principal: ANA,
             config: &config,
