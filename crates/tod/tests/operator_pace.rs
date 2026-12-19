@@ -3574,6 +3574,34 @@ struct Tick {
     at: u64,
     took: u64,
     read: Option<Document>,
+    rss_kb: Option<u64>,
+    root_bytes: Option<u64>,
+}
+
+fn bytes_under(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut bytes = 0;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.metadata() else {
+            continue;
+        };
+        bytes += if kind.is_dir() {
+            bytes_under(&entry.path())
+        } else {
+            kind.len()
+        };
+    }
+    bytes
+}
+
+fn rss_kb_of(pid: u64) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    rss.split_whitespace().next()?.parse().ok()
 }
 
 struct Word {
@@ -3593,6 +3621,12 @@ fn watch(side: &Side, keep: &Path, status_ms: u64, limit: Duration, halt: &Atomi
     let mut status = kept_file(keep, "status.log");
     let mut reads = Reads::default();
     let mut next_status = now_ms();
+    let marked = side.text("cell");
+    let root = marked
+        .trim_end()
+        .split_once(' ')
+        .map(|(_, root)| PathBuf::from(root));
+    let mut seen = 0_u64;
     while !halt.load(Ordering::SeqCst) {
         let at = now_ms();
         let read = health_through(side);
@@ -3600,7 +3634,19 @@ fn watch(side: &Side, keep: &Path, status_ms: u64, limit: Duration, halt: &Atomi
         let line = read.as_ref().map_or_else(Clone::clone, Document::line);
         let _ = writeln!(health, "{at} {took} {line}");
         let read = read.ok();
-        reads.ticks.push(Tick { at, took, read });
+        let rss_kb = read.as_ref().and_then(|read| rss_kb_of(read.pid));
+        let root_bytes = root
+            .as_deref()
+            .filter(|_| seen.is_multiple_of(60))
+            .map(bytes_under);
+        seen += 1;
+        reads.ticks.push(Tick {
+            at,
+            took,
+            read,
+            rss_kb,
+            root_bytes,
+        });
         if status_ms > 0 && at >= next_status {
             let from = now_ms();
             let said = word_within(side, "status", None, limit).map(|said| said.out);
@@ -3771,6 +3817,79 @@ fn level_within(side: &Side, limit: Duration) -> Option<u64> {
     }
     None
 }
+fn minutes_told(label: &str, span: (u64, u64), reads: &Reads, side: &Side) {
+    let (began, fed_end) = span;
+    if fed_end < began + 120_000 {
+        return;
+    }
+    let unread = reads.unread();
+    let ended: Vec<u64> = ends(side).iter().map(|(at, _, _)| *at).collect();
+    let (mut first_old, mut lost) = (None, Vec::new());
+    let mut before = (0_u64, 0_u64);
+    for minute in 0..(fed_end - began).div_ceil(60_000) {
+        let (from, to) = (
+            began + minute * 60_000,
+            (began + (minute + 1) * 60_000).min(fed_end),
+        );
+        let inside = reads
+            .ticks
+            .iter()
+            .filter(|tick| (from..to).contains(&tick.at));
+        let ticks: Vec<&Tick> = inside.collect();
+        let docs = || ticks.iter().filter_map(|tick| tick.read.as_ref());
+        let accepted = reads
+            .tick_at(to)
+            .and_then(|read| read.accepted)
+            .unwrap_or(0);
+        let tasks = ended.iter().filter(|at| (from..to).contains(*at)).count();
+        let max_pending = docs().filter_map(|read| read.pending).max().unwrap_or(0);
+        let last_pending = docs()
+            .filter_map(|read| read.pending)
+            .next_back()
+            .unwrap_or(0);
+        let max_age = docs().filter_map(|read| read.oldest_ms).max().unwrap_or(0);
+        let seen = unread.iter().filter(|(at, _)| (from..to).contains(at));
+        let max_unread = seen.map(|(_, count)| *count).max().unwrap_or(0);
+        let slowest = ticks.iter().map(|tick| tick.took).max().unwrap_or(0);
+        let rss = ticks
+            .iter()
+            .filter_map(|tick| tick.rss_kb)
+            .next_back()
+            .unwrap_or(0);
+        let root = ticks
+            .iter()
+            .filter_map(|tick| tick.root_bytes)
+            .next_back()
+            .unwrap_or(0);
+        if max_age >= 35_000 && first_old.is_none() {
+            first_old = Some(minute + 1);
+        }
+        if last_pending > before.0 + 64 || max_unread > before.1 + 256 {
+            lost.push(minute + 1);
+        }
+        println!(
+            "{label}: minute {}: posts_accepted={} tasks_ended={tasks} max_pending={max_pending} \
+             pending_at_end={last_pending} max_oldest_pending_age_ms={max_age} \
+             max_unread={max_unread} slowest_health_ms={slowest} rss_kb={rss} root_bytes={root}",
+            minute + 1,
+            accepted.saturating_sub(minutes_accepted(reads, from)),
+        );
+        before = (last_pending, max_unread);
+    }
+    println!(
+        "{label}: first minute whose oldest pending age reached 35 s: {first_old:?}; minutes in \
+         which the pending count ended more than 64 above the minute before, or the unread count \
+         stood more than 256 above it: {lost:?}"
+    );
+}
+
+fn minutes_accepted(reads: &Reads, at: u64) -> u64 {
+    reads
+        .tick_at(at)
+        .and_then(|read| read.accepted)
+        .unwrap_or(0)
+}
+
 fn cell_told(label: &str, span: (u64, u64), reads: &Reads, side: &Side) -> bool {
     let (began, fed_end) = span;
     let of = |at: u64| {
@@ -3923,6 +4042,7 @@ fn a_feed_by_the_clock_reads_level_or_behind_and_the_service_comes_level_once_it
         fed.late
     );
     let behind = cell_told(&label, (began, fed_end), &reads, &side);
+    minutes_told(&label, (began, fed_end), &reads, &side);
     println!("{label}: level {level:?} ms behind the feed's end (limit {drain:?})");
     let file = health_of(root);
     ended_by_term(process);
