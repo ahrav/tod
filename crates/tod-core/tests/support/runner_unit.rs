@@ -1079,13 +1079,7 @@ fn polls_over(fault: Option<Fault>) {
         seen: Mutex::default(),
     };
     let arm = |script| {
-        wrong.inner.on_submit(Box::new(move |_| {
-            Box::new(Script {
-                script,
-                replies: 0,
-                first: None,
-            })
-        }));
+        wrong.inner.on_submit(Box::new(move |_| peer(script)));
     };
     conformance_polls(&wrong, &arm, &|| {}, 1, tasks(), 1);
 }
@@ -1429,4 +1423,137 @@ fn the_submit_suite_repeats_an_id_that_answered_duplicate() {
         ),
         "the second round of repeats: {message}"
     );
+}
+
+fn peer(script: SuiteScript) -> Box<dyn ScriptedPeer> {
+    Box::new(Script {
+        script,
+        replies: 0,
+        first: None,
+    })
+}
+
+#[test]
+fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id() {
+    let runner = InMemoryRunner::dropping_ended_logs();
+    runner.on_submit(Box::new(|_| peer(SuiteScript::Echo { asks: 1 })));
+    let capacity = |run| runner.lock().runs[&run].log.capacity();
+    let refused = |detail| PortError::new(PortErrorKind::Refused, detail);
+    let (run, reply) = (id(0, 1), RunReply::Correlation(id(0, 1)));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+    let asked = runner.poll(run, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.poll(run, task()), asked, "a repeat of the poll");
+    assert_eq!(runner.log(run), [RunEvent::Asked(1)]);
+    assert_eq!(runner.answer(run, task(), 1, reply.clone()), Ok(()));
+    assert_eq!(runner.log(run), Vec::new(), "the exit empties the log");
+    assert_eq!(capacity(run), 0, "the exit releases the log's list");
+    assert_eq!(runner.runs(), [run]);
+    assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(RunEnd::Exited)));
+    assert_eq!(runner.submit(run, task()), Ok(Submitted::Duplicate));
+    let answered = runner.answer(run, task(), 1, reply);
+    assert_eq!(answered, Err(refused("the run has ended")));
+    assert_eq!(runner.stop(run, task()), Ok(()));
+    assert_eq!(runner.log(run), Vec::new(), "the stop logs nothing");
+    assert_eq!(capacity(run), 0, "the stop leaves the list released");
+    assert_eq!(runner.poll(run, task()), Ok(RunPoll::Ended(RunEnd::Exited)));
+    let other = runner.poll(run, tasks()[1]);
+    assert_eq!(other, Err(refused("no run of this task under this id")));
+
+    let second = id(0, 2);
+    assert_eq!(runner.submit(second, task()), Ok(Submitted::New));
+    let asked = runner.poll(second, task());
+    assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.log(second), [RunEvent::Asked(1)]);
+    assert_eq!(runner.stop(second, task()), Ok(()));
+    let ended = runner.poll(second, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+    assert_eq!(runner.log(second), Vec::new(), "the stop empties the log");
+    assert_eq!(capacity(second), 0, "the stop releases the log's list");
+    assert_eq!(runner.runs(), [run, second]);
+
+    let third = id(0, 3);
+    assert_eq!(runner.submit(third, task()), Ok(Submitted::New));
+    assert_eq!(runner.stop(third, task()), Ok(()));
+    let ended = runner.poll(third, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+    assert_eq!(runner.log(third), Vec::new(), "the stop logs no end");
+    assert_eq!(runner.runs(), [run, second, third]);
+
+    runner.on_submit(Box::new(|_| Box::new(Exits)));
+    let fourth = id(0, 4);
+    assert_eq!(runner.submit(fourth, task()), Ok(Submitted::New));
+    let ended = runner.poll(fourth, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Exited)));
+    assert_eq!(runner.log(fourth), Vec::new(), "the exit logs no end");
+}
+
+struct Exits;
+
+impl ScriptedPeer for Exits {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Exit
+    }
+}
+
+struct StopsInItsMove {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+    after_stop: PeerMove,
+}
+
+impl ScriptedPeer for StopsInItsMove {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        };
+        let runner = self.runner.upgrade().expect("the test holds the runner");
+        let repeat = runner.answer(self.run, task(), 1, reply.clone());
+        assert_eq!(repeat, Ok(()), "a repeat during the move");
+        let live = [RunEvent::Asked(1), RunEvent::Answered(1, reply.clone())];
+        assert_eq!(runner.log(self.run), live, "the live log ahead of the stop");
+        assert_eq!(runner.stop(self.run, task()), Ok(()));
+        assert!(runner.log(self.run).is_empty());
+        assert_eq!(runner.lock().runs[&self.run].log.capacity(), 0);
+        self.after_stop.clone()
+    }
+}
+
+#[test]
+fn a_stop_during_a_move_empties_the_log_of_a_runner_made_to_drop_ended_logs() {
+    let moves = [
+        PeerMove::Ask(RunRequest::ModelCall(vec![2])),
+        PeerMove::Exit,
+        PeerMove::Hang,
+    ];
+    for (draw, after_stop) in (1..).zip(moves) {
+        let run = id(0, draw);
+        let runner = Arc::new(InMemoryRunner::dropping_ended_logs());
+        let weak = Arc::downgrade(&runner);
+        runner.on_submit(Box::new(move |_| {
+            Box::new(StopsInItsMove {
+                runner: Weak::clone(&weak),
+                run,
+                after_stop: after_stop.clone(),
+            })
+        }));
+        assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+        let asked = runner.poll(run, task());
+        assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+        let reply = RunReply::Correlation(id(0, 0x21));
+        assert_eq!(runner.answer(run, task(), 1, reply), Ok(()));
+        let ended = runner.poll(run, task());
+        assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+        assert_eq!(runner.log(run), Vec::new(), "the stop empties the log");
+        let capacity = runner.lock().runs[&run].log.capacity();
+        assert_eq!(capacity, 0, "the stop releases the log's list");
+    }
+}
+
+#[test]
+fn both_suites_pass_over_a_runner_made_to_drop_ended_logs() {
+    let runner = InMemoryRunner::dropping_ended_logs();
+    conformance(&runner, tasks(), 1);
+    let arm = |script| runner.on_submit(Box::new(move |_| peer(script)));
+    conformance_polls(&runner, &arm, &|| {}, 1, tasks(), 2);
 }
