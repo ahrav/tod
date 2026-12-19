@@ -1885,6 +1885,68 @@ mod sv_19_the_step_reads_the_pause_first {
         starts_again("serve-pause-unread-paused", Record::Scope(row), "paused");
     }
 
+    #[test]
+    fn a_take_in_that_stores_starts_the_count_again() {
+        let case = Case::new("serve-pause-unread-stored");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let records = support::open_records(&case.layout(), &clock);
+        let plant = Transaction::new().put(misshapen(), Expect::Absent);
+        records.commit(plant).expect("the planted row");
+        drop(records);
+        support::append(&case.layout(), &["a"]);
+        let (layout, at) = (case.layout(), clock.clone());
+        let write = move |put: Record| {
+            let records = support::open_records(&layout, &at);
+            let key = Key::Scope(tod_core::records::ScopeId::STORE);
+            let row = records.get(&key).expect("a read").expect("the row");
+            let write = Transaction::new().put(put, Expect::Version(row.version()));
+            records.commit(write).expect("the row is written");
+        };
+        let log = Log::default();
+        let (logged, replant) = (log.stops(), write.clone());
+        let stops = support::stops(move |stop| {
+            logged(stop);
+            if let Stop::Stepped(Stepped::Paused(took)) = stop
+                && took.stored > 0
+            {
+                replant(misshapen());
+            }
+        });
+        let wait = log.wait(move |waits| {
+            if waits == 4 {
+                let mut row = Scope::store(Timestamp::from_millis(START));
+                row.paused_at = Some(Timestamp::from_millis(START));
+                write(Record::Scope(row));
+            }
+            if waits < 13 { Woke::Again } else { Woke::Done }
+        });
+        let host = support::host(&clock, wait, stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        let steps = log.steps();
+        let kinds: Vec<&str> = steps
+            .iter()
+            .map(|stepped| match stepped {
+                Stepped::Unread => "unread",
+                Stepped::Paused(take) if take.stored == 1 => "stored",
+                Stepped::Passed(_) | Stepped::Paused(_) => "other",
+            })
+            .collect();
+        let expected = [&["unread"; 4][..], &["stored"], &["unread"; 8]].concat();
+        assert_eq!(kinds, expected, "{steps:?}");
+        let waits = log
+            .seen()
+            .iter()
+            .filter(|seen| matches!(seen, Seen::Waited(_)))
+            .count();
+        assert_eq!(waits, 11, "no wait behind the step that stored");
+        case.finish();
+    }
+
     fn starts_again(name: &str, repaired: Record, between: &'static str) {
         let case = Case::new(name);
         let clock = StoreClock::at(START);
@@ -2593,6 +2655,66 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             at("records", "commit failed: other error, code 531")
         );
         assert!(faults.any(), "the loop's read of the same handles");
+        drop((faults, producer, opened, lock));
+        case.finish();
+    }
+
+    #[test]
+    fn a_handle_s_fault_is_named_ahead_of_the_count_of_failed_reads() {
+        use super::sv_19_the_step_reads_the_pause_first::misshapen;
+        use tod_core::ports::record_store::Expect;
+        let case = Case::new("serve-unread-behind-handles");
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock,
+            layout,
+            mut health,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            producer,
+            ..
+        } = support::wired(&case, &clock);
+        health.write(Status::Healthy).expect("the settled line");
+        let plant = Transaction::new().put(misshapen(), Expect::Absent);
+        opened.records.commit(plant).expect("the planted row");
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let faults = Faults::of(&opened, &producer);
+        let stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let board = support::board(&stepper, &health, &opened.spool);
+        let waits = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&waits);
+        let wait = Box::new(move |_| {
+            if counted.fetch_add(1, Ordering::SeqCst) < 16 {
+                Woke::Again
+            } else {
+                Woke::Done
+            }
+        });
+        let (wait, stops) = support::guarded(wait, support::no_stops());
+        let status = run::run(stepper, &faults, wait, &stops, &mut health, &board);
+        assert_eq!((status, waits.load(Ordering::SeqCst)), (1, 7));
+        let data = layout.data().to_path_buf();
+        let named = || faults.named(&data).map(|refusal| refusal.to_string());
+        let at = |part: &str, found: &str| {
+            let part = data.join(part);
+            Some(format!("stores: {}: {found}", part.display()))
+        };
+        let count = "the store's scope did not read at 8 steps in a row";
+        assert_eq!(named(), at("records", count));
+        killed(&layout, &producer);
+        repaired(&layout);
+        let source = support::source();
+        assert!(
+            opened.spool.last(&source).is_ok(),
+            "the loop's handle reads"
+        );
+        assert_eq!(
+            named(),
+            at("spool", "the producer's handle is dead"),
+            "the four handles are read ahead of the count"
+        );
         drop((faults, producer, opened, lock));
         case.finish();
     }
@@ -7397,6 +7519,45 @@ mod cq_17_a_root_has_one_owning_process {
             "the status behind the mark's removal",
         );
         case.finish();
+    }
+
+    fn twice(main: &str) -> bool {
+        let Some((_, body)) = main.split_once("fn leased(") else {
+            return false;
+        };
+        let body: Vec<&str> = body.lines().take_while(|line| *line != "}").collect();
+        let at = |call: &str| -> Vec<usize> {
+            (0..body.len())
+                .filter(|at| body[*at].contains(call))
+                .collect()
+        };
+        let marks = at("tod::serve::setup::restoring(root)");
+        let (locks, opens) = (at("stores::lock(root)"), at("stores::open(root)"));
+        matches!(
+            (&marks[..], &locks[..], &opens[..]),
+            ([1, second], [lock], [open]) if lock < second && second < open
+        )
+    }
+
+    #[test]
+    fn leased_reads_the_mark_first_and_again_between_the_lease_and_the_stores_by_its_source() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("main.rs");
+        let main = std::fs::read_to_string(path).expect("src/main.rs");
+        assert!(twice(&main), "the order of the lines of leased");
+        let read = "    if tod::serve::setup::restoring(root).is_some() {\n        return Err(Exit::Failed);\n    }\n";
+        let second = main.rfind(read).expect("the second read");
+        let removed = format!("{}{}", &main[..second], &main[second + read.len()..]);
+        assert!(!twice(&removed), "the second read removed");
+        let open = "    let stores = stores::open(root).map_err(|_| Exit::Failed)?;\n";
+        let behind = removed.replacen(open, &format!("{open}{read}"), 1);
+        assert!(!twice(&behind), "the second read behind the open");
+        let lock = "    let lease = stores::lock(root)";
+        let ahead = removed.replacen(lock, &format!("{read}{lock}"), 1);
+        assert!(!twice(&ahead), "the second read ahead of the lease");
+        let elsewhere = format!("{removed}\nfn other(root: &Path) {{\n{read}}}\n");
+        assert!(!twice(&elsewhere), "a read outside leased");
     }
 
     #[test]

@@ -35,9 +35,9 @@ then reads `unhealthy`. The time of the steps is no fixed figure: a call of the 
 answers behind the store's busy timeout of 5 s. The service's own intake endpoint wakes the loop behind each append,
 so under arrivals the count is reached sooner: it is a count of steps and no span of time. Reaching it costs one
 restart of the unit: the listener is closed for the unit's restart delay, 5 seconds by H3 of the specification, and
-for the start. A count of one would close the listener for that delay at each passing error and would hide behind a
-restart a store that answers again. A greater count keeps a monitor that reads the health file on the settled state
-for longer: a count of fourteen spans thirteen waits, 65 s.
+for the start. H3 stands in the body of #209. A count of one would close the listener for that delay at each passing
+error and would hide behind a restart a store that answers again. A greater count keeps a monitor that reads the
+health file on the settled state for longer: a count of fourteen spans thirteen waits, 65 s.
 
 **Reasons.** The count stands in the faults, and not in `Stepper::step`, because `tod load concurrent` steps the
 worker through `Stepper::step` with a bound of its own of 64 steps, which a landed case meets over a row that stays
@@ -61,7 +61,10 @@ store that fails, the loop holds no other clock, and a case could not move one w
   reads its settled state for seven idle periods and ends again; the unit's count of restarts tells it.
 - `Stepper::step` reads the store's own scope row only while the worker seeks: behind a pass whose `did` is
   `PassKind::Claimed`, `PassKind::Started` or `PassKind::Relayed`, each step passes without that read until a pass
-  reads `PassKind::Idle` or `PassKind::Ended`, and the count stays at nothing for each of those steps.
+  reads `PassKind::Idle` or `PassKind::Ended`, and the count stays at nothing for each of those steps. A pass whose
+  read of the store's clock fails answers `PassKind::Quiet` and keeps the phase, and the run's deadline is then not
+  judged, so with no handle's fault the phase lasts until the clock reads again or the process restarts; through it
+  the health file keeps its settled state and the health document reads `unreadable`.
 
 **Narrowed and ended sentences.** This decision narrows or ends these sentences, each quoted with its file:
 

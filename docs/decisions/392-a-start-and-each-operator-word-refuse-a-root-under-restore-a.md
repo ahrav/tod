@@ -16,7 +16,8 @@ and the stores' open refuses such a root. Where the name is not found the functi
 stands it answers the refusal `stores: <the entry's path>: the mark of a root under restore`. Where the read fails
 for another cause it answers the refusal with the error's own text as its last field, so a read that cannot tell
 refuses. The function opens nothing and lists nothing. It is the one public item of this decision, since the binary
-calls it; the constant `layout::RESTORING` and the function `Layout::foreign` are visible inside the crate.
+calls it; the constants `layout::RESTORING` and `layout::STAGING`, which supplies the prefix of a staging name, and
+the function `Layout::foreign` are visible inside the crate.
 
 **The start.** In `setup::set_up_named`, behind the making of `var` and `var/tod` (`Layout::made`) and ahead of the
 read of `data`'s kind, the set-up calls the function with the layout's `data` and returns its refusal. The read so
@@ -83,7 +84,25 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
 - A put-back that lays no entry is not seen by a start that finds `data` standing.
 - The entry is laid and taken away by hand until a word of the binary does both.
 - A word started ahead of the entry's laying is outside it, which is why the put-back reads the processes that hold
-  a file of the root behind the laying.
+  a file of the root behind the laying. Such a word whose second read finds the entry refuses there, behind its
+  lease, which it drops, and ahead of any open of a store. A word whose lease stands at the laying holds an open of
+  the directory `data` itself, which may be its one descriptor under the root, so the put-back's read counts it only
+  where that read counts an open of the directory itself.
+- A word that takes its lease behind the put-back's read of the holders is not counted by that read, which sees no
+  later open. Where such a word makes its second read after the put-back has exchanged `data` and taken the entry
+  away, it finds no entry: its lease stands on the retired directory, and `stores::open` opens the laid copy by the
+  name `data`, as `305-a-root-has-one-owning-process.md` states for a `data` replaced between the lease and the
+  open. A start that finds `data` standing has the same order, a lease on the directory and then opens by the name.
+  The second read answers whether the entry stands at that instant and shows nothing of which directory the lease
+  holds.
+- A start through the wiring reads the entry once, ahead of its lease. From the service's lock, which the wiring
+  takes ahead of that read, until the lease, the start holds an open of `var/tod` itself and no open of `data`, so a
+  put-back's read of the holders counts a start begun ahead of the laying only where that read counts an open of
+  `var/tod` itself; a word, by its lease, needs the read to count an open of `data` itself. `tod load concurrent`
+  and the drills run the set-up on roots of their own making.
+- A word whose root is a directory named `restoring`, or a path that the system opens as one, reads the root itself
+  as the entry and refuses, and so does a word on any other root in the directory that holds it. The data directory
+  of a service is named `data`, so a start meets neither.
 - The loads and the drills get no call of their own.
 - A start beside the entry still takes the service's lock, writes the health file in `var/tod` and gives `var` and
   `var/tod` an owner bit that they lack.
