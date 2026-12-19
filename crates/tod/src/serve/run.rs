@@ -155,7 +155,7 @@ fn accepted(spool: &IntakeSpool) -> Option<u64> {
 }
 
 /// The count of positions of one source in one spool.
-const POSITIONS: u64 = 1 << 20;
+pub(super) const POSITIONS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GateCounts {

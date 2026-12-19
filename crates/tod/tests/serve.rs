@@ -4052,11 +4052,22 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             .expect("the planted cursor");
     }
 
+    fn stored(case: &Case, clock: &StoreClock) -> Position {
+        let records = support::open_records(&case.layout(), clock);
+        let key = Key::SourceCursor(support::source());
+        let row = records.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            panic!("a cursor")
+        };
+        cursor.position
+    }
+
     #[test]
     fn a_cursor_above_the_spools_last_position_ends_the_start_unhealthy_with_spool() {
         let case = Case::new("serve-cursor-above");
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
+        let held = stored(&case, &clock);
         support::append(&case.layout(), &["a"]);
         let spool = case.layout().data().join(tod::serve::layout::SPOOL);
         let spool = tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle");
@@ -4076,8 +4087,163 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "the refused start reads no reference and holds no listening socket"
         );
         recursored(&case, &clock, |cursor| cursor.position = last);
+        refused_with(&case, "spool");
+        recursored(&case, &clock, |cursor| cursor.position = held);
+        assert_eq!(start(&case), 0, "the start takes the delivery in");
+        assert_eq!(stored(&case, &clock), last);
         assert_eq!(start(&case), 0, "at the last position the start goes on");
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+
+    type Kept = Vec<(std::path::PathBuf, std::path::PathBuf)>;
+
+    fn kept(case: &Case, part: &str) -> Kept {
+        let dir = case.layout().data().join(part);
+        let copy = case.root().join(format!("kept-{part}"));
+        std::fs::create_dir(&copy).expect("a directory of the case");
+        let entries = std::fs::read_dir(&dir).expect("a listing of the part");
+        let copied = entries.map(|entry| {
+            let at = entry.expect("an entry").path();
+            let kept = copy.join(at.file_name().expect("a file's name"));
+            std::fs::copy(&at, &kept).expect("a copy of the file");
+            (at, kept)
+        });
+        copied.collect()
+    }
+
+    fn put_back(kept: &Kept) {
+        for (at, copy) in kept {
+            std::fs::copy(copy, at).expect("the kept file is written back");
+        }
+    }
+
+    fn spool_handle(case: &Case) -> tod_intake_spool::IntakeSpool {
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle")
+    }
+
+    fn acked(case: &Case) -> Position {
+        let acked = spool_handle(case).acked(&support::source());
+        acked.expect("the acknowledged position")
+    }
+
+    fn refused_line(case: &Case, found: &str) {
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        let line = format!("tod serve: spool: {}: {found}\n", spool.display());
+        assert_eq!(stderr(&ran), line);
+    }
+
+    #[test]
+    fn an_older_record_store_beside_a_spool_that_acknowledged_past_it_ends_the_start_unhealthy_with_spool()
+     {
+        let case = Case::new("serve-older-records");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let cursor = stored(&case, &clock);
+        let copies = kept(&case, tod::stores::RECORDS);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
+        put_back(&copies);
+        assert_eq!(stored(&case, &clock), cursor, "the older cursor");
+        let acked = acked(&case);
+        assert_eq!(
+            acked.get(),
+            cursor.get() + 3,
+            "the spool acknowledged three"
+        );
+        refused_with(&case, "spool");
+        let (acked, cursor) = (acked.get(), cursor.get());
+        let found =
+            format!("the acknowledged position {acked} stands above the stored cursor {cursor}");
+        refused_line(&case, &found);
+        case.finish();
+    }
+
+    #[test]
+    fn an_older_spool_put_back_and_appended_past_the_cursor_ends_the_start_unhealthy_with_spool() {
+        use tod_core::ports::intake::Intake;
+        use tod_core::records::{DeliveryId, DeliveryKey};
+        let (clock, source) = (StoreClock::at(START), support::source());
+        let case = Case::new("serve-older-spool-admitted");
+        drop(support::wired(&case, &clock));
+        support::append(&case.layout(), &["a", "b"]);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b"]);
+        put_back(&copies);
+        let cursor = stored(&case, &clock);
+        assert_eq!(
+            acked(&case).get() + 2,
+            cursor.get(),
+            "an acknowledgement that did not land"
+        );
+        assert_eq!(start(&case), 0, "both deliveries have their events");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
+        case.finish();
+
+        let case = Case::new("serve-older-spool");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
+        put_back(&copies);
+        refused_with(&case, "spool");
+        let later = ["d", "e", "f", "g"];
+        support::append(&case.layout(), &later);
+        let (cursor, before) = (stored(&case, &clock), acked(&case));
+        let last = spool_handle(&case)
+            .last(&source)
+            .expect("the last position");
+        assert_eq!(
+            last.get(),
+            cursor.get() + 1,
+            "the last position stands one above the cursor"
+        );
+        assert_eq!(
+            cursor.get(),
+            before.get() + 3,
+            "the cursor stands three above"
+        );
+        refused_with(&case, "spool");
+        let (first, stood) = (before.get() + 1, cursor.get());
+        let found = format!(
+            "the delivery at position {first}, under the stored cursor {stood}, has no event"
+        );
+        refused_line(&case, &found);
+        assert_eq!(
+            acked(&case),
+            before,
+            "the acknowledged position stands where it stood"
+        );
+        let read = spool_handle(&case).read(&source, Position::START, 30);
+        let read = read.expect("a read of the spool");
+        let keys: Vec<&str> = read
+            .arrivals()
+            .iter()
+            .map(|arrival| arrival.key().as_str())
+            .collect();
+        assert_eq!(keys, later, "the four deliveries read back from the spool");
+        let records = support::open_records(&case.layout(), &clock);
+        for key in later {
+            let key = DeliveryKey::new(key).expect("a delivery key");
+            let found = records.event_by_delivery(&DeliveryId::new(source.clone(), key));
+            assert_eq!(
+                found.expect("a lookup"),
+                None,
+                "no event holds the delivery"
+            );
+        }
+        drop(records);
         case.finish();
     }
 
