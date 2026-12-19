@@ -62,6 +62,9 @@ impl Kernel {
         }
     }
 
+    /// When `intake_into` returns a chunk's error, `outcome` keeps the stored ids and the duplicate count of each
+    /// chunk whose commit reported success. `intake` returns `Err(error)` only when `outcome.stored` is empty
+    /// and `outcome.duplicates == 0`; otherwise it returns `Ok(outcome)`.
     pub(crate) fn intake_into(
         &self,
         source: &SourceId,
@@ -75,13 +78,7 @@ impl Kernel {
         };
         loop {
             chunk.limit = remaining.min(COMMIT_BOUND);
-            let consumed = match self.intake_chunk(source, &mut chunk, outcome) {
-                Ok(consumed) => consumed,
-                Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => {
-                    return Err(error);
-                }
-                Err(_) => return Ok(()),
-            };
+            let consumed = self.intake_chunk(source, &mut chunk, outcome)?;
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
                 return Ok(());
