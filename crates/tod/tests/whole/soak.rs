@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -16,9 +16,9 @@ use tod::serve::stop::Stop;
 use tod::serve::{Host, STARTED, Stops};
 use tod::stores;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
-use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, TaskState, Timestamp};
+use tod_core::records::{DeliveryId, EventKind, EventStatus, Key, Position, TaskState, Timestamp};
 use tod_intake_spool::IntakeSpool;
 use tod_kernel::PassKind;
 use tod_store_sqlite::{HostClock, system_clock};
@@ -737,7 +737,6 @@ pub fn report(root: &Path) -> Vec<String> {
     let shown: Vec<String> = runs.iter().take(12).map(|(from, to)| format!("{from}-{to}")).collect();
     lines.push(format!("goals absent runs={} {}", runs.len(), shown.join(",")));
     let spool = IntakeSpool::open(&data.join(SPOOL));
-    let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
     let cursor = match store.get(&Key::SourceCursor(source())) {
         Ok(Some(row)) => match row.record() {
             Record::SourceCursor(cursor) => Some((cursor.position, cursor.last_failure.is_some())),
@@ -745,6 +744,38 @@ pub fn report(root: &Path) -> Vec<String> {
         },
         _ => None,
     };
+    let mut unread: BTreeSet<String> = BTreeSet::new();
+    if let Ok(spool) = &spool {
+        let mut after = cursor.map_or(Position::START, |at| at.0);
+        while let Ok(batch) = spool.read(&source(), after, 64) {
+            if batch.arrivals().is_empty() {
+                break;
+            }
+            unread.extend(batch.arrivals().iter().map(|arrival| format!("{:?}", arrival.key())));
+            after = batch.position();
+        }
+    }
+    let mut neither: Vec<(u64, u64)> = Vec::new();
+    let mut lost = 0_u64;
+    for goal in &absent {
+        let key = goal_key(usize::try_from(*goal).expect("a goal's number"));
+        if unread.contains(&format!("{key:?}")) {
+            continue;
+        }
+        lost += 1;
+        match neither.last_mut() {
+            Some(run) if run.1 + 1 == *goal => run.1 = *goal,
+            _ => neither.push((*goal, *goal)),
+        }
+    }
+    let shown: Vec<String> = neither.iter().take(12).map(|(from, to)| format!("{from}-{to}")).collect();
+    lines.push(format!(
+        "goals neither runs={} {} lost={lost} unread={}",
+        neither.len(),
+        shown.join(","),
+        unread.len()
+    ));
+    let ends = spool.map(|spool| (spool.last(&source()).ok(), spool.acked(&source()).ok()));
     lines.push(format!(
         "tasks total={tasks} done={done} events total={events} handled={handled} appended={appended} missing={missing}"
     ));
