@@ -1018,3 +1018,161 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
     }
     case.remove();
 }
+
+/// `REST` labels the entries returned by `Rest::entries` in the same order.
+const REST: [&str; 8] = [
+    "delivery",
+    "pending source",
+    "pending correlation",
+    "pending event task",
+    "open wait task",
+    "child of",
+    "owner link to",
+    "result of",
+];
+
+struct Rest {
+    owner: TaskId,
+    subject: SubjectId,
+    correlation: CorrelationId,
+    source: SourceId,
+    delivery: DeliveryId,
+}
+
+impl Rest {
+    fn new(mint: &mut Mint) -> Self {
+        let source = SourceId::new("crowded").expect("a source");
+        let key = DeliveryKey::new("shared").expect("a valid key");
+        Self {
+            owner: mint.task_id(),
+            subject: mint.subject_id(),
+            correlation: mint.correlation_id(),
+            delivery: DeliveryId::new(source.clone(), key),
+            source,
+        }
+    }
+
+    fn entries(&self) -> [IndexEntry; 8] {
+        [
+            IndexEntry::Delivery(self.delivery.clone()),
+            IndexEntry::PendingSource(self.source.clone()),
+            IndexEntry::PendingCorrelation(self.correlation),
+            IndexEntry::PendingEventTask(self.owner),
+            IndexEntry::OpenWaitTask(self.owner),
+            IndexEntry::ChildOf(self.owner),
+            IndexEntry::OwnerLinkTo(self.subject),
+            IndexEntry::ResultOf(self.subject),
+        ]
+    }
+
+    fn crowd(&self, mint: &mut Mint, matches: usize) -> Vec<Record> {
+        let mut records = Vec::new();
+        for _ in 0..matches {
+            let mut event = mint.event(&self.source, Some(self.owner), EventStatus::Pending);
+            event.delivery_id = self.delivery.clone();
+            event.correlation_id = Some(self.correlation);
+            records.push(Record::Event(event));
+            let wait = mint.wait(self.owner, at(AT + 10), WaitState::Open);
+            records.push(Record::Wait(wait));
+            let child = mint.task(Some(self.owner), TaskState::Done, at(AT));
+            records.push(Record::Task(child));
+            records.push(Record::Link(mint.link(self.subject, Origin::Owner)));
+            let claim = mint.claim(self.subject, ClaimState::Verified);
+            records.push(Record::Claim(claim));
+        }
+        records
+    }
+}
+
+const WALKS: [&str; 3] = [
+    "pending source, first page",
+    "pending source, deep page",
+    "pending_event_summary",
+];
+
+#[test]
+fn the_pending_source_reads_alone_grow_with_ten_times_the_matching_rows() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut case = Scratch::new(root, "indexed-crowd-rest");
+    let mut mint = Mint::new();
+    let short = PageLimit::new(TAIL).expect("a limit in range");
+    let mut measured = Vec::new();
+    for (name, matches) in [("a", MATCHES), ("b", 10 * MATCHES)] {
+        let dir = case.store(name);
+        let rest = Rest::new(&mut mint);
+        let records = rest.crowd(&mut mint, matches);
+        let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
+        for chunk in records.chunks(PageLimit::MAX.get()) {
+            let puts = chunk.iter().cloned();
+            let transaction = puts.fold(Transaction::new(), |transaction, record| {
+                transaction.put(record, Expect::Absent)
+            });
+            store.commit(transaction).expect("the records land");
+        }
+        drop(store);
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let operations = count_operations(&mut connection);
+        let store = SqliteStore::from_connection(connection, fixed(AT)).expect("open the store");
+        let entries = rest.entries();
+        let cursors = entries.each_ref().map(|entry| {
+            let keys = keys_under(&store, entry);
+            assert_eq!(keys.len(), matches, "{entry:?} holds every crowded record");
+            keys[keys.len() - TAIL - 1].clone()
+        });
+        let (Key::Event(event), Key::Wait(wait)) = (cursors[2].clone(), cursors[4].clone()) else {
+            panic!("the cursors are an event and a wait: {cursors:?}");
+        };
+        operations.store(0, Ordering::Relaxed);
+        let mut costs = Vec::new();
+        let mut cost = |read: String, rows: usize, want: usize| {
+            assert_eq!(rows, want, "{read} on store {name}");
+            costs.push((read, operations.swap(0, Ordering::Relaxed)));
+        };
+        for ((label, entry), cursor) in REST.iter().zip(&entries).zip(&cursors) {
+            let first = store.records_with(entry, None, short);
+            let rows = first.expect("a first page answers").len();
+            cost(format!("{label}, first page"), rows, TAIL);
+            let deep = store.records_with(entry, Some(cursor), PageLimit::MAX);
+            let rows = deep.expect("a deep page answers").len();
+            cost(format!("{label}, deep page"), rows, TAIL);
+        }
+        let found = store.event_by_delivery(&rest.delivery);
+        let rows = usize::from(found.expect("the delivery read answers").is_some());
+        cost("event_by_delivery".to_owned(), rows, 1);
+        let id = rest.correlation;
+        let first = store.pending_events_by_correlation(id, None, short);
+        let rows = first.expect("a first page answers").len();
+        cost(
+            "pending_events_by_correlation, first page".to_owned(),
+            rows,
+            TAIL,
+        );
+        let deep = store.pending_events_by_correlation(id, Some(event), PageLimit::MAX);
+        let rows = deep.expect("a deep page answers").len();
+        cost(
+            "pending_events_by_correlation, deep page".to_owned(),
+            rows,
+            TAIL,
+        );
+        let first = store.open_waits_of_task(rest.owner, None, short);
+        let rows = first.expect("a first page answers").len();
+        cost("open_waits_of_task, first page".to_owned(), rows, TAIL);
+        let deep = store.open_waits_of_task(rest.owner, Some(wait), PageLimit::MAX);
+        let rows = deep.expect("a deep page answers").len();
+        cost("open_waits_of_task, deep page".to_owned(), rows, TAIL);
+        let summary = store.pending_event_summary(&rest.source);
+        let rows = summary.expect("the summary answers").count();
+        cost("pending_event_summary".to_owned(), rows, matches);
+        measured.push(costs);
+    }
+    let mut grown = Vec::new();
+    for ((read, a), (_, b)) in measured[0].iter().zip(&measured[1]) {
+        println!("indexed: {read}: {a} engine operations, {b} with ten times the matches");
+        assert!(*a > 0 && *b > 0, "{read} costs engine operations: {a}, {b}");
+        if a.abs_diff(*b) > SLACK {
+            grown.push(read.as_str());
+        }
+    }
+    assert_eq!(grown, WALKS, "the reads that grow with the matching rows");
+    case.remove();
+}
