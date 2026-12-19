@@ -1443,6 +1443,7 @@ fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id(
     assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
     let asked = runner.poll(run, task());
     assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+    assert_eq!(runner.poll(run, task()), asked, "a repeat of the poll");
     assert_eq!(runner.log(run), [RunEvent::Asked(1)]);
     assert_eq!(runner.answer(run, task(), 1, reply.clone()), Ok(()));
     assert_eq!(runner.log(run), Vec::new(), "the exit empties the log");
@@ -1470,6 +1471,81 @@ fn a_runner_made_to_drop_ended_logs_empties_the_log_at_the_end_and_keeps_the_id(
     assert_eq!(runner.log(second), Vec::new(), "the stop empties the log");
     assert_eq!(capacity(second), 0, "the stop releases the log's list");
     assert_eq!(runner.runs(), [run, second]);
+
+    let third = id(0, 3);
+    assert_eq!(runner.submit(third, task()), Ok(Submitted::New));
+    assert_eq!(runner.stop(third, task()), Ok(()));
+    let ended = runner.poll(third, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+    assert_eq!(runner.log(third), Vec::new(), "the stop logs no end");
+    assert_eq!(runner.runs(), [run, second, third]);
+
+    runner.on_submit(Box::new(|_| Box::new(Exits)));
+    let fourth = id(0, 4);
+    assert_eq!(runner.submit(fourth, task()), Ok(Submitted::New));
+    let ended = runner.poll(fourth, task());
+    assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Exited)));
+    assert_eq!(runner.log(fourth), Vec::new(), "the exit logs no end");
+}
+
+struct Exits;
+
+impl ScriptedPeer for Exits {
+    fn next(&mut self, _reply: Option<&RunReply>) -> PeerMove {
+        PeerMove::Exit
+    }
+}
+
+struct StopsInItsMove {
+    runner: Weak<InMemoryRunner>,
+    run: CorrelationId,
+    after_stop: PeerMove,
+}
+
+impl ScriptedPeer for StopsInItsMove {
+    fn next(&mut self, reply: Option<&RunReply>) -> PeerMove {
+        let Some(reply) = reply else {
+            return PeerMove::Ask(RunRequest::ModelCall(Vec::new()));
+        };
+        let runner = self.runner.upgrade().expect("the test holds the runner");
+        let repeat = runner.answer(self.run, task(), 1, reply.clone());
+        assert_eq!(repeat, Ok(()), "a repeat during the move");
+        let live = [RunEvent::Asked(1), RunEvent::Answered(1, reply.clone())];
+        assert_eq!(runner.log(self.run), live, "the live log ahead of the stop");
+        assert_eq!(runner.stop(self.run, task()), Ok(()));
+        self.after_stop.clone()
+    }
+}
+
+#[test]
+fn a_stop_during_a_move_empties_the_log_of_a_runner_made_to_drop_ended_logs() {
+    let moves = [
+        PeerMove::Ask(RunRequest::ModelCall(vec![2])),
+        PeerMove::Exit,
+        PeerMove::Hang,
+    ];
+    for (draw, after_stop) in (1..).zip(moves) {
+        let run = id(0, draw);
+        let runner = Arc::new(InMemoryRunner::dropping_ended_logs());
+        let weak = Arc::downgrade(&runner);
+        runner.on_submit(Box::new(move |_| {
+            Box::new(StopsInItsMove {
+                runner: Weak::clone(&weak),
+                run,
+                after_stop: after_stop.clone(),
+            })
+        }));
+        assert_eq!(runner.submit(run, task()), Ok(Submitted::New));
+        let asked = runner.poll(run, task());
+        assert!(matches!(asked, Ok(RunPoll::Asked { seq: 1, .. })));
+        let reply = RunReply::Correlation(id(0, 0x21));
+        assert_eq!(runner.answer(run, task(), 1, reply), Ok(()));
+        let ended = runner.poll(run, task());
+        assert_eq!(ended, Ok(RunPoll::Ended(RunEnd::Stopped)));
+        assert_eq!(runner.log(run), Vec::new(), "the stop empties the log");
+        let capacity = runner.lock().runs[&run].log.capacity();
+        assert_eq!(capacity, 0, "the stop releases the log's list");
+    }
 }
 
 #[test]
