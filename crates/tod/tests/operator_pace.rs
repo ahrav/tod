@@ -3711,6 +3711,23 @@ fn cell_told(label: &str, span: (u64, u64), reads: &Reads, side: &Side) -> bool 
         spread(&mut status_ms),
         spread(&mut health_ms)
     );
+    let lives = side.lives();
+    if let Some(life) = lives.last() {
+        let fed = |at: &u64| (began..=fed_end).contains(at);
+        let runs = life.claims.iter().zip(&life.ends);
+        let runs = runs.filter(|(_, end)| fed(end));
+        let mut run: Vec<u64> = runs.map(|(claim, end)| end - claim).collect();
+        let seeks = life.ends.iter().zip(life.claims.iter().skip(1));
+        let seeks = seeks.filter(|(end, _)| fed(end));
+        let mut seek: Vec<u64> = seeks
+            .map(|(end, claim)| claim.saturating_sub(*end))
+            .collect();
+        println!(
+            "{label}: from a claim to its run's end ms {}; from an end to the next claim ms {}",
+            spread(&mut run),
+            spread(&mut seek)
+        );
+    }
     let last = reads.words.iter().rev().find(|word| word.at <= fed_end);
     println!(
         "{label}: the last status inside the feed read {:?}",
