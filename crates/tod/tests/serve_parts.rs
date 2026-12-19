@@ -3029,6 +3029,11 @@ mod the_host_reads {
                 "a value past u64",
             ),
             (limits("4096", "unlimited"), Some(4096), "the soft limit"),
+            (
+                limits("+4096", "unlimited"),
+                None,
+                "a sign ahead of the digits",
+            ),
         ];
         for (text, answer, row) in &rows {
             assert_eq!(limit(text.as_bytes()), *answer, "{row}");
@@ -3231,7 +3236,7 @@ mod the_file_limit_at_the_set_up {
 
     #[test]
     fn a_finite_limit_or_one_that_does_not_read_is_refused_ahead_of_every_open() {
-        for limit in [Some(4096), None] {
+        for (limit, found) in [(Some(4096), "4096 bytes"), (None, "unreadable")] {
             let case = Case::new("setup-file-limit");
             let refused = set_up_under(&case, limit).err();
             assert_eq!(
@@ -3240,6 +3245,17 @@ mod the_file_limit_at_the_set_up {
                 "{limit:?} on a root with no data"
             );
             assert_eq!(listing(case.dir()), Vec::new(), "{limit:?}: no var");
+            let fns = HostFns {
+                file_limit: answered,
+                ..fns()
+            };
+            let line = format!("stores: the process's file size limit: {found}");
+            assert_eq!(named(&case, fns), Some(line), "{limit:?}");
+            assert_eq!(
+                listing(case.dir()),
+                Vec::new(),
+                "{limit:?}: no var behind the line"
+            );
             drop(set_up(&case, &no_stops()).expect("the set-up builds"));
             let data = case.data();
             let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
