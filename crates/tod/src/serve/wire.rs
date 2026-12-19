@@ -118,6 +118,7 @@ pub fn wire(
     };
     let layout = match Layout::new(root) {
         Ok(layout) => layout,
+        Err(error) if super::layout::unread(&error) => return said("the run's user", error),
         Err(error) => return said(root.display(), error),
     };
     let clock = Arc::new(OsClock::system());

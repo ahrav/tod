@@ -152,6 +152,8 @@ pub enum FailedCall {
 /// once for each `stop` call, and `Ended` stands once, when the first cause is set.
 /// Each `stop` call under an accepted id for the run's task logs one `Stopped`; a refused `stop` returns ahead of
 /// the log.
+/// A runner made by `default()` logs the `Stopped` and `Ended` entries; a runner made by `dropping_ended_logs`
+/// logs the `Asked` and `Answered` entries of a live run alone, and the run's end empties its log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum RunEvent {
@@ -181,6 +183,7 @@ struct State {
     armed: Armed,
     order: Vec<CorrelationId>,
     runs: BTreeMap<CorrelationId, Run>,
+    drops_ended_logs: bool,
 }
 
 /// One armed failure for each `FailedCall`.
@@ -233,9 +236,13 @@ impl Run {
         }
     }
 
-    fn end(&mut self, cause: RunEnd) {
+    fn end(&mut self, cause: RunEnd, drops_log: bool) {
         self.phase = Phase::Ended(cause);
-        self.log.push(RunEvent::Ended(cause));
+        if drops_log {
+            self.log = Vec::new();
+        } else {
+            self.log.push(RunEvent::Ended(cause));
+        }
     }
 }
 
@@ -251,6 +258,13 @@ fn run_of(
 }
 
 impl InMemoryRunner {
+    #[must_use]
+    pub fn dropping_ended_logs() -> Self {
+        let runner = Self::default();
+        runner.lock().drops_ended_logs = true;
+        runner
+    }
+
     /// Sets the factory that makes the peer of each run submitted from this call on.
     pub fn on_submit(&self, make: Box<MakePeer>) {
         // The replaced factory's captures drop with the lock released.
@@ -301,6 +315,7 @@ impl InMemoryRunner {
     fn settle(&self, correlation: CorrelationId, peer: Box<dyn ScriptedPeer>, step: PeerMove) {
         let ended_peer = {
             let mut state = self.lock();
+            let drops_log = state.drops_ended_logs;
             let run = state
                 .runs
                 .get_mut(&correlation)
@@ -322,7 +337,7 @@ impl InMemoryRunner {
                         None
                     }
                     PeerMove::Exit => {
-                        run.end(RunEnd::Exited);
+                        run.end(RunEnd::Exited, drops_log);
                         Some(peer)
                     }
                 }
@@ -453,10 +468,13 @@ impl Runner for InMemoryRunner {
     fn stop(&self, run: CorrelationId, task: TaskId) -> Result<(), PortError> {
         let peer = {
             let mut state = self.lock();
+            let drops_log = state.drops_ended_logs;
             let run = run_of(&mut state.runs, run, task)?;
-            run.log.push(RunEvent::Stopped);
+            if !drops_log {
+                run.log.push(RunEvent::Stopped);
+            }
             if !matches!(run.phase, Phase::Ended(_)) {
-                run.end(RunEnd::Stopped);
+                run.end(RunEnd::Stopped, drops_log);
             }
             run.peer.take()
         };

@@ -144,10 +144,7 @@ fn state(found: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn unmade(dir: Option<&Path>, error: &io::Error) -> (String, String) {
-    let Some(dir) = dir else {
-        return ("the run's user".to_owned(), error.to_string());
-    };
+pub(super) fn unmade(dir: &Path, error: &io::Error) -> (String, String) {
     let found = fs::symlink_metadata(dir);
     let text = error.to_string();
     let found = if found.as_ref().is_err_and(|read| read.to_string() == text) {
@@ -351,7 +348,7 @@ fn open(
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = stores::run_user().map_err(refused(Reason::Stores, "the run's user"))?;
+    let uid = layout.user();
     for (path, dir, reason) in &parts {
         let found = fs::symlink_metadata(path);
         if !found.as_ref().is_ok_and(|found| kept(found, *dir, uid)) {
@@ -428,24 +425,16 @@ mod tests {
         let making = fs::create_dir(&var).expect_err("no parent of var");
         assert_eq!(read.to_string(), making.to_string());
         let named = var.display().to_string();
-        assert_eq!(
-            unmade(Some(&var), &making),
-            (named.clone(), read.to_string())
-        );
+        assert_eq!(unmade(&var, &making), (named.clone(), read.to_string()));
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            unmade(Some(&var), &denied),
-            (named, format!("{read}: {denied}"))
-        );
+        assert_eq!(unmade(&var, &denied), (named, format!("{read}: {denied}")));
         let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(absent.kind(), read.kind());
         assert_ne!(absent.to_string(), read.to_string());
         assert_eq!(
-            unmade(Some(&var), &absent),
+            unmade(&var, &absent),
             (var.display().to_string(), format!("{read}: {absent}"))
         );
-        let user = ("the run's user".to_owned(), denied.to_string());
-        assert_eq!(unmade(None, &denied), user);
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }

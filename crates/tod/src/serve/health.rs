@@ -1,8 +1,9 @@
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -10,8 +11,9 @@ use tod_core::ports::clock::Clock;
 
 use super::Stops;
 use super::args::Region;
-use super::layout::Layout;
+use super::layout::{DATA, HEALTH, Layout, TOD};
 use super::stop::Stop;
+use crate::operator::{LastWord, Process};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -113,6 +115,7 @@ pub struct HealthFile {
     region: Region,
     stops: Stops,
     last: Option<Status>,
+    kept: Option<File>,
 }
 
 impl HealthFile {
@@ -125,6 +128,7 @@ impl HealthFile {
             region,
             stops,
             last: None,
+            kept: None,
         }
     }
 
@@ -136,20 +140,27 @@ impl HealthFile {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         self.layout.make()?;
+        if self.kept.is_none() {
+            self.kept = File::open(self.layout.tod()).ok();
+        }
         let line = self.line(status, self.clock.now().as_millis());
         match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         (self.stops)(Stop::Cleared);
-        let mut file = OpenOptions::new()
+        drop(self.kept.take());
+        let created = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.layout.health_new())?;
-        file.set_permissions(Permissions::from_mode(0o600))?;
-        file.write_all(line.as_bytes())?;
-        drop(file);
+            .open(self.layout.health_new());
+        let written = created.and_then(|mut file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            file.write_all(line.as_bytes())
+        });
+        self.kept = File::open(self.layout.tod()).ok();
+        written?;
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -185,6 +196,83 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
     }
 }
 
+const WORD_BYTES: u64 = 4_096;
+
+#[derive(serde::Deserialize)]
+struct Word {
+    v: u8,
+    status: String,
+    #[serde(deserialize_with = "<Option<String> as serde::Deserialize>::deserialize")]
+    reason: Option<String>,
+    at_ms: u64,
+    pid: u32,
+}
+
+#[must_use]
+pub fn beside(data: &Path) -> Option<LastWord> {
+    let data = fs::canonicalize(data).ok()?;
+    if !data.ends_with(Path::new(TOD).join(DATA)) {
+        return None;
+    }
+    let health = data.parent()?.join(HEALTH);
+    if fs::symlink_metadata(&health).is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+        return None;
+    }
+    Some(last_word(&health).unwrap_or_default())
+}
+
+fn last_word(health: &Path) -> Option<LastWord> {
+    let flags = super::setup::SINK_FLAGS?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(health)
+        .ok()?;
+    let found = file.metadata().ok()?;
+    if !found.is_file() || found.len() > WORD_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(WORD_BYTES).read_to_string(&mut text).ok()?;
+    let line = text
+        .strip_suffix('\n')
+        .filter(|line| !line.contains('\n') && line.trim_start().starts_with('{'))?;
+    let word: Word = serde_json::from_str(line)
+        .ok()
+        .filter(|word: &Word| word.v == 1)?;
+    Some(LastWord {
+        status: Some(word.status),
+        reason: word.reason,
+        pid: Some(word.pid),
+        process: process(word.pid),
+        at_ms: Some(word.at_ms),
+    })
+}
+
+fn process(pid: u32) -> Process {
+    if !cfg!(target_os = "linux") {
+        return Process::Unknown;
+    }
+    let table = Path::new("/proc/self/stat").exists();
+    judge(fs::read(format!("/proc/{pid}/stat")), table)
+}
+
+fn judge(stat: io::Result<Vec<u8>>, table: bool) -> Process {
+    match stat {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && table => Process::Gone,
+        Err(_) => Process::Unknown,
+        Ok(stat) => {
+            let end = stat.iter().rposition(|&byte| byte == b')');
+            let after = end.and_then(|end| stat.get(end + 1..));
+            match after.and_then(|after| after.iter().find(|byte| !byte.is_ascii_whitespace())) {
+                Some(b'Z' | b'X') => Process::Gone,
+                Some(_) => Process::Live,
+                None => Process::Unknown,
+            }
+        }
+    }
+}
+
 /// The figures of one pass of the loop that the health document holds beside the file's members.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Figures {
@@ -197,6 +285,7 @@ pub struct Figures {
     pub oldest_pending_age_ms: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
+    pub passes: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -205,12 +294,15 @@ struct Document<'a> {
     status: &'a str,
     reason: Option<&'a str>,
     at_ms: Option<u64>,
+    host_ms: u64,
+    store_ahead_ms: Option<u64>,
     started_at_ms: u64,
     pid: u32,
     mode: &'a str,
     region: &'a str,
     paused: Option<bool>,
     leases_held: u8,
+    passes: u64,
     sources: [Source<'a>; 1],
     gate: Gate,
 }
@@ -249,17 +341,21 @@ impl HealthFile {
             Status::Unhealthy(reason) => Some(reason.word()),
             Status::Starting | Status::Healthy => None,
         };
+        let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
             status: status.word(),
             reason,
             at_ms: figures.at_ms,
+            host_ms,
+            store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
             started_at_ms: self.started_at_ms,
             pid: std::process::id(),
             mode: "shadow",
             region: self.region.as_str(),
             paused: figures.paused,
             leases_held: figures.leases_held,
+            passes: figures.passes,
             sources: [Source {
                 source: super::setup::SOURCE,
                 state: figures.state,
@@ -314,5 +410,50 @@ impl Shown {
         self.slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::judge;
+    use crate::operator::Process;
+
+    #[test]
+    fn a_stat_entry_reads_its_state_behind_the_last_parenthesis() {
+        let read = |stat: &[u8]| judge(Ok(stat.to_vec()), true);
+        assert_eq!(read(b"42 (tod) S 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) R 1 42"), Process::Live);
+        assert_eq!(read(b"42 (tod) Z 1 42"), Process::Gone);
+        assert_eq!(read(b"42 (tod) X 1 42"), Process::Gone);
+        assert_eq!(
+            read(b"42 (a) Z b) S 1 42"),
+            Process::Live,
+            "a name that holds `) Z`"
+        );
+        assert_eq!(
+            read(b"42 (\xff\xfe) Z 1 42"),
+            Process::Gone,
+            "a name outside UTF-8"
+        );
+        assert_eq!(
+            read(b"42 (\xff) S 1 42"),
+            Process::Live,
+            "a name outside UTF-8"
+        );
+        assert_eq!(read(b"42 (tod)"), Process::Unknown, "no state");
+        assert_eq!(read(b"42 (tod)  \n"), Process::Unknown, "a blank state");
+        assert_eq!(read(b"42 tod S"), Process::Unknown, "no parenthesis");
+    }
+
+    #[test]
+    fn an_absent_entry_is_gone_only_beside_a_readable_process_table() {
+        let absent = || Err(io::ErrorKind::NotFound.into());
+        assert_eq!(judge(absent(), true), Process::Gone);
+        assert_eq!(judge(absent(), false), Process::Unknown, "no process table");
+        let denied = || Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(judge(denied(), true), Process::Unknown);
+        assert_eq!(judge(denied(), false), Process::Unknown);
     }
 }

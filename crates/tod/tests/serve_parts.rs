@@ -2928,6 +2928,232 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(read(&case)["status"], "starting");
         case.finish(&[], &[]);
     }
+
+    #[test]
+    fn the_document_holds_the_hosts_clock_and_the_span_of_a_store_ahead() {
+        let case = Case::new("health-host");
+        let (file, clock) = health(&case, no_stops());
+        let figures = |at_ms| tod::serve::health::Figures {
+            at_ms,
+            paused: Some(false),
+            leases_held: 0,
+            state: "quiet",
+            accepted: Some(0),
+            pending: Some(0),
+            oldest_pending_age_ms: None,
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 0,
+        };
+        let read = |at_ms| {
+            let document = file.document(&figures(at_ms));
+            let value: serde_json::Value =
+                serde_json::from_slice(document.bytes()).expect("the document parses");
+            let member = |name: &str| {
+                let held = value.get(name).cloned();
+                held.unwrap_or_else(|| panic!("the document holds no member {name}"))
+            };
+            (member("host_ms"), member("store_ahead_ms"))
+        };
+        assert_eq!(
+            read(Some(START + 60_007)),
+            ((START + 7).into(), 60_000.into())
+        );
+        assert_eq!(
+            read(Some(START + 3)),
+            ((START + 7).into(), 0.into()),
+            "a store behind the host"
+        );
+        assert_eq!(read(None), ((START + 7).into(), serde_json::Value::Null));
+        clock.advance(1_000);
+        assert_eq!(
+            read(Some(START + 60_007)),
+            ((START + 1_007).into(), 59_000.into()),
+            "the host's clock read at the document"
+        );
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_create_that_fails_takes_the_kept_descriptor_again() {
+        let case = Case::new("health-kept");
+        let armed = Arc::new(Mutex::new(false));
+        let (planted, arm) = (temporary(&case), Arc::clone(&armed));
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Cleared = stop
+                && std::mem::take(&mut *locked(&arm))
+            {
+                fs::write(&planted, "planted\n").expect("an entry at the temporary name");
+            }
+        });
+        let (mut file, _) = health(&case, stops);
+        let tod = fs::canonicalize(case.tod()).expect("var/tod resolves");
+        let kept = || {
+            let held = fs::read_dir("/proc/self/fd").expect("the process's descriptors");
+            let held = held.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+            held.filter(|target| *target == tod).count()
+        };
+        file.write(Status::Starting).expect("a first write");
+        assert_eq!(kept(), 1, "the kept descriptor behind a write");
+        *locked(&armed) = true;
+        let refused = file.write(Status::Healthy).expect_err("the create fails");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(kept(), 1, "the kept descriptor behind a failed create");
+        assert_eq!(read(&case)["status"], "starting");
+        fs::remove_file(temporary(&case)).expect("the planted entry is removed");
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        assert_eq!(kept(), 1, "the kept descriptor behind the second write");
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "riscv64"
+        )
+    ))]
+    #[test]
+    fn the_status_reads_the_health_file_beside_its_data_directory() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use tod::operator::{LastWord, Process};
+        use tod::serve::health::beside;
+        let case = Case::new("health-beside");
+        let (mut file, _) = health(&case, no_stops());
+        let data = case.data();
+        fs::create_dir(&data).expect("a directory data");
+        assert_eq!(beside(&data), None, "a root with no file");
+        file.write(Status::Starting).expect("a write");
+        file.write(Status::Unhealthy(Reason::Spool))
+            .expect("a write");
+        let word = |status: &str, reason: Option<&str>, pid, process| LastWord {
+            status: Some(status.to_owned()),
+            reason: reason.map(str::to_owned),
+            pid: Some(pid),
+            process,
+            at_ms: Some(START + 7),
+        };
+        let own = std::process::id();
+        let unhealthy = word("unhealthy", Some("spool"), own, Process::Live);
+        assert_eq!(beside(&data), Some(unhealthy.clone()));
+        assert_eq!(
+            beside(&case.dir().join("var/tod/./data/")),
+            Some(unhealthy),
+            "the resolved name"
+        );
+        assert_eq!(beside(case.dir()), None, "a root that is no data directory");
+        assert_eq!(beside(&case.tod()), None, "var/tod itself");
+        let client = case.tod().join("client");
+        fs::create_dir(&client).expect("a directory beside data");
+        assert_eq!(beside(&client), None, "a directory beside data");
+        let other = case.dir().join("other");
+        fs::create_dir_all(other.join("data")).expect("a directory data outside var/tod");
+        fs::copy(path(&case), other.join("health.json")).expect("a health file beside it");
+        assert_eq!(
+            beside(&other.join("data")),
+            None,
+            "a directory data outside var/tod"
+        );
+        let mut reaped = std::process::Command::new("true").spawn().expect("a child");
+        let gone = reaped.id();
+        assert!(reaped.wait().expect("the child is reaped").success());
+        let line = |pid: u32| {
+            format!(
+                "{{\"v\":1,\"status\":\"healthy\",\"reason\":null,\"at_ms\":{},\"started_at_ms\":1,\"pid\":{pid},\"mode\":\"shadow\",\"region\":\"test-1\"}}\n",
+                START + 7
+            )
+        };
+        fs::write(path(&case), line(gone)).expect("a line by hand");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, gone, Process::Gone))
+        );
+        let dashes = Some(LastWord::default());
+        fs::write(path(&case), line(own).repeat(2)).expect("a file of two lines");
+        assert_eq!(beside(&data), dashes, "a file of two lines");
+        let split = line(own).replacen(",\"reason\"", ",\n\"reason\"", 1);
+        fs::write(path(&case), split).expect("one object over two lines");
+        assert_eq!(beside(&data), dashes, "one object over two lines");
+        let long = format!("{}{}", " ".repeat(4_096), line(own));
+        fs::write(path(&case), long).expect("a long file");
+        assert_eq!(beside(&data), dashes, "a file past 4,096 bytes");
+        let target = case.dir().join("target.json");
+        fs::write(&target, line(own)).expect("a regular file");
+        fs::remove_file(path(&case)).expect("the file is removed");
+        symlink(&target, path(&case)).expect("a link at the file's name");
+        assert_eq!(beside(&data), dashes, "a link to a regular file");
+        fs::remove_file(path(&case)).expect("the link is removed");
+        symlink(case.dir().join("absent.json"), path(&case)).expect("a link to no entry");
+        assert_eq!(beside(&data), dashes, "a link to an absent target");
+        fs::remove_file(path(&case)).expect("the link is removed");
+        fs::create_dir(path(&case)).expect("a directory at the file's name");
+        assert_eq!(beside(&data), dashes, "a directory at the file's name");
+        fs::remove_dir(path(&case)).expect("the directory is removed");
+        super::sv_05_setup_acts_by_what_it_finds::make_pipe(&path(&case));
+        assert_eq!(beside(&data), dashes, "a named pipe with no writer");
+        fs::set_permissions(path(&case), Permissions::from_mode(0o600))
+            .expect("the pipe takes a writer");
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0o4000)
+            .open(path(&case))
+            .expect("a reader that keeps the pipe's bytes");
+        fs::write(path(&case), line(own)).expect("a line into the pipe");
+        assert_eq!(beside(&data), dashes, "a named pipe that holds a line");
+        drop(reader);
+        fs::remove_file(path(&case)).expect("the pipe is removed");
+        let padded = |size: usize| {
+            let line = line(own);
+            format!("{}{line}", " ".repeat(size - line.len()))
+        };
+        fs::write(path(&case), padded(4_096)).expect("a file of 4,096 bytes");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, own, Process::Live)),
+            "a file of 4,096 bytes"
+        );
+        fs::write(path(&case), padded(4_096) + " ").expect("a file of 4,097 bytes");
+        assert_eq!(beside(&data), dashes, "a file of 4,097 bytes");
+        let refused = [
+            (
+                "no pid",
+                line(own).replacen(&format!(",\"pid\":{own}"), "", 1),
+            ),
+            ("no reason", line(own).replacen("\"reason\":null,", "", 1)),
+            (
+                "no status",
+                line(own).replacen("\"status\":\"healthy\",", "", 1),
+            ),
+            (
+                "no at_ms",
+                line(own).replacen(&format!("\"at_ms\":{},", START + 7), "", 1),
+            ),
+            ("no v", line(own).replacen("\"v\":1,", "", 1)),
+            ("no final newline", line(own).trim_end().to_owned()),
+            ("v 2", line(own).replacen("\"v\":1,", "\"v\":2,", 1)),
+            (
+                "an array",
+                format!("[1,\"healthy\",null,{},{own}]\n", START + 7),
+            ),
+        ];
+        for (name, text) in refused {
+            fs::write(path(&case), text).expect("a line by hand");
+            assert_eq!(beside(&data), dashes, "{name}");
+        }
+        fs::write(path(&case), line(own)).expect("a control line");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, own, Process::Live)),
+            "the control"
+        );
+        let health = other.join("health.json");
+        case.finish(&[target, health], &[data, other.join("data"), other]);
+    }
 }
 
 mod cq_17_one_lock_a_directory_at_a_time {
