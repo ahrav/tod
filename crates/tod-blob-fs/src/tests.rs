@@ -1110,6 +1110,16 @@ fn a_read_within_a_bound_judges_the_cell_it_is_handed_under_a_replaced_byte_coun
         Ok(0),
         "the handle's connection answers the replaced byte count"
     );
+    let projected = store.lock().open[&at].connection.query_row(
+        &crate::read::read_within(31),
+        [&hash.as_bytes()[..]],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+    );
+    assert_eq!(
+        projected,
+        Ok((0, payload.clone())),
+        "the statement reports zero for the full cell"
+    );
     for bound in [31, 0] {
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
