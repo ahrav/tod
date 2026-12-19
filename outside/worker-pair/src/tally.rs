@@ -16,6 +16,8 @@ pub struct Tally {
     conflicts: AtomicU64,
     unavailable: AtomicU64,
     streaks: [AtomicU64; LONGEST],
+    spend_conflicts: AtomicU64,
+    spend_streaks: [AtomicU64; LONGEST],
 }
 
 impl Tally {
@@ -43,10 +45,24 @@ impl Tally {
     }
 }
 
+impl Tally {
+    #[must_use]
+    pub fn spend_conflicts(&self) -> u64 {
+        self.spend_conflicts.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn spend_streaks(&self) -> Vec<u64> {
+        let read = |count: &AtomicU64| count.load(Ordering::SeqCst);
+        self.spend_streaks.iter().map(read).collect()
+    }
+}
+
 pub struct Counted {
     inner: Arc<dyn RecordStore>,
     tally: Arc<Tally>,
     streak: AtomicUsize,
+    spend_streak: AtomicUsize,
 }
 
 impl Counted {
@@ -56,6 +72,7 @@ impl Counted {
             inner,
             tally,
             streak: AtomicUsize::new(0),
+            spend_streak: AtomicUsize::new(0),
         }
     }
 }
@@ -124,6 +141,15 @@ impl RecordStore for Counted {
 
     fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
         let answer = self.inner.commit(transaction);
+        if matches!(answer, Err(CommitError::Conflict(Key::Spend(_)))) {
+            self.tally.spend_conflicts.fetch_add(1, Ordering::SeqCst);
+            self.spend_streak.fetch_add(1, Ordering::SeqCst);
+        } else {
+            let ended = self.spend_streak.swap(0, Ordering::SeqCst);
+            if ended > 0 {
+                self.tally.spend_streaks[ended.min(LONGEST) - 1].fetch_add(1, Ordering::SeqCst);
+            }
+        }
         self.tally.commits.fetch_add(1, Ordering::SeqCst);
         if matches!(answer, Err(CommitError::Conflict(_))) {
             self.tally.conflicts.fetch_add(1, Ordering::SeqCst);

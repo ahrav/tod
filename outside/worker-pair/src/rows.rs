@@ -129,6 +129,8 @@ pub struct Kept {
     pub commits: u64,
     pub conflicts: u64,
     pub streaks: Vec<u64>,
+    pub spend_conflicts: u64,
+    pub spend_streaks: Vec<u64>,
 }
 
 #[must_use]
@@ -147,5 +149,7 @@ pub fn kept(shelf: &Shelf, trace: &Trace, started: Instant) -> Kept {
         commits: shelf.tally().commits(),
         conflicts: shelf.tally().conflicts(),
         streaks: shelf.tally().streaks(),
+        spend_conflicts: shelf.tally().spend_conflicts(),
+        spend_streaks: shelf.tally().spend_streaks(),
     }
 }

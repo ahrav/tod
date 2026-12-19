@@ -721,6 +721,8 @@ fn many_workers_in_one_scope() {
         let (mut busy, mut left, mut held, mut short) = (0, 0, 0, 0);
         let (mut undone, mut faults, mut unavailable, mut log) = (0, 0, 0, 0);
         let (mut opens, mut open_ms) = (0, 0);
+        let (mut commits, mut conflicts, mut spend_conflicts) = (0, 0, 0);
+        let (mut streaks, mut spend_streaks) = ([0_u64; 8], [0_u64; 8]);
         let mut walls = Vec::new();
         let mut sums: BTreeMap<(u64, u64, usize), usize> = BTreeMap::new();
         for run in 1..=runs {
@@ -739,6 +741,15 @@ fn many_workers_in_one_scope() {
             opens += rows.kept.busy_opens;
             open_ms = open_ms.max(rows.kept.open_ms);
             walls.push(rows.kept.wall_ms);
+            commits += rows.kept.commits;
+            conflicts += rows.kept.conflicts;
+            spend_conflicts += rows.kept.spend_conflicts;
+            for (sum, more) in streaks.iter_mut().zip(&rows.kept.streaks) {
+                *sum += more;
+            }
+            for (sum, more) in spend_streaks.iter_mut().zip(&rows.kept.spend_streaks) {
+                *sum += more;
+            }
             let sum = (rows.spent.settled, rows.billed, rows.requests);
             *sums.entry(sum).or_default() += 1;
             let odd = done != play.arrivals
@@ -779,5 +790,10 @@ fn many_workers_in_one_scope() {
                 "{label}: settled {settled}, billed {billed}, {requests} requests: {times} runs"
             );
         }
+        println!(
+            "{label}: {commits} commits through the workers' handles, {conflicts} answered Conflict, \
+             {spend_conflicts} of them on the spend row; runs of 1 to 8 or more conflicts in a row on one \
+             handle: {streaks:?}; on the spend row: {spend_streaks:?}"
+        );
     }
 }
