@@ -1,6 +1,13 @@
 //! The scenarios a case runs.
 
+pub mod authority;
+pub mod bound;
 pub mod burst;
+pub mod early;
+pub mod refusals;
+pub mod repeats;
+pub mod replies;
+pub mod strays;
 pub mod tasks;
 pub mod waits;
 
