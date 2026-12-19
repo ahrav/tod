@@ -5781,7 +5781,7 @@ fn pending_of_holds_its_rules(
         .expect("an event with a task in another compartment");
     let changed = Event {
         task: lent.task,
-        correlation_id: lent.correlation_id,
+        correlation_id: Some(correlation_id(mint)),
         compartment: lent.compartment,
         ..fixture[plain].clone()
     };
@@ -7427,6 +7427,7 @@ mod tests {
         WithHalvesAPendingPageUnderTheLargestLimit,
         PendingLosesTheTask,
         PendingLosesTheCorrelation,
+        PendingRepeatsTheFirstCorrelation,
         PendingTakesTheFirstCompartment,
         PendingKeepsEveryStatusPastACursor,
         PendingAddsAnotherSource,
@@ -7714,6 +7715,12 @@ mod tests {
             }
             if self.fault == Fault::PendingLosesTheCorrelation {
                 rows.iter_mut().for_each(|row| row.correlation_id = None);
+            }
+            if self.fault == Fault::PendingRepeatsTheFirstCorrelation {
+                let first = rows.iter().find_map(|row| row.correlation_id);
+                for row in &mut rows {
+                    row.correlation_id = row.correlation_id.and(first);
+                }
             }
             Ok(rows)
         }
@@ -9084,6 +9091,7 @@ mod tests {
                 | Fault::PendingPassesTheLimit
                 | Fault::PendingLosesTheTask
                 | Fault::PendingLosesTheCorrelation
+                | Fault::PendingRepeatsTheFirstCorrelation
                 | Fault::PendingTakesTheFirstCompartment
                 | Fault::PendingKeepsEveryStatusPastACursor
                 | Fault::PendingKeepsEveryStatusOnAFirstPage
@@ -10521,6 +10529,10 @@ mod tests {
             (Fault::PendingLosesATaskWithNoCorrelation, PENDING_TASK),
             (Fault::PendingMatchesASourcePrefix, PENDING_EQUAL),
             (Fault::PendingKeepsItsFirstSource, PENDING_EQUAL),
+            (
+                Fault::PendingRepeatsTheFirstCorrelation,
+                PENDING_CORRELATION,
+            ),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);
