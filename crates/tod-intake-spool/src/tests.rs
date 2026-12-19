@@ -12199,12 +12199,15 @@ fn stepped(
                 }
                 _ => return Authorization::Allow,
             };
+            let armed = state.load(Ordering::Relaxed) >= 1;
             let first = name == "BEGIN"
                 && state
                     .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok();
-            if first || state.load(Ordering::Relaxed) == 2 {
+            if armed {
                 seen.lock().expect("the record's lock").push((name, 0));
+            }
+            if first || state.load(Ordering::Relaxed) == 2 {
                 (at.lock().expect("the hook's lock"))(name);
             }
             Authorization::Allow
@@ -12598,21 +12601,7 @@ fn a_first_open_refuses_a_log_header_of_other_salts_whose_checksum_holds() {
     let (dir, _) = two_commits(&mut case, false);
     let (main, mut copy) = files(&dir);
     let big = copy[3] & 1 == 1;
-    for (at, by) in [(12, u32::MAX), (16, 1), (20, 1)] {
-        let four = [copy[at], copy[at + 1], copy[at + 2], copy[at + 3]];
-        let word = if big {
-            u32::from_be_bytes(four)
-        } else {
-            u32::from_le_bytes(four)
-        };
-        let moved = word.wrapping_add(by);
-        let bytes = if big {
-            moved.to_be_bytes()
-        } else {
-            moved.to_le_bytes()
-        };
-        copy[at..at + 4].copy_from_slice(&bytes);
-    }
+    moved(&mut copy, &[(12, u32::MAX), (16, 1), (20, 1)]);
     let sum = |log: &[u8]| summed(big, (0, 0), &log[..24]);
     assert_eq!(
         sum(&copy),
@@ -12730,6 +12719,13 @@ fn the_comparison_refuses_index_header_copies_that_differ_and_reads_no_log_at_a_
             Err(REFUSAL),
             "equal copies whose own checksum differs",
         ),
+        (
+            second_word(made(0)),
+            second_word(made(0)),
+            0,
+            Err(REFUSAL),
+            "equal copies whose own checksum differs in its second word alone",
+        ),
     ] {
         let mut header = vec![0; 136];
         header[..48].copy_from_slice(&first);
@@ -12799,6 +12795,11 @@ fn unset(mut copy: Vec<u8>) -> Vec<u8> {
 
 fn unsummed(mut copy: Vec<u8>) -> Vec<u8> {
     copy[40] ^= 1;
+    copy
+}
+
+fn second_word(mut copy: Vec<u8>) -> Vec<u8> {
+    copy[44] ^= 1;
     copy
 }
 
@@ -13271,5 +13272,181 @@ fn a_second_step_reads_through_the_held_descriptor_and_keeps_the_processs_locks_
     );
     drop(first);
     assert_eq!(shared(&dir), (0, 0, 0), "behind the first handle's drop");
+    case.remove();
+}
+
+fn moved(log: &mut [u8], moves: &[(usize, u32)]) {
+    let big = log[3] & 1 == 1;
+    for &(at, by) in moves {
+        let four = [log[at], log[at + 1], log[at + 2], log[at + 3]];
+        let word = if big {
+            u32::from_be_bytes(four)
+        } else {
+            u32::from_le_bytes(four)
+        };
+        let word = word.wrapping_add(by);
+        let bytes = if big {
+            word.to_be_bytes()
+        } else {
+            word.to_le_bytes()
+        };
+        log[at..at + 4].copy_from_slice(&bytes);
+    }
+}
+
+fn running(log: &[u8], page: usize) -> (u32, u32) {
+    let big = log[3] & 1 == 1;
+    let mut sum = summed(big, (0, 0), &log[..24]);
+    for frame in log[32..].chunks(page + 24) {
+        sum = summed(big, summed(big, sum, &frame[..8]), &frame[24..]);
+    }
+    sum
+}
+
+#[test]
+fn a_first_open_refuses_a_log_whose_last_page_differs_in_one_word_of_the_checksum() {
+    for (name, moves, same, leg) in [
+        (
+            "sum-second-word",
+            &[(4, 1)][..],
+            (true, false),
+            "the checksum's second word alone",
+        ),
+        (
+            "sum-first-word",
+            &[(8, 1), (4, u32::MAX)][..],
+            (false, true),
+            "the checksum's first word alone",
+        ),
+    ] {
+        let mut case = case(name);
+        let (dir, _) = two_commits(&mut case, false);
+        let (main, live) = files(&dir);
+        let mut copy = live.clone();
+        let moves = moves.iter().map(|&(back, by)| (live.len() - back, by));
+        moved(&mut copy, &moves.collect::<Vec<_>>());
+        let (was, now) = (running(&live, 4_096), running(&copy, 4_096));
+        assert_eq!(
+            (was.0 == now.0, was.1 == now.1),
+            same,
+            "{leg}: the device's copy sums to the live log's checksum in its other word"
+        );
+        let (log, image) = (log_of(&dir), copy.clone());
+        let stop = once(move || overwrite(&log, &image));
+        let open = stepped(&dir, false, || {}, stop);
+        let read = [arrival("first"), arrival("a")];
+        refused_open(&dir, open, (&main, &copy), &read, leg);
+        case.remove();
+    }
+}
+
+#[test]
+fn a_first_open_refuses_a_log_header_whose_one_salt_differs_and_whose_checksum_holds() {
+    for (name, moves, same, leg) in [
+        (
+            "first-salt",
+            [(8, u32::MAX), (12, 1), (16, 1)],
+            (false, true),
+            "the first salt alone",
+        ),
+        (
+            "second-salt",
+            [(8, 1), (12, u32::MAX - 1), (20, 1)],
+            (true, false),
+            "the second salt alone",
+        ),
+    ] {
+        let mut case = case(name);
+        let (dir, _) = two_commits(&mut case, false);
+        let (main, live) = files(&dir);
+        let mut copy = live.clone();
+        moved(&mut copy, &moves);
+        let sum = |log: &[u8]| summed(log[3] & 1 == 1, (0, 0), &log[..24]);
+        assert_eq!(
+            (
+                sum(&copy) == sum(&live),
+                copy[16..20] == live[16..20],
+                copy[20..24] == live[20..24]
+            ),
+            (true, same.0, same.1),
+            "{leg}: the header's checksum holds and its other salt is the live log's"
+        );
+        let (log, image) = (log_of(&dir), copy.clone());
+        let stop = once(move || overwrite(&log, &image));
+        let open = stepped(&dir, false, || {}, stop);
+        assert_eq!(
+            positioned(),
+            [("read", 0, 32)],
+            "{leg}: the step reads the log's header alone and writes nothing ahead of the refusal"
+        );
+        refused_open(&dir, open, (&main, &copy), &[arrival("first")], leg);
+        case.remove();
+    }
+}
+
+#[test]
+fn an_open_holds_its_attempts_share_ahead_of_its_checks_connection() {
+    let mut case = case("share-ahead-of-check");
+    let (dir, _) = two_commits(&mut case, false);
+    let file = std::fs::canonicalize(&dir)
+        .expect("the spool path")
+        .join(FILE_NAME);
+    let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+    let (at, read) = (file.clone(), std::rc::Rc::clone(&seen));
+    let count: Box<dyn FnOnce()> = Box::new(move || read.set(Some(shares(&at))));
+    BEFORE_READ.set(Some((super::sidecar(&file, "-journal"), 1, count)));
+    let handle = IntakeSpool::open(&dir).expect("a first open beside no handle");
+    assert_eq!(
+        seen.get(),
+        Some(Some(1)),
+        "the attempt's share stands at the check's second read of the journal's entry, ahead of the check's \
+         connection"
+    );
+    drop(handle);
+    assert_eq!(shares(&file), None, "behind the drop no entry");
+    case.remove();
+}
+
+fn other_order(log: &[u8], page: usize) -> Vec<u8> {
+    let mut copy = log.to_vec();
+    copy[3] ^= 1;
+    let big = copy[3] & 1 == 1;
+    let mut sum = summed(big, (0, 0), &copy[..24]);
+    copy[24..28].copy_from_slice(&sum.0.to_be_bytes());
+    copy[28..32].copy_from_slice(&sum.1.to_be_bytes());
+    for at in (32..copy.len()).step_by(page + 24) {
+        let frame = &mut copy[at..at + 24 + page];
+        sum = summed(big, summed(big, sum, &frame[..8]), &frame[24..]);
+        frame[16..20].copy_from_slice(&sum.0.to_be_bytes());
+        frame[20..24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    copy
+}
+
+#[test]
+fn a_first_open_passes_a_log_whose_checksum_words_stand_in_the_other_byte_order() {
+    let mut case = case("other-order");
+    let (dir, _) = two_commits(&mut case, false);
+    let live = files(&dir).1;
+    let copy = other_order(&live, 4_096);
+    assert!(
+        copy[3] != live[3]
+            && chained(&copy, 4_096)
+            && running(&copy, 4_096) != running(&live, 4_096),
+        "the log's magic number names the other word order, its frames chain under it, and its checksum is \
+         not the live log's"
+    );
+    overwrite(&log_of(&dir), &copy);
+    let length = log_length(&dir);
+    let open = stepped(&dir, false, || {}, |_| {});
+    let logged = open.logged.clone();
+    let read = [arrival("first"), arrival("a"), arrival("b")];
+    let handle = passed_open(&dir, open, length, &read, "the other word order");
+    assert_eq!(
+        logged,
+        Some(copy),
+        "the log's bytes at the step's sync are those of before the open"
+    );
+    drop(handle);
     case.remove();
 }

@@ -219,15 +219,17 @@ ahead of it off the device. An append whose sync failed can be absent; that appe
 
 ## The evidence
 
-Fifteen unit cases of the crate open through the open's private body with an authorizer on the kept connection
-that records, from the step's `BEGIN IMMEDIATE` on (the first `BEGIN` behind the directory's sync), each
-transaction statement and each checkpoint statement it prepares, and with the open's sync function, which records
-each call with the log's length. Twelve of them came with this rule and three with its first review. A case of a
+Eighteen unit cases of the crate open through the open's private body with an authorizer on the kept connection
+that records, from the directory's sync on, each transaction statement and each checkpoint statement it
+prepares, and with the open's sync function, which records each call with the log's length from the step's
+`BEGIN IMMEDIATE` on (the first `BEGIN` behind the directory's sync). Twelve of them came with this rule, three
+with its first review and three with its probe, which moved the record's start from the step's `BEGIN` to the
+directory's sync, so that a checkpoint statement ahead of the lock stands in every such case's record. A case of a
 device's copy writes that copy over the live log at the step's `BEGIN` through a descriptor of its own: the bytes
 of an earlier state of that log, with zeros behind the copy's end up to the live log's length, or the live log
-with one byte of a page changed. The cases of an index whose name is gone, has a second name or is a symbolic
+with a part of a page changed. The cases of an index whose name is gone, has a second name or is a symbolic
 link change the index's name at the directory's sync, and the controls change nothing. A refused open answers the
-comparison's refusal with `BEGIN` and `ROLLBACK` alone from the stop on; with
+comparison's refusal with `BEGIN` and `ROLLBACK` alone from the directory's sync on; with
 no connection left on the file the two files hold their bytes of before the open and the device's copy, and a
 plain open then reads exactly the deliveries the device holds. The cases are a drop of the last append (refused;
 the later open reads `first` and `a`), its control (passed), a drop inside the third piece of a log of four pieces
@@ -248,7 +250,15 @@ next open runs the step whole), legs of the made index for a header of zeros, an
 header whose own checksum differs, a call with no share and a new file at the index's name, and three cases with
 no stop: the share count that the kept connection's open meets, for a first open and for a join; on Linux the
 entry and the crate's descriptor read inside the kept connection's close; and on Linux a second step through the
-held descriptor beside a handle whose lock on the index stays. Seventeen landed cases move by the four
+held descriptor beside a handle whose lock on the index stays. The probe added a log whose last page differs so
+that one word of the checksum alone differs from the admitted one, the second word in one leg and the first in the
+other (each refused; the later open reads `first` and `a`), a log header whose one salt differs and whose checksum
+holds, the first salt in one leg and the second in the other (each refused behind the header's one read; `first`
+alone), a log that the case writes again ahead of the open with its checksum words in the byte order that the
+host's engine does not write, its magic number and stored checksums set for that order (passed, with every
+delivery), a leg of the made index for a header whose own checksum differs in its second word alone, and a case
+with no stop: the share count read at the check's read of the journal's entry, ahead of the check's connection.
+Seventeen landed cases move by the four
 sentences of this rule: the count from the index header under the lock, nothing of the log at a count of 0, a cut
 log refused at the comparison's step text, and the write by the header and then pieces of whole frames. The
 description names each with its old and its new expectation and the run that showed it red.
@@ -359,7 +369,7 @@ a clean close with the close checkpoint held, and no case of the comparison fail
 case holds a failed open or read of the index as apart from its
 absent name; the index header's two copies differing through an open, which the engine repairs at the step's
 `BEGIN IMMEDIATE`; a failed read of the log's length; a failed read or write of a piece of frames behind the
-header's; a log cut between the length's read and a piece's read; the
-big-endian order of the checksum's words; a share dropped outside the list's lock, which needs a second thread's
+header's; a log cut between the length's read and a piece's read; a share dropped outside the list's lock,
+which needs a second thread's
 take between the removal and the close; an entry at the index's name that changes between the step's metadata
 read and its open; or a share taken behind the connection's open in `create`.
