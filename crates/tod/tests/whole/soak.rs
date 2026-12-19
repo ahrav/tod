@@ -373,6 +373,7 @@ pub fn feed(root: &Path) {
         }
     };
     line(format!("o t_ms={} ino={} why=start", unix_ms(), spool_file(root)));
+    let mut held = spool_file(root);
     let reopen = number(REOPEN).map(|every| every as u64);
     let stop = root.join(FEED_STOP);
     let (began, mut appended, mut refused) = (Instant::now(), count_of(&root.join(APPENDED)), 0_u64);
@@ -392,7 +393,8 @@ pub fn feed(root: &Path) {
             keep(&count, appended);
             if open {
                 spool = spool_of(root, limit);
-                line(format!("o t_ms={} ino={} why=order", unix_ms(), spool_file(root)));
+                held = spool_file(root);
+                line(format!("o t_ms={} ino={held} why=order", unix_ms()));
             }
         }
         let phase = if at < steady { "steady" } else { "ceiling" };
@@ -420,10 +422,11 @@ pub fn feed(root: &Path) {
         let goal = usize::try_from(number).expect("a goal's number");
         if reopen.is_some_and(|every| calls % every == 0) {
             spool = spool_of(root, limit);
+            held = spool_file(root);
         }
         match spool.append(&source(), &arrival(goal, bytes)) {
             Ok(at) => {
-                line(format!("a t_ms={} goal={goal} ok={}", unix_ms(), at.get()));
+                line(format!("a t_ms={} goal={goal} ok={} ino={held}", unix_ms(), at.get()));
                 if again {
                     repeats += 1;
                 } else {
@@ -439,7 +442,8 @@ pub fn feed(root: &Path) {
                 }
                 std::thread::sleep(Duration::from_millis(5));
                 spool = spool_of(root, limit);
-                line(format!("o t_ms={} ino={} why=refused", unix_ms(), spool_file(root)));
+                held = spool_file(root);
+                line(format!("o t_ms={} ino={held} why=refused", unix_ms()));
             }
         }
     }
