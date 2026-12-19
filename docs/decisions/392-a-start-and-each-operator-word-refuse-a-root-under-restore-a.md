@@ -15,8 +15,9 @@ the function answers nothing, and the lease's open judges the root. A root that 
 and the stores' open refuses such a root. Where the name is not found the function answers nothing. Where an entry
 stands it answers the refusal `stores: <the entry's path>: the mark of a root under restore`. Where the read fails
 for another cause it answers the refusal with the error's own text as its last field, so a read that cannot tell
-refuses. The function opens nothing and lists nothing. It and the method `stores::Lock::holds` are the public items
-of this decision, since the binary calls both; the constants `layout::RESTORING` and `layout::STAGING`, which
+refuses. The function opens nothing and lists nothing. It and the methods `stores::Lock::holds` and
+`stores::Lock::stands` are the public items of this decision, since the binary calls the function and `stands`,
+and `stands` reads `holds`; the constants `layout::RESTORING` and `layout::STAGING`, which
 supplies the prefix of a staging name, and the function `Layout::foreign` are visible inside the crate.
 
 **The start.** In `setup::set_up_named`, behind the making of `var` and `var/tod` (`Layout::made`) and ahead of the
@@ -89,7 +90,8 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
   the directory `data` itself, which may be its one descriptor under the root, so the put-back's read counts it only
   where that read counts an open of the directory itself.
 - A word compares its lease with its root behind the second read and ahead of `stores::open`, by
-  `stores::Lock::holds`: the method answers whether the root, resolved as `stores::lock` resolves it, names the
+  `stores::Lock::stands`, which answers yes exactly where `stores::Lock::holds` answers yes. `holds` answers
+  whether the root, resolved as `stores::lock` resolves it, names the
   directory that the lease's own descriptor holds, by device and inode. Where it answers no or its read fails, the
   word drops the lease and ends as the second read ends it, with the fixed line `tod <word>: the stores did not
   open`, and opens no store. So a word that takes its lease behind the put-back's read of the holders and makes its

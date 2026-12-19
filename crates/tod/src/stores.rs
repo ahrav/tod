@@ -259,6 +259,13 @@ impl Lock {
         let named = fs::metadata(resolve(dir)?.join("."))?;
         Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
     }
+
+    /// `stands` returns `true` when `dir` resolves to the leased directory (same device and inode). A mismatch or
+    /// lookup error yields `false`.
+    #[must_use]
+    pub fn stands(&self, dir: &Path) -> bool {
+        self.holds(dir).unwrap_or(false)
+    }
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -1166,6 +1173,23 @@ mod tests {
         assert_eq!(held(&file), other, "a name of a regular file");
         drop(lease);
         case.remove(&[file], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn stands_is_true_for_the_locked_directory_and_false_for_another_and_for_a_failed_read() {
+        let case = scratch("stands");
+        let (dir, other) = (case.path().join("data"), case.path().join("other"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::create_dir(&other).expect("another directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let absent = case.path().join("absent");
+        let read = lease.holds(&absent).map_err(|error| error.kind());
+        assert_eq!(read, Err(ErrorKind::NotFound), "a read that fails");
+        let answers = [&dir, &other, &absent].map(|path| lease.stands(path));
+        assert_eq!(answers, [true, false, false]);
+        drop(lease);
+        case.remove(&[], &[dir, other, case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
 

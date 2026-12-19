@@ -7584,7 +7584,7 @@ mod cq_17_a_root_has_one_owning_process {
         let setup = std::fs::read_to_string(setup).expect("src/serve/setup.rs");
         let word = [
             "tod::serve::setup::restoring(root)",
-            "lease.holds(root)",
+            "lease.stands(root)",
             "stores::open(root)",
         ];
         let start = [
