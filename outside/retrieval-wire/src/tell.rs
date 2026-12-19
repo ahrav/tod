@@ -2,7 +2,7 @@ use crate::cases::{ALL, ANA, BEN, NOTES, config, make, provider};
 use crate::consumer::Consumer;
 use crate::flaw::Flaw;
 use crate::provider::{Outage, Stray};
-use crate::rows::rows;
+use crate::rows::{rows, two_valued};
 use crate::wire::{BindReply, BindingId, Key, Reply, Version};
 use crate::world::World;
 
@@ -34,6 +34,7 @@ pub struct Pair {
     pub right: &'static str,
     pub rows: Told,
     pub wide: Told,
+    pub two: Told,
 }
 
 type Lay = fn(&mut World);
@@ -84,6 +85,9 @@ fn finds() -> Vec<(&'static str, Lay)> {
         ("a hidden key", |world| {
             world.provider.put(NOTES, Key("z1"), "zebra");
             world.provider.hide(ANA, NOTES, Key("z1"));
+        }),
+        ("a denial of every source", |world| {
+            world.provider.controls.denied = ALL.into();
         }),
     ];
     lays.extend(shared());
@@ -210,12 +214,14 @@ pub fn pairs() -> Vec<Pair> {
         for right in seen[index + 1..].iter().filter(|right| right.at == left.at) {
             let wide = |seen: &Seen| seen.reply.as_ref().map(masked);
             let narrow = |seen: &Seen| wide(seen).as_ref().map(rows);
+            let two = |seen: &Seen| wide(seen).as_ref().map(two_valued);
             pairs.push(Pair {
                 at: left.at,
                 left: left.failure,
                 right: right.failure,
                 rows: told(narrow(left), narrow(right)),
                 wide: told(wide(left), wide(right)),
+                two: told(two(left), two(right)),
             });
         }
     }

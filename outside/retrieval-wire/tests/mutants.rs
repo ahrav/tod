@@ -1,5 +1,5 @@
 use retrieval_wire::cases::{Case, controls, plain, run};
-use retrieval_wire::flaw::{FLAWS, Flaw};
+use retrieval_wire::flaw::{FLAWS, Flaw, ROWS_ALONE};
 
 fn red(cases: &[Case], flaw: Flaw) -> Vec<&'static str> {
     let fails = |case: &&Case| run(case, flaw).is_err();
@@ -95,4 +95,33 @@ fn every_flaw_fails_a_case() {
         let reds = red(&plain, flaw).len() + red(&controls, flaw).len();
         assert!(reds > 0, "{flaw:?}");
     }
+}
+
+#[test]
+fn a_consumer_that_sees_the_rows_alone_fails_these_cases() {
+    let mut cases = plain();
+    cases.extend(controls());
+    let both = [
+        "find_keeps_the_limit",
+        "an_unsupported_version_is_refused",
+        "a_reply_to_an_earlier_bind_is_passed_over",
+    ];
+    let again = [
+        "a_denial_is_told_and_asked_once",
+        "a_gap_of_an_unneeded_source_is_recorded",
+    ];
+    let once = [
+        "a_part_is_told_from_the_whole",
+        "an_outage_of_a_source_is_told_and_asked_again",
+        "a_stated_outage_is_told",
+    ];
+    assert_eq!(ROWS_ALONE, [Flaw::RowsAsksAgain, Flaw::RowsAsksOnce]);
+    assert_eq!(
+        red(&cases, Flaw::RowsAsksAgain),
+        [both.as_slice(), &again].concat()
+    );
+    assert_eq!(
+        red(&cases, Flaw::RowsAsksOnce),
+        [both.as_slice(), &once].concat()
+    );
 }

@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::wire::{
-    BindReply, BindingId, Hit, Operation, ReadOutcome, Reply, RequestId, Source, SourceReport,
-    Version,
+    BindReply, BindingId, Coverage, Freshness, Hit, Operation, ReadOutcome, Reply, RequestId,
+    Source, SourceReport, Version,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,4 +46,18 @@ pub fn rows(reply: &Reply) -> Rows {
             outcome: read.outcome.clone(),
         },
     }
+}
+
+/// `two_valued` reads coverage `None` as `Part` and an absent freshness as `Current`.
+pub fn two_valued(reply: &Reply) -> Rows {
+    let mut narrow = rows(reply);
+    if let Rows::Found { sources, .. } = &mut narrow {
+        for report in sources.values_mut() {
+            if report.coverage == Coverage::None {
+                report.coverage = Coverage::Part;
+            }
+            report.freshness = report.freshness.or(Some(Freshness::Current));
+        }
+    }
+    narrow
 }

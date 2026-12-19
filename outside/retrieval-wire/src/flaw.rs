@@ -29,6 +29,8 @@ pub enum Flaw {
     RetriesDenial,
     DropsGaps,
     GoesOn,
+    RowsAsksAgain,
+    RowsAsksOnce,
 }
 
 pub const TOLD: &str =
@@ -74,3 +76,5 @@ pub const FLAWS: [(Flaw, &str, bool); 27] = [
     (Flaw::DropsGaps, RECORDED, false),
     (Flaw::GoesOn, RECORDED, false),
 ];
+
+pub const ROWS_ALONE: [Flaw; 2] = [Flaw::RowsAsksAgain, Flaw::RowsAsksOnce];

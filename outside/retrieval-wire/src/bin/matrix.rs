@@ -1,5 +1,5 @@
 use retrieval_wire::cases::{Case, controls, plain, run};
-use retrieval_wire::flaw::{FLAWS, Flaw};
+use retrieval_wire::flaw::{FLAWS, Flaw, ROWS_ALONE};
 
 fn red<'a>(cases: &[&'a Case], flaw: Flaw) -> Vec<&'a Case> {
     let fails = |case: &&&Case| run(case, flaw).is_err();
@@ -54,6 +54,12 @@ fn main() {
             names(&reds[2])
         );
         println!("lays\t{flaw:?}\t{}", lays(&reds[2]));
+    }
+    for flaw in ROWS_ALONE {
+        let all: Vec<&Case> = alone.iter().chain(&own).chain(&controls).copied().collect();
+        let fails = red(&all, flaw);
+        let (count, of) = (fails.len(), all.len());
+        println!("rows\t{flaw:?}\tfails {count} of {of}\t{}", names(&fails));
     }
     println!(
         "passed\tof {}\talone {}\town {}\tcontrol {}",

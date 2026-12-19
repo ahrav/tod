@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::flaw::Flaw;
 use crate::wire::{
-    Binding, BindingId, Key, Provenance, Refusal, Reply, RequestId, Revision, Source, Tick, Version,
+    Binding, BindingId, Cause, Key, Provenance, Refusal, Reply, RequestId, Revision, Source, Tick,
+    Version,
 };
 use crate::world::{Event, Link};
 
@@ -128,6 +129,27 @@ impl Consumer {
         }
     }
 
+    fn rows_alone(&self) -> Option<Cause> {
+        match self.flaw {
+            Flaw::RowsAsksAgain => Some(Cause::Unavailable),
+            Flaw::RowsAsksOnce => Some(Cause::Denied),
+            _ => None,
+        }
+    }
+
+    fn narrowed(&self, reply: Reply) -> Reply {
+        match (self.rows_alone(), reply) {
+            (Some(cause), Reply::Find(mut found)) => {
+                for gap in &mut found.gaps {
+                    gap.cause = cause;
+                }
+                found.cut = false;
+                Reply::Find(found)
+            }
+            (_, reply) => reply,
+        }
+    }
+
     pub(crate) fn await_reply(
         &mut self,
         link: &mut dyn Link,
@@ -147,7 +169,7 @@ impl Consumer {
                     let ours = reply.id() == Some(id);
                     let any = self.flaw == Flaw::AnyRequestId && reply.id().is_some();
                     if ours || any {
-                        return Waited::Reply(reply);
+                        return Waited::Reply(self.narrowed(reply));
                     }
                     self.record.push(Entry::Ignored(reply.id()));
                 }
