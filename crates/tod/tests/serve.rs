@@ -6071,6 +6071,12 @@ mod cq_17_a_root_has_one_owning_process {
         const ENTERED: &str = "@cq17 alone";
         let (_, module) = module_path!().split_once("::").expect("the case's module");
         let name = format!("{module}::{name}");
+        let thread = std::thread::current();
+        assert_eq!(
+            thread.name(),
+            Some(name.as_str()),
+            "the guard names its own case"
+        );
         if std::env::var(ALONE).as_deref() == Ok(name.as_str()) {
             println!("\n{ENTERED}");
             return false;
