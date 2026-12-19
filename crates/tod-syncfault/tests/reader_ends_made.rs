@@ -27,14 +27,15 @@ use tod::serve::setup::{self, Opened, source};
 use tod::serve::wire::{Fixed, service_ports};
 use tod::serve::{Host, READ_DEADLINE, References, Stops, entry};
 use tod::stores::{BLOBS, RECORDS};
+use tod_core::port_error::PortError;
 use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
-use tod_core::ports::intake::Arrival;
+use tod_core::ports::intake::{Arrival, Batch, Intake};
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventKind,
-    EventStatus, Key, Timestamp, Trigger, WaitState, WorkerId,
+    EventStatus, Key, Position, SourceId, Timestamp, Trigger, WaitState, WorkerId,
 };
 use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_intake_spool::IntakeSpool;
@@ -844,4 +845,206 @@ fn the_loop_leaves_open_a_wait_whose_completions_payload_is_absent() {
         open || status != 0,
         "status {status}, {health}, {wait:?}, {event:?}"
     );
+}
+
+// The place: the take-in at a second delivery of a key, over the spool's and the stores' files.
+
+fn mail(letter: u8) -> Arrival {
+    let key = DeliveryKey::new("d1").expect("a delivery key");
+    let kind = EventKind::new("feed.mail").expect("an event kind");
+    Arrival::new(key, kind, Vec::new(), vec![letter; LETTERS])
+}
+
+fn kernel_over(ports: Ports) -> Kernel {
+    let at = Timestamp::from_millis(1);
+    let worker = WorkerId::mint(at, 3).expect("an id time inside the range");
+    Kernel::new(ports, worker)
+}
+
+/// What the stores hold for the key `d1`: the letter of each stored event's payload, and whether the
+/// compartment answers a payload of 16,000 letters `c`.
+fn stored_for_the_key(opened: &Opened) -> (Vec<u8>, bool) {
+    let rows = opened.records.scan(RecordKind::Event);
+    let rows = rows.expect("the record store scans its events");
+    let mut letters = Vec::new();
+    let mut compartment = None;
+    for row in rows {
+        let Record::Event(event) = row.into_record() else {
+            panic!("a row of another kind under an event key");
+        };
+        let read = opened.blobs.get(event.compartment, &event.payload_hash);
+        let bytes = read
+            .expect("the payload reads")
+            .expect("the payload stands");
+        assert_eq!(bytes.len(), LETTERS);
+        letters.push(bytes[0]);
+        compartment = Some(event.compartment);
+    }
+    let other = ContentHash::of(&[b'c'; LETTERS]);
+    let compartment = compartment.expect("an event");
+    let other = opened.blobs.get(compartment, &other);
+    (
+        letters,
+        other.expect("the read of the other bytes").is_some(),
+    )
+}
+
+/// A repeat with other bytes under the key of a stored event: the take-in counts one duplicate, stores no
+/// event and no payload, acknowledges the repeat's position and leaves no failure on the cursor.
+#[test]
+fn a_repeat_with_other_bytes_is_acknowledged_as_a_duplicate_and_its_bytes_are_stored_nowhere() {
+    let root = a_root_with_a_pending_event("made-repeat-other");
+    let opened = root.open();
+    let repeat = opened.spool.append(&source(), &mail(b'c'));
+    let repeat = repeat.expect("the spool takes the repeat");
+    let kernel = kernel_over(root.ports(&opened, &Fixed::default()));
+    let took = kernel.intake(&source(), 8).expect("the repeat's take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (0, 1));
+    assert_eq!(opened.spool.acked(&source()), Ok(repeat));
+    assert_eq!(stored_for_the_key(&opened), (vec![b'b'], false));
+    let health = kernel
+        .intake_health(&source())
+        .expect("the source's health");
+    assert!(health.last_failure.is_none());
+    drop(kernel);
+    drop(opened);
+    let (status, out, _) = word(&root, "status");
+    assert_eq!(status, Some(0));
+    assert!(out.contains("last_failure_kind=-"), "{out}");
+}
+
+/// Two deliveries of one key stand unacknowledged in the spool. One take-in stores the first one's bytes as
+/// one event, counts the second a duplicate and acknowledges both positions.
+#[test]
+fn two_unacknowledged_deliveries_of_one_key_are_one_event_of_the_first_bytes() {
+    let root = Root::made("made-repeat-pair");
+    let opened = root.open();
+    let first = opened.spool.append(&source(), &mail(b'b'));
+    let first = first.expect("the spool takes the first delivery");
+    let second = opened.spool.append(&source(), &mail(b'c'));
+    let second = second.expect("the spool takes the second delivery");
+    assert!(
+        opened
+            .spool
+            .acked(&source())
+            .expect("the acknowledged position")
+            < first
+    );
+    let kernel = kernel_over(root.ports(&opened, &Fixed::default()));
+    let took = kernel.intake(&source(), 8).expect("the take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (1, 1));
+    assert_eq!(opened.spool.acked(&source()), Ok(second));
+    assert_eq!(stored_for_the_key(&opened), (vec![b'b'], false));
+}
+
+/// The same pair taken in by chunks of one arrival: the first take-in stores the event and acknowledges the
+/// first position, and the second counts the duplicate and acknowledges the second position.
+#[test]
+fn two_unacknowledged_deliveries_of_one_key_taken_in_one_at_a_time_are_one_event() {
+    let root = Root::made("made-repeat-pair-chunks");
+    let opened = root.open();
+    let first = opened.spool.append(&source(), &mail(b'b'));
+    let first = first.expect("the spool takes the first delivery");
+    let second = opened.spool.append(&source(), &mail(b'c'));
+    let second = second.expect("the spool takes the second delivery");
+    let kernel = kernel_over(root.ports(&opened, &Fixed::default()));
+    let took = kernel.intake(&source(), 1).expect("the first take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (1, 0));
+    assert_eq!(opened.spool.acked(&source()), Ok(first));
+    let took = kernel.intake(&source(), 1).expect("the second take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (0, 1));
+    assert_eq!(opened.spool.acked(&source()), Ok(second));
+    assert_eq!(stored_for_the_key(&opened), (vec![b'b'], false));
+}
+
+/// The spool behind a wrapper whose first acknowledgement answers a failure and reaches no spool.
+struct LostAck {
+    spool: Arc<IntakeSpool>,
+    lost: AtomicUsize,
+}
+
+impl Intake for LostAck {
+    fn read(&self, source: &SourceId, after: Position, max: usize) -> Result<Batch, PortError> {
+        self.spool.read(source, after, max)
+    }
+
+    fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+        if self.lost.fetch_add(1, Ordering::SeqCst) == 0 {
+            let lost = "the case's spool loses this acknowledgement";
+            return Err(PortError::new(PortErrorKind::Unavailable, lost));
+        }
+        self.spool.ack(source, through)
+    }
+}
+
+/// A first delivery whose event is stored and whose acknowledgement failed, so that it stands
+/// unacknowledged in the spool. Returns the root, its handles, the kernel and the first position.
+fn a_stored_delivery_that_stands_unacknowledged(name: &str) -> (Root, Opened, Kernel, Position) {
+    let root = Root::made(name);
+    let opened = root.open();
+    let first = opened.spool.append(&source(), &mail(b'b'));
+    let first = first.expect("the spool takes the first delivery");
+    let mut ports = root.ports(&opened, &Fixed::default());
+    ports.intake = Arc::new(LostAck {
+        spool: opened.spool.clone(),
+        lost: AtomicUsize::new(0),
+    });
+    let kernel = kernel_over(ports);
+    let took = kernel.intake(&source(), 8).expect("the first take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (1, 0));
+    assert!(
+        opened
+            .spool
+            .acked(&source())
+            .expect("the acknowledged position")
+            < first
+    );
+    (root, opened, kernel, first)
+}
+
+/// A repeat with other bytes arrives while the first delivery, whose event is stored, stands unacknowledged
+/// in the spool: the take-in reads the repeat alone, counts it a duplicate and acknowledges both positions.
+#[test]
+fn a_repeat_beside_a_stored_and_unacknowledged_first_delivery_is_a_duplicate_and_both_are_acknowledged()
+ {
+    let (_root, opened, kernel, _) =
+        a_stored_delivery_that_stands_unacknowledged("made-repeat-unacked");
+    let repeat = opened.spool.append(&source(), &mail(b'c'));
+    let repeat = repeat.expect("the spool takes the repeat");
+    let took = kernel.intake(&source(), 8).expect("the repeat's take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (0, 1));
+    assert_eq!(opened.spool.acked(&source()), Ok(repeat));
+    assert_eq!(stored_for_the_key(&opened), (vec![b'b'], false));
+}
+
+/// With no repeat, the next take-in reads no arrival and acknowledges the stored delivery's position.
+#[test]
+fn an_empty_take_in_acknowledges_a_stored_delivery_whose_acknowledgement_failed() {
+    let (_root, opened, kernel, first) =
+        a_stored_delivery_that_stands_unacknowledged("made-lost-ack");
+    let took = kernel.intake(&source(), 8).expect("the empty take-in");
+    assert_eq!((took.stored.len(), took.duplicates), (0, 0));
+    assert_eq!(opened.spool.acked(&source()), Ok(first));
+    assert_eq!(stored_for_the_key(&opened), (vec![b'b'], false));
+}
+
+/// The service's loop over the unacknowledged pair: one event, handled; the health document counts two
+/// accepted deliveries and none pending, and reads `healthy`.
+#[test]
+fn the_loop_over_two_unacknowledged_deliveries_of_one_key_handles_one_event_and_counts_two_accepted()
+ {
+    let root = Root::made("made-repeat-pair-loop");
+    let opened = root.open();
+    for letter in *b"bc" {
+        let appended = opened.spool.append(&source(), &mail(letter));
+        appended.expect("the spool takes the delivery");
+    }
+    drop(opened);
+    let served = root.serve();
+    assert_eq!(served.status, 0);
+    assert!(served.health.contains(HEALTHY), "{}", served.health);
+    assert!(served.handled(), "{:?}", served.events);
+    let members = [HEALTHY, QUIET, NONE_PENDING, "\"accepted\":2"];
+    assert!(reads(&served.document, &members), "{}", served.document);
+    assert_eq!(stored_for_the_key(&served.opened), (vec![b'b'], false));
 }
