@@ -12,7 +12,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1217,6 +1217,45 @@ fn a_start_ends_as_its_client_does_and_the_next_good_start_handles_each_arrival_
     let holding: Vec<&PathBuf> = found.iter().filter(holds).collect();
     println!("key: files_read={} holding={holding:?}", found.len());
     assert!(holding.is_empty(), "a file holds the key: {holding:?}");
+    case.finish();
+    side.finish();
+}
+
+#[test]
+fn a_client_that_opens_its_home_to_a_group_stops_its_next_read_and_the_next_start() {
+    let (case, side) = (Case::new("reads-home"), Case::new("reads-home-side"));
+    let mut walk = Walk::over(case.root(), side.root());
+    walk.good_start();
+    walk.nth += 1;
+    walk.feed(2);
+    let opens = format!("umask 002\n/usr/bin/mkdir -p \"$HOME/.aws/cli/cache\"\n{AT_ONCE}");
+    let names = Made::default().names;
+    for (name, plan, calls) in [("opens", opens.as_str(), 1), ("behind", AT_ONCE, 0)] {
+        walk.side.good();
+        walk.side.plan(KEY, plan);
+        let _ = walk.side.calls();
+        let mut run = walk.run(&walk.side.client, names);
+        let ended = run.settle();
+        let (health, made) = (run.health_line(), walk.side.calls());
+        let bits =
+            fs::symlink_metadata(walk.home.join(".aws")).map_or(0, |held| held.mode() & 0o777);
+        println!(
+            "home: name={name} end={:?} health=[{health}] calls={made:?} aws_mode={bits:o}",
+            ended.map(|(at, status)| (at, status.code())),
+        );
+        let code = ended.and_then(|(_, status)| status.code());
+        assert_eq!((code, made.len()), (Some(1), calls), "{name}: {health}");
+        assert!(health.ends_with(&format!("unhealthy/listener/{}", run.process.id())));
+    }
+    no_aws(case.root());
+    let next = walk.good_start();
+    let rows = rows(&walk.data, &walk.fed);
+    println!("home: name=removed next={next:?} {}", rows.line());
+    assert!(
+        rows.whole(walk.fed.len()),
+        "the root's rows: {}",
+        rows.line()
+    );
     case.finish();
     side.finish();
 }
