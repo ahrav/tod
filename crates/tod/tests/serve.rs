@@ -7446,6 +7446,10 @@ mod cq_17_a_root_has_one_owning_process {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_status_of_a_killed_service_names_its_process_as_gone() {
+        if reran_alone("the_status_of_a_killed_service_names_its_process_as_gone") {
+            return;
+        }
+
         let case = Case::new("serve-own-gone");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold");
