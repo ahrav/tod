@@ -1058,10 +1058,11 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn a_start_beside_an_entry_that_no_start_makes_builds_nothing_and_names_it() {
-        let rows: [(&[&str], &[&str], usize, &str); 5] = [
+        let rows: [(&[&str], &[&str], usize, &str); 6] = [
             (&["data.old"], &[], 0, "data.old"),
             (&["data.new"], &[], 0, "data.new"),
             (&["data.old", "data.new"], &[], 0, "data.new"),
+            (&["data.new", "data.old"], &[], 0, "data.new"),
             (&[], &["copy"], 0, "copy"),
             (&["setup-cut-0"], &[], 7, "setup-cut-0"),
         ];

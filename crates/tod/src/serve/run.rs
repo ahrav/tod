@@ -236,8 +236,6 @@ impl Faults {
         }
     }
 
-    /// `any` reads `IntakeSpool::is_dead` on the producer handle last; where a listener's worker holds that
-    /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
         self.first().is_some()
