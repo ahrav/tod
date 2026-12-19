@@ -15,11 +15,20 @@ pub struct Inside {
 }
 
 pub fn inside<C: Plays>(ports: (ClockKind, DrawKind), sides: Sides, player: Player) -> Inside {
-    played::<C>(ports, sides, player, false)
+    played::<C>(ports, sides, player, false, false)
 }
 
 pub fn cancelled<C: Plays>(ports: (ClockKind, DrawKind), sides: Sides, player: Player) -> Inside {
-    played::<C>(ports, sides, player, true)
+    played::<C>(ports, sides, player, true, false)
+}
+
+pub fn per_call<C: Plays>(
+    ports: (ClockKind, DrawKind),
+    sides: Sides,
+    player: Player,
+    cancels: bool,
+) -> Inside {
+    played::<C>(ports, sides, player, cancels, true)
 }
 
 fn played<C: Plays>(
@@ -27,6 +36,7 @@ fn played<C: Plays>(
     sides: Sides,
     player: Player,
     cancels: bool,
+    binds_between: bool,
 ) -> Inside {
     under(ports.0, ports.1, || {
         let mut world = world(sides, |_| {});
@@ -44,6 +54,10 @@ fn played<C: Plays>(
             world.provider.controls.delay = 6;
         }
         consumer.find(&mut world, "orion", &ALL, 9, 5);
+        world.provider.controls.delay = 0;
+        if binds_between {
+            consumer.bind(&mut world, ANA, &ALL, Some("s1"));
+        }
         world.provider.controls.delay = if cancels { 0 } else { 3 };
         let asker = Asker {
             principal: ANA,

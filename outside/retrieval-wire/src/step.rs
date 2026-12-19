@@ -38,7 +38,18 @@ pub enum Verdict {
 
 impl Consumer {
     pub fn gather(&mut self, link: &mut dyn Link, need: &Need) -> Verdict {
-        let mut tries = need.tries.max(1);
+        let verdict = self.gathered(link, need);
+        if self.picks.binds_each_step {
+            self.unbind();
+        }
+        verdict
+    }
+
+    fn gathered(&mut self, link: &mut dyn Link, need: &Need) -> Verdict {
+        let mut tries = match self.picks.one_try {
+            true => 1,
+            false => need.tries.max(1),
+        };
         let mut rebinds = u32::from(self.picks.rebinds);
         loop {
             tries -= 1;

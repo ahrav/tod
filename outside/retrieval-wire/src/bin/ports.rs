@@ -116,6 +116,8 @@ fn counted(counts: &Counts) -> String {
     )
 }
 
+#[path = "ports/call.rs"]
+mod call;
 #[path = "ports/ids.rs"]
 mod ids;
 #[path = "ports/more.rs"]
@@ -159,6 +161,9 @@ fn main() {
     }
     if runs("rule") {
         rule::by_rule(sequences, seeds);
+    }
+    if runs("call") {
+        call::call(sequences, seeds);
     }
     if runs("ids") {
         ids::ids(sequences, seeds);

@@ -107,6 +107,8 @@ pub struct Picks {
     pub rebinds_ahead: bool,
     pub ends_as_ruled: bool,
     pub new_id_in_binding: bool,
+    pub binds_each_step: bool,
+    pub one_try: bool,
 }
 
 impl Picks {
@@ -132,6 +134,8 @@ impl Picks {
         rebinds_ahead: false,
         ends_as_ruled: false,
         new_id_in_binding: false,
+        binds_each_step: false,
+        one_try: false,
     };
 
     pub const RULED: Picks = Picks {
@@ -181,5 +185,7 @@ impl Picks {
         rebinds_ahead: false,
         ends_as_ruled: false,
         new_id_in_binding: false,
+        binds_each_step: false,
+        one_try: false,
     };
 }

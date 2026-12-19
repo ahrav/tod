@@ -68,7 +68,7 @@ mod ends;
 mod inside;
 
 pub use ends::{Ending, Laid, ending, ending_of, seeded, seeded_by_rule, twinned, verdict_items};
-pub use inside::{Inside, cancelled, inside};
+pub use inside::{Inside, cancelled, inside, per_call};
 
 pub const COUNTER_BOUND: Player = Player {
     name: "ids from a counter, paired by the id and the binding",
@@ -134,6 +134,16 @@ pub const FRESH: Player = picked(
     "ruled, on the ports, sends no id twice under one binding",
     Picks {
         new_id_in_binding: true,
+        ..Picks::PORTED
+    },
+);
+
+pub const PER_STEP: Player = picked(
+    "on the ports, a binding for each step and no Bind behind an end",
+    Picks {
+        rebinds: false,
+        binds_each_step: true,
+        own_reads_local: true,
         ..Picks::PORTED
     },
 );

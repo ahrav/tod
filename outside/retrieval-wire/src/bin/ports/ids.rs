@@ -47,7 +47,7 @@ pub fn inside_rows() {
     }
 }
 
-const COARSE: [(&str, Ports); 5] = [
+pub const COARSE: [(&str, Ports); 5] = [
     (
         "a clock in seconds and a source whose low 80 bits are zero",
         (
