@@ -1285,7 +1285,9 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
         });
         let stages = [Confirmed, Failed, Unknown].map(Stage::Settled);
         let state = answer.as_ref().ok().copied();
-        hold(&sink, "the windows").push((state, stages.map(|stage| ctx.window(stage))));
+        let kept = [Dispatched, Confirmed].map(|state| ctx.window(Stage::Kept(state)));
+        let settled = stages.map(|stage| ctx.window(stage));
+        hold(&sink, "the windows").push((state, settled, kept));
         Some(taken(answer.map(|_| ())))
     });
     let mut dispatched = scenario(vec![vec![pump(), role]], one_arrival());
@@ -1300,7 +1302,12 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
     };
     let windows = hold(&seen, "the windows").clone();
     let text = report.failure_text().unwrap_or_default();
-    let [(looked, reached), (first, marked), (second, found)] = &windows[..] else {
+    let [
+        (looked, reached, behind),
+        (first, marked, sent),
+        (second, found, stored),
+    ] = &windows[..]
+    else {
         panic!("three dispatches: {windows:?} {text}");
     };
     let standing = |windows: &[Option<Window>; 3]| windows.map(|window| window.is_some());
@@ -1316,6 +1323,16 @@ fn the_window_of_a_settled_operation_ends_where_its_call_commits_or_reaches_the_
     );
     let expected = [true, false, false].map(|held| Some(window(held)));
     assert_eq!((*second, *found), (Some(Confirmed), expected), "{text}");
+    let read = |held: bool| Window {
+        passed: !held,
+        refused: held,
+        fresh: at(held, false),
+        ahead: at(held, true),
+    };
+    assert_eq!(*behind, [Some(read(true)), Some(read(false))], "{text}");
+    assert_eq!(*sent, [None, None], "{text}");
+    let expected = [Some(window(false)), Some(window(true))];
+    assert_eq!(*stored, expected, "{text}");
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

@@ -15,12 +15,12 @@ use tod_core::records::{
     CorrelationId, DestinationId, Event, EventStatus, Key, Operation, OperationState, Task, TaskId,
     TaskState, WaitState,
 };
-use tod_core::verbs::{Lease, Step, StepEnd};
+use tod_core::verbs::{Lease, SettleOutcome, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
 use crate::ports::{Cut, Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
-use crate::slot::{Attempt, Found, Refusal, SlotContext, Unproven, unproven};
+use crate::slot::{Attempt, Found, Kept, Refusal, SlotContext, Unproven, unproven};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
@@ -448,12 +448,91 @@ pub(crate) fn settled(
     ctx: &mut SlotContext,
     sent: Option<&Result<OperationState, KernelError>>,
 ) -> Result<(), Failure> {
-    match sent {
-        Some(Ok(state)) => found(ctx, Found::Settled(*state)),
-        Some(Err(KernelError::OutcomeUnknown)) => {
-            found(ctx, Found::Settled(OperationState::Unknown))
+    let state = match sent {
+        Some(Ok(state)) => *state,
+        Some(Err(KernelError::OutcomeUnknown)) => OperationState::Unknown,
+        _ => return Ok(()),
+    };
+    found(ctx, Found::Settled(state))?;
+    kept(ctx, Kept::Operation(state))
+}
+
+const KEPTS: u8 = 2;
+
+pub const KEPT_STALE: &str = "kept.stale";
+
+pub(crate) fn kept(ctx: &mut SlotContext, answer: Kept) -> Result<(), Failure> {
+    let Some(window) = ctx.window(answer.stage()) else {
+        return Ok(());
+    };
+    if window.refused && !window.fresh.held {
+        ctx.count(KEPT_STALE);
+    }
+    let held = match KEPTS {
+        0 => true,
+        1 => window.refused,
+        _ => window.fresh.held,
+    };
+    if held {
+        return Ok(());
+    }
+    Err(Failure {
+        id: FailureId::Clause("answer.kept".to_owned()),
+        detail: format!("{answer:?}"),
+    })
+}
+
+pub(crate) fn bound(
+    ctx: &mut SlotContext,
+    answer: &Result<Option<TaskId>, KernelError>,
+) -> Result<(), Failure> {
+    match answer {
+        Ok(Some(_)) => kept(ctx, Kept::Bound),
+        Err(KernelError::TooLarge) => {
+            let over = ctx.window(Stage::Bound).is_some_and(|window| match KEPTS {
+                0 => false,
+                1 => !window.passed,
+                _ => window.fresh.held,
+            });
+            if !over {
+                return Ok(());
+            }
+            Err(Failure {
+                id: FailureId::Clause("answer.kept".to_owned()),
+                detail: "TooLarge over Bound".to_owned(),
+            })
         }
         _ => Ok(()),
+    }
+}
+
+pub(crate) fn closed(
+    ctx: &mut SlotContext,
+    answer: &Result<SettleOutcome, KernelError>,
+) -> Result<(), Failure> {
+    match answer {
+        Ok(SettleOutcome::NotRegistered) => kept(ctx, Kept::Unregistered),
+        Ok(SettleOutcome::AlreadySettled(WaitState::Open)) => {
+            if KEPTS == 0 || ctx.window(Stage::Unregistered).is_none() {
+                return Ok(());
+            }
+            Err(Failure {
+                id: FailureId::Clause("answer.kept".to_owned()),
+                detail: "AlreadySettled(Open)".to_owned(),
+            })
+        }
+        Ok(SettleOutcome::AlreadySettled(state)) => kept(ctx, Kept::Closed(*state)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn stored(
+    ctx: &mut SlotContext,
+    answer: &Result<OperationState, KernelError>,
+) -> Result<(), Failure> {
+    match answer {
+        Ok(state) => kept(ctx, Kept::Operation(*state)),
+        Err(_) => Ok(()),
     }
 }
 

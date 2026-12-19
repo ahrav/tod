@@ -15,7 +15,7 @@ use tod_core::records::{
     Link, Operation, OperationId, OperationState, OperationState::Intended, Origin, Scope, ScopeId,
     Serves, SourceId, Task, TaskId, TaskState, Timestamp, Wait, WaitState, WorkerId,
 };
-use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
+use tod_core::verbs::{IntakeHealth, Lease, Settlement, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
 use crate::ports::{Engine, Probe, Reading, SlotId, Stage, Verb, Window, hold};
@@ -575,6 +575,11 @@ pub enum Ground {
         verb: Verb,
         answer: Found,
     },
+    /// `Ground::Kept` holds when `kept` derives `answer` solely from `verb` and one snapshot.
+    Kept {
+        verb: Verb,
+        answer: Kept,
+    },
 }
 
 /// `Found::Sent` witnesses a matching operation past `Intended`; `Found::Stored` carries the matching wait's
@@ -607,6 +612,70 @@ impl Found {
             Self::Stored(state) => Stage::Stored(state),
             Self::Settled(state) => Stage::Settled(state),
         }
+    }
+}
+
+/// `Kept::Bound` witnesses the event stored with a task; `Kept::Unregistered` witnesses a settlement key whose
+/// wait is absent; `Kept::Closed` carries the settled state of the stored wait and, for a completion, requires
+/// the event stored `Handled`; `Kept::Operation` carries the stored state of the operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    Bound,
+    Unregistered,
+    Closed(WaitState),
+    Operation(OperationState),
+}
+
+impl Kept {
+    pub const CLOSED: [Self; 4] = [
+        Self::Unregistered,
+        Self::Closed(WaitState::Completed),
+        Self::Closed(WaitState::TimedOut),
+        Self::Closed(WaitState::Cancelled),
+    ];
+
+    pub const OPERATIONS: [Self; 5] = [
+        Self::Operation(OperationState::Intended),
+        Self::Operation(OperationState::Dispatched),
+        Self::Operation(OperationState::Confirmed),
+        Self::Operation(OperationState::Failed),
+        Self::Operation(OperationState::Unknown),
+    ];
+
+    #[must_use]
+    pub const fn stage(self) -> Stage {
+        match self {
+            Self::Bound => Stage::Bound,
+            Self::Unregistered => Stage::Unregistered,
+            Self::Closed(state) => Stage::Closed(state),
+            Self::Operation(state) => Stage::Kept(state),
+        }
+    }
+}
+
+/// `kept` returns `Bound` for a bind of an event stored with a task, `Unregistered` for a missing wait,
+/// `Closed` for a settled wait when `settlement` is `Timeout` or names a `Handled` completion event, and the
+/// stored state of the operation that a reconcile, a receipt or a dispatch names.
+#[must_use]
+pub fn kept(view: &Snapshot, verb: &Verb) -> Option<Kept> {
+    match verb {
+        Verb::Bind(event) => view.event(*event)?.task.map(|_| Kept::Bound),
+        Verb::SettleWait(id, settlement) => {
+            let Some(stored) = view.wait(*id) else {
+                return Some(Kept::Unregistered);
+            };
+            let handled = match settlement {
+                Settlement::Completion(event) => view
+                    .event(*event)
+                    .is_some_and(|event| event.status == EventStatus::Handled),
+                Settlement::Timeout => true,
+            };
+            (stored.state != WaitState::Open && handled).then_some(Kept::Closed(stored.state))
+        }
+        Verb::Reconcile(id) | Verb::RecordReceipt(id) | Verb::Dispatch(id) => {
+            Some(Kept::Operation(view.operation(*id)?.state))
+        }
+        _ => None,
     }
 }
 
@@ -782,6 +851,7 @@ impl Ground {
             Self::Step { .. } => Stage::Step,
             Self::Plan { refusal, .. } => refusal.stage(),
             Self::Found { answer, .. } => answer.stage(),
+            Self::Kept { answer, .. } => answer.stage(),
         }
     }
 
@@ -826,6 +896,7 @@ impl Ground {
                 verb,
                 answer,
             } => found(snapshot, *task, *token, verb) == Some(*answer),
+            Self::Kept { verb, answer } => kept(snapshot, verb) == Some(*answer),
         }
     }
 }
@@ -942,6 +1013,16 @@ pub fn grounds(
             answer,
         }));
     }
+    let kept: &[Kept] = match verb {
+        Verb::Bind(_) => &[Kept::Bound],
+        Verb::SettleWait(..) => &Kept::CLOSED,
+        Verb::Reconcile(_) | Verb::RecordReceipt(_) | Verb::Dispatch(_) => &Kept::OPERATIONS,
+        _ => &[],
+    };
+    grounds.extend(kept.iter().map(|&answer| Ground::Kept {
+        verb: verb.clone(),
+        answer,
+    }));
     grounds
 }
 
@@ -2003,11 +2084,11 @@ mod tests {
         use tod_core::verbs::Lease;
 
         use super::super::{
-            COMPOSED, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
+            COMPOSED, Counted, Found, Ground, Kept, Mark, PAST_ROOM, REREAD, Refusal, UNCOUNTED,
             Unproven, admitted, commit_step, counted, denied, finished, finished_by, found,
-            grounds, planned, registration, reread, unproven,
+            grounds, kept, planned, registration, reread, unproven,
         };
-        use crate::ports::{Reading, SlotId, Verb};
+        use crate::ports::{Reading, SlotId, Stage, Verb};
         use crate::world::testing::{START, to};
 
         fn scope() -> ScopeId {
@@ -2251,8 +2332,16 @@ mod tests {
                 answer,
             });
             let marked = [Ground::Denied(operation().id), size(61)];
-            assert_eq!(of(&mark), [&marked[..], &settled[..]].concat());
-            assert_eq!(of(&bind), [size(61)]);
+            let stored = Kept::OPERATIONS.map(|answer| Ground::Kept {
+                verb: mark.verb.clone(),
+                answer,
+            });
+            assert_eq!(of(&mark), [&marked[..], &settled[..], &stored[..]].concat());
+            let bound = Ground::Kept {
+                verb: bind.verb.clone(),
+                answer: Kept::Bound,
+            };
+            assert_eq!(of(&bind), [size(61), bound]);
             assert_eq!(of(&step_mark(&[])), []);
             let finish = |handled: Vec<EventId>| Mark {
                 verb: Verb::CommitStep {
@@ -2578,7 +2667,11 @@ mod tests {
             let opened = grounds(&verb, Some(&lease), &held, false);
             let answers: Vec<_> = opened.iter().map(Ground::stage).collect();
             let states = Found::SETTLED.map(Found::stage);
-            assert_eq!(answers[answers.len() - 3..], states);
+            let stored = Kept::OPERATIONS.map(Kept::stage);
+            assert_eq!(
+                answers[answers.len() - 8..],
+                [&states[..], &stored[..]].concat()
+            );
             let found = |ground: &&Ground| matches!(ground, Ground::Found { .. });
             let holding: Vec<_> = opened.iter().filter(found).collect();
             let holding: Vec<_> = holding
@@ -2597,6 +2690,79 @@ mod tests {
                     .iter()
                     .any(|ground| found(&ground))
             );
+        }
+
+        #[test]
+        fn kept_gives_the_bound_event_the_closed_wait_and_the_stored_operation_under_any_lease() {
+            use tod_core::records::OperationState::{Confirmed, Dispatched};
+            use tod_core::verbs::Settlement::{Completion, Timeout};
+            let mut arrival = event(1, "k1");
+            arrival.task = None;
+            let completion = Completion(arrival.id);
+            let bind = Verb::Bind(arrival.id);
+            let of = |rows: Vec<Record>, verb: &Verb| kept(&snapshot(rows), verb);
+            assert_eq!(of(Vec::new(), &bind), None);
+            assert_eq!(of(vec![Record::Event(arrival.clone())], &bind), None);
+            let pending = Record::Event(arrival.clone());
+            arrival.task = Some(task());
+            let unhandled = Record::Event(arrival.clone());
+            assert_eq!(of(vec![unhandled.clone()], &bind), Some(Kept::Bound));
+            arrival.status = EventStatus::Handled;
+            let handled = Record::Event(arrival);
+            let settle = |offer| Verb::SettleWait(correlation(), offer);
+            let (open, closed) = (WaitState::Open, WaitState::TimedOut);
+            let stored = |state| Record::Wait(wait(state));
+            for offer in [completion, Timeout] {
+                let absent = vec![handled.clone()];
+                assert_eq!(of(absent, &settle(offer)), Some(Kept::Unregistered));
+                let standing = vec![stored(open), handled.clone()];
+                assert_eq!(of(standing, &settle(offer)), None);
+                let settled = vec![stored(closed), handled.clone()];
+                assert_eq!(of(settled, &settle(offer)), Some(Kept::Closed(closed)));
+            }
+            for event in [pending, unhandled] {
+                let rows = vec![stored(closed), event];
+                assert_eq!(of(rows.clone(), &settle(completion)), None);
+                assert_eq!(of(rows, &settle(Timeout)), Some(Kept::Closed(closed)));
+            }
+            assert_eq!(of(vec![stored(closed)], &settle(completion)), None);
+            let id = operation().id;
+            let verbs = [
+                Verb::Reconcile(id),
+                Verb::RecordReceipt(id),
+                Verb::Dispatch(id),
+            ];
+            let token = FencingToken::INITIAL.successor().expect("a token");
+            let lease = Lease::new(task(), token, START);
+            for verb in &verbs {
+                assert_eq!(of(Vec::new(), verb), None);
+                for state in [Dispatched, Confirmed] {
+                    let mut held = operation();
+                    held.state = state;
+                    let view = snapshot(vec![Record::Operation(held)]);
+                    assert_eq!(kept(&view, verb), Some(Kept::Operation(state)));
+                    for lease in [None, Some(&lease)] {
+                        let opened = grounds(verb, lease, &view, false);
+                        let kept = |ground: &&Ground| matches!(ground, Ground::Kept { .. });
+                        let opened: Vec<_> = opened.iter().filter(kept).collect();
+                        let stages: Vec<_> = opened.iter().map(|ground| ground.stage()).collect();
+                        assert_eq!(stages, Kept::OPERATIONS.map(Kept::stage));
+                        let holding: Vec<_> = opened.iter().filter(|g| g.holds(&view)).collect();
+                        let ground = Ground::Kept {
+                            verb: verb.clone(),
+                            answer: Kept::Operation(state),
+                        };
+                        assert_eq!(holding, [&&ground]);
+                    }
+                }
+            }
+            let view = snapshot(Vec::new());
+            let stages = |verb: &Verb| -> Vec<_> {
+                let of = grounds(verb, None, &view, false);
+                of.iter().map(Ground::stage).collect()
+            };
+            assert_eq!(stages(&bind), [Stage::Bound]);
+            assert_eq!(stages(&settle(Timeout)), Kept::CLOSED.map(Kept::stage));
         }
 
         fn finding() -> SubjectId {

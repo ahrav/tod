@@ -24,8 +24,8 @@ use crate::report::{Failure, FailureId, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
 use crate::roles::{
-    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, cut, fenced,
-    finish, found, planned, settled, step_verb, unclassified, windowed,
+    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, bound, claim, classify, cut, fenced,
+    finish, found, planned, settled, step_verb, stored, unclassified, windowed,
 };
 use crate::slot::{Attempt, Found, Phase, SlotContext};
 
@@ -364,15 +364,17 @@ impl Host {
             return Ok(Did::Idle);
         };
         attempt(ctx, Attempt("bind", at, 0), |ctx| {
-            let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
-            if matches!(bound, Ok(None)) {
+            let answer = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            if matches!(answer, Ok(None)) {
                 ctx.count(witness::BIND_HELD);
             }
-            let Err(error) = bound else {
+            let Err(error) = &answer else {
+                bound(ctx, &answer)?;
                 return Ok(None);
             };
-            let class = windowed(&error, None, ctx.window(Stage::Size))?;
-            if error == KernelError::TooLarge {
+            let class = windowed(error, None, ctx.window(Stage::Size))?;
+            bound(ctx, &answer)?;
+            if *error == KernelError::TooLarge {
                 ctx.count(BIND_TOO_LARGE);
             }
             Ok(Some(class))
@@ -435,6 +437,7 @@ impl Host {
                     ctx.call(Verb::Reconcile(id), None, |kernel| kernel.reconcile(id))
                 }
             };
+            stored(ctx, &answered)?;
             let state = match answered {
                 Ok(state) => state,
                 Err(error) => return classify(&error, false).map(Some),

@@ -430,6 +430,10 @@ pub enum Stage {
     Sent,
     Stored(WaitState),
     Settled(OperationState),
+    Bound,
+    Unregistered,
+    Closed(WaitState),
+    Kept(OperationState),
 }
 
 /// A valid refusal requires one store state during the call that contains all rows supporting the refusal.

@@ -1937,7 +1937,11 @@ impl Engine for Run {
                 && core.flights.contains_key(&slot)
                 && let Some(held) = core.windows.get_mut(&slot)
             {
-                held.retain(|held| !matches!(held.ground, Ground::Found { .. }));
+                held.retain(|held| match held.ground {
+                    Ground::Found { .. } => false,
+                    Ground::Kept { .. } => !applied,
+                    _ => true,
+                });
             }
             let Some(flight) = core.flights.get_mut(&slot) else {
                 drop(core);
@@ -2114,7 +2118,11 @@ impl Engine for Run {
             verb,
             Verb::CommitStep { .. } | Verb::RegisterWait(_) | Verb::RequestEffect(_)
         );
-        let windowed = plans || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
+        let unleased = matches!(
+            verb,
+            Verb::SettleWait(..) | Verb::Reconcile(_) | Verb::RecordReceipt(_)
+        );
+        let windowed = plans || unleased || matches!(verb, Verb::Bind(_) | Verb::Dispatch(_));
         let judged = self.world.judged().is_some();
         let finish = finish && judged && self.oracle == Oracle::On;
         let held: Vec<Held> = if windowed && self.oracle == Oracle::On {

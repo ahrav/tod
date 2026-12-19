@@ -16,7 +16,8 @@ use crate::ports::Verb;
 use crate::report::{Failure, FailureId, Word};
 use crate::roles::tasks::{Held, Host, class_of, event_at, not_running, step_form};
 use crate::roles::{
-    Class as Answer, Did, attempt, classify, fenced, found, planned, step_verb, unclassified,
+    Class as Answer, Did, attempt, classify, closed, fenced, found, planned, step_verb,
+    unclassified,
 };
 use crate::slot::{Attempt, Found, Phase, SlotContext};
 
@@ -132,6 +133,7 @@ pub(crate) fn settle(host: &mut Host, ctx: &mut SlotContext) -> Result<Did, Fail
         };
         let verb = Verb::SettleWait(id, settlement);
         let answer = ctx.call(verb, None, |kernel| kernel.settle_wait(id, settlement));
+        closed(ctx, &answer)?;
         answered(ctx, (key, offer), clock, answer)
     })
 }
