@@ -1260,3 +1260,22 @@ fn an_event_bound_to_a_task_whose_row_reads_absent_stays_pending_and_ends_as_old
     let old = |standing: &tod_kernel::StandingAlert| matches!(&standing.alert, Alert::OldWork { source, .. } if *source == world.source);
     assert!(status.alerts.iter().any(old), "{:?}", status.alerts);
 }
+
+/// What the walk does today with a parked call whose note's row reads absent: it passes the wait by, at this
+/// walk and at the next, and makes no call. A wait that no tool call stored has no note, so the absent row
+/// reads to the walk as such a wait.
+#[test]
+fn a_parked_call_whose_note_reads_absent_is_passed_by_the_walk() {
+    let (world, job) = a_parked_call_that_the_sandbox_lost();
+    world
+        .records
+        .set(&[(Read::Row(RecordKind::Note), Answer::Absent)]);
+    let before = submits(&world);
+    let mut worker = world.worker();
+    worker.take_in();
+    world.mem.record_store().advance(LEASE_TERM_MS);
+    worker.take_in();
+    assert!(world.records.changed.load(Ordering::SeqCst) > 0);
+    assert_eq!(submits(&world), before);
+    assert_eq!(world.wait(job).state, WaitState::Open);
+}

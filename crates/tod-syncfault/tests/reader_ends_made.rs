@@ -33,8 +33,10 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
-    CompartmentId, ContentHash, DeliveryKey, Event, EventKind, EventStatus, Timestamp, WorkerId,
+    CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryKey, Event, EventKind,
+    EventStatus, Key, Timestamp, Trigger, WaitState, WorkerId,
 };
+use tod_core::verbs::{Step, StepEnd, WaitRequest};
 use tod_kernel::Kernel;
 use tod_store_sqlite::HostClock;
 
@@ -643,9 +645,7 @@ fn a_repeat_of_a_delivery_over_a_made_root_leaves_its_lost_payload_absent() {
     let worker = WorkerId::mint(at, 3).expect("an id time inside the range");
     let took = Kernel::new(ports, worker).intake(&source(), 8);
     let took = took.expect("the repeat's take-in");
-    let compartment = opened
-        .records
-        .get(&tod_core::records::Key::SourceCursor(source()));
+    let compartment = opened.records.get(&Key::SourceCursor(source()));
     let Ok(Some(Record::SourceCursor(cursor))) =
         compartment.map(|row| row.map(|row| row.into_record()))
     else {
@@ -713,4 +713,94 @@ fn the_loop_over_a_root_whose_pending_event_is_absent_idles_healthy() {
     assert_eq!((status, err.as_str()), (Some(0), ""));
     assert!(out.contains("state=quiet"), "{out}");
     assert!(out.contains("pending=0"), "{out}");
+}
+
+// The place: the take-in's settle of a wait by a completion, over the file adapters and the service's loop.
+
+/// A root whose one task is parked on an open wait, with the wait's completion event pending and unbound and
+/// its payload of 16,000 letters in the compartment's file.
+fn a_root_with_a_pending_completion(name: &str) -> (Root, CorrelationId) {
+    let root = Root::made(name);
+    let opened = root.open();
+    let ports = root.ports(&opened, &Fixed::default());
+    let at = Timestamp::from_millis(1);
+    let worker = WorkerId::mint(at, 2).expect("an id time inside the range");
+    let kernel = Kernel::new(ports, worker);
+    let kind = EventKind::new("feed.mail").expect("an event kind");
+    let delivery = |key: &str, payload: Vec<u8>| {
+        let key = DeliveryKey::new(key).expect("a delivery key");
+        Arrival::new(key, kind.clone(), Vec::new(), payload)
+    };
+    let first = delivery("d0", b"a".to_vec());
+    opened.spool.append(&source(), &first).expect("the spool");
+    let took = kernel.intake(&source(), 8).expect("the take-in");
+    let bound = kernel.bind(took.stored[0]).expect("the bind");
+    let task = bound.expect("a new task");
+    let lease = kernel.claim(task).expect("the claim");
+    let now = opened.records.now().expect("the store's clock");
+    let job = CorrelationId::mint(now, 9).expect("an id time inside the range");
+    let deadline = Timestamp::from_millis(now.as_millis() + 600_000);
+    let wait = WaitRequest::new(
+        job,
+        Trigger::CompletionEvent,
+        deadline,
+        CancelRule::WithTask,
+    );
+    assert_eq!(kernel.register_wait(&lease, wait), Ok(WaitState::Open));
+    let context = kernel.wake_context(task).expect("the context");
+    let park = Step::new(
+        context.pending_events,
+        Vec::new(),
+        Vec::new(),
+        StepEnd::Park,
+    );
+    kernel.commit_step(&lease, park).expect("the park");
+    let done = delivery("d1", vec![b'b'; LETTERS]).with_correlation_id(job);
+    opened.spool.append(&source(), &done).expect("the spool");
+    let took = kernel.intake(&source(), 8).expect("the take-in");
+    assert_eq!(took.stored.len(), 1);
+    drop(kernel);
+    drop(opened);
+    (root, job)
+}
+
+/// The loop's status and health line, the wait's state and the completion's status behind the loop.
+fn settled_by_the_loop(root: &Root, job: CorrelationId) -> (u8, String, WaitState, EventStatus) {
+    let served = root.serve();
+    let row = served.opened.records.get(&Key::Wait(job));
+    let Ok(Some(Record::Wait(wait))) = row.map(|row| row.map(|row| row.into_record())) else {
+        panic!("no wait at the job's key");
+    };
+    let mut events = served.events.clone();
+    events.retain(|event| event.correlation_id == Some(job));
+    assert_eq!(events.len(), 1);
+    (
+        served.status,
+        served.health.clone(),
+        wait.state,
+        events[0].status,
+    )
+}
+
+/// The control of the case behind it.
+#[test]
+fn the_loop_settles_a_wait_by_its_pending_completion_over_a_whole_root() {
+    let (root, job) = a_root_with_a_pending_completion("made-completion-whole");
+    let (status, health, wait, event) = settled_by_the_loop(&root, job);
+    assert_eq!(status, 0);
+    assert!(health.contains(HEALTHY), "{health}");
+    assert_eq!((wait, event), (WaitState::Completed, EventStatus::Handled));
+}
+
+#[test]
+#[ignore = "fails on main at 50ee4aed: the loop ends 0 and healthy with the wait completed and its completion handled over a payload the compartment's file no longer holds"]
+fn the_loop_leaves_open_a_wait_whose_completions_payload_is_absent() {
+    let (root, job) = a_root_with_a_pending_completion("made-completion-absent");
+    remove_the_payload(&root);
+    let (status, health, wait, event) = settled_by_the_loop(&root, job);
+    let open = (wait, event) == (WaitState::Open, EventStatus::Pending);
+    assert!(
+        open || status != 0,
+        "status {status}, {health}, {wait:?}, {event:?}"
+    );
 }
