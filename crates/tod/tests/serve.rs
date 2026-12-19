@@ -1022,8 +1022,13 @@ mod sv_05_setup_acts_by_what_it_finds {
         assert_eq!(
             &seen[1..],
             [
-                ("dropped", vec![tod.clone(), staging], None, false),
-                ("renamed", vec![tod, data], Some(0), true)
+                (
+                    "dropped",
+                    vec![tod.clone(), tod.clone(), staging],
+                    None,
+                    false
+                ),
+                ("renamed", vec![tod.clone(), tod, data], Some(0), true)
             ]
         );
         case.finish();
