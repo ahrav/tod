@@ -8432,8 +8432,8 @@ mod cq_17_a_root_has_one_owning_process {
         );
         let refused = [
             main.replace(
-                "Err(Exit::Held) => held(&command, &mut out, &mut err),",
-                "Err(Exit::Held) => { let _ = held(&command, &mut out, &mut err); leased(command.root()).err().unwrap_or(Exit::Held) }",
+                "Err(Unopened::Held) => held(&command, &mut out, &mut err),",
+                "Err(Unopened::Held) => { let _ = held(&command, &mut out, &mut err); leased(&command).err().map_or(Exit::Held, |_| Exit::Held) }",
             ),
             main.replace(&format!("{first}\n        {second}"), &format!("{second}\n        {first}")),
             main.replace("forward::held(command, values,", "forward::held(command, [values[1].clone(), values[0].clone(), values[2].clone()],"),
@@ -8446,7 +8446,7 @@ mod cq_17_a_root_has_one_owning_process {
 
     fn guarded(main: &str) -> bool {
         let kept: String = main.split_whitespace().collect();
-        let arm = "Err(Exit::Held)=>held(&command,&mutout,&muterr),Err(_)=>{";
+        let arm = "Err(Unopened::Held)=>held(&command,&mutout,&muterr),Err(Unopened::Refused(refusal))=>{";
         let body = "fnheld(command:&Command,out:&mutdynWrite,err:&mutdynWrite)->Exit{letvalues=[std::env::var_os(\"TOD_FRONT_FOR\"),std::env::var_os(\"TOD_FRONT\"),std::env::var_os(\"TOD_FRONT_REGION\"),];forward::held(command,values,Client::system(),out,err)}";
         kept.matches(arm).count() == 1
             && kept.matches(body).count() == 1
