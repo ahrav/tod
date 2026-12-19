@@ -12,7 +12,7 @@ impl Consumer {
         session: Option<&'static str>,
     ) -> BindEnd {
         self.held = None;
-        if self.flaw != Flaw::KeepsAcrossBind {
+        if !matches!(self.flaw, Flaw::KeepsAcrossBind | Flaw::ResumesRevisions) {
             self.seen.clear();
             self.kept.clear();
         }
@@ -27,6 +27,15 @@ impl Consumer {
             session,
             version: self.config.version,
         };
+        let slot = (self.config.workspace, session.unwrap_or_default());
+        let resumes = self.flaw == Flaw::ResumesBinding;
+        if let Some((binding, principal)) = self.store.bindings.get(&slot).cloned()
+            && resumes
+        {
+            self.held = Some(binding);
+            self.acts_for = principal;
+            return BindEnd::Bound;
+        }
         link.send(Request::Bind(bind));
         let until = link.now() + self.config.bind_wait;
         let rows_alone = self.rows_alone().is_some();
@@ -50,7 +59,8 @@ impl Consumer {
             let same = granted.workspace == asked.workspace && granted.principal == principal;
             let within = granted.sources.is_subset(&asked.sources)
                 && granted.operations.is_subset(&asked.operations);
-            let ours = (same || rows_alone) && within;
+            let bare = !granted.states_party() && self.picks.takes_bare_binding;
+            let ours = (same || bare || rows_alone) && within;
             if self.flaw != Flaw::AnyBinding && !ours {
                 self.record.push(Entry::Ignored(None));
                 continue;
@@ -59,7 +69,13 @@ impl Consumer {
                 self.record.push(Entry::Rejected(Why::Version));
                 return BindEnd::Rejected(Why::Version);
             }
+            if resumes {
+                self.store
+                    .bindings
+                    .insert(slot, (binding.clone(), principal));
+            }
             self.held = Some(binding);
+            self.acts_for = principal;
             return BindEnd::Bound;
         }
     }

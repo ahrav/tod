@@ -1,6 +1,9 @@
-use crate::consumer::{BindEnd, Config, Consumer, Entry, FindEnd, Found};
+use std::cell::Cell;
+
+use crate::consumer::{BindEnd, Config, Consumer, Entry, FindEnd, Found, Store};
 use crate::flaw::Flaw;
 use crate::provider::Provider;
+use crate::sides::{Picks, Sides};
 use crate::step::{Need, Verdict};
 use crate::wire::{Hit, Key, OWN, Source, Version};
 use crate::world::World;
@@ -36,8 +39,23 @@ macro_rules! same {
 }
 pub(crate) use same;
 
+thread_local! {
+    static UNDER: Cell<(Sides, Picks)> = const { Cell::new((Sides::FIRST, Picks::NONE)) };
+    static STARTS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// `under` runs `play` with `provider` and `make` set to the given sides and picks.
+pub fn under<T>(sides: Sides, picks: Picks, play: impl FnOnce() -> T) -> T {
+    let before = UNDER.replace((sides, picks));
+    STARTS.set(0);
+    let out = play();
+    UNDER.set(before);
+    out
+}
+
 pub fn provider() -> Provider {
     let mut provider = Provider::default();
+    provider.sides = UNDER.get().0;
     provider.versions.insert(Version(1));
     provider.workspaces.insert("desk");
     provider.grants.insert(ANA, ALL.into());
@@ -69,13 +87,22 @@ pub fn config(ben_alone: &[Key]) -> Config {
 }
 
 #[cfg(feature = "mutants")]
-pub fn make(config: Config, flaw: Flaw) -> Consumer {
-    Consumer::flawed(config, flaw)
+pub fn make_with(config: Config, flaw: Flaw, picks: Picks, store: Store) -> Consumer {
+    Consumer::started(config, picks, store).with_flaw(flaw)
 }
 
 #[cfg(not(feature = "mutants"))]
-pub fn make(config: Config, _: Flaw) -> Consumer {
-    Consumer::new(config)
+pub fn make_with(config: Config, _: Flaw, picks: Picks, store: Store) -> Consumer {
+    Consumer::started(config, picks, store)
+}
+
+pub fn make(config: Config, flaw: Flaw) -> Consumer {
+    let starts = STARTS.replace(STARTS.get() + 1);
+    let store = Store {
+        starts,
+        ..Store::default()
+    };
+    make_with(config, flaw, UNDER.get().1, store)
 }
 
 pub fn bound(flaw: Flaw, provider: Provider) -> Result<(World, Consumer), String> {

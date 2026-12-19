@@ -88,10 +88,14 @@ impl Consumer {
                     why,
                 })
             };
-            let denied = Gap {
-                source: *source,
-                cause: Cause::Denied,
+            let has = |cause: Cause| {
+                let gap = Gap {
+                    source: *source,
+                    cause,
+                };
+                found.gaps.contains(&gap)
             };
+            let bare_denial = self.picks.bare_gap_is_denial && has(Cause::Unstated);
             let Some(report) = found.sources.get(source) else {
                 if found.unreported.contains(source) {
                     lack(Lacking::Unreported);
@@ -101,7 +105,7 @@ impl Consumer {
             match report.coverage {
                 Coverage::Whole => {}
                 Coverage::Part => lack(Lacking::Part),
-                Coverage::None if found.gaps.contains(&denied) => lack(Lacking::Denied),
+                Coverage::None if has(Cause::Denied) || bare_denial => lack(Lacking::Denied),
                 Coverage::None => lack(Lacking::Unavailable),
             }
             if report.freshness == Some(Freshness::Behind) {
@@ -138,6 +142,24 @@ impl Consumer {
                 key: Some(hit.key),
                 why,
             });
+        }
+        let denied_read = |lack: &Lack| lack.key.is_some() && lack.why == Lacking::Denied;
+        let blocked = lacks.iter().any(|lack| need.needed.contains(&lack.source));
+        let confirms = self.picks.confirms_by_find && !items.is_empty() && !blocked;
+        let asks_after = self.picks.finds_after_denied && lacks.iter().any(denied_read);
+        if confirms || asks_after {
+            match self.find(link, need.query, &need.sources, need.limit, need.wait) {
+                FindEnd::Found(second) => {
+                    let picks = self.picks;
+                    for (source, key) in
+                        crate::confirm::confirm(picks, &second, &mut items, &mut lacks)
+                    {
+                        self.forget(source, key);
+                    }
+                }
+                FindEnd::Cancelled => return None,
+                _ => return every(Lacking::NoReply),
+            }
         }
         let count = match self.flaw {
             Flaw::CountsHits => found.hits.len(),

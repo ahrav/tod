@@ -12,7 +12,18 @@ const NO_COVER: SourceReport = SourceReport {
     freshness: None,
 };
 
-fn score(query: &str, text: &str) -> usize {
+const WHOLE_CURRENT: SourceReport = SourceReport {
+    coverage: Coverage::Whole,
+    freshness: Some(Freshness::Current),
+};
+
+fn named(workspace: &str, session: &str) -> u64 {
+    let bytes = workspace.bytes().chain([0]).chain(session.bytes());
+    let mix = |hash: u64, byte: u8| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    (bytes.fold(0xcbf2_9ce4_8422_2325, mix) & 0x3fff_ffff) + 1_000
+}
+
+pub(super) fn score(query: &str, text: &str) -> usize {
     let count = |word: &str| text.split_whitespace().filter(|part| *part == word).count();
     let counts: Vec<usize> = query.split_whitespace().map(count).collect();
     if counts.contains(&0) {
@@ -108,8 +119,12 @@ impl Provider {
         if sources.is_empty() {
             return BindReply::Refused(Refusal::Scope);
         }
-        let binding = Binding {
-            id: BindingId(self.bindings.len() as u64 + 1),
+        let id = match self.sides.binding_id_by_session {
+            true => named(asked.workspace, bind.session.unwrap_or_default()),
+            false => self.bindings.len() as u64 + 1,
+        };
+        let mut binding = Binding {
+            id: BindingId(id),
             version,
             scope: Scope {
                 workspace: asked.workspace,
@@ -119,6 +134,10 @@ impl Provider {
             },
         };
         self.bindings.insert(binding.id, binding.clone());
+        if self.sides.bare_binding {
+            binding.scope.workspace = "";
+            binding.scope.principal = "";
+        }
         BindReply::Bound(binding)
     }
 
@@ -196,6 +215,12 @@ impl Provider {
                     cause: Cause::Unavailable,
                 });
             }
+            if freshness == Freshness::Behind && self.sides.stale_among_gaps {
+                gaps.push(Gap {
+                    source,
+                    cause: Cause::Stale,
+                });
+            }
             let report = SourceReport {
                 coverage,
                 freshness: Some(freshness),
@@ -206,6 +231,14 @@ impl Provider {
         let cut = scored.len() > find.limit;
         if !self.controls.overfull {
             scored.truncate(find.limit);
+        }
+        if self.sides.bare_gap {
+            for gap in &mut gaps {
+                gap.cause = Cause::Unstated;
+            }
+        }
+        if self.sides.reports_lacks_alone {
+            sources.retain(|_, report| *report != WHOLE_CURRENT);
         }
         for source in &self.controls.forgets {
             sources.remove(source);
@@ -231,20 +264,24 @@ impl Provider {
             .hidden
             .contains(&(scope.principal, read.source, read.key))
         {
-            return match self.controls.hidden_reads_denied {
+            return match self.controls.hidden_reads_denied || self.sides.hidden_reads_denied {
                 true => ReadOutcome::Denied,
                 false => ReadOutcome::Missing,
             };
         }
         let frozen = self.controls.frozen.get(&read.source);
-        let doc = match frozen.filter(|_| self.controls.stale_reads) {
+        let frozen = frozen.filter(|_| self.controls.stale_reads);
+        let lagging = self.controls.read_lag.get(&read.source);
+        let lagging = lagging.filter(|_| self.sides.reads_lag);
+        let doc = match frozen.or(lagging) {
             Some(view) => view.get(&read.key),
             None => self.docs.get(&(read.source, read.key)),
         };
         let Some(doc) = doc else {
             return ReadOutcome::Missing;
         };
-        if doc.revision != read.expected && !self.controls.silent_change {
+        let serves_newer = self.controls.silent_change || self.sides.serves_newer;
+        if doc.revision != read.expected && !serves_newer {
             return ReadOutcome::Changed;
         }
         ReadOutcome::Content {

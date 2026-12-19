@@ -103,6 +103,10 @@ impl Consumer {
                 ReadEnd::Missing
             }
             (ReadOutcome::Denied, Flaw::DeniedAsMissing) => ReadEnd::Missing,
+            (ReadOutcome::Denied, _) if self.picks.denied_key_is_gone => {
+                self.seen.remove(&slot);
+                ReadEnd::Missing
+            }
             (ReadOutcome::Denied, _) => ReadEnd::Denied,
             (ReadOutcome::Unavailable, Flaw::UnavailableAsMissing) => ReadEnd::Missing,
             (ReadOutcome::Unavailable, _) => ReadEnd::Unavailable,

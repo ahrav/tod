@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::flaw::Flaw;
+use crate::sides::Picks;
 use crate::wire::{
     Binding, BindingId, Cause, Key, Provenance, Refusal, Reply, RequestId, Revision, Source, Tick,
     Version,
@@ -77,10 +78,20 @@ pub(crate) enum Waited {
 type Kept = (BindingId, Revision, String, Provenance);
 
 #[derive(Debug, Clone, Default)]
+pub struct Store {
+    pub starts: u64,
+    pub bindings: BTreeMap<(&'static str, &'static str), (Binding, &'static str)>,
+    pub seen: BTreeMap<(Source, Key), Revision>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Consumer {
     config: Config,
     pub(crate) flaw: Flaw,
+    pub(crate) picks: Picks,
+    store: Store,
     held: Option<Binding>,
+    acts_for: &'static str,
     ids: u64,
     seen: BTreeMap<(Source, Key), Revision>,
     kept: BTreeMap<(Source, Key), Kept>,
@@ -95,6 +106,16 @@ impl Consumer {
         }
     }
 
+    pub fn started(config: Config, picks: Picks, mut store: Store) -> Self {
+        store.starts += 1;
+        Consumer {
+            config,
+            picks,
+            store,
+            ..Consumer::default()
+        }
+    }
+
     #[cfg(feature = "mutants")]
     pub fn flawed(config: Config, flaw: Flaw) -> Self {
         Consumer {
@@ -102,6 +123,37 @@ impl Consumer {
             flaw,
             ..Consumer::default()
         }
+    }
+
+    #[cfg(feature = "mutants")]
+    pub fn with_flaw(mut self, flaw: Flaw) -> Self {
+        self.flaw = flaw;
+        if flaw == Flaw::ResumesRevisions {
+            self.seen = self.store.seen.clone();
+        }
+        self
+    }
+
+    pub fn store(&self) -> Store {
+        let resumes = self.flaw == Flaw::ResumesRevisions;
+        Store {
+            seen: self
+                .seen
+                .iter()
+                .filter(|_| resumes)
+                .map(|(slot, revision)| (*slot, *revision))
+                .collect(),
+            ..self.store.clone()
+        }
+    }
+
+    pub(crate) fn forget(&mut self, source: Source, key: Key) {
+        let slot = self.slot(source, key);
+        self.seen.remove(&slot);
+    }
+
+    pub fn kept_keys(&self) -> Vec<(Source, Key)> {
+        self.seen.keys().copied().collect()
     }
 
     pub fn binding(&self) -> Option<&Binding> {
@@ -123,9 +175,10 @@ impl Consumer {
         if self.flaw != Flaw::ReusesIds || self.ids == 0 {
             self.ids += 1;
         }
-        match self.flaw {
-            Flaw::CounterAlone => RequestId(self.ids),
-            _ => RequestId((binding.0 << 32) | self.ids),
+        match (self.flaw, self.picks.ids_from_store) {
+            (Flaw::CounterAlone, _) => RequestId(self.ids),
+            (_, true) => RequestId((self.store.starts << 32) | self.ids),
+            (_, false) => RequestId((binding.0 << 32) | self.ids),
         }
     }
 

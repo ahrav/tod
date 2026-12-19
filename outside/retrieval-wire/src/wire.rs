@@ -36,6 +36,12 @@ pub struct Scope {
     pub operations: BTreeSet<Operation>,
 }
 
+impl Scope {
+    pub fn states_party(&self) -> bool {
+        !self.workspace.is_empty() || !self.principal.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bind {
     pub scope: Scope,
@@ -106,6 +112,8 @@ pub struct SourceReport {
 pub enum Cause {
     Denied,
     Unavailable,
+    Stale,
+    Unstated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

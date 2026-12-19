@@ -31,6 +31,8 @@ pub enum Flaw {
     GoesOn,
     RowsAsksAgain,
     RowsAsksOnce,
+    ResumesBinding,
+    ResumesRevisions,
 }
 
 pub const TOLD: &str =

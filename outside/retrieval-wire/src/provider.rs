@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::sides::Sides;
 use crate::wire::{Binding, BindingId, Key, Request, Revision, Source, Tick, Version};
 
 mod answers;
@@ -35,12 +36,15 @@ pub enum Edit {
     Hide(&'static str, Source, Key),
     Deny(Source),
     Down(Source),
+    Up(Source),
+    LagReads(Source),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Controls {
     pub unreached: BTreeMap<Source, BTreeSet<Key>>,
     pub frozen: BTreeMap<Source, BTreeMap<Key, Doc>>,
+    pub read_lag: BTreeMap<Source, BTreeMap<Key, Doc>>,
     pub stale_reads: bool,
     pub denied: BTreeSet<Source>,
     pub down: BTreeSet<Source>,
@@ -68,6 +72,7 @@ pub struct Provider {
     pub docs: BTreeMap<(Source, Key), Doc>,
     pub hidden: BTreeSet<(&'static str, Source, Key)>,
     pub controls: Controls,
+    pub sides: Sides,
     pub log: Vec<Request>,
     bindings: BTreeMap<BindingId, Binding>,
     writes: u64,
@@ -113,6 +118,13 @@ impl Provider {
             Edit::Down(source) => {
                 self.controls.down.insert(source);
             }
+            Edit::Up(source) => {
+                self.controls.down.remove(&source);
+            }
+            Edit::LagReads(source) => {
+                let view = self.truth(source);
+                self.controls.read_lag.insert(source, view);
+            }
         }
     }
 
@@ -130,9 +142,21 @@ impl Provider {
         self.bindings.len()
     }
 
-    fn truth(&self, source: Source) -> BTreeMap<Key, Doc> {
+    pub fn truth(&self, source: Source) -> BTreeMap<Key, Doc> {
         let of_source =
             |((at, key), doc): (&(Source, Key), &Doc)| (*at == source).then(|| (*key, doc.clone()));
         self.docs.iter().filter_map(of_source).collect()
+    }
+}
+
+pub fn matches(query: &str, text: &str) -> bool {
+    answers::score(query, text) > 0
+}
+
+impl Provider {
+    pub fn made_for(&self, id: BindingId) -> Option<&'static str> {
+        self.bindings
+            .get(&id)
+            .map(|binding| binding.scope.principal)
     }
 }

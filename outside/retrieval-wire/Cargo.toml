@@ -28,3 +28,7 @@ required-features = ["mutants"]
 [[bin]]
 name = "sweep"
 required-features = ["mutants"]
+
+[[bin]]
+name = "sides"
+required-features = ["mutants"]

@@ -43,8 +43,9 @@ impl Consumer {
         }
         let asked: BTreeSet<Source> = sources.iter().copied().collect();
         let every = self.flaw == Flaw::OffersEveryOwnRecord;
+        let acts_for = self.acts_for;
         let permitted = |(key, principals): (&Key, &BTreeSet<&'static str>)| {
-            (every || principals.contains(binding.scope.principal)).then_some(*key)
+            (every || principals.contains(acts_for)).then_some(*key)
         };
         let candidates: BTreeSet<Key> = self.config.own.iter().filter_map(permitted).collect();
         let id = self.next_id(binding.id);
@@ -117,7 +118,7 @@ impl Consumer {
             };
         }
         gaps.retain(|gap| sources[&gap.source].coverage != Coverage::Whole);
-        if self.flaw == Flaw::UnreportedAsWhole {
+        if self.flaw == Flaw::UnreportedAsWhole || self.picks.unreported_is_whole {
             unreported.clear();
         }
         for hit in &hits {
