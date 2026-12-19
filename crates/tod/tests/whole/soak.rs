@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use tod::serve::host::HostFns;
+use tod::serve::host::{HostFns, XFS};
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Wait, Woke};
 use tod::serve::setup::source;
@@ -46,6 +46,7 @@ const SETTLE_MS: &str = "TOD_WHOLE_SOAK_SETTLE_MS";
 const RESPAWN_MS: &str = "TOD_WHOLE_SOAK_RESPAWN_MS";
 const UNREAD: &str = "TOD_WHOLE_SOAK_UNREAD";
 const CLOCK_PLAN: &str = "TOD_WHOLE_SOAK_CLOCK_PLAN";
+const ANY_FS: &str = "TOD_WHOLE_SOAK_ANY_FS";
 const PASSES: &str = "soak-passes.log";
 const STARTS: &str = "soak-starts.log";
 const SLOW: &str = "soak-slow.log";
@@ -171,6 +172,15 @@ fn windows(plan: &Path) -> Vec<(u64, u64, i64)> {
     text.lines().filter_map(window).collect()
 }
 
+/// Setting `ANY_FS` lets store directories on any file system pass the `on_xfs` check.
+fn host_fns() -> HostFns {
+    let mut fns = HostFns::system();
+    if std::env::var_os(ANY_FS).is_some() {
+        fns.file_system = |_| Some(XFS.to_owned());
+    }
+    fns
+}
+
 /// With `CLOCK_PLAN` set, the returned `HostClock` applies the plan's offset to the system's time using
 /// saturating addition. Each plan line holds `<from_ms> <until_ms> <offset_ms>`. The first line matching
 /// `from_ms <= system_ms < until_ms` supplies the offset. The clock reloads the plan on the first call at least
@@ -290,7 +300,7 @@ pub fn serve(root: &Path) -> i32 {
         store_clock: store_clock(),
         wait,
         stops,
-        fns: HostFns::system(),
+        fns: host_fns(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: crate::support::guarded_read(),
     };
