@@ -338,7 +338,7 @@ fn open(
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = stores::run_user().map_err(refused(Reason::Stores, "the run's user"))?;
+    let uid = layout.user();
     if let Some((path, _, reason)) = parts
         .iter()
         .find(|(path, dir, _)| !private(path, *dir, uid))

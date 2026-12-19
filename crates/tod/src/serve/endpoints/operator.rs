@@ -54,7 +54,12 @@ pub(crate) fn answer(
         return refused();
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let exit = operator::run(&command, ports, &mut out, &mut err);
+    let clock = ports.clock.clone();
+    let beside = operator::Beside {
+        host: Some(Box::new(move || clock.now())),
+        service: None,
+    };
+    let exit = operator::run_with(&command, ports, &beside, &mut out, &mut err);
     let lines = |text: &[u8]| {
         let text = String::from_utf8_lossy(text);
         text.lines().map(str::to_owned).collect()

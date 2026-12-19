@@ -1067,6 +1067,79 @@ mod acceptance {
         }
 
         #[test]
+        fn status_prints_the_hosts_clock_and_the_span_of_a_store_ahead() {
+            let at = Timestamp::from_millis(10 * HOUR);
+            let memory = Memory::new(at);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(cursor("one", scope, at)),
+            ];
+            put(&memory.records, records);
+            let command = Command::Status {
+                root: unused_root(),
+            };
+            let header = |at: Timestamp| {
+                format!(
+                    "status at_ms={} paused=no paused_at_ms=- sources=1",
+                    at.as_millis()
+                )
+            };
+            let printed = |host: Box<dyn Fn() -> Timestamp>| {
+                let ports = memory.ports(memory.records.worker());
+                let beside = operator::Beside {
+                    host: Some(host),
+                    service: None,
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let (out, err) = (
+                    String::from_utf8(out).unwrap(),
+                    String::from_utf8(err).unwrap(),
+                );
+                assert_eq!((exit, err.as_str()), (Exit::Ran, ""), "{out}");
+                let lines: Vec<String> = out.lines().map(str::to_owned).collect();
+                assert_eq!(lines.len(), 2, "the header and one source: {out}");
+                lines[0].clone()
+            };
+            let behind = at.as_millis() - 60_000;
+            assert_eq!(
+                printed(Box::new(move || Timestamp::from_millis(behind))),
+                format!("{} host_ms={behind} store_ahead_ms=60000", header(at)),
+                "a host 60,000 ms under the store"
+            );
+            assert_eq!(
+                printed(Box::new(move || later(at, 5))),
+                format!(
+                    "{} host_ms={} store_ahead_ms=0",
+                    header(at),
+                    at.as_millis() + 5
+                ),
+                "a host 5 ms above the store"
+            );
+            let store = memory.records.worker();
+            let moving = Box::new(move || {
+                let read = store.now().unwrap();
+                store.advance(1_000);
+                read
+            });
+            assert_eq!(
+                printed(moving),
+                format!("{} host_ms={} store_ahead_ms=0", header(at), at.as_millis()),
+                "the reading stands behind the fleet read that the header prints"
+            );
+            let after = memory.records.now().unwrap();
+            assert_eq!(after, later(at, 1_000), "the function ran once");
+            let (exit, out, _) = run(&memory.ports(memory.records.worker()), &command);
+            assert_eq!(exit, Exit::Ran);
+            assert_eq!(
+                out.lines().next(),
+                Some(header(after).as_str()),
+                "run's header"
+            );
+        }
+
+        #[test]
         fn pause_and_its_alert_share_a_commit() {
             let mut stream = Stream::new("pause_and_its_alert_share_a_commit");
             let at = Timestamp::from_millis(stream.between(1, 1 << 47));
