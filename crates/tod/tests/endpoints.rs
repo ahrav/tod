@@ -2654,7 +2654,11 @@ mod figures_of_a_pass {
     }
 
     fn spool_line(served: &Served) -> String {
-        let ran = support::document(&served.exchange(&operator("status", None)));
+        spool_of(&served.exchange(&operator("status", None)))
+    }
+
+    fn spool_of(answer: &[u8]) -> String {
+        let ran = support::document(answer);
         let out = ran["out"].as_array().expect("the lines");
         let spool = out.iter().filter_map(serde_json::Value::as_str);
         let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
@@ -2775,6 +2779,37 @@ mod figures_of_a_pass {
                     append_failure_kind=unavailable append_failure_age_ms=-";
         assert_eq!(spool_line(&served), line, "the loop's handle reads");
         served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_live_services_status_reads_the_loops_handle_of_the_spool_beside_a_dead_producer() {
+        let case = Case::new("figures-live-dead-producer");
+        let layout = case.layout();
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "spooled", &stand_in);
+        up.idle();
+        let connection = orphan(&layout);
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        let answer = up.exchange(&client, &request);
+        assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=-";
+        let answer = up.exchange(&client, &operator("status", None));
+        assert_eq!(spool_of(&answer), line, "the loop's handle reads");
+        up.send("pass");
+        let ran = up.finish();
+        assert_eq!(
+            ran.status.code(),
+            Some(1),
+            "the dead producer ends the host"
+        );
         case.finish();
     }
 

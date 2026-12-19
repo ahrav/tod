@@ -7365,6 +7365,40 @@ mod the_status_judges_a_root_as_a_start_does {
         );
         case.finish();
     }
+
+    #[test]
+    fn tod_status_names_the_data_directory_in_a_refusal_as_a_start_does_in_every_spelling() {
+        let case = Case::new("status-judged-spelled");
+        assert_eq!(start(&case), 0);
+        let data = case.layout().data().to_path_buf();
+        let main = data.join("spool").join(tod_intake_spool::FILE_NAME);
+        mode(&main, 0o400);
+        let line = format!("{FAILED}{}\n", refused(&case, "spool"));
+        assert!(line.contains(&format!(": {}: ", main.display())), "{line}");
+        let above = data.parent().expect("the directory above data");
+        let name = data.file_name().expect("the name of data");
+        let rows = [
+            (format!("{}/", data.display()), None),
+            (format!("{}/.", data.display()), None),
+            (format!("{}/./", data.display()), None),
+            (name.to_string_lossy().into_owned(), Some(above)),
+            (format!("./{}", name.to_string_lossy()), Some(above)),
+        ];
+        for (path, dir) in rows {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(&path).stdin(Stdio::null());
+            if let Some(dir) = dir {
+                command.current_dir(dir);
+            }
+            let ran = support::ran(command, "status");
+            let found = (ran.status.code(), stderr(&ran));
+            assert_eq!(found, (Some(1), line.clone()), "{path}");
+            assert!(ran.stdout.is_empty(), "{path}: {ran:?}");
+        }
+        mode(&main, 0o600);
+        assert_eq!(status(&case).status.code(), Some(0), "the mode restored");
+        case.finish();
+    }
 }
 
 mod a_chunk_through_the_wiring_reaches_the_file_adapters_batch {
