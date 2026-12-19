@@ -7137,6 +7137,17 @@ mod the_status_judges_a_root_as_a_start_does {
         mode(&main, 0o600);
         mode(&sink, 0o400);
         refused(&case, "sink");
+        for word in ["pause", "resume"] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg(word).arg(&data).stdin(Stdio::null());
+            let ran = support::ran(command, word);
+            let out = String::from_utf8_lossy(&ran.stdout);
+            assert_eq!(ran.status.code(), Some(0), "{word}: {ran:?}");
+            assert!(
+                out.starts_with("status at_ms="),
+                "{word}: through stores::open: {out}"
+            );
+        }
         mode(&sink, 0o600);
         mode(&file, 0o400);
         refused(&case, "stores");
