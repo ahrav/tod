@@ -115,7 +115,12 @@ impl Case {
         }
         let tod = self.tod();
         let health = [tod.join("health.json"), tod.join("health.json.new")];
-        let dirs = [tod, self.dir().join("var"), self.dir().to_path_buf()];
+        let dirs = [
+            tod.join("client"),
+            tod,
+            self.dir().join("var"),
+            self.dir().to_path_buf(),
+        ];
         self.scratch
             .remove(&health, &dirs)
             .expect("the case's directory is removed");
@@ -255,8 +260,8 @@ fn identity(path: &Path) -> (u64, u64) {
 
 fn make_tod(case: &Case) -> PathBuf {
     let tod = case.tod();
-    fs::create_dir_all(&tod).expect("var/tod is made");
-    for dir in [case.dir().join("var"), tod.clone()] {
+    fs::create_dir_all(tod.join("client")).expect("var/tod and its client's home are made");
+    for dir in [case.dir().join("var"), tod.clone(), tod.join("client")] {
         fs::set_permissions(&dir, Permissions::from_mode(0o700)).expect("a mode");
     }
     tod
@@ -661,14 +666,18 @@ mod sv_02_args_refused_line {
     #[test]
     fn the_sources_read_the_environment_by_the_closed_list_alone() {
         let mut found = Vec::new();
-        sources(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
-            &mut found,
-        );
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        sources(&manifest.join("src"), &mut found);
+        sources(&manifest.join("../tod-reference-reader/src"), &mut found);
         assert!(
             found
                 .iter()
                 .any(|(path, _)| path.ends_with("serve/args.rs"))
+        );
+        let reader = "tod-reference-reader/src/lib.rs";
+        assert!(
+            found.iter().any(|(path, _)| path.ends_with(reader)),
+            "the reader's sources stand in the scan"
         );
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
@@ -752,8 +761,13 @@ mod sv_02_args_refused_line {
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
+        let planted = format!("{}/../{reader}", env!("CARGO_MANIFEST_DIR"));
+        let planted = [(
+            planted,
+            "fn f() { std::env::r#var_os(\"A\"); }\n".to_owned(),
+        )];
         let mut all = Vec::new();
-        for (path, text) in &found {
+        for (path, text) in found.iter().chain(&planted) {
             let permitted: Vec<&str> = READS
                 .iter()
                 .filter(|(file, _)| *path == format!("{}/{file}", env!("CARGO_MANIFEST_DIR")))
@@ -772,6 +786,10 @@ mod sv_02_args_refused_line {
                     .map(|read| format!("{path}: {read}")),
             );
         }
+        let planted = all
+            .pop()
+            .expect("the control: the read planted in the reader's path");
+        assert!(planted.contains(reader), "{planted}");
         assert_eq!(all, Vec::<String>::new());
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
@@ -943,7 +961,7 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(after.len(), before.len() + 1, "{after:?}");
             assert_eq!(cut(after.clone()), left, "each leftover keeps its inode");
             let others = strays + usize::from(health);
-            assert_eq!(after.len(), count + 2 + others, "{after:?}");
+            assert_eq!(after.len(), count + 3 + others, "{after:?}");
             let beside: Vec<_> = contents(&case.tod())
                 .into_iter()
                 .filter(|(path, _)| !path.starts_with("data"))
@@ -2353,9 +2371,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let set = |mode: u32| {
                 fs::set_permissions(&dir, Permissions::from_mode(mode)).expect("a mode");
             };
+            let before = listing(&case.tod());
             set(opened);
             let first = file.write(Status::Starting);
             assert!(first.is_err(), "{at} at {opened:o}: a first write");
+            assert_eq!(listing(&case.tod()), before, "{at}: nothing is written");
             assert_eq!(listing(&case.tod()), Vec::new(), "{at}: nothing is written");
             set(0o700);
             file.write(Status::Starting)
@@ -2505,6 +2525,30 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(read(&case)["status"], "starting");
         assert_eq!(mode(&path(&case)), 0o600);
         assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_client_home_that_the_layout_would_refuse_leaves_each_write_of_the_health_file() {
+        let case = Case::new("health-client");
+        let (mut file, _) = health(&case, no_stops());
+        let client = case.tod().join("client");
+        fs::write(&client, "a file at the client's home").expect("a file");
+        let rows = [
+            (Status::Starting, "starting", serde_json::Value::Null),
+            (Status::Healthy, "healthy", serde_json::Value::Null),
+            (
+                Status::Unhealthy(Reason::Stores),
+                "unhealthy",
+                "stores".into(),
+            ),
+        ];
+        for (status, word, reason) in rows {
+            file.write(status).expect("a write beside the file");
+            assert_eq!(read(&case)["status"], word);
+            assert_eq!(read(&case)["reason"], reason, "{word}");
+        }
+        fs::remove_file(&client).expect("the file is removed");
         case.finish(&[], &[]);
     }
 
@@ -2705,12 +2749,14 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         }
         let case = Case::new("health-open");
         let tod = make_tod(&case);
+        let before = listing(&tod);
         fs::set_permissions(&tod, Permissions::from_mode(0o777)).expect("a mode");
         let parsed = args::parse(words(&LINE)).expect("the deployment's line");
         let clock = Arc::new(InMemoryClock::new(Timestamp::from_millis(START)));
         let mut file = HealthFile::new(&case.layout(), parsed.region().clone(), clock, no_stops());
         assert!(file.write(Status::Starting).is_err(), "var/tod at 0777");
-        assert_eq!(listing(&tod), Vec::new(), "nothing is written");
+        assert_eq!(listing(&tod), before, "nothing is written");
+        assert_eq!(names(&listing(&tod)), ["client"], "nothing is written");
         fs::set_permissions(&tod, Permissions::from_mode(0o700)).expect("a mode");
         file.write(Status::Starting)
             .expect("the control writes under a private var/tod");

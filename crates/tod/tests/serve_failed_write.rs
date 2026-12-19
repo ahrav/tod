@@ -243,7 +243,7 @@ fn done_behind_the_start_line() -> Woke {
 fn set_up(root: &Path, clock: &StoreClock) {
     let wait: Wait = Box::new(|_| done_behind_the_start_line());
     let host = support::host(clock, wait, support::no_stops());
-    let status = tod::serve::entry(support::line(), root, host, support::tls());
+    let status = support::entry(support::line(), root, host);
     assert_eq!(status, 0, "the set-up start");
 }
 
@@ -272,7 +272,7 @@ fn followed(root: &Path, clock: &StoreClock, owed: usize) -> u8 {
         }
     });
     let host = support::host(clock, wait, stops);
-    tod::serve::entry(support::line(), root, host, support::tls())
+    support::entry(support::line(), root, host)
 }
 
 fn shelled(ahead: &[&str], script: &str, command: &Command) -> Command {
@@ -430,7 +430,7 @@ fn settled_after(root: &Path, arrivals: &[Arrival]) {
     );
     assert_eq!(
         support::status(&layout),
-        support::gate(),
+        support::healthy(),
         "the line of a start whose parts open"
     );
     for kind in [RecordKind::Event, RecordKind::Task] {

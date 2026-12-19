@@ -17,7 +17,9 @@ use tod_core::{
 #[cfg(feature = "listener-https")]
 use tod_host_os::{OsClock, OsEntropy};
 #[cfg(feature = "listener-https")]
-use tod_listener_https::{Bound, Gate, Listener};
+use tod_listener_https::{Bound, Gate, Listener, ListenerError};
+#[cfg(feature = "listener-https")]
+use tod_reference_reader::{Kind, Reader};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
@@ -25,7 +27,7 @@ use super::peer;
 use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
-    Stops, Tls,
+    Reads, References, Stops,
     args::Args,
     health::{HealthFile, Reason, Status},
     host::HostFns,
@@ -62,6 +64,7 @@ pub struct Wired {
     pub fixed: Fixed,
     pub clock: Arc<OsClock>,
     pub entropy: Arc<OsEntropy>,
+    pub reader: Reader,
     pub listener: Bound,
     /// The service locks `var/tod` before its first health-file write. Keeping `lock` last holds that lock
     /// while `Wired` drops the opened handles and their lease.
@@ -94,7 +97,7 @@ pub fn wire(
     root: &Path,
     store_clock: &HostClock,
     stops: &Stops,
-    tls: Tls,
+    reads: Reads,
     fns: HostFns,
 ) -> Option<Wired> {
     let root = if root.as_os_str().is_empty() {
@@ -118,10 +121,12 @@ pub fn wire(
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
     health.write(Status::Starting).ok()?;
+    let region = args.region().as_str().to_owned();
+    let home = layout.client().to_path_buf();
+    let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started = open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy)| {
-        let listener = Listener::new(&tls.key_pem, &tls.chain_pem, Gate::unwired())
-            .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
-            .map_err(|_| Reason::Listener)?;
+        layout.make_client().map_err(|_| Reason::Listener)?;
+        let listener = bound(args, &reader, &reads.references)?;
         Ok((opened, entropy, listener))
     });
     match started {
@@ -132,6 +137,7 @@ pub fn wire(
             fixed: Fixed::default(),
             clock,
             entropy,
+            reader,
             listener,
             lock,
         }),
@@ -140,6 +146,34 @@ pub fn wire(
             None
         }
     }
+}
+
+/// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
+#[cfg(feature = "listener-https")]
+fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
+    let (Some(key), Some(chain)) = (&references.key, &references.chain) else {
+        return Err(Reason::Listener);
+    };
+    let key = reader
+        .read(key, Kind::Sealed)
+        .map_err(|_| Reason::Listener)?;
+    let chain = reader
+        .read(chain, Kind::Plain)
+        .map_err(|_| Reason::Listener)?;
+    let gate = match &references.anchor {
+        None => Gate::unwired(),
+        Some(anchor) => {
+            let bundle = reader.read(anchor, Kind::Plain).map_err(|_| Reason::Gate)?;
+            Gate::anchored(&bundle).map_err(|_| Reason::Gate)?
+        }
+    };
+    let reason = |error| match error {
+        ListenerError::Anchor => Reason::Gate,
+        _ => Reason::Listener,
+    };
+    Listener::new(&key, &chain, gate)
+        .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
+        .map_err(reason)
 }
 
 #[cfg(feature = "listener-https")]

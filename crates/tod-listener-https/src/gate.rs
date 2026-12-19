@@ -2,10 +2,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::{CertificateError, Error, RootCertStore};
 
 use crate::http::Head;
+use crate::server::ListenerError;
 
 const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+/// The TLS library reports `CaUsedAsEndEntity` as the text of a `CertificateError::Other` when a CA certificate
+/// serves as a leaf.
+const AUTHORITY: &str = "CaUsedAsEndEntity";
+const EMPTY_EKU: &str = "EmptyEkuExtension";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -26,13 +34,34 @@ impl Action {
             _ => None,
         }
     }
+
+    /// The greatest body length in bytes that a request of the action may declare.
+    #[must_use]
+    pub const fn bound(self) -> u64 {
+        match self {
+            Self::Intake => 1_048_576,
+            Self::Operator => 4_096,
+            Self::Health | Self::Reports => 0,
+        }
+    }
 }
+
+/// [`ANCHOR_BYTES`] limits the PEM bundle size, in bytes, for [`Gate::anchored`].
+pub const ANCHOR_BYTES: usize = 16 * 1024;
+
+/// The greatest length in bytes of the principal's one value.
+pub const PRINCIPAL_BYTES: usize = 2_048;
+
+/// The name of the header that carries the principal, matched in any ASCII case.
+pub const PRINCIPAL_HEADER: &str = "x-tod-principal";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
-    /// The peer is unauthenticated at the TLS layer.
+    /// A connection whose handshake presented no client certificate, or one whose bytes equal no certificate of
+    /// the gate's trust anchor.
     Direct,
-    /// A connection whose handshake verified a client certificate.
+    /// A connection whose handshake's client certificate passed the TLS library's verifier against the gate's
+    /// trust anchor and whose bytes equal a certificate of that anchor.
     Verified,
 }
 
@@ -48,8 +77,16 @@ pub enum Framing {
 pub enum Cause {
     /// The gate's trust anchor is empty.
     Unwired,
+    /// A wired gate's request arrived on a [`Connection::Direct`].
+    Direct,
     Framing(Framing),
     Pair,
+    /// The head holds no [`PRINCIPAL_HEADER`], more than one, or one whose value lies outside 1 to [`PRINCIPAL_BYTES`]
+    /// bytes of 0x21 to 0x7E with no comma.
+    Principal,
+    /// The declared length passes the action's [`Action::bound`], or a request of an action with a bound above
+    /// 0 declares no length.
+    Bound,
 }
 
 /// `refusal` returns identical bytes for every `Cause` and `Connection`.
@@ -58,7 +95,10 @@ pub const fn refusal(cause: Cause, connection: Connection) -> &'static [u8] {
     match (cause, connection) {
         (
             Cause::Unwired
+            | Cause::Direct
             | Cause::Pair
+            | Cause::Principal
+            | Cause::Bound
             | Cause::Framing(
                 Framing::Target
                 | Framing::TransferEncoding
@@ -128,6 +168,7 @@ fn digits(value: &[u8]) -> Option<u64> {
 pub struct Admission {
     action: Action,
     length: u64,
+    principal: String,
 }
 
 impl Admission {
@@ -140,6 +181,12 @@ impl Admission {
     #[must_use]
     pub fn length(&self) -> u64 {
         self.length
+    }
+
+    /// The one value of the head's [`PRINCIPAL_HEADER`].
+    #[must_use]
+    pub fn principal(&self) -> &str {
+        &self.principal
     }
 }
 
@@ -173,6 +220,7 @@ impl Refusals {
 /// A gate with an empty trust anchor refuses admission with [`Cause::Unwired`].
 pub struct Gate {
     anchor: Vec<CertificateDer<'static>>,
+    roots: Arc<RootCertStore>,
     refusals: Refusals,
 }
 
@@ -181,8 +229,38 @@ impl Gate {
     pub fn unwired() -> Self {
         Self {
             anchor: Vec::new(),
+            roots: Arc::new(RootCertStore::empty()),
             refusals: Refusals(Arc::default()),
         }
+    }
+
+    /// `anchored` parses a bundle of one or more PEM certificates as the trust anchor.
+    ///
+    /// # Errors
+    ///
+    /// `anchored` returns [`ListenerError::Anchor`] if the PEM bundle exceeds [`ANCHOR_BYTES`] bytes.
+    ///
+    /// `anchored` returns [`ListenerError::Anchor`] if PEM parsing fails, the bundle contains no certificates,
+    /// or the TLS library refuses a certificate of the bundle as a trust anchor.
+    pub fn anchored(bundle: &str) -> Result<Self, ListenerError> {
+        if bundle.len() > ANCHOR_BYTES || nested(bundle) {
+            return Err(ListenerError::Anchor);
+        }
+        let anchor =
+            CertificateDer::pem_slice_iter(bundle.as_bytes()).collect::<Result<Vec<_>, _>>();
+        let anchor = anchor.ok().filter(|anchor| !anchor.is_empty());
+        let anchor = anchor.ok_or(ListenerError::Anchor)?;
+        let mut roots = RootCertStore::empty();
+        for certificate in &anchor {
+            roots
+                .add(certificate.clone())
+                .map_err(|_| ListenerError::Anchor)?;
+        }
+        Ok(Self {
+            anchor,
+            roots: Arc::new(roots),
+            refusals: Refusals(Arc::default()),
+        })
     }
 
     #[must_use]
@@ -195,9 +273,45 @@ impl Gate {
         self.refusals.clone()
     }
 
+    pub(crate) fn roots(&self) -> Arc<RootCertStore> {
+        Arc::clone(&self.roots)
+    }
+
+    /// `presentable` treats each pinned certificate as a candidate client leaf unless `verify` reports a CA used
+    /// as a leaf, an invalid purpose, or a validity-period error.
+    pub(crate) fn presentable<V>(
+        &self,
+        verify: impl Fn(&CertificateDer<'static>) -> Result<V, Error>,
+    ) -> bool {
+        use CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
+        use CertificateError::{InvalidPurpose, InvalidPurposeContext, Other};
+        let leaf = |pinned| match verify(pinned) {
+            Err(Error::InvalidCertificate(Expired | ExpiredContext { .. })) => false,
+            Err(Error::InvalidCertificate(NotValidYet | NotValidYetContext { .. })) => false,
+            Err(Error::InvalidCertificate(InvalidPurpose | InvalidPurposeContext { .. })) => false,
+            Err(Error::InvalidCertificate(Other(other))) => {
+                !matches!(other.to_string().as_str(), AUTHORITY | EMPTY_EKU)
+            }
+            _ => true,
+        };
+        self.anchor.iter().any(leaf)
+    }
+
+    /// `connection` returns [`Connection::Verified`] when the verified chain begins with a certificate whose
+    /// bytes equal a certificate of the trust anchor.
+    pub(crate) fn connection(&self, verified: Option<&[CertificateDer<'_>]>) -> Connection {
+        let leaf = verified.and_then(<[_]>::first);
+        match leaf {
+            Some(leaf) if self.anchor.iter().any(|certificate| certificate == leaf) => {
+                Connection::Verified
+            }
+            _ => Connection::Direct,
+        }
+    }
+
     /// `admit` increments the refusal count for the connection's kind before returning a refusal.
     pub(crate) fn admit(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {
-        let judged = self.judge(head);
+        let judged = self.judge(connection, head);
         if judged.is_err() {
             let count = match connection {
                 Connection::Direct => &self.refusals.0.direct,
@@ -208,12 +322,55 @@ impl Gate {
         judged
     }
 
-    fn judge(&self, head: &Head) -> Result<Admission, Cause> {
+    fn judge(&self, connection: Connection, head: &Head) -> Result<Admission, Cause> {
         if !self.wired() {
             return Err(Cause::Unwired);
         }
+        if connection == Connection::Direct {
+            return Err(Cause::Direct);
+        }
         let length = framing(head).map_err(Cause::Framing)?;
         let action = Action::select(head.method(), head.target()).ok_or(Cause::Pair)?;
-        Ok(Admission { action, length })
+        let principal = principal(head).ok_or(Cause::Principal)?;
+        let declared = head.values("content-length").next().is_some();
+        if length > action.bound() || (!declared && action.bound() > 0) {
+            return Err(Cause::Bound);
+        }
+        Ok(Admission {
+            action,
+            length,
+            principal,
+        })
     }
+}
+
+/// `nested` returns `true` for a PEM text in which a `-----BEGIN ` line stands inside an open block. Lines end
+/// at `\n` and at `\r`. A `-----BEGIN ` line opens a block under its label, the text up to the first `-` of the
+/// line's closing run of `-` and spaces. A line that starts with `-----END `, that label and `-----` closes the
+/// block.
+pub(crate) fn nested(text: &str) -> bool {
+    let mut open = None;
+    for line in text.split(['\n', '\r']) {
+        if let Some(rest) = line.strip_prefix("-----BEGIN ") {
+            if open.is_some() {
+                return true;
+            }
+            let body = rest.trim_end_matches(['-', ' ']).len();
+            open = Some(&rest[..body + rest[body..].find('-').unwrap_or(0)]);
+        } else if open.is_some_and(|label| line.starts_with(&format!("-----END {label}-----"))) {
+            open = None;
+        }
+    }
+    false
+}
+
+fn principal(head: &Head) -> Option<String> {
+    let mut values = head.values(PRINCIPAL_HEADER);
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let visible = |byte: &u8| matches!(byte, 0x21..=0x7E) && *byte != b',';
+    let held = (1..=PRINCIPAL_BYTES).contains(&value.len()) && value.iter().all(visible);
+    held.then(|| String::from_utf8(value.to_vec()).ok())
+        .flatten()
 }
