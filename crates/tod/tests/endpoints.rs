@@ -1630,11 +1630,13 @@ mod ep_13_reports_complete_lines {
 mod ep_11_health_is_the_last_pass {
     use super::*;
 
-    const DOCUMENT: [&str; 12] = [
+    const DOCUMENT: [&str; 15] = [
         "at_ms",
         "gate",
+        "host_ms",
         "leases_held",
         "mode",
+        "passes",
         "paused",
         "pid",
         "reason",
@@ -1642,6 +1644,7 @@ mod ep_11_health_is_the_last_pass {
         "sources",
         "started_at_ms",
         "status",
+        "store_ahead_ms",
         "v",
     ];
     const SOURCE: [&str; 5] = [
