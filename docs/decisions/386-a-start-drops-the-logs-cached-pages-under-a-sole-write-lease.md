@@ -118,11 +118,14 @@ only where the store's log holds bytes; the first three hold for as long as the 
 A file that is a link or that the caller does not own answers "nothing proven", and the store's own open answers
 for it. An advice that answers an error ends the start with the store's reason.
 
-What no case shows. No case reads the page cache, and no case has a device refuse a sync; the kill rows of the
+What no case shows. No case reads the cached pages of a store's log, and no case has a device refuse a sync; the
+kill rows of the
 first deployment's chaos stage (#223) show on a host that a kill behind a refused sync ends whole. No case sees a
 read or a sync inside the step, which passes no seam. The cases reach the kernel's calls through `HostFns`, the
 process's own descriptors, its lock lines and `/proc/locks`, and a child of the test binary as a holder and as a
-killed owner; they do not reach a file system without leases or a file of another owner.
+killed owner; they do not reach a file system without leases or a file of another owner. One case of the host
+adapter reads the page cache, `drop_cached_leaves_no_page_of_a_synced_file_resident`: over a synced file of its
+own, `mincore` counts resident pages above 0 ahead of `drop_cached` and 0 behind it.
 
 `clean_empty_log` of `crates/tod-store-sqlite/src/lib.rs` is no part of the step, since as written it refuses
 behind a kill with frames in the log. The comparison of the log with the engine's index at the first use (#347,
