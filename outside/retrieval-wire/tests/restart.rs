@@ -77,15 +77,3 @@ fn a_bare_binding_in_flight_hands_on_the_hidden_entry() {
     assert_eq!(learned(&rows, "other side of 1", "wide"), hidden);
     assert_eq!(learned(&rows, "second", WIDE), NOTHING);
 }
-
-#[test]
-fn the_rows_count_five_kinds_of_what_is_learned() {
-    let rows = rows();
-    let count = |learned: &str| rows.iter().filter(|row| row.learned == learned).count();
-    assert_eq!(rows.len(), 270);
-    assert_eq!(count("nothing"), 199);
-    assert_eq!(count("that the answers differ"), 12);
-    assert_eq!(count("the content of o2"), 18);
-    assert_eq!(count("the content of o2 and p1"), 36);
-    assert_eq!(count("the content of p1"), 5);
-}

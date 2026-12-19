@@ -4,7 +4,7 @@ use crate::cases::{ALL, ANA, BEN, NOTES, make_with, need, provider};
 use crate::consumer::{BindEnd, Config, Entry, ReadEnd, Store};
 use crate::flaw::Flaw;
 use crate::scenes::{FIRST, Player, WIDE, WIDE_OTHER};
-use crate::sides::{CHOICES, Picks, Sides};
+use crate::sides::{CHOICES, Picks, Rebind, Sides};
 use crate::step::Verdict;
 use crate::wire::{Key, OWN, Source, Version};
 use crate::world::World;
@@ -190,6 +190,18 @@ pub fn rows() -> Vec<Row> {
         providers.push((format!("other side of {choice}"), Sides::only(choice)));
     }
     providers.push(("second".to_owned(), Sides::OTHER));
+    for (name, rebind) in [
+        ("keeps the first scope", Rebind::Keeps),
+        ("refuses", Rebind::Refuses),
+    ] {
+        for (provider, sides) in [
+            ("other side of 10", Sides::only(10)),
+            ("second", Sides::OTHER),
+        ] {
+            let sides = Sides { rebind, ..sides };
+            providers.push((format!("{provider}, a second Bind {name}"), sides));
+        }
+    }
     let mut rows = Vec::new();
     for (provider, sides) in providers {
         for player in players() {

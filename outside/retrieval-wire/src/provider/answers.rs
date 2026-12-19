@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{Outage, Provider, Stray};
+use crate::sides::Rebind;
 use crate::wire::{
     Bind, BindReply, Binding, BindingId, Cause, Coverage, Find, FindReply, Freshness, Gap, Hit,
     Key, OWN, Operation, Provenance, Read, ReadOutcome, ReadReply, Refusal, Reply, Request,
@@ -124,14 +125,20 @@ impl Provider {
             true => named(asked.workspace, bind.session.unwrap_or_default()),
             false => self.bindings.len() as u64 + 1,
         };
-        let mut binding = Binding {
-            id: BindingId(id),
-            version,
-            scope: Scope {
-                workspace: asked.workspace,
-                principal: asked.principal,
-                sources: sources.into_iter().collect(),
-                operations: asked.operations.clone(),
+        let held = self.bindings.get(&BindingId(id)).cloned();
+        let by_session = self.sides.binding_id_by_session;
+        let mut binding = match (held.filter(|_| by_session), self.sides.rebind) {
+            (Some(_), Rebind::Refuses) => return BindReply::Refused(Refusal::Session),
+            (Some(held), Rebind::Keeps) => held,
+            _ => Binding {
+                id: BindingId(id),
+                version,
+                scope: Scope {
+                    workspace: asked.workspace,
+                    principal: asked.principal,
+                    sources: sources.into_iter().collect(),
+                    operations: asked.operations.clone(),
+                },
             },
         };
         self.bindings.insert(binding.id, binding.clone());

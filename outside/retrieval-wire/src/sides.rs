@@ -1,4 +1,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rebind {
+    #[default]
+    Replaces,
+    Keeps,
+    Refuses,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sides {
     pub bare_binding: bool,
     pub binding_id_by_session: bool,
@@ -9,6 +17,7 @@ pub struct Sides {
     pub reads_lag: bool,
     pub stale_among_gaps: bool,
     pub stale_without_freshness: bool,
+    pub rebind: Rebind,
 }
 
 pub const CHOICES: [(u8, &str); 8] = [
@@ -33,6 +42,7 @@ impl Sides {
         reads_lag: false,
         stale_among_gaps: false,
         stale_without_freshness: false,
+        rebind: Rebind::Replaces,
     };
 
     pub const OTHER: Sides = Sides {
@@ -45,6 +55,7 @@ impl Sides {
         reads_lag: true,
         stale_among_gaps: true,
         stale_without_freshness: false,
+        rebind: Rebind::Replaces,
     };
 
     pub fn only(choice: u8) -> Sides {

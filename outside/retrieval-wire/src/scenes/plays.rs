@@ -3,7 +3,7 @@ use crate::cases::{ALL, ANA, BEN, MAIL, NOTES, config, need};
 use crate::consumer::Store;
 use crate::handed::{Asker, Handed};
 use crate::provider::Edit;
-use crate::sides::Sides;
+use crate::sides::{Rebind, Sides};
 use crate::step::Need;
 use crate::wire::Key;
 use crate::world::World;
@@ -124,6 +124,16 @@ fn stale_find_with_no_freshness(sides: Sides, player: Player) -> Handed {
     stale_find(sides, player)
 }
 
+fn two_at_once_kept(sides: Sides, player: Player) -> Handed {
+    let rebind = Rebind::Keeps;
+    two_at_once(Sides { rebind, ..sides }, player)
+}
+
+fn two_at_once_refused(sides: Sides, player: Player) -> Handed {
+    let rebind = Rebind::Refuses;
+    two_at_once(Sides { rebind, ..sides }, player)
+}
+
 fn asked_once(sides: Sides, handed: &Handed) -> bool {
     stops(sides, handed) && handed.finds == 1
 }
@@ -144,7 +154,7 @@ pub(super) fn scenes() -> Vec<Scene> {
     };
     type Right = fn(Sides, &Handed) -> bool;
     type Play = fn(Sides, Player) -> Handed;
-    let list: [(u8, &str, Right, Play); 13] = [
+    let list: [(u8, &str, Right, Play); 15] = [
         (
             1,
             "a late reply to an earlier Bind for another principal",
@@ -162,6 +172,18 @@ pub(super) fn scenes() -> Vec<Scene> {
             "two consumers at once under one directory and session name",
             goes,
             two_at_once,
+        ),
+        (
+            10,
+            "two consumers at once, a second Bind keeping the first scope",
+            goes,
+            two_at_once_kept,
+        ),
+        (
+            10,
+            "two consumers at once, a second Bind refused",
+            goes,
+            two_at_once_refused,
         ),
         (14, "a denial of a needed source", asked_once, denial),
         (
