@@ -159,6 +159,8 @@ fn child() {
         }
         "fault full" => {
             let mut kept = Vec::new();
+            let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cleared = Arc::clone(&armed);
             wait = Box::new(move |_| {
                 if !kept.is_empty() {
                     return Woke::Done;
@@ -173,22 +175,35 @@ fn child() {
                     .execute("DELETE FROM meta", [])
                     .expect("the meta row is deleted");
                 kept.push((connection, filled()));
+                armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 Woke::Again
             });
-            (dir.clone(), support::no_stops())
+            let stops = support::stops(move |stop| {
+                if let Stop::Cleared = stop
+                    && cleared.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    println!("\n@cleared full={}", full());
+                }
+            });
+            (dir.clone(), stops)
         }
         "full at bind" => {
-            let full = Arc::new(Mutex::new(None));
-            let freed = Arc::clone(&full);
+            let full_table = Arc::new(Mutex::new(None));
+            let freed = Arc::clone(&full_table);
             let read = clock.host();
             let stops = support::stops(move |stop| {
-                if let Stop::Written(Status::Healthy) = stop {
-                    let held = freed.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    println!("@freed {}", held.map_or(0, |held: Vec<_>| held.len()));
+                let mut held = freed.lock().unwrap_or_else(PoisonError::into_inner);
+                match stop {
+                    Stop::Cleared if held.is_some() => println!("\n@cleared full={}", full()),
+                    Stop::Written(Status::Healthy) => {
+                        let count = held.take().map_or(0, |held: Vec<_>| held.len());
+                        println!("\n@freed {count}");
+                    }
+                    _ => {}
                 }
             });
             store_clock = Some(Arc::new(move || {
-                let mut held = full.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut held = full_table.lock().unwrap_or_else(PoisonError::into_inner);
                 if held.is_none() && !support::listeners().is_empty() {
                     *held = Some(filled());
                 }
@@ -331,6 +346,10 @@ fn filled() -> Vec<std::fs::File> {
     }
     assert!(!full.is_empty(), "the table took a descriptor");
     full
+}
+
+fn full() -> bool {
+    std::fs::File::open("/dev/null").is_err()
 }
 
 /// `capped` limits `command` to 256 open descriptors so `filled` reaches exhaustion within that bound.
@@ -2658,6 +2677,16 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         let command = support::rerun("child", "fault full", case.root(), &LINE);
         let output = support::ran(capped(&command), "fault full");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let out = String::from_utf8_lossy(&output.stdout);
+        let marks: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("@cleared"))
+            .collect();
+        assert_eq!(
+            marks,
+            ["@cleared full=true"],
+            "the table stands full ahead of the create"
+        );
         let (status, reason) = support::status(&case.layout());
         assert_eq!(
             (status.as_str(), reason.as_str()),
@@ -2945,6 +2974,15 @@ mod sv_27_a_start_settles_in_one_of_these_states {
         let output = support::ran(capped(&command), "full at bind");
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let out = String::from_utf8_lossy(&output.stdout);
+        let marks: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("@cleared"))
+            .collect();
+        assert_eq!(
+            marks,
+            ["@cleared full=true"],
+            "the table stands full ahead of the create"
+        );
         let freed = out
             .lines()
             .find_map(|line| Some(line.split_once("@freed ")?.1));

@@ -2845,6 +2845,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let dashes = Some(LastWord::default());
         fs::write(path(&case), line(own).repeat(2)).expect("a file of two lines");
         assert_eq!(beside(&data), dashes, "a file of two lines");
+        let split = line(own).replacen(",\"reason\"", ",\n\"reason\"", 1);
+        fs::write(path(&case), split).expect("one object over two lines");
+        assert_eq!(beside(&data), dashes, "one object over two lines");
         let long = format!("{}{}", " ".repeat(4_096), line(own));
         fs::write(path(&case), long).expect("a long file");
         assert_eq!(beside(&data), dashes, "a file past 4,096 bytes");
