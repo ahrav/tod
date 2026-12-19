@@ -276,6 +276,29 @@ mod acceptance {
                     .expect("open a compartment's file without the create flag")
             }
 
+            /// `repaged` rewrites the closed compartment's file at `path` in pages of `page` bytes through a plain
+            /// connection, with its rows, its header's numbers and its mode kept, for a case whose figures stand at
+            /// that page size.
+            fn repaged(path: &Path, page: i64) {
+                let plain = engine_open(path);
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+                    .expect("leave the write-ahead log");
+                assert_eq!(mode, "delete", "the file leaves the write-ahead log");
+                plain
+                    .execute_batch(&format!("PRAGMA page_size = {page}; VACUUM;"))
+                    .expect("rewrite the file's pages");
+                let mode: String = plain
+                    .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+                    .expect("return to the write-ahead log");
+                assert_eq!(mode, "wal", "the file returns to the write-ahead log");
+                let found: i64 = plain
+                    .query_one("PRAGMA page_size", [], |row| row.get(0))
+                    .expect("read the page size back");
+                assert_eq!(found, page, "the file is rewritten at {page}-byte pages");
+                plain.close().expect("close the plain connection");
+            }
+
             /// A caller of `adopt` checks the file length before its first schema load because that load
             /// deletes the adjacent log when the file holds 0 or 1 byte.
             fn assert_above_one_byte(path: &Path) {
@@ -1057,6 +1080,7 @@ mod acceptance {
                     }
                 }
                 let path = file_of(&root, home);
+                repaged(&path, 1024);
                 let mut file = fs::read(&path).expect("read the closed compartment file");
                 let found: Vec<usize> = file
                     .windows(target.len())
@@ -1163,6 +1187,162 @@ mod acceptance {
                 assert_eq!(
                     rows(&root, home),
                     model_rows(others.iter().chain([&target, &empty, &tiny, &large]))
+                );
+                dir.finish();
+            }
+
+            #[test]
+            fn a_flipped_byte_on_the_stores_512_byte_pages_is_refused_and_repaired() {
+                let mut draws = Draws::new(19);
+                let [home] = draws.compartments::<1>();
+                let len = draws.within(200, 400);
+                let target = draws.bytes(len);
+                let offset = draws.within(0, len - 1);
+                let mask = u8::try_from(draws.within(1, 255)).expect("a mask fits a byte");
+                let hash = hash_of(&target);
+                let large_len = draws.within(1_024, 9_000);
+                let large = draws.bytes(large_len);
+                let key = hash_of(&large);
+                let dir = fresh_case("a_flipped_byte_on_the_stores_512_byte_pages");
+                let root = made_store(&dir, dir.join("root"), &[home]);
+                {
+                    let store = create(&dir, &root);
+                    for bytes in [&target, &large] {
+                        assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                    }
+                }
+                let path = file_of(&root, home);
+                let mut file = fs::read(&path).expect("read the closed compartment file");
+                assert_eq!(
+                    u16::from_be_bytes([file[16], file[17]]),
+                    512,
+                    "the store builds the file at 512-byte pages"
+                );
+                let found: Vec<usize> = file
+                    .windows(target.len())
+                    .enumerate()
+                    .filter(|(_, window)| *window == target.as_slice())
+                    .map(|(at, _)| at)
+                    .collect();
+                assert_eq!(
+                    found.len(),
+                    1,
+                    "the payload of {len} bytes stands once, whole, on its row's page"
+                );
+                file[found[0] + offset] ^= mask;
+                fs::write(&path, &file).expect("write the flipped byte");
+                let store = open(&root);
+                let refused = store
+                    .get(home, &hash)
+                    .expect_err("a row whose bytes do not match the hash gives no bytes");
+                assert_eq!(
+                    refused.kind(),
+                    PortErrorKind::Refused,
+                    "a row whose bytes do not match the hash is refused"
+                );
+                assert_no_path(refused.detail(), &dir);
+                assert_eq!(store.fault(), None, "a refused row quarantines nothing");
+                let mut flipped = target.clone();
+                flipped[offset] ^= mask;
+                let kept = |key: &ContentHash| -> Vec<u8> {
+                    engine_open(&path)
+                        .query_row(
+                            "SELECT data FROM blob WHERE hash = ?1",
+                            [&key.as_bytes()[..]],
+                            |row| row.get(0),
+                        )
+                        .expect("the refused row stays")
+                };
+                assert_eq!(
+                    kept(&hash),
+                    flipped,
+                    "the refusal leaves the damaged bytes as they were"
+                );
+                assert_eq!(
+                    store.put(home, &target),
+                    Ok(hash),
+                    "the put repairs the row"
+                );
+                assert_eq!(store.get(home, &hash), Ok(Some(target.clone())));
+                drop(store);
+                let mut changed = large.clone();
+                changed[large_len - 1] ^= mask;
+                let updated = engine_open(&path)
+                    .execute(
+                        "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                        params![&key.as_bytes()[..], &changed],
+                    )
+                    .expect("replace the row's bytes through the case's own connection");
+                assert_eq!(updated, 1, "the case replaces one row's bytes");
+                let store = open(&root);
+                assert_eq!(
+                    kind(store.get(home, &key)),
+                    PortErrorKind::Refused,
+                    "a payload of {large_len} bytes whose last byte changed on a continued page is refused"
+                );
+                assert_eq!(
+                    kept(&key),
+                    changed,
+                    "the refusal leaves the continued pages as they were"
+                );
+                assert_eq!(store.put(home, &large), Ok(key), "the put repairs the row");
+                assert_eq!(store.get(home, &key), Ok(Some(large.clone())));
+                drop(store);
+                let store = open(&root);
+                for bytes in [&target, &large] {
+                    assert_eq!(
+                        store.get(home, &hash_of(bytes)),
+                        Ok(Some(bytes.clone())),
+                        "a fresh handle reads each repaired row"
+                    );
+                }
+                drop(store);
+                assert_eq!(rows(&root, home), model_rows([&target, &large]));
+                let empty = Vec::new();
+                let tiny = draws.bytes(1);
+                let len = draws.within(65_536, 131_072);
+                let long = draws.bytes(len);
+                let mut first = long.clone();
+                first[0] ^= mask;
+                let mut last = long.clone();
+                last[len - 1] ^= mask;
+                let store = open(&root);
+                for bytes in [&empty, &tiny, &long] {
+                    assert_eq!(store.put(home, bytes), Ok(hash_of(bytes)));
+                }
+                drop(store);
+                for (original, damaged) in [
+                    (&empty, &[mask][..]),
+                    (&empty, target.as_slice()),
+                    (&tiny, &[tiny[0] ^ mask][..]),
+                    (&tiny, &[][..]),
+                    (&long, first.as_slice()),
+                    (&long, last.as_slice()),
+                    (&long, &long[..len - 1]),
+                    (&long, &long[..1]),
+                    (&long, &[][..]),
+                ] {
+                    let key = hash_of(original);
+                    assert_eq!(
+                        engine_open(&path)
+                            .execute(
+                                "UPDATE blob SET data = ?2 WHERE hash = ?1",
+                                params![&key.as_bytes()[..], damaged],
+                            )
+                            .expect("replace the payload"),
+                        1
+                    );
+                    let store = open(&root);
+                    assert_eq!(kind(store.get(home, &key)), PortErrorKind::Refused);
+                    assert_eq!(kept(&key), damaged);
+                    assert_eq!(store.put(home, original), Ok(key));
+                    assert_eq!(store.get(home, &key), Ok(Some(original.clone())));
+                    drop(store);
+                    assert_eq!(open(&root).get(home, &key), Ok(Some(original.clone())));
+                }
+                assert_eq!(
+                    rows(&root, home),
+                    model_rows([&target, &large, &empty, &tiny, &long])
                 );
                 dir.finish();
             }
