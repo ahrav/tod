@@ -1,3 +1,5 @@
+//! The report groups per-chunk frame counts by the number of records or blobs already stored.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -15,13 +17,17 @@ use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::ports::wiring::InMemoryPorts;
 use tod_core::records::{
-    CompartmentId, Locator, ScopeId, SourceCursor, SourceId, Timestamp, WorkerId,
+    CompartmentId, CorrelationId, EventStatus, Key, Locator, ScopeId, SourceCursor, SourceId,
+    TaskId, Timestamp, WorkerId,
 };
 use tod_kernel::Kernel;
 
 const ORIGIN: u64 = 1_800_000_000_000;
 const SCOPE_TAG: u64 = 0x7461_6b65_7363_6f70;
 const ARRIVAL_TAG: u64 = 0x7461_6b65_6172_7276;
+const BOUND_TAG: u64 = 0x7461_6b65_626f_756e;
+const TASK_TAG: u64 = 0x7461_6b65_7461_736b;
+const TASKS: u64 = mix::TASKS;
 const SOURCES: usize = PER_COMPARTMENT * COMPARTMENTS;
 const WINDOW: usize = 4 * SOURCES;
 const LOG_HEADER: u64 = 32;
@@ -45,7 +51,15 @@ enum Keys {
     Rising,
 }
 
-fn arrival(seed: u64, nth: u64, keys: Keys) -> Arrival {
+/// `Bound` exercises the `PendingEventTask` index for every pending event and the `PendingCorrelation` index
+/// when the second `bound.draw()` is divisible by 8.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Bundle,
+    Bound,
+}
+
+fn arrival(seed: u64, nth: u64, keys: Keys, form: Form) -> Arrival {
     let mut draws = Stream::keyed(seed, ARRIVAL_TAG, nth);
     let (first, second) = (draws.draw(), draws.draw());
     let first = if keys == Keys::Rising { nth } else { first };
@@ -70,9 +84,23 @@ fn arrival(seed: u64, nth: u64, keys: Keys) -> Arrival {
     });
     let artifacts = artifacts.collect();
     let key = BundleKey::new(&key);
-    FailureBundle::new(key, build, bundle_seed, invariant.to_owned(), artifacts)
+    let arrival = FailureBundle::new(key, build, bundle_seed, invariant.to_owned(), artifacts)
         .arrival()
-        .expect("a bundle of the workload gives its arrival")
+        .expect("a bundle of the workload gives its arrival");
+    if form == Form::Bundle {
+        return arrival;
+    }
+    let mut bound = Stream::keyed(seed, BOUND_TAG, nth);
+    let wide = |high: u64, low: u64| (u128::from(high) << 64) | u128::from(low);
+    let task = Stream::keyed(seed, TASK_TAG, bound.draw() % TASKS).draw();
+    let task = TaskId::mint(Timestamp::from_millis(ORIGIN), wide(task, mix::mix64(task)));
+    let arrival = arrival.with_task(task.expect("a task id"));
+    if !bound.draw().is_multiple_of(8) {
+        return arrival;
+    }
+    let at = Timestamp::from_millis(ORIGIN + nth);
+    let id = CorrelationId::mint(at, wide(bound.draw(), bound.draw()));
+    arrival.with_correlation_id(id.expect("a correlation id"))
 }
 
 /// `kind` holds the B-tree page-type byte at page offset 100 on page 1 and offset 0 on other B-tree pages.
@@ -145,6 +173,8 @@ struct Shape {
     interior: u64,
     overflow: u64,
     depth: usize,
+    leaf_cells: u64,
+    leaf_unused: u64,
 }
 
 struct Trees {
@@ -160,7 +190,7 @@ fn trees(file: &Path) -> Trees {
         .query_row("PRAGMA main.page_count", [], |row| row.get(0))
         .expect("the file's page count");
     let mut statement = connection
-        .prepare("SELECT name, path, pageno, pagetype FROM dbstat")
+        .prepare("SELECT name, path, pageno, pagetype, ncell, unused FROM dbstat")
         .expect("prepare the read of dbstat");
     let mut rows = statement.query([]).expect("read dbstat");
     let (mut pages, mut shapes) = (HashMap::new(), BTreeMap::<String, Shape>::new());
@@ -174,6 +204,9 @@ fn trees(file: &Path) -> Trees {
             "leaf" => {
                 shape.leaves += 1;
                 shape.depth = shape.depth.max(path.matches('/').count());
+                shape.leaf_cells += u64::from(row.get::<_, u32>(4).expect("a page's cells"));
+                let unused: u32 = row.get(5).expect("a page's unused bytes");
+                shape.leaf_unused += u64::from(unused);
             }
             "internal" => shape.interior += 1,
             _ => shape.overflow += 1,
@@ -231,6 +264,8 @@ impl Counts {
             sum.interior += shape.interior;
             sum.overflow += shape.overflow;
             sum.depth = sum.depth.max(shape.depth);
+            sum.leaf_cells += shape.leaf_cells;
+            sum.leaf_unused += shape.leaf_unused;
         }
     }
 
@@ -244,18 +279,22 @@ struct Window {
     stored: u64,
     records: Counts,
     blobs: Counts,
+    handling: Counts,
 }
 
 struct Take {
     scratch: Scratch,
     memory: InMemoryPorts,
     kernel: Kernel,
+    records: Arc<dyn RecordStore>,
+    handled: bool,
     sources: Vec<SourceId>,
     compartments: [CompartmentId; COMPARTMENTS],
     record_log: Log,
     blob_logs: Vec<Log>,
     seed: u64,
     keys: Keys,
+    form: Form,
     pushed: u64,
     chunks: u64,
     whole_logs: u64,
@@ -269,7 +308,7 @@ fn hex(compartment: CompartmentId) -> String {
 }
 
 impl Take {
-    fn new(root: &Path, seed: u64, keys: Keys, turn: usize) -> Self {
+    fn new(root: &Path, seed: u64, keys: Keys, form: Form, turn: usize) -> Self {
         assert!((1..=SOURCES).contains(&turn), "a count of sources");
         let scratch = Scratch::new(root, "take-in-pages").expect("a new scratch directory");
         let dir = scratch.path().join("stores");
@@ -300,6 +339,7 @@ impl Take {
         let memory = InMemoryPorts::new(seed);
         let mut ports = memory.ports();
         ports.record_store = Arc::new(made.records);
+        let records = Arc::clone(&ports.record_store);
         ports.blob_store = Arc::new(made.blobs);
         ports.clock = Arc::new(Ticking(AtomicU64::new(1)));
         let worker = WorkerId::mint(Timestamp::from_millis(ORIGIN), 0).expect("a worker id");
@@ -318,12 +358,15 @@ impl Take {
             scratch,
             memory,
             kernel,
+            records,
+            handled: false,
             sources,
             compartments,
             record_log,
             blob_logs: blob_logs.into(),
             seed,
             keys,
+            form,
             pushed: 0,
             chunks: 0,
             whole_logs: 0,
@@ -339,12 +382,13 @@ impl Take {
         (self.chunks % self.turn as u64) as usize
     }
 
-    /// For one chunk from the next source, `chunk` returns new WAL frames as `(record store frames, compartment
-    /// blob frames)`.
-    fn chunk(&mut self) -> (Vec<Frame>, Vec<Frame>) {
+    /// For one chunk from the next source, `chunk` returns new WAL frames as `[record store frames, compartment
+    /// blob frames, handling frames]`. When `self.handled` is true, the third vector contains record store frames
+    /// from the commit that marks the chunk's events handled; otherwise, the vector is empty.
+    fn chunk(&mut self) -> [Vec<Frame>; 3] {
         let source = self.next_source();
         for _ in 0..COMMIT_BOUND {
-            let arrival = arrival(self.seed, self.pushed, self.keys);
+            let arrival = arrival(self.seed, self.pushed, self.keys, self.form);
             self.memory.intake().push(&self.sources[source], arrival);
             self.pushed += 1;
         }
@@ -380,7 +424,25 @@ impl Take {
                 self.whole_logs += 1;
             }
         }
-        (records, blobs)
+        let mut handling = Vec::new();
+        if self.handled {
+            let mut done = Transaction::new();
+            for id in &outcome.stored {
+                let row = self.records.get(&Key::Event(*id)).expect("the store reads");
+                let row = row.expect("the chunk's event stands");
+                let version = row.version();
+                let Record::Event(mut event) = row.into_record() else {
+                    panic!("an event key holds an event");
+                };
+                event.status = EventStatus::Handled;
+                done = done.put(Record::Event(event), Expect::Version(version));
+            }
+            self.records.commit(done).expect("the events are handled");
+            handling = self.record_log.added();
+            let commits = handling.iter().filter(|frame| frame.commit).count();
+            assert_eq!(commits, 1, "one commit handles the chunk's events");
+        }
+        [records, blobs, handling]
     }
 
     fn fill_to(&mut self, stored: u64) {
@@ -397,24 +459,32 @@ impl Take {
     fn window(&mut self) -> Window {
         let stored = self.pushed;
         let (mut records, mut blobs) = (Vec::new(), vec![Vec::new(); COMPARTMENTS]);
+        let mut handling = Vec::new();
         for _ in 0..WINDOW {
             let at = self.next_source() / PER_COMPARTMENT;
-            let (record, blob) = self.chunk();
+            let [record, blob, handled] = self.chunk();
             records.push(record);
             blobs[at].push(blob);
+            handling.push(handled);
         }
         let dir = self.stores();
         let mut window = Window {
             stored,
             records: Counts::default(),
             blobs: Counts::default(),
+            handling: Counts::default(),
         };
         let file = dir.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
-        window.records.add(&records, &trees(&file));
+        let record_trees = trees(&file);
+        window.records.add(&records, &record_trees);
+        window.handling.add(&handling, &record_trees);
         assert_eq!(engine_frames(&file), self.record_log.next);
         let logs = self.compartments.iter().zip(&self.blob_logs);
         for ((compartment, log), chunks) in logs.zip(&blobs) {
             let file = dir.join(BLOBS).join(hex(*compartment) + ".db");
+            if chunks.is_empty() && !file.exists() {
+                continue;
+            }
             window.blobs.add(chunks, &trees(&file));
             assert_eq!(engine_frames(&file), log.next);
         }
@@ -426,10 +496,11 @@ impl Take {
             scratch,
             memory,
             kernel,
+            records,
             compartments,
             ..
         } = self;
-        drop((kernel, memory));
+        drop((kernel, memory, records));
         let run = scratch.path().to_path_buf();
         scratch
             .remove_stores(&run.join("stores"), &compartments)
@@ -457,7 +528,11 @@ fn print(label: &str, window: &Window) {
     for (store, counts, page) in [
         ("records", &window.records, RECORD_PAGE),
         ("blobs", &window.blobs, BLOB_PAGE),
+        ("handling", &window.handling, RECORD_PAGE),
     ] {
+        if counts.total == 0 {
+            continue;
+        }
         for ((tree, kind), frames) in &counts.frames {
             let a_chunk = *frames as f64 / WINDOW as f64;
             println!(
@@ -478,10 +553,13 @@ fn print(label: &str, window: &Window) {
                 interior,
                 overflow,
                 depth,
+                leaf_cells,
+                leaf_unused,
             } = shape;
             println!(
                 "take-in {label} stored={stored} store={store} shape={tree} leaves={leaves} \
-                 interior={interior} overflow={overflow} depth={depth}"
+                 interior={interior} overflow={overflow} depth={depth} leaf_cells={leaf_cells} \
+                 leaf_unused={leaf_unused}"
             );
         }
     }
@@ -505,15 +583,27 @@ fn a_table_of_the_pages_a_chunk_s_take_in_writes() {
     let turn: usize = var("TOD_TAKE_IN_SOURCES", "8")
         .parse()
         .expect("a count of sources");
+    let form = match var("TOD_TAKE_IN_FORM", "bundle").as_str() {
+        "bundle" => Form::Bundle,
+        "bound" => Form::Bound,
+        other => panic!("TOD_TAKE_IN_FORM is bundle or bound: {other}"),
+    };
     let label = format!(
-        "keys={} seed={seed} sources={turn}",
+        "keys={} seed={seed} sources={turn} form={}",
         if keys == Keys::Rising {
             "rising"
         } else {
             "random"
+        },
+        if form == Form::Bound {
+            "bound"
+        } else {
+            "bundle"
         }
     );
-    let mut take = Take::new(Path::new(&root), seed, keys, turn);
+    let mut take = Take::new(Path::new(&root), seed, keys, form, turn);
+    take.handled = var("TOD_TAKE_IN_HANDLED", "0") == "1";
+    let label = format!("{label} handled={}", u8::from(take.handled));
     println!();
     for stored in windows {
         take.fill_to(stored);
@@ -522,4 +612,63 @@ fn a_table_of_the_pages_a_chunk_s_take_in_writes() {
     let (chunks, whole) = (take.chunks, take.whole_logs);
     println!("take-in {label} end chunks={chunks} log_lengths_equal_to_the_count={whole}");
     take.remove();
+}
+
+fn row(window: &Window) -> [u64; 5] {
+    let both = |counts: &Counts, tree: &str| counts.of(tree, "leaf") + counts.of(tree, "interior");
+    [
+        both(&window.records, "record"),
+        both(&window.records, "record_delivery"),
+        both(&window.records, "record_pending_source"),
+        both(&window.blobs, "blob"),
+        both(&window.blobs, "sqlite_autoindex_blob_1"),
+    ]
+}
+
+#[test]
+fn a_window_of_chunks_writes_more_index_pages_behind_ten_times_the_events_where_the_index_s_keys_are_random()
+ {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let rows = |keys| {
+        let mut take = Take::new(root, 0, keys, Form::Bundle, SOURCES);
+        let rows = [1_920, 19_200].map(|stored| {
+            take.fill_to(stored);
+            let window = take.window();
+            let (records, blobs) = (&window.records, &window.blobs);
+            assert!(records.of("meta", "leaf") <= WINDOW as u64);
+            assert_eq!(records.of("sqlite_schema", "leaf"), WINDOW as u64);
+            assert_eq!(blobs.of("sqlite_schema", "leaf"), WINDOW as u64);
+            let counted: u64 = row(&window).iter().sum();
+            let rest = records.of("meta", "leaf") + 2 * WINDOW as u64;
+            assert_eq!(records.total + blobs.total, counted + rest);
+            row(&window)
+        });
+        take.remove();
+        rows
+    };
+    let (rising, random) = (rows(Keys::Rising), rows(Keys::Random));
+    assert_eq!(
+        rising,
+        [[243, 151, 141, 610, 769], [254, 161, 146, 605, 1_507]],
+        "delivery keys that rise, behind 1,920 and 19,200 events"
+    );
+    assert_eq!(
+        random,
+        [[243, 286, 141, 610, 769], [254, 924, 146, 605, 1_507]],
+        "random delivery keys, behind 1,920 and 19,200 events"
+    );
+    let [few, many] = rising;
+    let level = |tree: usize| many[tree] * 10 <= few[tree] * 11;
+    assert!(
+        [0, 1, 2, 3].into_iter().all(level),
+        "under keys that rise each tree but the hash index writes at most a tenth more pages"
+    );
+    assert!(
+        random[1][1] > 3 * random[0][1],
+        "under random keys the delivery index writes more than three times the pages"
+    );
+    assert!(
+        many[4] * 2 > few[4] * 3,
+        "the hash index, whose key is the payload's hash, writes more than half as many pages again"
+    );
 }
