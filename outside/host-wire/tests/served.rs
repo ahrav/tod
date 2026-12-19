@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use host_wire::play::{Parts, TEXT};
-use host_wire::site::{Grant, Site};
+use host_wire::site::{Grant, SEED, Site};
 use host_wire::{Drive, Made, Rows, arrival, own_loop, rows, service_loop, wire};
 use model_wire::rig as models;
 use tod_core::verbs::ModelPolicy;
@@ -106,6 +106,96 @@ fn confirmed(rows: &Rows) -> bool {
 fn left_intended(rows: &Rows) -> bool {
     rows.tasks.get("Running") == Some(&1)
         && rows.operations.get("Intended with no receipt") == Some(&1)
+}
+
+fn many(disk: bool, tasks: usize) -> (Rows, Drive) {
+    let root = disk.then(root);
+    let mut site = match &root {
+        Some(root) => Site::disk(root, OPEN),
+        None => Site::memory(OPEN),
+    };
+    let made = wire(&mut site, Parts::ALL, true);
+    let site = Arc::new(site);
+    for place in 0..tasks {
+        site.push(arrival(place));
+    }
+    let drive = own_loop(&site, &made, Some(policy()));
+    let rows = rows(&site, &made);
+    drop(made);
+    drop(site);
+    if let Some(root) = root {
+        fs::remove_dir_all(root).expect("the case removes its root");
+    }
+    (rows, drive)
+}
+
+#[test]
+fn eight_tasks_leave_the_rows_of_the_in_memory_wiring() {
+    let (base, drive) = many(false, 8);
+    show("in memory, eight tasks", &base, &drive);
+    assert_eq!(base.tasks.get("Done"), Some(&8), "tasks that end done");
+    assert_eq!(base.writes.len(), 8, "writes at the destination");
+    let mut differing = 0;
+    for run in 0..runs() {
+        let (rows, drive) = many(true, 8);
+        if rows != base {
+            show(&format!("on disk, eight tasks, run {run}"), &rows, &drive);
+        }
+        println!("on disk, eight tasks, run {run}\t{} ms", drive.wall_ms);
+        assert!(!drive.faults, "no store names a fault");
+        differing += usize::from(rows != base);
+    }
+    println!(
+        "eight tasks: {differing} of {} runs on disk leave other rows",
+        runs()
+    );
+    assert_eq!(differing, 0, "runs on disk that leave other rows");
+}
+
+#[test]
+fn a_new_process_over_the_root_takes_up_a_parked_task() {
+    let own = Loop::Own { policy: true };
+    let (base, _) = played(false, OPEN, Parts::ALL, true, own);
+    let mut differing = 0;
+    for run in 0..runs() {
+        let root = root();
+        let mut site = Site::disk(&root, OPEN);
+        let mut made = wire(&mut site, Parts::ALL, true);
+        made.stop_behind = Some("Ended(Parked)");
+        let first = Arc::new(site);
+        first.push(arrival(0));
+        let before = own_loop(&first, &made, Some(policy()));
+        drop(first);
+        let mut site = Site::disk_seeded(&root, OPEN, SEED + 1);
+        made.again(&mut site);
+        made.rest = 90;
+        let second = Arc::new(site);
+        let after = own_loop(&second, &made, Some(policy()));
+        let waited = after.idle.saturating_sub(made.rest);
+        let rows = rows(&second, &made);
+        drop(made);
+        drop(second);
+        fs::remove_dir_all(root).expect("the case removes its root");
+        let label = format!("a new process over the root, run {run}");
+        println!(
+            "{label}\tthe first process passes [{}]",
+            before.passes.join(", ")
+        );
+        println!("{label}\tidle passes of 1,000 ms ahead of the new process's claim: {waited}");
+        show(&label, &rows, &after);
+        assert!(done(&rows) && confirmed(&rows), "arrival to receipt");
+        assert!(!before.faults && !after.faults, "no store names a fault");
+        let stored = Rows {
+            runner: base.runner.clone(),
+            ..rows
+        };
+        differing += usize::from(stored != base);
+    }
+    println!(
+        "a new process: {differing} of {} runs leave other rows, the runner's log apart",
+        runs()
+    );
+    assert_eq!(differing, 0, "runs that leave other rows");
 }
 
 #[test]

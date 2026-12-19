@@ -12,10 +12,13 @@ use tod::serve::args;
 use tod::serve::health::HealthFile;
 use tod::serve::run::{self, Faults, Stepper, Wait, Woke};
 use tod::serve::stop::Stop;
+use tod_core::ports::compute::Compute;
 use tod_core::ports::intake::Arrival;
+use tod_core::ports::model_access::ModelAccess;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::ports::runner::{InMemoryRunner, RunEvent, Runner};
-use tod_core::records::{CorrelationId, Cost, DeliveryKey, EventKind, Key};
+use tod_core::ports::sandbox::Sandbox;
+use tod_core::records::{CorrelationId, Cost, DeliveryKey, DestinationId, EventKind, Key};
 use tod_core::verbs::ModelPolicy;
 use tod_kernel::{PassKind, Worker};
 
@@ -37,10 +40,35 @@ pub struct Made {
     pub end_instances: bool,
     pub bare_result: bool,
     pub pause_behind: Option<(&'static str, usize)>,
+    pub stop_behind: Option<&'static str>,
+    pub rest: usize,
+    parts: Parts,
+    model: Arc<dyn ModelAccess>,
+    compute: Arc<dyn Compute>,
+    sandbox: Arc<dyn Sandbox>,
 }
 
 fn rule() -> Rule {
     Arc::new(|_: &WireRequest| Some(Outcome::Fixed(16)))
+}
+
+fn runner(parts: Parts, sink: &DestinationId, heard: &Heard) -> Arc<InMemoryRunner> {
+    let runner = Arc::new(InMemoryRunner::default());
+    let (sink, said) = (sink.clone(), Arc::clone(heard));
+    runner.on_submit(Box::new(move |_| {
+        Box::new(Script::new(parts, sink.clone(), Arc::clone(&said)))
+    }));
+    runner
+}
+
+impl Made {
+    pub fn again(&mut self, site: &mut Site) {
+        site.ports.model_access = Arc::clone(&self.model);
+        site.ports.compute = Arc::clone(&self.compute);
+        site.ports.sandbox = Arc::clone(&self.sandbox);
+        self.runner = runner(self.parts, &site.sink, &self.heard);
+        self.stop_behind = None;
+    }
 }
 
 pub fn wire(site: &mut Site, parts: Parts, adapters: bool) -> Made {
@@ -53,21 +81,22 @@ pub fn wire(site: &mut Site, parts: Parts, adapters: bool) -> Made {
         site.ports.compute = Arc::clone(&pair.compute);
         site.ports.sandbox = Arc::clone(&pair.sandbox);
     }
-    let runner = Arc::new(InMemoryRunner::default());
     let heard = Heard::default();
-    let (sink, said) = (site.sink.clone(), Arc::clone(&heard));
-    runner.on_submit(Box::new(move |_| {
-        Box::new(Script::new(parts, sink.clone(), Arc::clone(&said)))
-    }));
     Made {
         provider: model.provider,
         controls: pair.controls,
         backend: pair.backend,
-        runner,
+        runner: runner(parts, &site.sink, &heard),
         heard,
         end_instances: false,
         bare_result: false,
         pause_behind: None,
+        stop_behind: None,
+        rest: REST,
+        parts,
+        model: model.model,
+        compute: pair.compute,
+        sandbox: pair.sandbox,
     }
 }
 
@@ -167,7 +196,11 @@ pub fn own_loop(site: &Arc<Site>, made: &Made, policy: Option<ModelPolicy>) -> D
             Some(name) => {
                 rest = 0;
                 let at = made.pause_behind.filter(|(pass, _)| *pass == name);
+                let stop = made.stop_behind.is_some_and(|pass| pass == name);
                 drive.passes.push(name);
+                if stop {
+                    break;
+                }
                 met += usize::from(at.is_some());
                 if at.is_some_and(|(_, nth)| nth == met) {
                     let paused = tod::operator::pause(&site.ports).is_ok();
@@ -181,7 +214,7 @@ pub fn own_loop(site: &Arc<Site>, made: &Made, policy: Option<ModelPolicy>) -> D
             }
         }
         drive.faults |= site.faults();
-        if rest >= REST || drive.faults {
+        if rest >= made.rest || drive.faults {
             break;
         }
     }

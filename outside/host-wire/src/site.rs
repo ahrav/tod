@@ -108,6 +108,11 @@ impl Site {
 
     #[must_use]
     pub fn disk(root: &Path, grant: Grant) -> Self {
+        Self::disk_seeded(root, grant, SEED)
+    }
+
+    #[must_use]
+    pub fn disk_seeded(root: &Path, grant: Grant, seed: u64) -> Self {
         let layout = Layout::new(root).expect("a root that resolves");
         layout.make().expect("var and var/tod");
         let lock = stores::lock(layout.tod()).expect("the lock of var/tod");
@@ -117,7 +122,7 @@ impl Site {
             Arc::new(move || Timestamp::from_millis(read.load(Ordering::SeqCst)));
         let stops: Stops = Arc::new(|_| {});
         let ids = InMemoryClock::new(Timestamp::from_millis(START));
-        let entropy = InMemoryEntropy::new(SEED);
+        let entropy = InMemoryEntropy::new(seed);
         let opened = setup::set_up(
             &layout,
             &store_clock,
@@ -133,12 +138,13 @@ impl Site {
             panic!("the cursor's key holds another kind");
         };
         let scope = cursor.scope;
-        if grant.cap > 0 {
-            let (row, version) = found(&*opened.records, &Key::Scope(scope));
-            let Record::Scope(mut row) = row else {
-                panic!("the scope's key holds another kind");
-            };
-            row.budget = Budget::capped_at(Cost::from_billionths(grant.cap));
+        let cap = Budget::capped_at(Cost::from_billionths(grant.cap));
+        let (row, version) = found(&*opened.records, &Key::Scope(scope));
+        let Record::Scope(mut row) = row else {
+            panic!("the scope's key holds another kind");
+        };
+        if grant.cap > 0 && row.budget != cap {
+            row.budget = cap;
             let raise = Transaction::new().put(Record::Scope(row), Expect::Version(version));
             assert_eq!(opened.records.commit(raise), Ok(()));
         }
