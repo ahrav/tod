@@ -62,7 +62,8 @@ those names under the handle's lock before the engine opens the file. A name tha
 another handle's sweep took it. Where the count differs, the admission reads the file's metadata by name once
 more and compares the count with that read, since the builder's link and its removal are two calls and a
 listing can stand behind a removal that the first read stood ahead of; a second mismatch answers `Unsupported`
-at `refuse a linked compartment's file`, and nothing is removed. A second name outside the root, a second name
+at `refuse a linked compartment's file`, and nothing is removed, as does a second read that names another
+device or inode than the first. A second name outside the root, a second name
 in the root of another form, and a leftover beside such a name are all refused this way. A listing that fails
 answers `Failed` at `read the root`, a private name whose metadata cannot be read answers `Failed` at
 `read a compartment file's metadata`, and a private name that is gone between the listing and its metadata
