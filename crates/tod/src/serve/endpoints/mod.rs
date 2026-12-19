@@ -20,7 +20,9 @@ use super::health::Shown;
 use super::run::Wake;
 
 pub struct Endpoints {
+    /// The intake's handler appends through `producer`.
     pub producer: Arc<IntakeSpool>,
+    /// `status` reads through `spool`, which shares the `IntakeSpool` behind `wired.opened.spool`.
     pub spool: Arc<IntakeSpool>,
     pub wake: Wake,
     pub stops: Stops,

@@ -1196,6 +1196,24 @@ mod ep_7_operator_closed_route {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn the_binarys_word_version_reads_400_with_no_store_call() {
+        let line = tod::cli::line([std::ffi::OsString::from("version")]);
+        assert_eq!(line, Ok(tod::cli::Line::Version), "a word of the binary");
+        let case = Case::new("ep-7-version");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let records = support::open_records(&served.layout, &clock);
+        let (before, calls) = (support::versioned(&records), served.calls.count());
+        let answer = served.exchange(&operator("version", None));
+        assert_eq!(answer, REFUSED);
+        assert_eq!(served.calls.count(), calls, "no store call");
+        assert_eq!(support::versioned(&records), before);
+        drop(records);
+        served.close();
+        case.finish();
+    }
 }
 
 mod ep_8_operator_answer_is_the_command {
@@ -2696,6 +2714,79 @@ mod figures_of_a_pass {
         let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
                     append_failure_kind=refused append_failure_age_ms=0";
         assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_second_failure_behind_a_clear_pass_counts_its_age_from_its_own_first_pass() {
+        let case = Case::new("figures-append-again");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let base = i64::try_from(START << 20).unwrap();
+        let refused = |age: u64| -> [serde_json::Value; 3] {
+            ["refused".into(), age.into(), "unreadable".into()]
+        };
+        source_row(&served.layout, base + (1 << 20));
+        let one = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&one), support::UNAVAILABLE);
+        assert_eq!(posted(&served), refused(0));
+        clock.advance(3_000);
+        assert_eq!(posted(&served), refused(3_000));
+        source_row(&served.layout, base + 1);
+        assert_eq!(served.exchange(&one), ACCEPTED);
+        let null = serde_json::Value::Null;
+        assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
+        clock.advance(4_000);
+        source_row(&served.layout, base + (1 << 20));
+        let two = post("/v1/intake", &event("mail", "two", "body"));
+        assert_eq!(served.exchange(&two), support::UNAVAILABLE);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=-";
+        assert_eq!(
+            spool_line(&served),
+            line,
+            "ahead of the second failure's pass"
+        );
+        assert_eq!(
+            posted(&served),
+            refused(0),
+            "the second failure's first pass"
+        );
+        clock.advance(2_000);
+        assert_eq!(posted(&served), refused(2_000));
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_reads_the_loops_handle_of_the_spool_beside_a_dead_producer() {
+        let case = Case::new("figures-dead-producer");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let connection = orphan(&served.layout);
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        assert!(served.producer.is_dead(), "the append meets the damage");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line, "the loop's handle reads");
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_over_a_spool_whose_reads_fail_prints_a_dash_for_each_figure() {
+        let case = Case::new("figures-unread-spool");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let connection = orphan(&served.layout);
+        let line = "spool source=intake layout=1 left=- unread=- range=- \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line);
+        drop(connection);
         served.close();
         case.finish();
     }

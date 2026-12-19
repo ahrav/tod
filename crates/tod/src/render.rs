@@ -66,6 +66,8 @@ pub fn kind(kind: PortErrorKind) -> &'static str {
     }
 }
 
+/// `spool` returns a string with `unread` equal to `max(0, last - max(acked, position))` when all three inputs
+/// are present.
 #[must_use]
 pub fn spool(spooled: &Spooled, position: Option<u64>, at: Timestamp) -> String {
     let read = spooled.acked.zip(position).map(|(acked, at)| acked.max(at));
@@ -334,6 +336,22 @@ mod tests {
         let line = "spool source=intake layout=1 left=1048573 unread=0 range=open \
                     append_failure_kind=unavailable append_failure_age_ms=7";
         assert_eq!(spool(&failing, Some(12), at(9)), line, "unread saturates");
+        let line = "spool source=intake layout=1 left=1048573 unread=- range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(
+            spool(&spooled, None, at(9)),
+            line,
+            "no cursor of the source"
+        );
+        let unacked = Spooled {
+            acked: None,
+            ..spooled.clone()
+        };
+        assert_eq!(
+            spool(&unacked, Some(0), at(9)),
+            line,
+            "no acknowledged position"
+        );
         let unread = Spooled {
             left: None,
             range: None,
@@ -346,6 +364,7 @@ mod tests {
                     append_failure_kind=refused append_failure_age_ms=-";
         assert_eq!(spool(&unread, Some(0), at(9)), line, "a failed read");
         assert_eq!(store(2, 2), "store form_level=2 layout=2");
+        assert_eq!(store(3, 4), "store form_level=3 layout=4");
     }
 
     #[test]

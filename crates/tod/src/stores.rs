@@ -45,27 +45,29 @@ pub enum Error {
 }
 
 impl Error {
+    /// `is_newer` is true for `Records(NewerFormLevel)` and `Records(NewerLayout)`, for which `source` is `None`.
     #[must_use]
-    pub fn newer(&self) -> Option<String> {
+    pub const fn is_newer(&self) -> bool {
         use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
-        match self {
-            Self::Records(NewerFormLevel { found, known }) => Some(format!(
-                "the record store's form level {found} is newer than this binary's form level {known}"
-            )),
-            Self::Records(NewerLayout { found, known }) => Some(format!(
-                "the record store's layout {found} is newer than this binary's layout {known}"
-            )),
-            _ => None,
-        }
+        matches!(
+            self,
+            Self::Records(NewerFormLevel { .. } | NewerLayout { .. })
+        )
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(clause) = self.newer() {
-            return f.write_str(&clause);
-        }
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
         match self {
+            Self::Records(NewerFormLevel { found, known }) => write!(
+                f,
+                "the record store's form level {found} is newer than this binary's form level {known}"
+            ),
+            Self::Records(NewerLayout { found, known }) => write!(
+                f,
+                "the record store's layout {found} is newer than this binary's layout {known}"
+            ),
             Self::Records(_) => f.write_str("the record store's adapter refused the store"),
             Self::Blobs(_) => f.write_str("the blob store's adapter refused the store"),
             Self::OneOfTwo => f.write_str("the root holds one store of the two"),
@@ -81,7 +83,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            _ if self.newer().is_some() => None,
+            _ if self.is_newer() => None,
             Self::Records(error) => Some(error),
             Self::Blobs(error) => Some(error),
             _ => None,
@@ -1149,5 +1151,35 @@ mod tests {
         }
         case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn a_newer_record_store_names_both_numbers_and_hands_on_no_source() {
+        use std::error::Error as _;
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+
+        let rows = [
+            (
+                Error::Records(NewerFormLevel { found: 3, known: 2 }),
+                "the record store's form level 3 is newer than this binary's form level 2",
+            ),
+            (
+                Error::Records(NewerLayout { found: 5, known: 4 }),
+                "the record store's layout 5 is newer than this binary's layout 4",
+            ),
+        ];
+        for (error, text) in rows {
+            assert!(error.is_newer(), "{text}");
+            assert_eq!(error.to_string(), text);
+            assert!(error.source().is_none(), "{text}");
+        }
+        let others = [
+            Error::Records(tod_store_sqlite::OpenError::PathExists),
+            Error::Blobs(tod_blob_fs::OpenError::NewerLayout { found: 3 }),
+        ];
+        for error in others {
+            assert!(!error.is_newer(), "{error:?}");
+            assert!(error.source().is_some(), "{error:?}: the adapter's error");
+        }
     }
 }

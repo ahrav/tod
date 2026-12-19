@@ -2151,6 +2151,106 @@ mod acceptance {
         }
 
         #[test]
+        fn tod_version_over_a_standard_output_with_no_reader_prints_one_line_at_status_1() {
+            let (read, write) = std::io::pipe().expect("a pipe");
+            drop(read);
+            let output = Process::new(env!("CARGO_BIN_EXE_tod"))
+                .arg("version")
+                .stdin(std::process::Stdio::null())
+                .stdout(write)
+                .output()
+                .expect("the binary runs");
+            let err = String::from_utf8(output.stderr).unwrap();
+            let failed = "tod version: standard output failed\n";
+            assert_eq!((output.status.code(), err.as_str()), (Some(1), failed));
+        }
+
+        #[test]
+        fn status_counts_unread_from_the_greater_of_the_cursor_and_the_acknowledged_position() {
+            let at = Timestamp::from_millis(10 * HOUR);
+            let memory = Memory::new(at);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let mut intake = cursor("intake", scope, at);
+            intake.position = Position::new(7).unwrap();
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(intake),
+            ];
+            put(&memory.records, records);
+            let command = Command::Status {
+                root: unused_root(),
+            };
+            let spooled = operator::Spooled {
+                source: "intake".to_owned(),
+                layout: 1,
+                left: Some(100),
+                range: Some("low"),
+                last: Some(10),
+                acked: Some(5),
+                failed: None,
+                failing_since_ms: None,
+                form_level: 2,
+                records_layout: 2,
+            };
+            let spool = |spooled: &operator::Spooled| {
+                let ports = memory.ports(memory.records.worker());
+                let beside = operator::Beside {
+                    host: None,
+                    service: None,
+                    spooled: Some(spooled.clone()),
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!((exit, err.as_slice()), (Exit::Ran, &b""[..]), "{out}");
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|line| line.starts_with("spool "))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{out}");
+                lines[0].to_owned()
+            };
+            let line = |source: &str, unread: &str| {
+                format!(
+                    "spool source={source} layout=1 left=100 unread={unread} range=low \
+                     append_failure_kind=- append_failure_age_ms=-"
+                )
+            };
+            assert_eq!(
+                spool(&spooled),
+                line("intake", "3"),
+                "the cursor stands above acked"
+            );
+            let behind = operator::Spooled {
+                acked: Some(8),
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&behind),
+                line("intake", "2"),
+                "acked stands above the cursor"
+            );
+            let unacked = operator::Spooled {
+                acked: None,
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&unacked),
+                line("intake", "-"),
+                "no acknowledged position"
+            );
+            let elsewhere = operator::Spooled {
+                source: "elsewhere".to_owned(),
+                ..spooled
+            };
+            assert_eq!(
+                spool(&elsewhere),
+                line("elsewhere", "-"),
+                "no cursor of the source"
+            );
+        }
+
+        #[test]
         fn usage_errors_print_nothing() {
             let mut stream = Stream::new("usage_errors_print_nothing");
             let id = TaskId::mint(

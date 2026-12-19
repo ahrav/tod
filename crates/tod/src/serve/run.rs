@@ -161,7 +161,7 @@ fn accepted(spool: &IntakeSpool) -> Option<u64> {
 }
 
 /// The count of positions of one source in one spool.
-const POSITIONS: u64 = 1 << 20;
+pub(super) const POSITIONS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GateCounts {
@@ -198,19 +198,13 @@ impl Board {
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let mut figures = stepper.figures(&self.spool, (self.refused)());
-        let (failed, _) = self.shown.failure();
-        let mut since = self.shown.failing_since();
-        match failed {
-            Some(kind) => {
-                figures.state = SourceState::Unreadable.as_str();
-                *since = since.or(figures.at_ms);
-                figures.append_failure_kind = Some(crate::render::kind(kind));
-                let age = figures.at_ms.zip(*since);
-                figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
-            }
-            None => *since = None,
+        let (failed, since) = self.shown.sample(figures.at_ms);
+        if let Some(kind) = failed {
+            figures.state = SourceState::Unreadable.as_str();
+            figures.append_failure_kind = Some(crate::render::kind(kind));
+            let age = figures.at_ms.zip(since);
+            figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
-        drop(since);
         self.shown.show(health.document(&figures));
     }
 }

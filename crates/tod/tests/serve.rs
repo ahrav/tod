@@ -7078,11 +7078,14 @@ mod the_status_judges_a_root_as_a_start_does {
 
     const FAILED: &str = "tod status: the stores did not open: ";
 
-    fn status(case: &Case) -> Ran {
+    fn word(word: &str, root: &Path, task: Option<&str>) -> Ran {
         let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-        let data = case.layout().data().to_path_buf();
-        command.arg("status").arg(data).stdin(Stdio::null());
-        support::ran(command, "status")
+        command.arg(word).arg(root).args(task).stdin(Stdio::null());
+        support::ran(command, word)
+    }
+
+    fn status(case: &Case) -> Ran {
+        word("status", case.layout().data(), None)
     }
 
     fn refused(case: &Case, reason: &str) -> String {
@@ -7107,7 +7110,7 @@ mod the_status_judges_a_root_as_a_start_does {
         let records = support::open_records(&case.layout(), &StoreClock::at(START));
         let compartment = CompartmentId::of(support::registered(&records));
         let bytes = compartment.scope().to_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex = support::hex(&bytes);
         case.layout().data().join("blobs").join(format!("{hex}.db"))
     }
 
@@ -7137,17 +7140,21 @@ mod the_status_judges_a_root_as_a_start_does {
         mode(&main, 0o600);
         mode(&sink, 0o400);
         refused(&case, "sink");
-        for word in ["pause", "resume"] {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
-            command.arg(word).arg(&data).stdin(Stdio::null());
-            let ran = support::ran(command, word);
+        for name in ["pause", "resume"] {
+            let ran = word(name, &data, None);
             let out = String::from_utf8_lossy(&ran.stdout);
-            assert_eq!(ran.status.code(), Some(0), "{word}: {ran:?}");
+            assert_eq!(ran.status.code(), Some(0), "{name}: {ran:?}");
             assert!(
                 out.starts_with("status at_ms="),
-                "{word}: through stores::open: {out}"
+                "{name}: through stores::open: {out}"
             );
         }
+        let task = "0123456789abcdef0123456789abcdef";
+        let cancel = word("cancel", &data, Some(task));
+        assert_eq!(cancel.status.code(), Some(1), "{cancel:?}");
+        assert!(cancel.stdout.is_empty(), "{cancel:?}");
+        let line = format!("tod cancel: {task}: no task stands at the id\n");
+        assert_eq!(stderr(&cancel), line, "cancel: through stores::open");
         mode(&sink, 0o600);
         mode(&file, 0o400);
         refused(&case, "stores");
@@ -7184,25 +7191,39 @@ mod the_status_judges_a_root_as_a_start_does {
         assert_eq!(start(&case), 0);
         let data = case.layout().data().to_path_buf();
         let file = data.join("records").join(tod_store_sqlite::FILE_NAME);
-        let set = |level: i64| {
+        let set = |statement: &str| {
             let connection = rusqlite::Connection::open(&file).expect("the store file");
-            let statement = "UPDATE meta SET form_level = ?1";
             connection
-                .execute(statement, [level])
-                .expect("the planted level");
+                .execute_batch(statement)
+                .expect("the planted number");
         };
-        set(3);
-        let clause = "the record store's form level 3 is newer than this binary's form level 2";
-        let text = format!("stores: {}: {clause}", data.display());
-        let word = status(&case);
-        assert_eq!(
-            (word.status.code(), stderr(&word)),
-            (Some(1), format!("{FAILED}{text}\n"))
-        );
-        assert!(word.stdout.is_empty(), "{word:?}");
-        let child = support::spawn("child", CHILD, case.root(), &LINE);
-        assert_eq!(stderr(&child), format!("tod serve: {text}\n"), "{child:?}");
-        set(2);
+        let rows = [
+            (
+                "UPDATE meta SET form_level = 3",
+                "form level",
+                "UPDATE meta SET form_level = 2",
+            ),
+            (
+                "PRAGMA user_version = 3",
+                "layout",
+                "PRAGMA user_version = 2",
+            ),
+        ];
+        for (plant, number, undo) in rows {
+            set(plant);
+            let clause =
+                format!("the record store's {number} 3 is newer than this binary's {number} 2");
+            let text = format!("stores: {}: {clause}", data.display());
+            let word = status(&case);
+            assert_eq!(
+                (word.status.code(), stderr(&word)),
+                (Some(1), format!("{FAILED}{text}\n"))
+            );
+            assert!(word.stdout.is_empty(), "{word:?}");
+            let child = support::spawn("child", CHILD, case.root(), &LINE);
+            assert_eq!(stderr(&child), format!("tod serve: {text}\n"), "{child:?}");
+            set(undo);
+        }
         case.finish();
     }
 
@@ -7282,6 +7303,65 @@ mod the_status_judges_a_root_as_a_start_does {
             lines(&case),
             (line(0, 0, "ended"), store),
             "a root at its end"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_directory_serves_where_it_holds_a_spool_or_a_sink_and_a_link_serves_in_no_spelling() {
+        use tod::serve::layout::serves;
+
+        let case = Case::new("status-judged-serves");
+        let made = |name: &str, entries: &[&str]| {
+            let dir = case.root().join(name);
+            fs::create_dir(&dir).expect("a directory");
+            for entry in entries {
+                fs::write(dir.join(entry), "").expect("an entry");
+            }
+            dir
+        };
+        let both = made("both", &["spool", "sink.jsonl"]);
+        let rows = [
+            (both.clone(), true),
+            (made("spool-alone", &["spool"]), true),
+            (made("sink-alone", &["sink.jsonl"]), true),
+            (made("stores", &["records", "blobs"]), false),
+            (made("neither", &[]), false),
+            (both.join("sink.jsonl"), false),
+            (case.root().join("absent"), false),
+        ];
+        for (dir, served) in rows {
+            assert_eq!(serves(&dir), served, "{}", dir.display());
+        }
+        let alias = case.root().join("alias");
+        std::os::unix::fs::symlink(&both, &alias).expect("a link to a directory");
+        for spelled in ["", "/", "/."] {
+            let path = format!("{}{spelled}", alias.display());
+            assert!(!serves(Path::new(&path)), "{path}");
+            let path = format!("{}{spelled}", both.display());
+            assert!(serves(Path::new(&path)), "{path}");
+        }
+        case.finish();
+    }
+
+    #[test]
+    fn tod_status_through_a_link_to_a_data_directory_refuses_in_every_spelling() {
+        let case = Case::new("status-judged-link");
+        assert_eq!(start(&case), 0);
+        let alias = case.root().join("alias");
+        std::os::unix::fs::symlink(case.layout().data(), &alias).expect("a link to data");
+        for spelled in ["", "/", "/."] {
+            let path = format!("{}{spelled}", alias.display());
+            let ran = word("status", Path::new(&path), None);
+            let found = (ran.status.code(), stderr(&ran));
+            let line = "tod status: the stores did not open\n".to_owned();
+            assert_eq!(found, (Some(1), line), "{path}");
+            assert!(ran.stdout.is_empty(), "{path}: {ran:?}");
+        }
+        assert_eq!(
+            status(&case).status.code(),
+            Some(0),
+            "the data directory itself"
         );
         case.finish();
     }

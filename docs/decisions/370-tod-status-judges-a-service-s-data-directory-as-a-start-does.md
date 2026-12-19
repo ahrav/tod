@@ -13,8 +13,9 @@ A service's data directory is a directory that holds an entry `spool` or `sink.j
 and a store root made by `stores::create` holds `records` and `blobs` alone. `serve::layout::serves` tells the
 two apart by `fs::symlink_metadata` alone: true where the path reads as a directory and an entry stands at
 `spool` or at `sink.jsonl` under it. It opens and lists nothing, and `main` calls it behind the lease, so the
-binary's counts of the opens and closes of a root stand. A root that is a link reads false and opens through
-`stores::open`.
+binary's counts of the opens and closes of a root stand. It first drops trailing separators and `.` components
+from the path, so a root that is a link reads false in every spelling (`alias`, `alias/`, `alias/.`) and opens
+through `stores::open`. A directory that holds neither entry reads false and opens through `stores::open` too.
 
 The body of the set-up's open of a built root is the public function `setup::judge`, which takes the data
 directory, the run's user, the store's clock, the caller's lease and the host's functions, and answers the
@@ -80,13 +81,16 @@ store form_level=.. layout=..
 - `unread` is the last position less the greater of the cursor's position and the acknowledged position,
   saturating. A cursor that has taken nothing in stands at 0, under the spool's base, so the subtraction needs
   the acknowledged position; a delivery between the acknowledged position and the cursor is stored and counts as
-  read. It is a figure with no alert of its own.
+  read. It is a figure with no alert of its own. The spool's three figures come from three separate reads, and
+  under the endpoint they are read ahead of the fleet, whose cursor the loop can move in between: on a live
+  source `unread` can fall short by the deliveries the loop takes in meanwhile, down to 0 with deliveries
+  unread. No order of the reads of the two stores gives one instant. On a stopped root no writer moves either.
 - `range` is `ended` where `left` is 0, `low` where `left` is under 524,288, one half of the range, and `open`
   otherwise. A drained root reads `unread=0 range=open`, and a root at the end of its range reads `left=0
   range=ended`. No text states a share; a deployment whose appends over its planned life stay under one half of
   the range never reads `low`.
-- A read of the spool that fails prints `-` for its figure and `range=-`; a fleet that lists no source `intake`
-  prints `unread=-`.
+- A read of the spool that fails prints `-` for its figure and `range=-`, whichever of the three it is; a fleet
+  that lists no source `intake` prints `unread=-`.
 - `append_failure_kind` and `append_failure_age_ms` are the route's failure below; the word on a stopped root
   holds no route and prints `-` for both.
 - The `store` line prints the binary's form level and the record store's layout. A passed open makes them the
@@ -105,7 +109,9 @@ use.
 The intake's handler keeps, behind each append, the kind of the append's error in the place of a bit: none,
 `unavailable`, `refused` or `outcome_unknown`, the words that `render::kind` gives and that the `source=` line's
 `last_failure_kind` shares. A second value holds the store's time at which the loop first read the route failing;
-the loop alone writes it. At each post of the board, where the kind is set, the source's `state` reads
+the loop alone writes it. Both values stand under one lock, which the handler takes to store the kind and the
+board's post takes to read the kind and set or clear the time in one step. At each post of the board, where the
+kind is set, the source's `state` reads
 `unreadable`, `append_failure_kind` takes the kind's word, the time takes the pass's reading of the store's time
 where it holds none, and `append_failure_age_ms` is that reading less the time. Where the kind is clear the time
 returns to none and both members read null. The handler reads no store and no clock. The document's source
@@ -115,7 +121,9 @@ the status read's time.
 
 The age counts from the first pass that read the route failing since a pass last read it clear. A success and a
 new failure between two passes keep the earlier time. A `status` between a failure and the next pass prints the
-kind with the age `-`. The age of the last failed append would need a clock reading in the handler, on the
+kind with the age `-`. A pass whose read of the store's time fails while the kind is set prints the kind with
+the age null and keeps the time it holds, so the age counts from the first pass that read both the failure and
+the store's time. The age of the last failed append would need a clock reading in the handler, on the
 failing path of every append.
 
 The `source=` line keeps its bytes: its `last_failure_kind` is the kernel's stored failure of a read, which a
@@ -160,3 +168,35 @@ due.
 - `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "the lines are the binary's lines for the
   same command on the same stores" is narrowed: where the route fails, the last two fields of the endpoint's
   `spool` line are this process's, and the word's read `-`.
+- `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`: "Under the bound, and for every other
+  state and every other word, the binary prints the fixed line as before." is narrowed: behind the fixed line
+  each of the four words prints the clause of a newer record store, and `status` on a service's data directory
+  prints the judgment's refusal. The line of the leftovers beside an absent data directory stands. "Two functions
+  print" gains the arm of `main` that prints a refusal behind `tod status: the stores did not open: `.
+- `305-a-root-has-one-owning-process.md`: "the four commands open the stores as before" is narrowed: `status` on
+  a service's data directory refuses a main file with a second name, as the set-up does. `pause`, `resume`,
+  `cancel` and `status` on a bare store root open as before.
+- `304-a-start-refuses-four-states-of-a-root-and-the-set-up-s-syncs.md`: "The type is read at a start alone" is
+  narrowed: the built binary's `tod status` on a service's data directory reads the file-system type of `data`,
+  `records/`, `blobs/` and `spool/` over the host's own functions. "so a test host on another file system runs
+  every case of the service" is narrowed: a case that runs the built binary's `status` on a service's data
+  directory reads the host's own file system, and a case that passes functions keeps their answers. `status`
+  reads no mask.
+- `222-the-sentences-of-the-drill-decisions-that-kill-after-accept.md`: "every line whose first word is none of
+  `load`, `drill` and `drill-holder` goes to `cli::parse`" and "`cli::line` routes the line to one of four arms"
+  are narrowed: `cli::line` answers the first word `version` itself and routes a line to one of five arms.
+  `version` is a route of `cli::line`, not an operator command, and the operator's endpoint refuses it.
+- `219-the-health-document-is-built-by-the-loop-from-its-last-pass.md`: the list of the members of `sources`,
+  which ends at `oldest_pending_age_ms`, gains `append_failure_kind` and `append_failure_age_ms`, null where
+  none, in the document's source object.
+- `219-health-reports-producer-failures.md`: "The service holds one flag for the intake route of its own
+  process, `append_failed`." is narrowed: the route holds the kind of the append's error and a second value, the
+  store's time of the first failing pass, which the board's post writes.
+- `219-the-four-endpoints-what-each-answer-promises-and-the-sender.md`: "through the service's own ports" and "The
+  operator's runner shares the loop's record store and blob store handles" are narrowed: the endpoint's `status`
+  also reads the loop's spool handle and the route's two values.
+- `71-the-command-line-its-exit-statuses-and-its-lines.md`: "the directory that `stores::open` takes" is
+  narrowed: `status` on a service's data directory opens through `wire::judged`.
+- `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md`: "prints one more line, the last of its
+  print" holds where the judgment passes. A refusal prints no fleet and no `service` line, and the `spool` and
+  `store` lines stand ahead of the `service` line.

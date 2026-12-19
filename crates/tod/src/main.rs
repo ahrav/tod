@@ -102,7 +102,7 @@ fn main() -> ExitCode {
                     Some(format!(": {}: {text}", layout.tod().display()))
                 };
                 let clause = (command.word() == "status").then(beside).flatten();
-                let newer = error.as_ref().and_then(stores::Error::newer);
+                let newer = error.filter(stores::Error::is_newer);
                 let clause = newer.map(|newer| format!(": {newer}")).or(clause);
                 let clause = clause.unwrap_or_default();
                 let _ = writeln!(
@@ -138,9 +138,7 @@ fn main() -> ExitCode {
                     service: health::beside(command.root()),
                     spooled: Some(status::read(&opened.spool, None, None)),
                 };
-                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
-                drop(ports);
-                exit
+                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
         },
     };

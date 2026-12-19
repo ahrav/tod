@@ -12,10 +12,13 @@ pub const SPOOL: &str = "spool";
 pub const SINK: &str = "sink.jsonl";
 pub const LEFTOVERS: usize = 8;
 
+/// `serves` strips trailing separators and interior `.` components from `dir`, then answers whether the result
+/// is a directory that holds an entry `SPOOL` or `SINK`, by `fs::symlink_metadata` alone.
 #[must_use]
 pub fn serves(dir: &Path) -> bool {
+    let dir: PathBuf = dir.components().collect();
     let entry = |name| fs::symlink_metadata(dir.join(name)).is_ok();
-    fs::symlink_metadata(dir).is_ok_and(|found| found.is_dir()) && (entry(SPOOL) || entry(SINK))
+    fs::symlink_metadata(&dir).is_ok_and(|found| found.is_dir()) && (entry(SPOOL) || entry(SINK))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

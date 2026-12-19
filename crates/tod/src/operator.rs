@@ -70,6 +70,7 @@ pub struct Beside {
     pub spooled: Option<Spooled>,
 }
 
+/// `status` passes `Spooled` to `render::spool` and its `form_level` and `records_layout` to `render::store`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spooled {
     pub source: String,

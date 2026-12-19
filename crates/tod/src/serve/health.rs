@@ -356,9 +356,14 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    pub(super) append_failed: Arc<std::sync::Mutex<Option<PortErrorKind>>>,
-    failing_since_ms: Arc<std::sync::Mutex<Option<u64>>>,
+    route: Arc<std::sync::Mutex<Route>>,
     appending: Arc<std::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Route {
+    kind: Option<PortErrorKind>,
+    since_ms: Option<u64>,
 }
 
 impl Shown {
@@ -366,31 +371,34 @@ impl Shown {
     pub fn new(first: HealthDocument) -> Self {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
-            append_failed: Arc::default(),
-            failing_since_ms: Arc::default(),
+            route: Arc::default(),
             appending: Arc::default(),
         }
     }
 
+    /// Both return values reflect the same route snapshot.
     #[must_use]
     pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
-        (*held(&self.append_failed), *held(&self.failing_since_ms))
+        let route = *held(&self.route);
+        (route.kind, route.since_ms)
     }
 
     pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
-        *held(&self.append_failed) = kind;
+        held(&self.route).kind = kind;
     }
 
-    pub(super) fn failing_since(&self) -> std::sync::MutexGuard<'_, Option<u64>> {
-        held(&self.failing_since_ms)
+    /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
+    /// `route.kind` is `None`, `sample` clears `route.since_ms`.
+    pub(super) fn sample(&self, at_ms: Option<u64>) -> (Option<PortErrorKind>, Option<u64>) {
+        let mut route = held(&self.route);
+        route.since_ms = route.kind.and(route.since_ms.or(at_ms));
+        (route.kind, route.since_ms)
     }
 
-    /// The intake's handler holds the guard of `appending` from its `append` through its store of
-    /// `append_failed`, so the stores of `append_failed` follow the order in which the appends end.
+    /// The intake's handler holds the guard of `appending` from its `append` through its call of `fail`, so the
+    /// kinds that `fail` stores in `route` follow the order in which the appends end.
     pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.appending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.appending)
     }
 
     pub fn show(&self, document: HealthDocument) {
@@ -403,9 +411,7 @@ impl Shown {
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
-        self.slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.slot)
     }
 }
 
