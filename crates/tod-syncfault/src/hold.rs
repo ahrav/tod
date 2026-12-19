@@ -823,7 +823,6 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
                     now()
                 ));
                 say(&format!("LEASES behind-the-open {}", own_leases()));
-                hold.leased.clear();
                 if has("--through") && candidate.ends_with("locks") {
                     // The engine's shared lock replaced this process's write lock on the shared range and
                     // on the index's open byte. The bytes the idle connection does not hold are released.
@@ -838,8 +837,11 @@ fn prove(candidate: &str, main: &Path, rest: &[&str]) -> ExitCode {
                     say(&format!("HANDED main={freed:?} index={index:?}"));
                 }
                 print!("{}", locks(main));
+                let begun = Instant::now();
                 let put = store.put(1_000_000 + u64::from(std::process::id()));
-                say(&format!("PUT {put:?}"));
+                say(&format!("PUT {put:?} ns={}", begun.elapsed().as_nanos()));
+                say(&format!("LEASES behind-the-put {}", own_leases()));
+                hold.leased.clear();
                 print!("{}", locks(main));
                 gate(gate_path.as_deref(), "opened");
             }
