@@ -105,7 +105,7 @@ impl Ticker {
     }
 }
 
-fn name(did: &PassKind) -> Option<String> {
+pub fn name(did: &PassKind) -> Option<String> {
     Some(match did {
         PassKind::Idle | PassKind::Quiet => return None,
         PassKind::Relayed(turn) => match &turn.refused {
@@ -231,7 +231,7 @@ pub struct Rows {
     pub runner: BTreeMap<String, usize>,
 }
 
-fn counted(
+pub fn counted(
     store: &dyn RecordStore,
     kind: RecordKind,
     name: impl Fn(&Record) -> Option<String>,
@@ -244,7 +244,7 @@ fn counted(
     counts
 }
 
-fn named(record: &Record) -> Option<String> {
+pub fn named(record: &Record) -> Option<String> {
     Some(match record {
         Record::Task(task) => format!("{:?}", task.state),
         Record::Wait(wait) => format!("{:?}", wait.state),
