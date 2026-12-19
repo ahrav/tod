@@ -26,8 +26,9 @@ use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Alert, Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
     DeliveryId, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus,
-    InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState, Scope, ScopeId,
-    SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp, Trigger, Wait, WaitState, WorkerId,
+    InstructionVersion, Key, ModelVersion, Operation, OperationId, OperationState,
+    PENDING_AFTER_MS, Scope, ScopeId, SourceCursor, SourceId, Task, TaskId, TaskState, Timestamp,
+    Trigger, Wait, WaitState, WorkerId,
 };
 use tod_core::run::{RunRefusal, RunReply, RunRequest};
 use tod_core::trace::TraceError;
@@ -1230,4 +1231,32 @@ fn a_wake_whose_scope_reads_absent_ends_not_started() {
     assert_eq!(worker.pass().did, PassKind::Ended(EndCause::NotStarted));
     assert_eq!(world.events()[0].status, EventStatus::Pending);
     assert_ne!(world.tasks()[0].state, TaskState::Done);
+}
+
+// The place: the take-in, over an event bound to a task whose row reads absent.
+
+/// Told by a standing alert, a minute behind the event: the take-in skips an event bound to a task whose row
+/// reads absent, no pass claims the task, the event stays pending, and the status lists the source's old work
+/// once the event is older than the cursor's bound.
+#[test]
+fn an_event_bound_to_a_task_whose_row_reads_absent_stays_pending_and_ends_as_old_work() {
+    let world = World::new();
+    world.push("a");
+    let mut worker = world.worker();
+    assert_eq!(worker.take_in().bound, 1);
+    let task = RecordKind::Task;
+    world.records.set(&[
+        (Read::Row(task), Answer::Absent),
+        (Read::Due(task), Answer::Absent),
+    ]);
+    let kinds = passes(&mut worker, 4);
+    assert!(
+        kinds.iter().all(|kind| *kind == PassKind::Idle),
+        "{kinds:?}"
+    );
+    assert_eq!(world.events()[0].status, EventStatus::Pending);
+    world.mem.record_store().advance(PENDING_AFTER_MS + 1);
+    let status = world.kernel.status().expect("the status reads");
+    let old = |standing: &tod_kernel::StandingAlert| matches!(&standing.alert, Alert::OldWork { source, .. } if *source == world.source);
+    assert!(status.alerts.iter().any(old), "{:?}", status.alerts);
 }
