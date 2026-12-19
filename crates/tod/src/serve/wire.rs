@@ -161,7 +161,7 @@ pub fn wire(
             lock,
         }),
         Err(refusal) => {
-            let _ = health.write(Status::Unhealthy(refusal.reason));
+            let _ = health.write(Status::Unhealthy(refusal.reason()));
             let _ = writeln!(std::io::stderr(), "tod serve: {refusal}");
             None
         }
@@ -241,7 +241,7 @@ type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
     let data = Path::new(super::layout::DATA);
-    registered_in(data, opened, publish).map_err(|refusal| refusal.reason)
+    registered_in(data, opened, publish).map_err(|refusal| refusal.reason())
 }
 
 fn registered_in(

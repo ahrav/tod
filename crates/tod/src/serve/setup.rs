@@ -86,7 +86,7 @@ pub fn set_up(
     stops: &Stops,
     fns: HostFns,
 ) -> Result<Opened, Reason> {
-    set_up_named(layout, store_clock, publish, ids, stops, fns).map_err(|refusal| refusal.reason)
+    set_up_named(layout, store_clock, publish, ids, stops, fns).map_err(|refusal| refusal.reason())
 }
 
 pub fn set_up_named(
@@ -253,9 +253,13 @@ fn listed(blobs: &Path, uid: u32) -> Result<(), Refusal> {
     let at = || refused(Reason::Stores, blobs.display());
     for entry in fs::read_dir(blobs).map_err(at())? {
         let entry = entry.map_err(at())?;
+        if !tod_blob_fs::is_compartment_file(&entry.file_name()) {
+            continue;
+        }
         let found = entry.metadata();
-        let judged = |found: &fs::Metadata| found.is_file() && found.uid() == uid;
-        if tod_blob_fs::is_compartment_file(&entry.file_name()) && !found.as_ref().is_ok_and(judged)
+        if !found
+            .as_ref()
+            .is_ok_and(|found| found.is_file() && found.uid() == uid)
         {
             let path = entry.path();
             return Err(Refusal::new(Reason::Stores, path.display(), stated(found)));

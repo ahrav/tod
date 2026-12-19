@@ -40,7 +40,7 @@ impl Reason {
 /// `Refusal` displays `<word>: <entry>: <found>` using the `reason.word()` value captured at construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    pub reason: Reason,
+    reason: Reason,
     text: String,
 }
 
@@ -49,6 +49,11 @@ impl Refusal {
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
         let text = format!("{}: {entry}: {found}", reason.word());
         Self { reason, text }
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> Reason {
+        self.reason
     }
 }
 
