@@ -280,8 +280,9 @@ pub fn serve(root: &Path) -> i32 {
             tally.mark = Instant::now();
         })
     };
+    let bell = crate::attack::bell();
     let wait: Wait = {
-        let (tally, stop) = (Arc::clone(&tally), root.join(STOP));
+        let (tally, stop, bell) = (Arc::clone(&tally), root.join(STOP), bell.clone());
         let mut stopping = false;
         Box::new(move |given: Duration| {
             let until = Instant::now() + period.unwrap_or(given);
@@ -299,7 +300,12 @@ pub fn serve(root: &Path) -> i32 {
                 let Some(left) = until.checked_duration_since(Instant::now()) else {
                     break;
                 };
-                std::thread::sleep(left.min(Duration::from_millis(20)));
+                let nap = left.min(Duration::from_millis(20));
+                match &bell {
+                    Some(bell) if bell.heard(nap) => break,
+                    Some(_) => {}
+                    None => std::thread::sleep(nap),
+                }
             }
             let mut tally = tally.lock().unwrap_or_else(PoisonError::into_inner);
             if tally.from.elapsed() >= window {
@@ -312,13 +318,13 @@ pub fn serve(root: &Path) -> i32 {
     let host = Host {
         store_clock: store_clock(),
         wait,
-        wake: Arc::new(|| {}),
+        wake: crate::attack::wake(bell.as_ref()),
         stops,
         fns: host_fns(),
         read_deadline: tod::serve::READ_DEADLINE,
         read_wait: crate::support::guarded_read(),
     };
-    let keys = crate::support::keys();
+    let keys = crate::attack::kept_keys();
     let stand_in = crate::support::StandIn::serving(&keys);
     if let Some(rate) = number(POST) {
         let (root, client) = (root.to_path_buf(), crate::support::client(&keys, true));
@@ -331,7 +337,7 @@ pub fn serve(root: &Path) -> i32 {
         writeln!(tally.starts, "site entry-called at_us={at} unix_ms={}", unix_ms())
             .expect("the start log takes a line");
     }
-    let status = tod::serve::entry(crate::support::line(), root, host, references, stand_in.program());
+    let status = tod::serve::entry(crate::attack::line(), root, host, references, stand_in.program());
     eprintln!("soak: the entry returned {status}");
     i32::from(status)
 }

@@ -1,5 +1,7 @@
 #[path = "agent.rs"]
 mod agent;
+#[path = "attack.rs"]
+mod attack;
 #[path = "copy.rs"]
 mod copy;
 #[path = "crowd.rs"]
@@ -1594,6 +1596,12 @@ fn main() {
             Some("soak-check-loop") => std::process::exit(copy::check_loop(&root)),
             Some("soak-backup-loop") => std::process::exit(copy::backup_loop(&root)),
             Some("soak-word") => std::process::exit(word::word(&root)),
+            Some("soak-post") => attack::feed(&root),
+            Some("soak-attack") => attack::wave(&root),
+            Some("soak-probe") => attack::probe(&root),
+            Some("soak-judge") => attack::judge(&root)
+                .iter()
+                .for_each(|line| println!("{line}")),
             Some("soak-goals") => soak::goals(&root)
                 .iter()
                 .for_each(|line| println!("{line}")),
