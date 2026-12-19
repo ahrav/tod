@@ -6148,6 +6148,7 @@ thread_local! {
     static POSITIONED: std::cell::RefCell<Positioned> = const { std::cell::RefCell::new(None) };
     static PROBED: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static REFUSE: std::cell::Cell<Option<(&'static str, u64, i32)>> = const { std::cell::Cell::new(None) };
+    static PASS_REFUSAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) mod recorded {
@@ -6173,9 +6174,14 @@ pub(super) mod recorded {
     }
 }
 
-fn refused(call: &'static str, offset: u64) -> std::io::Result<()> {
+pub(super) fn refused(call: &'static str, offset: u64) -> std::io::Result<()> {
     match REFUSE.take() {
         Some((armed, at, code)) if (armed, at) == (call, offset) => {
+            if PASS_REFUSAL.get() > 0 {
+                PASS_REFUSAL.set(PASS_REFUSAL.get() - 1);
+                REFUSE.set(Some((armed, at, code)));
+                return Ok(());
+            }
             Err(std::io::Error::from_raw_os_error(code))
         }
         other => {
@@ -9578,6 +9584,24 @@ fn the_step_runs_behind_the_directory_sync_under_the_exclusive_lock_and_syncs_th
             handle.sync_all()
         };
         let record = || std::mem::take(&mut *events.lock().expect("the events' lock"));
+        if fails {
+            let (main, log) = files(&dir);
+            let mut changed = log.clone();
+            changed[16] ^= 1;
+            let path = super::sidecar(&dir.join(FILE_NAME), "-wal");
+            let stop = stopped(
+                &dir,
+                false,
+                at_begin({
+                    let path = path.clone();
+                    let changed = changed.clone();
+                    move || overwrite(&path, &changed)
+                }),
+            );
+            refused_at_the_stop(&stop, "checkpoint order after a comparison refusal");
+            assert_eq!(files(&dir), (main, changed));
+            overwrite(&path, &log);
+        }
         settled(&dir);
         set_log_time_back();
         let opened = IntakeSpool::enter(&dir, &hooked, |at: &Path| File::open(at), &sync);
@@ -10003,7 +10027,10 @@ fn rewrite_writes_the_counted_frames_at_a_large_page_and_answers_its_failed_call
     set_len(&single_log, whole - 100);
     let one_frame = File::options().read(true).write(true).open(&single_log);
     let main = dir.join(FILE_NAME);
-    let shares = (super::Share::take(&main), super::Share::take(&single));
+    let shares = (
+        super::Share::take(&main).ok(),
+        super::Share::take(&single).ok(),
+    );
     for (on, path, share, descriptor, answer, synced, after, leg) in [
         (
             &connection,
@@ -11759,7 +11786,7 @@ fn made_index(name: &str) -> MadeIndex {
         .write(true)
         .open(&log)
         .expect("open the log");
-    let share = super::Share::take(&main);
+    let share = super::Share::take(&main).ok();
     MadeIndex {
         case,
         main,
@@ -12028,7 +12055,7 @@ fn a_refused_read_or_write_back_of_a_piece_refuses_the_open_at_the_logs_sync() {
         connection
             .set_db_config(super::HOLD, true)
             .expect("keep the log at close");
-        let share = super::Share::take(&main);
+        let share = super::Share::take(&main).ok();
         let descriptor = File::options()
             .read(true)
             .write(true)
@@ -12453,7 +12480,7 @@ fn a_share_by_key_counts_in_the_entry_of_its_key_beside_a_share_by_path() {
     let shares = || super::indexes().get(&key).map(|entry| entry.shares);
     let first = super::Share::keyed(key);
     let second = super::Share::keyed(key);
-    let taken = super::Share::take(&file);
+    let taken = super::Share::take(&file).ok();
     assert_eq!(
         (taken.as_ref().map(|share| share.0), shares()),
         (Some(key), Some(3)),
@@ -12587,6 +12614,51 @@ fn a_created_handle_keeps_its_locks_on_the_index_behind_a_stepped_handles_drop()
         ((0, 0), 0),
         "behind the created handle's drop"
     );
+    case.remove();
+}
+
+#[test]
+fn create_keeps_a_share_when_admission_cannot_stat_the_spool() {
+    let mut case = case("create-share");
+    let dir = case.spool("spool");
+    let main = dir.join(FILE_NAME);
+    PASS_REFUSAL.set(1);
+    REFUSE.set(Some(("share", 0, 5)));
+    let handle = IntakeSpool::create(&dir, Timestamp::from_millis(NOW)).expect("create");
+    let key = super::identity(&std::fs::metadata(main).expect("spool identity"));
+    assert_eq!(
+        (
+            REFUSE.take(),
+            super::indexes().get(&key).map(|entry| entry.shares)
+        ),
+        (None, Some(1)),
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_failed_stat_of_a_retained_index_refuses_without_opening_another_descriptor() {
+    let made = made_index("index-stat");
+    std::fs::write(&made.index, valid_header(0, 0)).expect("write index");
+    let share = made.share.as_ref().expect("share");
+    assert_eq!(super::indexed(share, &made.main).map(|_| ()), Some(()));
+    REFUSE.set(Some(("stat", 0, 5)));
+    assert_eq!(
+        (
+            super::indexed(share, &made.main).map(|_| ()),
+            super::indexes()[&share.0].descriptors.len()
+        ),
+        (None, 1),
+    );
+    let MadeIndex {
+        case,
+        connection,
+        descriptor,
+        share,
+        ..
+    } = made;
+    drop((connection, descriptor, share));
     case.remove();
 }
 

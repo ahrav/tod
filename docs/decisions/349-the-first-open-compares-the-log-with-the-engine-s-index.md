@@ -134,7 +134,7 @@ close of its connections. The step finds the entry by the file's device and inod
 it holds no descriptor of the file at the index's name, and reads the 100 bytes through that descriptor with a
 positioned read; where it finds no entry, or the index's name is gone, it refuses. The last share's drop removes
 the entry and closes its descriptors under the list's lock, since a close outside that lock can fall behind a
-new call's open of a second descriptor. A call that can take no share goes on, and a step then refuses. Where
+new call's open of a second descriptor. A step without an admission share refuses. Where
 the index keeps one inode while an entry lives, the entry holds one descriptor. Where the engine removes the
 index's name at its last connection's clean close (`sqlite3.c:46193`) and a later connection makes a new index
 while a share stands, the next step opens a descriptor on the new inode and the entry keeps the old one beside
@@ -266,10 +266,9 @@ Beside the drop the comparison refuses two states that the step met before it:
    stores.
 7. **A connection of the same process on the spool's file that no handle of this crate owns.** Where the crate's
    last kept connection closes beside it, or an open beside no handle is refused, the close of the shared
-   descriptor releases that connection's locks on the index. So does a later handle's close beside a handle of
-   `create` whose admission could take no entry. A handle of `open` whose admission takes none keeps its attempt's
-   share, keyed by the device and inode that the open read of the spool file ahead of its attempts. No case reads
-   such a connection's locks.
+   descriptor releases that connection's locks on the index. Both `create` and `open` retain their attempt's
+   share if admission cannot acquire one. If `create` cannot identify its file before opening the connection,
+   it returns the system error at `read the spool's metadata`. No case reads an external connection's locks.
 8. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives
    the step no index file, and a step beside a log that holds bytes refuses. No store opens under such a layer.
 9. **An index header under a writer's update that does not end.** The step's `BEGIN IMMEDIATE` answers the

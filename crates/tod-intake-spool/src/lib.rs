@@ -173,8 +173,10 @@ fn identity(found: &fs::Metadata) -> (u64, u64) {
 struct Share((u64, u64));
 
 impl Share {
-    fn take(path: &Path) -> Option<Self> {
-        Some(Self::keyed(identity(&fs::symlink_metadata(path).ok()?)))
+    fn take(path: &Path) -> std::io::Result<Self> {
+        #[cfg(test)]
+        tests::refused("share", 0)?;
+        Ok(Self::keyed(identity(&fs::symlink_metadata(path)?)))
     }
 
     fn keyed(key: (u64, u64)) -> Self {
@@ -338,9 +340,7 @@ impl IntakeSpool {
             ],
         )?;
         let base = i64::try_from(millis << BASE_SHIFT).expect("a base below 2^63");
-        // Where `Share::take` answers `Some`, `_share` keeps the share count for `path` above zero across `lay`,
-        // including before `connect` opens the file.
-        let _share = Share::take(&path);
+        let share = Share::take(&path).map_err(OpenError::io("read the spool's metadata"))?;
         Self::lay(
             connect(&path)?,
             dir,
@@ -349,6 +349,7 @@ impl IntakeSpool {
             Some(live),
             Some(above),
         )
+        .map(|handle| handle.or_share(share))
     }
 
     /// `lay` runs `create`'s steps on the engine's connection to the empty file: `synchronous=FULL`, the switch
@@ -641,7 +642,7 @@ impl IntakeSpool {
     ) -> Result<Self, OpenError> {
         use rusqlite::functions::FunctionFlags;
         let mut connection = LiveConnection {
-            index_share: Share::take(path),
+            index_share: Share::take(path).ok(),
             db: connection,
             live: None,
         };
@@ -1303,9 +1304,7 @@ fn rewrite(
         let Some(index) = share.and_then(|share| indexed(share, path)) else {
             return Ok(false);
         };
-        let word = |at: usize| {
-            u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]])
-        };
+        let word = |at: usize| u32::from_ne_bytes(index.as_chunks::<4>().0[at / 4]);
         let sealed = checksum((0, 0), &index[..40], cfg!(target_endian = "big"));
         if index[..48] != index[48..96]
             || (word(0), index[12], sealed) != (3_007_000, 1, (word(40), word(44)))
@@ -1376,22 +1375,23 @@ fn checksum((mut first, mut second): (u32, u32), bytes: &[u8], big: bool) -> (u3
 
 fn indexed(share: &Share, path: &Path) -> Option<[u8; 100]> {
     use std::os::unix::fs::FileExt;
-    let key = share.0;
     let name = sidecar(path, "-shm");
-    let named = fs::symlink_metadata(&name)
-        .ok()
-        .filter(fs::Metadata::is_file)?;
+    let named = entry(&name, fs::Metadata::is_file).ok()?;
     let mut list = indexes();
-    let entry = list.get_mut(&key)?;
-    let same = |held: &File| {
-        held.metadata()
-            .is_ok_and(|found| identity(&found) == identity(&named))
-    };
-    if !entry.descriptors.iter().any(same) {
-        entry.descriptors.push(File::open(&name).ok()?);
-    }
-    let held = entry.descriptors.iter().find(|held| same(held))?;
+    let descriptors = &mut list.get_mut(&share.0)?.descriptors;
     let mut header = [0; 100];
+    for held in &*descriptors {
+        #[cfg(test)]
+        tests::refused("stat", 0).ok()?;
+        if identity(&held.metadata().ok()?) == identity(&named) {
+            held.read_exact_at(&mut header, 0).ok()?;
+            return Some(header);
+        }
+    }
+    let held = descriptors.push_mut(File::open(name).ok()?);
+    if identity(&held.metadata().ok()?) != identity(&named) {
+        return None;
+    }
     held.read_exact_at(&mut header, 0).ok()?;
     Some(header)
 }
