@@ -41,6 +41,10 @@ impl Served {
         Wired::connect(&self.path, self.tick, clock, mirror)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn has_ended(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }

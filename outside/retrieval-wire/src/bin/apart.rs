@@ -4,6 +4,9 @@ use std::sync::Arc;
 use retrieval_wire::apart::scenes::scenes;
 use retrieval_wire::host::Ports;
 
+#[path = "apart/two.rs"]
+mod two;
+
 #[path = "apart/run.rs"]
 mod run;
 
@@ -52,6 +55,7 @@ fn main() -> std::io::Result<()> {
         Some("scenes") => scene_rows(number(1, 8)),
         Some("narrowed") => narrowed_rows(number(1, 8)),
         Some("seeded") => run::seeded(&served()?, &ports()?, &run::Asked::of(&args)),
+        Some("two") => two::paired(&served()?, &ports()?, &run::Asked::of(&args)),
         _ => Err(std::io::Error::other(
             "usage: apart scenes [tick ms] | apart seeded [sequences] [seed] [threads] [tick ms] [principals]",
         )),

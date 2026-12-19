@@ -18,6 +18,7 @@ use crate::wire::{Reply, Request, Source, Tick};
 use crate::world::{Event, Link, World};
 
 pub mod control;
+pub mod fanned;
 pub mod loose;
 pub mod scenes;
 pub mod served;

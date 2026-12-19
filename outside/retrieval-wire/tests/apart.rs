@@ -2,13 +2,15 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
+use retrieval_wire::apart::control::Control;
+use retrieval_wire::apart::fanned::Trunk;
 use retrieval_wire::apart::loose::{Lacks, Loose};
 use retrieval_wire::apart::scenes::{Stand, narrowed, scenes};
 use retrieval_wire::apart::served::Served;
 use retrieval_wire::bytes::{reply_from, reply_into, request_from, request_into};
 use retrieval_wire::handed::Tag;
 use retrieval_wire::host::Ports;
-use retrieval_wire::seeded::apart::{Made, Played, Stage, walk, world_of};
+use retrieval_wire::seeded::apart::{Made, Played, Round, Stage, walk, walk_two, world_of};
 use retrieval_wire::sides::Sides;
 use retrieval_wire::wire::Request;
 
@@ -173,4 +175,60 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
     assert_eq!(of("lines in functions with no rule in the table"), Some(0));
     assert_eq!(of("lines in functions that hold a rule"), Some(502));
     assert_eq!(of("all lines of the six files"), Some(614));
+}
+
+fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {
+    let played = Played {
+        seed: 3,
+        sequence,
+        third: false,
+        ids_on_bind,
+    };
+    let (world, config) = world_of(Sides::FIRST, None, false);
+    let (trunk, first, second) = Trunk::open(served, ports().clock, world).expect("the link opens");
+    let make = Control::Make {
+        other_ids: false,
+        lacks_for: None,
+        third: false,
+    };
+    trunk.control(&make);
+    let mut links = (
+        Loose::new(first, Lacks::Nothing),
+        Loose::new(second, Lacks::Nothing),
+    );
+    let rounds = walk_two(
+        &trunk,
+        (&mut links.0, &mut links.1),
+        &config,
+        &ports(),
+        &played,
+    );
+    trunk.close();
+    rounds
+}
+
+#[test]
+fn two_steps_at_once_on_one_connection_keep_a_binding_each_where_bind_carries_a_request_id() {
+    let served = Served::spawn(served(), TICK).expect("the provider's process starts");
+    let (mut shared, mut passed_over) = (0, 0);
+    for sequence in 0..3 {
+        let with_ids = two_at_once(&served, sequence, true);
+        let without = two_at_once(&served, sequence, false);
+        assert_eq!(with_ids.len(), 6);
+        for round in &with_ids {
+            assert!(!round.one_binding, "{round:#?}");
+            assert!(
+                round.tags.iter().all(|tag| *tag == Tag::Nothing),
+                "{round:#?}"
+            );
+            passed_over += round
+                .steps
+                .iter()
+                .map(|step| step.passed_over)
+                .sum::<usize>();
+        }
+        shared += without.iter().filter(|round| round.one_binding).count();
+    }
+    assert!(shared > 0, "no round ran both steps under one binding");
+    assert!(passed_over > 10, "{passed_over} replies passed over");
 }

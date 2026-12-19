@@ -71,7 +71,7 @@ impl<S> Loose<S> {
     }
 }
 
-impl<S: Stage> Link for Loose<S> {
+impl<S: Link> Link for Loose<S> {
     fn now(&self) -> Tick {
         self.inner.now()
     }

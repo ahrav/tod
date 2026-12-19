@@ -147,8 +147,10 @@ impl Stage for Made {
     }
 }
 
+mod paired;
 mod walk;
 
+pub use paired::{Round, Twin, walk_two};
 pub use walk::{Out, Played, walk};
 
 pub fn revoke_in(provider: &mut Provider, principal: &'static str, source: Source) {
