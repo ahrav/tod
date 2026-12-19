@@ -1160,8 +1160,32 @@ mod tests {
         assert_eq!(held(&dir), Ok(true), "the first directory put back");
         let absent = case.path().join("absent");
         assert_eq!(held(&absent), Err(ErrorKind::NotFound), "a name of nothing");
+        let file = case.path().join("file");
+        fs::write(&file, "x").expect("a regular file");
+        let other = Err(ErrorKind::NotADirectory);
+        assert_eq!(held(&file), other, "a name of a regular file");
         drop(lease);
-        case.remove(&[], &[dir, case.path().to_path_buf()])
+        case.remove(&[file], &[dir, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn holds_tells_two_devices_apart_where_their_inode_numbers_are_equal() {
+        let roots = ["/proc", "/sys", "/dev/shm", "/dev", "/run"];
+        let read = |root: &&'static str| {
+            let found = fs::metadata(root).ok()?;
+            Some((*root, found.dev(), found.ino()))
+        };
+        let found: Vec<(&str, u64, u64)> = roots.iter().filter_map(read).collect();
+        let pair = found.iter().find_map(|(held, dev, ino)| {
+            let other = |(_, other, number): &&(&str, u64, u64)| number == ino && other != dev;
+            Some((*held, found.iter().find(other)?.0))
+        });
+        let (held, named) = pair.expect("two mounted roots with one inode number on two devices");
+        let dir = File::open(held).expect("a mounted root opens");
+        let lease = super::Lock { dir };
+        let holds = |path: &str| lease.holds(Path::new(path)).map_err(|error| error.kind());
+        assert_eq!(holds(named), Ok(false), "{named} against {held}");
+        assert_eq!(holds(held), Ok(true), "{held} against itself");
     }
 }

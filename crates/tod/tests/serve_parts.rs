@@ -1109,6 +1109,24 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn an_entry_that_no_start_makes_is_named_behind_the_file_system_s_check() {
+        let case = Case::new("setup-foreign-off-xfs");
+        let copy = make_tod(&case).join("copy");
+        fs::write(&copy, "a copy\n").expect("a file that no start makes");
+        let off = HostFns {
+            file_system: |_| Some("tmpfs".to_owned()),
+            ..fns()
+        };
+        let tod = case.tod();
+        let line = format!("stores: {}: file system tmpfs", tod.display());
+        assert_eq!(named(&case, off), Some(line), "var/tod off XFS");
+        let found = "an entry that no start makes, beside an absent data";
+        let line = format!("stores: {}: {found}", copy.display());
+        assert_eq!(named(&case, fns()), Some(line), "var/tod on XFS");
+        case.finish(&[copy], &[]);
+    }
+
+    #[test]
     fn a_standing_data_opens_in_place_with_its_sink_bytes_and_leftovers_beside_it_are_not_counted()
     {
         use tod_core::ports::destination::Destination;

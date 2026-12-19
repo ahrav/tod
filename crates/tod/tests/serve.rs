@@ -7608,6 +7608,9 @@ mod cq_17_a_root_has_one_owning_process {
                 "{head} with the check behind the open"
             );
         }
+        let answers = "            match lease.holds(data) {\n                Ok(true) => lease,\n                Ok(false) => {\n                    let found = \"a directory other than the one the lease holds\";\n                    return Err(Refusal::new(Reason::Stores, data.display(), found));\n                }\n                Err(error) => return Err(Refusal::new(Reason::Stores, data.display(), error)),\n            }\n";
+        let stand = setup.matches(answers).count();
+        assert_eq!(stand, 1, "a start's three answers to the check");
     }
 
     #[test]
