@@ -2763,6 +2763,108 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(read(&case)["status"], "starting");
         case.finish(&[], &[]);
     }
+
+    #[test]
+    fn the_document_holds_the_hosts_clock_and_the_span_of_a_store_ahead() {
+        let case = Case::new("health-host");
+        let (file, _) = health(&case, no_stops());
+        let figures = |at_ms| tod::serve::health::Figures {
+            at_ms,
+            paused: Some(false),
+            leases_held: 0,
+            state: "quiet",
+            accepted: Some(0),
+            pending: Some(0),
+            oldest_pending_age_ms: None,
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 0,
+        };
+        let read = |at_ms| {
+            let document = file.document(&figures(at_ms));
+            let value: serde_json::Value =
+                serde_json::from_slice(document.bytes()).expect("the document parses");
+            (value["host_ms"].clone(), value["store_ahead_ms"].clone())
+        };
+        assert_eq!(
+            read(Some(START + 60_007)),
+            ((START + 7).into(), 60_000.into())
+        );
+        assert_eq!(
+            read(Some(START + 3)),
+            ((START + 7).into(), 0.into()),
+            "a store behind the host"
+        );
+        assert_eq!(read(None), ((START + 7).into(), serde_json::Value::Null));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn the_status_reads_the_health_file_beside_its_data_directory() {
+        use tod::operator::{LastWord, Process};
+        use tod::serve::health::beside;
+        let case = Case::new("health-beside");
+        let (mut file, _) = health(&case, no_stops());
+        let data = case.data();
+        fs::create_dir(&data).expect("a directory data");
+        assert_eq!(beside(&data), None, "a root with no file");
+        file.write(Status::Starting).expect("a write");
+        file.write(Status::Unhealthy(Reason::Spool))
+            .expect("a write");
+        let word = |status: &str, reason: Option<&str>, pid, process| LastWord {
+            status: Some(status.to_owned()),
+            reason: reason.map(str::to_owned),
+            pid: Some(pid),
+            process,
+            at_ms: Some(START + 7),
+        };
+        let own = std::process::id();
+        let unhealthy = word("unhealthy", Some("spool"), own, Process::Live);
+        assert_eq!(beside(&data), Some(unhealthy.clone()));
+        assert_eq!(
+            beside(&case.dir().join("var/tod/./data/")),
+            Some(unhealthy),
+            "the resolved name"
+        );
+        assert_eq!(beside(case.dir()), None, "a root that is no data directory");
+        assert_eq!(beside(&case.tod()), None, "var/tod itself");
+        let mut reaped = std::process::Command::new("true").spawn().expect("a child");
+        let gone = reaped.id();
+        assert!(reaped.wait().expect("the child is reaped").success());
+        let line = |pid: u32| {
+            format!(
+                "{{\"v\":1,\"status\":\"healthy\",\"reason\":null,\"at_ms\":{},\"started_at_ms\":1,\"pid\":{pid},\"mode\":\"shadow\",\"region\":\"test-1\"}}\n",
+                START + 7
+            )
+        };
+        fs::write(path(&case), line(gone)).expect("a line by hand");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, gone, Process::Gone))
+        );
+        let dashes = Some(LastWord::default());
+        fs::write(path(&case), line(own).repeat(2)).expect("a file of two lines");
+        assert_eq!(beside(&data), dashes, "a file of two lines");
+        let long = format!("{}{}", " ".repeat(4_096), line(own));
+        fs::write(path(&case), long).expect("a long file");
+        assert_eq!(beside(&data), dashes, "a file past 4,096 bytes");
+        let target = case.dir().join("target.json");
+        fs::write(&target, line(own)).expect("a regular file");
+        fs::remove_file(path(&case)).expect("the file is removed");
+        symlink(&target, path(&case)).expect("a link at the file's name");
+        assert_eq!(beside(&data), dashes, "a link to a regular file");
+        fs::remove_file(path(&case)).expect("the link is removed");
+        fs::create_dir(path(&case)).expect("a directory at the file's name");
+        assert_eq!(beside(&data), dashes, "a directory at the file's name");
+        fs::remove_dir(path(&case)).expect("the directory is removed");
+        fs::write(path(&case), line(own)).expect("a control line");
+        assert_eq!(
+            beside(&data),
+            Some(word("healthy", None, own, Process::Live)),
+            "the control"
+        );
+        case.finish(&[target], &[data]);
+    }
 }
 
 mod cq_17_one_lock_a_directory_at_a_time {
