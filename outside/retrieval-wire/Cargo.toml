@@ -82,3 +82,10 @@ required-features = ["mutants"]
 [[bin]]
 name = "big"
 required-features = ["mutants"]
+
+[[bin]]
+name = "died"
+required-features = ["mutants"]
+
+[[bin]]
+name = "synced"

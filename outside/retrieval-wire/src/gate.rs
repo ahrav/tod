@@ -1,8 +1,9 @@
 //! `Gate` clones share the host's claims, reader sets, and source retention classes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tod_kernel::KernelError;
 
@@ -122,6 +123,16 @@ pub struct Gate {
     held: Arc<Mutex<Held>>,
     backed: Option<Arc<Backed>>,
     stamps: Option<Arc<Mutex<Vec<Stamp>>>>,
+    trail: Arc<Mutex<Option<Trail>>>,
+}
+
+/// With a `Trail`, the gate writes one line `mark<TAB>place` to standard error at each place the call reaches. At the place `halt` names, the calling thread sleeps behind its line until the process ends.
+#[derive(Debug, Clone, Default)]
+pub struct Trail {
+    pub halt: Option<String>,
+    /// While `late` is true, `expose` records `principal` and returns before marking `put`. `pay` clears `late` and calls `expose` for the last recorded principal, if any.
+    pub late: bool,
+    owed: Option<&'static str>,
 }
 
 impl std::fmt::Debug for Gate {
@@ -152,6 +163,61 @@ impl Gate {
             held: Arc::new(Mutex::new(held)),
             backed: None,
             stamps: None,
+            trail: Arc::default(),
+        }
+    }
+
+    /// Clones of the gate share the trail.
+    pub fn trail(&self, halt: Option<String>) {
+        self.trail_in_order(halt, false);
+    }
+
+    pub fn trail_in_order(&self, halt: Option<String>, late: bool) {
+        let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+        let owed = None;
+        *trail = Some(Trail { halt, late, owed });
+    }
+
+    fn owes(&self, principal: &'static str) -> bool {
+        let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+        match trail.as_mut().filter(|trail| trail.late) {
+            Some(trail) => {
+                trail.owed = Some(principal);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn pay(&self) {
+        let owed = {
+            let mut trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+            let trail = trail.as_mut();
+            trail.and_then(|trail| {
+                trail.late = false;
+                trail.owed.take()
+            })
+        };
+        if let Some(principal) = owed {
+            self.expose(principal);
+        }
+    }
+
+    /// `bind`, `find`, and `read n` mark request departures; `n` counts read departures from 1 after `begin`. `check` follows each lease check. `expose` marks `put` before firing `Kind::Put` and `kept` after the put if `self.failed()` returns `None`.
+    pub fn mark(&self, place: &str) {
+        let halt = {
+            let trail = self.trail.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(trail) = trail.as_ref() else {
+                return;
+            };
+            trail.halt.as_deref() == Some(place)
+        };
+        let line = format!("mark\t{place}\n");
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        if halt {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
         }
     }
 
@@ -247,6 +313,7 @@ impl Gate {
             None => true,
         };
         self.stamp(Met::Check(held), began);
+        self.mark("check");
         held
     }
 
@@ -298,6 +365,10 @@ impl Gate {
     }
 
     pub fn expose(&self, principal: &'static str) {
+        if self.owes(principal) {
+            return;
+        }
+        self.mark("put");
         self.fire(Kind::Put);
         let fresh = {
             let mut held = self.held();
@@ -306,6 +377,9 @@ impl Gate {
         };
         if let Some(backed) = &self.backed {
             backed.expose(principal, fresh);
+        }
+        if self.failed().is_none() {
+            self.mark("kept");
         }
     }
 
@@ -357,9 +431,17 @@ impl Gate {
     /// Each scheduled change fires once, on the next matching request departure. `Kind::Read(n)` matches the nth read departure after `begin`, counting from 1.
     pub fn left(&self, request: &Request) {
         self.stamp(Met::Left, Instant::now());
+        match request {
+            Request::Bind(_) => self.mark("bind"),
+            Request::Find(_) => self.mark("find"),
+            Request::Read(_) => {
+                let next = self.held().sent + 1;
+                self.mark(&format!("read {next}"));
+            }
+        }
         let pause = self.held().pause_micros;
         if pause > 0 {
-            std::thread::sleep(std::time::Duration::from_micros(pause));
+            std::thread::sleep(Duration::from_micros(pause));
         }
         let at = match request {
             Request::Bind(_) => Kind::Bind,

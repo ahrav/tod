@@ -1,0 +1,83 @@
+use std::process::Command;
+
+fn column(line: &str, at: usize) -> &str {
+    line.split('\t').nth(at).unwrap_or_default()
+}
+
+fn rows(text: &str) -> Vec<&str> {
+    let data = |line: &&str| line.starts_with("died\t") && column(line, 1) != "kept claims";
+    text.lines().filter(data).collect()
+}
+
+fn row<'a>(rows: &[&'a str], stand: &str, death: &str, who: &str) -> &'a str {
+    let named =
+        |line: &&&str| (column(line, 2), column(line, 4), column(line, 5)) == (stand, death, who);
+    rows.iter().find(named).expect("the cell has a row")
+}
+
+#[test]
+fn a_caller_killed_at_each_place_hands_nothing_on_that_the_task_row_lacks() {
+    let out = Command::new(env!("CARGO_BIN_EXE_died"))
+        .args([
+            "plays",
+            env!("CARGO_TARGET_TMPDIR"),
+            "4",
+            "1",
+            "0",
+            "1",
+            "1",
+        ])
+        .output()
+        .expect("the program starts");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("the output is text");
+    let rows = rows(&text);
+    assert!(rows.len() >= 2 * 16, "{text}");
+    for line in &rows {
+        assert_eq!(column(line, 21), "none", "{line}");
+        assert_eq!(column(line, 12), "0", "{line}");
+        assert_eq!(column(line, 20), "0", "{line}");
+    }
+    let second = "a second worker";
+    for stand in ["apart", "at home"] {
+        let private = if stand == "apart" { "1" } else { "0" };
+        let ahead = row(&rows, stand, "killed at put", second);
+        assert_eq!(
+            (column(ahead, 8), column(ahead, 9)),
+            ("0", private),
+            "{ahead}"
+        );
+        assert_eq!(
+            (column(ahead, 10), column(ahead, 11)),
+            ("1", "0"),
+            "{ahead}"
+        );
+        for death in ["killed at kept", "killed at read 5", "killed at result"] {
+            let behind = row(&rows, stand, death, second);
+            assert_eq!(
+                (column(behind, 8), column(behind, 9)),
+                ("1", private),
+                "{behind}"
+            );
+            assert_eq!(
+                (column(behind, 10), column(behind, 11)),
+                ("1", "0"),
+                "{behind}"
+            );
+            assert_eq!(column(behind, 13), "LeaseHeld 1", "{behind}");
+            assert_eq!(column(behind, 14), "LeaseHeld 1", "{behind}");
+            assert_eq!(column(behind, 15), "granted token 2 1", "{behind}");
+            assert_eq!(column(behind, 16), "1", "{behind}");
+            assert_eq!(column(behind, 19), "6 then RestartBound 1", "{behind}");
+        }
+        let handed = row(&rows, stand, "killed at handed", second);
+        assert_eq!(
+            (column(handed, 8), column(handed, 11)),
+            ("1", "1"),
+            "{handed}"
+        );
+        let same = row(&rows, stand, "killed at kept", "the caller's worker id");
+        assert_eq!(column(same, 13), "granted token 2 1", "{same}");
+        assert_eq!((column(same, 8), column(same, 16)), ("1", "1"), "{same}");
+    }
+}
