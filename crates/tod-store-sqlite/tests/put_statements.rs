@@ -418,7 +418,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
         );
         let steps = vec![Step::Kept, Step::Version, Step::Full];
         let record = Record::Event(record);
-        let found = put(&handle, record.clone(), held, &OLD);
+        let found = put(&handle, record.clone(), held, &COMPARED);
         assert_eq!(found, (Ok(()), steps), "the put under version {held}");
         let next = held + 1;
         let stored = Value::Integer(i64::try_from(next).expect("a small version"));
