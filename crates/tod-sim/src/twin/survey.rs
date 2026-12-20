@@ -5,7 +5,8 @@ use std::fmt::Debug;
 
 use tod_core::port_error::PortError;
 use tod_core::ports::record_store::{
-    DueIndex, IndexEntry, PAGE_BOUND, PageLimit, Record, RecordKind, RecordStore, index_entries,
+    DueIndex, Expect, IndexEntry, PAGE_BOUND, PageLimit, Record, RecordKind, RecordStore,
+    Transaction, Versioned, index_entries,
 };
 use tod_core::records::{Key, Timestamp};
 
@@ -52,6 +53,7 @@ pub(super) fn survey(memory: &dyn RecordStore, sqlite: &dyn RecordStore) -> Resu
     }
     let keys: Vec<Key> = rows.iter().map(|row| row.record().key()).collect();
     let mut cursors: Vec<Key> = Vec::new();
+    let mut samples: Vec<&Versioned> = Vec::new();
     for (at, key) in keys.iter().enumerate() {
         pair.same(&|| format!("get {key:?}"), &|store| store.get(key))?;
         let first = at == 0 || keys[at - 1].kind() != key.kind();
@@ -60,6 +62,9 @@ pub(super) fn survey(memory: &dyn RecordStore, sqlite: &dyn RecordStore) -> Resu
             .is_none_or(|next| next.kind() != key.kind());
         if first || last {
             cursors.push(key.clone());
+        }
+        if first {
+            samples.push(&rows[at]);
         }
     }
     let mut seen = HashSet::from([IndexEntry::Source]);
@@ -93,7 +98,55 @@ pub(super) fn survey(memory: &dyn RecordStore, sqlite: &dyn RecordStore) -> Resu
         }
         due(&mut pair, index, &times, &cursors)?;
     }
+    refusals(&mut pair, &samples)?;
     Ok(pair.reads)
+}
+
+fn refusals(pair: &mut Pair<'_>, samples: &[&Versioned]) -> Result<(), String> {
+    for (at, row) in samples.iter().enumerate() {
+        let (record, key) = (row.record(), row.record().key());
+        let other = samples[(at + 1) % samples.len()].record().key();
+        let held = Expect::Version(row.version());
+        let above = Expect::Version(row.version().saturating_add(1));
+        let put = |expect| Transaction::new().put(record.clone(), expect);
+        let check = |key: &Key, expect| Transaction::new().check(key.clone(), expect);
+        let mut refused = vec![
+            check(&key, Expect::Absent),
+            check(&key, above),
+            put(Expect::Absent),
+            put(above),
+            put(Expect::Version(0)),
+            put(held).put(record.clone(), held),
+            check(&key, held).put(record.clone(), held),
+            put(Expect::Absent).check(other.clone(), Expect::Absent),
+            check(&other, Expect::Absent).check(key.clone(), Expect::Absent),
+        ];
+        if let (Record::Task(task), Some(wrong)) = (record, fenced(record)) {
+            let fence = |token| Transaction::new().fence(task.id, token);
+            refused.push(fence(wrong));
+            refused.push(fence(wrong).check(key.clone(), Expect::Absent));
+            refused.push(check(&other, Expect::Absent).fence(task.id, wrong));
+            refused.push(fence(task.fencing_token).put(record.clone(), above));
+        }
+        for transaction in refused {
+            pair.reads += 1;
+            let memory = pair.memory.commit(transaction.clone());
+            let sqlite = pair.sqlite.commit(transaction.clone());
+            if memory != sqlite || memory.is_ok() {
+                return Err(format!(
+                    "commit {transaction:?}; in-memory: {memory:?}; sqlite: {sqlite:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fenced(record: &Record) -> Option<tod_core::records::FencingToken> {
+    match record {
+        Record::Task(task) => task.fencing_token.successor(),
+        _ => None,
+    }
 }
 
 fn indexed(pair: &mut Pair<'_>, entry: &IndexEntry, cursors: &[Key]) -> Result<(), String> {
