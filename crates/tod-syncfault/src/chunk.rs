@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Stepper};
 use tod::serve::setup::{self, Opened};
 use tod::serve::wire::{self, Fixed};
@@ -16,6 +17,7 @@ use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{Record, RecordKind, RecordStore};
 use tod_core::records::{ContentHash, DeliveryKey, EventKind, EventStatus, TaskState};
 use tod_host_os::{OsClock, OsEntropy};
+use tod_intake_spool::IntakeSpool;
 use tod_kernel::{EndCause, PassKind};
 
 const IDLE: usize = 4;
@@ -44,9 +46,14 @@ fn hex(hash: &ContentHash) -> String {
         .collect()
 }
 
-/// Arrival `n` with `n >= 4` and `n % 5 == 4` repeats the key and bytes of arrival `n - 3`.
+/// In the fallback schedule, arrivals `5j + 1` and `5j + 4` share the same `first` index for every `j >= 0`.
 fn arrival(n: usize) -> (String, Vec<u8>) {
-    let first = if n >= 4 && n % 5 == 4 { n - 3 } else { n };
+    let keys = std::env::var("CHUNK_KEYS").ok();
+    let first = match keys.and_then(|text| text.parse::<usize>().ok()) {
+        Some(keys) if keys > 0 => n % keys,
+        _ if n >= 4 && n % 5 == 4 => n - 3,
+        _ => n,
+    };
     let length = [120, 700, 2_400, 300, 5_000, 90][first % 6] + first;
     let bytes = (0..length)
         .map(|at| ((at * 31 + first * 7) % 251) as u8)
@@ -79,6 +86,14 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         opened,
         mut stepper,
     } = start(root)?;
+    let producer = match std::env::var_os("CHUNK_PRODUCER") {
+        Some(_) => {
+            let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
+            let own = IntakeSpool::open(&layout.data().join(SPOOL));
+            Arc::new(own.map_err(|error| format!("producer: {error:?}"))?)
+        }
+        None => opened.spool.clone(),
+    };
     line(format!("B\t{}", numbered()));
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
     let (mut next, mut finished, mut stood) = (0, 0, positions(&opened));
@@ -90,7 +105,7 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
             let length = bytes.len();
             let id = DeliveryKey::new(&key).map_err(|error| format!("{error:?}"))?;
             let arrival = Arrival::new(id, kind.clone(), Vec::new(), bytes);
-            let at = opened.spool.append(&setup::source(), &arrival);
+            let at = producer.append(&setup::source(), &arrival);
             let at = at.map_err(|error| format!("append: {error:?}"))?;
             line(format!("A\t{}\t{key}\t{}\t{length}", at.get(), hex(&hash)));
         }
