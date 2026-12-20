@@ -971,7 +971,7 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
     let granted = run(marked(false), CASE, 0, Oracle::On);
     assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
     let failed = granted.failure.map(|failure| failure.id);
-    assert_ne!(failed, Some(FailureId::Clause("admitted.mark".to_owned())));
+    assert_eq!(failed, None);
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

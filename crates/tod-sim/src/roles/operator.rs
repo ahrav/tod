@@ -327,6 +327,11 @@ mod tests {
     fn a_narrowing_takes_one_destination_and_its_restore_gives_the_row_back() {
         let rig = rig();
         let rows = granted(&rig.shared.world);
+        assert_eq!(
+            rows.len(),
+            3,
+            "the root and the scope of each of two sources"
+        );
         let compartments: Vec<CompartmentId> = rows
             .iter()
             .map(|scope| CompartmentId::of(scope.id))
