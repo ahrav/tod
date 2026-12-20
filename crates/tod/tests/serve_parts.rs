@@ -2015,8 +2015,50 @@ mod sv_05_setup_acts_by_what_it_finds {
         HostFns { pause, ..fns() }
     }
 
+    const ALONE: &str = "TOD_SERVE_PARTS_SV05_ALONE";
+    const ENTERED: &str = "@sv05 alone";
+
+    fn reran_alone(name: &str) -> bool {
+        let (_, module) = module_path!().split_once("::").expect("the case's module");
+        let name = format!("{module}::{name}");
+        let thread = std::thread::current();
+        let caller = thread.name().expect("the test case's name");
+        let flags = ["--include-ignored", "--nocapture", "--test-threads=1"];
+        let exact = ["--exact", caller].into_iter().chain(flags);
+        if let Ok(parent) = std::env::var(ALONE)
+            && std::env::args_os().skip(1).eq(exact)
+        {
+            assert_eq!(parent, caller, "the guard names its own case");
+            assert_eq!(name, caller, "the guard names its own case");
+            println!("\n{ENTERED}");
+            return false;
+        }
+        let ran =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", &name])
+                .args(flags)
+                .env(ALONE, caller)
+                .output()
+                .expect("the isolated case runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        let entered = out.lines().filter(|line| *line == ENTERED).count();
+        assert_eq!(
+            (ran.status.code(), entered),
+            (Some(0), 1),
+            "{name}: {}\n{out}\n{err}",
+            ran.status
+        );
+        eprint!("{err}");
+        true
+    }
+
     #[test]
     fn a_start_waits_for_a_word_s_lease_and_goes_on() {
+        if reran_alone("a_start_waits_for_a_word_s_lease_and_goes_on") {
+            return;
+        }
+
         thread_local! {
             static LEASE: RefCell<Option<tod::stores::Lock>> = const { RefCell::new(None) };
             static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
@@ -2039,6 +2081,10 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn a_lease_held_past_the_bound_ends_the_set_up_with_stores() {
+        if reran_alone("a_lease_held_past_the_bound_ends_the_set_up_with_stores") {
+            return;
+        }
+
         thread_local! {
             static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
         }
@@ -2065,6 +2111,10 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn a_lease_won_on_a_moved_data_ends_the_set_up_with_stores() {
+        if reran_alone("a_lease_won_on_a_moved_data_ends_the_set_up_with_stores") {
+            return;
+        }
+
         thread_local! {
             static LEASE: RefCell<Option<(tod::stores::Lock, PathBuf)>> =
                 const { RefCell::new(None) };
