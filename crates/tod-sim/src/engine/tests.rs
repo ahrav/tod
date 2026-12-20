@@ -1173,6 +1173,87 @@ fn a_step_whose_commit_or_error_departs_from_the_rig_s_statement_fails_its_call_
     }
 }
 
+/// `faulted` runs one continuing step with a new effect and ends the step's call with `TooLarge`. `fault` 1
+/// fails the call's first `Now` after `BlobPut`; `fault` 2 fails the call's second `Get`. All other values
+/// preserve normal port handling. The returned `Option` records the result of `kernel.commit_step`.
+fn faulted(fault: u8, oracle: Oracle) -> (Report, Option<Result<(), KernelError>>) {
+    use crate::ports::Grant;
+    let state = Arc::new(Mutex::new((false, false, false, 0_u8)));
+    let seen = Arc::clone(&state);
+    let forced: super::TestForce = Box::new(move |_, call: &Call| {
+        let mut state = hold(&seen, "the step's port calls");
+        let (open, stored, fired, gets) = *state;
+        if !open || fired {
+            return None;
+        }
+        if call.method == Method::BlobPut {
+            state.1 = true;
+            return None;
+        }
+        if call.method == Method::Get {
+            state.3 = gets.saturating_add(1);
+        }
+        let fails = match fault {
+            1 => stored && call.method == Method::Now,
+            2 => call.method == Method::Get && gets == 1,
+            _ => false,
+        };
+        state.2 = fails;
+        fails.then_some(Grant::FailBefore)
+    });
+    let answered = Arc::new(Mutex::new(None));
+    let (sink, open) = (Arc::clone(&answered), Arc::clone(&state));
+    let mut done = false;
+    let role = holder(move |ctx, _, lease| {
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let effects = vec![send_request()];
+        let step = Step::new(Vec::new(), Vec::new(), effects, StepEnd::Continue);
+        let verb = crate::roles::step_verb(&step);
+        hold(&open, "the step's port calls").0 = true;
+        let answer = ctx.call(verb, Some(&lease), |kernel| {
+            let kept = kernel.commit_step(&lease, step);
+            *hold(&sink, "the kernel's answer") = Some(kept);
+            Err(KernelError::TooLarge)
+        });
+        hold(&open, "the step's port calls").0 = false;
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    let hooks = Hooks {
+        forced: Some(forced),
+        ..Hooks::default()
+    };
+    let (report, _) = execute(scenario, CASE, 0, oracle, hooks);
+    let answer = hold(&answered, "the kernel's answer").take();
+    (report, answer)
+}
+
+#[test]
+fn the_payload_flag_of_a_call_follows_the_grant_of_its_blob_put() {
+    let clause = Some(FailureId::Clause("answer.payload".to_owned()));
+    let failed = |report: &Report| report.failure.as_ref().map(|failure| failure.id.clone());
+    let unavailable = Some(Err(KernelError::Unavailable));
+    let (stored, answer) = faulted(1, Oracle::On);
+    assert_eq!(answer, unavailable);
+    assert_eq!(failed(&stored), clause, "{}", stored.line());
+    assert_eq!(counted(&stored, witness::FENCED_TOO_LARGE), 1);
+    let (unjudged, answer) = faulted(1, Oracle::Off);
+    assert_eq!(answer, unavailable);
+    assert_ne!(failed(&unjudged), clause);
+    assert_eq!(counted(&unjudged, witness::FENCED_TOO_LARGE), 1);
+    let (unstored, answer) = faulted(2, Oracle::On);
+    assert_eq!(answer, unavailable);
+    assert_ne!(failed(&unstored), clause);
+    assert_eq!(counted(&unstored, witness::FENCED_TOO_LARGE), 1);
+    let (committed, answer) = faulted(0, Oracle::On);
+    assert_eq!(answer, Some(Ok(())));
+    assert_ne!(failed(&committed), clause);
+    assert_eq!(counted(&committed, witness::FENCED_TOO_LARGE), 1);
+}
+
 fn finishing() -> Verb {
     Verb::CommitStep {
         then: StepEnd::Finish,
