@@ -418,7 +418,7 @@ mod adopt {
     /// upsert, whose conflict target names `blob.hash`, so the put fails at "write the payload" inside its
     /// transaction and quarantines the handle.
     #[test]
-    fn an_authorizer_that_ignores_reads_of_the_hash_hides_the_payload() {
+    fn a_read_kept_ahead_of_an_authorizer_s_switch_answers_the_payload() {
         let at = compartment(8);
         let (dir, root) = stored("an_authorizer_that_ignores_reads_of_the_hash", at, b"kept");
         let hash = ContentHash::of(b"kept");

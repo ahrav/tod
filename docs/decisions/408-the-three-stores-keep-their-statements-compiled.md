@@ -129,7 +129,7 @@ first compiled behind it, and a read that a `get` kept ahead of that put is comp
   a kept statement when the engine compiles it: at the statement's first use on the connection and where the
   engine compiles it again, at the calls above, and no longer at each use. An authorizer that changes its
   answer between two uses of a kept statement, which `adopt`'s contract excludes, is not asked again; the
-  landed case `an_authorizer_that_ignores_reads_of_the_hash_hides_the_payload` of the blob store reads that.
+  landed case `a_read_kept_ahead_of_an_authorizer_s_switch_answers_the_payload` of the blob store reads that.
   An authorizer installed behind a kept read makes the engine compile it again, so the next `get` takes its
   answer.
 - Each adapter sets `SQLITE_DBCONFIG_ENABLE_QPSG` on an adopted connection, and the record store sets its
