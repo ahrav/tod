@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
@@ -22,13 +23,18 @@ use tod_store_sqlite::{HostClock, SqliteStore};
 use super::Stops;
 use super::health::{Reason, Refusal, refused, refused_at};
 use super::host::{HostFns, UNLIMITED, XFS};
-use super::layout::{Layout, SINK, SPOOL};
+use super::layout::{Layout, RESTORING, SINK, SPOOL, STAGING};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocked};
 
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+/// When `try_lock` on the data directory returns `WouldBlock`, `set_up` calls `HostFns::pause` with `LEASE_PAUSE`
+/// and retries `try_lock`, at most `LEASE_TRIES` times.
+pub const LEASE_TRIES: u32 = 2_000;
+/// `set_up` passes `LEASE_PAUSE` to `HostFns::pause` before each retry of `try_lock`.
+pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
 pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
@@ -80,6 +86,9 @@ pub struct Opened {
 
 /// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
 /// `UNLIMITED`. If either check fails, `set_up` returns `Err(Reason::Stores)`.
+/// When `try_lock` returns `WouldBlock` on an existing data directory, `set_up` calls `HostFns::pause` with
+/// `LEASE_PAUSE` before each of at most `LEASE_TRIES` retries. If `lock_within` returns an error, `set_up` returns
+/// `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,
@@ -117,12 +126,33 @@ pub fn set_up_named(
         let (entry, found) = unmade(dir, &error);
         Refusal::new(Reason::Stores, entry, found)
     })?;
+    restoring(layout.data()).map_or(Ok(()), Err)?;
     let (tod, data) = (layout.tod(), layout.data());
     let lease = match fs::symlink_metadata(data) {
-        Ok(found) if found.is_dir() => stores::lock(data)
-            .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?,
+        Ok(found) if found.is_dir() => {
+            let pause = || (fns.pause)(LEASE_PAUSE);
+            let lease = stores::lock_within(data, LEASE_TRIES, pause)
+                .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?;
+            match lease.holds(data) {
+                Ok(true) => lease,
+                Ok(false) => {
+                    let found = "a directory other than the one the lease holds";
+                    return Err(Refusal::new(Reason::Stores, data.display(), found));
+                }
+                Err(error) => return Err(Refusal::new(Reason::Stores, data.display(), error)),
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             on_xfs(fns, tod, Reason::Stores)?;
+            let foreign = layout.foreign();
+            if let Some(name) = foreign.map_err(refused(Reason::Stores, tod.display()))? {
+                let found = "an entry that no start makes, beside an absent data";
+                return Err(Refusal::new(
+                    Reason::Stores,
+                    tod.join(name).display(),
+                    found,
+                ));
+            }
             let crowded = layout.crowded();
             if let Some(text) = crowded.map_err(refused(Reason::Stores, tod.display()))? {
                 return Err(Refusal::new(Reason::Stores, tod.display(), text));
@@ -132,6 +162,25 @@ pub fn set_up_named(
         found => return Err(Refusal::new(Reason::Stores, data.display(), stated(found))),
     };
     open(layout, store_clock, lease, fns)
+}
+
+#[must_use]
+pub fn restoring(data: &Path) -> Option<Refusal> {
+    let data = stores::resolve(data).ok()?;
+    let above = if data.ends_with("..") {
+        data.join("..")
+    } else {
+        data.parent()?.to_path_buf()
+    };
+    let entry = above.join(RESTORING);
+    match stores::stands(&entry) {
+        Ok(false) => None,
+        Ok(true) => {
+            let found = "the mark of a root under restore";
+            Some(Refusal::new(Reason::Stores, entry.display(), found))
+        }
+        Err(error) => Some(Refusal::new(Reason::Stores, entry.display(), error)),
+    }
 }
 
 fn stated(found: io::Result<fs::Metadata>) -> String {
@@ -198,7 +247,7 @@ fn build(
     let (_, entropy) = ids;
     let staging = layout
         .tod()
-        .join(format!("setup-{:032x}", entropy.next_u128()));
+        .join(format!("{STAGING}{:032x}", entropy.next_u128()));
     let at = |reason| refused(reason, staging.display());
     stores::make_new_private_dir(&staging).map_err(at(Reason::Stores))?;
     let held = "another process holds its lock";
@@ -363,7 +412,7 @@ pub fn judge(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main, false, Reason::Spool),
+        (spool_main.clone(), false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
@@ -389,6 +438,19 @@ pub fn judge(
         return Err(Refusal::new(Reason::Spool, index.display(), stated(found)));
     }
     listed(&data.join(BLOBS), uid)?;
+    let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
+    mains.push(spool_main.clone());
+    fns.drop_logs(&mains).map_err(|error| match &error {
+        stores::Error::Held(main) | stores::Error::Log(main, _) => {
+            let reason = if *main == spool_main {
+                Reason::Spool
+            } else {
+                Reason::Stores
+            };
+            Refusal::new(reason, main.display(), &error)
+        }
+        _ => Refusal::new(Reason::Stores, data.display(), &error),
+    })?;
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
@@ -432,7 +494,7 @@ mod tests {
     use std::fs::{self, DirBuilder, Permissions};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
 
-    use super::{compartments, private, stated, unmade};
+    use super::{compartments, private, restoring, stated, unmade};
     use crate::stores::{self, Scratch};
 
     #[test]
@@ -574,5 +636,44 @@ mod tests {
         );
         case.remove(&[marker], &[blobs, case.path().to_path_buf()])
             .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn restoring_refuses_where_it_cannot_tell_and_reads_beside_the_opened_directory() {
+        let binary = std::env::current_exe().expect("the test binary");
+        let root = binary.parent().expect("the test binary's directory");
+        let case = Scratch::new(root, "setup-restoring").expect("a new scratch directory");
+        let file = case.path().join("file");
+        fs::write(&file, "x").expect("a regular file");
+        let mark = file.join("restoring");
+        let read = fs::symlink_metadata(&mark).expect_err("a parent that is a regular file");
+        let text = format!("stores: {}: {read}", mark.display());
+        let refused = restoring(&file.join("data")).map(|refusal| refusal.to_string());
+        assert_eq!(refused, Some(text), "a read that cannot tell");
+        let tod = case.path().join("var").join("tod");
+        let records = tod.join("data").join("records");
+        fs::create_dir_all(&records).expect("a store directory");
+        let mark = tod.join("restoring");
+        fs::write(&mark, "").expect("the mark");
+        let beside = records.join("..");
+        let at = beside.join("..").join("restoring");
+        let text = format!("stores: {}: the mark of a root under restore", at.display());
+        let refused = restoring(&beside).map(|refusal| refusal.to_string());
+        assert_eq!(
+            refused,
+            Some(text),
+            "beside the directory that `data/records/..` opens"
+        );
+        assert_eq!(
+            restoring(&records),
+            None,
+            "beside data/records, which holds no mark"
+        );
+        let (var, data) = (case.path().join("var"), tod.join("data"));
+        case.remove(
+            &[file, mark],
+            &[records, data, tod, var, case.path().to_path_buf()],
+        )
+        .expect("the case's names are removed");
     }
 }
