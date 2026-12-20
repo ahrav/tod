@@ -168,3 +168,4 @@ changes.
 - #415 reads the same text `PRAGMA main.data_version` in `pending_event_summary`. The ticket of the two that
   lands second makes the two reads one kept text, states the count of kept texts against its base, and says
   whether one stored value serves the commit's comparison and the summary or why two stay.
+- The deferred sync of the empty chunk's commit is another matter, refuted as built, and no part of this entry.
