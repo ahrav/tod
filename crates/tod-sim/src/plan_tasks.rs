@@ -50,6 +50,7 @@ pub enum Closing {
 /// goal-serving tasks where `goal_pair` holds. With `cancel` the first finding-serving task is the cancel set
 /// of one. With `probe` the scenario holds one slot beside the plan's slots, which probes the source's intake
 /// health; the plan draws the same tasks with it and without it.
+/// Enabling `operator` adds one `Operator` slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shape {
     pub slots: (u64, u64),
@@ -57,6 +58,7 @@ pub struct Shape {
     pub goal_pair: bool,
     pub cancel: bool,
     pub probe: bool,
+    pub operator: bool,
     pub waits: Waits,
     pub profile: Profile,
 }
@@ -69,6 +71,10 @@ pub struct TaskPlan {
     pub findings: usize,
     pub expected: ExpectedWork,
     pub ahead: bool,
+    /// Each slot's run step tries in the fault phase, once each, a step and a park over the transaction
+    /// bound, which name `BULK` intents.
+    pub bulk: bool,
+    pub bulk_named: bool,
 }
 
 fn draw_in(params: &InMemoryEntropy, name: &str, range: (u64, u64), max: (u64, u64)) -> u64 {
@@ -119,6 +125,20 @@ fn rows_of(params: &InMemoryEntropy, count: u64) -> Vec<RowPlan> {
     (0..count).map(at).collect()
 }
 
+pub(crate) fn expected(tasks: &[PlanTask]) -> ExpectedWork {
+    let planned = tasks.iter().enumerate().map(|(at, task)| {
+        let rows = task.rows.iter().enumerate().map(|(row, kind)| {
+            let kind = match kind {
+                RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
+                RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
+            };
+            Row::new(delivery(at, row), kind)
+        });
+        PlannedTask::new(rows.collect(), task.cancelled)
+    });
+    ExpectedWork::new(planned.collect())
+}
+
 impl TaskPlan {
     /// Draws the plan of case `case` at `seed` from the params stream, within `shape`'s sizes and at most
     /// `MAX_ROWS` rows. A cancelled task's operations close by `record_receipt` in odd cohorts and by
@@ -166,24 +186,16 @@ impl TaskPlan {
                 cancelled: shape.cancel && finding == 0,
             });
         }
-        let planned = tasks.iter().enumerate().map(|(at, task)| {
-            let rows = task.rows.iter().enumerate().map(|(row, kind)| {
-                let kind = match kind {
-                    RowPlan::Effect(to) => RowKind::Effect(destination(*to)),
-                    RowPlan::Wait(wait) => RowKind::Wait(wait.correlation),
-                };
-                Row::new(delivery(at, row), kind)
-            });
-            PlannedTask::new(rows.collect(), task.cancelled)
-        });
         let closing = [Closing::Reconcile, Closing::RecordReceipt][usize::from(cohort(seed) % 2)];
         Self {
             slots,
             findings: count,
-            expected: ExpectedWork::new(planned.collect()),
+            expected: expected(&tasks),
             tasks,
             closing,
             ahead: shape.waits.ahead,
+            bulk: false,
+            bulk_named: false,
         }
     }
 
@@ -217,6 +229,48 @@ impl TaskPlan {
         }
         pushes
     }
+
+    #[must_use]
+    pub fn crossed(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
+        for (task, planned) in self.tasks.iter().enumerate().skip(1) {
+            let wait = planned.rows.iter().find_map(|row| match row {
+                RowPlan::Wait(wait) => Some(wait.correlation),
+                RowPlan::Effect(_) => None,
+            });
+            let Some(correlation) = wait else {
+                continue;
+            };
+            let other = task - 1;
+            pushes.push(Push {
+                source: 0,
+                ready: Box::new(move |view| {
+                    stored_task(view, other).is_some() && stored_task(view, task).is_some()
+                }),
+                content: Box::new(move |view| {
+                    let id = stored_task(view, other).expect("the task is stored");
+                    let kind = EventKind::new("completion").expect("a valid label");
+                    Arrival::new(key(&format!("x{task}")), kind, Vec::new(), b"done".to_vec())
+                        .with_task(id)
+                        .with_correlation_id(correlation)
+                }),
+            });
+        }
+        pushes
+    }
+}
+
+/// The count of intents in a step over the bound. With the step's fence, its task and one more entry (a
+/// handled event, or a park's check of its witness wait) they are 66 entries, two more than a transaction
+/// holds.
+pub const BULK: usize = 63;
+
+/// The `n`-th intent of a step over the bound at the destination of fixture ordinal `to`. Each has a kind
+/// of its own, so each names an operation of its own.
+#[must_use]
+pub fn bulk_request(to: usize, n: usize) -> EffectRequest {
+    let kind = EffectKind::new(&format!("bulk{n}")).expect("a valid label");
+    EffectRequest::new(kind, destination(to), b"bulk".to_vec())
 }
 
 /// An intent of `kind` `send` at the destination of fixture ordinal `to`, with `payload`.
