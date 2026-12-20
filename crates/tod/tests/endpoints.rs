@@ -342,6 +342,7 @@ impl Served {
         let settled = Arc::new(AtomicBool::new(true));
         let inner = endpoints::handler(Endpoints {
             producer: Arc::clone(&producer),
+            spool: Arc::clone(&opened.spool),
             wake,
             stops: support::no_stops(),
             shown: board.shown.clone(),
@@ -1195,6 +1196,24 @@ mod ep_7_operator_closed_route {
         served.close();
         case.finish();
     }
+
+    #[test]
+    fn the_binarys_word_version_reads_400_with_no_store_call() {
+        let line = tod::cli::line([std::ffi::OsString::from("version")]);
+        assert_eq!(line, Ok(tod::cli::Line::Version), "a word of the binary");
+        let case = Case::new("ep-7-version");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let records = support::open_records(&served.layout, &clock);
+        let (before, calls) = (support::versioned(&records), served.calls.count());
+        let answer = served.exchange(&operator("version", None));
+        assert_eq!(answer, REFUSED);
+        assert_eq!(served.calls.count(), calls, "no store call");
+        assert_eq!(support::versioned(&records), before);
+        drop(records);
+        served.close();
+        case.finish();
+    }
 }
 
 mod ep_8_operator_answer_is_the_command {
@@ -1222,10 +1241,12 @@ mod ep_8_operator_answer_is_the_command {
     fn binary(case: &Case, clock: &StoreClock, words: &[&str]) -> (u64, Vec<String>, Vec<String>) {
         let command = tod::cli::parse(support::words(words)).expect("the binary's words");
         let ports = support::operator_ports(&case.layout(), clock);
+        let spool = spool(&case.layout());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let zero = tod::operator::Beside {
             host: Some(Box::new(|| Timestamp::from_millis(0))),
             service: None,
+            spooled: Some(tod::serve::status::read(&spool, None, None)),
         };
         let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {
@@ -1655,8 +1676,10 @@ mod ep_11_health_is_the_last_pass {
         "store_ahead_ms",
         "v",
     ];
-    const SOURCE: [&str; 5] = [
+    const SOURCE: [&str; 7] = [
         "accepted",
+        "append_failure_age_ms",
+        "append_failure_kind",
         "oldest_pending_age_ms",
         "pending",
         "source",
@@ -1744,6 +1767,8 @@ mod ep_11_health_is_the_last_pass {
             accepted: Some(11),
             pending: Some(7),
             oldest_pending_age_ms: Some(5),
+            append_failure_kind: None,
+            append_failure_age_ms: None,
             refused_direct: 3,
             refused_verified: 2,
             passes: 4,
@@ -2681,6 +2706,205 @@ mod figures_of_a_pass {
         case.finish();
     }
 
+    fn spool_line(served: &Served) -> String {
+        spool_of(&served.exchange(&operator("status", None)))
+    }
+
+    fn spool_of(answer: &[u8]) -> String {
+        let ran = support::document(answer);
+        let out = ran["out"].as_array().expect("the lines");
+        let spool = out.iter().filter_map(serde_json::Value::as_str);
+        let found: Vec<&str> = spool.filter(|line| line.starts_with("spool ")).collect();
+        let [line] = found[..] else {
+            panic!("one spool line: {ran}")
+        };
+        line.to_owned()
+    }
+
+    fn posted(served: &Served) -> [serde_json::Value; 3] {
+        served.board.post(&served.stepper, &served.health);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        let source = intake(&document);
+        ["append_failure_kind", "append_failure_age_ms", "state"].map(|name| source[name].clone())
+    }
+
+    #[test]
+    fn a_busy_spool_names_the_failure_with_its_kind_and_its_age_in_the_document_and_the_status_line()
+     {
+        let case = Case::new("figures-append-busy");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let lock = support::spool_file(&served.layout);
+        lock.execute_batch("BEGIN IMMEDIATE")
+            .expect("the spool's write lock");
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        let failing = |age: u64| -> [serde_json::Value; 3] {
+            ["unavailable".into(), age.into(), "unreadable".into()]
+        };
+        assert_eq!(posted(&served), failing(0));
+        clock.advance(7_000);
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=7000";
+        assert_eq!(spool_line(&served), line);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        assert_eq!(intake(&document)["append_failure_age_ms"], 0);
+        assert_eq!(posted(&served), failing(7_000));
+        assert_eq!(spool_line(&served), line);
+        lock.execute_batch("ROLLBACK")
+            .expect("the lock is released");
+        drop(lock);
+        assert_eq!(served.exchange(&request), ACCEPTED);
+        let null = serde_json::Value::Null;
+        assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_refused_append_names_the_kind_refused() {
+        let case = Case::new("figures-append-refused");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let base = i64::try_from(START << 20).unwrap();
+        source_row(&served.layout, base + (1 << 20));
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        let refused: [serde_json::Value; 3] = ["refused".into(), 0.into(), "unreadable".into()];
+        assert_eq!(posted(&served), refused);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=0";
+        assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_second_failure_behind_a_clear_pass_counts_its_age_from_its_own_first_pass() {
+        let case = Case::new("figures-append-again");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&case, &clock, quiet());
+        let base = i64::try_from(START << 20).unwrap();
+        let refused = |age: u64| -> [serde_json::Value; 3] {
+            ["refused".into(), age.into(), "unreadable".into()]
+        };
+        source_row(&served.layout, base + (1 << 20));
+        let one = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&one), support::UNAVAILABLE);
+        assert_eq!(posted(&served), refused(0));
+        clock.advance(3_000);
+        assert_eq!(posted(&served), refused(3_000));
+        source_row(&served.layout, base + 1);
+        assert_eq!(served.exchange(&one), ACCEPTED);
+        source_row(&served.layout, base + (1 << 20));
+        let two = post("/v1/intake", &event("mail", "two", "body"));
+        assert_eq!(served.exchange(&two), support::UNAVAILABLE);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=3000";
+        assert_eq!(spool_line(&served), line, "no pass observed the success");
+        assert_eq!(posted(&served), refused(3_000));
+        source_row(&served.layout, base + 1);
+        assert_eq!(served.exchange(&two), ACCEPTED);
+        let null = serde_json::Value::Null;
+        assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
+        clock.advance(4_000);
+        source_row(&served.layout, base + (1 << 20));
+        assert_eq!(served.exchange(&two), support::UNAVAILABLE);
+        let line = "spool source=intake layout=1 left=0 unread=0 range=ended \
+                    append_failure_kind=refused append_failure_age_ms=-";
+        assert_eq!(
+            spool_line(&served),
+            line,
+            "ahead of the second failure's pass"
+        );
+        assert_eq!(
+            posted(&served),
+            refused(0),
+            "the second failure's first pass"
+        );
+        clock.advance(2_000);
+        assert_eq!(posted(&served), refused(2_000));
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_reads_the_loops_handle_of_the_spool_beside_a_dead_producer() {
+        let case = Case::new("figures-dead-producer");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let connection = orphan(&served.layout);
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        assert_eq!(served.exchange(&request), support::UNAVAILABLE);
+        assert!(served.producer.is_dead(), "the append meets the damage");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line, "the loop's handle reads");
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_live_services_status_reads_the_loops_handle_of_the_spool_beside_a_dead_producer() {
+        let case = Case::new("figures-live-dead-producer");
+        let layout = case.layout();
+        let keys = support::keys();
+        let stand_in = support::StandIn::serving(&keys);
+        let client = support::client(&keys, true);
+        let mut up = Up::start(case.root(), "spooled", &stand_in);
+        up.idle();
+        let connection = orphan(&layout);
+        let request = post("/v1/intake", &event("mail", "one", "body"));
+        let answer = up.exchange(&client, &request);
+        assert_eq!(answer, support::UNAVAILABLE, "the append meets the damage");
+        connection
+            .execute("DELETE FROM delivery WHERE position = 1", [])
+            .expect("the damage goes");
+        drop(connection);
+        let line = "spool source=intake layout=1 left=1048576 unread=0 range=open \
+                    append_failure_kind=unavailable append_failure_age_ms=-";
+        let answer = up.exchange(&client, &operator("status", None));
+        assert_eq!(spool_of(&answer), line, "the loop's handle reads");
+        up.send("pass");
+        let ran = up.finish();
+        assert_eq!(
+            ran.status.code(),
+            Some(1),
+            "the dead producer ends the host"
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_over_a_spool_whose_reads_fail_prints_a_dash_for_each_figure() {
+        let case = Case::new("figures-unread-spool");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        let connection = orphan(&served.layout);
+        let line = "spool source=intake layout=1 left=- unread=- range=- \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line);
+        drop(connection);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_endpoints_status_counts_the_unread_deliveries_of_a_live_source() {
+        let case = Case::new("figures-unread");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        for id in ["one", "two"] {
+            let request = post("/v1/intake", &event("mail", id, "body"));
+            assert_eq!(served.exchange(&request), ACCEPTED, "{id}");
+        }
+        let line = "spool source=intake layout=1 left=1048574 unread=2 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
     #[test]
     fn health_distinguishes_an_append_failure_on_a_live_spool_from_quiet() {
         let case = Case::new("figures-append-failed");
@@ -2958,10 +3182,12 @@ mod held_words_go_through_the_front {
     fn binary(case: &Case, clock: &StoreClock, words: &[&str]) -> (u64, Vec<String>, Vec<String>) {
         let command = tod::cli::parse(support::words(words)).expect("the binary's words");
         let ports = support::operator_ports(&case.layout(), clock);
+        let spool = spool(&case.layout());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let zero = tod::operator::Beside {
             host: Some(Box::new(|| Timestamp::from_millis(0))),
             service: None,
+            spooled: Some(tod::serve::status::read(&spool, None, None)),
         };
         let exit = tod::operator::run_with(&command, &ports, &zero, &mut out, &mut err);
         let lines = |text: &[u8]| {

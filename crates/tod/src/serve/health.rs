@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::clock::Clock;
 
 use super::Stops;
@@ -39,7 +39,7 @@ impl Reason {
     }
 }
 
-/// `Refusal` displays `<word>: <entry>: <found>` using the `reason.word()` value captured at construction.
+/// `Refusal` displays `<word>: <entry>: <found>` on one line, escaping carriage returns and line feeds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     reason: Reason,
@@ -50,6 +50,11 @@ impl Refusal {
     #[must_use]
     pub fn new(reason: Reason, entry: impl fmt::Display, found: impl fmt::Display) -> Self {
         let text = format!("{}: {entry}: {found}", reason.word());
+        let text = if text.contains(['\r', '\n']) {
+            text.replace('\r', "\\r").replace('\n', "\\n")
+        } else {
+            text
+        };
         Self { reason, text }
     }
 
@@ -355,6 +360,8 @@ pub struct Figures {
     pub accepted: Option<u64>,
     pub pending: Option<u64>,
     pub oldest_pending_age_ms: Option<u64>,
+    pub append_failure_kind: Option<&'static str>,
+    pub append_failure_age_ms: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
     pub passes: u64,
@@ -386,6 +393,8 @@ struct Source<'a> {
     accepted: Option<u64>,
     pending: Option<u64>,
     oldest_pending_age_ms: Option<u64>,
+    append_failure_kind: Option<&'a str>,
+    append_failure_age_ms: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -434,6 +443,8 @@ impl HealthFile {
                 accepted: figures.accepted,
                 pending: figures.pending,
                 oldest_pending_age_ms: figures.oldest_pending_age_ms,
+                append_failure_kind: figures.append_failure_kind,
+                append_failure_age_ms: figures.append_failure_age_ms,
             }],
             gate: Gate {
                 refused_direct: figures.refused_direct,
@@ -447,8 +458,14 @@ impl HealthFile {
 #[derive(Clone)]
 pub struct Shown {
     slot: Arc<std::sync::Mutex<Arc<[u8]>>>,
-    pub(super) append_failed: Arc<AtomicBool>,
+    route: Arc<std::sync::Mutex<Route>>,
     appending: Arc<std::sync::Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Route {
+    kind: Option<PortErrorKind>,
+    since_ms: Option<u64>,
 }
 
 impl Shown {
@@ -456,17 +473,34 @@ impl Shown {
     pub fn new(first: HealthDocument) -> Self {
         Self {
             slot: Arc::new(std::sync::Mutex::new(Arc::from(first.0))),
-            append_failed: Arc::default(),
+            route: Arc::default(),
             appending: Arc::default(),
         }
     }
 
-    /// The intake's handler holds the guard of `appending` from its `append` through its store of
-    /// `append_failed`, so the stores of `append_failed` follow the order in which the appends end.
+    /// Both return values reflect the same route snapshot.
+    #[must_use]
+    pub fn failure(&self) -> (Option<PortErrorKind>, Option<u64>) {
+        let route = *held(&self.route);
+        (route.kind, route.since_ms)
+    }
+
+    pub(super) fn fail(&self, kind: Option<PortErrorKind>) {
+        held(&self.route).kind = kind;
+    }
+
+    /// When `route.kind` is `Some`, `sample` preserves `route.since_ms` if set and assigns `at_ms` otherwise. When
+    /// `route.kind` is `None`, `sample` clears `route.since_ms`.
+    pub(super) fn sample(&self, at_ms: Option<u64>) -> (Option<PortErrorKind>, Option<u64>) {
+        let mut route = held(&self.route);
+        route.since_ms = route.kind.and(route.since_ms.or(at_ms));
+        (route.kind, route.since_ms)
+    }
+
+    /// The intake's handler holds the guard of `appending` from its `append` through its call of `fail`, so the
+    /// kinds that `fail` stores in `route` follow the order in which the appends end.
     pub(super) fn appending(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.appending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.appending)
     }
 
     pub fn show(&self, document: HealthDocument) {
@@ -479,10 +513,14 @@ impl Shown {
     }
 
     fn slot(&self) -> std::sync::MutexGuard<'_, Arc<[u8]>> {
-        self.slot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        held(&self.slot)
     }
+}
+
+fn held<T>(value: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
