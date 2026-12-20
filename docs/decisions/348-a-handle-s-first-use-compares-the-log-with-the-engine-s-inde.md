@@ -311,8 +311,10 @@ every state of the table that can arise is closed once the handle's first call o
     compartment's and keeps that descriptor in the file's entry, which closes it at the drop of the file's last
     share; that close releases the process's locks on the other index while that index's connections stand. The
     step's checks read the name ahead of the open and refuse a second name that stands at that read. The root's
-    namespace duty, which the crate text places on the caller, keeps the store out of this state. No case changes an
-    index's name under a live connection.
+    namespace duty, which the crate text places on the caller, keeps the store out of this state. The case
+    `a_descriptor_on_a_replaced_index_stays_open_until_the_files_last_share` moves a compartment's own index to
+    another name under its connections and leaves another file with the same header at the index's name; no case
+    moves another file's index onto a compartment's index name.
 
 ## Read in the engine's source and not measured
 
@@ -327,7 +329,10 @@ behind a change of its stored checksum; no case stops the process inside the pas
 over the header it leaves. The case `a_stray_on_another_files_index_closes_once_no_share_stands` places a
 descriptor on another file's index in `STRAYS` through the list's own function and drops the requesting file's
 last share ahead of the other file's; no case changes an index's name between the step's read of it and its open,
-so no case reaches `header`'s retention in `STRAYS`. The cases' reads of the kernel's lock table and of
+so no case reaches `header`'s retention in `STRAYS`. The engine of this host writes a log whose magic number has
+its low bit clear, so the case `a_log_whose_magic_names_big_endian_checksums_is_summed_big_endian` builds its log
+of one frame and its index header itself, by the engine's lines above, and no engine wrote them. The cases' reads
+of the kernel's lock table and of
 `/proc/self/fd` ran on one kernel and one file system, Linux on aarch64 over XFS. A rebuild of the index behind the
 `ROLLBACK` needs a writer that changed the header in between, whose frames stand behind its own sync; that is read
 in the engine's source and not run. A log at its bound, all admitted and none copied behind a peer that reads for
