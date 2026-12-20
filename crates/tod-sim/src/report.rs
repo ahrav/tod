@@ -418,8 +418,10 @@ pub fn sweep(
             }
         }
         for &(premise, prefix) in premises {
-            let zero = on.premises.get(premise).is_none_or(|count| *count == 0);
-            if case.name.starts_with(prefix) && zero {
+            let gives = |on: &Report| on.premises.get(premise).is_some_and(|count| *count > 0);
+            let given = |seed| checked(case, seed, Oracle::On).is_ok_and(|on| gives(&on));
+            let mut seeds = SWEEP_SEEDS;
+            if case.name.starts_with(prefix) && !gives(&on) && !seeds.any(given) {
                 found.push(format!(
                     "{at}: the premise {premise} stayed at zero with the oracle on"
                 ));
@@ -824,6 +826,14 @@ mod tests {
         report
     }
 
+    fn late_premise(seed: u64, oracle: Oracle) -> Report {
+        let mut report = Report::new("sim::i4::late_premise", seed);
+        report.trace = trace([seed]);
+        let given = u64::from(seed == 63 && oracle == Oracle::On);
+        report.premises.insert("late_premise", given);
+        report
+    }
+
     fn off_failing(seed: u64, oracle: Oracle) -> Report {
         let mut report = Report::new("sim::i4::off_failing", seed);
         report.trace = trace([seed]);
@@ -1159,6 +1169,13 @@ mod tests {
             found, expected,
             "a witness of seed 63 alone meets its requirement"
         );
+    }
+
+    #[test]
+    fn the_sweep_takes_a_premise_from_any_seed_of_its_range_with_the_oracle_on() {
+        let late = [case("sim::i4::late_premise", late_premise)];
+        let found = sweep(&late, 5, &[], &[("late_premise", "sim::i4::")]);
+        assert_eq!(found, Vec::<String>::new(), "seed 63 gives the premise");
     }
 
     #[test]
