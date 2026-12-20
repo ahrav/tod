@@ -244,21 +244,6 @@ impl TaskPlan {
     }
 
     #[must_use]
-    pub fn twin(correlation: CorrelationId) -> Push {
-        Push {
-            source: 0,
-            ready: Box::new(|view| stored_task(view, 0).is_some()),
-            content: Box::new(move |view| {
-                let id = stored_task(view, 0).expect("the task is stored");
-                let kind = EventKind::new("completion").expect("a valid label");
-                Arrival::new(key("t0r0d"), kind, Vec::new(), b"done".to_vec())
-                    .with_correlation_id(correlation)
-                    .with_task(id)
-            }),
-        }
-    }
-
-    #[must_use]
     pub fn crossed(&self) -> Vec<Push> {
         let mut pushes = Vec::new();
         for (task, planned) in self.tasks.iter().enumerate().skip(1) {

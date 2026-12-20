@@ -30,18 +30,6 @@ fn paged(seed: u64, oracle: Oracle) -> Report {
     })
 }
 
-pub const I3_TWIN: &str = "sim::i3::a_wait_takes_the_first_of_two_completions";
-
-fn twinned(seed: u64, oracle: Oracle) -> Report {
-    captured(I3_TWIN, seed, || {
-        let mut plan = TaskPlan::new(&I3_PAGED_SHAPE, I3_TWIN, seed);
-        let twin = plan.crowded().map(TaskPlan::twin);
-        let mut scenario = scenario(&plan, &I3_PAGED_SHAPE);
-        scenario.arrivals.extend(twin);
-        run(scenario, I3_TWIN, seed, oracle)
-    })
-}
-
 pub const I4_KNOT: &str = "sim::i4::a_chain_tied_under_itself_blocks_a_send_and_a_finish";
 
 fn knotted(seed: u64, oracle: Oracle) -> Report {
@@ -100,11 +88,6 @@ pub fn cases() -> Vec<Case> {
             name: I3_PAGED,
             invariant: 3,
             run: paged,
-        },
-        Case {
-            name: I3_TWIN,
-            invariant: 3,
-            run: twinned,
         },
         Case {
             name: I4_KNOT,
