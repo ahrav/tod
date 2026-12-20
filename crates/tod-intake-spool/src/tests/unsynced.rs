@@ -1,7 +1,8 @@
 use std::fs::File;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rusqlite::hooks::{AuthAction, Authorization, TransactionOperation};
@@ -9,8 +10,10 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::intake::{Arrival, Intake};
 use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN};
 
-use super::{BASE, arrival, at, case, other, pragma, short, source, spool, watching};
-use crate::{FILE_FULL, FILE_NAME, IntakeSpool, LOG_FULL, MAX_FRAMES};
+use super::{
+    AFTER_METADATA, BASE, arrival, at, case, other, pragma, short, source, spool, watching,
+};
+use crate::{FILE_FULL, FILE_NAME, IntakeSpool, LOG_FULL, MAX_FRAMES, sidecar};
 
 const LOWER: &str = "synchronous NORMAL";
 const SET: &str = "synchronous FULL";
@@ -26,6 +29,9 @@ const PAST: &str = "the acknowledgement passes the source's last position";
 struct Levels {
     seen: Mutex<Vec<String>>,
     armed: Mutex<Option<(&'static str, Authorization)>>,
+    // The authorizer runs `before_begin` once, at the next `BEGIN` the connection prepares, and records its text
+    // ahead of that `BEGIN`.
+    before_begin: Mutex<Option<Box<dyn FnOnce() -> String + Send>>>,
 }
 
 impl Levels {
@@ -41,6 +47,19 @@ fn texts<const N: usize>(list: [&str; N]) -> Vec<String> {
 /// `level` reads the synchronous level on the handle's connection: 2 is `FULL`.
 fn level(handle: &IntakeSpool) -> u64 {
     pragma(handle, "synchronous")
+}
+
+fn kept(handle: &IntakeSpool) -> Option<u64> {
+    let slot = handle
+        .connection
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    slot.as_ref().map(|connection| {
+        let found: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .expect("read the level");
+        u64::try_from(found).expect("a level")
+    })
 }
 
 /// `levels` adopts a connection whose authorizer records into the returned `Levels`. After `adopt` returns,
@@ -70,6 +89,12 @@ fn levels(dir: &Path, armed: Option<(&'static str, Authorization)>) -> (IntakeSp
             },
             _ => return Authorization::Allow,
         };
+        if statement == BEGIN {
+            let hook = seen.before_begin.lock().expect("the hook's lock").take();
+            if let Some(hook) = hook {
+                seen.seen.lock().expect("the record's lock").push(hook());
+            }
+        }
         let answer = match *seen.armed.lock().expect("the arming's lock") {
             Some((named, answer)) if statement == named => answer,
             _ => Authorization::Allow,
@@ -304,6 +329,53 @@ fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_st
 }
 
 #[test]
+fn a_call_that_unwinds_inside_its_lowered_section_closes_its_handle_at_the_next_call() {
+    const CUT: &str = "planted inside the lowered section";
+    let mut case = case("unwound-lowered");
+    let (dir, handle) = spool(&mut case);
+    let name = source("producer");
+    let end = handle.append(&name, &arrival("a")).expect("append");
+    let log = sidecar(&handle.path, "-wal");
+    AFTER_METADATA.set(Some((log, Box::new(|| resume_unwind(Box::new(CUT))))));
+    let unwound = catch_unwind(AssertUnwindSafe(|| handle.ack(&name, end)));
+    assert_eq!(
+        (
+            unwound.map_err(|fault| fault.downcast_ref::<&str>().copied()),
+            AFTER_METADATA.take().is_none()
+        ),
+        (Err(Some(CUT)), true),
+        "the acknowledgement unwinds at the panic planted at its read of the log's metadata"
+    );
+    assert_eq!(
+        (
+            handle.lowered.load(Ordering::Relaxed),
+            handle.connection.is_poisoned(),
+            kept(&handle)
+        ),
+        (true, true, Some(1)),
+        "behind the unwind the mark stands, the lock is poisoned, and the connection in the slot reads NORMAL"
+    );
+    let closed = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "the spool handle closed after an engine error",
+    ));
+    assert_eq!(
+        (handle.ack(&name, end), kept(&handle), handle.is_dead()),
+        (closed, None, true),
+        "the next call answers the closed handle's text and leaves the slot empty, and the handle reads as closed"
+    );
+    drop(handle);
+    let opened = IntakeSpool::open(&dir).expect("open again");
+    assert_eq!(
+        (opened.last(&name), opened.acked(&name)),
+        (Ok(end), Ok(at(BASE))),
+        "a new handle reads the positions that stood before the unwound call"
+    );
+    drop(opened);
+    case.remove();
+}
+
+#[test]
 fn an_ack_that_commits_nothing_leaves_its_handle_unsynced_and_a_repeat_runs_no_statement() {
     let mut case = case("unsynced-marks");
     let (dir, created) = spool(&mut case);
@@ -462,4 +534,70 @@ fn a_call_that_commits_nothing_leaves_its_handle_unsynced() {
     );
     drop(handle);
     case.remove();
+}
+
+#[test]
+fn an_ack_found_old_under_the_write_lock_on_a_synced_handle_sets_full_back_or_closes_its_handle() {
+    const PEER: &str = "the peer acknowledged";
+    let rows = [
+        (
+            "set-back-passes",
+            None,
+            Ok(()),
+            texts([LOWER, PEER, BEGIN, ROLLBACK, SET, READ]),
+            (Some(2), false, false),
+        ),
+        (
+            "set-back-denied",
+            Some((SET, Authorization::Deny)),
+            Err(PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "set synchronous to FULL failed with code 23",
+            )),
+            texts([LOWER, PEER, BEGIN, ROLLBACK, SET]),
+            (None, true, true),
+        ),
+    ];
+    let name = source("producer");
+    for (row, armed, answer, statements, state) in rows {
+        let mut case = case(row);
+        let (dir, created) = spool(&mut case);
+        drop(created);
+        let peer = Arc::new(IntakeSpool::open(&dir).expect("a peer opens"));
+        let (handle, levels) = levels(&dir, armed);
+        for key in ["a", "b"] {
+            handle.append(&name, &arrival(key)).expect("append");
+        }
+        let (first, producer) = (Arc::clone(&peer), name.clone());
+        *levels.before_begin.lock().expect("the hook's lock") =
+            Some(Box::new(move || match first.ack(&producer, at(BASE + 2)) {
+                Ok(()) => PEER.to_owned(),
+                Err(error) => format!("the peer's acknowledgement failed: {error:?}"),
+            }));
+        levels.take();
+        assert_eq!(
+            (handle.ack(&name, at(BASE + 2)), levels.take()),
+            (answer, statements),
+            "{row}: the answer, and the peer's acknowledgement between the lowering and the write's BEGIN"
+        );
+        assert_eq!(
+            (
+                kept(&handle),
+                handle.lowered.load(Ordering::Relaxed),
+                handle.is_dead()
+            ),
+            state,
+            "{row}: the level on the connection in the slot, the mark, and the handle closed or kept"
+        );
+        drop(handle);
+        drop(peer);
+        let opened = IntakeSpool::open(&dir).expect("open again");
+        assert_eq!(
+            (opened.last(&name), opened.acked(&name)),
+            (Ok(at(BASE + 2)), Ok(at(BASE + 2))),
+            "{row}: a new handle reads the last position and the peer's acknowledgement"
+        );
+        drop(opened);
+        case.remove();
+    }
 }
