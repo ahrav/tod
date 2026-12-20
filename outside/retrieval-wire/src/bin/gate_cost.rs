@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -255,7 +256,7 @@ fn timed(root: PathBuf, calls: usize, ports: &Ports) {
 
 fn renewed(root: PathBuf, calls: usize, ports: &Ports) {
     println!(
-        "renew\tstore\tkept claims\tthe holder renews every, microseconds\tcalls\trenewals that landed while calls ran\tcalls that handed items on\tcalls that ended Contended\tcalls that ended with another error\tcommits refused in the walk\tcommits refused at the put of exposed\tthe call, microseconds: median\tleast\tmost"
+        "renew\tstore\tkept claims\tthe holder renews every, microseconds\tcalls\trenewals that landed while calls ran\tcalls that handed items on\tcalls that ended Contended\tcalls that ended with another error\tcommits refused in the walk\tcommits refused at the put of exposed\tthe call, microseconds: median\tleast\tmost\tthe errors, by kind"
     );
     let stores = [Store::Memory, Store::Sqlite(root)];
     for on in &stores {
@@ -273,10 +274,18 @@ fn renewed(root: PathBuf, calls: usize, ports: &Ports) {
                 let count = |pick: fn(&Played) -> bool| plays.iter().filter(|at| pick(at)).count();
                 let sum = |pick: fn(&Played) -> u64| plays.iter().map(pick).sum::<u64>();
                 let (call, least, most) = middle(plays.iter().map(|played| played.nanos).collect());
+                let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+                for error in plays.iter().filter_map(|played| played.error.as_ref()) {
+                    *kinds.entry(format!("{error:?}")).or_default() += 1;
+                }
+                let kinds: Vec<String> = kinds
+                    .iter()
+                    .map(|(kind, count)| format!("{kind} {count}"))
+                    .collect();
                 let period =
                     renew_every.map_or("no renewal".to_owned(), |period| period.to_string());
                 println!(
-                    "renew\t{}\t{kept}\t{period}\t{calls}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "renew\t{}\t{kept}\t{period}\t{calls}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     on.name(),
                     sum(|played| played.renewals),
                     count(|played| played.items > 0),
@@ -290,6 +299,7 @@ fn renewed(root: PathBuf, calls: usize, ports: &Ports) {
                     micros(call),
                     micros(least),
                     micros(most),
+                    kinds.join(", "),
                 );
             }
         }
