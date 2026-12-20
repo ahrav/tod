@@ -202,6 +202,8 @@ fn is_data(sql: &str) -> bool {
     ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word)
 }
 
+const COMMIT_READS: [&str; 2] = ["PRAGMA main.data_version", "PRAGMA main.schema_version"];
+
 #[test]
 fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
     let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "kept-statements");
@@ -209,6 +211,12 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
     drop(SqliteStore::create(&dir, fixed()).expect("create the store"));
     let (store, ran, _) = adopted(&dir);
     drive(&store, 1);
+    let peer = SqliteStore::open(&dir, fixed()).expect("open a second handle");
+    commit(
+        &peer,
+        Transaction::new().put(Record::Task(task(3)), Expect::Absent),
+    );
+    drop(peer);
     drive(&store, 2);
     let ran = std::mem::take(&mut *ran.lock().expect("the trace's record"));
     let recompiled: Vec<_> = ran.iter().filter(|(_, _, again)| *again != 0).collect();
@@ -220,7 +228,7 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
     let mut runs = BTreeMap::<&str, Vec<i32>>::new();
     let mut others = Vec::new();
     for (sql, run, _) in &ran {
-        if is_data(sql) {
+        if is_data(sql) || COMMIT_READS.contains(&sql.as_str()) {
             runs.entry(sql).or_default().push(*run);
         } else if *run != 1 {
             others.push((sql.as_str(), *run));
@@ -235,6 +243,10 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
         let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
         let expected: Vec<i32> = (1..=uses).collect();
         assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    for sql in COMMIT_READS {
+        let counted = runs.get(sql).map(Vec::as_slice);
+        assert_eq!(counted, Some(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]), "{sql}");
     }
     let first = runs.values().next().map(|counted| counted[0]);
     assert_eq!(first, Some(1), "the trace shows the data statements");
