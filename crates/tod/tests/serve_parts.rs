@@ -3321,7 +3321,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             clause,
             "the staging's error stays held"
         );
+        fs::write(&next, "another\n").expect("a file at the staged name");
         drop(file);
+        let kept = fs::read_to_string(&next).expect("the file at the staged name");
+        assert_eq!(kept, "another\n", "a drop behind a failed staging");
+        fs::remove_file(&next).expect("the file is removed");
         case.finish(&[], &[]);
         let case = Case::new("health-unlinked");
         let (stops, armed) = planting(&case);
@@ -3329,17 +3333,29 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         file.write(Status::Starting).expect("a first write");
         file.stage();
         let next = case.tod().join("health.json.next");
-        fs::remove_file(next).expect("the staged name is removed");
+        let pin = fs::File::open(&next).expect("the staged file");
+        fs::remove_file(&next).expect("the staged name is removed");
         file.write(Status::Healthy)
             .expect("a write behind the removed name");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            holding(&pin),
+            1,
+            "the write behind a removed name closes the staged file"
+        );
+        drop(pin);
         assert_eq!(read(&case)["status"], "healthy");
         assert_eq!(names(&listing(&case.tod())), ["health.json"]);
         *locked(&armed) = true;
         let refused = file.write(unhealthy).expect_err("a later create fails");
         assert_eq!(refused.to_string(), refusal(&case).to_string(), "no clause");
         file.stage();
+        let pin = fs::File::open(&next).expect("the staged file");
         *locked(&armed) = true;
         let refused = file.write(unhealthy).expect_err("the link fails");
+        #[cfg(target_os = "linux")]
+        assert_eq!(holding(&pin), 1, "a refused link closes the staged file");
+        drop(pin);
         let link = fs::hard_link(path(&case), temporary(&case)).expect_err("a refused link");
         assert_eq!(
             (refused.kind(), refused.to_string()),
@@ -3355,7 +3371,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             (planted.as_str(), read(&case)["status"].as_str()),
             ("planted\n", Some("healthy"))
         );
+        fs::write(&next, "another\n").expect("a file at the staged name");
         drop(file);
+        let kept = fs::read_to_string(&next).expect("the file at the staged name");
+        assert_eq!(kept, "another\n", "a drop with nothing staged");
+        fs::remove_file(&next).expect("the file is removed");
         case.finish(&[], &[]);
     }
 
@@ -3450,6 +3470,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         file.write(Status::Starting).expect("a first write");
         file.stage();
         let staged = identity(&case.tod().join("health.json.next"));
+        let made =
+            fs::symlink_metadata(case.tod().join("health.json.next")).expect("a staged file");
+        assert_eq!(
+            (made.mode() & 0o7777, made.len()),
+            (0o600, 0),
+            "the staged file is empty at mode 0600"
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(holders(staged), 1, "the value holds the staged file");
         let next = replace_the_staged_name(&case);
@@ -3476,6 +3503,12 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let held = table.filter_map(|entry| fs::metadata(entry.ok()?.path()).ok());
         held.filter(|found| (found.dev(), found.ino()) == identity)
             .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn holding(file: &fs::File) -> usize {
+        let found = file.metadata().expect("the held file");
+        holders((found.dev(), found.ino()))
     }
 
     #[test]
@@ -3519,6 +3552,12 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             if let Stop::Written(_) = stop
                 && std::mem::take(&mut *locked(&arm))
             {
+                let tod = planted.parent().expect("var/tod");
+                assert_eq!(
+                    names(&listing(tod)),
+                    ["health.json", "health.json.new"],
+                    "the staged name is removed ahead of the write's stop point"
+                );
                 fs::remove_file(&planted).expect("the health file is removed");
                 fs::create_dir(&planted).expect("a directory at the health file's name");
             }
