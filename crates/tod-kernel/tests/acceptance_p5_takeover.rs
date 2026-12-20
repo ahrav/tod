@@ -7148,6 +7148,10 @@ mod acceptance {
             let (task, job, _) = parked_call(&world, "completed", &input, false);
             let finished = world.rig.ports.sandbox().finish(job, &result);
             let event = world.rig.take_in(finished);
+            let store = world.rig.observer();
+            let rows = store.pending_events_by_correlation(job, None, PageLimit::MAX);
+            let keys: Vec<Key> = rows.unwrap().iter().map(|row| row.record().key()).collect();
+            assert_eq!(keys, [Key::Event(event)], "one pending completion");
             let hash = world.rig.event(event).payload_hash;
             let mut walker = world.plain(64);
             let commits = applied(&walker);
@@ -7204,6 +7208,10 @@ mod acceptance {
             let (task, job, _) = parked_call(&world, "due", &input, false);
             let finished = world.rig.ports.sandbox().finish(job, &result);
             let event = world.rig.take_in(finished);
+            let store = world.rig.observer();
+            let rows = store.pending_events_by_correlation(job, None, PageLimit::MAX);
+            let keys: Vec<Key> = rows.unwrap().iter().map(|row| row.record().key()).collect();
+            assert_eq!(keys, [Key::Event(event)], "one pending completion");
             let hash = world.rig.event(event).payload_hash;
             world.at(world.rig.wait(job).deadline.as_millis());
             let mut due = world.plain(64);
