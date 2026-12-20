@@ -20,8 +20,8 @@ under the two general reads of the port and no new trait method, as
 definition of which records an indexed read matches; and the port's suite holds the new entry by its rules for a
 time-ordered entry over every adapter. A method with a default body that walks the claimable index was weighed:
 an adapter that forgets the read would scan in silence, and a status would answer from as many committed states as
-it reads pages. With the alerts read from an index of their own the second read of `tod status` costs no walk, so
-the measured form's hand-over between the status's two reads leaves the form.
+it reads pages. Both reads of `tod status` page the restart-bound index. Neither scans the claimable backlog or
+passes its alerts to the other read.
 
 The price the ruling names: the port's definition of an entry now holds a rule of the kernel, the bound of 8, and
 the SQLite adapter stores that judgement in rows.
@@ -70,9 +70,9 @@ step's text as #364's is to the third's, so `create` runs it over no row and a s
 again. A store of layout 2 runs the third step with its fill and then the fourth with its fill, in one
 transaction; a store of layout 3 runs the fourth alone.
 
-A row whose body does not decode, or is not the row's task, keeps a null cell, as #364's fill leaves such a row.
-The status then does not list it, and a read that pages the claimable index, which a worker's seeking pass
-makes, answers it as damage as at the base. A failed open for such a row was weighed and not taken.
+A row whose body does not decode, or is not the row's task, keeps a null cell. Status omits it. A claimable-index
+read reports a malformed body or a mismatched key as damage. With a valid key and a body at a newer form level,
+the read returns `Refused` and the handle stays usable.
 
 On a store that holds rows the step runs under the write lock. `record` is a `STRICT` table with check
 constraints, and for such a table the engine ends `ALTER TABLE .. ADD COLUMN` with its quick check of the table,
@@ -203,8 +203,9 @@ edge's four frames in each of eight commits, and the smallest is equal across th
 
 ## The rows the builder read
 
-Neither row is a case. Both were read on the builder's aarch64 host, one volume, release builds, alone on the
-host. The tree: the ticket's head with the file `crates/tod/tests/operator_pace.rs` of the branch
+These historical measurements used release builds on one otherwise idle aarch64 host with one volume. They
+predate the merge of the statement cache and do not measure the final PR head. The status fixture was
+`crates/tod/tests/operator_pace.rs` of the branch
 `tod/tod-1/outside/use-operator-walk/bet-18` laid over it in a scratch tree and committed nowhere; the base holds
 #363 and #364, which the ticket's measurement did not. The root was built by the base's binary with
 `TOD_PACE_DEPTHS=155863` and the case `a_root_is_built_to_each_depth_bound_and_kept`, and held 153,381 pending
@@ -218,12 +219,11 @@ with `TOD_FORM` and `TOD_FORM_*` unset:
 | Tree | A status alone, in process | A status through the endpoint beside the working loop | Due reads a status |
 |---|---|---|---|
 | Base `96019fd0` | 427 to 428 ms (2,269 ms at the first) | 4,881 to 8,557 ms | 4,794 pages, 306,722 rows |
-| Head | 50 to 51 ms | 69 to 75 ms | 2 pages, 0 rows |
+| Pre-merge layout-4 build | 50 to 51 ms | 69 to 75 ms | 2 pages, 0 rows |
 
-At the head a status's remaining cost is the three pending summaries, about 50.7 ms together, which this ticket
-does not touch.
+On that build, the three pending summaries took about 50.7 ms together.
 
-The step's time: the first `open` by the head's build of a copy of that store, at 153,381 claimable tasks of which
+The step's time: the first `open` by build `16896ec8` of a copy of that store, at 153,381 claimable tasks of which
 none stood at the bound, took 329 ms and 327 ms with the store's file in the page cache, and 15.8 s and 16.8 s
 with it out of the cache (dropped by `dd iflag=nocache count=0`, read back by `fincore` as 0 bytes resident). The
 step wrote 3 frames. An open of the raised store, with no step pending, took 4 to 6 ms out of the cache. Out of
