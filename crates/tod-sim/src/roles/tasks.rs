@@ -759,9 +759,7 @@ impl Run {
                     // A park is refused once its witness settled: the kernel's second plan finds no open wait.
                     let settled =
                         |view: &Snapshot| then == StepEnd::Park && !open_wait(view, task, waits);
-                    class_of(ctx, &error, |view| {
-                        not_running(task)(view) || settled(view)
-                    })
+                    class_of(ctx, &error, |view| not_running(task)(view) || settled(view))
                 }
                 Some(Ok(())) => Err(Failure {
                     id: FailureId::Clause("bound.step".to_owned()),

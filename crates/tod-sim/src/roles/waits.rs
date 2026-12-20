@@ -344,9 +344,9 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
                 ctx.drop_lease();
                 Ok(None)
             }
-            Some(Err(error)) => class_of(ctx, &error, |view| {
-                not_running(task)(view) || !open(view)
-            }),
+            Some(Err(error)) => {
+                class_of(ctx, &error, |view| not_running(task)(view) || !open(view))
+            }
             None => Ok(None),
         }
     })
