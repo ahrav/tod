@@ -67,8 +67,9 @@ sentence, keeps its text; this entry states the exception.
 | `finish.full` | a finishing commit that applied and put the lease's task in a world with links, whose fences, checks and puts number `TRANSACTION_BOUND` (64) or more |
 | `authority.step_refused` | a port call of a slot inside a `CommitStep` mark that ended refused with a conflict on a scope key |
 
-Together the first two show that the case's finishing commit has no room for every counted row and that the
-kernel read the rows past its room again. The arm of `authority.step_refused` stands ahead of the arm of a
+Together the first two show a finishing commit that checks a link's key and fills `TRANSACTION_BOUND`. The
+kernel's read again of the rows past the commit's room happens inside the call, and a later unit that records a
+call's reads observes it. The arm of `authority.step_refused` stands ahead of the arm of a
 finishing mark in the hook `after`, so a finishing step refused on a scope key is counted there; it counts in
 every world.
 
@@ -76,6 +77,10 @@ every world.
 tasks role, one task that serves a finding, mixed rows and a crash of the task's first holder. The case puts the
 reviewer in as slot 0 and sets `links` to `LINKS_PAST_ROOM` (32), so the store holds 32 owner links and 32
 `Verified` results for the one finding, more counted rows than one commit has room to check.
+
+**Two seed lines.** Issue 425 lists a tried row's first failing seed in the pull request's description. By the
+lead's ruling for this cycle, a tried row that fails in the walk of seeds 0 to 1,023 also takes a seed line at
+its first failing seed, so `sim/seeds.txt` gains the lines of seeds 699 and 89 of the case.
 
 **What the three new items were weighed against.** `ports::Window` against the landed `pm_week::Window`, an enum
 of another meaning (where an action falls against a commitment due at a time); the rig's window names the states

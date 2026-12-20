@@ -1810,9 +1810,9 @@ impl Engine for Run {
                 Verb::CommitStep {
                     then: StepEnd::Finish,
                     ..
-                } => {
+                } if applied => {
                     let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
-                    let done = applied && task.is_some_and(|task| puts.contains(&task));
+                    let done = task.is_some_and(|task| puts.contains(&task));
                     if done && self.world.judged().is_some() {
                         let entries = call.fences.len() + call.checks.len() + puts.len();
                         let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));

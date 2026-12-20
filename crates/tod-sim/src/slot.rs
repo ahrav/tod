@@ -17,7 +17,7 @@ use tod_kernel::{Kernel, KernelError};
 use crate::ports::{Engine, Probe, SlotId, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
-use crate::world::{Filled, World};
+use crate::world::{Filled, JUDGES, World};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -474,7 +474,7 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
     let counts = |link: &Link| {
         link.to == finding
             && link.origin == Origin::Owner
-            && link.kind.as_str() == "judges"
+            && link.kind.as_str() == JUDGES
             && chain
                 .iter()
                 .all(|scope| scope.authority.can_read(link.compartment))
@@ -483,23 +483,29 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
         Record::Link(link) if counts(link) => Some(link),
         _ => None,
     });
+    let mut claims: Option<Vec<(&EvidenceRef, ClaimState)>> = None;
     links.all(|link| {
         let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
         let mut blobs = link.evidence.iter().filter(blob);
         let (Some(copy), None) = (blobs.next(), blobs.next()) else {
             return false;
         };
-        let states: Vec<ClaimState> = rows()
-            .filter_map(|row| match row {
-                Record::Claim(claim)
-                    if claim.subject == finding && claim.evidence.first() == Some(copy) =>
-                {
-                    Some(claim.state)
-                }
-                _ => None,
-            })
-            .collect();
-        states.contains(&ClaimState::Verified) && !states.contains(&ClaimState::Disputed)
+        let claims = claims.get_or_insert_with(|| {
+            rows()
+                .filter_map(|row| match row {
+                    Record::Claim(claim) if claim.subject == finding => {
+                        claim.evidence.first().map(|first| (first, claim.state))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        let (mut verified, mut disputed) = (false, false);
+        for (_, state) in claims.iter().filter(|(first, _)| *first == copy) {
+            verified |= *state == ClaimState::Verified;
+            disputed |= *state == ClaimState::Disputed;
+        }
+        verified && !disputed
     })
 }
 

@@ -21,6 +21,8 @@ use tod_kernel::Kernel;
 
 use crate::ports::{Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, wired};
 
+pub const JUDGES: &str = "judges";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureSource {
     pub source: SourceId,
@@ -196,7 +198,7 @@ impl World {
             Record::Subject(subject)
         }));
         let judged = judges.map(|compartment| {
-            let kind = LinkKind::new("judges").expect("a valid label");
+            let kind = LinkKind::new(JUDGES).expect("a valid label");
             let statement = Statement::new("the verifier ran the copy this result cites");
             let statement = statement.expect("a valid statement");
             let mut last = Vec::new();
@@ -599,6 +601,10 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn rig() -> Rig {
+        rig_with(fixture())
+    }
+
+    pub(crate) fn rig_with(fixture: Fixture) -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
@@ -614,7 +620,7 @@ pub(crate) mod testing {
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&decisions);
         let shared = Shared {
-            world: Arc::new(World::new(5, START, fixture())),
+            world: Arc::new(World::new(5, START, fixture)),
             engine: engine.clone(),
             applied,
             written,
@@ -1013,6 +1019,17 @@ mod tests {
                 "destination length {len}"
             );
         }
+    }
+
+    #[test]
+    fn a_fixture_with_links_and_a_start_past_the_id_range_is_refused() {
+        let mut linked = fixture();
+        linked.links = 1;
+        assert!(World::try_new(5, START, linked.clone()).is_ok());
+        assert!(matches!(
+            World::try_new(5, Timestamp::from_millis(1 << 48), linked),
+            Err(super::CommitError::Invalid)
+        ));
     }
 
     #[test]

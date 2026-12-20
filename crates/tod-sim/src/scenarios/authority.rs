@@ -1,6 +1,8 @@
 //! An operator slot pauses, narrows and restores the fixture's scope rows while the slots of the `tasks`
 //! scenario bind, dispatch and finish.
 
+use tod_core::ports::record_store::TRANSACTION_BOUND;
+
 use crate::engine::run;
 use crate::plan_tasks::{Shape, TaskPlan};
 use crate::report::{Case, Oracle, Report};
@@ -19,6 +21,8 @@ pub const I4_ROOM: &str =
     "sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for";
 
 pub const LINKS_PAST_ROOM: usize = 32;
+
+const _: () = assert!(2 * LINKS_PAST_ROOM + 2 > TRANSACTION_BOUND);
 
 pub const I4_ONE_TASK_SHAPE: Shape = Shape {
     tasks: (1, 1),
