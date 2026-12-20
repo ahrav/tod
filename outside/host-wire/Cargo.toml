@@ -18,9 +18,6 @@ tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
 tod-intake-spool = { path = "../../crates/tod-intake-spool" }
 model-wire = { path = "../model-wire" }
 job-wire = { path = "../job-wire" }
-
-[dev-dependencies]
-# `tests/entry.rs` uses `rcgen` to generate the listener's private key and certificate chain.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [profile.dev]
