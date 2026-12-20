@@ -173,10 +173,15 @@ fn an_ack_whose_level_does_not_read_back_as_full_closes_its_handle() {
         let name = source("producer");
         handle.append(&name, &arrival("a")).expect("append");
         levels.take();
+        let closed = || handle.connection.lock().map(|slot| slot.is_none());
         assert_eq!(
-            (handle.ack(&name, at(through)), handle.is_dead()),
-            (Err(denied), true),
-            "{row}: the answer, and the handle closed"
+            (
+                handle.ack(&name, at(through)),
+                closed().ok(),
+                handle.is_dead()
+            ),
+            (Err(denied), Some(true), true),
+            "{row}: the answer, the connection closed when the call returns, and the handle closed"
         );
         assert_eq!(
             levels.take(),
