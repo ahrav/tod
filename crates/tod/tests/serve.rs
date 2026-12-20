@@ -6369,6 +6369,50 @@ mod sv_27_the_listeners_rows {
         drop(peer);
         case.finish();
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_returns_status_1_with_no_thread_and_stderr_at_the_file_limit() {
+        let case = Case::new("serve-held-file-limit");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let stacks = stack_command(&case, 2, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(1024).unwrap();
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", "ulimit -c 0 && ulimit -f 1 && exec \"$0\" \"$@\""])
+            .arg(stacks.get_program())
+            .args(stacks.get_args())
+            .current_dir(case.root())
+            .envs(
+                stacks
+                    .get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            )
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(file);
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(
+            marks(&String::from_utf8_lossy(&ran.stdout))
+                .first()
+                .map(String::as_str),
+            Some("fit 0"),
+            "{ran:?}"
+        );
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 1024);
+        drop(lock);
+        case.finish();
+    }
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

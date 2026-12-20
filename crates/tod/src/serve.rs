@@ -221,7 +221,9 @@ fn said(line: impl Display) -> u8 {
     } else {
         WRITING.store(false, Ordering::Release);
         #[cfg(target_os = "linux")]
-        if let Some((mut file, line)) = regular {
+        if let Some((mut file, line)) = regular
+            && host::file_limit() == Some(host::UNLIMITED)
+        {
             let _ = file.write_all(line.as_bytes());
         }
     }

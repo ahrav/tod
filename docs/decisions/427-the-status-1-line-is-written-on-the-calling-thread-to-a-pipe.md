@@ -1,11 +1,12 @@
-# The status-1 line is written on the calling thread to a pipe or a socket, and to a regular file where no thread starts
+# The status-1 line uses the calling thread for pipes, sockets and eligible regular-file fallbacks
 Area: Service
 
 The rule. `serve::said` prints the one line of an end of the service at status 1, `tod serve: <text>` and a line
 end, whose texts `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md` gives. On Linux, where
 standard error is a pipe that the process opens again or a socket, the calling thread writes the line, so the
 line takes no thread. On Linux a regular file takes the one writer thread and its slot, as at the base, and where
-the spawn of the writer fails, the calling thread writes the line once through the duplicate. A terminal, any
+the spawn of the writer fails, the calling thread writes the line through the duplicate if the process's soft
+file-size limit reads `unlimited`. A terminal, any
 other kind of standard error, a pipe whose empty write or second open fails, a duplicate whose metadata does not
 read, a missing duplicate, and every kind on a target other than Linux take the one writer thread and its slot,
 and where its spawn fails the line is lost. On the roads of a pipe, of a socket and of the writer thread one
@@ -38,11 +39,14 @@ metadata, and takes one of four roads.
    at most 10 ms a turn, until the bound, and every other error ends the try.
 3. A regular file takes the writer thread's road, with its slot and its bound, as at the base: the writer writes
    the line whole through the duplicate with `write_all`. Ahead of the slot `said` keeps a clone of the
-   duplicate's handle and a copy of the line. Where the spawn of the writer fails, the calling thread writes that
-   copy once with `write_all` through the kept clone, behind the release of the slot, and an error, such as a
+   duplicate's handle and a copy of the line. If the spawn fails, the caller releases the slot and checks
+   `/proc/self/limits`. It skips the write if the soft file-size limit is finite or cannot be read. Linux can
+   terminate the process with `SIGXFSZ` on a write at the limit, before `write_all` returns an error. Checking
+   the current file length alone would not account for another writer sharing the offset or appending to the file.
+   With an unlimited soft limit the caller writes the copy once with `write_all` through the kept clone. An error, such as a
    full disk or a quota, ends the try. That write holds no bound: no thread can start, so nothing can wait in its
    place. It goes through the open file description whose kind `said` read, at its shared offset, takes no lock
-   of the standard library's handle of standard error and needs no further descriptor. Descriptor 2 itself,
+   of the standard library's handle of standard error and needs no second copy of descriptor 2. Descriptor 2 itself,
    through `std::io::stderr()`, holds neither property: a thread other than the caller can hold that handle's
    lock with no bound, and descriptor 2 named again by number can stand for another file than the one whose kind
    `said` read.
@@ -54,7 +58,8 @@ metadata, and takes one of four roads.
 The roads of a pipe and of a socket start no thread and take no slot. Their bytes go through the duplicate, or
 the pipe's second handle, and so do the bytes of the one write of a regular file where the spawn fails, so they
 take no lock of the standard library's handle of standard error, and no descriptor of standard error's object
-stays open behind the call. The health file and status 1 stand on every road.
+stays open behind the call. The writer thread retains its existing behavior, including the process's signal
+disposition on a file-size-limit violation; the limit check applies only to the failed-spawn fallback.
 
 Why. Under a service unit standard error is the journal's stream socket. A refused start that names threads
 which did not start, and a host at its limit of threads or of memory, leave no thread for the writer, so the
@@ -92,7 +97,7 @@ under its own `#[allow(unsafe_code)]`, and holds one unsafe block, the call of `
 comment. The source of the crate `tod` holds no unsafe code. The crate's manifest `description` names the send
 beside the clock, the entropy and the lease calls.
 
-The cases. Six cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
+The cases. Seven cases of `sv_27_the_listeners_rows` in `crates/tod/tests/serve.rs` stand beside the two landed
 cases of the pipe's road, under their `cfg` (Linux, 64-bit), and run the role `stacks` through `stack_command`
 with the child's standard output a pipe.
 
@@ -120,6 +125,9 @@ with the child's standard output a pipe.
   behind the earlier line reads `""` on the left of the second. The case's clone of the child's handle stands at
   the end of both, so the line went through the shared offset. A write on the calling thread ahead of the spawn
   shows in each as a second line.
+- `a_held_root_returns_status_1_with_no_thread_and_stderr_at_the_file_limit` sets a finite file-size limit
+  and points stderr at a regular file opened for append at that limit or above it. The child reports `fit 0`,
+  exits with status 1, and leaves the file length unchanged.
 - `a_failed_listener_spawn_returns_with_a_full_stderr_socket` gives the child, at a limit of 10 stacks where the
   listener's eight workers start and the thread of the start line does not, one end of a stream socket pair that
   the case filled until a write would block, with the end set nonblocking and then set back, and holds the other
@@ -134,22 +142,21 @@ with the child's standard output a pipe.
 
 The adapter's case. `nowait::tests::a_send_answers_its_count_and_would_block_on_a_full_socket` in
 `crates/tod-host-os/src/nowait.rs`, on Linux: `send` answers 5 for the 5 bytes of `line\n` on an empty stream
-socket pair, whose peer reads the same bytes; then, on the end filled until a nonblocking write of 4096 bytes
+socket pair, whose peer must read the same bytes without blocking; then, on the end filled until a nonblocking write of 4096 bytes
 would block and set back to blocking, with the peer open and unread, `send` of 4096 bytes answers an error of the
-kind `WouldBlock`. That send runs on a scoped thread and replies on a channel; the case waits up to 10 s for the
-reply and then closes the peer. A send whose flag is 0 blocks there, returns an error once the peer closes, and
-fails the equality: the probe step's run of that build read `Err(ConnectionReset)` on the left after 10 s. A
-send that returns at once is read with no wait. The case
+kind `WouldBlock`. The scoped thread owns the channel's only sender, so a panic disconnects the receiver. The
+case waits up to 10 s for the reply. If the worker has not replied, the case closes the peer. A send whose
+flag is 0 blocks until the close; the resulting socket error fails the equality with `WouldBlock`. The case
 observes the adapter's function alone; a socket written by a plain `write_all` in `said` is the full socket's
 case's to catch.
 
-The seed. With the head's test file laid over the base at `6b60672a` in a scratch copy that changed no other
+The seed. With the probe's test file laid over the base at `6b60672a` in a scratch copy that changed no other
 file, each run a process of its own under nextest, `a_held_root_is_reported_on_a_socket_without_a_spare_thread` and
 `a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` each failed in 20 of 20 runs at the line's
 equality with `""` on the left; the status and the mark held, and in the file's case the equality of the earlier
 line held. There the other four cases passed in 20 of 20 runs each, since on the base the writer thread writes
 the line of a socket and of a regular file once where it starts, and the base loses the line of a full socket
-and of a socket whose peer closed with no wait. At the head the six cases passed in 20 of 20 runs each. In a
+and of a socket whose peer closed with no wait. At the probe's head the six cases passed in 20 of 20 runs each. In a
 scratch copy of
 the implement step's tree whose send's flag was 0, the full socket's case of that tree failed at the guard's
 deadline of 60 s: `the child of the role stacks ran past its deadline`.
@@ -183,15 +190,16 @@ The places of landed entries that this entry amends, each quoted as the base hol
    duplicate whose metadata does not read and a missing duplicate share one fallback writer slot per process,
    and on every other target every destination does; on Linux a socket takes the line by sends with
    `MSG_DONTWAIT` on the calling thread inside the same bound, and for a regular file whose duplicate's metadata
-   reads, where the spawn of the writer fails, the calling thread tries one `write_all` through the duplicate with
+   reads, where the spawn of the writer fails and the soft file-size limit reads `unlimited`, the calling thread tries one `write_all` through the duplicate with
    no bound." "If the slot, the writer thread, or the
    output is unavailable, delivery is not guaranteed." now reads: "On Linux for a terminal, any other kind of
    standard error, a pipe whose empty write or second open fails, a duplicate whose metadata does not read and a
    missing duplicate, and on every other target for every destination, a pipe, a socket and a regular file among
    them, if the slot, the writer thread, or the output is unavailable, delivery is not guaranteed; on Linux
    a socket that stays full to the bound and a send that fails lose the line as well, and a regular file whose
-   duplicate's metadata reads loses it where the slot stays held to the bound, where the writer's write has not
-   ended at the bound, or where the write fails."
+   duplicate's metadata reads can lose it when the slot stays held to the deadline, the failed-spawn fallback
+   skips the write, or the write fails. If the writer starts, the deadline ends only the caller's wait. The
+   writer can still deliver the line after the caller returns."
 2. `216-the-host-s-clock-and-entropy-stand-in-one-adapter-crate.md`, the clause "with `tod-core` as its one
    dependency and `#![forbid(unsafe_code)]`" (lines 4 to 5), which #386 replaced with "`tod-host-os` has
    `tod-core` and `libc` as its dependencies, and holds `#![deny(unsafe_code)]` with the one module that allows
@@ -213,7 +221,8 @@ The places of landed entries that this entry amends, each quoted as the base hol
    stood among the lock file's packages through `tod-runner-child`, so no crate from outside the workspace
    entered."
 4. `83-the-child-process-runner-reads-a-child-s-state-by-one-waitid.md`, the count of library files that hold
-   `unsafe` (lines 156 to 163), which #386 narrowed to two with `crates/tod-host-os/src/cache.rs`:
+   `unsafe` (lines 156 to 163). The effective count in `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`
+   reads: "`crates/tod-host-os/src/cache.rs` holds `unsafe` too, the second library file of the workspace that does."
    `crates/tod-host-os/src/nowait.rs` holds `unsafe` too, one block, the third library file of the workspace that
    does.
 5. `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, lines 100 to 101: "the module `cache`

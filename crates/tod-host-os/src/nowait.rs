@@ -43,7 +43,8 @@ mod tests {
         let (mut end, mut peer) = UnixStream::pair().unwrap();
         assert_eq!(super::send(end.as_fd(), b"line\n").unwrap(), 5);
         let mut read = [0; 5];
-        peer.read_exact(&mut read).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        peer.read_exact(&mut read).expect("receive the sent line");
         assert_eq!(&read, b"line\n");
         end.set_nonblocking(true).unwrap();
         let full = loop {
@@ -55,7 +56,7 @@ mod tests {
         end.set_nonblocking(false).unwrap();
         let (reply, replied) = std::sync::mpsc::channel();
         let sent = std::thread::scope(|scope| {
-            scope.spawn(|| reply.send(super::send(end.as_fd(), &[0; 4096])));
+            scope.spawn(move || reply.send(super::send(end.as_fd(), &[0; 4096])));
             let sent = replied.recv_timeout(Duration::from_secs(10));
             sent.or_else(|_| {
                 drop(peer);
