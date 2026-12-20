@@ -953,6 +953,25 @@ fn a_lost_registration_reply_still_counts_the_durable_wait() {
         "of the two registrations that count the premise, each commit applies and loses its reply"
     );
     assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
+
+    let run = |oracle| crate::scenarios::tasks::run_shape(&I3_SHAPE, I3, 1527, oracle);
+    let (on, off) = (run(Oracle::On), run(Oracle::Off));
+    passed(&on);
+    passed(&off);
+    assert_eq!(premises(&on, "registration"), 2);
+    assert_eq!(count(&on, ROW_5_REGISTER), 2);
+    let (watched, grants) = registration_grants(1527);
+    assert_eq!(
+        (watched.digest(), &watched.witnesses),
+        (on.digest(), &on.witnesses),
+        "the watched run is the run of seed 1527"
+    );
+    assert_eq!(
+        grants,
+        [Grant::Proceed, Grant::ApplyAndFail],
+        "of the two registrations that count the premise, the second's commit applies and loses its reply"
+    );
+    assert_eq!((on.digest(), on.witnesses), (off.digest(), off.witnesses));
 }
 
 /// The hooks identify a registration whose creating commit lost its reply while the flight's
