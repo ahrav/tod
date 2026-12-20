@@ -6223,6 +6223,87 @@ mod sv_27_the_listeners_rows {
         drop(reader);
         case.finish();
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_without_a_spare_thread() {
+        let case = Case::new("serve-held-socket");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let mut child = support::Child::start(command, "stacks");
+        child.attach(support::ERR, peer, support::CAPTURE);
+        let ran = child.ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        assert_eq!(stderr(&ran), "tod serve: another process holds the root\n");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_without_a_spare_thread() {
+        let case = Case::new("serve-held-file");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let file = std::fs::File::create_new(&path).unwrap();
+        command.stderr(file).stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "tod serve: another process holds the root\n"
+        );
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_failed_listener_spawn_returns_with_a_full_stderr_socket() {
+        use std::io::Write;
+        let case = Case::new("serve-full-socket");
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut child = stack_command(&case, 10, &stand_in, &support::references());
+        let (mut end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        end.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        let full = loop {
+            match end.write(&[b'\n'; 4096]) {
+                Ok(count) => filled += count,
+                Err(error) => break error.kind(),
+            }
+        };
+        assert_eq!(full, std::io::ErrorKind::WouldBlock, "{filled} bytes");
+        end.set_nonblocking(false).unwrap();
+        child
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(child, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("listener")
+        );
+        drop(peer);
+        case.finish();
+    }
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;

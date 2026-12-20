@@ -149,22 +149,38 @@ fn said(line: impl Display) -> u8 {
             fd::AsRawFd,
             unix::fs::{FileTypeExt, OpenOptionsExt},
         };
-        const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
-            [b'm', b'i', b'p', b's', ..] => 0x0080,
-            b"sparc" | b"sparc64" => 0x4000,
-            _ => 0o4000,
-        };
-        if let Ok(mut file) = descriptor.as_ref()
-            && file.metadata().is_ok_and(|meta| meta.file_type().is_fifo())
+        let file = descriptor.as_ref().ok();
+        let kind = file
+            .and_then(|file| file.metadata().ok())
+            .map(|meta| meta.file_type());
+        if let Some(mut file) = file
+            && kind.is_some_and(|kind| kind.is_file())
+        {
+            let _ = file.write_all(line.as_bytes());
+            return 1;
+        }
+        let mut pipe = None;
+        if let Some(mut file) = file
+            && kind.is_some_and(|kind| kind.is_fifo())
+            && let Some(flag) = tod_host_os::nowait::open_flag()
             && file.write(&[]).is_ok()
-            && let Ok(mut pipe) = std::fs::OpenOptions::new()
+        {
+            pipe = std::fs::OpenOptions::new()
                 .write(true)
-                .custom_flags(NONBLOCK)
+                .custom_flags(flag)
                 .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                .ok();
+        }
+        if let Some(file) = file
+            && (pipe.is_some() || kind.is_some_and(|kind| kind.is_socket()))
         {
             let mut bytes = line.as_bytes();
             while !bytes.is_empty() {
-                match pipe.write(bytes) {
+                let put = match pipe.as_mut() {
+                    Some(pipe) => pipe.write(bytes),
+                    None => tod_host_os::nowait::send(file.as_fd(), bytes),
+                };
+                match put {
                     Ok(0) => break,
                     Ok(n) => bytes = &bytes[n..],
                     Err(e)
