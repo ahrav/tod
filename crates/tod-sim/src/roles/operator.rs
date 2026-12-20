@@ -6,7 +6,7 @@ use tod_core::ports::record_store::{Expect, Record, Transaction, Versioned};
 use tod_core::predicates::Snapshot;
 use tod_core::records::{
     Authority, CompartmentId, DestinationId, Event, EventStatus, Key, Operation, OperationState,
-    Scope, ScopeId, Timestamp,
+    Scope, ScopeId, TaskState, Timestamp,
 };
 
 use crate::report::Failure;
@@ -29,6 +29,9 @@ pub mod witness {
     pub const PAUSED: &str = "authority.paused";
     pub const NARROWED: &str = "authority.narrowed";
     pub const RESTORED: &str = "authority.restored";
+    pub const HUNG: [&str; 2] = ["ladder.hung_source", "ladder.hung_rung"];
+    pub const UNHUNG: &str = "ladder.unhung";
+    pub const SPANNED: &str = "ladder.spanned";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +40,13 @@ enum Form {
     /// The ordinal indexes the fixture's destinations.
     Narrow(usize),
     Restore,
+    Hang(ScopeId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moves {
+    Grants,
+    Ladders,
 }
 
 /// In the fault phase the operator moves a row only while a bind or a send is open and every scope row holds
@@ -44,11 +54,34 @@ enum Form {
 /// run ends on the fixture's grant.
 pub struct Operator {
     left: u32,
+    late: u32,
+    /// Each span consumes one unit of the `spans` budget.
+    spans: u32,
+    moves: Moves,
 }
 
 impl Default for Operator {
     fn default() -> Self {
-        Self { left: MOVES }
+        Self {
+            left: MOVES,
+            late: 0,
+            spans: 0,
+            moves: Moves::Grants,
+        }
+    }
+}
+
+impl Operator {
+    /// In `Phase::Fault`, `left` limits hangs to `2 * MOVES` when `early` is true, `late` limits them to
+    /// `MOVES` when `early` is false and a task runs, and `spans` limits spans to `MOVES`.
+    #[must_use]
+    pub const fn on_span() -> Self {
+        Self {
+            left: 2 * MOVES,
+            late: MOVES,
+            spans: MOVES,
+            moves: Moves::Ladders,
+        }
     }
 }
 
@@ -93,8 +126,34 @@ fn changed(
                 scope.authority = publish.fold(scope.authority, Authority::with_publish);
             }
         }
+        Form::Hang(parent) => scope.parent = Some(parent),
     }
     Some(scope)
+}
+
+fn hangers(ctx: &SlotContext, snapshot: &Snapshot) -> Option<(ScopeId, Vec<ScopeId>)> {
+    let first = ctx.world().fixture().sources.first()?;
+    let cursor = snapshot
+        .records()
+        .get(&Key::SourceCursor(first.source.clone()));
+    let first = match cursor?.record() {
+        Record::SourceCursor(cursor) => cursor.scope,
+        _ => return None,
+    };
+    let ladders = ctx.world().ladders();
+    let ends = ladders.iter().take(ladders.len().saturating_sub(1));
+    let ends: Vec<ScopeId> = ends
+        .map(|rungs| rungs.last().copied())
+        .collect::<Option<_>>()?;
+    let mut scopes = snapshot
+        .records()
+        .values()
+        .filter_map(|held| match held.record() {
+            Record::Scope(scope) => Some(scope),
+            _ => None,
+        });
+    let root = scopes.find(|scope| scope.parent.is_none() && scope.id != ScopeId::STORE)?;
+    Some((root.id, [first].into_iter().chain(ends).collect()))
 }
 
 pub(super) fn open_work(snapshot: &Snapshot) -> bool {
@@ -158,8 +217,75 @@ impl Operator {
     }
 }
 
+impl Operator {
+    fn climb(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        let snapshot = ctx.world().snapshot();
+        let Some((root, rows)) = hangers(ctx, &snapshot) else {
+            return Ok(Did::Idle);
+        };
+        let tops = ctx.world().ladders().iter();
+        let tops: Vec<Option<ScopeId>> = tops.map(|rungs| rungs.first().copied()).collect();
+        let parent = |id: &ScopeId| scope_row(&snapshot, *id).and_then(|scope| scope.parent);
+        let hung = rows.iter().position(|id| parent(id) != Some(root));
+        let running = snapshot
+            .tasks()
+            .any(|task| task.state == TaskState::Running);
+        let early = open_work(&snapshot);
+        let budget = if early { self.left } else { self.late };
+        let mut candidates = Vec::new();
+        if let Some(row) = hung {
+            candidates.push((2 * row + 1, (row, root, false)));
+            let far = (rows.get(1), tops.get(1).copied().flatten());
+            if let (0, Phase::Fault, (Some(end), Some(top))) = (row, ctx.phase(), far)
+                && self.spans > 0
+                && parent(end) == Some(root)
+            {
+                candidates.push((2 * rows.len(), (1, top, true)));
+            }
+        } else if ctx.phase() == Phase::Fault && budget > 0 && (early || running) {
+            for (row, top) in tops.iter().enumerate().take(rows.len()) {
+                if let Some(top) = top {
+                    candidates.push((2 * row, (row, *top, true)));
+                }
+            }
+        }
+        candidates.retain(|(at, _)| !ctx.tried(Attempt("climb", *at, 0)));
+        let Some((row, to, hangs)) = ctx.pick(KIND_OPERATE, candidates) else {
+            return Ok(Did::Idle);
+        };
+        let spans = hangs && hung.is_some();
+        let ordinal = if spans {
+            2 * rows.len()
+        } else {
+            2 * row + usize::from(!hangs)
+        };
+        attempt(ctx, Attempt("climb", ordinal, 0), |ctx| {
+            if Self::put(ctx, rows[row], Form::Hang(to), &[]) {
+                if spans {
+                    ctx.count(witness::SPANNED);
+                    self.spans = self.spans.saturating_sub(1);
+                } else if hangs {
+                    ctx.count(witness::HUNG[row.min(1)]);
+                    let budget = if early {
+                        &mut self.left
+                    } else {
+                        &mut self.late
+                    };
+                    *budget = budget.saturating_sub(1);
+                } else {
+                    ctx.count(witness::UNHUNG);
+                }
+            }
+            Ok(None)
+        })
+    }
+}
+
 impl Role for Operator {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
+        if self.moves == Moves::Ladders {
+            return self.climb(ctx);
+        }
         let snapshot = ctx.world().snapshot();
         let destinations = ctx.world().fixture().destinations.clone();
         let targets = targets(&snapshot, ctx.world().fixture());
@@ -173,7 +299,7 @@ impl Role for Operator {
             let form = match form {
                 Form::Pause => 0,
                 Form::Narrow(to) => 1 + to,
-                Form::Restore => forms - 1,
+                Form::Restore | Form::Hang(_) => forms - 1,
             };
             target * forms + form
         };
@@ -201,7 +327,7 @@ impl Role for Operator {
                 let counter = match form {
                     Form::Pause => witness::PAUSED,
                     Form::Narrow(_) => witness::NARROWED,
-                    Form::Restore => witness::RESTORED,
+                    Form::Restore | Form::Hang(_) => witness::RESTORED,
                 };
                 ctx.count(counter);
                 if form != Form::Restore {
@@ -227,9 +353,11 @@ mod tests {
     use crate::ports::{Grant, Method, Verb};
     use crate::roles::fixture::{before_calls, methods_since, planned, step_to};
     use crate::roles::{Did, Role, claim};
+    use crate::scenarios::authority::LADDERS;
     use crate::slot::{Phase, SlotContext};
-    use crate::world::World;
-    use crate::world::testing::{A, START, arrival, fixture, rig, source, to};
+    use crate::world::testing::{A, START, arrival, fixture, rig, rig_with, source, to};
+    use crate::world::{Fixture, World};
+    use tod_kernel::KernelError;
 
     fn scopes(world: &World) -> Vec<Scope> {
         let snapshot = world.snapshot();
@@ -593,6 +721,156 @@ mod tests {
                 assert_eq!(restored, Some(held.clone()));
             }
         }
+        rig.engine.release();
+    }
+
+    fn laddered(ladders: &[usize]) -> Fixture {
+        Fixture {
+            ladders: ladders.to_vec(),
+            ..fixture()
+        }
+    }
+
+    fn own_scope(world: &World) -> ScopeId {
+        match world.read(&Key::SourceCursor(source(0))) {
+            Some(Record::SourceCursor(cursor)) => cursor.scope,
+            _ => panic!("the first source's cursor"),
+        }
+    }
+
+    fn depth(world: &World) -> usize {
+        let (mut next, mut count) = (Some(own_scope(world)), 0);
+        while let Some(id) = next {
+            let Some(Record::Scope(held)) = world.read(&Key::Scope(id)) else {
+                panic!("a stored scope");
+            };
+            next = held.parent;
+            count += 1;
+        }
+        count
+    }
+
+    fn root_of(world: &World) -> ScopeId {
+        let root = granted(world)
+            .into_iter()
+            .find(|scope| scope.parent.is_none());
+        root.expect("the root").id
+    }
+
+    #[test]
+    fn a_ladder_operator_hangs_one_row_and_takes_it_back_at_its_next_step() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        operator.spans = 0;
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "no open work");
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        let ladders = world.ladders().to_vec();
+        let rows = [own_scope(&world), *ladders[0].last().expect("a rung")];
+        let mut hangs = [0_u64; 2];
+        for n in 0..2 * MOVES {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "hang {n}");
+            let now = granted(&world);
+            let differ = now.iter().zip(&before).filter(|(now, was)| now != was);
+            let differ: Vec<&Scope> = differ.map(|(now, _)| now).collect();
+            assert_eq!(differ.len(), 1, "hang {n}: one row hangs");
+            let row = rows.iter().position(|id| *id == differ[0].id);
+            let row = row.expect("a row of the ladder operator");
+            assert_eq!(differ[0].parent, Some(ladders[row][0]), "hang {n}");
+            hangs[row] += 1;
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
+            assert_eq!(granted(&world), before, "restore {n}");
+        }
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
+        assert!(
+            hangs.iter().all(|count| *count > 0),
+            "both rows hang: {hangs:?}"
+        );
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        assert_eq!([count(witness::HUNG[0]), count(witness::HUNG[1])], hangs);
+        assert_eq!(count(witness::UNHUNG), u64::from(2 * MOVES));
+        assert_eq!(count(witness::SPANNED), 0);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn in_the_liveness_phase_a_ladder_operator_takes_the_hung_row_back_and_hangs_none() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_ne!(granted(&world), before, "a row hangs");
+        slot.set_phase(Phase::Liveness);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(granted(&world), before);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        assert_eq!(granted(&world), before);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn the_case_s_ladders_fit_a_bind_under_one_hung_row_and_not_under_two() {
+        let rig = rig_with(laddered(&LADDERS));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let event = open_bind(&world, &mut slot);
+        let bind = |slot: &mut SlotContext| {
+            slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event))
+        };
+        let ladders = world.ladders().to_vec();
+        let end = *ladders[0].last().expect("a rung");
+        let own = own_scope(&world);
+        assert!(Operator::put(
+            &mut slot,
+            own,
+            Form::Hang(ladders[0][0]),
+            &[]
+        ));
+        assert_eq!(depth(&world), 58);
+        assert!(Operator::put(
+            &mut slot,
+            end,
+            Form::Hang(ladders[1][0]),
+            &[]
+        ));
+        assert_eq!(depth(&world), 64);
+        assert_eq!(bind(&mut slot), Err(KernelError::TooLarge));
+        let root = root_of(&world);
+        assert!(Operator::put(&mut slot, end, Form::Hang(root), &[]));
+        assert_eq!(depth(&world), 58);
+        assert!(matches!(bind(&mut slot), Ok(Some(_))));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_span_operator_reaches_a_chain_of_both_ladders_and_takes_each_row_back() {
+        let rig = rig_with(laddered(&[3, 2]));
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::on_span();
+        open_bind(&world, &mut slot);
+        let before = granted(&world);
+        let (mut deepest, mut steps) = (0, 0);
+        while operator.step(&mut slot) == Ok(Did::Acted) {
+            deepest = deepest.max(depth(&world));
+            steps += 1;
+            assert!(steps <= 8 * MOVES, "the operator keeps moving");
+        }
+        assert_eq!(deepest, 3 + 2 + 2);
+        assert_eq!(granted(&world), before);
+        let counts = slot.counters();
+        let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+        let spans = count(witness::SPANNED);
+        assert!(spans > 0 && spans <= u64::from(MOVES), "{spans} spans");
+        let hangs = count(witness::HUNG[0]) + count(witness::HUNG[1]);
+        assert_eq!(hangs, u64::from(2 * MOVES));
+        assert_eq!(hangs + spans, count(witness::UNHUNG));
         rig.engine.release();
     }
 }

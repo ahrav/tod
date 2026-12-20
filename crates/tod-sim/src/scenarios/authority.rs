@@ -17,6 +17,11 @@ pub const I4_SHAPE: Shape = Shape {
     ..I2_SHAPE
 };
 
+/// `LADDERS` counts the rungs of two ladders. With the source scope under the first ladder, the chain from
+/// the source scope to `root` contains 58 scopes; extending that chain through all 6 rungs of the second
+/// ladder brings the count to 64.
+pub const LADDERS: [usize; 2] = [56, 6];
+
 pub const I4_ROOM: &str =
     "sim::i4::a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for";
 
