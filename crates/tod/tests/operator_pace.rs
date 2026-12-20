@@ -5062,3 +5062,110 @@ fn a_peer_that_takes_its_time_bounds_each_take_in_ahead_of_a_claim_and_every_del
     assert!(rows.whole(keys.len()), "the root's rows: {}", rows.line());
     scratch.finish();
 }
+
+fn calls_between(
+    before: &[(u64, u64, u64); 10],
+    after: &[(u64, u64, u64); 10],
+) -> [(u64, u64); 10] {
+    std::array::from_fn(|nth| (after[nth].0 - before[nth].0, after[nth].2 - before[nth].2))
+}
+
+fn calls_told(calls: &[(u64, u64); 10]) -> String {
+    let named = counted::CALLS.iter().zip(calls);
+    let made = named.filter(|(_, (calls, _))| *calls > 0);
+    let parts: Vec<String> = made
+        .map(|(name, (calls, rows))| format!("{name}: calls={calls} rows={rows}"))
+        .collect();
+    parts.join("; ")
+}
+
+#[test]
+fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page() {
+    let depths = std::env::var("TOD_PASS_DEPTHS").unwrap_or_else(|_| "0,64,400".to_owned());
+    let depths = depths
+        .split(',')
+        .filter_map(|depth| depth.parse::<u64>().ok());
+    let seeks = knob("TOD_PASS_SEEKS", 8) as usize;
+    for depth in depths {
+        let label = format!("seeking pass at {depth} bound pending events");
+        let scratch = Case::new("pass-root");
+        let (kept, _) = kept_roots(&[0], scratch.root()).remove(0);
+        let spool = data(&kept).join(tod::serve::layout::SPOOL);
+        let producer = tod_intake_spool::IntakeSpool::open(&spool).expect("a producer's handle");
+        for nth in 0..depth {
+            let arrival = support::arrival(&format!("pass-{nth}"));
+            let appended = producer.append(&support::source(), &arrival);
+            appended.expect("the append returns");
+        }
+        drop(producer);
+        let wanted = i64::try_from(depth).expect("a depth");
+        for _ in 0..64 {
+            if bound_of(&kept) == (wanted, wanted) {
+                break;
+            }
+            bind_whole(&kept, &label);
+        }
+        assert_eq!(
+            bound_of(&kept),
+            (wanted, wanted),
+            "{label}: the pending rows"
+        );
+        let opened = tod::load::set_up(&kept, &tod::load::host_clock());
+        let opened = opened.unwrap_or_else(|word| panic!("{label}: the stores open: {word:?}"));
+        let fixed = wire::Fixed::default();
+        let entropy = OsEntropy::system().expect("the random device opens");
+        let clock = Arc::new(OsClock::system());
+        let mut ports = wire::service_ports(&opened, &fixed, clock, Arc::new(entropy));
+        let tally = Arc::new(counted::Tally::default());
+        ports.record_store = Arc::new(counted::Counting {
+            inner: ports.record_store.clone(),
+            tally: Arc::clone(&tally),
+        });
+        let mut stepper = Stepper::new(ports, fixed.runner.clone()).expect("a worker");
+        let page = usize::try_from(depth.min(64)).expect("a page");
+        let (mut seen, mut passes, mut others) = (0_usize, 0_usize, [(0_u64, 0_u64); 10]);
+        while seen < seeks && passes < 8 * seeks {
+            let before = tally.read();
+            let kind = kind_of(&stepper.step());
+            let made = calls_between(&before, &tally.read());
+            passes += 1;
+            if kind > 1 {
+                for (sum, (calls, rows)) in others.iter_mut().zip(made) {
+                    *sum = (sum.0 + calls, sum.1 + rows);
+                }
+                continue;
+            }
+            seen += 1;
+            println!(
+                "{label}: seeking pass {seen} ({}): {}",
+                if kind == 1 { "claimed" } else { "idle" },
+                calls_told(&made)
+            );
+            let (gets, listed) = (made[1].0, made[7].1);
+            if seen == 1 {
+                let listed = usize::try_from(listed).expect("a count of rows");
+                assert!(
+                    listed >= page,
+                    "{label}: the first pass lists its page: {listed}"
+                );
+                let read = usize::try_from(gets).expect("a count of reads");
+                assert!(
+                    read >= 2 * page,
+                    "{label}: two reads for each bound event: {read}"
+                );
+            }
+            if depth == 0 {
+                assert_eq!(listed, 0, "{label}: an empty page lists no row");
+                assert!(gets <= 4, "{label}: an empty page reads no event: {gets}");
+            }
+        }
+        println!(
+            "{label}: the passes between the seeking passes, summed over {} passes: {}",
+            passes - seen,
+            calls_told(&others)
+        );
+        drop(stepper);
+        drop(opened);
+        scratch.finish();
+    }
+}
