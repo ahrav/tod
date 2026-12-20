@@ -17,7 +17,7 @@ pub struct Out {
     pub record: Vec<Entry>,
     pub tags: BTreeSet<Tag>,
     pub under_earlier: bool,
-    pub fired: [u64; 6],
+    pub fired: [u64; 7],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

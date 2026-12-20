@@ -36,6 +36,7 @@ pub enum Why {
     Unoffered,
     Revision,
     Clock,
+    Twice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

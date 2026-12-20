@@ -16,7 +16,7 @@ const FILES: [(&str, &str); 7] = [
 /// In `both` rows, `EARLIER` names the functions counted only toward the forms with Reads two at a time and one Read at a time.
 const EARLIER: [&str; 4] = ["attempt", "call", "settled", "lost"];
 
-const RULES: [(&str, &str, &[&str], &str); 30] = [
+const RULES: [(&str, &str, &[&str], &str); 31] = [
     (
         "Bind",
         "the consumer supplies the workspace, the principal, the sources, the operations, a session and its version, and takes a binding, a refusal or no reply",
@@ -189,6 +189,12 @@ const RULES: [(&str, &str, &[&str], &str); 30] = [
         "the companion",
         "changed takes one refresh that expects the revision the answer names, and a refresh that answers changed again is stale",
         &["read_key", "refresh"],
+        "companion",
+    ),
+    (
+        "the companion",
+        "a Find reply that holds one hit twice, the same source and key, is dropped whole",
+        &["repeats"],
         "companion",
     ),
     (

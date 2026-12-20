@@ -76,7 +76,7 @@ struct Tally {
     made_earlier: u64,
     differ_earlier: u64,
     unlike: u64,
-    fired: [u64; 6],
+    fired: [u64; 7],
     wrong_refreshed: u64,
     unlike_form: [u64; 2],
     traces: Vec<String>,

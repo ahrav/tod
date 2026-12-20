@@ -466,3 +466,17 @@ fn where_a_call_ends_at_the_first_frame_one_stale_binding_costs_that_step_and_ea
     }
     assert!(link.inner.finds.is_empty());
 }
+
+#[test]
+fn a_find_reply_that_holds_one_hit_twice_is_dropped_whole_and_no_read_is_sent() {
+    let mut link = Scripted::new(&[(MAIL, "a"), (NOTES, "n"), (MAIL, "a")]);
+    let outs = steps(&mut link, 1);
+    assert!(outs[0].0.is_empty());
+    let rejected = [
+        Entry::Rejected(Why::Twice),
+        gap(MAIL, Lacking::Rejected),
+        gap(NOTES, Lacking::Rejected),
+    ];
+    assert_eq!(outs[0].1, rejected);
+    assert!(link.reads.is_empty());
+}
