@@ -9574,7 +9574,11 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
     let sources = [
         ("behind one arrival", &copy, &in_copy),
         ("behind the feed", &busy, &in_busy),
-        ("behind a start that took the last arrivals", &late, &in_late),
+        (
+            "behind a start that took the last arrivals",
+            &late,
+            &in_late,
+        ),
     ];
     let variants = [
         "whole",
@@ -9917,7 +9921,12 @@ fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_e
     );
     drop(opened);
     if let Some(keep) = keep {
-        let text = format!("{}\n{}\n{}\n", root.display(), held.root().display(), ids.len());
+        let text = format!(
+            "{}\n{}\n{}\n",
+            root.display(),
+            held.root().display(),
+            ids.len()
+        );
         fs::write(keep, text).expect("the kept root is named");
         return;
     }
