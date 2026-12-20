@@ -2,11 +2,12 @@
 //! `schema_rows` reads the SQL text SQLite retains for schema objects in `main.sqlite_schema`, and the
 //! schema check compares those rows with a scratch build of the steps the store has run. An edit to the
 //! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
-//! in a new step. `apply` runs `STEP_3` and then `fill` in the same transaction.
+//! in a new step. When `apply` runs `STEP_3` or `STEP_4`, the corresponding `fill` runs in the same transaction as
+//! the step.
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, Statement, Transaction, params};
-use tod_core::ports::record_store::{IndexEntry, Record, RecordKind, index_entries};
+use tod_core::ports::record_store::{DueIndex, IndexEntry, Record, RecordKind, index_entries};
 use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
 use tod_core::records::decode;
 
@@ -16,7 +17,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 /// The store's form level this binary writes and raises a lower store to.
 pub(crate) const FORM_LEVEL: i64 = CORE_FORM_LEVEL.get() as i64;
 
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4];
 
 /// The least layout at which `open` takes a store that holds a record. The second step's columns of a row written
 /// before that step hold null, so a store below this layout moves while its record table is empty.
@@ -100,8 +101,23 @@ CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
   WHERE open_wait_deadline IS NOT NULL;
 ";
 
+/// `record_at_restart_bound` orders `IndexEntry::AtRestartBound` entries for due reads.
+const STEP_4: &str = "\
+ALTER TABLE record ADD COLUMN at_restart_bound BLOB;
+CREATE INDEX record_at_restart_bound ON record (at_restart_bound, key, kind) WHERE at_restart_bound IS NOT NULL;
+";
+
+const _: () = assert!(
+    tod_core::verbs::RESTART_BOUND == 8,
+    "layout 4 filled at_restart_bound under a restart bound of 8: a new bound needs a layout step that fills the column again"
+);
+
 pub(crate) fn third_pending(steps: &[&str], current: usize) -> bool {
     steps[current..].contains(&STEP_3)
+}
+
+pub(crate) fn fourth_pending(steps: &[&str], current: usize) -> bool {
+    steps[current..].contains(&STEP_4)
 }
 
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
@@ -201,7 +217,22 @@ pub(crate) fn apply(
     for step in &steps[from..] {
         connection.execute_batch(step)?;
         if *step == STEP_3 {
-            fill(connection)?;
+            fill(
+                connection,
+                RecordKind::Event,
+                FILL_PENDING,
+                FILL_COMPARTMENT,
+                compartment,
+            )?;
+        }
+        if *step == STEP_4 {
+            fill(
+                connection,
+                RecordKind::Task,
+                FILL_BOUND,
+                FILL_AT_BOUND,
+                at_bound,
+            )?;
         }
     }
     if from == 0 {
@@ -225,45 +256,72 @@ pub(crate) const FILL_PENDING: [&str; 2] = [
      ORDER BY pending_source, kind, key LIMIT ?2",
 ];
 
-/// `fill` writes the decoded event's compartment scope to `pending_compartment` only when the event ID matches
-/// `key` and a `PendingSource` entry matches `pending_source`. It reads `record_pending_source` in pages of up to
-/// `FILL_PAGE` rows. `fill` updates matching rows before reading the next page, which starts strictly after the
-/// previous page's last `(pending_source, key)` pair.
-fn fill(connection: &Transaction<'_>) -> rusqlite::Result<()> {
+/// SQLite treats `+kind = ?1` as a row filter, so `record_claimable_from` supplies the full `ORDER BY` and the scan
+/// stops after `?2` matching rows.
+pub(crate) const FILL_BOUND: [&str; 2] = [
+    "SELECT claimable_from, key, body FROM main.record INDEXED BY record_claimable_from \
+     WHERE claimable_from IS NOT NULL AND +kind = ?1 ORDER BY claimable_from, key, kind LIMIT ?2",
+    "SELECT claimable_from, key, body FROM main.record INDEXED BY record_claimable_from \
+     WHERE claimable_from IS NOT NULL AND +kind = ?1 AND (claimable_from, key, kind) > (?3, ?4, ?1) \
+     ORDER BY claimable_from, key, kind LIMIT ?2",
+];
+const FILL_COMPARTMENT: &str =
+    "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
+const FILL_AT_BOUND: &str =
+    "UPDATE main.record SET at_restart_bound = ?1 WHERE kind = ?2 AND key = ?3";
+
+fn compartment(source: &[u8], record: &Record) -> Option<Vec<u8>> {
+    match record {
+        Record::Event(event)
+            if index_entries(record).into_iter().any(|entry| {
+                matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
+            }) =>
+        {
+            Some(event.compartment.scope().to_bytes().to_vec())
+        }
+        _ => None,
+    }
+}
+
+fn at_bound(claimable: &[u8], record: &Record) -> Option<Vec<u8>> {
+    let at = DueIndex::AtRestartBound.time_of(record)?;
+    (at.as_millis().to_be_bytes()[..] == claimable[..]).then(|| claimable.to_vec())
+}
+
+/// Both `reads` queries must return the index cell, key, and body in that order.
+fn fill(
+    connection: &Transaction<'_>,
+    kind: RecordKind,
+    reads: [&str; 2],
+    write: &str,
+    value: impl Fn(&[u8], &Record) -> Option<Vec<u8>>,
+) -> rusqlite::Result<()> {
     const FILL_PAGE: i64 = 64;
-    const FILL: &str =
-        "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
-    let kind = RecordKind::Event;
-    let (mut first, mut next) = (
-        connection.prepare(FILL_PENDING[0])?,
-        connection.prepare(FILL_PENDING[1])?,
-    );
-    let mut write = connection.prepare(FILL)?;
+    let (mut first, mut next) = (connection.prepare(reads[0])?, connection.prepare(reads[1])?);
+    let mut write = connection.prepare(write)?;
     let mut after: Option<(Vec<u8>, Vec<u8>)> = None;
     loop {
         let mut filled = Vec::new();
         let mut read = 0;
         let mut rows = match &after {
             None => first.query(params![kind.code(), FILL_PAGE])?,
-            Some((source, key)) => next.query(params![kind.code(), FILL_PAGE, source, key])?,
+            Some((cell, key)) => next.query(params![kind.code(), FILL_PAGE, cell, key])?,
         };
         while let Some(row) = rows.next()? {
             read += 1;
-            let (source, key): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            let (cell, key): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
             if let ValueRef::Blob(body) = row.get_ref(2)?
-                && let Ok(record @ Record::Event(event)) = &decode(kind, body)
-                && event.id.to_bytes()[..] == key[..]
-                && index_entries(record).into_iter().any(|entry| {
-                    matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
-                })
+                && let Ok(record) = decode(kind, body)
+                && record.key().to_bytes() == key
+                && let Some(value) = value(&cell, &record)
             {
-                filled.push((event.id.to_bytes(), event.compartment.scope().to_bytes()));
+                filled.push((key.clone(), value));
             }
-            after = Some((source, key));
+            after = Some((cell, key));
         }
         drop(rows);
-        for (key, compartment) in filled {
-            write.execute(params![compartment, kind.code(), key])?;
+        for (key, value) in filled {
+            write.execute(params![value, kind.code(), key])?;
         }
         if read < FILL_PAGE {
             return Ok(());

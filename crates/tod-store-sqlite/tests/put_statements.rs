@@ -33,7 +33,7 @@ const COMPARED: [&str; 5] = [
     SCHEMA,
 ];
 const PASSED: [&str; 4] = ["BEGIN IMMEDIATE", META, DATA_VERSION, SCHEMA_VERSION];
-const INDEX_COLUMNS: [&str; 14] = [
+const INDEX_COLUMNS: [&str; 15] = [
     "delivery",
     "pending_source",
     "pending_since",
@@ -48,8 +48,9 @@ const INDEX_COLUMNS: [&str; 14] = [
     "claimable_from",
     "open_wait_deadline",
     "pending_compartment",
+    "at_restart_bound",
 ];
-const COLUMNS_OF_OTHER_KINDS: [&str; 8] = [
+const COLUMNS_OF_OTHER_KINDS: [&str; 9] = [
     "open_wait_task",
     "operation_task",
     "owner_link_to",
@@ -58,6 +59,7 @@ const COLUMNS_OF_OTHER_KINDS: [&str; 8] = [
     "wait_task",
     "claimable_from",
     "open_wait_deadline",
+    "at_restart_bound",
 ];
 
 fn at(millis: u64) -> Timestamp {
@@ -412,7 +414,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
             .filter(|(column, cell)| COLUMNS_OF_OTHER_KINDS.contains(column) && *cell == blob([1]));
         assert_eq!(
             strays.count(),
-            8,
+            9,
             "each column of another kind holds a value"
         );
         let steps = vec![Step::Kept, Step::Version, Step::Full];

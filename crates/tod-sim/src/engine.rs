@@ -16,13 +16,13 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
 use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
@@ -39,7 +39,9 @@ use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
 use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
-use crate::slot::{Attempt, Evidence, Mark, Phase, Shared, SlotContext, commit_step, registration};
+use crate::slot::{
+    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, registration,
+};
 use crate::world::World;
 
 pub const KIND_PICK: u16 = 0x0300;
@@ -1207,7 +1209,11 @@ impl Run {
             paths: Some(&paths),
         };
         let mut scratch = Report::new("", 0);
-        evaluate(&mut scratch, ordinal, &point);
+        let (_, mut tally) = point_tally(&point);
+        if let Some(mark) = &rules.admitted {
+            tally = tally.join(admitted(mark, &after));
+        }
+        fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
         if let Some(observe) = &self.hooks.judgment {
             observe(self, &point, &scratch);
@@ -1355,10 +1361,13 @@ impl Run {
 /// applied commit puts a wait the mark names, with the run's last snapshot at that mark. That mark is a
 /// `register_wait` with its marked wait or a `commit_step` with a wait of its step. The registration rule
 /// applies to the commit that creates such a wait.
+/// `admitted` holds a `Dispatch(id)` mark whose applied call puts operation `id` with state `Dispatched`, or a
+/// `Bind` mark whose applied call puts a task.
 #[derive(Default)]
 struct Rules {
     step: Option<Mark>,
     registration: Option<(Mark, Arc<Snapshot>)>,
+    admitted: Option<Mark>,
 }
 
 impl Engine for Run {
@@ -1706,6 +1715,7 @@ impl Engine for Run {
             };
             flight.has_applied |= applied;
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            let mut sent = false;
             if applied
                 && let Verb::Dispatch(id) = &flight.mark.verb
                 && call
@@ -1714,6 +1724,7 @@ impl Engine for Run {
                     .any(|put| put.id == *id && dispatched(put))
             {
                 flight.marked = Some(*id);
+                sent = true;
             }
             let stale = flight.stale;
             let mark = flight.mark.clone();
@@ -1763,6 +1774,26 @@ impl Engine for Run {
             });
             if fenced_out && stale {
                 core.count(witness::ROW_10);
+            }
+            let on_scope = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
+            );
+            let on_store = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(ScopeId::STORE)))
+            );
+            if on_store && matches!(mark.verb, Verb::Dispatch(_) | Verb::Bind(_)) {
+                core.count(witness::STORE_REFUSED);
+            }
+            match &mark.verb {
+                Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
+                Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::Dispatch(_) if sent => rules.admitted = Some(mark.clone()),
+                Verb::Bind(_) if applied && !call.tasks.is_empty() => {
+                    rules.admitted = Some(mark.clone());
+                }
+                _ => {}
             }
             (mark.lease, rules)
         };
@@ -1942,7 +1973,12 @@ pub enum Point<'a> {
 /// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
 /// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
-    let (at, tally) = match point {
+    let (at, tally) = point_tally(point);
+    fold(report, ordinal, at, tally, Some(point))
+}
+
+fn point_tally<'a>(point: &Point<'a>) -> (&'a Snapshot, Tally) {
+    match point {
         Point::Change {
             before,
             after,
@@ -1973,8 +2009,7 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
         }
         Point::Probe { at, source, answer } => (*at, i5_e(at, source, answer)),
         Point::End { last, expected } => (*last, check_end(last, expected)),
-    };
-    fold(report, ordinal, at, tally, Some(point))
+    }
 }
 
 fn fold(
