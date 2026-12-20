@@ -4,20 +4,24 @@ use retrieval_wire::cases::{ALL, ANA, BEN};
 use retrieval_wire::each::Each;
 use retrieval_wire::gate::counted::{Phase, Tally};
 use retrieval_wire::gate::{Change, Gate};
-use retrieval_wire::host::Ports;
+use retrieval_wire::host::{BASE, Ports};
 use retrieval_wire::seeded::apart::world_of;
 use retrieval_wire::sides::Sides;
 use retrieval_wire::step::{Need, Verdict};
 use retrieval_wire::wire::{Key, OWN};
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::records::Timestamp;
 
 fn key(number: usize) -> Key {
     Key(Box::leak(format!("c{number:02}").into_boxed_str()))
 }
 
-fn play(kept: usize, home: bool, down: bool, ports: &Ports) -> (usize, [Tally; 5]) {
+fn play(kept: usize, home: bool, (down, deep): (bool, bool), ports: &Ports) -> (usize, [Tally; 5]) {
     let (mut world, config) = world_of(Sides::FIRST, None, false);
     let gate = Gate::over_kernel(&config, &ALL, &[ANA, BEN]);
     let mut base = gate.held().clone();
+    base.deep = deep;
     if kept == 1 {
         base.claims.remove(&Key("o2"));
     }
@@ -50,17 +54,26 @@ fn play(kept: usize, home: bool, down: bool, ports: &Ports) -> (usize, [Tally; 5
     (items, gate.cost().since(&cost))
 }
 
-fn main() -> std::io::Result<()> {
+fn main() {
     let ports = Ports {
-        clock: Arc::new(tod_host_os::OsClock::system()),
-        entropy: Arc::new(tod_host_os::OsEntropy::system()?),
+        clock: Arc::new(InMemoryClock::ticking(Timestamp::from_millis(BASE))),
+        entropy: Arc::new(InMemoryEntropy::new(7)),
     };
     println!(
-        "cost\tkept claims\tthe claims stand\tthe provider's cover of the own source\titems\tphase\tgate reads\tgets\tpages\tcommits"
+        "cost\tkept claims\tthe claims stand\tthe provider's cover of the own source\tscopes in the chain\titems\tphase\tgate reads\tgets\tpages\tcommits"
     );
+    let lays = [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+        (true, true, true),
+    ];
     for kept in [1, 8, 64] {
-        for (home, down) in [(true, false), (false, false), (true, true), (false, true)] {
-            let (items, spent) = play(kept, home, down, &ports);
+        for (home, down, deep) in lays {
+            let (items, spent) = play(kept, home, (down, deep), &ports);
+            let scopes = 1 + usize::from(deep);
             let stand = match home {
                 true => "in the task's home compartment",
                 false => "each in a compartment of its own",
@@ -73,7 +86,7 @@ fn main() -> std::io::Result<()> {
             for phase in &Phase::ALL[..4] {
                 let at = spent[*phase as usize];
                 println!(
-                    "cost\t{kept}\t{stand}\t{cover}\t{items}\t{}\t{}\t{}\t{}\t{}",
+                    "cost\t{kept}\t{stand}\t{cover}\t{scopes}\t{items}\t{}\t{}\t{}\t{}\t{}",
                     phase.name(),
                     at.gate_reads,
                     at.gets,
@@ -86,10 +99,9 @@ fn main() -> std::io::Result<()> {
                 sum.commits += at.commits;
             }
             println!(
-                "cost\t{kept}\t{stand}\t{cover}\t{items}\tthe call\t{}\t{}\t{}\t{}",
+                "cost\t{kept}\t{stand}\t{cover}\t{scopes}\t{items}\tthe call\t{}\t{}\t{}\t{}",
                 sum.gate_reads, sum.gets, sum.pages, sum.commits
             );
         }
     }
-    Ok(())
 }

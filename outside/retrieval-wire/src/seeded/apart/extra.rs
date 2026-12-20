@@ -23,6 +23,7 @@ pub struct Extra {
     pub spent: [Tally; 5],
     pub failed: u64,
     pub unlike: u64,
+    pub moved: u64,
 }
 
 pub fn lay_gate(gate: &Gate, seed: u64, who: &'static str, other: &'static str) {
@@ -105,6 +106,7 @@ pub fn weigh(
     let handed = memory.count() > 0;
     let held = gate.held();
     let moved = held.moved.is_some() || held.narrowed;
+    extra.moved = u64::from(moved);
     extra.behind_check = u64::from(handed && extra.met[10] > 0);
     extra.behind_move = u64::from(handed && moved && extra.met[10] == 0);
     let controls = &provider.controls;

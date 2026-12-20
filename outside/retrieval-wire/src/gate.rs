@@ -79,6 +79,7 @@ pub struct Held {
     pub homes: BTreeMap<Key, &'static str>,
     pub flagged: BTreeSet<Key>,
     pub loose_version: bool,
+    pub deep: bool,
     sent: u32,
 }
 

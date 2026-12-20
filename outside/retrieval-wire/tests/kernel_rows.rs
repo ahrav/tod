@@ -743,3 +743,20 @@ fn a_pause_of_the_store_laid_behind_the_lease_stops_no_gate_read_and_no_put_of_t
         Err(KernelError::Paused)
     );
 }
+
+#[test]
+fn a_second_scope_in_the_chain_adds_two_gets_to_each_gate_read() {
+    let deep = |held: &mut Held| {
+        at_home(held);
+        held.deep = true;
+    };
+    let mut rig = rig(deep);
+    let seen = rig.step(ANA, &need(&[OWN], 9));
+    assert_eq!(seen.items, RANKED[5..]);
+    let (walk, reread) = (
+        seen.spent[Phase::Walk as usize],
+        seen.spent[Phase::Reread as usize],
+    );
+    assert_eq!((walk.gate_reads, walk.gets), (3, 2 * 9 + 8));
+    assert_eq!((reread.gate_reads, reread.gets), (2, 2 * 9));
+}

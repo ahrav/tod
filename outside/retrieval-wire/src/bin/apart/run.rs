@@ -45,7 +45,7 @@ impl Asked {
             third: number(5, 2) == 3,
             lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
-            form: Form::ALL[(number(8, 0) as usize).min(11)],
+            form: Form::ALL[(number(8, 0) as usize).min(12)],
         }
     }
 }
@@ -220,7 +220,7 @@ fn sequence(
     let twin = made(ports, played, None, lacks);
     let other = |form: Form| made(ports, &Played { form, ..*played }, None, lacks);
     let others = [Form::OneRead, Form::CompanionKeeps].map(other);
-    let over_kernel = played.form == Form::RecordsOverKernel;
+    let over_kernel = played.form.over_kernel();
     let made_gate = over_kernel.then(|| other(Form::Records));
     let mut second = Vec::new();
     for principal in principals {
@@ -467,7 +467,7 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
             println!("tie\t{name}\t{steps}");
         }
     }
-    if asked.form == Form::RecordsOverKernel {
+    if asked.form.over_kernel() {
         tally.kernel.print();
         for line in &tally.differs_made {
             println!("{line}");

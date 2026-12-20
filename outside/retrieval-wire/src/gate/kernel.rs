@@ -176,9 +176,11 @@ impl World {
     }
 
     pub fn follow(&self, held: &Held) {
-        for (principal, scope) in &self.scopes {
+        for (n, (principal, scope)) in self.scopes.iter().enumerate() {
+            let above = scope_at(0x180 + n as u128);
+            let budget = Budget::capped_at(Spent::from_billionths(1));
             let stored = self.observer.get(&RowKey::Scope(*scope));
-            let row = match stored
+            let mut row = match stored
                 .expect("the store reads")
                 .map(|row| row.into_record())
             {
@@ -187,11 +189,16 @@ impl World {
                     row
                 }
                 _ => {
-                    let budget = Budget::capped_at(Spent::from_billionths(1));
                     let authority = self.authority(held, principal);
                     Scope::new(*scope, authority, budget, self.home(principal), at())
                 }
             };
+            row.parent = held.deep.then_some(above);
+            if held.deep {
+                let authority = row.authority.clone();
+                let root = Scope::new(above, authority, budget, CompartmentId::of(above), at());
+                self.put(Record::Scope(root));
+            }
             self.put(Record::Scope(row));
         }
         for key in held.claims.keys() {

@@ -38,10 +38,11 @@ pub enum Form {
     RecordsKeepAtOff,
     RecordsNoLastCheck,
     RecordsOverKernel,
+    RecordsOverKernelSkipReread,
 }
 
 impl Form {
-    pub const ALL: [Form; 12] = [
+    pub const ALL: [Form; 13] = [
         Form::TwoReads,
         Form::OneRead,
         Form::Companion,
@@ -54,6 +55,7 @@ impl Form {
         Form::RecordsKeepAtOff,
         Form::RecordsNoLastCheck,
         Form::RecordsOverKernel,
+        Form::RecordsOverKernelSkipReread,
     ];
 
     pub fn name(self) -> &'static str {
@@ -72,7 +74,17 @@ impl Form {
             Form::RecordsKeepAtOff => "by the records, memories kept behind the switch",
             Form::RecordsNoLastCheck => "by the records, with no check ahead of the result",
             Form::RecordsOverKernel => "by the records, over the gate of the kernel",
+            Form::RecordsOverKernelSkipReread => {
+                "by the records, over the gate of the kernel, with the reread skipped"
+            }
         }
+    }
+
+    pub fn over_kernel(self) -> bool {
+        matches!(
+            self,
+            Form::RecordsOverKernel | Form::RecordsOverKernelSkipReread
+        )
     }
 
     pub fn records(self) -> bool {
@@ -84,7 +96,9 @@ impl Form {
 
     pub fn gate(self, config: &Config, principals: &[&'static str]) -> Gate {
         match self {
-            Form::RecordsOverKernel => Gate::over_kernel(config, &ALL, principals),
+            Form::RecordsOverKernel | Form::RecordsOverKernelSkipReread => {
+                Gate::over_kernel(config, &ALL, principals)
+            }
             _ => Gate::of(config, &ALL),
         }
     }
@@ -104,6 +118,7 @@ impl Form {
             Form::RecordsKeepAtOff => records(each).keeping_memories_at_off(),
             Form::RecordsNoLastCheck => records(each).with_no_last_check(),
             Form::RecordsOverKernel => records(each),
+            Form::RecordsOverKernelSkipReread => records(each).skipping_the_reread(),
         }
     }
 }

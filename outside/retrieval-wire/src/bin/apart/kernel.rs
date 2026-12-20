@@ -8,6 +8,7 @@ pub struct Kernel {
     unlike: u64,
     differ_made: u64,
     differ_made_at_check: u64,
+    differ_made_moved: u64,
     spent: [Spent; 5],
     most_gets: u64,
     most_commits: u64,
@@ -43,6 +44,7 @@ impl Kernel {
             self.differ_made += 1;
             let checks = twin.extra.met[10] + twin.extra.met[16];
             self.differ_made_at_check += u64::from(checks > 0);
+            self.differ_made_moved += u64::from(twin.extra.moved > 0);
         }
     }
 
@@ -63,6 +65,10 @@ impl Kernel {
             (
                 "of those, steps with a failed check of the identity or the home rule",
                 self.differ_made_at_check,
+            ),
+            (
+                "of those, steps whose task row stands under the sibling scope or whose chain is narrowed at the end",
+                self.differ_made_moved,
             ),
             ("the most gets of the store in one step", self.most_gets),
             ("the most commits in one step", self.most_commits),
