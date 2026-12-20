@@ -9,7 +9,9 @@ checkpoint statement and before the lock is released. A handle whose level does 
 inside the lock, and a handle that a call left lowered is closed at its next call or at `is_dead`. Every `append`
 commits at `FULL` on every path, and so does the first advancing acknowledgement of a handle that has synced no
 commit of its own. No port's sentence or signature, no stored form, no statement of
-`append`, no statement of the acknowledgement's transaction and no line of the kernel changes.
+`append`, no statement of the acknowledgement's transaction and no line of the kernel changes. The decision panel
+added an eighth condition, the remedy of review round 1's finding C1: a mark for the spool's log that every handle
+of the process reads (section "The eighth condition").
 
 ## What it replaces and narrows
 
@@ -18,6 +20,7 @@ commit of its own. No port's sentence or signature, no stored form, no statement
 | `67-the-spool-takes-six-file-rules.md` | 57 to 58 | "Durability rests on the engine's write-ahead log at `synchronous=FULL`, which `create` sets and no call of the crate changes" | Replaces it: an accepted delivery's durability rests on the log at `FULL`, which every connection sets and reads back at its open and which stands at every `append`'s commit and at every checkpoint statement; one call lowers the level for its own write transaction, an advancing acknowledgement of a handle that has synced. |
 | the same | 14 to 15, rule 4 | "Every connection the crate opens sets a busy timeout of 5,000 ms and `synchronous=FULL` and reads the setting back" | Narrows it: the rule stands word for word and states the level at a connection's open. |
 | `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` | 89 | "**What it rests on.** `synchronous=FULL`" | From here it reads as `FULL` at every checkpoint statement a handle runs, which condition 3 keeps. |
+| the same | 58 to 60 | "At the threshold the call answers what its commit earned, the position or `Ok`, whatever the reading or the checkpoint answered, and the handle goes on; a failed sync of the main file therefore stays unseen until the log is full" | Narrows this one sentence, by condition 8: the call answers what its commit earned in every case, and the handle goes on in every case but one, where a lowered commit has run on the file and the checkpoint's error has the engine's I/O error as its primary code; there the file is marked and every handle of the process closes. No line of that file changes. |
 | `224-the-burst-pair-s-derived-limit-is-18-synced-commits.md` | 54 to 55 | "that step is ruled as ruling 5 of the specification #213, given there with seven conditions, and its ticket follows PR2 of the specification" | This entry's ticket builds that step. |
 | `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` | 374 | "ruling 5, given with seven conditions; its ticket follows this one" | Term B4 reads removed, by the count of the trace below. |
 
@@ -118,6 +121,118 @@ a new handle.
 | 5. The kernel still acknowledges after every committed chunk | no line of the kernel changes | landed: `second_chunk_with_a_peer_present` and `unregistered_source_and_empty_read_answer_as_today` of the kernel's crate; `kill_at_each_cut_of_the_hand_over` of the package `tod`, on a spool |
 | 6. The trace reads one sync an `append` and none an advancing acknowledgement | the level at each commit | C, by the statements' order; the system-call trace below |
 | 7. A handle's acknowledgement commits at `NORMAL` only after a commit of that handle has synced the log (an `append`'s, or an earlier acknowledgement's at `FULL`) | the mark `synced` | C, its first two lists; B, whose rows are reached only where an `append` marks the handle; E and H, behind calls that committed nothing |
+| 8. A failed sync of the log behind a lowered commit marks the file for every handle of the process, and nothing clears the mark while one of them stands | the state in the file's `INDEXES` entry, the gate in `begin`, the mark at three places, `shut`, `clear` (section "The eighth condition") | the eleven cases of that section |
+
+## The eighth condition
+
+The decision panel ruled it on the lead's question on review round 1's finding C1, with the three changes of its
+holding seat that the lead took. C1: a lowered acknowledgement puts its frames into the log's index with no sync;
+where the first sync over them fails, the kernel reports the write-back error once to one descriptor and leaves
+the pages clean, so a later commit of any handle of the process can answer a position behind a gap in the
+device's log, and a power loss then loses an accepted delivery.
+
+- *The state.* The entry of `INDEXES` for a spool file, keyed by its device and inode and shared by every handle
+  of that file in the process, holds three fields beside `shares` and `index`: `lowered`, which `ack` sets ahead
+  of the commit of an acknowledgement whose level is lowered; `faulted`, the mark; and `gate`, the thread that
+  holds the file's gate. The entry leaves when the file's last `Share` drops, and the three leave with it; while
+  it stands nothing clears `lowered` or `faulted`. The handle's own field `lowered`, the mark of an open lowered
+  section of condition 1, is another field. `ack` lowers only on a connection that holds a share, so a handle with
+  no share lowers no acknowledgement.
+- *Why nothing clears it.* A sync that passes behind a failed one is no evidence that the blocks the failed one
+  dropped reached the device: the kernel reported that failure once and left those pages clean. The one act that
+  makes the log whole again is the open's step of issue 349 under no live connection, which writes the log again
+  and syncs it ahead of any read (`349-the-first-open-compares-the-log-with-the-engine-s-index.md`); an open
+  finds no live connection only once every share of the file has dropped, and the entry with its mark with them.
+- *The gate.* Every section that can commit to the log or sync it runs inside the file's gate: `append` and `ack`
+  take it in `begin`, behind the handle's lock, and `run` gives it back as the call ends, behind the truncating
+  checkpoint of `run` and the threshold checkpoint of `copy`. At each try of the busy loop `begin` takes the gate
+  for the calling thread, or finds it its own, and reads the mark, and only then runs `BEGIN IMMEDIATE`; a gate
+  that another thread holds answers as the engine's busy lock does, so the loop tries again each `STEP` until the
+  connection's busy timeout has passed and answers `Unavailable`, "begin the write failed with code 5", with the
+  handle kept. The guard that gives the gate back is made at `run`'s entry where the calling thread did not hold
+  the gate already: a nested call of the same thread, which only an authorizer hook of a test makes, neither waits
+  for the gate nor gives it back. A call that only reads takes no gate. So no commit of another handle of the
+  process falls between a failed sync and the set of the mark.
+- *Where the mark is set.* Inside the gate, where `lowered` stands and one of three places answers an error whose
+  primary code is `SQLITE_IOERR`: the threshold checkpoint of `copy` (`Checkpoint::Failed`), the truncating
+  checkpoint of `run` (`Checkpoint::Failed`, step "truncate the log") and a commit (`Fault::Commit`). The call
+  that met it keeps its answer: the committed value where `copy` failed, the engine's answer where the truncating
+  checkpoint failed, `OutcomeUnknown` where the commit failed. An error of another primary code keeps the road it
+  had at each place. A lowered acknowledgement whose own commit fails and whose set-back fails too answers
+  `Fault::Lowered` and sets no mark; at `NORMAL` that commit's sync covers no frame of an earlier commit, since
+  the engine syncs a restarted log's header alone and restarts only a log that a checkpoint copied whole.
+- *What a handle does that reads the mark.* `lock`, which every call and `is_dead` take, reads the mark at the
+  call's entry, and a write reads it again inside the gate ahead of its transaction, where `begin` answers
+  `Fault::Closed`. Either road reaches `shut`: it sets `HOLD` (the setting of step "hold the close checkpoint")
+  on the connection and drops it, so the engine runs no close checkpoint; where `HOLD` cannot be set it leaves the
+  connection, its share and its directory lock unclosed and unused for the life of the process, and the entry with
+  its mark stays. The call answers `Unavailable`, "the spool handle closed after an engine error", as a closed
+  handle does, and `is_dead` reads `true`. The handle that met the failure closes through `shut` too, inside the
+  gate.
+- *A drop.* The drop of `IntakeSpool` takes `lock`, so a handle dropped while the mark stands, a peer that gets
+  no further call, holds its close checkpoint too, and its share is released behind the close as before.
+- *An open.* `admit`, the road of `open`, of a join beside a live connection and of `create`, refuses the file at
+  its share's `clear` while the mark stands: `Failed` at "find the spool's log clear of a failed sync" with code
+  0, the step `MARKED` beside `LIVE`. `replacement` reads the mark of its own file by that file's path ahead of
+  `create`. The refusal is the quick answer, and safety does not rest on it: a handle that joined ahead of the mark
+  meets it at its next call or its drop. `create` makes a new file, whose entry holds no mark of another file.
+- *The residual.* A producer in a second process shares no state with this one: its handles neither read nor set
+  this process's mark, and its joins beside a marked file run no open's step. The first deployment runs none: the
+  service holds both its spool handles, the loop's and the producer's, in one process. The ticket of such a
+  producer closes the residual before it lands.
+- *The service.* No file of `crates/tod` changes. Its loop reads `is_dead` of both handles through `Faults::any`
+  behind every step and every wait (`crates/tod/src/serve/run.rs`), so the first read behind the mark ends the
+  loop: the health file reads `unhealthy` with the reason `stores`, `serve` answers status 1 and names the part
+  `spool` with "the spool's handle is dead" or "the producer's handle is dead". The landed cases
+  `a_dead_spool_handle_ends_the_loop_unhealthy_with_stores_behind_its_first_step`,
+  `a_dead_producer_handle_ends_the_loop_unhealthy_with_stores_as_a_dead_reader_handle_does`,
+  `a_spool_handle_that_dies_inside_the_wait_ends_the_loop_before_another_step` and
+  `the_first_faulted_handle_in_the_loop_s_order_is_named_with_its_part` of `crates/tod/tests/serve.rs` hold that
+  road for a handle that damage closed; the loop reads `is_dead` alone, whatever closed the handle. An append of
+  the producer's handle behind the mark answers `Unavailable`, which the intake endpoint answers as 503 with no
+  body (`each_kind_of_the_spools_errors_answers_503_with_0_bytes` of `crates/tod/src/serve/endpoints/intake.rs`).
+  No line of `crates/tod` calls `replacement`, so its refusal meets no road of the service. A start of the service
+  is a new process, whose `open` finds no entry and runs the open's step. No landed case of `crates/tod` plants the
+  mark itself; request `420-log-mark-service` asks the lead for one.
+- *The seam.* The statements at the three places are fields of the handle, as `frames`, `budget` and `threshold`
+  are: `threshold_sql`, `truncate_sql` and `commit_sql`, each its production statement from `admit`. A unit test
+  sets one to `SELECT spool_fail()`, a function it registers on the handle's connection that answers
+  `SQLITE_IOERR_FSYNC` (1034), so the engine answers that error at the named place. Each field costs one load on a
+  path that already runs its statement; `append` runs its `COMMIT` through `execute_batch`, as
+  `Transaction::commit` does. No changed line reads `cfg(test)`, no library is preloaded and no dependency is
+  added. The authorizer recorder `levels` holds the cases of another code; the crate holds no helper of the name
+  `denying`.
+- *Entry 161.* `copy` goes on dropping the answer of a failed threshold checkpoint in every case but one:
+  `lowered` stands and the error's primary code is the engine's I/O error. That is the one sentence of
+  `161-every-checkpoint-a-handle-runs-copies-every-frame-or-none.md` that this entry narrows, lines 58 to 60, "At
+  the threshold the call answers what its commit earned, the position or `Ok`, whatever the reading or the
+  checkpoint answered, and the handle goes on"; no line of that file changes.
+
+The cases are eleven more of `crates/tod-intake-spool/src/tests/unsynced.rs`, which now holds twenty-two, each
+red once with the line it holds taken out of the step's head and green with it:
+
+| Case | What it holds | Its red run |
+|---|---|---|
+| `a_failed_threshold_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the_file` | two handles; the threshold checkpoint behind a lowered acknowledgement answers the I/O error: `Ok` and the handle closed, the other handle's append and read `Unavailable`, the source's row unchanged, the files' bytes kept across the last close | `copy`'s test of the mark taken out: the first handle stays open |
+| `a_failed_truncating_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the_file` | the same at the truncating checkpoint: "truncate the log failed with code 1034" | the truncation's pattern taken out of `run`'s mark: the other handle appends |
+| `a_failed_commit_behind_a_lowered_ack_closes_every_handle_of_the_file` | the same at an `append`'s commit: `OutcomeUnknown`, "commit the write failed with code 1034" | the commit's pattern taken out: the other handle appends |
+| `a_commit_asked_while_another_handle_is_inside_its_failing_checkpoint_answers_behind_the_mark` | two threads and two barriers: an append asked while the other handle waits inside its failing section answers `Unavailable` behind the mark | the gate's line in `begin` taken out: the append answers a position |
+| `another_code_at_each_place_keeps_todays_road_with_a_lowered_commit_standing` | an authorizer's denial, code 23, at each place with `lowered` standing: the threshold answer dropped and both handles going on; the truncation and the commit closing their own handle while the other appends | the code's test taken out of `meets`: each denial marks |
+| `an_io_error_at_the_threshold_checkpoint_with_no_lowered_commit_on_the_file_is_dropped` | the I/O error at the threshold checkpoint with no lowered commit: dropped, both handles going on | the test of `lowered` taken out of `meets` |
+| `a_peer_dropped_while_the_mark_stands_holds_its_close_checkpoint` | a peer dropped with no call behind the mark leaves the files' bytes; the control's last drop with no mark removes the log | the drop's `lock` taken out |
+| `an_open_a_create_and_a_replacement_are_refused_while_the_mark_stands` | `open`, `replacement` and `create`'s road through `lay` refused at the step `MARKED`, `create`'s on a planted mark of a new file; behind every drop an open empties the log and the next append answers a position | `clear` taken out of `admit`: the open passes; in a second run, out of `replacement`: the replacement passes |
+| `handles_that_joined_ahead_of_the_mark_close_at_their_next_call` | a read, an append and `is_dead`, each a joined handle's first call behind the mark, and the files' bytes kept | the mark's read taken out of `lock`: the read answers its batch |
+| `an_image_that_lacks_the_lowered_acks_frames_keeps_every_accepted_arrival` | a copy of the file and its log whose lowered acknowledgement's frames hold what the log held there before them (zeros) opens with each arrival whose append answered `Ok`, and the acknowledged position under the lost one | the set of `faulted` taken out of `meets`: the other handle's append answers a position that the image lacks |
+| `a_writer_that_finds_the_gate_held_past_its_busy_timeout_answers_busy_and_keeps_its_handle` | a gate that another thread's id holds, on a handle with the 20 ms busy timeout of `short`: "begin the write failed with code 5" and the handle kept; behind the release an append passes | the gate's busy code replaced by code 1: the handle closes |
+
+No case of the repository leaves a block off the device. The measurement of the lost arrival is the outside
+seat's crash images on the head `602632df`: the head loses an accepted arrival in 85 and 95 of 672 rows and in 200
+of 497 with a reader that holds the checkpoint back; a form where only the handle that met the failure closes
+loses in 55, 45 and 200; a mark that every handle reads loses in none of 4,676; the default branch loses in none.
+The seat's rows on this step's head, at the three places, with a reader that holds the checkpoint back, with a
+dropped peer and on two threads, are the lead's to add behind this step. The form changes 168 lines of
+`crates/tod-intake-spool/src/lib.rs` against the default branch, 108 of them this condition's, under the stop of
+170 that the decision panel set.
 
 ## The answers of an advancing acknowledgement on a handle that has synced
 
@@ -166,7 +281,9 @@ level is `NORMAL`, which keeps a checkpoint's syncs; `OFF` drops them too.
 A failed sync of the spool's log that an acknowledgement's own commit met before this entry is first told at the
 next `append`'s commit (`OutcomeUnknown`, and that handle closes) or at the truncating checkpoint of a full log
 ("truncate the log" with the engine's code, and that handle closes). A threshold checkpoint that meets it fails,
-and `run` drops its answer, as entry 161 has it: "At the threshold the call answers what its commit earned". No
+and `run` drops its answer, as entry 161 has it: "At the threshold the call answers what its commit earned". Where
+a lowered commit has run on the file and the failure's primary code is the engine's I/O error, each of the three
+places also sets the file's mark, and every handle of the process closes behind it (condition 8). No
 acknowledgement answers `Ok` behind a commit the engine refused. A handle that never appends, as the kernel's own
 in a deployment, makes one synced acknowledgement in its life: its first that commits.
 
@@ -204,7 +321,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the eleven cases passing and the trace below repeated.
+A change of the engine's version lands only with the twenty-two cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
@@ -218,7 +335,9 @@ read inside the section.
 ## What no case observes
 
 No case of this entry observes a sync call or its absence; a power loss behind an unsynced acknowledgement; a
-failed sync of the log; a lowering that fails with the engine's busy code, whose handle is kept; the set-back
+failed sync of the log that the kernel reports, since the eighth condition's cases have the engine answer its I/O
+error at the statement and leave no block off the device; a lowering that fails with the engine's busy code, whose
+handle is kept; the set-back
 behind a refused commit, whose handle closes; a second process on the spool; and the gain. The trace below, the
 independent measurement and the measure gate carry the first three and the last. Of the three, the trace ran this
 change's code; the independent measurement's rows ran on the scratch form that its section names, and its rows
