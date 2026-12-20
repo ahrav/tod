@@ -731,7 +731,6 @@ fn spool_reads_every_delivery_behind_a_producer_that_a_kill_ended_beside_a_holde
 }
 
 #[test]
-#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of an append that a kill ended"]
 fn spool_reads_every_delivery_where_the_device_holds_the_frames_of_an_append_that_a_kill_ended() {
     reads_every_put(&behind_a_producer_that_a_kill_ended("crash", false, true));
 }
@@ -742,7 +741,6 @@ fn spool_reads_every_delivery_behind_a_second_producer_that_kept_the_log_past_a_
 }
 
 #[test]
-#[ignore = "fails on main at ba3d7c01: the first-use step copies the frames of an append that a kill ended"]
 fn spool_reads_every_delivery_where_a_signal_ends_the_producer_that_kept_the_log_past_a_failed_append()
  {
     reads_every_put(&behind_a_producer_that_a_kill_ended("", true, true));
@@ -1556,7 +1554,6 @@ fn the_service_alone_opens_behind_a_kill_inside_the_failed_sync_of_its_spool_ack
 }
 
 #[test]
-#[ignore = "fails on main at 7f628b97: the spool's first-use step writes back and copies frames the device never held, and an append answers code 11"]
 fn the_service_alone_opens_where_the_spools_log_pages_leave_behind_a_kill_inside_the_failed_sync_of_its_acknowledgement()
  {
     opens_whole_with_no_pause(&behind_a_service_whose_commit_failed(

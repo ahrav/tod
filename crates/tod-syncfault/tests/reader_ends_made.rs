@@ -484,7 +484,6 @@ fn told(served: &Served) -> bool {
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload the compartment's file no longer holds"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
     let (served, _) = served_over("made-loop-absent", remove_the_payload);
     let Served { status, health, .. } = &served;
@@ -492,7 +491,6 @@ fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload whose stored bytes changed"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
     let (served, _) = served_over("made-loop-changed", change_the_payload);
     let Served { status, health, .. } = &served;
@@ -500,7 +498,6 @@ fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the event handled over a payload that the engine reads as corrupt"]
 fn the_loop_leaves_unhandled_an_event_whose_payload_has_a_page_of_zeros() {
     let (served, _) = served_over("made-loop-damaged", damage_the_payload);
     let Served { status, health, .. } = &served;
@@ -837,7 +834,6 @@ fn the_loop_settles_a_wait_by_its_pending_completion_over_a_whole_root() {
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: the loop ends 0 and healthy with the wait completed and its completion handled over a payload the compartment's file no longer holds"]
 fn the_loop_leaves_open_a_wait_whose_completions_payload_is_absent() {
     let (root, job) = a_root_with_a_pending_completion("made-completion-absent");
     remove_the_payload(&root);

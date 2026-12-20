@@ -494,14 +494,12 @@ fn an_event_run_over_blobs_that_answer(answer: Answer) -> (Vec<PassKind>, Event)
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: no reader meets the lost payload, and its event ends handled"]
 fn an_event_whose_payload_reads_absent_stays_unhandled() {
     let (kinds, event) = an_event_run_over_blobs_that_answer(Answer::Absent);
     assert_ne!(event.status, EventStatus::Handled, "{kinds:?}");
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: no reader meets the failed read, and its event ends handled"]
 fn an_event_whose_payload_read_fails_stays_unhandled() {
     let (kinds, event) = an_event_run_over_blobs_that_answer(Answer::Failed);
     assert_ne!(event.status, EventStatus::Handled, "{kinds:?}");
@@ -1153,7 +1151,6 @@ fn the_take_in_settles_a_wait_by_its_completion_and_reads_no_payload() {
 }
 
 #[test]
-#[ignore = "fails on main at da761b47: the take-in settles a wait by a completion whose payload the store no longer holds, and the completion ends handled with no run between"]
 fn a_completion_whose_payload_is_lost_leaves_its_wait_open() {
     let (world, job, payload) = a_pending_completion();
     locked(&world.blobs.lost).push(payload);
