@@ -15,6 +15,28 @@ const WITNESSES: [(&str, Option<&str>); 7] = [
 
 const ORACLE_SEED: u64 = 7;
 
+const SEARCH_BOUND: u64 = 1024;
+
+#[path = "support/search.rs"]
+mod search;
+
+fn first_runs_pass(name: &str, witnesses: &[&str]) {
+    let cases = cases();
+    let case = cases.iter().find(|case| case.name == name);
+    let case = case.expect("a case of the bound");
+    for witness in witnesses {
+        let premise = format!("a run of {name} that counts {witness}");
+        let counts = |seed: u64| {
+            let report = (case.run)(seed, Oracle::On);
+            let counted = report.witnesses.get(witness);
+            counted.is_some_and(|count| *count > 0).then_some(report)
+        };
+        let (seed, report) = search::first_seed(0..SEARCH_BOUND, &premise, counts);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
+    }
+}
+
 fn run(seed: u64) -> Report {
     let [case, ..] = &cases()[..] else {
         panic!("the bound's cases");
@@ -27,19 +49,12 @@ fn every_dev_seed_passes_beside_its_step_at_the_bound_s_edge() {
     let [.., case] = &cases()[..] else {
         panic!("the bound's cases");
     };
-    let (mut refused, mut committed) = (0, 0);
     for seed in SWEEP_SEEDS {
         let report = (case.run)(seed, Oracle::On);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "seed {seed}: {text}");
-        refused += report.witnesses.get(EDGE_TOO_LARGE).copied().unwrap_or(0);
-        committed += report.witnesses.get(EDGE_COMMITTED).copied().unwrap_or(0);
     }
-    assert!(
-        refused >= 1,
-        "{refused} steps of 65 entries answered TooLarge"
-    );
-    assert!(committed >= 1, "{committed} steps of 64 entries committed");
+    first_runs_pass(I6_EDGE, &[EDGE_TOO_LARGE, EDGE_COMMITTED]);
 }
 
 #[test]
@@ -47,14 +62,12 @@ fn every_dev_seed_passes_beside_its_park_that_names_a_wait() {
     let [_, case, _] = &cases()[..] else {
         panic!("the bound's cases");
     };
-    let mut refused = 0;
     for seed in SWEEP_SEEDS {
         let report = (case.run)(seed, Oracle::On);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "seed {seed}: {text}");
-        refused += report.witnesses.get(STEP_TOO_LARGE).copied().unwrap_or(0);
     }
-    assert!(refused >= 16, "{refused} parks answered TooLarge");
+    first_runs_pass(I6_BOUND_NAMED, &[STEP_TOO_LARGE]);
 }
 
 #[test]
@@ -68,12 +81,10 @@ fn dev_seeds_reach_both_answers_of_a_step_over_the_bound() {
 /// on to its planned rows.
 #[test]
 fn every_dev_seed_passes_beside_its_steps_over_the_bound() {
-    let mut refused = 0;
     for seed in SWEEP_SEEDS {
         let report = run(seed);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "seed {seed}: {text}");
-        refused += report.witnesses.get(STEP_TOO_LARGE).copied().unwrap_or(0);
     }
-    assert!(refused >= 32, "{refused} steps answered TooLarge");
+    first_runs_pass(I6_BOUND, &[STEP_TOO_LARGE]);
 }

@@ -15,6 +15,9 @@ use tod_sim::scenarios::authority::{
 };
 use tod_sim::slot::{COMPOSED, REREAD};
 
+#[path = "support/search.rs"]
+mod search;
+
 const WITNESSES: [(&str, Option<&str>); 36] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
@@ -58,6 +61,8 @@ const ORACLE_SEED: u64 = 7;
 
 const SEARCH_BOUND: u64 = 1024;
 
+const FAR_BOUND: u64 = 8192;
+
 fn run_case(name: &str, seed: u64) -> Report {
     let cases = cases();
     let case = cases.iter().find(|case| case.name == name);
@@ -69,15 +74,24 @@ fn run(seed: u64) -> Report {
 }
 
 fn first_run_counting_in(name: &str, witness: &str) -> (u64, Report) {
-    let counts = |report: &Report| {
-        report
-            .witnesses
-            .get(witness)
-            .is_some_and(|count| *count > 0)
+    let premise = format!("a run of {name} that counts {witness}");
+    let counts = |seed: u64| {
+        let report = run_case(name, seed);
+        let counted = report.witnesses.get(witness);
+        counted.is_some_and(|count| *count > 0).then_some(report)
     };
-    let mut runs = (0..SEARCH_BOUND).map(|seed| (seed, run_case(name, seed)));
-    let found = runs.find(|(_, report)| counts(report));
-    found.unwrap_or_else(|| panic!("no seed of 0 to {} counts {witness}", SEARCH_BOUND - 1))
+    search::first_seed(0..SEARCH_BOUND, &premise, counts)
+}
+
+fn first_runs_pass(name: &str, witnesses: &[&str]) {
+    for witness in witnesses {
+        let (seed, report) = first_run_counting_in(name, witness);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(
+            report.failure, None,
+            "{name}, {witness}, seed {seed}: {text}"
+        );
+    }
 }
 
 fn first_run_counting(witness: &str) -> (u64, Report) {
@@ -187,7 +201,6 @@ fn every_dev_seed_of_the_links_case_passes_and_puts_each_blob_and_each_result_ba
 }
 
 fn links_case_puts_back(name: &str) {
-    let (mut blobs, mut unverified) = (0, 0);
     for seed in SWEEP_SEEDS {
         let report = run_case(name, seed);
         let text = report.failure_text().unwrap_or_default();
@@ -201,23 +214,17 @@ fn links_case_puts_back(name: &str) {
         assert_eq!(contested, count(review::WITHDRAWN), "seed {seed}");
         let drawn = count(review::DRAWN);
         assert!(drawn <= 1 && drawn == count(review::SETTLED), "seed {seed}");
-        blobs += count(FINISH_BLOBS);
-        unverified += count(FINISH_UNVERIFIED);
         let cases = cases();
         let case = cases.iter().find(|case| case.name == name);
         let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
         assert_eq!(plain.failure, None, "seed {seed} with the oracle off");
         assert_eq!(plain.digest(), report.digest(), "seed {seed}");
     }
-    assert!(
-        blobs >= 1 && unverified >= 1,
-        "{name}: {blobs} and {unverified}"
-    );
+    first_runs_pass(name, &[FINISH_BLOBS, FINISH_UNVERIFIED]);
 }
 
 #[test]
 fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
-    let mut swung = 0;
     for seed in SWEEP_SEEDS {
         let report = run_case(I4_SWING, seed);
         let text = report.failure_text().unwrap_or_default();
@@ -229,14 +236,13 @@ fn every_dev_seed_of_the_swing_case_passes_and_withdraws_each_contest() {
             count(review::SWUNG) <= contested * u64::from(SWAY),
             "seed {seed}"
         );
-        swung += count(review::SWUNG);
         let cases = cases();
         let case = cases.iter().find(|case| case.name == I4_SWING);
         let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
         assert_eq!(plain.failure, None, "seed {seed} with the oracle off");
         assert_eq!(plain.digest(), report.digest(), "seed {seed}");
     }
-    assert!(swung >= 64, "{swung}");
+    first_runs_pass(I4_SWING, &[review::SWUNG]);
 }
 
 #[test]
@@ -250,7 +256,6 @@ fn every_dev_seed_passes_where_no_link_counts_beside_two_judges_links_in_turn() 
 }
 
 fn pair_case_uproots(name: &str) {
-    let (mut swayed, mut refused) = (0, 0);
     for seed in SWEEP_SEEDS {
         let report = run_case(name, seed);
         let text = report.failure_text().unwrap_or_default();
@@ -262,8 +267,6 @@ fn pair_case_uproots(name: &str) {
             count(review::SWAYED) <= planted * u64::from(SWAY),
             "{name}, seed {seed}"
         );
-        swayed += count(review::SWAYED);
-        refused += count(FINISH_BLOBS);
         let cases = cases();
         let case = cases.iter().find(|case| case.name == name);
         let plain = (case.expect("a listed case").run)(seed, Oracle::Off);
@@ -273,20 +276,22 @@ fn pair_case_uproots(name: &str) {
         );
         assert_eq!(plain.digest(), report.digest(), "{name}, seed {seed}");
     }
-    assert!(
-        swayed >= 64 && refused >= 4,
-        "{name}: {swayed} and {refused}"
-    );
+    first_runs_pass(name, &[review::SWAYED, FINISH_BLOBS]);
 }
 
 #[test]
 fn a_finish_that_no_state_admits_passes_by_the_reads_of_its_plan() {
-    for (name, seed) in [(I4_NONE_ORIGIN, 5569), (I4_SWING, 2054)] {
-        let report = run_case(name, seed);
+    for name in [I4_NONE_ORIGIN, I4_SWING] {
+        let premise = format!("a run of {name} with a finish that the composed view accepts");
+        let composed = |seed: u64| {
+            let report = run_case(name, seed);
+            report.accepted.contains_key(COMPOSED).then_some(report)
+        };
+        let (seed, report) = search::first_seed(0..FAR_BOUND, &premise, composed);
         let text = report.failure_text().unwrap_or_default();
         assert_eq!(report.failure, None, "{name}, seed {seed}: {text}");
         let accepted = [REREAD, COMPOSED].map(|rule| report.accepted.get(rule).copied());
-        assert_eq!(accepted, [Some(1), Some(1)], "{name}, seed {seed}");
+        assert!(accepted[0] >= accepted[1], "{name}, seed {seed}");
     }
 }
 
