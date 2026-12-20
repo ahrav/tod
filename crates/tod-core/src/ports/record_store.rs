@@ -2244,6 +2244,15 @@ fn mixed_kinds_land_together(store: &dyn RecordStore, mint: &mut Mint) {
                     ..last.clone()
                 },
             ];
+            let rule = "the first flip is the last state with exposed negated alone";
+            assert_eq!(
+                flips[0],
+                Task {
+                    exposed: !last.exposed,
+                    ..last.clone()
+                },
+                "{rule}"
+            );
             for flipped in flips.map(Record::Task) {
                 let rule = "a Task keeps the facts of a put that leaves its state";
                 lands(store, put(&flipped, Expect::Version(version)), rule);
@@ -2392,11 +2401,18 @@ fn same_state_puts_keep_task_facts(store: &dyn RecordStore, mint: &mut Mint) {
         task.state = TaskState::Cancelled;
         put_new(store, &Record::Task(task.clone()));
         for version in [1, 2] {
+            let before = (task.exposed, task.read_private);
             if version == 1 {
                 task.exposed = !task.exposed;
             } else {
                 task.read_private = !task.read_private;
             }
+            let rule = "the put at version 1 flips exposed alone and the put at version 2 read_private alone";
+            assert_eq!(
+                (task.exposed != before.0, task.read_private != before.1),
+                (version == 1, version == 2),
+                "{rule}"
+            );
             let flipped = Record::Task(task.clone());
             let rule = "a Task keeps the facts of a put that leaves its state";
             lands(store, put(&flipped, Expect::Version(version)), rule);
@@ -3325,6 +3341,17 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
         created_at: Timestamp::from_millis(HIGH_TIME + 1_000),
         ..oldest.clone()
     });
+    let rule = "the refused lowering puts the oldest event at a created_at above 2^63";
+    assert!(
+        matches!(&lowered, Record::Event(event) if event.created_at > Timestamp::from_millis(HIGH_TIME)),
+        "{rule}"
+    );
+    let rule =
+        "the refused lowering puts the oldest event at a created_at below the summary's least time";
+    assert!(
+        matches!((&lowered, first.oldest()), (Record::Event(event), Some(least)) if event.created_at < least),
+        "{rule}"
+    );
     let failing = put(&lowered, Expect::Version(1)).put(conflicting.clone(), Expect::Version(1));
     let rule = "a lowered created_at beside a put that conflicts is refused";
     refused(
@@ -3357,6 +3384,8 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
             summary_of(2, Some(HIGH_TIME + 4_000)),
         ),
     ];
+    let rule = "the third step marks the oldest event Handled at the second step's time";
+    assert_eq!(steps[2].1, steps[1].1, "{rule}");
     for (version, (status, millis, expected)) in (1..).zip(steps) {
         oldest.status = status;
         oldest.created_at = Timestamp::from_millis(millis);
@@ -3555,6 +3584,10 @@ fn land_paged(
         Record::Task(task) if timed => with_token(&task, 7),
         wait => touched(&wait),
     };
+    let rule = "the second put of a task in an untimed fixture keeps the task's fencing token";
+    if let (false, Record::Task(old), Record::Task(new)) = (timed, &matching[middle], &again) {
+        assert_eq!(new.fencing_token, old.fencing_token, "{rule}");
+    }
     lands(
         store,
         put(&again, Expect::Version(1)),
@@ -3653,6 +3686,22 @@ fn correlation_fixture(store: &dyn RecordStore, mint: &mut Mint) -> Paged {
     let last = page.last().expect("a full first page");
     let span = page[0].record().key()..last.record().key();
     let inside = |record: &&Record| span.contains(&record.key());
+    let rule =
+        "the pending misses inside the first full page hold elsewhere, none and the twin id, twice";
+    let missed: Vec<Option<CorrelationId>> = others
+        .iter()
+        .filter(inside)
+        .filter_map(|record| match record {
+            Record::Event(Event {
+                status: EventStatus::Pending,
+                correlation_id,
+                ..
+            }) => Some(*correlation_id),
+            _ => None,
+        })
+        .collect();
+    let ids = [Some(elsewhere), None, Some(twin)];
+    assert_eq!(missed, [ids, ids].concat(), "{rule}");
     let twin = IndexEntry::PendingCorrelation(twin);
     let rule = "a pending event of the twin id stands inside the first full page";
     let held = |record: &Record| index_entries(record).contains(&twin);
@@ -6276,6 +6325,17 @@ fn due_read_holds_its_rules(
     let time = |record: &Record| index.time_of(record).expect("a match holds the index");
     let t = Timestamp::from_millis(DUE_AT);
     let throughs = [0, DUE_AT - 1, DUE_AT, DUE_AT + 1, u64::MAX].map(Timestamp::from_millis);
+    let rule = format!(
+        "{name}: the fixture's matches at or before the five cutoffs number 1, 2, 5, 7 and 8"
+    );
+    assert_eq!(
+        throughs.map(|through| matches
+            .iter()
+            .filter(|record| time(record) <= through)
+            .count()),
+        [1, 2, 5, 7, 8],
+        "{rule}"
+    );
     for through in throughs {
         let expected = filtered_due(store, index, through, None);
         for size in [PAGE_BOUND, 2, 1] {
@@ -6754,6 +6814,25 @@ mod tests {
         let one = PageLimit::new(1).expect("a limit of one");
         let rows = read_in_pages(&store, &PagedRead::Correlation(correlation), one, |_| {});
         assert_eq!(rows.len(), count, "a walk in pages of 1 reads every match");
+    }
+
+    #[test]
+    fn same_state_puts_store_two_cancelled_tasks_at_version_3() {
+        let store = InMemoryRecordStore::new();
+        let mut mint = Mint::new(Timestamp::from_millis(1_000), 1);
+        super::same_state_puts_keep_task_facts(&store, &mut mint);
+        let held: Vec<_> = scan(&store, RecordKind::Task)
+            .iter()
+            .map(|row| match row.record() {
+                Record::Task(task) => (task.state, row.version()),
+                other => panic!("a scan of tasks returns a {:?}", other.kind()),
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [(TaskState::Cancelled, 3), (TaskState::Cancelled, 3)],
+            "the helper leaves two Cancelled tasks at version 3"
+        );
     }
 
     #[test]

@@ -10,10 +10,12 @@ use std::{
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
+use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
+use tod_core::records::{DeliveryId, Position, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, RecordStore},
@@ -31,6 +33,7 @@ use tod_reference_reader::{Fault, Kind, Reader};
 use tod_store_sqlite::HostClock;
 
 use super::peer;
+use super::run::POSITIONS;
 use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
@@ -254,6 +257,17 @@ fn open(
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
+pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
+    use super::health::{Reason, refused};
+    let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
+    let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
+    let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+    let fns = super::host::HostFns::system();
+    let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
+    registered_in(&data, &opened, &Publish::new())?;
+    Ok(opened)
+}
+
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
 type Registered = Result<CompartmentId, super::health::Reason>;
 
@@ -301,14 +315,120 @@ fn registered_in(
         let found = format!("the blob of no bytes does not read back: {found}");
         return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
     }
-    let last = opened.spool.last(&setup::source());
-    let spool = super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
-    let last = last.map_err(spool)?;
+    let spool = at(super::layout::SPOOL);
+    let source = setup::source();
+    let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
+    let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
+        .map_err(unread())?;
     if cursor.position > last {
         let (stored, last) = (cursor.position.get(), last.get());
         let found = format!("the stored cursor {stored} stands past the last position {last}");
         let spool = at(super::layout::SPOOL);
         return Err(Refusal::new(Reason::Spool, spool.display(), found));
     }
+    let acked = opened.spool.acked(&source).map_err(unread())?.get();
+    let stored = cursor.position.get();
+    if !covered(stored, acked, last.get(), left) {
+        let found =
+            format!("the acknowledged position {acked} stands above the stored cursor {stored}");
+        return Err(Refusal::new(Reason::Spool, spool.display(), found));
+    }
+    held(opened, &source, (acked, stored), data)?;
     Ok(compartment)
+}
+
+fn spool_extent<E>(
+    last: impl FnOnce() -> Result<Position, E>,
+    left: impl FnOnce() -> Result<u64, E>,
+) -> Result<(Position, u64), E> {
+    let left = left()?;
+    Ok((last()?, left))
+}
+
+const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
+    let full_and_drained = acked == last && left == 0;
+    let acknowledged_nothing = acked.is_multiple_of(POSITIONS) && !full_and_drained;
+    cursor >= acked || acknowledged_nothing
+}
+
+fn held(
+    opened: &Opened,
+    source: &SourceId,
+    (acked, cursor): (u64, u64),
+    data: &Path,
+) -> Result<(), super::health::Refusal> {
+    use super::health::{Reason, Refusal, refused_at};
+    let spool = data.join(super::layout::SPOOL);
+    let (mut after, mut at) = (Position::START, acked);
+    while at < cursor {
+        let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
+        let batch = opened.spool.read(source, after, count);
+        let batch = batch.map_err(refused_at(Reason::Spool, data, super::layout::SPOOL))?;
+        let (read, end) = (batch.arrivals().len(), batch.position().get());
+        if read != count || end.checked_sub(at) != u64::try_from(count).ok() {
+            let found = format!(
+                "the read behind position {at} answers {read} of {count} deliveries and ends at position {end}"
+            );
+            return Err(Refusal::new(Reason::Spool, spool.display(), found));
+        }
+        for arrival in batch.arrivals() {
+            at += 1;
+            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+            let event = opened.records.event_by_delivery(&delivery);
+            if event
+                .map_err(refused_at(Reason::Stores, data, crate::stores::RECORDS))?
+                .is_none()
+            {
+                let found = format!(
+                    "the delivery at position {at}, under the stored cursor {cursor}, has no event"
+                );
+                return Err(Refusal::new(Reason::Spool, spool.display(), found));
+            }
+        }
+        after = batch.position();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covered;
+
+    #[test]
+    fn appends_between_extent_reads_do_not_turn_an_unacknowledged_spool_into_a_drained_one() {
+        use super::{POSITIONS, Position, spool_extent};
+        use std::cell::Cell;
+        let base = 5 * POSITIONS;
+        let appended = Cell::new(0);
+        let (last, left) = spool_extent(
+            || Ok::<_, ()>(Position::new(base + appended.replace(POSITIONS)).unwrap()),
+            || Ok(POSITIONS - appended.replace(POSITIONS)),
+        )
+        .unwrap();
+        assert!(covered(0, base, last.get(), left));
+    }
+
+    #[test]
+    fn the_cursor_covers_the_acknowledged_position_or_the_spool_acknowledged_nothing() {
+        const B: u64 = 5 << 20;
+        let range = 1 << 20;
+        let rows = [
+            ((0, B, B, range), true),
+            ((0, B, B + 2, range - 2), true),
+            ((B, B, B, range), true),
+            ((B + 2, B, B + 2, range - 2), true),
+            ((B + 2, B + 2, B + 4, range - 4), true),
+            ((B - (2 << 20) + 7, B, B, range), true),
+            ((0, B, B + range, 0), true),
+            ((B + 1, B + 2, B + 2, range - 2), false),
+            ((0, B + 2, B + 2, range - 2), false),
+            ((B, B + 3, B + 3, range - 3), false),
+            ((0, B + range / 2, B + range / 2, range / 2), false),
+            ((0, B + range, B + range, 0), false),
+        ];
+        for ((cursor, acked, last, left), answer) in rows {
+            let row = (cursor, acked, last, left);
+            assert_eq!(covered(cursor, acked, last, left), answer, "{row:?}");
+        }
+    }
 }

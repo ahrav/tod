@@ -1525,8 +1525,7 @@ fn a_put_that_loses_a_race_for_its_payload_changes_no_row() {
     assert_eq!(
         route,
         [
-            "select", "ran", "begin", "rival", "ran", "insert", "ran", "select", "ran", "commit",
-            "ran"
+            "select", "ran", "begin", "rival", "ran", "insert", "ran", "commit", "ran"
         ],
         "the put's first probe ran ahead of the rival's write, and one upsert ran behind its BEGIN"
     );
@@ -14528,4 +14527,253 @@ mod admission {
         drop(store);
         dir.finish();
     }
+}
+
+type Ran = std::sync::Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;
+
+fn traced(path: &Path) -> (rusqlite::Connection, Ran) {
+    let mut connection = open_file(path).expect("open the file");
+    let ran = recorded(&mut connection);
+    (connection, ran)
+}
+
+fn recorded(connection: &mut rusqlite::Connection) -> Ran {
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let ran = Ran::default();
+    let sink = std::sync::Arc::clone(&ran);
+    let record = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let run = statement.get_status(StatementStatus::Run);
+            let recompiled = statement.get_status(StatementStatus::RePrepare);
+            let mut ran = sink.lock().expect("the trace's record");
+            ran.push((statement.sql().into_owned(), run, recompiled));
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(record))
+        .expect("install the trace");
+    ran
+}
+
+fn taken(ran: &Ran) -> Vec<(String, i32, i32)> {
+    std::mem::take(&mut *ran.lock().expect("the trace's record"))
+}
+
+#[test]
+fn the_kept_statements_of_an_adopted_handle_run_with_no_compile_past_their_first_use() {
+    let at = compartment(75);
+    let (dir, root) = stored("the_kept_statements_of_an_adopted_handle", at, b"stored");
+    let store = open(&root);
+    let (connection, ran) = traced(&store.path(at));
+    store.adopt(at, connection).expect("adopt the connection");
+    taken(&ran);
+    for payload in [&b"first"[..], b"second", b"stored"] {
+        let hash = ContentHash::of(payload);
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())));
+    }
+    let batch: [&[u8]; 2] = [b"third", b"fourth"];
+    let hashes = batch.map(ContentHash::of);
+    assert_eq!(store.put_batch(at, &batch), Ok(hashes.to_vec()));
+    let mut outside = taken(&ran);
+    let second = ContentHash::of(b"second");
+    let mut bounded = Vec::new();
+    for bound in 1..=17_u64 {
+        let expected = if bound < 6 {
+            BoundedBlob::Longer(6)
+        } else {
+            BoundedBlob::Within(b"second".to_vec())
+        };
+        assert_eq!(store.get_within(at, &second, bound), Ok(expected));
+        bounded.push(taken(&ran));
+    }
+    assert_eq!(store.put(at, b"fifth"), Ok(ContentHash::of(b"fifth")));
+    assert_eq!(store.get(at, &second), Ok(Some(b"second".to_vec())));
+    outside.extend(taken(&ran));
+    let all = outside.iter().chain(bounded.iter().flatten());
+    let recompiled: Vec<_> = all.filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = std::collections::BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &outside {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let each: Vec<Vec<i32>> = bounded
+        .iter()
+        .map(|read| read.iter().map(|(_, run, _)| *run).collect())
+        .collect();
+    assert_eq!(
+        each,
+        vec![vec![1]; 17],
+        "each read within a bound runs one new statement"
+    );
+    assert!(
+        !runs.is_empty(),
+        "the trace shows no unbounded data statements"
+    );
+    println!(
+        "the trace showed {} data texts outside the reads within a bound",
+        runs.len()
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_put_rechecks_the_payload_after_a_rival_inserts_it() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    let at = compartment(69);
+    let (dir, root) = stored("recheck_after_rival_insert", at, b"stored");
+    let store = open(&root);
+    let path = store.path(at);
+    let (connection, ran) = traced(&path);
+    store.adopt(at, connection).expect("adopt the connection");
+    let hash = ContentHash::of(NAMED);
+    let rival = open_file(&path).expect("open the rival connection");
+    let before = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("adopted compartment");
+        entry
+            .connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    rival
+                        .execute(
+                            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+                            rusqlite::params![&hash.as_bytes()[..], NAMED],
+                        )
+                        .expect("the rival inserts before the write lock");
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        entry.connection.total_changes()
+    };
+    taken(&ran);
+    assert_eq!(store.put(at, NAMED), Ok(hash));
+    assert_eq!(store.lock().open[&at].connection.total_changes(), before);
+    let statements = taken(&ran);
+    let steps: Vec<_> = statements
+        .iter()
+        .map(|(sql, run, _)| (sql.split_whitespace().next().unwrap_or_default(), *run))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("SELECT", 1),
+            ("BEGIN", 1),
+            ("INSERT", 1),
+            ("SELECT", 2),
+            ("COMMIT", 1)
+        ]
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn an_authorizer_installed_behind_a_kept_read_hides_the_payload_from_the_next_get() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let at = compartment(76);
+    let (dir, root) = stored("an_authorizer_installed_behind_a_kept_read", at, b"kept");
+    let hash = ContentHash::of(b"kept");
+    let store = open(&root);
+    assert_eq!(store.get(at, &hash), Ok(Some(b"kept".to_vec())));
+    let ran = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("the compartment is open");
+        let ran = recorded(&mut entry.connection);
+        entry
+            .connection
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "blob",
+                    column_name: "hash",
+                } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            }))
+            .expect("install the authorizer");
+        ran
+    };
+    assert_eq!(store.get(at, &hash), Ok(None));
+    let counters: Vec<(i32, i32)> = taken(&ran)
+        .into_iter()
+        .map(|(_, run, recompiled)| (run, recompiled))
+        .collect();
+    assert_eq!(
+        counters,
+        [(2, 1)],
+        "the kept read runs again, compiled once more"
+    );
+    assert_eq!(store.fault(), None);
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn the_kept_statements_of_a_lazily_opened_compartment_run_with_no_compile_past_their_first_use() {
+    let at = compartment(77);
+    let (dir, root) = stored(
+        "the_kept_statements_of_a_lazily_opened_compartment",
+        at,
+        b"stored",
+    );
+    let store = open(&root);
+    let held = ContentHash::of(b"stored");
+    let within = store.get_within(at, &held, 64);
+    assert_eq!(within, Ok(BoundedBlob::Within(b"stored".to_vec())));
+    let ran = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("the compartment is open");
+        recorded(&mut entry.connection)
+    };
+    for payload in [&b"stored"[..], b"first", b"second"] {
+        let hash = ContentHash::of(payload);
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())));
+    }
+    let ran = taken(&ran);
+    let recompiled: Vec<_> = ran.iter().filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = std::collections::BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &ran {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let first = runs.values().next().map(|counted| counted[0]);
+    assert_eq!(first, Some(1), "the trace shows the data statements");
+    println!("the trace showed {} data texts", runs.len());
+    drop(store);
+    dir.finish();
 }

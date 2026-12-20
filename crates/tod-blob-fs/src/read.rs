@@ -10,6 +10,11 @@ use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
 
+enum Sql<'a> {
+    Kept(&'static str),
+    AtUse(&'a str),
+}
+
 pub(crate) fn read_within(bound: i64) -> String {
     format!(
         "SELECT octet_length(data), CASE WHEN octet_length(data) <= {bound} THEN data END FROM blob WHERE hash = ?1;"
@@ -22,7 +27,8 @@ impl FsBlobStore {
         compartment: CompartmentId,
         hash: &ContentHash,
     ) -> Result<Option<Vec<u8>>, PortError> {
-        let data = self.read(compartment, READ, [&hash.as_bytes()[..]], |row| {
+        let key = [&hash.as_bytes()[..]];
+        let data = self.read(compartment, Sql::Kept(READ), key, |row| {
             Ok(row.get_ref(0)?.as_blob().ok().map(<[u8]>::to_vec))
         })?;
         data.map(|data| checked(data, hash)).transpose()
@@ -36,7 +42,7 @@ impl FsBlobStore {
     ) -> Result<BoundedBlob, PortError> {
         let bound = i64::try_from(bound).unwrap_or(i64::MAX);
         let key = [&hash.as_bytes()[..]];
-        let read = self.read(compartment, &read_within(bound), key, |row| {
+        let read = self.read(compartment, Sql::AtUse(&read_within(bound)), key, |row| {
             let reported = row.get::<_, i64>(0)?;
             Ok(match row.get_ref(1)? {
                 ValueRef::Blob(cell) => {
@@ -56,7 +62,7 @@ impl FsBlobStore {
     fn read<T>(
         &self,
         compartment: CompartmentId,
-        sql: &str,
+        sql: Sql<'_>,
         params: impl Params,
         map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
@@ -78,8 +84,14 @@ impl FsBlobStore {
                     Ok(())
                 };
                 used.and_then(|()| {
-                    let row = entry.connection.query_row(sql, params, map_row);
-                    row.optional()
+                    let connection = &entry.connection;
+                    let read = match sql {
+                        Sql::Kept(sql) => connection
+                            .prepare_cached(sql)
+                            .and_then(|mut statement| statement.query_row(params, map_row)),
+                        Sql::AtUse(sql) => connection.query_row(sql, params, map_row),
+                    };
+                    read.optional()
                         .map_err(|error| read_failure("read the payload", &error))
                 })
             }

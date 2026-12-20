@@ -55,6 +55,8 @@ const LOG_LENGTH: &str = "check the log's length";
 /// and in `crates/tod-intake-spool/src/lib.rs` does.
 const MAX_FRAMES: u64 = 4_096 * (u16::MAX as u64 - 8) + 4_062;
 const NO_CHECKPOINT_ON_CLOSE: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+const STABLE_PLANS: DbConfig = DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+const PLANS: &str = "turn on the planner stability setting";
 
 impl FsBlobStore {
     /// `adopt` runs the checks of a compartment's file on a connection the caller opened on
@@ -73,7 +75,8 @@ impl FsBlobStore {
     /// `first_use` holds the handle's lock.
     /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
     /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
-    /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
+    /// settings; `adopt` turns `SQLITE_DBCONFIG_ENABLE_QPSG` on, sets `synchronous` from the marker and
+    /// `read_uncommitted` to 0 and reads both back,
     /// clears the main file's chunk size, sets `mmap_size` to 0 and reads it back, and sets `max_page_count` to
     /// the page cap, or keeps the connection's own limit where that is lower, and reads the engine's answer, so
     /// a put past the cap fails as a full file. The cap is set once at admission, and the engine raises a
@@ -323,6 +326,9 @@ impl FsBlobStore {
             self.bound.length(file.len())?;
             self.sweep(&path, &file)?;
         }
+        connection
+            .set_db_config(STABLE_PLANS, true)
+            .map_err(OpenError::engine(PLANS))?;
         connection
             .file_control(Some(rusqlite::MAIN_DB), FileControl::ChunkSize(&mut 0))
             .map_err(OpenError::engine(CHUNK))?;

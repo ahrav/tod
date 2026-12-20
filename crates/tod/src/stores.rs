@@ -3,8 +3,10 @@
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
 //!
-//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
-//! to their caller.
+//! A caller takes an exclusive advisory lock on a directory through `lock` or `lock_within`; `create` and `open`
+//! leave every lock to their caller.
+//!
+//! The caller holds the root's lock while it runs `drop_logs` before `open` or `open_on`.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -42,11 +44,37 @@ pub enum Error {
     Root(ErrorKind),
     /// The record store's adapter returned a handle whose `fault()` names this fault.
     Quarantined(tod_store_sqlite::Fault),
+    /// `drop_logs` returns `Held` with the main file when `sole` returns an error for the main file or its log,
+    /// or when `leased` returns `Ok(false)` or `Err(_)` for either file.
+    Held(PathBuf),
+    /// `drop_logs` returns `Log` with the main file and the error's kind when `advise` fails on its log.
+    Log(PathBuf, ErrorKind),
+}
+
+impl Error {
+    /// `is_newer` is true for `Records(NewerFormLevel)` and `Records(NewerLayout)`, for which `source` is `None`.
+    #[must_use]
+    pub const fn is_newer(&self) -> bool {
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+        matches!(
+            self,
+            Self::Records(NewerFormLevel { .. } | NewerLayout { .. })
+        )
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
         match self {
+            Self::Records(NewerFormLevel { found, known }) => write!(
+                f,
+                "the record store's form level {found} is newer than this binary's form level {known}"
+            ),
+            Self::Records(NewerLayout { found, known }) => write!(
+                f,
+                "the record store's layout {found} is newer than this binary's layout {known}"
+            ),
             Self::Records(_) => f.write_str("the record store's adapter refused the store"),
             Self::Blobs(_) => f.write_str("the blob store's adapter refused the store"),
             Self::OneOfTwo => f.write_str("the root holds one store of the two"),
@@ -55,6 +83,10 @@ impl fmt::Display for Error {
             Self::Quarantined(fault) => {
                 write!(f, "the record store's handle is quarantined: {fault}")
             }
+            Self::Held(main) => write!(f, "no sole lease stood on {} or its log", main.display()),
+            Self::Log(main, kind) => {
+                write!(f, "the advice on the log of {}: {kind}", main.display())
+            }
         }
     }
 }
@@ -62,6 +94,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            _ if self.is_newer() => None,
             Self::Records(error) => Some(error),
             Self::Blobs(error) => Some(error),
             _ => None,
@@ -147,6 +180,73 @@ pub fn open_on(root: &Path, clock: HostClock) -> Result<Stores, Error> {
 /// `create` and `open` return `Error::Quarantined` when the adapter returns a faulted handle.
 pub fn check_fault(records: &SqliteStore) -> Result<(), Error> {
     records.fault().map(Error::Quarantined).map_or(Ok(()), Err)
+}
+
+pub fn main_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let root = resolve(root)?;
+    check_private_root(&root)?;
+    for store in [RECORDS, BLOBS] {
+        match fs::symlink_metadata(root.join(store)) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(found) if !found.is_dir() => return Err(ErrorKind::NotADirectory.into()),
+            Ok(_) => {}
+        }
+    }
+    let mut mains = Vec::new();
+    match fs::read_dir(root.join(BLOBS)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        listing => {
+            for entry in listing? {
+                let name = entry?.file_name();
+                if tod_blob_fs::is_compartment_file(&name) {
+                    mains.push(root.join(BLOBS).join(name));
+                }
+            }
+        }
+    }
+    mains.sort();
+    mains.push(root.join(RECORDS).join(tod_store_sqlite::FILE_NAME));
+    Ok(mains)
+}
+
+pub fn drop_logs(
+    mains: &[PathBuf],
+    sole: fn(&Path) -> io::Result<Option<File>>,
+    advise: fn(&File) -> io::Result<bool>,
+    leased: fn(&File) -> io::Result<bool>,
+) -> Result<(), Error> {
+    let mut held = Vec::new();
+    for main in mains {
+        let log = log_of(main);
+        match fs::symlink_metadata(&log) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Ok(found) if found.len() == 0 => continue,
+            _ => {}
+        }
+        let Some(main_lease) = sole(main).map_err(|_| Error::Held(main.clone()))? else {
+            return Ok(());
+        };
+        let Some(log_lease) = sole(&log).map_err(|_| Error::Held(main.clone()))? else {
+            return Ok(());
+        };
+        held.push((main, main_lease, log_lease));
+    }
+    for (main, _, log_lease) in &held {
+        advise(log_lease).map_err(|error| Error::Log((*main).clone(), error.kind()))?;
+    }
+    for (main, main_lease, log_lease) in &held {
+        if !(leased(main_lease).unwrap_or(false) && leased(log_lease).unwrap_or(false)) {
+            return Err(Error::Held((*main).clone()));
+        }
+    }
+    Ok(())
+}
+
+fn log_of(main: &Path) -> PathBuf {
+    let mut log = main.as_os_str().to_owned();
+    log.push("-wal");
+    PathBuf::from(log)
 }
 
 fn root_error(error: io::Error) -> Error {
@@ -246,7 +346,33 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
 #[derive(Debug)]
 #[must_use = "dropping the value closes the lock's descriptor"]
 pub struct Lock {
-    _dir: File,
+    dir: File,
+}
+
+impl Lock {
+    /// `holds` resolves `dir` as `lock` does and returns `true` exactly when the resolved directory and the held
+    /// descriptor have the same device and inode.
+    ///
+    /// # Errors
+    ///
+    /// `holds` returns the error of reading the descriptor's metadata, of resolving `dir` or of reading the
+    /// metadata of the directory it names.
+    pub fn holds(&self, dir: &Path) -> io::Result<bool> {
+        let held = self.dir.metadata()?;
+        let named = fs::metadata(resolve(dir)?.join("."))?;
+        Ok(Self::matches_identity(&held, (named.dev(), named.ino())))
+    }
+
+    fn matches_identity(held: &Metadata, named: (u64, u64)) -> bool {
+        (held.dev(), held.ino()) == named
+    }
+
+    /// `stands` returns `true` when `dir` resolves to the leased directory (same device and inode). A mismatch or
+    /// lookup error yields `false`.
+    #[must_use]
+    pub fn stands(&self, dir: &Path) -> bool {
+        self.holds(dir).unwrap_or(false)
+    }
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -254,7 +380,8 @@ pub struct Lock {
 pub enum Unlocked {
     /// Another open of the directory holds its lock.
     Held,
-    /// Resolving or opening the directory, or the lock call, failed with this kind.
+    /// The directory or lock operation failed with this kind. `NotFound` also means that a retry acquired the
+    /// lock on a directory whose path now names a different directory.
     Failed(ErrorKind),
 }
 
@@ -268,14 +395,39 @@ pub enum Unlocked {
 /// `lock` returns `Held` where another open of the directory holds its lock, and `Failed` with the error's kind
 /// where `dir` does not resolve or open as a directory or where the lock call fails.
 pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
+    lock_within(dir, 0, || {})
+}
+
+/// `lock_within` opens `dir` once and uses that one descriptor for every ask of the lock. Where another open of
+/// the directory holds the lock, it calls `pause` and asks again, at most `tries` more times.
+///
+/// # Errors
+///
+/// `lock_within` returns `Held` where another open still holds the lock at its last ask, and `Failed` with the
+/// error's kind at once where `dir` does not resolve or open as a directory or where a lock call fails.
+pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lock, Unlocked> {
     let failed = |error: io::Error| Unlocked::Failed(error.kind());
     let path = resolve(dir).map_err(failed)?.join(".");
-    let dir = File::open(path).map_err(failed)?;
-    match dir.try_lock() {
-        Ok(()) => Ok(Lock { _dir: dir }),
-        Err(TryLockError::WouldBlock) => Err(Unlocked::Held),
-        Err(TryLockError::Error(error)) => Err(failed(error)),
+    let dir = File::open(&path).map_err(failed)?;
+    let mut left = tries;
+    loop {
+        match dir.try_lock() {
+            Ok(()) if left == tries => return Ok(Lock { dir }),
+            Ok(()) => return named(dir, &path).map_err(failed),
+            Err(TryLockError::WouldBlock) if left > 0 => left -= 1,
+            Err(TryLockError::WouldBlock) => return Err(Unlocked::Held),
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+        pause();
     }
+}
+
+fn named(dir: File, path: &Path) -> io::Result<Lock> {
+    let (held, named) = (dir.metadata()?, fs::metadata(path)?);
+    if Lock::matches_identity(&held, (named.dev(), named.ino())) {
+        return Ok(Lock { dir });
+    }
+    Err(ErrorKind::NotFound.into())
 }
 
 fn one_of_two(root: &Path) -> Result<bool, Error> {
@@ -467,7 +619,7 @@ mod tests {
     use std::io::{ErrorKind, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use std::sync::Arc;
 
@@ -1129,5 +1281,338 @@ mod tests {
         }
         case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn holds_answers_whether_the_path_still_names_the_locked_directory() {
+        let case = scratch("holds");
+        let (dir, aside) = (case.path().join("data"), case.path().join("data.old"));
+        fs::create_dir(&dir).expect("a directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let held = |path| lease.holds(path).map_err(|error| error.kind());
+        assert_eq!(held(&dir), Ok(true), "the locked directory");
+        fs::rename(&dir, &aside).expect("the directory moves aside");
+        fs::create_dir(&dir).expect("a new directory at its name");
+        assert_eq!(held(&dir), Ok(false), "a new directory at the name");
+        assert_eq!(held(&aside), Ok(true), "the directory at its new name");
+        fs::remove_dir(&dir).expect("the new directory is removed");
+        fs::rename(&aside, &dir).expect("the first directory is put back");
+        assert_eq!(held(&dir), Ok(true), "the first directory put back");
+        let absent = case.path().join("absent");
+        assert_eq!(held(&absent), Err(ErrorKind::NotFound), "a name of nothing");
+        let file = case.path().join("file");
+        fs::write(&file, "x").expect("a regular file");
+        let other = Err(ErrorKind::NotADirectory);
+        assert_eq!(held(&file), other, "a name of a regular file");
+        drop(lease);
+        case.remove(&[file], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn stands_is_true_for_the_locked_directory_and_false_for_another_and_for_a_failed_read() {
+        let case = scratch("stands");
+        let (dir, other) = (case.path().join("data"), case.path().join("other"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::create_dir(&other).expect("another directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let absent = case.path().join("absent");
+        let read = lease.holds(&absent).map_err(|error| error.kind());
+        assert_eq!(read, Err(ErrorKind::NotFound), "a read that fails");
+        let answers = [&dir, &other, &absent].map(|path| lease.stands(path));
+        assert_eq!(answers, [true, false, false]);
+        drop(lease);
+        case.remove(&[], &[dir, other, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn holds_tells_two_devices_apart_where_their_inode_numbers_are_equal() {
+        let roots = ["/proc", "/sys", "/dev/shm", "/dev", "/run"];
+        let read = |root: &&'static str| {
+            let found = fs::metadata(root).ok()?;
+            Some((*root, found.dev(), found.ino()))
+        };
+        let found: Vec<(&str, u64, u64)> = roots.iter().filter_map(read).collect();
+        let pair = found.iter().find_map(|(held, dev, ino)| {
+            let other = |(_, other, number): &&(&str, u64, u64)| number == ino && other != dev;
+            Some((*held, found.iter().find(other)?.0))
+        });
+        let Some((held, named)) = pair else {
+            eprintln!("passed over: no two mounted roots with one inode number on two devices");
+            return;
+        };
+        let dir = File::open(held).expect("a mounted root opens");
+        let lease = super::Lock { dir };
+        let holds = |path: &str| lease.holds(Path::new(path)).map_err(|error| error.kind());
+        assert_eq!(holds(named), Ok(false), "{named} against {held}");
+        assert_eq!(holds(held), Ok(true), "{held} against itself");
+        assert!(
+            !lease.stands(Path::new(named)),
+            "stands: {named} against {held}"
+        );
+    }
+
+    #[test]
+    fn matches_identity_takes_the_device_with_the_inode() {
+        let held = fs::metadata(".").expect("the working directory");
+        let matches = |dev| super::Lock::matches_identity(&held, (dev, held.ino()));
+        assert!(matches(held.dev()));
+        assert!(!matches(held.dev() ^ 1));
+    }
+
+    #[test]
+    fn main_files_refuses_a_linked_store_and_a_root_a_group_can_write() {
+        let case = scratch("mains");
+        let root = case.path().to_path_buf();
+        let (records, blobs) = (root.join(RECORDS), root.join(BLOBS));
+        let target = root.join("target");
+        let target_log = target.join("store.db-wal");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&target)
+            .expect("a directory");
+        fs::write(&target_log, "x").expect("a log that holds bytes");
+        let refused = |path: &Path| super::main_files(path).map_err(|error| error.kind());
+        symlink(&target, &records).expect("a linked record store");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::NotADirectory),
+            "linked records"
+        );
+        fs::remove_file(&records).expect("the link is removed");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&records)
+            .expect("the record store's directory");
+        symlink(&target, &blobs).expect("a linked blob store");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::NotADirectory),
+            "linked blobs"
+        );
+        fs::remove_file(&blobs).expect("the link is removed");
+        let record_main = records.join(tod_store_sqlite::FILE_NAME);
+        assert_eq!(refused(&root), Ok(vec![record_main.clone()]), "no blobs");
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&blobs)
+            .expect("the blob store's directory");
+        assert_eq!(refused(&root), Ok(vec![record_main]), "empty blobs");
+        fs::set_permissions(&root, Permissions::from_mode(0o770)).expect("a group bit");
+        assert_eq!(
+            refused(&root),
+            Err(ErrorKind::PermissionDenied),
+            "a group can write"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the owner's bits");
+        case.remove(&[target_log], &[target, records, blobs, root.clone()])
+            .expect("the case's names are removed");
+    }
+
+    static ADVISED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn a_log_whose_length_does_not_read_ends_the_step_with_no_advice() {
+        let case = scratch("unread-log");
+        let proven = case.path().join("a.db");
+        let proven_log = case.path().join("a.db-wal");
+        let long = case.path().join("b".repeat(252));
+        for file in [&proven, &long] {
+            fs::write(file, "").expect("a main file");
+        }
+        fs::write(&proven_log, "x").expect("a log that holds bytes");
+        let unread = fs::symlink_metadata(format!("{}-wal", long.display()));
+        assert_eq!(
+            unread.map(|_| ()).map_err(|error| error.kind()),
+            Err(ErrorKind::InvalidFilename),
+            "the long main file's log"
+        );
+        let answer = super::drop_logs(
+            &[proven.clone(), long.clone()],
+            |path| Ok(File::open(path).ok()),
+            |_| {
+                ADVISED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(true)
+            },
+            |_| Ok(true),
+        );
+        assert_eq!(answer, Ok(()));
+        assert_eq!(ADVISED.load(std::sync::atomic::Ordering::Relaxed), 0);
+        case.remove(&[proven, proven_log, long], &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    static CALLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    fn called(call: String) {
+        CALLS.lock().expect("the list of calls").push(call);
+    }
+
+    #[test]
+    fn a_log_of_one_byte_is_leased_and_a_store_whose_log_is_absent_or_empty_opens_no_file() {
+        let case = scratch("short-logs");
+        let [absent, empty, short] = ["a.db", "b.db", "c.db"].map(|name| case.path().join(name));
+        let log = |main: &Path| PathBuf::from(format!("{}-wal", main.display()));
+        for main in [&absent, &empty, &short] {
+            fs::write(main, "").expect("a main file");
+        }
+        fs::write(log(&empty), "").expect("a log that holds no byte");
+        fs::write(log(&short), "x").expect("a log of one byte");
+        let sole: fn(&Path) -> std::io::Result<Option<File>> = |path| {
+            called(format!("sole {}", path.display()));
+            File::open(path).map(Some)
+        };
+        let leased: fn(&File) -> std::io::Result<bool> = |_| {
+            called("leased".to_owned());
+            Ok(true)
+        };
+        let answer = super::drop_logs(
+            &[absent.clone(), empty.clone(), short.clone()],
+            sole,
+            |_| {
+                called("advise".to_owned());
+                Ok(true)
+            },
+            leased,
+        );
+        assert_eq!(answer, Ok(()));
+        let expected = [
+            format!("sole {}", short.display()),
+            format!("sole {}", log(&short).display()),
+            "advise".to_owned(),
+            "leased".to_owned(),
+            "leased".to_owned(),
+        ];
+        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
+        assert_eq!(calls, expected);
+        let refused = super::drop_logs(
+            std::slice::from_ref(&short),
+            sole,
+            |_| {
+                called("advise".to_owned());
+                Err(ErrorKind::TimedOut.into())
+            },
+            leased,
+        );
+        assert_eq!(refused, Err(Error::Log(short.clone(), ErrorKind::TimedOut)));
+        let calls = std::mem::take(&mut *CALLS.lock().expect("the list of calls"));
+        assert_eq!(calls, expected[..3], "no read back behind a failed advice");
+        let files = [log(&empty), log(&short), absent, empty, short];
+        case.remove(&files, &[case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn main_files_judges_ahead_of_its_listing_and_answers_the_compartments_by_name() {
+        let case = scratch("mains-order");
+        let root = case.path().to_path_buf();
+        let (records, blobs) = (root.join(RECORDS), root.join(BLOBS));
+        for dir in [&records, &blobs] {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dir)
+                .expect("a store's directory");
+        }
+        let answer = |path: &Path| super::main_files(path).map_err(|error| error.kind());
+        let name = |digit: &str| format!("{}.db", digit.repeat(32));
+        let made = ["2", "0", "3", "1"].map(|digit| blobs.join(name(digit)));
+        let others = [
+            "LAYOUT".to_owned(),
+            format!("{}-wal", name("0")),
+            format!("{}-shm", name("0")),
+            "stray.db".to_owned(),
+        ]
+        .map(|name| blobs.join(name));
+        for file in made.iter().chain(&others) {
+            fs::write(file, "").expect("a file under blobs");
+        }
+        let mut expected: Vec<PathBuf> = ["0", "1", "2", "3"]
+            .map(|digit| blobs.join(name(digit)))
+            .to_vec();
+        expected.push(records.join(tod_store_sqlite::FILE_NAME));
+        assert_eq!(answer(&root), Ok(expected), "four compartments");
+        for file in made.iter().chain(&others) {
+            fs::remove_file(file).expect("the file is removed");
+        }
+        fs::set_permissions(&blobs, Permissions::from_mode(0o300)).expect("no read bit");
+        let unlisted = fs::read_dir(&blobs).map(drop).map_err(|error| error.kind());
+        let unread = answer(&root);
+        fs::set_permissions(&blobs, Permissions::from_mode(0o700)).expect("the owner's bits");
+        if unlisted == Err(ErrorKind::PermissionDenied) {
+            assert_eq!(
+                unread,
+                Err(ErrorKind::PermissionDenied),
+                "a listing that fails"
+            );
+        } else {
+            assert_eq!(
+                unlisted,
+                Ok(()),
+                "the case's own listing of blobs at mode 0300"
+            );
+            eprintln!(
+                "passed over: blobs at mode 0300: this process lists a directory of mode 0300"
+            );
+        }
+        fs::remove_dir(&blobs).expect("the directory is removed");
+        symlink(BLOBS, &blobs).expect("a link that leads to itself");
+        assert_eq!(
+            answer(&root),
+            Err(ErrorKind::NotADirectory),
+            "the stores ahead of the listing"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o770)).expect("a group bit");
+        assert_eq!(
+            answer(&root),
+            Err(ErrorKind::PermissionDenied),
+            "the root ahead of the stores"
+        );
+        fs::set_permissions(&root, Permissions::from_mode(0o700)).expect("the owner's bits");
+        case.remove(&[blobs], &[records, root.clone()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn the_steps_refusals_name_the_main_file() {
+        let main = Path::new("/root/records/store.db").to_path_buf();
+        assert_eq!(
+            Error::Held(main.clone()).to_string(),
+            "no sole lease stood on /root/records/store.db or its log"
+        );
+        assert_eq!(
+            Error::Log(main, ErrorKind::Other).to_string(),
+            "the advice on the log of /root/records/store.db: other error"
+        );
+    }
+
+    #[test]
+    fn a_newer_record_store_names_both_numbers_and_hands_on_no_source() {
+        use std::error::Error as _;
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+
+        let rows = [
+            (
+                Error::Records(NewerFormLevel { found: 3, known: 2 }),
+                "the record store's form level 3 is newer than this binary's form level 2",
+            ),
+            (
+                Error::Records(NewerLayout { found: 5, known: 4 }),
+                "the record store's layout 5 is newer than this binary's layout 4",
+            ),
+        ];
+        for (error, text) in rows {
+            assert!(error.is_newer(), "{text}");
+            assert_eq!(error.to_string(), text);
+            assert!(error.source().is_none(), "{text}");
+        }
+        let others = [
+            Error::Records(tod_store_sqlite::OpenError::PathExists),
+            Error::Blobs(tod_blob_fs::OpenError::NewerLayout { found: 3 }),
+        ];
+        for error in others {
+            assert!(!error.is_newer(), "{error:?}");
+            assert!(error.source().is_some(), "{error:?}: the adapter's error");
+        }
     }
 }

@@ -150,14 +150,15 @@ impl FsBlobStore {
         }
         for (hash, bytes) in &unstored {
             guard
-                .execute(UPSERT, params![&hash.as_bytes()[..], bytes])
+                .prepare_cached(UPSERT)
+                .and_then(|mut upsert| upsert.execute(params![&hash.as_bytes()[..], bytes]))
                 .map_err(|error| write_failure("write the payload", &error, false))?;
             check(holds(connection, hash, bytes))?;
         }
         // A row's write can change another row of the call through a trigger.
         if let ([_, _, ..], Some(last)) = (rows, unstored.last()) {
             let mut probe = connection
-                .prepare(PROBE)
+                .prepare_cached(PROBE)
                 .map_err(|error| write_failure(CHECK, &error, false))?;
             for row @ (hash, bytes) in rows {
                 if !std::ptr::eq(row, *last) {
@@ -243,7 +244,7 @@ fn holds(
     bytes: &[u8],
 ) -> rusqlite::Result<bool> {
     connection
-        .prepare(PROBE)
+        .prepare_cached(PROBE)
         .and_then(|mut probe| probed(&mut probe, hash, bytes))
 }
 

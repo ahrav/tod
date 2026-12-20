@@ -2,11 +2,13 @@
 //! `schema_rows` reads the SQL text SQLite retains for schema objects in `main.sqlite_schema`, and the
 //! schema check compares those rows with a scratch build of the steps the store has run. An edit to the
 //! stored text of a landed step makes each store that ran it fail with `Schema`, so each schema change goes
-//! in a new step.
+//! in a new step. `apply` runs `STEP_3` and then `fill` in the same transaction.
 
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Statement, Transaction, params};
+use tod_core::ports::record_store::{IndexEntry, Record, RecordKind, index_entries};
 use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
+use tod_core::records::decode;
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
 pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
@@ -14,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x546F_6452;
 /// The store's form level this binary writes and raises a lower store to.
 pub(crate) const FORM_LEVEL: i64 = CORE_FORM_LEVEL.get() as i64;
 
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
 
 /// The least layout at which `open` takes a store that holds a record. The second step's columns of a row written
 /// before that step hold null, so a store below this layout moves while its record table is empty.
@@ -57,6 +59,51 @@ CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimab
 CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
 ";
 
+/// For a fixed non-null `pending_source` and fixed `kind`, `record_pending_source` orders rows by `key`. The
+/// `SELECT` casts REAL, TEXT and BLOB values in `kind`, `version` and `pending_since` to BLOBs, which the `STRICT`
+/// table refuses.
+const STEP_3: &str = "\
+CREATE TABLE record_rows (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB, wait_task BLOB,
+  claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT;
+INSERT INTO record_rows (kind, key, version, delivery, pending_source, pending_since, pending_correlation,
+  open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
+  open_wait_deadline, body)
+SELECT CASE WHEN typeof(kind) = 'integer' THEN kind ELSE CAST(kind AS BLOB) END, key,
+  CASE WHEN typeof(version) = 'integer' THEN version ELSE CAST(version AS BLOB) END, delivery, pending_source,
+  CASE WHEN typeof(pending_since) IN ('integer', 'null') THEN pending_since ELSE CAST(pending_since AS BLOB) END,
+  pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task,
+  wait_task, claimable_from, open_wait_deadline, body FROM record ORDER BY kind, key;
+DROP TABLE record;
+ALTER TABLE record_rows RENAME TO record;
+CREATE INDEX record_delivery ON record (delivery, kind, key) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since)
+  WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation, kind, key)
+  WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task, kind, key) WHERE open_wait_task IS NOT NULL;
+CREATE INDEX record_operation_task ON record (operation_task, kind, key) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to, kind, key) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of, kind, key) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of, kind, key) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task, kind, key)
+  WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task, kind, key) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key, kind) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
+  WHERE open_wait_deadline IS NOT NULL;
+";
+
+pub(crate) fn third_pending(steps: &[&str], current: usize) -> bool {
+    steps[current..].contains(&STEP_3)
+}
+
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
 pub(crate) type SchemaRow = [(Type, Vec<u8>); 4];
 
@@ -80,9 +127,7 @@ pub(crate) fn probe(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 pub(crate) fn schema_rows(connection: &Connection, limit: i64) -> rusqlite::Result<Vec<SchemaRow>> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    let mut statement = connection.prepare(SCHEMA)?;
     let rows = statement.query_map([limit], |row| {
         Ok([
             cell(row.get_ref(0)?),
@@ -107,9 +152,18 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
 /// expected count. Each cell keeps its storage class. The statement's `LIMIT` of one row past the expected
 /// count bounds the rows the engine's sort keeps; the engine still scans every catalog row into that sort.
 pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    compare(&mut connection.prepare(SCHEMA)?, expected)
+}
+
+pub(crate) fn holds_kept(connection: &Connection, schema: &[SchemaRow]) -> rusqlite::Result<bool> {
+    compare(&mut *connection.prepare_cached(SCHEMA)?, schema)
+}
+
+const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+
+/// The caller must prepare `statement` from `SCHEMA`.
+fn compare(statement: &mut Statement<'_>, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
     // One row past the expected count shows an added object.
     let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = statement.query([limit])?;
@@ -146,6 +200,9 @@ pub(crate) fn apply(
     }
     for step in &steps[from..] {
         connection.execute_batch(step)?;
+        if *step == STEP_3 {
+            fill(connection)?;
+        }
     }
     if from == 0 {
         connection.execute(
@@ -156,6 +213,62 @@ pub(crate) fn apply(
         connection.execute("UPDATE main.meta SET layout = ?1 WHERE id = 1", [layout])?;
     }
     connection.execute_batch(&format!("PRAGMA main.user_version = {layout}"))
+}
+
+/// SQLite treats `+kind = ?1` as a row filter, so `record_pending_source` supplies the full `ORDER BY` and the scan
+/// stops after `?2` matching rows.
+pub(crate) const FILL_PENDING: [&str; 2] = [
+    "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+     WHERE pending_source IS NOT NULL AND +kind = ?1 ORDER BY pending_source, kind, key LIMIT ?2",
+    "SELECT pending_source, key, body FROM main.record INDEXED BY record_pending_source \
+     WHERE pending_source IS NOT NULL AND +kind = ?1 AND (pending_source, kind, key) > (?3, ?1, ?4) \
+     ORDER BY pending_source, kind, key LIMIT ?2",
+];
+
+/// `fill` writes the decoded event's compartment scope to `pending_compartment` only when the event ID matches
+/// `key` and a `PendingSource` entry matches `pending_source`. It reads `record_pending_source` in pages of up to
+/// `FILL_PAGE` rows. `fill` updates matching rows before reading the next page, which starts strictly after the
+/// previous page's last `(pending_source, key)` pair.
+fn fill(connection: &Transaction<'_>) -> rusqlite::Result<()> {
+    const FILL_PAGE: i64 = 64;
+    const FILL: &str =
+        "UPDATE main.record SET pending_compartment = ?1 WHERE kind = ?2 AND key = ?3";
+    let kind = RecordKind::Event;
+    let (mut first, mut next) = (
+        connection.prepare(FILL_PENDING[0])?,
+        connection.prepare(FILL_PENDING[1])?,
+    );
+    let mut write = connection.prepare(FILL)?;
+    let mut after: Option<(Vec<u8>, Vec<u8>)> = None;
+    loop {
+        let mut filled = Vec::new();
+        let mut read = 0;
+        let mut rows = match &after {
+            None => first.query(params![kind.code(), FILL_PAGE])?,
+            Some((source, key)) => next.query(params![kind.code(), FILL_PAGE, source, key])?,
+        };
+        while let Some(row) = rows.next()? {
+            read += 1;
+            let (source, key): (Vec<u8>, Vec<u8>) = (row.get(0)?, row.get(1)?);
+            if let ValueRef::Blob(body) = row.get_ref(2)?
+                && let Ok(record @ Record::Event(event)) = &decode(kind, body)
+                && event.id.to_bytes()[..] == key[..]
+                && index_entries(record).into_iter().any(|entry| {
+                    matches!(entry, IndexEntry::PendingSource(held) if held.as_str().as_bytes() == source)
+                })
+            {
+                filled.push((event.id.to_bytes(), event.compartment.scope().to_bytes()));
+            }
+            after = Some((source, key));
+        }
+        drop(rows);
+        for (key, compartment) in filled {
+            write.execute(params![compartment, kind.code(), key])?;
+        }
+        if read < FILL_PAGE {
+            return Ok(());
+        }
+    }
 }
 
 pub(crate) const RAISE: &str =
