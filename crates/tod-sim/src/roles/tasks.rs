@@ -1692,14 +1692,6 @@ mod tests {
             ahead: true,
             ..(*plan(expected.clone(), None)).clone()
         });
-        let two_rows = PlanTask {
-            rows: vec![RowPlan::Effect(0), RowPlan::Effect(1)],
-            ..plan.tasks[0].clone()
-        };
-        let plan = Arc::new(TaskPlan {
-            tasks: vec![two_rows],
-            ..(*plan).clone()
-        });
         let mut run = Run::new(plan, Sending::default());
         assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
         let row = &expected.tasks[0].rows[0];
@@ -1727,15 +1719,41 @@ mod tests {
             [(1 << 32) | 1, 1 << 32],
             "one form stands at each pick"
         );
+        rig.engine.release();
+    }
+
+    /// `step_to` handles row 0, so `step_row` reaches row 1, whose event the intake stores `Pending` with no task.
+    #[test]
+    fn a_later_row_s_pending_event_bound_to_no_task_takes_no_intent() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (planned, task) = another(&rig, &mut slot, "t0r0", 0);
+        let second = Row::new(delivery(0, 1), RowKind::Effect(destination(1)));
+        let rows = vec![planned.rows[0].clone(), second];
+        let expected = ExpectedWork::new(vec![PlannedTask::new(rows, false)]);
+        assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
+        step_to(&rig, &mut slot, task, &expected.tasks[0].rows[0]);
+        let one = plan(expected, None);
+        let rows = vec![RowPlan::Effect(0), RowPlan::Effect(1)];
+        let two = TaskPlan {
+            tasks: vec![PlanTask {
+                rows,
+                ..one.tasks[0].clone()
+            }],
+            ahead: true,
+            ..(*one).clone()
+        };
+        let mut run = Run::new(Arc::new(two), Sending::default());
         rig.shared.world.push(0, arrival("t0r1"));
         let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
             kernel.intake(&source(0), 1)
         });
         let unbound = taken.expect("an intake").stored[0];
         let view = slot.world().snapshot();
-        let event = view.events().find(|event| event.id == unbound);
-        let held = event.map(|event| (event.status, event.task));
-        assert_eq!(held, Some((EventStatus::Pending, None)), "the second row");
+        let event = event_at(&view, &delivery(0, 1));
+        let held = event.map(|event| (event.id, event.status, event.task));
+        let pending = Some((unbound, EventStatus::Pending, None));
+        assert_eq!(held, pending, "the second row");
         assert_eq!(run.step_row(&mut slot), Ok(Did::Idle), "an unbound row");
         assert_eq!(slot.world().task_operations(task).len(), 1, "no intent");
         rig.engine.release();
