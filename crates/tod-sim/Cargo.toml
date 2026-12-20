@@ -21,3 +21,8 @@ twin = ["dep:tod-store-sqlite"]
 name = "tod-sim"
 path = "src/main.rs"
 test = false
+
+[[test]]
+name = "twin"
+path = "tests/twin.rs"
+required-features = ["twin"]
