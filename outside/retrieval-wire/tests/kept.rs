@@ -39,7 +39,7 @@ fn each_mode_makes_its_writes_and_its_opens() {
     for (what, open, opens, seconds) in rows {
         let every = if open == "never" { "0" } else { "20" };
         let row = kept(&[what, dir, "60", every, open, "none"]);
-        assert_eq!(row.len(), 22, "{what} {open}: the row's cells: {row:?}");
+        assert_eq!(row.len(), 25, "{what} {open}: the row's cells: {row:?}");
         assert_eq!(
             (row[1].as_str(), row[4].as_str()),
             (what, "60"),
@@ -56,6 +56,13 @@ fn each_mode_makes_its_writes_and_its_opens() {
         );
         assert_eq!(row[16], opens, "{what} {open}: the opens");
         assert_eq!(row[20], seconds, "{what} {open}: the second opens");
+        let wrote: u64 = row[22].parse().expect("a sum of microseconds");
+        assert!(wrote > 0, "{what} {open}: the writes take time");
+        let greatest: u64 = row[24].parse().expect("microseconds");
+        assert!(
+            greatest <= wrote,
+            "{what} {open}: one write is no longer than all"
+        );
     }
     std::fs::remove_dir_all(&root).expect("the directory goes");
 }

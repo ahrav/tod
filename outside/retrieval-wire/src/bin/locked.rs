@@ -219,6 +219,11 @@ fn paced(root: PathBuf, seconds: u64, ports: &Ports) {
     }
 }
 
+fn unpaced(root: PathBuf, seconds: u64, ports: &Ports) {
+    let line = cell(&root, Some(100_000), 0, seconds, ports, false);
+    println!("paced\t0\t100000\t{seconds}\t{line}");
+}
+
 fn worked(root: PathBuf, seconds: u64, ports: &Ports) {
     println!(
         "worker\tthe worker pauses between two passes, microseconds\tthe holder renews every, microseconds\tseconds\tpasses of the worker\tthe pass, microseconds: least\tmedian\t99 in 100\tmost\tended Unavailable\tpasses, by kind\t{BUCKETS}\trenewals\tthe renewal, microseconds: least\tmedian\t99 in 100\tmost\trenewals ended Unavailable\tthe renewals' answers, by kind"
@@ -342,11 +347,14 @@ fn main() {
         (Some("worker"), Some(root), seconds) => {
             worked(PathBuf::from(root), number(seconds, 20), &ports);
         }
+        (Some("unpaced"), Some(root), seconds) => {
+            unpaced(PathBuf::from(root), number(seconds, 20), &ports);
+        }
         (Some("paced"), Some(root), seconds) => {
             paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked worker <directory> [seconds a cell]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked unpaced <directory> [seconds] | locked worker <directory> [seconds a cell]"
         ),
     }
 }

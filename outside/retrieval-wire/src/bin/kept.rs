@@ -105,7 +105,7 @@ impl Run {
         };
         let seconds = self.whole as f64 / 1_000_000.0;
         println!(
-            "kept\t{what}\t{open:?}\t{every}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}",
+            "kept\t{what}\t{open:?}\t{every}\t{}\t{:.1}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             self.rows.len(),
             self.rows.len() as f64 / seconds,
             self.part(true),
@@ -113,6 +113,9 @@ impl Run {
             middle(&self.opens),
             middle(&self.closes),
             middle(&self.seconds),
+            self.rows.iter().map(|row| row.micros).sum::<u64>(),
+            self.opens.iter().sum::<u64>(),
+            self.rows.iter().map(|row| row.micros).max().unwrap_or(0),
         );
     }
 }
@@ -364,7 +367,7 @@ fn main() {
         false => store(&dir, count, &name, open, every),
     };
     println!(
-        "kept\twhat\topen\tevery\twrites\twrites a second\tlengthen: count\ttenth\tmedian\tninetieth\tdevice writes\tinside: count\ttenth\tmedian\tninetieth\tdevice writes\topens\topen median\tcloses\tclose median\tsecond opens\tsecond open median"
+        "kept\twhat\topen\tevery\twrites\twrites a second\tlengthen: count\ttenth\tmedian\tninetieth\tdevice writes\tinside: count\ttenth\tmedian\tninetieth\tdevice writes\topens\topen median\tcloses\tclose median\tsecond opens\tsecond open median\twrite microseconds\topen microseconds\tgreatest write"
     );
     run.print(&what, open, every);
     let _ = std::fs::remove_dir_all(&dir);
