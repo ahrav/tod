@@ -21,8 +21,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
@@ -1778,6 +1778,13 @@ impl Engine for Run {
                 outcome,
                 Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
             );
+            let on_store = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(ScopeId::STORE)))
+            );
+            if on_store && matches!(mark.verb, Verb::Dispatch(_) | Verb::Bind(_)) {
+                core.count(witness::STORE_REFUSED);
+            }
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
