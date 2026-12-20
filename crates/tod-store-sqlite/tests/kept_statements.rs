@@ -173,6 +173,7 @@ fn drive(store: &SqliteStore, draw: u128) {
         store
             .pending_events_by_correlation(correlation, after, page)
             .expect(read);
+        store.pending_of(&source(draw), after, page).expect(read);
         let waits = after.map(|_| correlation);
         store.open_waits_of_task(held.id, waits, page).expect(read);
     }
