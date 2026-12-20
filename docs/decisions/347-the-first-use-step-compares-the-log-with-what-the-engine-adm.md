@@ -442,16 +442,17 @@ stood between two of them. The device's copy is that earlier state with zeros up
 case writes over the log at the stop. The helper `refused` holds a refused call by five equalities: the answer at
 `compare the log with the engine's index` with the class `Other` and the code 0, no sync, no checkpoint statement
 compiled behind the stop, the store file's bytes of before the call, and the log's bytes as the case left them. Each
-later `open` that a case names passes the engine's integrity check before it reads the records.
+later `open` that a case names passes the engine's integrity check before it reads the records. The frame counts and
+byte figures of the cases below are those of layout 3, and a later layout step moves them with the cases.
 
-- `a_drop_ahead_of_the_step_s_read_is_refused_and_the_same_stop_with_no_drop_passes`: beside a log of 2 admitted
-  frames in 8,272 bytes, the same stop with no drop answers `Ok` with the log's sync at 8,272 bytes with its time
+- `a_drop_ahead_of_the_step_s_read_is_refused_and_the_same_stop_with_no_drop_passes`: beside a log of 4 admitted
+  frames in 16,512 bytes, the same stop with no drop answers `Ok` with the log's sync at 16,512 bytes with its time
   moved, the emptied log's and the directory's, one checkpoint statement and records 1 to 3 whole; with the device's
-  copy of the first frame the call is refused, and a later `open` reads records 1 and 2 whole and no record 3.
-- `a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read`: a log of 950 frames in
-  3,914,032 bytes, four pieces, whose device's copy equals the log through an offset behind the first piece and lacks
+  copy of the first two frames the call is refused, and a later `open` reads records 1 and 2 whole and no record 3.
+- `a_drop_behind_the_step_s_first_piece_is_refused_with_the_pieces_written_back_as_read`: a log of 955 frames in
+  3,934,632 bytes, four pieces, whose device's copy equals the log through an offset behind the first piece and lacks
   the last commit. The call is refused, the pieces written back hold the bytes read, the log's modification time has
-  moved, the step's thread wrote 3,914,032 bytes between the stop and the call's return, the whole admitted range,
+  moved, the step's thread wrote 3,934,632 bytes between the stop and the call's return, the whole admitted range,
   and a later `open` reads record 1
   and the large records 2 to 5 whole and no record 6.
 - `the_second_write_puts_back_a_log_of_several_pieces_byte_for_byte`, a moved case, passes with every equality as it
@@ -464,9 +465,9 @@ later `open` that a case names passes the engine's integrity check before it rea
   copies nothing, and once the peer has ended an `open` reads records 1 and 2 whole and no record 3.
 - `a_refused_commit_s_frames_in_the_place_of_a_later_commit_s_are_refused`: through the store's own calls a batch of
   four large records whose last put conflicts answers `Conflict` and leaves frames that the engine's cache spilled;
-  record 3's commit takes the place of the first of them, and the device's copy holds the spilled frame there, as the
-  fixture's guard reads. The call is refused, and a later `open` reads records 1 and 2 whole, no record 3 and a count
-  of 2.
+  record 3's commit takes the places of the first two of them, the log's third and fourth frames, and the device's
+  copy holds a spilled frame at each of the two, as the fixture's guards read. The call is refused, and a later
+  `open` reads records 1 and 2 whole, no record 3 and a count of 2.
 - `a_log_header_of_other_salts_whose_checksum_holds_is_refused_with_no_byte_written`, in three legs, each a header
   whose sum over its first 24 bytes stands, in the checksum's word order: the checkpoint sequence plus 1 with 1 taken
   from each salt; the first salt alone plus 1, with 1 taken from the page size and the sequence plus 1; and the
@@ -475,11 +476,11 @@ later `open` that a case names passes the engine's integrity check before it rea
 - `an_index_whose_name_is_gone_at_the_step_is_refused`: the case removes the index's name at the stop; the call is
   refused and a later `open` reads records 1 and 2.
 - `a_commit_that_lands_at_the_stop_is_synced_and_read_under_the_lock`: a peer commits at the stop; the call answers
-  `Ok`, the step syncs the log at 12,392 bytes, and the handle reads the clock mark that the peer committed.
+  `Ok`, the step syncs the log at 20,632 bytes, and the handle reads the clock mark that the peer committed.
 - `a_copied_count_above_the_admitted_count_is_refused`: at the stop the case writes the admitted count plus 1 at bytes
   96 to 99 of the index, through a descriptor of its own that it closes once no connection of the process stands.
   The call is refused, and a later `open` reads records 1 and 2.
-- `a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written`: the case cuts the log to 4,052 bytes
+- `a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written`: the case cuts the log to 8,172 bytes
   or zero at the stop. Both lengths produce a comparison refusal. Neither refusal syncs or removes the WAL.
 - `an_index_that_admits_no_frame_under_other_salts_beside_its_holder_passes`: a holder runs a truncating checkpoint and
   stays open, and the case writes the log's old bytes back, which leaves an admitted count of 0, index salts unlike
@@ -518,14 +519,14 @@ later `open` that a case names passes the engine's integrity check before it rea
   engine's close event the list holds one share and one descriptor; behind the handle's drop it holds no entry, and
   on Linux no link names the index. It reads the close event alone, and no concurrent take.
 - `the_engine_keeps_its_copied_count_at_byte_96_of_the_index_and_the_step_passes_it`: a writer commits record 2, a
-  reader stands behind the log's end, the writer's passive checkpoint copies the one frame, and the writer commits
-  record 3, so the engine's NOOP reading gives 2 admitted frames and 1 copied. Bytes 16 and 96 of the index, read in
-  a child process, hold 2 and 1. With the reader's transaction ended, the stop with no act answers `Ok` with the
-  log's sync at 8,272 bytes, the emptied log's and the directory's, one checkpoint statement and records 1 to 3
+  reader stands behind the log's end, the writer's passive checkpoint copies the two frames, and the writer commits
+  record 3, so the engine's NOOP reading gives 4 admitted frames and 2 copied. Bytes 16 and 96 of the index, read in
+  a child process, hold 4 and 2. With the reader's transaction ended, the stop with no act answers `Ok` with the
+  log's sync at 16,512 bytes, the emptied log's and the directory's, one checkpoint statement and records 1 to 3
   whole.
 - `a_drop_beside_a_log_whose_every_frame_a_pass_copied_is_refused_and_no_drop_passes`: a writer commits record 2 and
-  its passive checkpoint copies the one frame, so the NOOP reading gives 1 admitted and 1 copied. The same stop with
-  no drop answers `Ok` with the log's sync at 4,152 bytes, the emptied log's and the directory's and one checkpoint
+  its passive checkpoint copies the two frames, so the NOOP reading gives 2 admitted and 2 copied. The same stop with
+  no drop answers `Ok` with the log's sync at 8,272 bytes, the emptied log's and the directory's and one checkpoint
   statement; with the device's copy of the log's header alone the call is refused, and behind the writer a later
   `open` reads records 1 and 2 whole.
 - `a_committed_batch_that_outgrew_the_cache_passes_beside_its_writer_and_behind_recovery`: under a cache of 16 pages
