@@ -4389,7 +4389,7 @@ fn the_pace_at_a_depth_and_the_length_of_a_status_follow_the_pending_count() {
     side_case.finish();
 }
 
-// The cases of bet 17: a root built to a depth, bound and kept, and the reads over a copy of a kept root.
+// Each case builds a root to a depth, binds and keeps the root, then reads from a copy.
 
 /// `bound_of` returns independent row counts for non-NULL `pending_source` and non-NULL `pending_event_task`,
 /// in that order. A failed query yields `-1` for its count.
