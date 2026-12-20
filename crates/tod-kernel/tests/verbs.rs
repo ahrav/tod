@@ -5093,6 +5093,49 @@ fn an_event_that_stands_handled_moves_with_no_read_of_its_payload() {
 }
 
 #[test]
+fn each_whole_move_of_a_pending_event_reads_its_payload_once() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("goal");
+    let mut ports: Ports = rig.ports.worker().ports();
+    let blobs = Counted::under(&mut ports);
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let gets = || blobs.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let wait = |shared: CorrelationId| wait_on(shared, START + 50);
+
+    let listed = rig.take_in(arrival("listed").with_task(lease.task));
+    let own = wait(rig.correlation());
+    let step = Step::new(vec![listed], vec![own], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(gets(), 1, "a step's handled list");
+
+    let early = rig.correlation();
+    let registered = completion(&rig, "registered", early, None);
+    let answer = kernel.register_wait(&lease, wait(early));
+    assert_eq!(answer, Ok(WaitState::Completed));
+    assert_eq!(gets(), 2, "a registration born completed");
+
+    let born = rig.correlation();
+    let both = completion(&rig, "both", born, None);
+    let step = Step::new(vec![both], vec![wait(born)], vec![], StepEnd::Continue);
+    assert_eq!(kernel.commit_step(&lease, step), Ok(()));
+    assert_eq!(gets(), 3, "a step that lists its new wait's completion");
+
+    let open = rig.correlation();
+    let answer = kernel.register_wait(&lease, wait(open));
+    assert_eq!(answer, Ok(WaitState::Open));
+    let late = completion(&rig, "late", open, None);
+    let settled = kernel.settle_wait(open, Settlement::Completion(late));
+    assert_eq!(settled, Ok(SettleOutcome::Settled));
+    assert_eq!(gets(), 4, "a settlement");
+
+    for (event, shared) in [(registered, early), (both, born), (late, open)] {
+        assert_eq!(rig.event_status(event), EventStatus::Handled);
+        assert_eq!(rig.wait(shared).state, WaitState::Completed);
+    }
+    assert_eq!(rig.event_status(listed), EventStatus::Handled);
+}
+
+#[test]
 fn a_step_that_lists_a_lost_payload_answers_payload_missing_from_its_first_plan() {
     let rig = Rig::new();
     let lease = rig.leased_task("goal");
