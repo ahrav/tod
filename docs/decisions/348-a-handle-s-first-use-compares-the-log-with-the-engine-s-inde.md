@@ -343,6 +343,28 @@ block; the burst pair's first use meets an empty log, where the block runs no co
 `cost_per_accepted_report` prints a budget and runs no store. So the measure gate's readings observe neither the
 comparison's cost nor a first `get`'s step.
 
+The mutation runs of the pull request ran cargo-mutants 27.1.0 with `.cargo/mutants.toml` over the five production
+files of the crate that this entry's code changes (`file.rs`, `lib.rs`, `read.rs`, `root.rs` and `write.rs`), each
+mutant judged by the crate's cases under nextest, and over the changed lines alone; the run figures stand in the
+pull request's text. Every mutant that builds on a line this entry's code changes failed a case before the stage
+added one. Sixteen mutants passed every case, each on a line this entry leaves as it was, and the stage added three
+cases that seven of them fail. `a_marker_name_made_behind_the_emptiness_check_answers_path_exists` makes the
+marker's private name, and in a second leg the marker's name, through the function that opens the root's handle,
+behind `create`'s check that the root is empty: `create` answers `PathExists` and leaves the one name it found.
+`a_private_marker_name_past_the_path_bound_answers_the_markers_step` creates under a root where the marker's name
+fits the path bound of 4,095 bytes and its private name passes it: `create` answers `Failed` at `create the marker`
+with code 36 and leaves the root empty. `a_private_name_past_the_path_bound_answers_the_metadata_step_and_stays`
+moves a root that holds a builder's private name of 70 bytes under a deep directory where that name passes the path
+bound: a `get` answers `Unavailable` at `read a compartment file's metadata` with code 36, and the name stays. The
+last two are built on Linux alone. Nine stay. Seven stand as the pull requests of the entries 263, 292 and 294
+answer them: the mode test of `opened` (two), the open flags of `open_file` (three), the handler's `<` read as `<=`
+in `pass`, and the guard of `empty` read as `true`. Two guards read as `true` differ from the tree only where
+another process acts between two lines: the guard of the marker's link in `make`, where the link fails by an error
+other than `AlreadyExists`, and the guard of the metadata read in `leftovers`, where a private name leaves the root
+between the listing and that read. Two mutants of the handler in `pass` run to the time limit and stand outside
+that count, as the pull request of entry 292 states them. The tool lists no mutant for a statement's text, the
+order of two calls, a call's argument or a constant's use, so the probe's planted defects stand for those.
+
 ## The sentences this entry narrows
 
 The second write's entry is quoted from its landed words in
