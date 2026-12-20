@@ -3018,16 +3018,27 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
 
     #[test]
     fn a_failed_staging_names_itself_in_a_failed_write_and_a_removed_staged_name_stages_nothing() {
+        let planting = |case: &Case| {
+            let armed = Arc::new(Mutex::new(false));
+            let (planted, arm) = (temporary(case), Arc::clone(&armed));
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Cleared = stop
+                    && std::mem::take(&mut *locked(&arm))
+                {
+                    fs::write(&planted, "planted\n").expect("an entry at the temporary name");
+                }
+            });
+            (stops, armed)
+        };
+        let refusal = |case: &Case| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(temporary(case))
+                .expect_err("a create over the planted entry fails")
+        };
         let case = Case::new("health-unstaged");
-        let armed = Arc::new(Mutex::new(false));
-        let (planted, arm) = (temporary(&case), Arc::clone(&armed));
-        let stops: Stops = Arc::new(move |stop| {
-            if let Stop::Cleared = stop
-                && std::mem::take(&mut *locked(&arm))
-            {
-                fs::write(&planted, "planted\n").expect("an entry at the temporary name");
-            }
-        });
+        let (stops, armed) = planting(&case);
         let (mut file, _) = health(&case, stops);
         file.write(Status::Starting).expect("a first write");
         let next = case.tod().join("health.json.next");
@@ -3036,25 +3047,30 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         *locked(&armed) = true;
         let refused = file.write(Status::Healthy).expect_err("the create fails");
         let removal = fs::remove_file(&next).expect_err("a removal of the directory fails");
-        let create = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temporary(&case))
-            .expect_err("a create over the planted entry fails");
+        let create = refusal(&case);
+        let clause = format!("{create}: no file was staged ahead of this write: {removal}");
         assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(
-            refused.to_string(),
-            format!("{create}: no file was staged ahead of this write: {removal}")
-        );
+        assert_eq!(refused.to_string(), clause);
         assert_eq!(read(&case)["status"], "starting");
         fs::remove_file(temporary(&case)).expect("the planted entry is removed");
         fs::remove_dir(&next).expect("the planted directory is removed");
         file.write(Status::Healthy).expect("the same change again");
         assert_eq!(read(&case)["status"], "healthy");
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        *locked(&armed) = true;
+        let unhealthy = Status::Unhealthy(Reason::Stores);
+        let refused = file.write(unhealthy).expect_err("a later create fails");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            refused.to_string(),
+            clause,
+            "the staging's error stays held"
+        );
         drop(file);
         case.finish(&[], &[]);
         let case = Case::new("health-unlinked");
-        let (mut file, _) = health(&case, no_stops());
+        let (stops, armed) = planting(&case);
+        let (mut file, _) = health(&case, stops);
         file.write(Status::Starting).expect("a first write");
         file.stage();
         let next = case.tod().join("health.json.next");
@@ -3063,6 +3079,64 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .expect("a write behind the removed name");
         assert_eq!(read(&case)["status"], "healthy");
         assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        *locked(&armed) = true;
+        let refused = file.write(unhealthy).expect_err("a later create fails");
+        assert_eq!(refused.to_string(), refusal(&case).to_string(), "no clause");
+        file.stage();
+        *locked(&armed) = true;
+        let refused = file.write(unhealthy).expect_err("the link fails");
+        let link = fs::hard_link(path(&case), temporary(&case)).expect_err("a refused link");
+        assert_eq!(
+            (refused.kind(), refused.to_string()),
+            (std::io::ErrorKind::AlreadyExists, link.to_string())
+        );
+        let listed = names(&listing(&case.tod())).join(",");
+        assert_eq!(
+            listed, "health.json,health.json.new",
+            "the staged name is removed"
+        );
+        let planted = fs::read_to_string(temporary(&case)).expect("the planted entry");
+        assert_eq!(
+            (planted.as_str(), read(&case)["status"].as_str()),
+            ("planted\n", Some("healthy"))
+        );
+        drop(file);
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_staging_takes_the_slot_of_the_staged_file_it_replaces() {
+        let case = Case::new("health-restaged");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        let next = fs::canonicalize(case.tod()).expect("var/tod resolves");
+        let next = next.join("health.json.next");
+        let slots = || {
+            let held = fs::read_dir("/proc/self/fd").expect("the process's descriptors");
+            let held = held.filter_map(|entry| {
+                let entry = entry.ok()?;
+                (fs::read_link(entry.path()).ok()? == next).then(|| entry.file_name())
+            });
+            held.collect::<Vec<_>>()
+        };
+        file.stage();
+        let first = slots();
+        assert_eq!(first.len(), 1, "one descriptor of the staged file");
+        file.stage();
+        assert_eq!(
+            slots(),
+            first,
+            "the second staging reuses the slot of the first"
+        );
+        let staged = fs::symlink_metadata(&next).expect("a staged file").ino();
+        file.write(Status::Healthy).expect("a staged write");
+        assert_eq!(
+            inode(&case),
+            staged,
+            "the write fills the second staged file"
+        );
+        assert_eq!(read(&case)["status"], "healthy");
         drop(file);
         case.finish(&[], &[]);
     }

@@ -135,6 +135,7 @@ impl HealthFile {
     }
 
     pub fn stage(&mut self) {
+        self.staged = None;
         let made = match fs::remove_file(self.layout.health_next()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
             _ => OpenOptions::new()

@@ -5,8 +5,10 @@ A write of the health file that holds a staged file needs no free slot of the de
 back from its first act to its rename, and no file that stood under the name `health.json` is written again:
 each write fills a new file. A staged write's first act is its link behind the clear; the head that every write
 shares takes the kept descriptor of `var/tod` where none is held, which happens at a write behind a take that
-failed, as decision 368 states. The service stages that file ahead of each write behind its first one. This entry
-amends `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` and
+failed, as decision 368 states. The entry stages the first file directly behind the wiring's return, and each
+staged write stages the next one behind its rename, so the writes behind the wiring are staged writes but for the
+writes that the limits name: each write behind a staging that failed, and a write whose staged name is gone with
+each write behind it. This entry amends `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` and
 `216-the-layout-under-var-tod-and-a-set-up-that-one-rename-comple.md` at the places that its last section lists.
 
 ## The seed
@@ -22,8 +24,9 @@ The write of decision 368 drops its kept descriptor of `var/tod` directly ahead 
 `health.json.new`, and between the drop and the create the freed slot belongs to no one. The code shows the
 taker: the entry starts the listener's eight workers directly ahead of the settled write, and each loops on
 `accept`. On Linux `accept` takes its slot ahead of its wait, so each worker asks for a slot at its first
-`accept` and again every 100 ms while the table is full. An outside seat traced it: a worker's first `accept`
-stood between the drop of the kept descriptor and the create, 75 and 212 microseconds apart in two failed runs.
+`accept` and again every 100 ms while the table is full. An outside seat traced two failed runs: in each, a
+worker's first `accept` stood between the drop of the kept descriptor and the create, and the drop and the create
+stood 75 microseconds apart in one run and 212 in the other.
 
 The case `a_settled_write_under_a_limit_of_no_descriptors_settles_healthy` of the same module makes the race
 certain. Its child's role sets the soft limit of open descriptors to 0 at the settled write's `Stop::Cleared` and
@@ -131,7 +134,9 @@ leaves.
   whose change of mode fails leaves `health.json.new`; the next start's `stage` removes it.
 - A staged name that another process replaced, and did not remove, is a row of the service's list, as are a
   health file written through a kept descriptor of the directory with `openat` and a start that reserves
-  descriptors for its stores.
+  descriptors for its stores. Behind such a replacement a staged write links the file that stands at the staged
+  name, writes its line into the staged file, which the replacement left with no name, renames the linked file
+  onto `health.json` and answers `Ok`.
 - No case observes a kill between the link and the removal of the staged name, or behind a staging in the loop,
   with a listing behind it; a staging that fails because another thread took the slot that the close gave back;
   or the `accept` of a listener's worker as the taker.

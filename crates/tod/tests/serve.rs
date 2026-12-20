@@ -302,6 +302,22 @@ fn child() {
             }
             let mut limit = [0_u64; 2];
             assert_eq!(getrlimit(7, &mut limit), 0, "the limit reads");
+            let next = std::fs::canonicalize(&dir).expect("the case root");
+            let next = next.join("var/tod/health.json.next");
+            let sampled = Arc::new(Mutex::new(None));
+            let sample = Arc::clone(&sampled);
+            let read = clock.host();
+            store_clock = Some(Arc::new(move || {
+                let mut sample = sample.lock().unwrap_or_else(PoisonError::into_inner);
+                if sample.is_none() && !support::listeners().is_empty() {
+                    let table = std::fs::read_dir("/proc/self/fd").expect("the descriptor table");
+                    let targets =
+                        table.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok());
+                    *sample = Some(targets.filter(|target| *target == next).count());
+                }
+                drop(sample);
+                read()
+            }));
             let cleared = std::sync::atomic::AtomicUsize::new(0);
             let lowered = std::sync::atomic::AtomicBool::new(false);
             let stops = support::stops(move |stop| match stop {
@@ -314,6 +330,12 @@ fn child() {
                     let set = setrlimit(7, &limit) == 0;
                     let restored = set && lowered.load(std::sync::atomic::Ordering::SeqCst);
                     println!("\n@written {} restored={restored}", status.word());
+                    let staged = *sampled.lock().unwrap_or_else(PoisonError::into_inner);
+                    assert_eq!(
+                        staged,
+                        Some(1),
+                        "the staged file at the first read behind the bind"
+                    );
                 }
                 _ => {}
             });
@@ -3190,6 +3212,32 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
         case.finish();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refusal_of_the_wiring_under_a_full_descriptor_table_ends_unhealthy_with_sink() {
+        let case = Case::new("serve-refusal-full");
+        assert_eq!(start(&case), 0);
+        let sink = case.layout().data().join(tod::serve::layout::SINK);
+        std::fs::remove_file(&sink).expect("the sink is removed");
+        std::fs::create_dir(&sink).expect("a directory at the sink's name");
+        let role = "fault behind a full settle";
+        let command = support::rerun("child", role, case.root(), &LINE);
+        let output = support::ran(capped(&command), role);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            marks(&out),
+            ["cleared full=true", "written free=0"],
+            "a write with nothing staged under a full table: {out}"
+        );
+        let (status, reason) = support::status(&case.layout());
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("unhealthy", Some("sink"))
+        );
+        case.finish();
+    }
+
     #[test]
     fn a_fault_of_the_record_store_ends_the_loop_with_one_line() {
         let case = Case::new("serve-fault-named");
@@ -3562,16 +3610,25 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(layout.leftovers().expect("a count"), 0, "the staged name");
         let written = Arc::new(Mutex::new(Vec::new()));
         let handles = Arc::new(Mutex::new(Vec::new()));
+        let cleared = Arc::new(Mutex::new(Vec::new()));
         let (seen, held, at) = (Arc::clone(&written), Arc::clone(&handles), layout.clone());
+        let staged = Arc::clone(&cleared);
         let stepped = std::sync::atomic::AtomicBool::new(false);
         let stops = support::stops(move |stop| {
             let open = || std::fs::File::open(at.health()).expect("the health file opens");
             let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
             match stop {
+                Stop::Cleared => {
+                    let next = std::fs::symlink_metadata(at.tod().join("health.json.next"));
+                    let mut staged = staged.lock().unwrap_or_else(PoisonError::into_inner);
+                    staged.push(next.ok().map(|next| next.ino()));
+                }
                 Stop::Written(status) => {
                     let inode = support::inode(at.health_new());
+                    let text =
+                        std::fs::read_to_string(at.health_new()).expect("the temporary file");
                     let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-                    seen.push((status.word(), inode));
+                    seen.push((status.word(), inode, text));
                 }
                 Stop::Starting => held.push(open()),
                 Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
@@ -3604,7 +3661,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let words: Vec<&str> = written.iter().map(|(word, _)| *word).collect();
+        let words: Vec<&str> = written.iter().map(|(word, _, _)| *word).collect();
         assert_eq!(words, ["starting", "healthy", "unhealthy"]);
         let inodes: Vec<u64> = handles
             .iter()
@@ -3613,18 +3670,40 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let distinct: BTreeSet<u64> = inodes.iter().copied().collect();
         assert_eq!((inodes.len(), distinct.len()), (3, 3), "{inodes:?}");
         let planted_inode = planted.metadata().expect("the stale file's metadata").ino();
-        let taken = written.iter().filter(|(_, inode)| *inode == planted_inode);
+        let taken = written
+            .iter()
+            .filter(|(_, inode, _)| *inode == planted_inode);
         assert_eq!(
             taken.count(),
             0,
             "no write fills the stale file: {written:?}"
         );
+        let cleared = cleared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let filled: Vec<Option<u64>> = written.iter().map(|(_, inode, _)| Some(*inode)).collect();
+        assert_eq!(
+            cleared,
+            [Some(planted_inode), filled[1], filled[2]],
+            "each write behind the wiring fills the file staged at its clear: {written:?}"
+        );
+        let links = planted
+            .metadata()
+            .expect("the stale file's metadata")
+            .nlink();
+        assert_eq!(links, 0, "the start removes the stale file's name");
+        let names: Vec<String> = support::listing(&tod)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, [CLIENT, "data", HEALTH]);
         let mut text = String::new();
         planted
             .read_to_string(&mut text)
             .expect("the stale file reads");
         assert_eq!(text, stale, "the stale file keeps its bytes");
-        for (at, (word, inode)) in written.iter().enumerate() {
+        for (at, (word, inode, _)) in written.iter().enumerate() {
             assert_eq!(*inode, inodes[at], "{word}: {written:?} {inodes:?}");
             let ahead = inodes[..at].iter().filter(|ahead| *ahead == inode).count();
             assert_eq!(ahead, 0, "{word}: {written:?} {inodes:?}");
@@ -3635,9 +3714,15 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             ("healthy", &null),
             ("unhealthy", &"stores".into()),
         ];
-        for (mut handle, (status, reason)) in handles.into_iter().zip(read) {
+        for ((mut handle, (status, reason)), (_, _, recorded)) in
+            handles.into_iter().zip(read).zip(&written)
+        {
             let mut text = String::new();
             handle.read_to_string(&mut text).expect("the handle reads");
+            assert_eq!(
+                &text, recorded,
+                "{status}: the bytes at the write's stop point"
+            );
             let (line, rest) = text.split_once('\n').expect("a line end");
             assert_eq!(rest, "", "{status}: one line: {text}");
             let line: serde_json::Value = serde_json::from_str(line).expect("the line parses");
