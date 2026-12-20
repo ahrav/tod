@@ -2,15 +2,18 @@
 //! next commit quarantines it; if a peer's change leaves those rows as they were, the handle stays usable.
 //! Each case commits twice before the change, so one commit has compared the catalog before the change arrives.
 
-use std::ffi::CString;
+use std::cell::Cell;
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
+use rusqlite::auto_extension::register_auto_extension;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags, ffi};
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
@@ -21,6 +24,171 @@ const AT: u64 = 1_700_000_000_000;
 const TRIGGER: &str = "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END";
 /// The trailing space changes the catalog row while preserving the index definition's meaning.
 const EDIT: &str = "UPDATE sqlite_schema SET sql = sql || ' ' WHERE name = 'record_delivery'";
+const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+const STATEMENT: c_uint = ffi::SQLITE_TRACE_STMT;
+const ROWS: &str = "SCHEMA_CHECK_ROWS";
+
+thread_local! {
+    static COMPARED: Cell<u32> = const { Cell::new(0) };
+}
+
+fn compared(sql: &[u8]) {
+    if sql == SCHEMA.as_bytes() {
+        COMPARED.set(COMPARED.get() + 1);
+    }
+}
+
+unsafe extern "C" fn count(
+    kind: c_uint,
+    _: *mut c_void,
+    _: *mut c_void,
+    text: *mut c_void,
+) -> c_int {
+    if kind == STATEMENT && !text.is_null() {
+        // SAFETY: SQLite passes a statement event's SQL as a NUL-terminated string that stays valid during
+        // the callback.
+        compared(unsafe { CStr::from_ptr(text.cast::<c_char>()) }.to_bytes());
+    }
+    0
+}
+
+unsafe extern "C" fn watch(
+    db: *mut ffi::sqlite3,
+    _: *mut *mut c_char,
+    _: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    // SAFETY: SQLite supplies the connection it is opening, and `count` dereferences only `text`.
+    unsafe { ffi::sqlite3_trace_v2(db, STATEMENT, Some(count), ptr::null_mut()) }
+}
+
+fn watched() {
+    static REGISTERED: Once = Once::new();
+    REGISTERED.call_once(|| {
+        // SAFETY: `watch` only installs a trace callback on the connection SQLite supplies.
+        unsafe { register_auto_extension(watch) }.expect("register the statement counter");
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Form {
+    Every,
+    Versions,
+}
+
+fn form() -> Form {
+    static FORM: OnceLock<Form> = OnceLock::new();
+    *FORM.get_or_init(|| {
+        watched();
+        let records = scratch(&format!("form-{}", std::process::id()));
+        let store = SqliteStore::create(&records, clock()).expect("create the record store");
+        let mut counts = [0; 3];
+        for (count, draw) in counts.iter_mut().zip(1..) {
+            let before = COMPARED.get();
+            assert_eq!(store.commit(put(draw)), Ok(()), "the form's commit {draw}");
+            *count = COMPARED.get() - before;
+        }
+        drop(store);
+        let _ = fs::remove_dir_all(records.parent().expect("the case's directory"));
+        match counts {
+            [1, 1, 1] => Form::Every,
+            [1, 0, 0] => Form::Versions,
+            other => panic!("the comparisons of three commits: {other:?}"),
+        }
+    })
+}
+
+struct Row {
+    name: String,
+    commits: Vec<(&'static str, u32)>,
+    note: String,
+}
+
+impl Row {
+    fn new(name: &str) -> Self {
+        form();
+        Self {
+            name: name.to_owned(),
+            commits: Vec::new(),
+            note: String::new(),
+        }
+    }
+
+    fn commit(&mut self, store: &SqliteStore, transaction: Transaction) -> Result<(), CommitError> {
+        let before = COMPARED.get();
+        let answer = store.commit(transaction);
+        let word = match &answer {
+            Ok(()) => "ok",
+            Err(CommitError::Conflict(_)) => "conflict",
+            Err(CommitError::Unavailable) => "unavailable",
+            Err(_) => "other",
+        };
+        self.commits.push((word, COMPARED.get() - before));
+        answer
+    }
+
+    fn counts(&self) -> Vec<u32> {
+        self.commits.iter().map(|(_, count)| *count).collect()
+    }
+
+    fn comparing(&self) -> Vec<usize> {
+        let counts = self.commits.iter().zip(1..);
+        counts
+            .filter_map(|((_, count), at)| (*count != 0).then_some(at))
+            .collect()
+    }
+
+    fn expect(&self, every: &[u32], versions: &[u32]) {
+        let expected = match form() {
+            Form::Every => every,
+            Form::Versions => versions,
+        };
+        let name = &self.name;
+        assert_eq!(
+            self.counts(),
+            expected,
+            "{name}: the comparisons of each commit"
+        );
+    }
+
+    fn line(&self) -> String {
+        let mut runs: Vec<((&str, u32), usize)> = Vec::new();
+        for commit in &self.commits {
+            match runs.last_mut() {
+                Some((last, times)) if last == commit => *times += 1,
+                _ => runs.push((*commit, 1)),
+            }
+        }
+        let commits: Vec<String> = runs
+            .iter()
+            .map(|((word, count), times)| match times {
+                1 => format!("{word}:{count}"),
+                _ => format!("{word}:{count}*{times}"),
+            })
+            .collect();
+        let verdict = if std::thread::panicking() {
+            "FAIL"
+        } else {
+            "pass"
+        };
+        let (name, form, note) = (&self.name, form(), &self.note);
+        let commits = commits.join(" ");
+        format!("{name}\t{form:?}\t{verdict}\t{commits}\t{note}\n")
+    }
+}
+
+impl Drop for Row {
+    fn drop(&mut self) {
+        let Ok(rows) = std::env::var(ROWS) else {
+            return;
+        };
+        let file = fs::OpenOptions::new().create(true).append(true).open(rows);
+        let written = file.and_then(|mut file| file.write_all(self.line().as_bytes()));
+        if let Err(error) = written {
+            eprintln!("{}: the row's line: {error}", self.name);
+        }
+    }
+}
 
 fn subject(draw: u128) -> Record {
     let at = Timestamp::from_millis(AT);
@@ -77,18 +245,28 @@ fn held(records: &Path, draw: u128) -> bool {
         == 1
 }
 
-fn store_of(name: &str) -> (PathBuf, SqliteStore) {
+fn store_of(name: &str) -> (PathBuf, SqliteStore, Row) {
+    let mut row = Row::new(name);
     let records = scratch(name);
     let store = SqliteStore::create(&records, clock()).expect("create the record store");
-    assert_eq!(store.commit(put(1)), Ok(()), "{name}: the first commit");
-    assert_eq!(store.commit(put(2)), Ok(()), "{name}: the second commit");
-    (records, store)
+    assert_eq!(
+        row.commit(&store, put(1)),
+        Ok(()),
+        "{name}: the first commit"
+    );
+    assert_eq!(
+        row.commit(&store, put(2)),
+        Ok(()),
+        "{name}: the second commit"
+    );
+    (records, store, row)
 }
 
 /// The handle reports `(Phase::Meta, ErrorClass::Other, 0)` when the catalog rows differ.
-fn refused(name: &str, records: &Path, store: &SqliteStore) {
+fn refused(row: &mut Row, records: &Path, store: &SqliteStore) {
+    let name = row.name.clone();
     assert_eq!(
-        store.commit(put(3)),
+        row.commit(store, put(3)),
         Err(CommitError::Unavailable),
         "{name}: the commit behind the change"
     );
@@ -102,7 +280,7 @@ fn refused(name: &str, records: &Path, store: &SqliteStore) {
     );
     assert!(!held(records, 3), "{name}: the refused put is absent");
     assert_eq!(
-        store.commit(put(4)),
+        row.commit(store, put(4)),
         Err(CommitError::Unavailable),
         "{name}: a later commit"
     );
@@ -112,18 +290,25 @@ fn refused(name: &str, records: &Path, store: &SqliteStore) {
     );
 }
 
-fn usable(name: &str, records: &Path, store: &SqliteStore) {
+fn stopped(mut row: Row, records: &Path, store: &SqliteStore) {
+    refused(&mut row, records, store);
+    row.expect(&[1, 1, 1, 0], &[1, 0, 1, 0]);
+}
+
+fn usable(mut row: Row, records: &Path, store: &SqliteStore, versions: u32) {
+    let name = row.name.clone();
     assert_eq!(
-        store.commit(put(3)),
+        row.commit(store, put(3)),
         Ok(()),
         "{name}: the commit behind the change"
     );
     assert!(store.fault().is_none(), "{name}: no fault");
     assert!(held(records, 3), "{name}: the put stands");
+    row.expect(&[1, 1, 1], &[1, 0, versions]);
 }
 
 fn peer_change(name: &str, sql: &str) {
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let before = catalog(&other);
     other.execute_batch(sql).expect(sql);
@@ -133,7 +318,7 @@ fn peer_change(name: &str, sql: &str) {
         "{name}: the catalog's rows changed"
     );
     drop(other);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
@@ -165,7 +350,7 @@ fn an_index_dropped_by_a_peer_quarantines_the_next_commit() {
 #[test]
 fn a_stored_text_edited_by_a_peer_at_the_same_cookie_quarantines_the_next_commit() {
     let name = "edit";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let (before, rows) = (cookie(&other), catalog(&other));
     other
@@ -174,14 +359,14 @@ fn a_stored_text_edited_by_a_peer_at_the_same_cookie_quarantines_the_next_commit
     assert_ne!(catalog(&other), rows, "{name}: the catalog's rows changed");
     assert_eq!(cookie(&other), before, "{name}: the cookie stands");
     drop(other);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 /// Resetting the schema cookie models wraparound: a changed schema can have the same cookie as before.
 #[test]
 fn a_trigger_added_by_a_peer_that_sets_the_cookie_back_quarantines_the_next_commit() {
     let name = "cookie-back";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let before = cookie(&other);
     other.execute_batch(TRIGGER).expect("add the trigger");
@@ -199,7 +384,7 @@ fn a_trigger_added_by_a_peer_that_sets_the_cookie_back_quarantines_the_next_comm
         "{name}: the cookie reads its earlier value"
     );
     drop(other);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 fn attached(records: &Path) -> Connection {
@@ -216,7 +401,7 @@ fn attached(records: &Path) -> Connection {
 fn a_trigger_added_by_a_peer_in_one_transaction_with_an_attached_database_quarantines_the_next_commit()
  {
     let name = "attached";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = attached(&records);
     other
         .execute_batch(&format!(
@@ -224,25 +409,25 @@ fn a_trigger_added_by_a_peer_in_one_transaction_with_an_attached_database_quaran
         ))
         .expect("change both schemas");
     drop(other);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_table_added_to_a_peers_attached_database_leaves_the_handle_usable() {
     let name = "attached-alone";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = attached(&records);
     other
         .execute_batch("CREATE TABLE side.extra (x)")
         .expect("change the attached schema");
     drop(other);
-    usable(name, &records, &store);
+    usable(row, &records, &store, 0);
 }
 
 #[test]
 fn a_read_between_a_peers_trigger_and_the_commit_leaves_the_commit_quarantined() {
     let name = "read-between";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     peer(&records)
         .execute_batch(TRIGGER)
         .expect("add the trigger");
@@ -252,13 +437,13 @@ fn a_read_between_a_peers_trigger_and_the_commit_leaves_the_commit_quarantined()
         Some(1),
         "{name}: the handle reads"
     );
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_vacuum_by_a_peer_leaves_the_handle_usable() {
     let name = "vacuum";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let (before, rows) = (cookie(&other), catalog(&other));
     other.execute_batch("VACUUM").expect("vacuum");
@@ -269,13 +454,13 @@ fn a_vacuum_by_a_peer_leaves_the_handle_usable() {
     );
     assert_eq!(catalog(&other), rows, "{name}: the catalog's rows stand");
     drop(other);
-    usable(name, &records, &store);
+    usable(row, &records, &store, 1);
 }
 
 #[test]
 fn a_table_added_and_dropped_by_a_peer_leaves_the_handle_usable() {
     let name = "add-drop";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let (before, rows) = (cookie(&other), catalog(&other));
     other
@@ -284,10 +469,11 @@ fn a_table_added_and_dropped_by_a_peer_leaves_the_handle_usable() {
     assert_ne!(cookie(&other), before, "{name}: the cookie moved");
     assert_eq!(catalog(&other), rows, "{name}: the catalog's rows stand");
     drop(other);
-    usable(name, &records, &store);
+    usable(row, &records, &store, 1);
 }
 
 fn connection_of(name: &str) -> (PathBuf, Connection) {
+    watched();
     let records = scratch(name);
     drop(SqliteStore::create(&records, clock()).expect("create the record store"));
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -299,11 +485,25 @@ fn connection_of(name: &str) -> (PathBuf, Connection) {
     (records, connection)
 }
 
-fn adopt(name: &str, connection: Connection) -> SqliteStore {
+fn adopt(name: &str, connection: Connection) -> (SqliteStore, Row) {
+    let mut row = Row::new(name);
     let store = SqliteStore::from_connection(connection, clock()).expect("adopt the connection");
-    assert_eq!(store.commit(put(1)), Ok(()), "{name}: the first commit");
-    assert_eq!(store.commit(put(2)), Ok(()), "{name}: the second commit");
-    store
+    assert_eq!(
+        row.commit(&store, put(1)),
+        Ok(()),
+        "{name}: the first commit"
+    );
+    assert_eq!(
+        row.commit(&store, put(2)),
+        Ok(()),
+        "{name}: the second commit"
+    );
+    (store, row)
+}
+
+fn versions(connection: &Connection) -> [i64; 2] {
+    ["PRAGMA main.data_version", "PRAGMA main.schema_version"]
+        .map(|sql| connection.query_row(sql, [], |row| row.get(0)).expect(sql))
 }
 
 fn through_the_handles_connection(name: &str, sql: &str) {
@@ -311,16 +511,19 @@ fn through_the_handles_connection(name: &str, sql: &str) {
     // SAFETY: the alias and the store run on this thread alone, the alias runs no statement while a call
     // of the store runs, and it is dropped while the store keeps the connection open.
     let alias = unsafe { Connection::from_handle(connection.handle()) }.expect("a second handle");
-    let store = adopt(name, connection);
-    let before = catalog(&alias);
+    let (store, row) = adopt(name, connection);
+    let before = (catalog(&alias), versions(&alias));
     alias.execute_batch(sql).expect(sql);
     assert_ne!(
         catalog(&alias),
-        before,
+        before.0,
         "{name}: the catalog's rows changed"
     );
+    let [data, schema] = versions(&alias);
+    assert_eq!(data, before.1[0], "{name}: the data version stands");
+    assert_ne!(schema, before.1[1], "{name}: the schema version moved");
     drop(alias);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
@@ -328,10 +531,100 @@ fn a_trigger_added_through_the_handles_own_connection_quarantines_the_next_commi
     through_the_handles_connection("own-trigger", TRIGGER);
 }
 
+/// `sql` changes the catalog through the handle's own connection while preserving both the data version and the
+/// schema version. `COOKIE` denotes the pre-change schema version. When `ahead` is true, a peer write triggers
+/// a catalog comparison on the third commit, immediately before `sql` runs.
+fn through_the_handles_connection_at_the_same_versions(name: &str, sql: &str, ahead: bool) {
+    let (records, connection) = connection_of(name);
+    // SAFETY: `alias` and `store` use the connection serially on the same thread. `store` keeps the connection
+    // open until after `drop(alias)`.
+    let alias = unsafe { Connection::from_handle(connection.handle()) }.expect("a second handle");
+    let (store, mut row) = adopt(name, connection);
+    if ahead {
+        let [data, _] = versions(&alias);
+        let write = "UPDATE meta SET clock_mark = clock_mark + 1 WHERE id = 1";
+        peer(&records).execute_batch(write).expect(write);
+        assert_eq!(
+            row.commit(&store, put(5)),
+            Ok(()),
+            "{name}: the third commit"
+        );
+        assert_ne!(versions(&alias)[0], data, "{name}: the data version moved");
+    }
+    let before = (catalog(&alias), versions(&alias));
+    let sql = sql.replace("COOKIE", &before.1[1].to_string());
+    alias.execute_batch(&sql).expect(&sql);
+    assert_ne!(
+        catalog(&alias),
+        before.0,
+        "{name}: the catalog's rows changed"
+    );
+    assert_eq!(versions(&alias), before.1, "{name}: both versions stand");
+    drop(alias);
+    if form() == Form::Every {
+        refused(&mut row, &records, &store);
+        row.note = "passed=0".to_owned();
+        let every: &[u32] = if ahead {
+            &[1, 1, 1, 1, 0]
+        } else {
+            &[1, 1, 1, 0]
+        };
+        return assert_eq!(
+            row.counts(),
+            every,
+            "{name}: the comparisons of each commit"
+        );
+    }
+    let mut passed = 0_u32;
+    while row.commit(&store, put(10 + u128::from(passed))) == Ok(()) {
+        passed += 1;
+        assert!(passed < 3_000, "{name}: a comparison within 3,000 commits");
+    }
+    row.note = format!("passed={passed}");
+    let fault = store
+        .fault()
+        .map(|fault| (fault.phase(), fault.class(), fault.code()));
+    assert_eq!(
+        fault,
+        Some((Phase::Meta, ErrorClass::Other, 0)),
+        "{name}: the handle's fault"
+    );
+    let last = row.commits.len();
+    let comparing = if ahead {
+        vec![1, 3, last]
+    } else {
+        vec![1, last]
+    };
+    assert_eq!(
+        row.comparing(),
+        comparing,
+        "{name}: the commits that compared"
+    );
+    assert_eq!(
+        passed,
+        1_022 + u32::from(ahead),
+        "{name}: the commits that passed over the changed catalog"
+    );
+}
+
 #[test]
-fn a_stored_text_edited_through_the_handles_own_connection_quarantines_the_next_commit() {
+fn a_stored_text_edited_through_the_handles_own_connection_is_refused_by_the_next_comparison() {
     let edit = format!("PRAGMA writable_schema = ON; {EDIT}; PRAGMA writable_schema = OFF");
-    through_the_handles_connection("own-edit", &edit);
+    through_the_handles_connection_at_the_same_versions("own-edit", &edit, false);
+}
+
+#[test]
+fn a_stored_text_edited_through_the_handles_own_connection_behind_a_comparison_is_refused_by_the_next()
+ {
+    let edit = format!("PRAGMA writable_schema = ON; {EDIT}; PRAGMA writable_schema = OFF");
+    through_the_handles_connection_at_the_same_versions("own-edit-ahead", &edit, true);
+}
+
+#[test]
+fn a_trigger_added_through_the_handles_own_connection_that_sets_the_cookie_back_is_refused_by_the_next_comparison()
+ {
+    let sql = format!("{TRIGGER}; PRAGMA main.schema_version = COOKIE");
+    through_the_handles_connection_at_the_same_versions("own-cookie-back", &sql, false);
 }
 
 struct Raw(*mut ffi::sqlite3);
@@ -356,8 +649,10 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
     let (arm, done) = (Arc::clone(&armed), Arc::clone(&ran));
     let inside = move |event: TraceEvent<'_>| {
         let raw = &raw;
-        let TraceEvent::Profile(statement, _) = event else {
-            return;
+        let statement = match event {
+            TraceEvent::Stmt(_, sql) => return compared(sql.as_bytes()),
+            TraceEvent::Profile(statement, _) => statement,
+            _ => return,
         };
         if statement.sql() != "BEGIN IMMEDIATE" || !arm.swap(false, Ordering::SeqCst) {
             return;
@@ -370,12 +665,13 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
         };
         done.store(code == ffi::SQLITE_OK, Ordering::SeqCst);
     };
+    let events = TraceEventCodes::SQLITE_TRACE_PROFILE | TraceEventCodes::SQLITE_TRACE_STMT;
     connection
-        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(inside))
+        .trace_v2(events, Some(inside))
         .expect("install the trace");
-    let store = adopt(name, connection);
+    let (store, row) = adopt(name, connection);
     armed.store(true, Ordering::SeqCst);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
     assert!(
         ran.load(Ordering::SeqCst),
         "{name}: the trigger was added inside the transaction"
@@ -420,25 +716,25 @@ fn second_process(records: &Path, sql: &str) {
 #[test]
 fn a_trigger_added_by_a_second_process_quarantines_the_next_commit() {
     let name = "process-trigger";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     second_process(&records, TRIGGER);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_stored_text_edited_by_a_second_process_at_the_same_cookie_quarantines_the_next_commit() {
     let name = "process-edit";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let before = cookie(&peer(&records));
     second_process(&records, &format!("PRAGMA writable_schema = ON; {EDIT}"));
     assert_eq!(cookie(&peer(&records)), before, "{name}: the cookie stands");
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_trigger_added_by_a_second_process_that_sets_the_cookie_back_quarantines_the_next_commit() {
     let name = "process-cookie-back";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let before = cookie(&peer(&records));
     second_process(
         &records,
@@ -449,13 +745,13 @@ fn a_trigger_added_by_a_second_process_that_sets_the_cookie_back_quarantines_the
         before,
         "{name}: the cookie reads its earlier value"
     );
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_vacuum_by_a_second_process_leaves_the_handle_usable() {
     let name = "process-vacuum";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let before = cookie(&peer(&records));
     second_process(&records, "VACUUM");
     assert_ne!(
@@ -463,7 +759,7 @@ fn a_vacuum_by_a_second_process_leaves_the_handle_usable() {
         before,
         "{name}: the vacuum moved the cookie"
     );
-    usable(name, &records, &store);
+    usable(row, &records, &store, 1);
 }
 
 const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
@@ -471,7 +767,7 @@ const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 #[test]
 fn a_trigger_added_by_a_peer_that_then_truncates_the_log_quarantines_the_next_commit() {
     let name = "truncate-trigger";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     other
         .execute_batch(&format!("{TRIGGER}; {TRUNCATE}"))
@@ -483,13 +779,13 @@ fn a_trigger_added_by_a_peer_that_then_truncates_the_log_quarantines_the_next_co
         0,
         "{name}: the log is empty"
     );
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_stored_text_edited_by_a_peer_that_then_truncates_the_log_quarantines_the_next_commit() {
     let name = "truncate-edit";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     let other = peer(&records);
     let before = cookie(&other);
     other
@@ -497,24 +793,24 @@ fn a_stored_text_edited_by_a_peer_that_then_truncates_the_log_quarantines_the_ne
         .expect("edit the stored text");
     assert_eq!(cookie(&other), before, "{name}: the cookie stands");
     drop(other);
-    refused(name, &records, &store);
+    stopped(row, &records, &store);
 }
 
 #[test]
 fn a_truncating_checkpoint_by_a_peer_leaves_the_handle_usable() {
     let name = "truncate-alone";
-    let (records, store) = store_of(name);
+    let (records, store, row) = store_of(name);
     peer(&records)
         .execute_batch(TRUNCATE)
         .expect("truncate the log");
-    usable(name, &records, &store);
+    usable(row, &records, &store, 1);
 }
 
 #[test]
 fn a_trigger_added_by_a_peer_behind_a_refused_commit_quarantines_the_next_commit() {
     let name = "behind-a-conflict";
-    let (records, store) = store_of(name);
-    let conflict = store.commit(put(1));
+    let (records, store, mut row) = store_of(name);
+    let conflict = row.commit(&store, put(1));
     assert_eq!(
         conflict,
         Err(CommitError::Conflict(subject(1).key())),
@@ -527,35 +823,36 @@ fn a_trigger_added_by_a_peer_behind_a_refused_commit_quarantines_the_next_commit
     peer(&records)
         .execute_batch(TRIGGER)
         .expect("add the trigger");
-    refused(name, &records, &store);
+    refused(&mut row, &records, &store);
+    row.expect(&[1, 1, 1, 1, 0], &[1, 0, 0, 1, 0]);
 }
 
 #[test]
 fn a_trigger_added_by_a_peer_quarantines_the_next_commit_of_each_of_two_handles() {
     let name = "two-handles";
-    let (records, first) = store_of(name);
+    let (records, first, mut row) = store_of(name);
     let second = SqliteStore::open(&records, clock()).expect("open a second handle");
     assert_eq!(
-        second.commit(put(5)),
+        row.commit(&second, put(5)),
         Ok(()),
         "{name}: the second handle commits"
     );
     assert_eq!(
-        first.commit(put(6)),
+        row.commit(&first, put(6)),
         Ok(()),
         "{name}: the first handle commits behind it"
     );
     assert_eq!(
-        second.commit(put(7)),
+        row.commit(&second, put(7)),
         Ok(()),
         "{name}: the second handle commits again"
     );
     peer(&records)
         .execute_batch(TRIGGER)
         .expect("add the trigger");
-    refused(name, &records, &first);
+    refused(&mut row, &records, &first);
     assert_eq!(
-        second.commit(put(8)),
+        row.commit(&second, put(8)),
         Err(CommitError::Unavailable),
         "{name}: the second handle"
     );
@@ -571,6 +868,7 @@ fn a_trigger_added_by_a_peer_quarantines_the_next_commit_of_each_of_two_handles(
         !held(&records, 8),
         "{name}: the second handle's put is absent"
     );
+    row.expect(&[1, 1, 1, 1, 1, 1, 0, 1], &[1, 0, 1, 1, 1, 1, 0, 1]);
 }
 
 /// If `added.load` returns `true`, the peer has already committed the trigger, so the following
@@ -578,8 +876,14 @@ fn a_trigger_added_by_a_peer_quarantines_the_next_commit_of_each_of_two_handles(
 #[test]
 fn no_commit_that_starts_behind_a_peers_trigger_answers_ok_in_60_races() {
     let name = "race";
+    let mut tally = Row::new(name);
+    let (mut commits, mut comparisons) = (0_u32, 0_u32);
     for round in 0..60_u128 {
-        let (records, store) = store_of(name);
+        let records = scratch(name);
+        let store = SqliteStore::create(&records, clock()).expect("create the record store");
+        for draw in [1, 2] {
+            assert_eq!(store.commit(put(draw)), Ok(()), "{name}: commit {draw}");
+        }
         let second = SqliteStore::open(&records, clock()).expect("open a second handle");
         let added = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -611,7 +915,10 @@ fn no_commit_that_starts_behind_a_peers_trigger_answers_ok_in_60_races() {
             });
             for draw in 10_u128..20_000 {
                 let behind = added.load(Ordering::SeqCst);
+                let before = COMPARED.get();
                 let answer = store.commit(put(draw));
+                commits += 1;
+                comparisons += COMPARED.get() - before;
                 if answer == Ok(()) {
                     assert!(
                         !behind,
@@ -626,6 +933,11 @@ fn no_commit_that_starts_behind_a_peers_trigger_answers_ok_in_60_races() {
                     "{name} {round}: draw {draw}"
                 );
                 if store.fault().is_some() {
+                    assert_eq!(
+                        COMPARED.get() - before,
+                        1,
+                        "{name} {round}: the refused commit compared the catalog"
+                    );
                     break;
                 }
             }
@@ -645,4 +957,292 @@ fn no_commit_that_starts_behind_a_peers_trigger_answers_ok_in_60_races() {
             "{name} {round}: the second handle"
         );
     }
+    tally.note = format!("rounds=60 commits={commits} comparisons={comparisons}");
+}
+
+fn salts(records: &Path) -> Vec<u8> {
+    let log = fs::read(records.join(format!("{FILE_NAME}-wal"))).expect("read the log");
+    log.get(16..24).expect("the log's header").to_vec()
+}
+
+#[test]
+fn a_stored_text_edited_by_a_peer_ahead_of_a_restart_of_the_log_quarantines_the_next_commit() {
+    let name = "restart-edit";
+    let (records, store, row) = store_of(name);
+    let other = peer(&records);
+    let before = (cookie(&other), salts(&records));
+    let write = "UPDATE meta SET clock_mark = clock_mark + 1 WHERE id = 1";
+    let edit =
+        format!("PRAGMA writable_schema = ON; {EDIT}; PRAGMA main.wal_checkpoint(FULL); {write}");
+    other.execute_batch(&edit).expect("edit the stored text");
+    assert_eq!(cookie(&other), before.0, "{name}: the cookie stands");
+    assert_ne!(
+        salts(&records),
+        before.1,
+        "{name}: the peer's write restarted the log"
+    );
+    drop(other);
+    stopped(row, &records, &store);
+}
+
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
+
+/// A peer adds the trigger when the handle's connection first starts the `hook` statement.
+fn between_a_commit_and_its_pass(name: &str, hook: &'static str) {
+    let (records, mut connection) = connection_of(name);
+    let off = "PRAGMA wal_autocheckpoint = 0";
+    let pages: i64 = connection.query_row(off, [], |row| row.get(0)).expect(off);
+    assert_eq!(pages, 0, "{name}: the automatic checkpoint is off");
+    let added = Arc::new(AtomicBool::new(false));
+    let (done, file) = (Arc::clone(&added), records.join(FILE_NAME));
+    let between = move |event: TraceEvent<'_>| {
+        let TraceEvent::Stmt(_, sql) = event else {
+            return;
+        };
+        compared(sql.as_bytes());
+        if sql == hook && !done.swap(true, Ordering::SeqCst) {
+            let other = Connection::open(&file).expect("open the store's file as a peer");
+            other.execute_batch(TRIGGER).expect("add the trigger");
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(between))
+        .expect("install the trace");
+    let (store, mut row) = adopt(name, connection);
+    let mut draw = 10_u128;
+    while !added.load(Ordering::SeqCst) {
+        assert_eq!(
+            row.commit(&store, put(draw)),
+            Ok(()),
+            "{name}: commit {draw}"
+        );
+        draw += 1;
+        assert!(draw < 3_000, "{name}: the pass ran within 3,000 commits");
+    }
+    row.note = format!("commits-ahead={}", row.commits.len());
+    refused(&mut row, &records, &store);
+    let last = row.commits.len();
+    let comparing = match form() {
+        Form::Every => (1..last).collect(),
+        Form::Versions => vec![1, last - 1],
+    };
+    assert_eq!(
+        row.comparing(),
+        comparing,
+        "{name}: the commits that compared"
+    );
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_between_a_commit_and_its_checkpoint_reading_quarantines_the_next_commit()
+ {
+    between_a_commit_and_its_pass("own-reading", NOOP);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_between_a_commit_and_its_checkpoint_pass_quarantines_the_next_commit()
+{
+    between_a_commit_and_its_pass("own-pass", FULL);
+}
+
+fn comparing_behind(row: &Row, versions: &[usize]) {
+    let comparing = match form() {
+        Form::Every => (1..=row.commits.len()).collect(),
+        Form::Versions => versions.to_vec(),
+    };
+    let name = &row.name;
+    assert_eq!(
+        row.comparing(),
+        comparing,
+        "{name}: the commits that compared"
+    );
+}
+
+#[test]
+fn a_handle_with_no_peer_compares_the_catalog_once_in_1_024_commits() {
+    let name = "bound";
+    let (_, store, mut row) = store_of(name);
+    for draw in 3..=2_100_u128 {
+        let (transaction, answer) = if draw % 100 == 0 {
+            (put(1), Err(CommitError::Conflict(subject(1).key())))
+        } else {
+            (put(draw), Ok(()))
+        };
+        assert_eq!(
+            row.commit(&store, transaction),
+            answer,
+            "{name}: commit {draw}"
+        );
+    }
+    assert!(store.fault().is_none(), "{name}: no fault");
+    comparing_behind(&row, &[1, 1_025, 2_049]);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_500_commits_behind_a_comparison_quarantines_the_next_commit() {
+    let name = "far-behind";
+    let (records, store, mut row) = store_of(name);
+    for draw in 10..510_u128 {
+        assert_eq!(
+            row.commit(&store, put(draw)),
+            Ok(()),
+            "{name}: commit {draw}"
+        );
+    }
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    refused(&mut row, &records, &store);
+    let closed = row
+        .commits
+        .pop()
+        .expect("the commit on the quarantined handle");
+    assert_eq!(closed, ("unavailable", 0), "{name}: the last commit");
+    comparing_behind(&row, &[1, 503]);
+}
+
+#[test]
+fn a_handle_beside_a_handle_that_commits_between_its_commits_compares_in_each_commit() {
+    let name = "beside-a-writer";
+    let (records, first, mut row) = store_of(name);
+    let second = SqliteStore::open(&records, clock()).expect("open a second handle");
+    for draw in 0..50_u128 {
+        for (store, base) in [(&second, 100), (&first, 200)] {
+            let answer = row.commit(store, put(base + draw));
+            assert_eq!(answer, Ok(()), "{name}: commit {}", base + draw);
+        }
+    }
+    let behind: Vec<usize> = (3..=102).collect();
+    comparing_behind(&row, &[&[1], &behind[..]].concat());
+}
+
+#[test]
+fn a_stored_text_edited_by_a_second_process_that_then_truncates_the_log_quarantines_the_next_commit()
+ {
+    let name = "process-truncate-edit";
+    let (records, store, row) = store_of(name);
+    let before = cookie(&peer(&records));
+    second_process(
+        &records,
+        &format!("PRAGMA writable_schema = ON; {EDIT}; {TRUNCATE}"),
+    );
+    assert_eq!(cookie(&peer(&records)), before, "{name}: the cookie stands");
+    let log = records.join(format!("{FILE_NAME}-wal"));
+    assert_eq!(
+        fs::metadata(log).expect("the log").len(),
+        0,
+        "{name}: the log is empty"
+    );
+    stopped(row, &records, &store);
+}
+
+#[test]
+fn a_trigger_that_a_second_process_rolled_back_leaves_the_handle_usable() {
+    let name = "process-rollback";
+    let (records, store, row) = store_of(name);
+    let rows = catalog(&peer(&records));
+    second_process(&records, &format!("BEGIN; {TRIGGER}; ROLLBACK"));
+    assert_eq!(
+        catalog(&peer(&records)),
+        rows,
+        "{name}: the catalog's rows stand"
+    );
+    usable(row, &records, &store, 0);
+}
+
+fn opened(name: &str) -> (PathBuf, SqliteStore, Row) {
+    let row = Row::new(name);
+    let records = scratch(name);
+    let first = SqliteStore::create(&records, clock()).expect("create the record store");
+    for draw in [1, 2] {
+        assert_eq!(first.commit(put(draw)), Ok(()), "{name}: commit {draw}");
+    }
+    drop(first);
+    let store = SqliteStore::open(&records, clock()).expect("open the record store");
+    (records, store, row)
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_ahead_of_a_handles_first_commit_quarantines_that_commit() {
+    let name = "first-commit";
+    let (records, store, mut row) = opened(name);
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    refused(&mut row, &records, &store);
+    row.expect(&[1, 0], &[1, 0]);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_behind_a_first_commit_that_conflicted_quarantines_the_next_commit() {
+    let name = "first-conflict";
+    let (records, store, mut row) = opened(name);
+    assert_eq!(
+        row.commit(&store, put(1)),
+        Err(CommitError::Conflict(subject(1).key())),
+        "{name}: the put of a held key"
+    );
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    refused(&mut row, &records, &store);
+    row.expect(&[1, 1, 0], &[1, 1, 0]);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_quarantines_a_commit_that_would_conflict() {
+    let name = "change-then-conflict";
+    let (records, store, mut row) = store_of(name);
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    assert_eq!(
+        row.commit(&store, put(1)),
+        Err(CommitError::Unavailable),
+        "{name}: the put of a held key behind the change"
+    );
+    let fault = store
+        .fault()
+        .map(|fault| (fault.phase(), fault.class(), fault.code()));
+    assert_eq!(
+        fault,
+        Some((Phase::Meta, ErrorClass::Other, 0)),
+        "{name}: the handle's fault"
+    );
+    row.expect(&[1, 1, 1], &[1, 0, 1]);
+}
+
+#[test]
+fn a_trigger_that_a_peer_rolled_back_leaves_the_handle_usable() {
+    let name = "peer-rollback";
+    let (records, store, row) = store_of(name);
+    let other = peer(&records);
+    let rows = catalog(&other);
+    other
+        .execute_batch(&format!("BEGIN; {TRIGGER}; ROLLBACK"))
+        .expect("add the trigger and roll it back");
+    assert_eq!(catalog(&other), rows, "{name}: the catalog's rows stand");
+    drop(other);
+    usable(row, &records, &store, 0);
+}
+
+#[test]
+fn a_read_between_a_peers_edit_at_the_same_cookie_and_the_commit_leaves_the_commit_quarantined() {
+    let name = "read-between-edit";
+    let (records, store, row) = store_of(name);
+    let other = peer(&records);
+    let before = cookie(&other);
+    other
+        .execute_batch(&format!("PRAGMA writable_schema = ON; {EDIT}"))
+        .expect("edit the stored text");
+    assert_eq!(cookie(&other), before, "{name}: the cookie stands");
+    drop(other);
+    let read = store.get(&subject(1).key()).expect("the read answers");
+    assert_eq!(
+        read.map(|held| held.version()),
+        Some(1),
+        "{name}: the handle reads"
+    );
+    stopped(row, &records, &store);
 }
