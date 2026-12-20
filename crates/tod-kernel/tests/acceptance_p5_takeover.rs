@@ -33,7 +33,7 @@ use tod_core::verbs::{
     Settlement, Step as Committed, StepEnd, ToolRequest, call_note_id,
 };
 use tod_kernel::{
-    DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, Worker,
+    DenialKind, EndCause, Kernel, KernelError, PassKind, RequestKind, RunLimits, TakeIn, Worker,
 };
 
 #[path = "support/script.rs"]
@@ -3981,6 +3981,71 @@ mod acceptance {
             failed_wake_leg(seed);
         }
 
+        fn finishing_run(world: &World, seed: u64) -> (Hand, TaskId, EventId) {
+            let task = world.task("unhandled");
+            let mut hand = world.plain(64);
+            hand.play(seed, |_| finisher());
+            hand.start();
+            assert_eq!(turn(hand.did(), RequestKind::WakeContext).refused, None);
+            let RunReply::WakeContext(context) = hand.answered(1) else {
+                panic!("a wake context is replied: {:?}", hand.answered(1));
+            };
+            let [event] = context.pending_events[..] else {
+                panic!("one pending event: {:?}", context.pending_events);
+            };
+            (hand, task, event)
+        }
+
+        #[test]
+        fn an_event_whose_payload_reads_absent_stays_unhandled() {
+            let seed = tod_seed();
+            for other in [false, true] {
+                let world = World::new();
+                let (mut hand, task, event) = finishing_run(&world, seed);
+                let row = world.rig.row(&Key::Event(event));
+                let hash = world.rig.event(event).payload_hash;
+                if other {
+                    *locked(&hand.puts.other_get) = Some(b"other bytes".to_vec());
+                } else {
+                    hand.puts.miss_get.store(true, Ordering::SeqCst);
+                }
+                let reads = hand.puts.gets().len();
+                let step = turn(hand.did(), RequestKind::CommitStep);
+                assert_eq!(
+                    step.refused,
+                    Some(KernelError::PayloadMissing),
+                    "other bytes: {other}"
+                );
+                assert_eq!(hand.answered(2), RunReply::Refused(RunRefusal::Invalid));
+                assert_eq!(hand.puts.gets()[reads..], [hash], "other bytes: {other}");
+                assert_eq!(
+                    world.rig.row(&Key::Event(event)),
+                    row,
+                    "other bytes: {other}"
+                );
+                let held = world.rig.event(event);
+                assert_eq!((held.status, held.task), (EventStatus::Pending, Some(task)));
+                assert_eq!(world.rig.task(task).0.state, TaskState::Running);
+            }
+        }
+
+        #[test]
+        fn an_event_whose_payload_read_fails_stays_unhandled() {
+            let seed = tod_seed();
+            let world = World::new();
+            let (mut hand, task, event) = finishing_run(&world, seed);
+            let row = world.rig.row(&Key::Event(event));
+            let hash = world.rig.event(event).payload_hash;
+            hand.puts.fail_get.store(true, Ordering::SeqCst);
+            let reads = hand.puts.gets().len();
+            assert_eq!(hand.did(), PassKind::Ended(EndCause::Unsettled));
+            assert_eq!(hand.puts.gets()[reads..], [hash]);
+            assert_eq!(world.rig.row(&Key::Event(event)), row);
+            let held = world.rig.event(event);
+            assert_eq!((held.status, held.task), (EventStatus::Pending, Some(task)));
+            assert_eq!(world.rig.task(task).0.state, TaskState::Running);
+        }
+
         #[test]
         fn turn_cap_ends_a_loop_on_tool_calls() {
             let seed = tod_seed();
@@ -5851,6 +5916,132 @@ mod acceptance {
             );
         }
 
+        /// When the parked call's stored command reads absent, `take_in()` reports `[Key::Wait(job)]` in `lost`
+        /// and the wait stays `WaitState::Open`.
+        #[test]
+        fn walk_reports_an_absent_command_and_leaves_the_parked_call_open_and_unmade() {
+            let seed = tod_seed();
+            let name =
+                "a_parked_call_whose_stored_command_reads_absent_does_not_stay_open_and_unmade";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let world = World::new();
+            let (task, job, _) = parked_call(&world, "unmade", &input, true);
+            let submits = shape(&world.submitted());
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            want.lost = vec![Key::Wait(job)];
+            assert_eq!(took, want);
+            let cap = MAX_FRAME_BODY_LEN as u64;
+            let command = ContentHash::of(&input.input);
+            assert_eq!(walker.puts.withins(), [(command, cap, Bounded::Absent)]);
+            assert_eq!(shape(&world.submitted()), submits, "no submit");
+            let keys = |commit: &Transaction| commit.puts().iter().map(|put| put.key()).collect();
+            let put: Vec<Vec<Key>> = locked(&commits).iter().map(keys).collect();
+            let cursor = Key::SourceCursor(world.rig.source.clone());
+            assert_eq!(
+                put,
+                [vec![cursor]],
+                "the walker commits the intake's cursor alone"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+
+            let world = World::new();
+            let (first, named, _) = parked_call(&world, "named", &input, true);
+            world.at(START + 1);
+            let mut changed = input.clone();
+            changed.input.push(1);
+            let (second, unread, _) = parked_call(&world, "unread", &changed, true);
+            world.at(START + 2);
+            let mut last = input.clone();
+            last.input.push(2);
+            let (third, behind, _) = parked_call(&world, "behind", &last, true);
+            let deadline = |job: CorrelationId| world.rig.wait(job).deadline;
+            assert!(deadline(named) < deadline(unread) && deadline(unread) < deadline(behind));
+            let submits = shape(&world.submitted());
+            let mut walker = world.plain(64);
+            let other = b"other bytes".to_vec();
+            let wrong = other.len();
+            for (job, answer) in [(named, None), (unread, Some(other)), (behind, None)] {
+                let puts = walker.puts.clone();
+                walker
+                    .store
+                    .before_get(Key::Wait(job), move || match answer {
+                        Some(bytes) => *locked(&puts.other_get) = Some(bytes),
+                        None => puts.miss_get.store(true, Ordering::SeqCst),
+                    });
+            }
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            want.lost = vec![Key::Wait(named), Key::Wait(behind)];
+            assert_eq!(took, want, "each absent command once, in the walk's order");
+            let read = |call: &ToolRequest, kept| (ContentHash::of(&call.input), cap, kept);
+            assert_eq!(
+                walker.puts.withins(),
+                [
+                    read(&input, Bounded::Absent),
+                    read(&changed, Bounded::Within(wrong)),
+                    read(&last, Bounded::Absent),
+                ],
+                "the walk goes on past each call it names"
+            );
+            assert_eq!(shape(&world.submitted()), submits, "no submit");
+            for (task, job) in [(first, named), (second, unread), (third, behind)] {
+                assert_eq!(world.rig.wait(job).state, WaitState::Open);
+                assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            }
+            let kept = walker.worker.take_lost();
+            assert_eq!(kept, [Key::Wait(named), Key::Wait(behind)]);
+            assert_eq!(walker.worker.take_lost(), []);
+        }
+
+        #[test]
+        fn walk_reports_an_absent_command_when_another_wait_wakes_the_task() {
+            let world = World::new();
+            let input = tool_input(&mut Stream::new(tod_seed(), "walk racing a wake"));
+            let task = world.task("two waits");
+            let (peer, _, _) = world.second();
+            let lease = peer.claim(task).unwrap();
+            let other = world.rig.correlation();
+            peer.register_wait(&lease, wait_on(other, START + 1))
+                .unwrap();
+            world
+                .rig
+                .ports
+                .sandbox()
+                .fail_next_submit(PortErrorKind::OutcomeUnknown);
+            let job = peer.run_tool(&lease, input.clone()).unwrap();
+            park(&peer, &lease);
+            let submits = world.submitted();
+            let mut walker = world.plain(64);
+            let clock = world.rig.worker_store();
+            walker.store.before_get(Key::Wait(job), move || {
+                clock.set(Timestamp::from_millis(START + 1));
+                assert_eq!(
+                    peer.settle_wait(other, Settlement::Timeout),
+                    Ok(SettleOutcome::Settled)
+                );
+            });
+            walker.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = walker.worker.take_in();
+            assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.submitted(), submits);
+            assert_eq!(
+                walker.puts.withins(),
+                [(
+                    ContentHash::of(&input.input),
+                    MAX_FRAME_BODY_LEN as u64,
+                    Bounded::Absent
+                )]
+            );
+            assert_eq!(took.lost, [Key::Wait(job)]);
+        }
+
         #[test]
         fn next_walk_submits_a_parked_call_whose_first_submit_was_lost() {
             let seed = tod_seed();
@@ -6944,6 +7135,137 @@ mod acceptance {
             );
             assert_eq!(world.rig.wait(failed).state, WaitState::Open);
             assert_eq!(world.rig.wait(served).state, WaitState::Open);
+        }
+
+        #[test]
+        fn a_completion_whose_payload_is_lost_leaves_its_wait_open() {
+            let seed = tod_seed();
+            let name = "a_completion_whose_payload_is_lost_leaves_its_wait_open";
+            let mut draws = Stream::new(seed, name);
+            let input = tool_input(&mut draws);
+            let result = drawn_bytes(&mut draws, 1, 40);
+            let world = World::new();
+            let (task, job, _) = parked_call(&world, "completed", &input, false);
+            let finished = world.rig.ports.sandbox().finish(job, &result);
+            let event = world.rig.take_in(finished);
+            let store = world.rig.observer();
+            let rows = store.pending_events_by_correlation(job, None, PageLimit::MAX);
+            let keys: Vec<Key> = rows.unwrap().iter().map(|row| row.record().key()).collect();
+            assert_eq!(keys, [Key::Event(event)], "one pending completion");
+            let hash = world.rig.event(event).payload_hash;
+            let mut walker = world.plain(64);
+            let commits = applied(&walker);
+            walker.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            (want.bound, want.offered) = (1, 1);
+            want.lost = vec![Key::Event(event)];
+            assert_eq!(took, want);
+            assert_eq!(walker.puts.gets(), [hash]);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+            assert_eq!(putting(&commits, &Key::Wait(job)), []);
+
+            let mut seeker = world.plain(64);
+            for _ in 0..2 {
+                seeker.puts.miss_get.store(true, Ordering::SeqCst);
+                assert_eq!(seeker.did(), PassKind::Idle);
+            }
+            assert_eq!(seeker.worker.take_lost(), [Key::Event(event)]);
+            assert_eq!(seeker.worker.take_lost(), []);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+
+            let mut failing = world.plain(64);
+            failing.puts.fail_get.store(true, Ordering::SeqCst);
+            let took = failing.worker.take_in();
+            let mut want = TakeIn::default();
+            want.offered = 1;
+            assert_eq!(took, want, "a failed read names no key");
+            assert_eq!(failing.puts.gets(), [hash]);
+            assert!(
+                !failing.puts.fail_get.load(Ordering::SeqCst),
+                "the read met the fault"
+            );
+            assert_eq!(failing.worker.take_lost(), []);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            (want.offered, want.settled) = (1, 1);
+            assert_eq!(took, want, "a whole read settles the wait");
+            assert_eq!(
+                walker.worker.take_lost(),
+                [],
+                "the loss-free take-in replaced the list"
+            );
+            assert_eq!(world.rig.wait(job).state, WaitState::Completed);
+            assert_eq!(world.rig.event_status(event), EventStatus::Handled);
+
+            let world = World::new();
+            let (task, job, _) = parked_call(&world, "due", &input, false);
+            let finished = world.rig.ports.sandbox().finish(job, &result);
+            let event = world.rig.take_in(finished);
+            let store = world.rig.observer();
+            let rows = store.pending_events_by_correlation(job, None, PageLimit::MAX);
+            let keys: Vec<Key> = rows.unwrap().iter().map(|row| row.record().key()).collect();
+            assert_eq!(keys, [Key::Event(event)], "one pending completion");
+            let hash = world.rig.event(event).payload_hash;
+            world.at(world.rig.wait(job).deadline.as_millis());
+            let mut due = world.plain(64);
+            due.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = due.worker.take_in();
+            let mut want = TakeIn::default();
+            (want.bound, want.offered) = (1, 1);
+            want.lost = vec![Key::Event(event)];
+            assert_eq!(
+                took, want,
+                "the due page offers the deferred completion no second time"
+            );
+            assert_eq!(due.puts.gets(), [hash]);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+            assert_eq!(world.rig.task(task).0.state, TaskState::Waiting);
+
+            let mut unlisted = world.plain(64);
+            let entry = IndexEntry::PendingSource(world.rig.source.clone());
+            let fault = PortErrorKind::Unavailable;
+            unlisted.store.fail_read_of(entry.clone(), fault);
+            unlisted.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = unlisted.worker.take_in();
+            assert_eq!(unlisted.store.faults_at(), [(entry, fault)]);
+            let mut want = TakeIn::default();
+            want.offered = 1;
+            want.lost = vec![Key::Event(event)];
+            assert_eq!(
+                took, want,
+                "the due page names the completion its source's page left unread"
+            );
+            assert_eq!(unlisted.puts.gets(), [hash]);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.rig.event_status(event), EventStatus::Pending);
+        }
+
+        #[test]
+        fn a_cancelled_task_s_event_is_retired_with_no_read_of_its_payload() {
+            let world = World::new();
+            let event = world.rig.take_in(arrival("retired"));
+            let task = world.rig.kernel.bind(event).unwrap().expect("a new task");
+            world.rig.kernel.cancel_task(task).unwrap();
+            let mut walker = world.plain(64);
+            walker.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = walker.worker.take_in();
+            let mut want = TakeIn::default();
+            want.retired = 1;
+            assert_eq!(took, want);
+            assert_eq!(walker.puts.gets(), []);
+            assert!(
+                walker.puts.miss_get.load(Ordering::SeqCst),
+                "no read met the armed miss"
+            );
+            assert_eq!(world.rig.event_status(event), EventStatus::Handled);
         }
 
         #[test]
