@@ -4,8 +4,9 @@ use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BoundedBlob;
 use tod_core::records::{CompartmentId, ContentHash};
 
-use crate::FsBlobStore;
-use crate::error::{Failure, read_failure, settle};
+use crate::error::{Failure, read_failure};
+use crate::write::{FIRST_USE, finish, quarantined};
+use crate::{Durability, FsBlobStore};
 
 const READ: &str = "SELECT data FROM blob WHERE hash = ?1;";
 
@@ -66,22 +67,38 @@ impl FsBlobStore {
         map_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     ) -> Result<Option<T>, PortError> {
         let mut state = self.lock();
+        if let Some(fault) = state.fault
+            && FIRST_USE.contains(&fault.step)
+            && !state.open.get(&compartment).is_some_and(|entry| entry.used)
+        {
+            return Err(quarantined(fault));
+        }
         let read = match self.opened(&mut state, compartment) {
             Ok(Some(entry)) => {
-                let connection = &entry.connection;
-                let read = match sql {
-                    Sql::Kept(sql) => connection
-                        .prepare_cached(sql)
-                        .and_then(|mut statement| statement.query_row(params, map_row)),
-                    Sql::AtUse(sql) => connection.query_row(sql, params, map_row),
+                let owed = self.durability == Durability::Full
+                    && !entry.used
+                    && self.compare_root().is_ok();
+                let used = if owed {
+                    self.first_use(compartment, entry, &self.sync)
+                } else {
+                    Ok(())
                 };
-                read.optional()
-                    .map_err(|error| read_failure("read the payload", &error))
+                used.and_then(|()| {
+                    let connection = &entry.connection;
+                    let read = match sql {
+                        Sql::Kept(sql) => connection
+                            .prepare_cached(sql)
+                            .and_then(|mut statement| statement.query_row(params, map_row)),
+                        Sql::AtUse(sql) => connection.query_row(sql, params, map_row),
+                    };
+                    read.optional()
+                        .map_err(|error| read_failure("read the payload", &error))
+                })
             }
             Ok(None) => Ok(None),
             Err(error) => Err(Failure::from(error)),
         };
-        settle(&mut state, read)
+        finish(&mut state, compartment, read)
     }
 }
 

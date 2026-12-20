@@ -7,7 +7,8 @@
 //! meets, makes the handle refuse every later commit, as does a failed directory sync at `open` or
 //! `from_connection`. A last clock reading above `i64::MAX` makes every later valid commit on the handle return
 //! `Unavailable`, with `Invalid` still ahead of it; `fault()` returns `None`. `docs/decisions/` records the rules
-//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate".
+//! under "SQLite record store", and the SQLite shapes of `records_with` and `records_due` under "Tasks, ledger and gate"
+//! and "Ports".
 //!
 //! When `log_length` returns at least `bound` bytes before the write, `commit` requires a complete `TRUNCATE` checkpoint; on `Pass::Held` it returns `CommitError::Unavailable` before `apply` starts the write, and the handle stays usable.
 
@@ -31,23 +32,24 @@ use crate::{Inner, META, Meta, NO_CHECKPOINT, SqliteStore, layout, log_len};
 
 const INSERT: &str = "INSERT INTO main.record (kind, key, version, body, delivery, pending_source, \
     pending_since, pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, \
-    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment) VALUES (:kind, :key, 1, \
+    pending_event_task, wait_task, claimable_from, open_wait_deadline, pending_compartment, at_restart_bound) \
+    VALUES (:kind, :key, 1, \
     :body, :delivery, :pending_source, :pending_since, :pending_correlation, :open_wait_task, :operation_task, \
     :owner_link_to, :result_of, :child_of, :pending_event_task, :wait_task, :claimable_from, :open_wait_deadline, \
-    :pending_compartment) ON CONFLICT (kind, key) DO NOTHING";
+    :pending_compartment, :at_restart_bound) ON CONFLICT (kind, key) DO NOTHING";
 const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, delivery = :delivery, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer'";
 const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :body, \
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
-    pending_compartment = :pending_compartment \
+    pending_compartment = :pending_compartment, at_restart_bound = :at_restart_bound \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer' \
     AND delivery IS :delivery";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
@@ -85,10 +87,9 @@ const PENDING_OF: [&str; 2] = [
      INDEXED BY record_pending_source WHERE pending_source = ?1 AND kind = ?2 AND key > ?3 \
      ORDER BY key LIMIT ?4",
 ];
-/// The named parameters of the twelve entry columns in `IndexEntry`'s order; each column is the name past the
-/// colon, and its index is `record_` and the column. A put binds each of them, null where the record holds no
-/// entry of that column.
-const ENTRY_PARAMS: [&str; 12] = [
+/// `ENTRY_PARAMS` follows `IndexEntry` order. Each `:column` names the `record_column` index. A put binds SQL
+/// `NULL` for each missing entry.
+const ENTRY_PARAMS: [&str; 13] = [
     ":delivery",
     ":pending_source",
     ":pending_correlation",
@@ -101,6 +102,7 @@ const ENTRY_PARAMS: [&str; 12] = [
     ":wait_task",
     ":claimable_from",
     ":open_wait_deadline",
+    ":at_restart_bound",
 ];
 /// The page of `IndexEntry::Source`, which every cursor holds, answered from the primary key. It binds the same
 /// five values as a column's page, so `?1` stands unused and `?2` to `?5` keep their roles.
@@ -113,7 +115,7 @@ const RAISE_MARK: &str = "UPDATE main.meta SET clock_mark = ?1 WHERE id = 1 AND 
 const MARK: &str = "SELECT clock_mark FROM main.meta WHERE id = 1";
 pub(crate) const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
 const FULL: &str = "PRAGMA main.wal_checkpoint(FULL)";
-pub(crate) const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
+const NOOP: &str = "PRAGMA main.wal_checkpoint(NOOP)";
 pub(crate) const THRESHOLD: i64 = 1_000;
 pub(crate) const BOUND: u64 = 256 << 20;
 /// `LONG` counts WAL frame bytes at SQLite's default autocheckpoint threshold of 1,000 frames with 512-byte pages.
@@ -126,7 +128,7 @@ const HELD: [i32; 2] = [SQLITE_BUSY, SQLITE_INTERRUPT];
 
 /// `entries` follows `ENTRY_PARAMS` order.
 struct Columns {
-    entries: [Option<Vec<u8>>; 12],
+    entries: [Option<Vec<u8>>; 13],
     pending_since: Option<i64>,
     pending_compartment: Option<[u8; 16]>,
 }
@@ -151,18 +153,21 @@ fn column(entry: &IndexEntry) -> Option<(&'static str, Vec<u8>)> {
         IndexEntry::WaitTask(task) => (":wait_task", task.to_bytes().into()),
         IndexEntry::ClaimableFrom(at) => (DUE_CLAIMABLE, time(*at)),
         IndexEntry::OpenWaitDeadline(at) => (DUE_DEADLINE, time(*at)),
+        IndexEntry::AtRestartBound(at) => (DUE_RESTART, time(*at)),
         IndexEntry::Source => return None,
     })
 }
 
 const DUE_CLAIMABLE: &str = ":claimable_from";
 const DUE_DEADLINE: &str = ":open_wait_deadline";
+const DUE_RESTART: &str = ":at_restart_bound";
 
 /// The named parameter of `index`'s time column.
 const fn due_column(index: DueIndex) -> &'static str {
     match index {
         DueIndex::ClaimableFrom => DUE_CLAIMABLE,
         DueIndex::OpenWaitDeadline => DUE_DEADLINE,
+        DueIndex::AtRestartBound => DUE_RESTART,
     }
 }
 
@@ -317,7 +322,7 @@ fn primary(error: &rusqlite::Error) -> i32 {
     extended_code(error) & 0xff
 }
 
-pub(crate) fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
+fn row(connection: &Connection, sql: &str) -> rusqlite::Result<(i64, i64, i64)> {
     connection.query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
 }
 
@@ -421,7 +426,11 @@ impl Inner {
             Err(error) => Fault::engine(Phase::Rollback, &error),
         };
         if !connection.is_autocommit() {
-            drop(self.connection.take().map(Connection::close));
+            let closed = self.connection.take().map(Connection::close);
+            // If `Connection::close` returns `Err`, `_share` stays until `Inner` drops.
+            if closed.is_some_and(|closed| closed.is_ok()) {
+                self._share = None;
+            }
         }
         Err(found)
     }

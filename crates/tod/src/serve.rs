@@ -270,6 +270,7 @@ pub fn entry(
         return 1;
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
+    health.stage();
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
     let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
         Ok(stepper) => stepper,
