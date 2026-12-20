@@ -10,7 +10,7 @@
       {"id": "f3", "under": "b1", "find": {"query": "dravel2k", "sources": ["notes"], "candidates": ["c-first", "c-second"], "limit": 2}, "expect": {"same_as": "f1"}, "rule": "hidden-changes-nothing"},
       {"id": "f4", "under": "b1", "find": {"query": "dravel2k", "sources": ["notes"], "candidates": ["c-first", "c-second"], "limit": 1}, "expect": {"same_as": "f2"}, "rule": "hidden-changes-nothing"},
       {"id": "b2", "bind": {"principal": "a-harness-2", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
-      {"id": "f5", "under": "b2", "find": {"query": "dravel2k", "sources": ["notes"], "candidates": ["c-first", "c-second"], "limit": 1}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "strong", "revision": "1"}}], "count": 1, "more": true, "covers": {"notes": "whole", "tod": "whole"}}}, "rule": "hidden-changes-nothing"}
+      {"id": "f5", "under": "b2", "find": {"query": "dravel2k", "sources": ["notes"], "candidates": ["c-first", "c-second"], "limit": 3}, "expect": {"found": {"among": [{"memory": {"source": "notes", "key": "strong", "revision": "1"}}, {"record": {"claim": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", "version": 3}}, {"record": {"claim": "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", "version": 1}}], "count": 3, "more": false, "covers": {"notes": "whole", "tod": "whole"}}}, "rule": "hidden-changes-nothing"}
     ]},
     {"id": "a-second-principal-learns-nothing", "steps": [
       {"id": "b1", "bind": {"principal": "a-harness-2", "sources": ["decisions"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["decisions"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
@@ -22,17 +22,17 @@
       {"id": "r2", "under": "b2", "read": {"source": "decisions", "key": "budget", "expected": "1"}, "expect": {"same_as": "r1"}, "rule": "hidden-reads-as-absent"}
     ]},
     {"id": "a-revision-ignores-a-hidden-write", "steps": [
-      {"id": "s1", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "draft", "revision": "1", "text": "Draft one belvoq8t", "readers": ["a-user-1"], "provenance": "session=shared-session"}}},
-      {"id": "s2", "stage": {"record": {"workspace": "a2", "source": "notes", "key": "draft", "revision": "1", "text": "Draft one belvoq8t", "readers": ["a-user-2"], "provenance": "session=shared-session"}}},
-      {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
-      {"id": "b2", "bind": {"principal": "a-user-2", "sources": ["notes"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["notes"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
-      {"id": "r1", "under": "b1", "read": {"source": "notes", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
-      {"id": "r2", "under": "b2", "read": {"source": "notes", "key": "draft", "expected": "1"}, "expect": {"same_as": "r1"}, "rule": "revision-of-its-own-key"},
-      {"id": "s3", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "aside", "revision": "1", "text": "Aside for the harness rimvoxe5", "readers": ["a-harness-2"], "provenance": "session=shared-session"}}},
-      {"id": "s4", "stage": {"record": {"workspace": "a1", "source": "notes", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-1"], "provenance": "session=shared-session"}}},
-      {"id": "s5", "stage": {"record": {"workspace": "a2", "source": "notes", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-2"], "provenance": "session=shared-session"}}},
-      {"id": "r3", "under": "b1", "read": {"source": "notes", "key": "draft", "expected": "2"}, "expect": {"content": {"text": "Draft two tasmuro3", "revision": "2", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
-      {"id": "r4", "under": "b2", "read": {"source": "notes", "key": "draft", "expected": "2"}, "expect": {"same_as": "r3"}, "rule": "revision-of-its-own-key"}
+      {"id": "s1", "stage": {"record": {"workspace": "a1", "source": "handoffs", "key": "draft", "revision": "1", "text": "Draft one belvoq8t", "readers": ["a-user-1"], "provenance": "session=shared-session"}}},
+      {"id": "s2", "stage": {"record": {"workspace": "a2", "source": "handoffs", "key": "draft", "revision": "1", "text": "Draft one belvoq8t", "readers": ["a-user-2"], "provenance": "session=shared-session"}}},
+      {"id": "b1", "bind": {"principal": "a-user-1", "sources": ["handoffs"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["handoffs"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
+      {"id": "b2", "bind": {"principal": "a-user-2", "sources": ["handoffs"], "operations": ["find", "read"], "session": "shared-session", "versions": [1]}, "expect": {"bound": {"sources": ["handoffs"], "operations": ["find", "read"], "version": 1}}, "rule": "binding-states-the-request"},
+      {"id": "r1", "under": "b1", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"content": {"text": "Draft one belvoq8t", "revision": "1", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
+      {"id": "r2", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "1"}, "expect": {"same_as": "r1"}, "rule": "revision-of-its-own-key"},
+      {"id": "s3", "stage": {"record": {"workspace": "a1", "source": "handoffs", "key": "aside", "revision": "1", "text": "Aside for the harness rimvoxe5", "readers": ["a-harness-2"], "provenance": "session=shared-session"}}},
+      {"id": "s4", "stage": {"record": {"workspace": "a1", "source": "handoffs", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-1"], "provenance": "session=shared-session"}}},
+      {"id": "s5", "stage": {"record": {"workspace": "a2", "source": "handoffs", "key": "draft", "revision": "2", "text": "Draft two tasmuro3", "readers": ["a-user-2"], "provenance": "session=shared-session"}}},
+      {"id": "r3", "under": "b1", "read": {"source": "handoffs", "key": "draft", "expected": "2"}, "expect": {"content": {"text": "Draft two tasmuro3", "revision": "2", "provenance": "session=shared-session"}}, "rule": "content-at-the-expected-revision"},
+      {"id": "r4", "under": "b2", "read": {"source": "handoffs", "key": "draft", "expected": "2"}, "expect": {"same_as": "r3"}, "rule": "revision-of-its-own-key"}
     ]}
   ]
 }

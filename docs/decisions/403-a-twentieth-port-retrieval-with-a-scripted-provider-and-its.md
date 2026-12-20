@@ -30,10 +30,12 @@ contract version.
 
 Each reply is a `Reply<T>` with private fields: the request id it answers and, for a Find and a Read, the binding id
 and the version it was served under. `Reply::accept` gives the body or `Dropped` as `Mismatched`, `Version` or
-`Late`, judged in that order. A binding states the request id of the Bind that asked for it, and
-`BindRequest::take` keeps a binding made for that request's id and identity at an offered version and within what was
-asked. An independent consumer that took a binding without a request id that the binding names ran 1,944 of 48,000
-seeded steps under an earlier binding; the suite holds a case of a later Bind offered an earlier Bind's reply.
+`Late`, judged in that order. A provider's Bind answers `BindAnswer::Bound(Offer)`, and `BindRequest::take` is the
+one way from an `Offer` to a `Binding`, the value that a Find, a Read and `accept` take: it keeps a binding made for
+that request's id and identity at an offered version and within what was asked. A binding states the request id of
+the Bind that asked for it. An independent consumer that took a binding without a request id that the binding names
+ran 1,944 of 48,000 seeded steps under an earlier binding; the suite holds a case of a later Bind offered an earlier
+Bind's reply.
 
 ## Where it departs from the provisional ports' rule
 
@@ -48,10 +50,12 @@ revisions as a count for each key, so a revision of one key does not move with a
 that numbered every write of a store from one count differed from a second world by a revision number alone in 10
 of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
 life, states each binding's end as the Bind's deadline plus `BINDING_LENGTH_MS`, and ends bindings at `restart`
-alone. It names a view, from a count of the source's writes, under the stated lag alone.
+alone. Under the stated lag a source answers from its state before the last write that the binding's principal sees,
+and names the view from a count of those writes, so a write hidden from the principal moves neither the answer nor
+the view.
 
 Its nine controls are six states (`record`, `delete`, `hide`, `take_source`, `set_available`, `restart`) and three
-faults laid by `fault` (`Down`, `Part`, `Lag`), with `clear`, which lifts the faults alone. A fault acts until
+faults laid by `fault` (`Down`, `Part`, `Lag`), with `clear_faults`, which lifts the faults alone. A fault acts until
 cleared. A hook (`on_call`) runs inside each call after the request is logged and with the lock released, and the
 answer reads the state the hook left; the log (`requests`) keeps every request in call order. A reply held past its
 deadline is a factory's use of the hook, which moves the reader's clock inside the call.
@@ -72,6 +76,8 @@ declining factory, so a reader of the suite function holds that branch.
 Eight wrong adapters in `crates/tod-core/tests/conformance_controls.rs` each break one rule of the scripted
 provider, and each case passes only where the suite panics with that rule's sentence: a part handed on as the whole;
 a hidden entry that is ranked and displaces a visible one; a hidden key answered `Denied`; the expected revision
-served in place of `Changed`; an outage answered as an empty result; entries keyed without the workspace; binding
-ids made from the workspace and the session name; a Read served from the view before the last `record`. Each plays
-the records with the one case file, or the one case, whose rule it breaks first.
+served in place of `Changed`; an outage answered as an empty result; entries keyed without the workspace; a binding's
+scope keyed by the workspace and the session name, so a second Bind replaces the scope that an earlier binding id
+reaches; a Read served from the view before the last `record`. Each plays the records with the one case file, or the
+one case, whose rule it breaks first, and each fails at the row of its own rule. Binding ids are judged distinct over
+the whole play, so an id that a provider gives twice, also after a restart, fails under the sentence of C18.

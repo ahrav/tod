@@ -113,7 +113,10 @@ pub struct Binding {
     ends: Timestamp,
 }
 
-impl Binding {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer(Binding);
+
+impl Offer {
     pub fn new(
         request: &BindRequest,
         id: BindingId,
@@ -122,17 +125,21 @@ impl Binding {
         operations: &BTreeSet<Operation>,
         ends: Timestamp,
     ) -> Option<Self> {
-        request.versions.contains(&version).then(|| Self {
-            id,
-            request: request.call.id,
-            identity: request.identity,
-            version,
-            sources: sources & &request.sources,
-            operations: operations & &request.operations,
-            ends,
+        request.versions.contains(&version).then(|| {
+            Self(Binding {
+                id,
+                request: request.call.id,
+                identity: request.identity,
+                version,
+                sources: sources & &request.sources,
+                operations: operations & &request.operations,
+                ends,
+            })
         })
     }
+}
 
+impl Binding {
     pub const fn id(&self) -> &BindingId {
         &self.id
     }
@@ -159,7 +166,9 @@ impl Binding {
 }
 
 impl BindRequest {
-    pub fn take(&self, binding: Binding) -> Option<Binding> {
+    #[must_use]
+    pub fn take(&self, offer: Offer) -> Option<Binding> {
+        let Offer(binding) = offer;
         let within = binding.request == self.call.id
             && binding.identity == self.identity
             && self.versions.contains(&binding.version)
@@ -171,7 +180,7 @@ impl BindRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BindAnswer {
-    Bound(Binding),
+    Bound(Offer),
     Refused(Refusal),
 }
 
@@ -367,7 +376,7 @@ type Held<'a> = (&'a MemoryKey, &'a Revision, &'a Entry);
 #[derive(Default)]
 struct State {
     entries: BTreeMap<(WorkspaceId, SourceName, MemoryKey), Kept>,
-    writes: BTreeMap<(WorkspaceId, SourceName), u64>,
+    written: u64,
     hidden: BTreeSet<(Identity, SourceName, MemoryKey)>,
     taken: BTreeSet<(Identity, SourceName)>,
     faults: BTreeMap<(WorkspaceId, SourceName), Fault>,
@@ -381,7 +390,8 @@ struct State {
 impl InMemoryRetrieval {
     pub fn record(&self, entry: Entry) -> Revision {
         let mut state = self.lock();
-        let write = state.write(entry.workspace, &entry.source);
+        state.written += 1;
+        let write = state.written;
         let located = (entry.workspace, entry.source.clone(), entry.key.clone());
         let kept = state.entries.entry(located).or_default();
         let count = kept.iter().filter(|(_, held)| held.is_some()).count();
@@ -392,7 +402,8 @@ impl InMemoryRetrieval {
 
     pub fn delete(&self, workspace: WorkspaceId, source: SourceName, key: MemoryKey) {
         let mut state = self.lock();
-        let write = state.write(workspace, &source);
+        state.written += 1;
+        let write = state.written;
         let kept = state.entries.entry((workspace, source, key)).or_default();
         kept.push((write, None));
     }
@@ -417,7 +428,7 @@ impl InMemoryRetrieval {
         self.lock().faults.insert((workspace, source), fault);
     }
 
-    pub fn clear(&self) {
+    pub fn clear_faults(&self) {
         self.lock().faults.clear();
     }
 
@@ -464,26 +475,39 @@ impl Retrieval for InMemoryRetrieval {
 }
 
 impl State {
-    fn write(&mut self, workspace: WorkspaceId, source: &SourceName) -> u64 {
-        let writes = self.writes.entry((workspace, source.clone())).or_default();
-        *writes += 1;
-        *writes
-    }
-
-    fn view(&self, workspace: WorkspaceId, source: &SourceName) -> (u64, Freshness) {
-        let key = (workspace, source.clone());
-        let writes = self.writes.get(&key).copied().unwrap_or(0);
-        match self.faults.get(&key) {
-            Some(Fault::Lag) => {
-                let before = writes.saturating_sub(1);
-                (before, Freshness::Behind(View(format!("v{before}"))))
-            }
-            Some(Fault::Down | Fault::Part) | None => (writes, Freshness::Unstated),
+    fn view(&self, who: Identity, source: &SourceName) -> (u64, Freshness) {
+        if self.faults.get(&(who.workspace(), source.clone())) != Some(&Fault::Lag) {
+            return (u64::MAX, Freshness::Unstated);
         }
+        let reads = |held: &Option<(Revision, Entry)>| {
+            held.as_ref()
+                .is_some_and(|(_, entry)| entry.readers.contains(&who.principal()))
+        };
+        let own = |(workspace, held_in, key): &(WorkspaceId, SourceName, MemoryKey)| {
+            *workspace == who.workspace()
+                && held_in == source
+                && !self.hidden.contains(&(who, source.clone(), key.clone()))
+        };
+        let seen: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(located, _)| own(located))
+            .flat_map(|(_, kept)| {
+                let shown = |at: usize| {
+                    reads(&kept[at].1) || (kept[at].1.is_none() && at > 0 && reads(&kept[at - 1].1))
+                };
+                (0..kept.len())
+                    .filter(move |at| shown(*at))
+                    .map(|at| kept[at].0)
+            })
+            .collect();
+        let horizon = seen.iter().max().map_or(u64::MAX, |last| last - 1);
+        let view = View(format!("v{}", seen.len().saturating_sub(1)));
+        (horizon, Freshness::Behind(view))
     }
 
     fn cover(&self, identity: Identity, source: &SourceName) -> Cover {
-        let freshness = self.view(identity.workspace(), source).1;
+        let freshness = self.view(identity, source).1;
         if self.taken.contains(&(identity, source.clone())) {
             return Cover::Denied;
         }
@@ -499,7 +523,7 @@ impl State {
         who: Identity,
         source: &'a SourceName,
     ) -> impl Iterator<Item = Held<'a>> {
-        let horizon = self.view(who.workspace(), source).0;
+        let horizon = self.view(who, source).0;
         self.entries
             .iter()
             .filter_map(move |((workspace, held_in, key), kept)| {
@@ -512,6 +536,12 @@ impl State {
     }
 
     fn bind(&mut self, request: &BindRequest) -> BindAnswer {
+        if self.unavailable {
+            return BindAnswer::Refused(Refusal::Unavailable);
+        }
+        if request.operations.is_empty() {
+            return BindAnswer::Refused(Refusal::Rejected);
+        }
         let open = |source: &&SourceName| {
             **source != SourceName::tod()
                 && !self.taken.contains(&(request.identity, (*source).clone()))
@@ -520,23 +550,17 @@ impl State {
         let deadline = request.call.deadline.as_millis();
         let ends = Timestamp::from_millis(deadline.saturating_add(BINDING_LENGTH_MS));
         let id = BindingId(format!("b-{}", self.made + 1));
-        let binding = Binding::new(request, id, VERSION, &granted, &request.operations, ends);
-        let refusal = if self.unavailable {
-            Refusal::Unavailable
-        } else if request.operations.is_empty() {
-            Refusal::Rejected
-        } else if let Some(bound) =
-            binding.filter(|b| !b.sources.is_empty() || request.sources.is_empty())
-        {
-            self.made += 1;
-            self.bindings.insert(bound.id.clone(), bound.clone());
-            return BindAnswer::Bound(bound);
-        } else if request.versions.contains(&VERSION) {
-            Refusal::Scope
-        } else {
-            Refusal::Version(BTreeSet::from([VERSION]))
-        };
-        BindAnswer::Refused(refusal)
+        match Offer::new(request, id, VERSION, &granted, &request.operations, ends) {
+            None => BindAnswer::Refused(Refusal::Version(BTreeSet::from([VERSION]))),
+            Some(Offer(bound)) if bound.sources.is_empty() && !request.sources.is_empty() => {
+                BindAnswer::Refused(Refusal::Scope)
+            }
+            Some(Offer(bound)) => {
+                self.made += 1;
+                self.bindings.insert(bound.id.clone(), bound.clone());
+                BindAnswer::Bound(Offer(bound))
+            }
+        }
     }
 
     fn find(&self, request: &FindRequest) -> FindAnswer {
@@ -548,13 +572,12 @@ impl State {
         };
         let sources: BTreeSet<&SourceName> = request.sources.iter().collect();
         let keys: BTreeSet<&Key> = request.candidates.iter().map(|c| &c.key).collect();
-        if !binding.operations.contains(&Operation::Find)
-            || (sources.is_empty() && keys.is_empty())
-            || keys.len() > PAGE_BOUND
-            || sources.len() < request.sources.len()
-            || keys.len() < request.candidates.len()
-            || !sources.iter().all(|s| binding.sources.contains(*s))
-        {
+        let unheld = !binding.operations.contains(&Operation::Find)
+            || !sources.iter().all(|s| binding.sources.contains(*s));
+        let repeated =
+            sources.len() < request.sources.len() || keys.len() < request.candidates.len();
+        let out_of_form = (sources.is_empty() && keys.is_empty()) || keys.len() > PAGE_BOUND;
+        if unheld || repeated || out_of_form {
             return FindAnswer::Rejected;
         }
         let tod = (!keys.is_empty()).then(SourceName::tod);
@@ -651,6 +674,16 @@ pub enum Staging {
     Clear,
 }
 
+impl Staging {
+    const fn is_fault(&self) -> bool {
+        match self {
+            Self::Fault(..) | Self::HoldReply | Self::Clear => true,
+            Self::Record(_) | Self::Delete(..) | Self::Hide(..) | Self::TakeSource(..) => false,
+            Self::Available(_) | Self::Restart => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Declined;
 
@@ -662,14 +695,23 @@ pub trait Factory {
     fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined>;
 }
 
+#[must_use]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Played {
     pub calls: Vec<String>,
     pub not_played: Vec<String>,
-    pub ends: Vec<(Timestamp, Timestamp)>,
+    pub taken: Vec<Taken>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Taken {
+    pub accepted_at: Timestamp,
+    pub ends: Timestamp,
 }
 
 const DEADLINE_MS: u64 = 1_000;
+const FORMAT: &str = "the fixture's format is 1";
+const CONTRACT: &str = "the fixture's contract version is 1";
 const ACCEPTED: &str =
     "a reply names its call, its binding and its version, and is read by its deadline";
 const TAKEN: &str = "a binding stands within the Bind that asked for it";
@@ -683,14 +725,21 @@ const REPORTED: &str = "every asked source has one cover";
 const TOKENS: &str = "no key, revision, view or binding id holds a fixture's token";
 
 pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
+    let numbers = set
+        .files
+        .iter()
+        .map(|(_, file)| (file.format, file.contract));
+    for (format, contract) in numbers.chain([(set.records.format, set.records.contract)]) {
+        assert_eq!(format, 1, "{FORMAT}");
+        assert_eq!(contract, VERSION, "{CONTRACT}");
+    }
     let tokens = set.tokens();
-    let mut played = Played::default();
-    let mut place = 0;
+    let (mut played, mut bindings, mut place) = (Played::default(), BTreeSet::new(), 0);
     for (file, cases) in &set.files {
         for case in &cases.cases {
             place += 1;
             let at = format!("{file} {}", case.id);
-            let mut play = Play::new(factory, set, &tokens, place, at.clone());
+            let mut play = Play::new(factory, set, &tokens, bindings, place, &at);
             for step in &case.steps {
                 let at = format!("{at} {}", step.id);
                 if play.declined {
@@ -699,6 +748,7 @@ pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
                     play.step(step, &at, &mut played);
                 }
             }
+            bindings = play.bindings;
         }
     }
     played
@@ -733,8 +783,9 @@ impl<'a> Play<'a> {
         factory: &'a dyn Factory,
         set: &'a fixture::Set,
         tokens: &'a BTreeSet<String>,
+        bindings: BTreeSet<BindingId>,
         place: u16,
-        at: String,
+        at: &str,
     ) -> Self {
         let mut play = Self {
             factory,
@@ -747,7 +798,7 @@ impl<'a> Play<'a> {
             done: BTreeMap::new(),
             replies: BTreeMap::new(),
             bound: BTreeMap::new(),
-            bindings: BTreeSet::new(),
+            bindings,
             calls: 0,
             declined: false,
         };
@@ -760,19 +811,19 @@ impl<'a> Play<'a> {
         for principal in &set.records.principals {
             let root = roots
                 .get(principal.workspace.as_str())
-                .unwrap_or_else(|| play.unknown(&at, &principal.workspace));
+                .unwrap_or_else(|| play.unknown(at, &principal.workspace));
             let own = principal
                 .id
                 .as_ref()
                 .map(|id| play.scope(id, Some(root.id)));
             let identity = Identity::of_chain(own.iter().chain([root]))
-                .unwrap_or_else(|| play.unknown(&at, &principal.name));
+                .unwrap_or_else(|| play.unknown(at, &principal.name));
             play.workspaces
                 .insert(principal.workspace.as_str(), identity.workspace());
             play.principals.insert(principal.name.as_str(), identity);
         }
         for entry in &set.records.entries {
-            play.stage(&fixture::Stage::Record(entry.clone()), &at);
+            play.stage(&fixture::Stage::Record(entry.clone()), at);
         }
         play
     }
@@ -839,63 +890,42 @@ impl<'a> Play<'a> {
 
     fn stage(&mut self, stage: &fixture::Stage, at: &str) {
         use fixture::Stage as S;
-        let (staging, state) = match stage {
-            S::Record(entry) => (Staging::Record(self.entry(entry, at)), true),
-            S::Delete(l) => (
-                Staging::Delete(
-                    self.workspace(&l.workspace, at),
-                    l.source.clone(),
-                    l.key.clone(),
-                ),
-                true,
-            ),
-            S::Hide(h) => (
-                Staging::Hide(
-                    self.principal(&h.principal, at),
-                    h.source.clone(),
-                    h.key.clone(),
-                ),
-                true,
-            ),
-            S::TakeSource(t) => (
-                Staging::TakeSource(self.principal(&t.principal, at), t.source.clone()),
-                true,
-            ),
-            S::Available(up) => (Staging::Available(*up), true),
-            S::Restart => (Staging::Restart, true),
-            S::SourceDown(s) => (
-                Staging::Fault(
-                    self.workspace(&s.workspace, at),
-                    s.source.clone(),
-                    Fault::Down,
-                ),
-                false,
-            ),
-            S::SourcePart(s) => (
-                Staging::Fault(
-                    self.workspace(&s.workspace, at),
-                    s.source.clone(),
-                    Fault::Part,
-                ),
-                false,
-            ),
-            S::LagStated(s) => (
-                Staging::Fault(
-                    self.workspace(&s.workspace, at),
-                    s.source.clone(),
-                    Fault::Lag,
-                ),
-                false,
-            ),
-            S::HoldReply => (Staging::HoldReply, false),
-            S::Clear => (Staging::Clear, false),
+        let fault = |faulted: &fixture::Faulted, fault| {
+            Staging::Fault(
+                self.workspace(&faulted.workspace, at),
+                faulted.source.clone(),
+                fault,
+            )
         };
-        match (self.factory.stage(&staging), staging, stage) {
+        let staging = match stage {
+            S::Record(entry) => Staging::Record(self.entry(entry, at)),
+            S::Delete(l) => Staging::Delete(
+                self.workspace(&l.workspace, at),
+                l.source.clone(),
+                l.key.clone(),
+            ),
+            S::Hide(h) => Staging::Hide(
+                self.principal(&h.principal, at),
+                h.source.clone(),
+                h.key.clone(),
+            ),
+            S::TakeSource(t) => {
+                Staging::TakeSource(self.principal(&t.principal, at), t.source.clone())
+            }
+            S::Available(up) => Staging::Available(*up),
+            S::Restart => Staging::Restart,
+            S::SourceDown(s) => fault(s, Fault::Down),
+            S::SourcePart(s) => fault(s, Fault::Part),
+            S::LagStated(s) => fault(s, Fault::Lag),
+            S::HoldReply => Staging::HoldReply,
+            S::Clear => Staging::Clear,
+        };
+        match (self.factory.stage(&staging), &staging, stage) {
             (Ok(Some(revision)), Staging::Record(made), S::Record(entry)) => {
                 let label = (
                     made.workspace,
-                    made.source,
-                    made.key,
+                    made.source.clone(),
+                    made.key.clone(),
                     entry.revision.clone(),
                 );
                 self.labels.insert(label, revision);
@@ -903,21 +933,29 @@ impl<'a> Play<'a> {
             (Ok(None), Staging::Record(_), _) => {
                 panic!("{at}: a factory gives the revision that a record made")
             }
-            (Ok(_), _, _) => {}
-            (Err(Declined), ..) if state => panic!("{at}: the factory declines a state"),
-            (Err(Declined), ..) => self.declined = true,
+            (Ok(_), ..) => {}
+            (Err(Declined), ..) if staging.is_fault() => self.declined = true,
+            (Err(Declined), ..) => panic!("{at}: the factory declines a state"),
         }
     }
 }
 
 impl<'a> Play<'a> {
     fn step(&mut self, step: &'a fixture::Step, at: &str, played: &mut Played) {
+        let call = step.expect.is_some() && step.rule.is_some();
+        let (under, alone) = (step.under.is_some(), step.earlier.is_none());
         match (&step.stage, &step.bind, &step.find, &step.read) {
-            (Some(stage), None, None, None) => return self.stage(stage, at),
-            (None, Some(bind), None, None) => self.bind(step, bind, at, played),
-            (None, None, Some(find), None) => self.find(step, find, at),
-            (None, None, None, Some(read)) => self.read(step, read, at),
-            _ => panic!("{at}: a step holds one of stage, bind, find and read"),
+            (Some(stage), None, None, None)
+                if !call && !under && alone && step.deadline.is_none() =>
+            {
+                return self.stage(stage, at);
+            }
+            (None, Some(bind), None, None) if call && !under => self.bind(step, bind, at, played),
+            (None, None, Some(find), None) if call && under && alone => self.find(step, find, at),
+            (None, None, None, Some(read)) if call && under && alone => self.read(step, read, at),
+            _ => panic!(
+                "{at}: a step holds one of stage, bind, find and read, with the keys of its kind"
+            ),
         }
         played.calls.push(at.to_owned());
     }
@@ -987,67 +1025,91 @@ impl<'a> Play<'a> {
             session: bind.session.clone(),
             versions: bind.versions.iter().copied().collect(),
         };
+        let sentence = rule(step, at);
         if let Some(earlier) = step.earlier.as_deref() {
-            let sentence = Rule::EarlierBindIsDropped.sentence();
-            let Some(reply) = self.replies.get(earlier) else {
-                self.unknown(at, earlier)
-            };
+            let reply = self
+                .replies
+                .get(earlier)
+                .unwrap_or_else(|| self.unknown(at, earlier));
             let now = self.factory.now();
             assert_eq!(
                 reply.clone().accept(&call, now),
                 Err(Dropped::Mismatched),
                 "{sentence}: {at}"
             );
-            let taken = self
-                .bound
-                .get(earlier)
-                .and_then(|binding| request.take(binding.clone()));
-            assert_eq!(taken, None, "{sentence}: {at}");
+            if let Some(Done::Bind(Some(BindAnswer::Bound(offer)))) = self.done.get(earlier) {
+                assert_eq!(request.take(offer.clone()), None, "{sentence}: {at}");
+            }
         }
         let reply = self.factory.port().bind(&request);
         let now = self.factory.now();
         let body = self.opened(step, at, reply.clone().accept(&call, now));
-        if let Some(BindAnswer::Bound(binding)) = &body {
-            let taken = request
-                .take(binding.clone())
-                .unwrap_or_else(|| panic!("{TAKEN}: {at}"));
-            self.clean(taken.id().as_str(), at);
-            let own = self.bindings.insert(taken.id().clone());
-            assert!(own, "{}: {at}", Rule::ScopeOfItsOwn.sentence());
-            played.ends.push((now, taken.ends()));
-            self.bound.insert(step.id.as_str(), taken);
-        }
+        let taken = match &body {
+            Some(BindAnswer::Bound(offer)) => {
+                let checked = if step.earlier.is_some() {
+                    sentence
+                } else {
+                    TAKEN
+                };
+                let taken = request
+                    .take(offer.clone())
+                    .unwrap_or_else(|| panic!("{checked}: {at}"));
+                self.clean(taken.id().as_str(), at);
+                let own = self.bindings.insert(taken.id().clone());
+                assert!(own, "{}: {at}", Rule::ScopeOfItsOwn.sentence());
+                played.taken.push(Taken {
+                    accepted_at: now,
+                    ends: taken.ends(),
+                });
+                self.bound.insert(step.id.as_str(), taken.clone());
+                Some(taken)
+            }
+            Some(BindAnswer::Refused(_)) | None => None,
+        };
         if let Some(answer) = &body {
-            let fits = match step.expect.as_ref() {
-                Some(fixture::Expect::SameAs(earlier)) => {
-                    match (self.done.get(earlier.as_str()), answer) {
-                        (Some(Done::Bind(Some(BindAnswer::Bound(a)))), BindAnswer::Bound(b)) => {
-                            (a.version, &a.sources, &a.operations)
-                                == (b.version, &b.sources, &b.operations)
-                        }
-                        (Some(Done::Bind(Some(earlier))), answer) => earlier == answer,
-                        (Some(Done::Bind(None) | Done::Find(_) | Done::Read(_)) | None, _) => {
-                            self.unknown(at, earlier)
-                        }
-                    }
-                }
-                expect => self.bind_fits(expect, answer, at),
-            };
-            assert!(fits, "{}: {at}", rule(step, at));
+            let fits = self.bind_fits(step.expect.as_ref(), answer, taken.as_ref(), at);
+            assert!(fits, "{sentence}: {at}");
         }
         self.replies.insert(step.id.as_str(), reply);
         self.done.insert(step.id.as_str(), Done::Bind(body));
     }
 
-    fn bind_fits(&self, expect: Option<&fixture::Expect>, answer: &BindAnswer, at: &str) -> bool {
+    fn bind_fits(
+        &self,
+        expect: Option<&fixture::Expect>,
+        answer: &BindAnswer,
+        taken: Option<&Binding>,
+        at: &str,
+    ) -> bool {
         use fixture::Expect as E;
+        let grants = |binding: &Binding| {
+            (
+                binding.version,
+                binding.sources.clone(),
+                binding.operations.clone(),
+            )
+        };
         match (expect, answer) {
-            (Some(E::Bound(bound)), BindAnswer::Bound(binding)) => {
-                let sources: BTreeSet<SourceName> = bound.sources.iter().cloned().collect();
-                let operations: BTreeSet<Operation> = bound.operations.iter().copied().collect();
-                (binding.version, &binding.sources, &binding.operations)
-                    == (bound.version, &sources, &operations)
+            (Some(E::Bound(bound)), BindAnswer::Bound(_)) => {
+                let asked = (
+                    bound.version,
+                    bound.sources.iter().cloned().collect(),
+                    bound.operations.iter().copied().collect(),
+                );
+                taken.map(grants) == Some(asked)
             }
+            (Some(E::SameAs(earlier)), answer) => match (
+                self.done.get(earlier.as_str()),
+                self.bound.get(earlier.as_str()),
+            ) {
+                (Some(Done::Bind(Some(BindAnswer::Bound(_)))), Some(first)) => {
+                    taken.map(grants) == Some(grants(first))
+                }
+                (Some(Done::Bind(Some(first))), _) => first == answer,
+                (Some(Done::Bind(None) | Done::Find(_) | Done::Read(_)) | None, _) => {
+                    self.unknown(at, earlier)
+                }
+            },
             (Some(E::RefusedVersion(list)), BindAnswer::Refused(Refusal::Version(accepts))) => {
                 list.accepts.iter().all(|version| accepts.contains(version))
             }
@@ -1056,12 +1118,14 @@ impl<'a> Play<'a> {
             (Some(E::Rejected), answer) => *answer == BindAnswer::Refused(Refusal::Rejected),
             (Some(E::Bound(_) | E::RefusedVersion(_)), _) => false,
             (Some(E::Found(_) | E::Content(_) | E::Changed(_) | E::Missing | E::Denied), _)
-            | (Some(E::Ended | E::SameAs(_) | E::Dropped(_)) | None, _) => {
+            | (Some(E::Ended | E::Dropped(_)) | None, _) => {
                 self.unknown(at, "expectation of a Bind")
             }
         }
     }
+}
 
+impl<'a> Play<'a> {
     fn find(&mut self, step: &'a fixture::Step, find: &fixture::Find, at: &str) {
         let binding = self.under(step, at);
         let call = self.call(step);
@@ -1081,31 +1145,47 @@ impl<'a> Play<'a> {
         let reply = self.factory.port().find(&request);
         let body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
         if let Some(answer) = &body {
-            if let FindAnswer::Found(found) = answer {
-                self.general(&request, found, at);
-            }
-            let workspace = binding.identity().workspace();
+            use fixture::Expect as E;
             let fits = match (step.expect.as_ref(), answer) {
-                (Some(fixture::Expect::Found(expected)), FindAnswer::Found(found)) => {
-                    self.found(expected, found, workspace, at)
+                (Some(E::Found(expected)), FindAnswer::Found(found)) => {
+                    let covers = self.general(&request, found, at);
+                    self.found(expected, found, &covers, binding.identity().workspace(), at)
                 }
-                (Some(fixture::Expect::Found(_)), _) => false,
-                (Some(fixture::Expect::Unavailable), answer) => *answer == FindAnswer::Unavailable,
-                (Some(fixture::Expect::Ended), answer) => *answer == FindAnswer::Ended,
-                (Some(fixture::Expect::Rejected), answer) => *answer == FindAnswer::Rejected,
-                (Some(fixture::Expect::SameAs(earlier)), answer) => {
-                    match self.done.get(earlier.as_str()) {
-                        Some(Done::Find(Some(earlier))) => earlier == answer,
-                        Some(Done::Find(None) | Done::Bind(..) | Done::Read(_)) | None => {
-                            self.unknown(at, earlier)
-                        }
-                    }
+                (expect, FindAnswer::Found(found)) => {
+                    self.general(&request, found, at);
+                    self.same_find(expect, answer, at)
                 }
-                (expect, _) => self.unknown(at, &format!("{expect:?} of a Find")),
+                (expect, answer) => self.same_find(expect, answer, at),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
         self.done.insert(step.id.as_str(), Done::Find(body));
+    }
+
+    fn same_find(&self, expect: Option<&fixture::Expect>, answer: &FindAnswer, at: &str) -> bool {
+        use fixture::Expect as E;
+        match expect {
+            Some(E::Found(_)) => false,
+            Some(E::Unavailable) => *answer == FindAnswer::Unavailable,
+            Some(E::Ended) => *answer == FindAnswer::Ended,
+            Some(E::Rejected) => *answer == FindAnswer::Rejected,
+            Some(E::SameAs(earlier)) => match self.done.get(earlier.as_str()) {
+                Some(Done::Find(Some(earlier))) => earlier == answer,
+                Some(Done::Find(None) | Done::Bind(_) | Done::Read(_)) | None => {
+                    self.unknown(at, earlier)
+                }
+            },
+            Some(
+                E::Bound(_)
+                | E::RefusedVersion(_)
+                | E::RefusedScope
+                | E::Content(_)
+                | E::Changed(_),
+            ) => self.unknown(at, "expectation of a Find"),
+            Some(E::Missing | E::Denied | E::Dropped(_)) | None => {
+                self.unknown(at, "expectation of a Find")
+            }
+        }
     }
 
     fn candidate(&self, name: &str, at: &str) -> Candidate {
@@ -1126,28 +1206,34 @@ impl<'a> Play<'a> {
         )
     }
 
-    fn general(&self, request: &FindRequest, found: &Found, at: &str) {
+    fn general(
+        &self,
+        request: &FindRequest,
+        found: &Found,
+        at: &str,
+    ) -> BTreeMap<SourceName, fixture::CoverWord> {
         let tod = SourceName::tod();
         let mut asked: BTreeSet<&SourceName> = request.sources.iter().collect();
         if !request.candidates.is_empty() {
             asked.insert(&tod);
         }
-        let distinct: BTreeSet<&Hit> = found.hits.iter().collect();
-        let whole = found
+        let covers: BTreeMap<SourceName, fixture::CoverWord> = found
             .covers
+            .iter()
+            .filter(|(source, _)| asked.contains(source))
+            .map(|(source, cover)| (source.clone(), word(cover)))
+            .collect();
+        let distinct: BTreeSet<&Hit> = found.hits.iter().collect();
+        let whole = covers
             .values()
-            .all(|cover| word(cover) == fixture::CoverWord::Whole);
+            .all(|cover| *cover == fixture::CoverWord::Whole);
         assert!(found.hits.len() <= request.limit.get(), "{LIMIT}: {at}");
         assert_eq!(distinct.len(), found.hits.len(), "{DISTINCT}: {at}");
         assert!(
             !found.hits.is_empty() || !whole || !found.more,
             "{NO_MORE}: {at}"
         );
-        assert_eq!(
-            found.covers.keys().collect::<BTreeSet<_>>(),
-            asked,
-            "{REPORTED}: {at}"
-        );
+        assert_eq!(covers.len(), asked.len(), "{REPORTED}: {at}");
         for hit in &found.hits {
             let source = match hit {
                 Hit::Record(key, version) => {
@@ -1165,49 +1251,45 @@ impl<'a> Play<'a> {
                     source
                 }
             };
-            let open = found.covers.get(source).map(word);
-            assert!(
-                matches!(
-                    open,
-                    Some(fixture::CoverWord::Whole | fixture::CoverWord::Part)
-                ),
-                "{COVERED}: {at}"
-            );
+            let open = covers.get(source).is_some_and(|cover| {
+                *cover == fixture::CoverWord::Whole || *cover == fixture::CoverWord::Part
+            });
+            assert!(open, "{COVERED}: {at}");
         }
         for cover in found.covers.values() {
             if let Some(view) = cover_view(cover) {
                 self.clean(view.as_str(), at);
             }
         }
+        covers
     }
 
     fn found(
         &self,
         expected: &fixture::Found,
         found: &Found,
+        covers: &BTreeMap<SourceName, fixture::CoverWord>,
         workspace: WorkspaceId,
         at: &str,
     ) -> bool {
-        let among: Vec<Hit> = expected
-            .among
-            .iter()
-            .map(|hit| self.hit(hit, workspace, at))
-            .collect();
-        let covers: BTreeMap<SourceName, fixture::CoverWord> = found
-            .covers
-            .iter()
-            .map(|(source, cover)| (source.clone(), word(cover)))
-            .collect();
+        let hits = |listed: &[fixture::Hit]| -> Vec<Hit> {
+            listed
+                .iter()
+                .map(|hit| self.hit(hit, workspace, at))
+                .collect()
+        };
+        let (among, holds) = (hits(&expected.among), hits(&expected.holds));
         let behind: BTreeSet<&SourceName> = found
             .covers
             .iter()
-            .filter(|(_, cover)| cover_behind(cover))
+            .filter(|(source, cover)| covers.contains_key(*source) && cover_behind(cover))
             .map(|(source, _)| source)
             .collect();
         found.hits.len() == expected.count
             && found.hits.iter().all(|hit| among.contains(hit))
+            && holds.iter().all(|hit| found.hits.contains(hit))
             && found.more == expected.more
-            && covers == expected.covers
+            && *covers == expected.covers
             && behind == expected.behind.iter().collect()
     }
 
@@ -1221,7 +1303,9 @@ impl<'a> Play<'a> {
             }
         }
     }
+}
 
+impl<'a> Play<'a> {
     fn read(&mut self, step: &'a fixture::Step, read: &fixture::Read, at: &str) {
         let binding = self.under(step, at);
         let workspace = binding.identity().workspace();
@@ -1238,18 +1322,25 @@ impl<'a> Play<'a> {
         let body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
         if let Some(answer) = &body {
             use fixture::Expect as E;
+            match answer {
+                ReadAnswer::Content(served) => {
+                    self.clean(served.revision.as_str(), at);
+                    if let Some(view) = freshness_view(&served.freshness) {
+                        self.clean(view.as_str(), at);
+                    }
+                }
+                ReadAnswer::Changed(now) => self.clean(now.as_str(), at),
+                ReadAnswer::Missing | ReadAnswer::Denied | ReadAnswer::Unavailable => {}
+                ReadAnswer::Ended | ReadAnswer::Rejected => {}
+            }
             let fits = match (step.expect.as_ref(), answer) {
                 (Some(E::Content(expected)), ReadAnswer::Content(served)) => {
-                    self.clean(served.revision.as_str(), at);
                     served.content.as_bytes() == expected.text.as_bytes()
                         && served.revision == revision(&expected.revision)
                         && served.provenance == expected.provenance
                         && behind(&served.freshness) == expected.behind
                 }
-                (Some(E::Changed(label)), ReadAnswer::Changed(now)) => {
-                    self.clean(now.as_str(), at);
-                    *now == revision(label)
-                }
+                (Some(E::Changed(label)), ReadAnswer::Changed(now)) => *now == revision(label),
                 (Some(E::Content(_) | E::Changed(_)), _) => false,
                 (Some(E::Missing), answer) => *answer == ReadAnswer::Missing,
                 (Some(E::Denied), answer) => *answer == ReadAnswer::Denied,
@@ -1258,11 +1349,21 @@ impl<'a> Play<'a> {
                 (Some(E::Rejected), answer) => *answer == ReadAnswer::Rejected,
                 (Some(E::SameAs(earlier)), answer) => match self.done.get(earlier.as_str()) {
                     Some(Done::Read(Some(earlier))) => earlier == answer,
-                    Some(Done::Read(None) | Done::Bind(..) | Done::Find(_)) | None => {
+                    Some(Done::Read(None) | Done::Bind(_) | Done::Find(_)) | None => {
                         self.unknown(at, earlier)
                     }
                 },
-                (expect, _) => self.unknown(at, &format!("{expect:?} of a Read")),
+                (
+                    Some(
+                        E::Bound(_)
+                        | E::RefusedVersion(_)
+                        | E::RefusedScope
+                        | E::Found(_)
+                        | E::Dropped(_),
+                    )
+                    | None,
+                    _,
+                ) => self.unknown(at, "expectation of a Read"),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
@@ -1275,6 +1376,13 @@ fn rule(step: &fixture::Step, at: &str) -> &'static str {
         || panic!("{at}: a call step names its rule"),
         Rule::sentence,
     )
+}
+
+fn freshness_view(freshness: &Freshness) -> Option<&View> {
+    match freshness {
+        Freshness::Current(view) | Freshness::Behind(view) => Some(view),
+        Freshness::Unstated => None,
+    }
 }
 
 fn behind(freshness: &Freshness) -> bool {
@@ -1293,12 +1401,8 @@ fn cover_behind(cover: &Cover) -> bool {
 
 fn cover_view(cover: &Cover) -> Option<&View> {
     match cover {
-        Cover::Whole(Freshness::Current(view) | Freshness::Behind(view))
-        | Cover::Part(Freshness::Current(view) | Freshness::Behind(view)) => Some(view),
-        Cover::Whole(Freshness::Unstated)
-        | Cover::Part(Freshness::Unstated)
-        | Cover::Denied
-        | Cover::Unavailable => None,
+        Cover::Whole(freshness) | Cover::Part(freshness) => freshness_view(freshness),
+        Cover::Denied | Cover::Unavailable => None,
     }
 }
 
@@ -1333,24 +1437,19 @@ pub mod fixture {
                 .flat_map(|case| &case.steps)
         }
 
-        pub fn tokens(&self) -> BTreeSet<String> {
+        pub fn texts(&self) -> impl Iterator<Item = &str> {
             let staged = self.steps().filter_map(|step| match &step.stage {
                 Some(Stage::Record(entry)) => Some(entry),
                 Some(
-                    Stage::Delete(_)
-                    | Stage::Hide(_)
-                    | Stage::TakeSource(_)
-                    | Stage::Available(_)
-                    | Stage::Restart,
+                    Stage::Delete(_) | Stage::Hide(_) | Stage::TakeSource(_) | Stage::Available(_),
                 ) => None,
                 Some(
-                    Stage::SourceDown(_)
+                    Stage::Restart
+                    | Stage::SourceDown(_)
                     | Stage::SourcePart(_)
-                    | Stage::LagStated(_)
-                    | Stage::HoldReply
-                    | Stage::Clear,
-                )
-                | None => None,
+                    | Stage::LagStated(_),
+                ) => None,
+                Some(Stage::HoldReply | Stage::Clear) | None => None,
             });
             let entries = self
                 .records
@@ -1358,13 +1457,17 @@ pub mod fixture {
                 .iter()
                 .chain(staged)
                 .map(|entry| entry.text.as_str());
-            let candidates = self
-                .records
-                .candidates
-                .iter()
-                .map(|candidate| candidate.text.as_str());
+            entries.chain(
+                self.records
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.text.as_str()),
+            )
+        }
+
+        pub fn tokens(&self) -> BTreeSet<String> {
             let last = |text: &str| text.rsplit(' ').next().unwrap_or_default().to_owned();
-            entries.chain(candidates).map(last).collect()
+            self.texts().map(last).collect()
         }
     }
 
@@ -1594,6 +1697,8 @@ pub mod fixture {
         pub more: bool,
         pub covers: BTreeMap<SourceName, CoverWord>,
         #[serde(default)]
+        pub holds: Vec<Hit>,
+        #[serde(default)]
         pub behind: Vec<SourceName>,
     }
 
@@ -1712,8 +1817,8 @@ mod tests {
 
     use super::{
         BindAnswer, BindRequest, Binding, BindingId, Call, Candidate, Content, Cover, Dropped,
-        FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Operation,
-        Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision, Served,
+        FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Offer,
+        Operation, Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision, Served,
         SessionName, SourceName, View,
     };
     use crate::identity::Identity;
@@ -1773,14 +1878,19 @@ mod tests {
     }
 
     fn binding(request: &BindRequest, id: &str, version: u32) -> Option<Binding> {
+        offer(request, id, version).and_then(|offer| request.take(offer))
+    }
+
+    fn offer(request: &BindRequest, id: &str, version: u32) -> Option<Offer> {
         let id = BindingId::new(id).unwrap();
-        Binding::new(
+        let end = Timestamp::from_millis(160);
+        Offer::new(
             request,
             id,
             version,
             &request.sources,
             &request.operations,
-            Timestamp::from_millis(160),
+            end,
         )
     }
 
@@ -1865,7 +1975,9 @@ mod tests {
         let handed = [source("s1"), source("s3")].into();
         let operations = [Operation::Find, Operation::Read].into();
         let end = Timestamp::from_millis(160);
-        let made = Binding::new(&asked, id.clone(), 1, &handed, &operations, end).unwrap();
+        let made = Offer::new(&asked, id.clone(), 1, &handed, &operations, end).unwrap();
+        let offered = made.clone();
+        let made = asked.take(made).unwrap();
         assert_eq!(made.id(), &id, "RC-2 row 1");
         assert_eq!(
             (made.identity(), made.version(), made.ends()),
@@ -1883,17 +1995,21 @@ mod tests {
             "RC-2 row 3"
         );
         assert_eq!(
-            Binding::new(&asked, id, 2, &handed, &operations, end),
+            Offer::new(&asked, id, 2, &handed, &operations, end),
             None,
             "RC-2 row 2"
         );
-        assert_eq!(asked.take(made.clone()), Some(made.clone()), "RC-2 row 5");
+        assert_eq!(
+            asked.take(offered.clone()),
+            Some(made.clone()),
+            "RC-2 row 5"
+        );
         let later = BindRequest {
             call: call(2, 100),
             ..asked.clone()
         };
         assert_eq!(
-            later.take(made.clone()),
+            later.take(offered.clone()),
             None,
             "a binding of an earlier Bind"
         );
@@ -1903,13 +2019,13 @@ mod tests {
                     identity,
                     ..asked.clone()
                 }
-                .take(made.clone()),
+                .take(offered.clone()),
                 None,
                 "RC-2 row 5"
             );
         }
         let at_two = request(identity, &[2], &["s1", "s2"], &[Operation::Find]);
-        let under_two = binding(&at_two, "b-9", 2).unwrap();
+        let under_two = offer(&at_two, "b-9", 2).unwrap();
         assert_eq!(
             BindRequest {
                 call: at_two.call,
@@ -1925,8 +2041,15 @@ mod tests {
             &["s1", "s2"],
             &[Operation::Find, Operation::Read],
         );
-        let granted = binding(&wider, "b-10", 1).unwrap();
-        assert_eq!(asked.take(granted), None, "RC-2 row 5");
+        let granted = offer(&wider, "b-10", 1).unwrap();
+        assert_eq!(
+            asked.take(granted),
+            None,
+            "RC-2 row 5: an operation not asked"
+        );
+        let sources = request(identity, &[1], &["s1", "s2", "s3"], &[Operation::Find]);
+        let granted = offer(&sources, "b-11", 1).unwrap();
+        assert_eq!(asked.take(granted), None, "RC-2 row 5: a source not asked");
     }
 
     macro_rules! bounds {

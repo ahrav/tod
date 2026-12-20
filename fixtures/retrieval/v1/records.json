@@ -20,6 +20,7 @@
     {"workspace": "a1", "source": "decisions", "key": "plan", "revision": "1", "text": "Plan by weeks quvalet6", "readers": ["a-user-1", "a-harness-2"], "provenance": "session=shared-session"},
     {"workspace": "a1", "source": "decisions", "key": "plan", "revision": "2", "text": "Plan by days quvalet6", "readers": ["a-user-1", "a-harness-2"], "provenance": "session=shared-session"},
     {"workspace": "a1", "source": "decisions", "key": "budget", "revision": "1", "text": "Review the budget qintor5w", "readers": ["a-user-1"], "provenance": "session=shared-session"},
+    {"workspace": "a1", "source": "decisions", "key": "voice", "revision": "1", "text": "Decide in one voice vexaqu7z", "readers": ["a-user-1", "a-harness-2"], "provenance": "session=shared-session"},
     {"workspace": "b1", "source": "notes", "key": "style", "revision": "1", "text": "Keep a glossary jopremv4", "readers": ["b-user-1"], "provenance": "path=/srv/project session=shared-session"}
   ],
   "candidates": [

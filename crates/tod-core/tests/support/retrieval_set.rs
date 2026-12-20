@@ -33,25 +33,30 @@ pub fn load() -> Set {
     parse(&texts()).unwrap_or_else(|refusal| panic!("{refusal}"))
 }
 
+#[derive(serde::Deserialize)]
+struct Header {
+    format: serde_json::Value,
+    contract: serde_json::Value,
+}
+
 pub fn parse(texts: &[(&str, String)]) -> Result<Set, String> {
     let mut records = None;
     let mut files = Vec::new();
     for (name, text) in texts {
-        let value: serde_json::Value =
-            serde_json::from_str(text).map_err(|error| format!("{name}: {error}"))?;
-        if value.get("format") != Some(&1.into()) {
+        let malformed = |error: serde_json::Error| format!("{name}: {error}");
+        let header: Header = serde_json::from_str(text).map_err(malformed)?;
+        if header.format != 1 {
             return Err(format!("{name}: the fixture's format is 1"));
         }
-        if value.get("contract") != Some(&1.into()) {
+        if header.contract != 1 {
             return Err(format!("{name}: the fixture's contract version is 1"));
         }
-        let malformed = |error: serde_json::Error| format!("{name}: {error}");
         if *name == FILES[0] {
-            records = Some(serde_json::from_value(value).map_err(malformed)?);
+            records = Some(serde_json::from_str(text).map_err(malformed)?);
         } else {
             files.push((
                 (*name).to_owned(),
-                serde_json::from_value(value).map_err(malformed)?,
+                serde_json::from_str(text).map_err(malformed)?,
             ));
         }
     }
@@ -147,14 +152,16 @@ impl Factory for Scripted {
                 }));
             }
             Staging::Clear => {
-                self.provider.clear();
+                self.provider.clear_faults();
                 self.provider.on_call(Box::new(|| {}));
             }
             Staging::Record(_)
             | Staging::Delete(..)
             | Staging::Hide(..)
-            | Staging::TakeSource(..) => {}
-            Staging::Available(_) | Staging::Restart | Staging::Fault(..) => {}
+            | Staging::TakeSource(..)
+            | Staging::Available(_)
+            | Staging::Restart
+            | Staging::Fault(..) => {}
         }
         staged.push((staging.clone(), revision.clone()));
         Ok(revision)

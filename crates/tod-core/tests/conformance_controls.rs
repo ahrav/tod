@@ -289,7 +289,7 @@ mod conformance {
         use tod_core::ports::retrieval::fixture::Set;
         use tod_core::ports::retrieval::{
             BindAnswer, BindRequest, Binding, BindingId, Cover, Entry, FindAnswer, FindRequest,
-            Found, Freshness, InMemoryRetrieval, MemoryKey, ReadAnswer, ReadRequest, Reply,
+            Found, Freshness, InMemoryRetrieval, MemoryKey, Offer, ReadAnswer, ReadRequest, Reply,
             Retrieval, Revision, Rule, Served, SourceName, Staging, VERSION, conformance,
         };
 
@@ -315,7 +315,10 @@ mod conformance {
             fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
                 let reply = self.provider.bind(request);
                 match reply.clone().accept(&request.call, request.call.deadline) {
-                    Ok(BindAnswer::Bound(binding)) => {
+                    Ok(BindAnswer::Bound(offer)) => {
+                        let binding = request
+                            .take(offer)
+                            .expect("the provider's binding stands within its request");
                         let mut bindings =
                             self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
                         bindings.insert(binding.id().clone(), binding);
@@ -600,41 +603,47 @@ mod conformance {
 
         struct SessionKeyed {
             inner: Inner,
-            names: Mutex<BTreeMap<BindingId, BindingId>>,
+            scopes: Mutex<(BTreeMap<BindingId, String>, BTreeMap<String, BindingId>)>,
         }
 
         impl SessionKeyed {
             fn named(&self, made: &BindingId) -> Option<Binding> {
-                let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-                names.get(made).and_then(|held| self.inner.binding(held))
+                let scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+                let held = scopes.0.get(made).and_then(|scope| scopes.1.get(scope));
+                held.and_then(|held| self.inner.binding(held))
             }
         }
 
         impl Retrieval for SessionKeyed {
             fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
                 let reply = self.inner.bind(request);
-                let Ok(BindAnswer::Bound(held)) =
+                let Ok(BindAnswer::Bound(offer)) =
                     reply.clone().accept(&request.call, request.call.deadline)
                 else {
                     return reply;
                 };
+                let held = request
+                    .take(offer)
+                    .expect("the provider's binding stands within its request");
                 let session = request
                     .session
                     .as_ref()
                     .map_or("", |session| session.as_str());
-                let made = format!("w-{}-{session}", request.identity.workspace().scope());
-                let made = BindingId::new(&made).expect("an id inside its bound");
+                let scope = format!("{}-{session}", request.identity.workspace().scope());
+                let mut scopes = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+                let made = BindingId::new(&format!("s-{}", scopes.0.len() + 1))
+                    .expect("an id inside its bound");
+                scopes.0.insert(made.clone(), scope.clone());
+                scopes.1.insert(scope, held.id().clone());
                 let (sources, operations) = (held.sources(), held.operations());
-                let rebuilt = Binding::new(
+                let rebuilt = Offer::new(
                     request,
-                    made.clone(),
+                    made,
                     held.version(),
                     sources,
                     operations,
                     held.ends(),
                 );
-                let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-                names.insert(made, held.id().clone());
                 Reply::bind(
                     request.call.id,
                     BindAnswer::Bound(rebuilt.expect("an offered version")),
@@ -738,13 +747,13 @@ mod conformance {
         }
 
         #[test]
-        fn suite_refuses_a_binding_id_made_from_the_session_name() {
-            let set = only(FILES[1], None);
+        fn suite_refuses_a_binding_scope_keyed_by_the_session_name() {
+            let set = only(FILES[1], Some("two-principals-under-one-session"));
             let factory = Scripted::wrapped(|provider, staged| {
-                let names = Mutex::default();
+                let scopes = Mutex::default();
                 Arc::new(SessionKeyed {
                     inner: Inner::new(provider, staged),
-                    names,
+                    scopes,
                 })
             });
             refuses(Rule::ScopeOfItsOwn.sentence(), || {
@@ -784,6 +793,26 @@ mod conformance {
             }
             let refused = planted(1, true);
             assert!(refused.contains("the fixture's format is 1"), "{refused}");
+            let mut copy = committed.clone();
+            let mut value: serde_json::Value =
+                serde_json::from_str(&copy[2].1).expect("a committed file reads");
+            value["contract"] = 2.into();
+            copy[2].1 = value.to_string();
+            let refused = parse(&copy).expect_err(FILES[2]);
+            assert!(
+                refused.contains("the fixture's contract version is 1"),
+                "{refused}"
+            );
+            let twice =
+                committed[0]
+                    .1
+                    .replacen("\"format\": 1,", "\"format\": 2, \"format\": 1,", 1);
+            let mut copy = committed.clone();
+            copy[0].1 = twice;
+            assert!(
+                parse(&copy).is_err(),
+                "a file that states its format twice is refused"
+            );
             assert!(parse(&committed).is_ok(), "the committed set loads");
         }
     }

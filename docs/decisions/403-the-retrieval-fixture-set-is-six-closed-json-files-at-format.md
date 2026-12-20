@@ -7,11 +7,13 @@ the set's form at version 1.
 
 **Two numbers.** Each file is one JSON object whose first two keys are `format` (1) and `contract` (1). The directory
 name `v1` names the contract version, and `format` counts the form of the files inside that version. The one loader,
-`crates/tod-core/tests/support/retrieval_set.rs`, reads each file as a JSON value, judges `format` and then `contract`
-before any other key, and refuses the whole set where either is not 1, so a file of a later form is refused for its
-format and not for one of its keys. Every file must hold 1 for both, so files whose numbers differ refuse the set
-too. The case `conformance::retrieval::fixture_refuses_format` plants `format: 2` in each of the six files and once
-beside an unknown key, in memory; the two other refusals are read in the loader and played by no case.
+`crates/tod-core/tests/support/retrieval_set.rs`, reads each file's `format` and `contract` first through a typed
+header, which refuses a key stated twice, judges `format` and then `contract` before any other key, and refuses the
+whole set where either is not 1, so a file of a later form is refused for its format and not for one of its keys.
+Every file must hold 1 for both, so files whose numbers differ refuse the set too, and `conformance` itself refuses a
+set whose files state other numbers. The case `conformance::retrieval::fixture_refuses_format` plants `format: 2` in
+each of the six files and once beside an unknown key, `contract: 2` in one file, and a `format` stated twice, in
+memory.
 
 **Closed types.** The fixture types stand in the port's file, in `tod_core::ports::retrieval::fixture`, derive
 `serde::Deserialize` and refuse an unknown key, and the core's `src/` reads no file: the loader in the test crate
@@ -33,9 +35,10 @@ controls.
 
 **Labels and tokens.** A revision in a file is a label, which the suite maps to the revision the provider made under
 the same workspace, source and key; the newest revision of a label stands. Each text ends in a made token of eight
-lowercase letters and one digit, the texts one query must match end in that query's token, and every other text ends
-in a token no other text holds, so a matcher by substring, by word or by meaning agrees on the answer. No row
-asserts an order of hits. Paths start `/srv/`, and no file holds an address or twelve digits in a row.
+characters, seven lowercase letters and one digit, the texts one query must match end in that query's token, and
+every other text ends in a token no other text holds, so a matcher by substring, by word or by meaning agrees on the
+answer. No row asserts an order of hits. Paths start `/srv/`, and no file holds an address or twelve digits in a row.
+A further case stands after the last case of the last file, so each standing case keeps its place and its ids.
 
 **Rule words.** Each call step names one word of a closed list, and the suite panics with that word's sentence, the
 file, the case and the step. The wrong adapters' cases compare that sentence, so a rule's sentence is a value of the

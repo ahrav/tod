@@ -2370,14 +2370,17 @@ mod conformance {
                 calls,
                 "SP-4 rows 1 and 2: the log holds each call, refused ones among them"
             );
-            for (read, end) in &played.ends {
+            for taken in &played.taken {
                 assert!(
-                    end > read,
+                    taken.ends > taken.accepted_at,
                     "RC-3 row 4: a binding ends after the reading that took it"
                 );
             }
             assert!(
-                played.ends.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+                played
+                    .taken
+                    .windows(2)
+                    .all(|pair| pair[0].ends <= pair[1].ends),
                 "RC-3 row 4"
             );
             the_log_holds_requests_alone(&set, &log);
@@ -2434,23 +2437,7 @@ mod conformance {
             for (name, file) in &set.files {
                 assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
             }
-            let staged = set.steps().filter_map(|step| match &step.stage {
-                Some(Stage::Record(entry)) => Some(entry.text.clone()),
-                Some(_) | None => None,
-            });
-            let candidates = set
-                .records
-                .candidates
-                .iter()
-                .map(|candidate| candidate.text.as_str().to_owned());
-            let texts: Vec<String> = set
-                .records
-                .entries
-                .iter()
-                .map(|entry| entry.text.clone())
-                .chain(staged)
-                .chain(candidates)
-                .collect();
+            let texts: Vec<&str> = set.texts().collect();
             let tokens = set.tokens();
             for token in &tokens {
                 let shape =
@@ -2650,6 +2637,7 @@ mod conformance {
                 version: 4,
                 text,
             };
+            let mut sent = vec![Logged::Bind(asked.clone())];
             let mut find = |sources: &[&str], candidates: Vec<Candidate>| {
                 let request = FindRequest {
                     call: call(),
@@ -2659,6 +2647,7 @@ mod conformance {
                     candidates,
                     limit: PageLimit::new(8).expect("a limit"),
                 };
+                sent.push(Logged::Find(request.clone()));
                 match provider.find(&request).accept(&request.call, now, &binding) {
                     Ok(FindAnswer::Found(found)) => found.hits,
                     other => panic!("{other:?}"),
@@ -2704,15 +2693,21 @@ mod conformance {
                 three,
                 "SP-5 row 3: the request's order turns the tie"
             );
+            assert_eq!(
+                provider.requests(),
+                sent,
+                "SP-4 row 1: the log holds each request in call order"
+            );
 
             let runs = Arc::new(AtomicUsize::new(0));
+            let before = provider.requests().len();
             let (watched, counted) = (Arc::downgrade(&provider), Arc::clone(&runs));
             provider.on_call(Box::new(move || {
                 let provider = Weak::upgrade(&watched).expect("the provider stands");
                 let run = counted.fetch_add(1, Ordering::SeqCst) + 1;
                 assert_eq!(
                     provider.requests().len(),
-                    3 + 1 + run,
+                    before + run,
                     "SP-4 row 3: the call in flight is logged"
                 );
                 provider.delete(
