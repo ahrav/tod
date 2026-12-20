@@ -116,10 +116,12 @@ the four seed-pinned candidates that ticket 407 names among them (`a_lost_regist
 and `the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound` of the rig's engine tests,
 `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe` of `scenarios::burst`, and
 `i1_crashes_before_ack_and_recovers_at_seed_1761` of `crates/tod-sim/tests/intake.rs`), and no line of
-`sim/seeds.txt` moves. The implementation run reported these failures before the review fixes: K02 at its 44
-lines (I11.W5), K03 at 68 (I11.W6), the writer at seed 4 (I11.W7), and the further look without its fence at
-10115 (I6.c, I6.d). The unmodified seed run at `6ccb8df7` passed. The four planted controls were not run at
-that revision.
+`sim/seeds.txt` moves. At `0fc987fc` each plant ran in a scratch worktree of the head, over a seed file of the
+lines that name it. K02 fails 44 of its 44 lines with I11.W5. K03 fails line 68 with I11.W6; lines 34 and 42 also
+name K03, pass under it as at ticket 384's head, and fail under K02. The writer fails line 4 with I11.W7, and its
+case fails at 46 of the seeds 0 to 63. The further look without its fence fails line 10115 with I6.c and I6.d;
+line 1351 passes under it, and its case passes at each of the seeds 0 to 1,023. No line moves, and the unplanted
+head passes each of the 48 lines.
 
 The figures of the two `waves` cases also stand in `28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`,
 `205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md`, `215-claim-refuses-under-the-store-s-pause.md`
