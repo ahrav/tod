@@ -224,6 +224,8 @@ the binary `dropped_log_pages` are read at `8a267ea2` of `tod/tod-1/outside/expl
 - On a handle that the block quarantined, a `get` of a compartment whose block has not passed there answers the
   quarantine, and a `get` of a compartment with no file answers the quarantine where it answered `Ok(None)`.
 - A healthy log pays the checksum, and a first `get` pays the step.
+- The adapter counts the puts a handle took, `puts`, and the service's case
+  `a_second_start_puts_no_blob_and_changes_neither_record` reads 0 behind a second start.
 - Beside a log that holds bytes and no admitted frame, the step writes and syncs nothing ahead of its pass. From a
   step's read of an index to the close of the last handle on its file, the process holds one open descriptor on
   that index.
