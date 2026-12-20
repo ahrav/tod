@@ -62,6 +62,9 @@ impl Kernel {
         }
     }
 
+    /// `intake_into` propagates the first `intake_chunk` error unchanged, even when `outcome` already holds stored
+    /// ids or duplicates. `outcome` keeps the stored ids and the duplicate count of each chunk whose commit reported
+    /// success, including a chunk whose acknowledgement failed.
     pub(crate) fn intake_into(
         &self,
         source: &SourceId,
@@ -75,13 +78,7 @@ impl Kernel {
         };
         loop {
             chunk.limit = remaining.min(COMMIT_BOUND);
-            let consumed = match self.intake_chunk(source, &mut chunk, outcome) {
-                Ok(consumed) => consumed,
-                Err(error) if outcome.stored.is_empty() && outcome.duplicates == 0 => {
-                    return Err(error);
-                }
-                Err(_) => return Ok(()),
-            };
+            let consumed = self.intake_chunk(source, &mut chunk, outcome)?;
             remaining = remaining.saturating_sub(consumed);
             if consumed == 0 || remaining == 0 {
                 return Ok(());

@@ -1673,6 +1673,62 @@ mod burst {
         }
 
         #[test]
+        fn a_take_in_on_disk_mints_event_ids_that_rise_in_the_order_of_its_deliveries() {
+            const EACH: usize = 40;
+            let listed = workload().deliveries;
+            let other = Workload::new(burst::SEED + 1).expect("another seed's workload builds");
+            let mut two = workload();
+            two.scopes = other.scopes;
+            two.deliveries = [0, 3]
+                .into_iter()
+                .flat_map(|source| listed[source * burst::SLOTS..][..EACH].to_vec())
+                .collect();
+            let run = scratch("burst-rising");
+            let dir = run.path().to_path_buf();
+            let (_, filled) = burst::on_disk(run, &two).expect("the take-in passes the checks");
+            let stores = tod::stores::open(&dir.join("stores")).expect("the stores reopen");
+            let events = stores.records.scan(RecordKind::Event);
+            let place = |source: &SourceId, key: &str| {
+                two.deliveries.iter().position(|delivery| {
+                    &two.sources[delivery.source] == source
+                        && delivery.arrival.key().as_str() == key
+                })
+            };
+            let mut placed = BTreeMap::new();
+            for row in events.expect("the events read") {
+                let Record::Event(event) = row.into_record() else {
+                    panic!("an event scan returns events");
+                };
+                let delivery = &event.delivery_id;
+                let at = place(delivery.source(), delivery.key().as_str());
+                let at = at.expect("each event's delivery stands in the workload");
+                assert!(
+                    placed.insert(at, event.id).is_none(),
+                    "delivery {at} has two events"
+                );
+            }
+            drop(stores);
+            let distinct =
+                (0..two.deliveries.len()).filter(|&at| two.deliveries[at].repeats.is_none());
+            assert_eq!(
+                placed.keys().copied().collect::<Vec<_>>(),
+                distinct.collect::<Vec<_>>(),
+                "one event for each distinct delivery"
+            );
+            let ids: Vec<_> = placed.into_iter().collect();
+            for pair in ids.windows(2) {
+                assert!(
+                    pair[0].1 < pair[1].1,
+                    "the event of delivery {} sorts below the event of delivery {}",
+                    pair[1].0,
+                    pair[0].0
+                );
+            }
+            burst::remove(&filled).expect("the run's files are removed by name");
+            assert!(!dir.exists(), "the run's directory is gone");
+        }
+
+        #[test]
         fn on_disk_refuses_an_empty_spool_and_the_one_fill_leaves_at_its_retry() {
             let prefix = prefix();
             let case = scratch("burst-once");

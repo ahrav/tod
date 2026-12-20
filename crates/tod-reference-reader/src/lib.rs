@@ -7,7 +7,7 @@ use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 pub use zeroize::Zeroizing;
 
-/// The largest accepted client output, in bytes. The reader consumes at most one additional byte
+/// The largest client output that `Reader::read` accepts, in bytes. The reader consumes at most one additional byte
 /// to distinguish an output of exactly `BOUND` bytes from overflow, which returns [`Fault::Long`].
 pub const BOUND: usize = 16 * 1024;
 
@@ -34,6 +34,28 @@ pub const ARGUMENTS: [&str; 11] = [
     "5",
     "--region",
 ];
+
+/// An operator call accepts at most `OPERATOR_BOUND` bytes of output.
+pub const OPERATOR_BOUND: usize = 1024 * 1024;
+
+/// The client's arguments of an operator call ahead of the region's value.
+pub const OPERATOR_ARGUMENTS: [&str; 10] = [
+    "tod-front",
+    "operator",
+    "--output",
+    "json",
+    "--no-cli-pager",
+    "--cli-connect-timeout",
+    "2",
+    "--cli-read-timeout",
+    "30",
+    "--region",
+];
+
+pub const MODEL: &str = include_str!("operator-model.json");
+
+/// `MODEL_PATH` is relative to the client's home directory.
+pub const MODEL_PATH: &str = ".aws/models/tod-front/2026-12-19/service-2.json";
 
 /// The child's environment beside `HOME`.
 pub const ENVIRONMENT: [(&str, &str); 7] = [
@@ -97,6 +119,9 @@ impl Fault {
 
 type Output = Result<Zeroizing<Vec<u8>>, Fault>;
 
+/// An operator child's exit status, `None` where a signal ended it, beside its output.
+pub type Operated = (Option<i32>, Zeroizing<Vec<u8>>);
+
 pub struct Ended {
     output: Receiver<Output>,
     got: OnceCell<Output>,
@@ -155,6 +180,27 @@ impl Reader {
         if !named(reference) {
             return Err(Fault::Reference);
         }
+        let words = [&ARGUMENTS[..], &[self.region.as_str(), "--name", reference]].concat();
+        let (_, _child, output) = self.run(&words, ended, Fault::Start, |_| Ok(()))?;
+        answer(&output, kind)
+    }
+
+    pub fn operate(&self, front: &str, request: &str) -> Result<Operated, Fault> {
+        let mut words = OPERATOR_ARGUMENTS.to_vec();
+        words.extend([self.region.as_str(), "--endpoint-url", front]);
+        words.extend(["--cli-input-json", request]);
+        let (_model, child, output) = self.run(&words, operated, Fault::Status, Placed::new)?;
+        let status = exited(&child.0).ok().flatten().ok_or(Fault::Status)?;
+        Ok((status.code(), output))
+    }
+
+    fn run<G>(
+        &self,
+        words: &[&str],
+        end: End,
+        unspawned: Fault,
+        ahead: impl FnOnce(&Path) -> Result<G, Fault>,
+    ) -> Result<(G, Held, Zeroizing<Vec<u8>>), Fault> {
         if !self.client.is_absolute() || !self.home.is_absolute() {
             return Err(Fault::Start);
         }
@@ -170,21 +216,20 @@ impl Reader {
         let (Ok(client), Ok(home)) = resolved else {
             return Err(Fault::Start);
         };
+        let guard = ahead(&home)?;
         let begun = Instant::now();
-        let spawned = self.command(&client, &home, reference).spawn();
+        let spawned = self.command(&client, &home, words).spawn();
         let mut child = spawned.map_err(|_| Fault::Start)?;
         let stdout = child.stdout.take();
         let child = Held(Arc::new(Mutex::new(child)));
         let stdout = stdout.ok_or(Fault::Start)?;
-        let output = self.output(stdout, &child.0, begun)?;
-        answer(&output, kind)
+        let output = self.output(stdout, &child.0, begun, end, unspawned)?;
+        Ok((guard, child, output))
     }
 
-    fn command(&self, client: &Path, home: &Path, reference: &str) -> Command {
+    fn command(&self, client: &Path, home: &Path, words: &[&str]) -> Command {
         let mut command = Command::new(client);
-        command
-            .args(ARGUMENTS)
-            .args([self.region.as_str(), "--name", reference]);
+        command.args(words);
         command.env_clear().envs(ENVIRONMENT).env("HOME", home);
         command.current_dir(home);
         command
@@ -194,27 +239,30 @@ impl Reader {
         command
     }
 
-    /// `output` returns the child's output once the child has ended with status 0, inside the wait's deadline.
+    /// `output` returns `end`'s result if `self.wait` reports completion within `self.deadline`.
     fn output(
         &self,
-        stdout: impl Read + Send + 'static,
+        stdout: ChildStdout,
         child: &Arc<Mutex<Child>>,
         begun: Instant,
+        end: End,
+        unspawned: Fault,
     ) -> Output {
         let (sender, output) = mpsc::channel();
         let watched = Arc::clone(child);
         let reading = move || {
-            let _ = sender.send(ended(stdout, || {
+            let poll: Poll = Box::new(move || {
                 let status = exited(&watched)?;
                 if status.is_none() {
                     thread::sleep(EXIT_POLL);
                 }
                 Ok(status)
-            }));
+            });
+            let _ = sender.send(end(stdout, poll));
         };
         let reading = thread::Builder::new()
             .spawn(reading)
-            .map_err(|_| Fault::Start)?;
+            .map_err(|_| unspawned)?;
         let end = Ended {
             output,
             got: OnceCell::new(),
@@ -231,14 +279,32 @@ impl Reader {
     }
 }
 
-fn ended(stdout: impl Read, mut poll: impl FnMut() -> io::Result<Option<ExitStatus>>) -> Output {
-    let output = bounded(stdout).map_err(|_| Fault::Status)?;
-    if output.len() > BOUND {
+type Poll = Box<dyn FnMut() -> io::Result<Option<ExitStatus>> + Send>;
+
+type End = fn(ChildStdout, Poll) -> Output;
+
+fn ended(stdout: impl Read, poll: impl FnMut() -> io::Result<Option<ExitStatus>>) -> Output {
+    finished(bounded(stdout), BOUND, ExitStatus::success, poll)
+}
+
+fn operated(stdout: impl Read, poll: impl FnMut() -> io::Result<Option<ExitStatus>>) -> Output {
+    let output = taken(stdout, OPERATOR_BOUND);
+    finished(output, OPERATOR_BOUND, |_| true, poll)
+}
+
+fn finished(
+    output: io::Result<Zeroizing<Vec<u8>>>,
+    bound: usize,
+    accepted: fn(&ExitStatus) -> bool,
+    mut poll: impl FnMut() -> io::Result<Option<ExitStatus>>,
+) -> Output {
+    let output = output.map_err(|_| Fault::Status)?;
+    if output.len() > bound {
         return Err(Fault::Long);
     }
     loop {
         match poll() {
-            Ok(Some(status)) if status.success() => return Ok(output),
+            Ok(Some(status)) if accepted(&status) => return Ok(output),
             Ok(Some(_)) | Err(_) => return Err(Fault::Status),
             Ok(None) => continue,
         }
@@ -390,8 +456,35 @@ impl Drop for Held {
     }
 }
 
-fn bounded(mut stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut buffer = Zeroizing::new(vec![0; BOUND + 1]);
+struct Placed(PathBuf);
+
+impl Placed {
+    fn new(home: &Path) -> Result<Self, Fault> {
+        fs::create_dir(home.join(".aws")).map_err(|_| Fault::Home)?;
+        let placed = Self(home.to_path_buf());
+        let file = home.join(MODEL_PATH);
+        let dir = file.parent().ok_or(Fault::Home)?;
+        let written = fs::create_dir_all(dir).and_then(|()| fs::write(&file, MODEL));
+        written.map(|()| placed).map_err(|_| Fault::Home)
+    }
+}
+
+impl Drop for Placed {
+    fn drop(&mut self) {
+        let file = self.0.join(MODEL_PATH);
+        let _ = fs::remove_file(&file);
+        for dir in file.ancestors().skip(1).take_while(|dir| *dir != self.0) {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+fn bounded(stdout: impl Read) -> io::Result<Zeroizing<Vec<u8>>> {
+    taken(stdout, BOUND)
+}
+
+fn taken(mut stdout: impl Read, bound: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut buffer = Zeroizing::new(vec![0; bound + 1]);
     let mut filled = 0;
     while filled < buffer.len() {
         match stdout.read(&mut buffer[filled..]) {
