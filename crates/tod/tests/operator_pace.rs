@@ -6866,7 +6866,7 @@ fn stalls_told(label: &str, ran: &Ran, found: &Mapped, kills: &[(u64, u32)]) -> 
         let (nth, stop, b) = (*nth, *stop, &lives[*next]);
         let refused_starts = next - nth - 1;
         let next_stop = ends.get(at + 1).map_or(u64::MAX, |(_, _, _, stop)| *stop);
-        let until = (stop + WINDOW_MS).min(next_stop);
+        let until = (stop + WINDOW_MS).min(next_stop.saturating_sub(1_500));
         let near = stop.saturating_sub(500)..(b.began + 10_000).min(next_stop.saturating_sub(500));
         let refused = ran.fed.refused.iter().map(|(at, _)| *at);
         let refused: Vec<u64> = refused.filter(|at| near.contains(at)).collect();
