@@ -102,8 +102,8 @@ pub fn weigh(
     extra.behind_check = u64::from(handed && extra.met[10] > 0);
     extra.behind_move = u64::from(handed && moved && extra.met[10] == 0);
     let controls = &provider.controls;
-    let left =
-        |laid: &(u32, Edit)| matches!(laid.1, Edit::Deny(_)) && laid.0 <= controls.reads_seen;
+    let denies = |edit: Edit| matches!(edit, Edit::Deny(_) | Edit::DenyRead);
+    let left = |laid: &(u32, Edit)| denies(laid.1) && laid.0 <= controls.reads_seen;
     extra.tie = match (extra.met[15] > 0, extra.met[9] > 0) {
         (true, _) => 2,
         (false, true) if controls.at_read.iter().any(left) => 1,

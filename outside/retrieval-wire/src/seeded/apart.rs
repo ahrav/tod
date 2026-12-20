@@ -54,9 +54,15 @@ pub fn laid_more(world: &mut World, seed: u64) -> Option<Tick> {
     if rng.one_in(5) {
         let at = 1 + rng.below(3);
         let source = rng.pick(&[crate::cases::NOTES, crate::cases::MAIL]);
-        controls.at_read.push((at as u32, Edit::Deny(source)));
         let returns = (2 + at) * (1 + controls.delay);
+        let behind_deadline = WAIT * crate::each::records::CALL + 1;
         off = rng.one_in(2).then(|| returns + rng.below(2));
+        off = off.filter(|ticks| *ticks != behind_deadline);
+        let deny = match off {
+            Some(_) => Edit::DenyRead,
+            None => Edit::Deny(source),
+        };
+        controls.at_read.push((at as u32, deny));
     }
     if rng.one_in(8) {
         controls.rewrites = rng.pick(&[1, 2, 9]);

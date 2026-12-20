@@ -40,6 +40,7 @@ pub enum Edit {
     Down(Source),
     Up(Source),
     LagReads(Source),
+    DenyRead,
     End,
 }
 
@@ -151,6 +152,7 @@ impl Provider {
                 self.controls.read_lag.insert(source, view);
             }
             Edit::End => self.end_all(),
+            Edit::DenyRead => {}
         }
     }
 

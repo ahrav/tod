@@ -126,7 +126,12 @@ impl Provider {
         let due = |laid: &(u32, super::Edit)| (laid.0 == seen).then_some(laid.1);
         let edits: Vec<super::Edit> = self.controls.at_read.iter().filter_map(due).collect();
         for edit in edits {
-            self.apply(edit);
+            match edit {
+                super::Edit::DenyRead => {
+                    self.controls.denied.insert(read.source);
+                }
+                edit => self.apply(edit),
+            }
         }
         let slot = (read.source, read.key);
         let first = self.controls.read_before.insert(slot);
@@ -134,10 +139,12 @@ impl Provider {
             true => &mut self.controls.rewrites,
             false => &mut self.controls.rewrites_again,
         };
-        let text = self.docs.get(&slot).filter(|_| *left > 0);
-        if let Some(text) = text.map(|doc| format!("{} again", doc.text)) {
+        if *left > 0
+            && let Some(doc) = self.docs.get_mut(&slot)
+        {
             *left -= 1;
-            self.put(read.source, read.key, &text);
+            doc.text.push_str(" again");
+            doc.revision = Revision(doc.revision.0 + (1 << 32));
         }
     }
 
