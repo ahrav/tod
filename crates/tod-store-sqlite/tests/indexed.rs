@@ -1361,7 +1361,10 @@ fn a_store_of_layout_2_reads_equal_behind_the_third_step() {
         assert_eq!(summary, memory.pending_event_summary(source), "{source:?}");
     }
     let late = mint.event(&sources[1], None, EventStatus::Pending);
-    commit_both([&store, &memory], &[Record::Event(late.clone())]);
+    for target in [&store as &dyn RecordStore, &memory] {
+        let put = Transaction::new().put(Record::Event(late.clone()), Expect::Absent);
+        target.commit(put).expect("a later pending event lands");
+    }
     let listed = store.pending_of(&sources[1], None, PageLimit::MAX);
     assert_eq!(listed, memory.pending_of(&sources[1], None, PageLimit::MAX));
     let listed = listed.expect("the listing answers");
@@ -1609,7 +1612,14 @@ fn a_page_of_pending_events_costs_alike_after_ten_times_the_pending_events() {
         let memory = InMemoryRecordStore::new();
         let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
         for chunk in events.chunks(PageLimit::MAX.get()) {
-            commit_both([&memory, &store], chunk);
+            for target in [&memory as &dyn RecordStore, &store] {
+                let transaction = chunk
+                    .iter()
+                    .fold(Transaction::new(), |transaction, record| {
+                        transaction.put(record.clone(), Expect::Absent)
+                    });
+                target.commit(transaction).expect("the events land");
+            }
         }
         drop(store);
         let keys = keys_under(&memory, &entry);
