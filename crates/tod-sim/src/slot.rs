@@ -450,14 +450,6 @@ pub(crate) fn scope_row(snapshot: &Snapshot, id: ScopeId) -> Option<&Scope> {
     }
 }
 
-pub(crate) fn scope_rows(snapshot: &Snapshot) -> impl Iterator<Item = &Scope> {
-    let rows = snapshot.records().values();
-    rows.filter_map(|row| match row.record() {
-        Record::Scope(scope) => Some(scope),
-        _ => None,
-    })
-}
-
 fn store_paused(snapshot: &Snapshot) -> bool {
     scope_row(snapshot, ScopeId::STORE).is_some_and(|scope| scope.paused_at.is_some())
 }
