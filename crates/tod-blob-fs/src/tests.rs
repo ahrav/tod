@@ -11669,9 +11669,71 @@ fn the_kept_statements_of_an_adopted_handle_run_with_no_compile_past_their_first
         vec![vec![1]; 17],
         "each read within a bound runs one new statement"
     );
+    assert!(
+        !runs.is_empty(),
+        "the trace shows no unbounded data statements"
+    );
     println!(
         "the trace showed {} data texts outside the reads within a bound",
         runs.len()
+    );
+    drop(store);
+    dir.finish();
+}
+
+#[test]
+fn a_put_rechecks_the_payload_after_a_rival_inserts_it() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
+
+    let at = compartment(69);
+    let (dir, root) = stored("recheck_after_rival_insert", at, b"stored");
+    let store = open(&root);
+    let path = store.path(at);
+    let (connection, ran) = traced(&path);
+    store.adopt(at, connection).expect("adopt the connection");
+    let hash = ContentHash::of(NAMED);
+    let rival = open_file(&path).expect("open the rival connection");
+    let before = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("adopted compartment");
+        entry
+            .connection
+            .authorizer(Some(move |context: AuthContext<'_>| {
+                if matches!(
+                    context.action,
+                    AuthAction::Transaction {
+                        operation: TransactionOperation::Begin
+                    }
+                ) {
+                    rival
+                        .execute(
+                            "INSERT INTO blob (hash, data) VALUES (?1, ?2)",
+                            rusqlite::params![&hash.as_bytes()[..], NAMED],
+                        )
+                        .expect("the rival inserts before the write lock");
+                }
+                Authorization::Allow
+            }))
+            .expect("install the authorizer");
+        entry.connection.total_changes()
+    };
+    taken(&ran);
+    assert_eq!(store.put(at, NAMED), Ok(hash));
+    assert_eq!(store.lock().open[&at].connection.total_changes(), before);
+    let statements = taken(&ran);
+    let steps: Vec<_> = statements
+        .iter()
+        .map(|(sql, run, _)| (sql.split_whitespace().next().unwrap_or_default(), *run))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("SELECT", 1),
+            ("BEGIN", 1),
+            ("INSERT", 1),
+            ("SELECT", 2),
+            ("COMMIT", 1)
+        ]
     );
     drop(store);
     dir.finish();
