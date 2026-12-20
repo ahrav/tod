@@ -1544,7 +1544,7 @@ mod ld_5_concurrent_ends_300_runs {
         assert_eq!(
             running.count(),
             tod_core::ports::intake::COMMIT_BOUND,
-            "the claims: {tasks:?}"
+            "the first chunk's 30 tasks run; claim 31 grants the first again: {tasks:?}"
         );
         assert!(
             tasks.iter().all(|task| task.state != TaskState::Done),
