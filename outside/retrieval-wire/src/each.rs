@@ -6,6 +6,7 @@ use crate::wire::{Binding, BindingId, Reply, RequestId, Tick};
 use crate::world::{Event, Link};
 
 mod bind;
+pub mod companion;
 mod find;
 mod lacks;
 mod reads;
@@ -18,6 +19,7 @@ pub struct Each {
     held: Option<Binding>,
     ids_on_bind: bool,
     one_at_a_time: bool,
+    pub by: companion::By,
     pub record: Vec<Entry>,
 }
 
@@ -35,6 +37,7 @@ impl Each {
             held: None,
             ids_on_bind: false,
             one_at_a_time: false,
+            by: companion::By::default(),
             record: Vec::new(),
         }
     }

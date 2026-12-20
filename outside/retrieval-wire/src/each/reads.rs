@@ -189,7 +189,7 @@ impl Each {
         Some(ends)
     }
 
-    fn read_one(&mut self, link: &mut dyn Link, hit: &Hit, wait: Tick) -> Option<ReadEnd> {
+    pub fn read_one(&mut self, link: &mut dyn Link, hit: &Hit, wait: Tick) -> Option<ReadEnd> {
         let Some(binding) = self.held.clone() else {
             return Some(ReadEnd::Unbound);
         };
@@ -211,7 +211,10 @@ impl Each {
         };
         link.send(Request::Read(read));
         Some(match self.await_reply(link, id, binding.id, deadline) {
-            Waited::Reply(Reply::Read(reply)) => self.outcome(reply.outcome, hit.revision),
+            Waited::Reply(Reply::Read(reply)) => {
+                self.by.stood = reply.stands;
+                self.outcome(reply.outcome, hit.revision)
+            }
             Waited::Reply(_) => {
                 self.record.push(Entry::Rejected(Why::Kind));
                 ReadEnd::Rejected(Why::Kind)

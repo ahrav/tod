@@ -9,13 +9,14 @@ use retrieval_wire::apart::loose::{Lacks, Loose};
 use retrieval_wire::apart::served::Served;
 use retrieval_wire::cases::{ANA, BEN};
 use retrieval_wire::consumer::{Entry, Lacking};
+use retrieval_wire::each::companion::FIRED;
 use retrieval_wire::handed::Tag;
 use retrieval_wire::host::Ports;
-use retrieval_wire::seeded::apart::{Made, Out, Played, digest, walk, world_of};
+use retrieval_wire::seeded::apart::{Form, Made, Out, Played, digest, walk, world_of};
 use retrieval_wire::seeded::pair::CAL;
 use retrieval_wire::sides::Sides;
-use retrieval_wire::step::Verdict;
-use retrieval_wire::wire::Tick;
+use retrieval_wire::step::{Item, Verdict};
+use retrieval_wire::wire::{Key, Revision, Source, Tick};
 
 pub struct Asked {
     pub sequences: u64,
@@ -25,6 +26,7 @@ pub struct Asked {
     pub third: bool,
     pub lacks: Lacks,
     pub ids_on_bind: bool,
+    pub form: Form,
 }
 
 impl Asked {
@@ -40,8 +42,9 @@ impl Asked {
             threads: number(3, 8),
             tick: number(4, 8),
             third: number(5, 2) == 3,
-            lacks: Lacks::ALL[(number(6, 0) as usize).min(2)],
+            lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
+            form: Form::ALL[(number(8, 0) as usize).min(3)],
         }
     }
 }
@@ -73,6 +76,9 @@ struct Tally {
     made_earlier: u64,
     differ_earlier: u64,
     unlike: u64,
+    fired: [u64; 6],
+    wrong_refreshed: u64,
+    unlike_form: [u64; 2],
     traces: Vec<String>,
 }
 
@@ -118,6 +124,17 @@ fn same(left: &Out, right: &Out) -> bool {
     left.verdict == right.verdict && left.record == right.record
 }
 
+type Handed = (u8, Vec<(Source, Key, Revision)>);
+
+fn handed(out: &Out) -> Handed {
+    let slot = |item: &Item| (item.source, item.key, item.revision);
+    match &out.verdict {
+        Verdict::Go(evidence) => (0, evidence.items.iter().map(slot).collect()),
+        Verdict::Stop(_) => (1, Vec::new()),
+        Verdict::Cancelled => (2, Vec::new()),
+    }
+}
+
 fn lacking(out: &Out, why: Lacking) -> bool {
     let of = |entry: &Entry| matches!(entry, Entry::Gap(lack) if lack.why == why);
     out.record.iter().any(of)
@@ -143,6 +160,8 @@ fn sequence(
     let full = apart(served, ports, played, None, lacks)?;
     let again = apart(served, ports, played, None, lacks)?;
     let twin = made(ports, played, None, lacks);
+    let other = |form: Form| made(ports, &Played { form, ..*played }, None, lacks);
+    let others = [Form::OneRead, Form::CompanionKeeps].map(other);
     let mut second = Vec::new();
     for principal in principals {
         let apart = apart(served, ports, played, Some(principal), lacks)?;
@@ -170,6 +189,14 @@ fn sequence(
         count(&mut tally.made_tags, &twin[at]);
         tally.earlier += u64::from(out.under_earlier);
         tally.made_earlier += u64::from(twin[at].under_earlier);
+        let refreshed = out.fired[2] > 0 && out.tags.contains(&Tag::WrongRecord);
+        tally.wrong_refreshed += u64::from(refreshed);
+        for (which, other) in others.iter().enumerate() {
+            tally.unlike_form[which] += u64::from(handed(&twin[at]) != handed(&other[at]));
+        }
+        for (rule, fired) in out.fired.iter().enumerate() {
+            tally.fired[rule] += u64::from(*fired > 0);
+        }
         let Some((_, other, other_made)) = second.iter().find(|world| world.0 == out.who) else {
             continue;
         };
@@ -218,6 +245,36 @@ impl At for Vec<Out> {
     }
 }
 
+/// `tagged` plays each sequence in process and prints each step that holds a tag other than `Nothing` and `WrongRecord`.
+pub fn tagged(ports: &Ports, asked: &Asked) -> std::io::Result<()> {
+    println!("tagged\tseed\tsequence\tstep\tprincipal\ttags\thanded\tgaps\trules that acted");
+    for sequence in 0..asked.sequences {
+        let played = Played {
+            seed: asked.seed,
+            sequence,
+            third: asked.third,
+            ids_on_bind: asked.ids_on_bind,
+            form: asked.form,
+        };
+        for (at, out) in made(ports, &played, None, asked.lacks).iter().enumerate() {
+            let plain = |tag: &&Tag| !matches!(tag, Tag::Nothing | Tag::WrongRecord);
+            let tags: Vec<&Tag> = out.tags.iter().filter(plain).collect();
+            if tags.is_empty() {
+                continue;
+            }
+            let gaps: Vec<&Entry> = out.record.iter().collect();
+            println!(
+                "tagged\t{}\t{sequence}\t{at}\t{}\t{tags:?}\t{:?}\t{gaps:?}\t{:?}",
+                asked.seed,
+                out.who,
+                handed(out),
+                out.fired
+            );
+        }
+    }
+    Ok(())
+}
+
 pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<()> {
     let served = Served::spawn(program, asked.tick)?;
     let (tally, next) = (Mutex::new(Tally::default()), AtomicU64::new(0));
@@ -236,6 +293,7 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
                         sequence: sequence_at,
                         third: asked.third,
                         ids_on_bind: asked.ids_on_bind,
+                        form: asked.form,
                     };
                     if let Err(error) = sequence(&served, ports, &played, &tally, asked.lacks) {
                         *failed
@@ -301,6 +359,15 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
         tally.differ_earlier,
         started.elapsed().as_secs()
     );
+    println!("form\t{}", asked.form.name());
+    for (rule, steps) in FIRED.iter().zip(tally.fired) {
+        println!("fired\t{rule}\t{steps}");
+    }
+    let refreshed = tally.wrong_refreshed;
+    println!("fired\ta WrongRecord tag in a step with a refresh\t{refreshed}");
+    let [earlier, kept] = tally.unlike_form;
+    println!("unlike\tin process, handed other than by rule with one Read at a time\t{earlier}");
+    println!("unlike\tin process, handed other than with earlier items kept\t{kept}");
     for trace in &tally.traces {
         println!("{trace}");
     }

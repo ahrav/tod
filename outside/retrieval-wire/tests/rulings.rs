@@ -76,6 +76,7 @@ impl Link for Scripted {
                     id: read.id,
                     binding: Some(read.binding),
                     outcome,
+                    stands: None,
                 })
             }
         };

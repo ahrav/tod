@@ -11,7 +11,7 @@ use retrieval_wire::bytes::{reply_from, reply_into, request_from, request_into};
 use retrieval_wire::each::Each;
 use retrieval_wire::handed::Tag;
 use retrieval_wire::host::Ports;
-use retrieval_wire::seeded::apart::{Made, Played, Round, Stage, walk, walk_two, world_of};
+use retrieval_wire::seeded::apart::{Form, Made, Played, Round, Stage, walk, walk_two, world_of};
 use retrieval_wire::sides::Sides;
 use retrieval_wire::wire::Request;
 
@@ -34,6 +34,7 @@ fn played(sequence: u64, ids_on_bind: bool) -> Played {
         sequence,
         third: true,
         ids_on_bind,
+        form: Form::default(),
     }
 }
 
@@ -174,9 +175,11 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
             .map(|entry| entry.1)
     };
     assert_eq!(of("lines in functions with no rule in the table"), Some(0));
-    assert_eq!(of("the form with Reads two at a time"), Some(531));
-    assert_eq!(of("the form with one Read at a time"), Some(476));
-    assert_eq!(of("all lines of the six files"), Some(715));
+    assert_eq!(of("the form with Reads two at a time"), Some(533));
+    assert_eq!(of("the form with one Read at a time"), Some(481));
+    let companion = "the form by the companion, with one Read at a time";
+    assert_eq!(of(companion), Some(515));
+    assert_eq!(of("all lines of the seven files"), Some(917));
 }
 
 fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {
@@ -185,6 +188,7 @@ fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> 
         sequence,
         third: false,
         ids_on_bind,
+        form: Form::default(),
     };
     let (world, config) = world_of(Sides::FIRST, None, false);
     let (trunk, first, second) = Trunk::open(served, ports().clock, world).expect("the link opens");

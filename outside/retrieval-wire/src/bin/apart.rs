@@ -55,6 +55,7 @@ fn main() -> std::io::Result<()> {
         Some("scenes") => scene_rows(number(1, 8)),
         Some("narrowed") => narrowed_rows(number(1, 8)),
         Some("seeded") => run::seeded(&served()?, &ports()?, &run::Asked::of(&args)),
+        Some("tagged") => run::tagged(&ports()?, &run::Asked::of(&args)),
         Some("two") => two::paired(&served()?, &ports()?, &run::Asked::of(&args)),
         _ => Err(std::io::Error::other(
             "usage: apart scenes [tick ms] | apart seeded [sequences] [seed] [threads] [tick ms] [principals]",

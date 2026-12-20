@@ -81,7 +81,7 @@ impl Provider {
                 (Reply::Find(reply), Reply::Find(stray))
             }
             Request::Read(read) => {
-                let outcome = self.read(read);
+                let (outcome, stands) = self.read(read);
                 let stray = ReadOutcome::Content {
                     content: "stray".to_owned(),
                     revision: read.expected,
@@ -94,11 +94,13 @@ impl Provider {
                     id: other(read.id),
                     binding: self.names(read.binding),
                     outcome: stray,
+                    stands: None,
                 };
                 let reply = ReadReply {
                     id: read.id,
                     binding: self.names(read.binding),
                     outcome,
+                    stands,
                 };
                 (Reply::Read(reply), Reply::Read(stray))
             }
@@ -313,7 +315,27 @@ impl Provider {
         }
     }
 
-    fn read(&self, read: &Read) -> ReadOutcome {
+    fn read(&self, read: &Read) -> (ReadOutcome, Option<Revision>) {
+        let doc = self.doc_for(read);
+        let stands = doc.map(|doc| doc.revision);
+        match self.outcome(read, doc) {
+            ReadOutcome::Changed => (ReadOutcome::Changed, stands),
+            outcome => (outcome, None),
+        }
+    }
+
+    fn doc_for(&self, read: &Read) -> Option<&super::Doc> {
+        let frozen = self.controls.frozen.get(&read.source);
+        let frozen = frozen.filter(|_| self.controls.stale_reads);
+        let lagging = self.controls.read_lag.get(&read.source);
+        let lagging = lagging.filter(|_| self.sides.reads_lag);
+        match frozen.or(lagging) {
+            Some(view) => view.get(&read.key),
+            None => self.docs.get(&(read.source, read.key)),
+        }
+    }
+
+    fn outcome(&self, read: &Read, doc: Option<&super::Doc>) -> ReadOutcome {
         if self.states_end(read.binding) {
             return ReadOutcome::Ended;
         }
@@ -332,14 +354,6 @@ impl Provider {
                 false => ReadOutcome::Missing,
             };
         }
-        let frozen = self.controls.frozen.get(&read.source);
-        let frozen = frozen.filter(|_| self.controls.stale_reads);
-        let lagging = self.controls.read_lag.get(&read.source);
-        let lagging = lagging.filter(|_| self.sides.reads_lag);
-        let doc = match frozen.or(lagging) {
-            Some(view) => view.get(&read.key),
-            None => self.docs.get(&(read.source, read.key)),
-        };
         let Some(doc) = doc else {
             return ReadOutcome::Missing;
         };

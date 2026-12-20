@@ -166,11 +166,13 @@ pub enum ReadOutcome {
     Ended,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReadReply {
     pub id: RequestId,
     pub binding: Option<BindingId>,
     pub outcome: ReadOutcome,
+    /// `stands` names the revision that now stands where the outcome is `Changed`.
+    pub stands: Option<Revision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +229,19 @@ impl std::fmt::Debug for Binding {
         shown.field("ends", &self.ends);
         if let Some(request) = &self.request {
             shown.field("request", request);
+        }
+        shown.finish()
+    }
+}
+
+impl std::fmt::Debug for ReadReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut shown = f.debug_struct("ReadReply");
+        shown.field("id", &self.id);
+        shown.field("binding", &self.binding);
+        shown.field("outcome", &self.outcome);
+        if let Some(stands) = &self.stands {
+            shown.field("stands", stands);
         }
         shown.finish()
     }

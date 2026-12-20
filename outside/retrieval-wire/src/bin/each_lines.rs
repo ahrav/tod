@@ -3,16 +3,20 @@ mod count;
 
 use count::count;
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 7] = [
     ("each.rs", include_str!("../each.rs")),
     ("each/bind.rs", include_str!("../each/bind.rs")),
     ("each/find.rs", include_str!("../each/find.rs")),
     ("each/reads.rs", include_str!("../each/reads.rs")),
     ("each/step.rs", include_str!("../each/step.rs")),
     ("each/lacks.rs", include_str!("../each/lacks.rs")),
+    ("each/companion.rs", include_str!("../each/companion.rs")),
 ];
 
-const RULES: [(&str, &str, &[&str], &str); 25] = [
+/// In `both` rows, `EARLIER` names the functions counted only toward the forms with Reads two at a time and one Read at a time.
+const EARLIER: [&str; 4] = ["attempt", "call", "settled", "lost"];
+
+const RULES: [(&str, &str, &[&str], &str); 30] = [
     (
         "Bind",
         "the consumer supplies the workspace, the principal, the sources, the operations, a session and its version, and takes a binding, a refusal or no reply",
@@ -163,6 +167,36 @@ const RULES: [(&str, &str, &[&str], &str); 25] = [
         &["reads", "one_read_at_a_time"],
         "switch",
     ),
+    (
+        "the companion",
+        "the one Find names the sources that the binding granted, and an asked source that it did not grant holds denied with no request",
+        &["granted"],
+        "companion",
+    ),
+    (
+        "the companion",
+        "one try is a Find and a use of each hit in rank order; no key of a cover that is behind, denied, unavailable or unreported is used; the gaps are a set by source and kind and name no key",
+        &["gather", "gathered", "put"],
+        "companion",
+    ),
+    (
+        "the companion",
+        "one Read at a time; behind an ended binding no request is sent and the evidence built before it stays; a denied Read ends the Reads of its source and drops its items; a missing key is a gap; a cancel while a Read is out ends the Reads, the provider's items read before it are dropped and each of its granted sources holds the gap",
+        &["used"],
+        "companion",
+    ),
+    (
+        "the companion",
+        "changed takes one refresh that expects the revision the answer names, and a refresh that answers changed again is stale",
+        &["read_key", "refresh"],
+        "companion",
+    ),
+    (
+        "for a caller",
+        "the switches of the companion's form",
+        &["by_the_companion", "keeping_at_denied", "keeping_at_off"],
+        "switch",
+    ),
 ];
 
 fn main() {
@@ -178,7 +212,7 @@ fn main() {
         counted.iter().filter_map(of).collect()
     };
     println!("lines\tgroup\trule\tfunctions\tfiles\tlines\tform");
-    let (mut assigned, mut two, mut one) = (0, 0, 0);
+    let (mut assigned, mut two, mut one, mut companion) = (0, 0, 0, 0);
     let mut groups: Vec<(&str, usize)> = Vec::new();
     for (group, rule, functions, form) in RULES {
         let found: Vec<(&str, usize)> = functions.iter().flat_map(|name| lines_of(name)).collect();
@@ -186,6 +220,16 @@ fn main() {
         let mut files: Vec<&str> = found.iter().map(|entry| entry.0).collect();
         files.dedup();
         assigned += lines;
+        let called = |name: &&str| match form {
+            "companion" => true,
+            "both" => !EARLIER.contains(name),
+            _ => *name == "read_one",
+        };
+        let called = functions.iter().copied().filter(called);
+        companion += called
+            .flat_map(&lines_of)
+            .map(|entry| entry.1)
+            .sum::<usize>();
         two += if matches!(form, "both" | "two") {
             lines
         } else {
@@ -215,6 +259,7 @@ fn main() {
     println!("sum\tlines in functions that hold a rule\t{assigned}");
     println!("sum\tthe form with Reads two at a time\t{two}");
     println!("sum\tthe form with one Read at a time\t{one}");
+    println!("sum\tthe form by the companion, with one Read at a time\t{companion}");
     println!(
         "sum\tlines in functions with no rule in the table\t{}",
         in_functions - assigned
@@ -230,7 +275,7 @@ fn main() {
     println!("sum\timpl frames\t{}", sum(|counted| counted.frames));
     println!("sum\tblank lines\t{}", sum(|counted| counted.blank));
     println!(
-        "sum\tall lines of the six files\t{}",
+        "sum\tall lines of the seven files\t{}",
         sum(|counted| counted.total)
     );
     for (file, counted) in &counted {

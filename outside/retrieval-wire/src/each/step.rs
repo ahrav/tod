@@ -5,7 +5,7 @@ use crate::step::{Evidence, Item, Need, Verdict};
 use crate::wire::Source;
 use crate::world::Link;
 
-type Attempt = Option<(Evidence, Vec<Lack>)>;
+pub(super) type Attempt = Option<(Evidence, Vec<Lack>)>;
 
 impl Each {
     /// All attempts of one step share one binding, and `step` releases it before it returns.
@@ -18,6 +18,7 @@ impl Each {
         need: &Need,
     ) -> Verdict {
         let verdict = match self.bind(link, principal, sources, session) {
+            BindEnd::Bound if self.by.companion => self.gather(link, need),
             BindEnd::Bound => self.call(link, need),
             BindEnd::Cancelled => Verdict::Cancelled,
             end => {
@@ -55,7 +56,7 @@ impl Each {
         lacks.iter().any(|lack| lack.why == Lacking::Denied)
     }
 
-    fn conclude(&mut self, need: &Need, evidence: Evidence, lacks: Vec<Lack>) -> Verdict {
+    pub fn conclude(&mut self, need: &Need, evidence: Evidence, lacks: Vec<Lack>) -> Verdict {
         if lacks.iter().any(|lack| need.needed.contains(&lack.source)) {
             return self.stop(lacks);
         }
@@ -80,7 +81,7 @@ impl Each {
         }
     }
 
-    fn lack_of_find(end: &FindEnd) -> Lacking {
+    pub(super) fn lack_of_find(end: &FindEnd) -> Lacking {
         match end {
             FindEnd::NoReply => Lacking::NoReply,
             FindEnd::Rejected(_) => Lacking::Rejected,
@@ -89,7 +90,7 @@ impl Each {
         }
     }
 
-    fn lack_of_read(end: &ReadEnd) -> Lacking {
+    pub(super) fn lack_of_read(end: &ReadEnd) -> Lacking {
         match end {
             ReadEnd::Changed => Lacking::Changed,
             ReadEnd::Unavailable => Lacking::Unavailable,

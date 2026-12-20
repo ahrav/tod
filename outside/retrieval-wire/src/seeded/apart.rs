@@ -151,7 +151,7 @@ mod paired;
 mod walk;
 
 pub use paired::{Round, Twin, walk_two};
-pub use walk::{Out, Played, walk};
+pub use walk::{Form, Out, Played, walk};
 
 pub fn revoke_in(provider: &mut Provider, principal: &'static str, source: Source) {
     if let Some(granted) = provider.grants.get_mut(principal) {

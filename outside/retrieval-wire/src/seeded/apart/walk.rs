@@ -17,6 +17,45 @@ pub struct Out {
     pub record: Vec<Entry>,
     pub tags: BTreeSet<Tag>,
     pub under_earlier: bool,
+    pub fired: [u64; 6],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Form {
+    #[default]
+    TwoReads,
+    OneRead,
+    Companion,
+    CompanionKeeps,
+}
+
+impl Form {
+    pub const ALL: [Form; 4] = [
+        Form::TwoReads,
+        Form::OneRead,
+        Form::Companion,
+        Form::CompanionKeeps,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Form::TwoReads => "by rule, Reads two at a time",
+            Form::OneRead => "by rule, one Read at a time",
+            Form::Companion => "by the companion",
+            Form::CompanionKeeps => {
+                "by the companion, earlier items kept behind a denied Read and a cancel"
+            }
+        }
+    }
+
+    fn of(self, each: Each) -> Each {
+        match self {
+            Form::TwoReads => each,
+            Form::OneRead => each.one_read_at_a_time(),
+            Form::Companion => each.by_the_companion(),
+            Form::CompanionKeeps => each.by_the_companion().keeping_at_denied().keeping_at_off(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +64,7 @@ pub struct Played {
     pub sequence: u64,
     pub third: bool,
     pub ids_on_bind: bool,
+    pub form: Form,
 }
 
 fn step_seed(played: &Played, step: u64) -> u64 {
@@ -55,9 +95,11 @@ pub fn walk<S: Stage>(
     };
     let mut config = config.clone();
     config.bind_wait = stage.ticks(WAIT);
-    let start = |config: &Config| match played.ids_on_bind {
-        true => Each::with_ids_on_bind(config.clone(), ports.clone()),
-        false => Each::new(config.clone(), ports.clone()),
+    let start = |config: &Config| {
+        played.form.of(match played.ids_on_bind {
+            true => Each::with_ids_on_bind(config.clone(), ports.clone()),
+            false => Each::new(config.clone(), ports.clone()),
+        })
     };
     let mut consumer = start(&config);
     let mut outs = Vec::new();
@@ -93,8 +135,10 @@ pub fn walk<S: Stage>(
         need.wait = stage.ticks(need.wait);
         stage.lay(step_seed(played, step));
         let from = consumer.record.len();
+        let before = consumer.by.fired;
         let (sent, made) = (stage.provider().log.len(), stage.provider().bindings());
         let verdict = consumer.step(stage, who, &ALL, Some("s1"), &need);
+        let fired = std::array::from_fn(|at| consumer.by.fired[at] - before[at]);
         let asker = Asker {
             principal: who,
             config: &config,
@@ -120,6 +164,7 @@ pub fn walk<S: Stage>(
             record: record[from..].iter().filter(passed).copied().collect(),
             tags: handed.tags,
             under_earlier,
+            fired,
         });
     }
     outs

@@ -10,16 +10,23 @@ pub enum Lacks {
     Nothing,
     PairsByOrder,
     TakesAnyBinding,
+    ReturnsFirstFrame,
 }
 
 impl Lacks {
-    pub const ALL: [Lacks; 3] = [Lacks::Nothing, Lacks::PairsByOrder, Lacks::TakesAnyBinding];
+    pub const ALL: [Lacks; 4] = [
+        Lacks::Nothing,
+        Lacks::PairsByOrder,
+        Lacks::TakesAnyBinding,
+        Lacks::ReturnsFirstFrame,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Lacks::Nothing => "the consumer by rule",
             Lacks::PairsByOrder => "pairs a reply with the oldest request out",
             Lacks::TakesAnyBinding => "takes a binding made for another party",
+            Lacks::ReturnsFirstFrame => "ends a call at the first frame that arrives",
         }
     }
 }
@@ -30,6 +37,7 @@ pub struct Loose<S> {
     lacks: Lacks,
     out: VecDeque<(bool, RequestId, BindingId)>,
     party: Option<(&'static str, &'static str)>,
+    last: Option<Option<RequestId>>,
 }
 
 impl<S> Loose<S> {
@@ -39,7 +47,18 @@ impl<S> Loose<S> {
             lacks,
             out: VecDeque::new(),
             party: None,
+            last: None,
         }
+    }
+
+    /// `answers_last` accepts every `BindReply::Refused`. For other replies, it requires a prior request and compares the optional request ids; two `None` values match.
+    fn answers_last(&self, reply: &Reply) -> bool {
+        let named = match reply {
+            Reply::Bind(BindReply::Bound(binding)) => binding.request,
+            Reply::Bind(BindReply::Refused(_)) => return true,
+            reply => reply.id(),
+        };
+        self.last == Some(named)
     }
 
     fn oldest(&mut self, find: bool) -> Option<(RequestId, BindingId)> {
@@ -77,6 +96,11 @@ impl<S: Link> Link for Loose<S> {
     }
 
     fn send(&mut self, request: Request) {
+        self.last = Some(match &request {
+            Request::Bind(bind) => bind.id,
+            Request::Find(find) => Some(find.id),
+            Request::Read(read) => Some(read.id),
+        });
         match &request {
             Request::Bind(bind) => {
                 self.party = Some((bind.scope.workspace, bind.scope.principal));
@@ -90,6 +114,11 @@ impl<S: Link> Link for Loose<S> {
 
     fn wait(&mut self, until: Tick) -> Event {
         match self.inner.wait(until) {
+            Event::Reply(reply)
+                if self.lacks == Lacks::ReturnsFirstFrame && !self.answers_last(&reply) =>
+            {
+                Event::Deadline
+            }
             Event::Reply(reply) => Event::Reply(self.loosened(reply)),
             event => {
                 self.out.clear();

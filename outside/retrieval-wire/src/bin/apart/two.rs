@@ -124,6 +124,7 @@ pub fn paired(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
                         sequence: at,
                         third: asked.third,
                         ids_on_bind: asked.ids_on_bind,
+                        form: asked.form,
                     };
                     if let Err(error) = sequence(&served, ports, &played, asked.lacks, &tally) {
                         *failed

@@ -49,6 +49,8 @@ pub enum Lacking {
     Rejected,
     Changed,
     Ended,
+    Missing,
+    SwitchedOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

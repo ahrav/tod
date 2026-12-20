@@ -182,6 +182,7 @@ pub fn reply_into(reply: &Reply) -> Vec<u8> {
             out.wide(reply.id.0);
             out.maybe(reply.binding.map(|binding| binding.0));
             outcome_into(&mut out, &reply.outcome);
+            out.maybe(reply.stands.map(|revision| revision.0));
         }
     }
     out.0
@@ -204,6 +205,7 @@ pub fn reply_from(body: &[u8]) -> Option<Reply> {
             id: RequestId(bytes.wide()?),
             binding: bytes.maybe()?.map(BindingId),
             outcome: outcome_from(&mut bytes)?,
+            stands: bytes.maybe()?.map(Revision),
         }),
         _ => return None,
     };
