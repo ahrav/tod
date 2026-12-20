@@ -1002,6 +1002,10 @@ mod tests {
             let event = row_event(&rig, task, &expected.tasks[0].rows[0]);
             let did = ask(&mut successor, &mut second, step.then_some(event));
             assert_eq!(did, Ok(Did::Acted), "step={step}");
+            if step {
+                let named = payload(&second, &world.task_operations(task)[0]).expect("a payload");
+                assert_eq!(named[..16], second.worker().to_bytes(), "step={step}");
+            }
             let count = |name| second.counters().get(name).copied().unwrap_or(0);
             let names = [
                 witness::ROW_3_SUCCESSOR,
@@ -1279,6 +1283,42 @@ mod tests {
             rig.engine.release();
         }
         assert_eq!(verbs, BTreeSet::from([false, true]), "the verbs drawn");
+    }
+
+    #[test]
+    fn a_receipt_due_for_plan_task_1_row_0_is_picked_at_ordinal_8() {
+        let rig = rig();
+        let mut slot = rig.slot(A, 0);
+        let (idle, _) = another(&rig, &mut slot, "t0r0", 0);
+        let (late, task) = another(&rig, &mut slot, "t1r0", 0);
+        let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
+        slot.keep_lease(lease.expect("a claim"));
+        grant_delivery(&rig, Grant::ApplyAndFail);
+        let state = step_and_dispatch(&rig, &mut slot, task, &late.rows[0]);
+        assert_eq!(
+            state,
+            OperationState::Unknown,
+            "the second task's answer is lost"
+        );
+        let goal = || PlanTask {
+            finding: None,
+            rows: vec![RowPlan::Effect(0)],
+            cancelled: false,
+        };
+        let plan = Arc::new(TaskPlan {
+            tasks: vec![goal(), goal()],
+            ..(*plan(ExpectedWork::new(vec![idle, late]), None)).clone()
+        });
+        let mut host = Host::new(plan);
+        assert_eq!(host.receipt(&mut slot), Ok(Did::Acted));
+        let picks: Vec<u64> = rig
+            .decisions()
+            .into_iter()
+            .filter(|decision| decision.1 == KIND_RECEIPT)
+            .map(|decision| decision.2)
+            .collect();
+        assert_eq!(picks, [(1 << 32) | 8], "one candidate, plan task 1 row 0");
+        rig.engine.release();
     }
 
     #[test]
@@ -1662,6 +1702,14 @@ mod tests {
             ahead: true,
             ..(*plan(expected.clone(), None)).clone()
         });
+        let two_rows = PlanTask {
+            rows: vec![RowPlan::Effect(0), RowPlan::Effect(1)],
+            ..plan.tasks[0].clone()
+        };
+        let plan = Arc::new(TaskPlan {
+            tasks: vec![two_rows],
+            ..(*plan).clone()
+        });
         let mut run = Run::new(plan, Sending::default());
         assert_eq!(claim(&mut slot, &expected), Ok(Did::Acted));
         let row = &expected.tasks[0].rows[0];
@@ -1689,6 +1737,17 @@ mod tests {
             [(1 << 32) | 1, 1 << 32],
             "one form stands at each pick"
         );
+        rig.shared.world.push(0, arrival("t0r1"));
+        let taken = slot.call(Verb::Intake(source(0)), None, |kernel| {
+            kernel.intake(&source(0), 1)
+        });
+        let unbound = taken.expect("an intake").stored[0];
+        let view = slot.world().snapshot();
+        let event = view.events().find(|event| event.id == unbound);
+        let held = event.map(|event| (event.status, event.task));
+        assert_eq!(held, Some((EventStatus::Pending, None)), "the second row");
+        assert_eq!(run.step_row(&mut slot), Ok(Did::Idle), "an unbound row");
+        assert_eq!(slot.world().task_operations(task).len(), 1, "no intent");
         rig.engine.release();
     }
 }
