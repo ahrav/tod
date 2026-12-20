@@ -9104,10 +9104,10 @@ mod the_status_judges_a_root_as_a_start_does {
                 "UPDATE meta SET form_level = 2",
             ),
             (
-                "PRAGMA user_version = 4",
+                "PRAGMA user_version = 5",
                 "layout",
-                (4, 3),
-                "PRAGMA user_version = 3",
+                (5, 4),
+                "PRAGMA user_version = 4",
             ),
         ];
         for (plant, number, (new, own), undo) in rows {
@@ -9194,7 +9194,7 @@ mod the_status_judges_a_root_as_a_start_does {
                  append_failure_kind=- append_failure_age_ms=-"
             )
         };
-        let store = "store form_level=2 layout=3".to_owned();
+        let store = "store form_level=2 layout=4".to_owned();
         assert_eq!(lines(&case), (line(1_048_573, 3, "open"), store.clone()));
         assert_eq!(start(&case), 0);
         let drained = (line(1_048_573, 0, "open"), store.clone());
