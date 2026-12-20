@@ -34,7 +34,7 @@ impl std::error::Error for TextError {}
 /// The longest label, in bytes.
 const LABEL_MAX_LEN: usize = 64;
 
-fn check_bound(text: &str, max: usize) -> Result<(), TextError> {
+pub(crate) fn check_bound(text: &str, max: usize) -> Result<(), TextError> {
     if text.is_empty() {
         Err(TextError::Empty)
     } else if text.len() > max {
@@ -175,6 +175,8 @@ macro_rules! bounded_text {
         }
     )+};
 }
+
+pub(crate) use bounded_text;
 
 bounded_text! {
     /// The name of an intake source.

@@ -1,0 +1,77 @@
+# A twentieth port, Retrieval, with a scripted provider and its suite
+Area: Ports
+
+Ticket 403 is the second pull request of the first retrieval contract. It adds the port `Retrieval` in
+`crates/tod-core/src/ports/retrieval.rs`, beside the nineteen ports of "Six ports are called at M0 and thirteen are
+provisional", with its values, its in-memory adapter `InMemoryRetrieval` (the scripted provider), and its suite
+`conformance(factory, set)`, which is also the consumer test that another repository runs against its own
+provider. The port is provisional as the thirteen are: no verb of a default build calls it, `Ports` holds no field
+for it, and no binary wires it.
+
+## Why a port of its own
+
+`Memory` and `Search` were weighed and keep every line. `Memory::recall` takes no binding, request id, deadline or
+expected revision, and returns a subject's sealed claims whole or refused; `Search::query` returns keys of one
+compartment and has no outcome but a `PortError`. A method added to either would change a port the sealed
+contract lists, and an `impl Memory` over the scripted provider would put it under that port's suite and the
+three-condition test of learned state, which stay owed before a real provider ships. No `impl` of `Memory` or
+`Search` is written.
+
+## Outcomes as values
+
+`bind`, `find` and `read` return their own closed values, and no signature of the port holds a `PortError`. This is
+the second exception, after `ModelAccess::call`, to "One port error, in its own module" and to "Port traits are
+synchronous and object-safe", which say that every fallible port method but the commit returns `PortError`. The
+other way was kinds added to the `PortErrorKind` that every port shares, where the answers of the contract (a part,
+a denial, an ended binding, a changed revision) mean nothing to any other port; and a `PortError` carries a detail
+for a person, which a provider could fill with a hidden key. The enums carry no `#[non_exhaustive]`, and the port's
+file denies `clippy::wildcard_enum_match_arm`, so a value added later fails the build at every match and takes a new
+contract version.
+
+Each reply is a `Reply<T>` with private fields: the request id it answers and, for a Find and a Read, the binding id
+and the version it was served under. `Reply::accept` gives the body or `Dropped` as `Mismatched`, `Version` or
+`Late`, judged in that order. A binding states the request id of the Bind that asked for it, and
+`BindRequest::take` keeps a binding made for that request's id and identity at an offered version and within what was
+asked. An independent consumer that took a binding without a request id that the binding names ran 1,944 of 48,000
+seeded steps under an earlier binding; the suite holds a case of a later Bind offered an earlier Bind's reply.
+
+## Where it departs from the provisional ports' rule
+
+The provisional ports have one or two methods and an in-memory adapter with no controls. `Retrieval` has three,
+since the contract's three operations are one port, and its in-memory adapter carries controls, since the consumer
+test needs a provider that can be put into each state a real provider can be in.
+
+## The scripted provider
+
+`InMemoryRetrieval` keys every entry by workspace first and judges its access rule by principal. It makes its own
+revisions as a count for each key, so a revision of one key does not move with a write to another key; a provider
+that numbered every write of a store from one count differed from a second world by a revision number alone in 10
+of 12,000 steps of an outside measure, and 0 with a count for each key. It names binding ids from a count over its
+life, states each binding's end as the Bind's deadline plus `BINDING_LENGTH_MS`, and ends bindings at `restart`
+alone. It names a view, from a count of the source's writes, under the stated lag alone.
+
+Its nine controls are six states (`record`, `delete`, `hide`, `take_source`, `set_available`, `restart`) and three
+faults laid by `fault` (`Down`, `Part`, `Lag`), with `clear`, which lifts the faults alone. A fault acts until
+cleared. A hook (`on_call`) runs inside each call after the request is logged and with the lock released, and the
+answer reads the state the hook left; the log (`requests`) keeps every request in call order. A reply held past its
+deadline is a factory's use of the hook, which moves the reader's clock inside the call.
+
+Its match rule is its own and makes its answers a function of the request: an item matches where its text holds
+the query's bytes, more occurrences rank first, and ties break by the request's order (candidates as sent, then
+sources as asked) and then by key bytes. Under `Part` a source searches the first half of its matching items in
+key order.
+
+## The suite and its eight wrong adapters
+
+The suite stands in the port's file so that another repository calls the same function. Each case of the set stands
+in workspaces of its own, made from the fixture's ids and the case's place in the set, so one provider serves the
+whole set and the factory seeds each case's records under that case's ids. A factory that cannot lay a fault returns
+`Declined`, and the suite returns that case's later steps in `Played::not_played`; no case of this ticket plays a
+declining factory, so a reader of the suite function holds that branch.
+
+Eight wrong adapters in `crates/tod-core/tests/conformance_controls.rs` each break one rule of the scripted
+provider, and each case passes only where the suite panics with that rule's sentence: a part handed on as the whole;
+a hidden entry that is ranked and displaces a visible one; a hidden key answered `Denied`; the expected revision
+served in place of `Changed`; an outage answered as an empty result; entries keyed without the workspace; binding
+ids made from the workspace and the session name; a Read served from the view before the last `record`. Each plays
+the records with the one case file, or the one case, whose rule it breaks first.

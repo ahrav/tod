@@ -1,0 +1,2102 @@
+#![deny(clippy::wildcard_enum_match_arm)]
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::identity::{Identity, PrincipalId, WorkspaceId};
+use crate::ports::record_store::{PAGE_BOUND, PageLimit};
+use crate::records::{
+    Authority, Budget, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId, Statement,
+    TextError, Timestamp, bounded_text, check_bound,
+};
+
+pub const VERSION: u32 = 1;
+
+pub const BINDING_LENGTH_MS: u64 = 600_000;
+
+bounded_text! {
+    SourceName, at most 64 bytes;
+    MemoryKey, at most 512 bytes;
+    Revision, at most 128 bytes;
+    View, at most 128 bytes;
+    BindingId, at most 128 bytes;
+    SessionName, at most 256 bytes;
+    Provenance, at most 1024 bytes;
+    Query, at most 4096 bytes;
+}
+
+impl SourceName {
+    pub fn tod() -> Self {
+        Self("tod".to_owned())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    pub id: CorrelationId,
+    pub deadline: Timestamp,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Operation {
+    Find,
+    Read,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Content(Vec<u8>);
+
+impl Content {
+    pub const fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Content {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Content({} bytes)", self.0.len())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub key: Key,
+    pub version: u64,
+    pub text: Statement,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindRequest {
+    pub call: Call,
+    pub identity: Identity,
+    pub sources: BTreeSet<SourceName>,
+    pub operations: BTreeSet<Operation>,
+    pub session: Option<SessionName>,
+    pub versions: BTreeSet<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindRequest {
+    pub call: Call,
+    pub binding: BindingId,
+    pub query: Query,
+    pub sources: Vec<SourceName>,
+    pub candidates: Vec<Candidate>,
+    pub limit: PageLimit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRequest {
+    pub call: Call,
+    pub binding: BindingId,
+    pub source: SourceName,
+    pub key: MemoryKey,
+    pub expected: Revision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    id: BindingId,
+    request: CorrelationId,
+    identity: Identity,
+    version: u32,
+    sources: BTreeSet<SourceName>,
+    operations: BTreeSet<Operation>,
+    ends: Timestamp,
+}
+
+impl Binding {
+    pub fn new(
+        request: &BindRequest,
+        id: BindingId,
+        version: u32,
+        sources: &BTreeSet<SourceName>,
+        operations: &BTreeSet<Operation>,
+        ends: Timestamp,
+    ) -> Option<Self> {
+        request.versions.contains(&version).then(|| Self {
+            id,
+            request: request.call.id,
+            identity: request.identity,
+            version,
+            sources: sources & &request.sources,
+            operations: operations & &request.operations,
+            ends,
+        })
+    }
+
+    pub const fn id(&self) -> &BindingId {
+        &self.id
+    }
+
+    pub const fn identity(&self) -> Identity {
+        self.identity
+    }
+
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub const fn sources(&self) -> &BTreeSet<SourceName> {
+        &self.sources
+    }
+
+    pub const fn operations(&self) -> &BTreeSet<Operation> {
+        &self.operations
+    }
+
+    pub const fn ends(&self) -> Timestamp {
+        self.ends
+    }
+}
+
+impl BindRequest {
+    pub fn take(&self, binding: Binding) -> Option<Binding> {
+        let within = binding.request == self.call.id
+            && binding.identity == self.identity
+            && self.versions.contains(&binding.version)
+            && binding.sources.is_subset(&self.sources)
+            && binding.operations.is_subset(&self.operations);
+        within.then_some(binding)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindAnswer {
+    Bound(Binding),
+    Refused(Refusal),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    Version(BTreeSet<u32>),
+    Scope,
+    Session,
+    Unavailable,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FindAnswer {
+    Found(Found),
+    Unavailable,
+    Ended,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub hits: Vec<Hit>,
+    pub more: bool,
+    pub covers: BTreeMap<SourceName, Cover>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Hit {
+    Record(Key, u64),
+    Memory(SourceName, MemoryKey, Revision),
+}
+
+impl fmt::Debug for Hit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Record(_, version) => write!(f, "Record(.., {version})"),
+            Self::Memory(source, _, revision) => write!(f, "Memory({source:?}, .., {revision:?})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cover {
+    Whole(Freshness),
+    Part(Freshness),
+    Denied,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Freshness {
+    Current(View),
+    Behind(View),
+    Unstated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadAnswer {
+    Content(Served),
+    Changed(Revision),
+    Missing,
+    Denied,
+    Unavailable,
+    Ended,
+    Rejected,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Served {
+    pub content: Content,
+    pub revision: Revision,
+    pub provenance: Provenance,
+    pub freshness: Freshness,
+}
+
+impl fmt::Debug for Served {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            content,
+            revision,
+            freshness,
+            ..
+        } = self;
+        write!(f, "Served({content:?}, {revision:?}, {freshness:?}, ..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    Mismatched,
+    Version,
+    Late,
+}
+
+#[derive(Clone)]
+pub struct Reply<T>(CorrelationId, Option<(BindingId, u32)>, T);
+
+impl<T> fmt::Debug for Reply<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Reply({:?}, ..)", self.0)
+    }
+}
+
+impl<T> Reply<T> {
+    fn judge(self, call: &Call, now: Timestamp, binding: Option<&Binding>) -> Result<T, Dropped> {
+        let Self(request, under, body) = self;
+        let named =
+            request == call.id && under.as_ref().map(|under| &under.0) == binding.map(Binding::id);
+        if !named {
+            Err(Dropped::Mismatched)
+        } else if under.map(|under| under.1) != binding.map(Binding::version) {
+            Err(Dropped::Version)
+        } else if now > call.deadline {
+            Err(Dropped::Late)
+        } else {
+            Ok(body)
+        }
+    }
+}
+
+impl Reply<BindAnswer> {
+    pub const fn bind(request: CorrelationId, body: BindAnswer) -> Self {
+        Self(request, None, body)
+    }
+
+    pub fn accept(self, call: &Call, now: Timestamp) -> Result<BindAnswer, Dropped> {
+        self.judge(call, now, None)
+    }
+}
+
+mod sealed {
+    pub trait Under {}
+
+    impl Under for super::FindAnswer {}
+
+    impl Under for super::ReadAnswer {}
+}
+
+impl<T: sealed::Under> Reply<T> {
+    pub const fn served(request: CorrelationId, binding: BindingId, version: u32, body: T) -> Self {
+        Self(request, Some((binding, version)), body)
+    }
+
+    pub fn accept(self, call: &Call, now: Timestamp, binding: &Binding) -> Result<T, Dropped> {
+        self.judge(call, now, Some(binding))
+    }
+}
+
+pub trait Retrieval: Send + Sync {
+    fn bind(&self, request: &BindRequest) -> Reply<BindAnswer>;
+
+    fn find(&self, request: &FindRequest) -> Reply<FindAnswer>;
+
+    fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub workspace: WorkspaceId,
+    pub source: SourceName,
+    pub key: MemoryKey,
+    pub content: Content,
+    pub readers: BTreeSet<PrincipalId>,
+    pub provenance: Provenance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Down,
+    Part,
+    Lag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Logged {
+    Bind(BindRequest),
+    Find(FindRequest),
+    Read(ReadRequest),
+}
+
+#[derive(Default)]
+pub struct InMemoryRetrieval {
+    state: Mutex<State>,
+}
+
+type Kept = Vec<(u64, Option<(Revision, Entry)>)>;
+
+type Ranked = (Reverse<usize>, usize, Hit);
+
+type Held<'a> = (&'a MemoryKey, &'a Revision, &'a Entry);
+
+#[derive(Default)]
+struct State {
+    entries: BTreeMap<(WorkspaceId, SourceName, MemoryKey), Kept>,
+    writes: BTreeMap<(WorkspaceId, SourceName), u64>,
+    hidden: BTreeSet<(Identity, SourceName, MemoryKey)>,
+    taken: BTreeSet<(Identity, SourceName)>,
+    faults: BTreeMap<(WorkspaceId, SourceName), Fault>,
+    bindings: BTreeMap<BindingId, Binding>,
+    made: u64,
+    unavailable: bool,
+    log: Vec<Logged>,
+    hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl InMemoryRetrieval {
+    pub fn record(&self, entry: Entry) -> Revision {
+        let mut state = self.lock();
+        let write = state.write(entry.workspace, &entry.source);
+        let located = (entry.workspace, entry.source.clone(), entry.key.clone());
+        let kept = state.entries.entry(located).or_default();
+        let count = kept.iter().filter(|(_, held)| held.is_some()).count();
+        let revision = Revision(format!("r{}", count + 1));
+        kept.push((write, Some((revision.clone(), entry))));
+        revision
+    }
+
+    pub fn delete(&self, workspace: WorkspaceId, source: SourceName, key: MemoryKey) {
+        let mut state = self.lock();
+        let write = state.write(workspace, &source);
+        let kept = state.entries.entry((workspace, source, key)).or_default();
+        kept.push((write, None));
+    }
+
+    pub fn hide(&self, identity: Identity, source: SourceName, key: MemoryKey) {
+        self.lock().hidden.insert((identity, source, key));
+    }
+
+    pub fn take_source(&self, identity: Identity, source: SourceName) {
+        self.lock().taken.insert((identity, source));
+    }
+
+    pub fn set_available(&self, available: bool) {
+        self.lock().unavailable = !available;
+    }
+
+    pub fn restart(&self) {
+        self.lock().bindings.clear();
+    }
+
+    pub fn fault(&self, workspace: WorkspaceId, source: SourceName, fault: Fault) {
+        self.lock().faults.insert((workspace, source), fault);
+    }
+
+    pub fn clear(&self) {
+        self.lock().faults.clear();
+    }
+
+    pub fn on_call(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        let _replaced = self.lock().hook.replace(Arc::from(hook));
+    }
+
+    pub fn requests(&self) -> Vec<Logged> {
+        self.lock().log.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enter(&self, request: Logged) -> MutexGuard<'_, State> {
+        let hook = {
+            let mut state = self.lock();
+            state.log.push(request);
+            state.hook.clone()
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.lock()
+    }
+}
+
+impl Retrieval for InMemoryRetrieval {
+    fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+        let answer = self.enter(Logged::Bind(request.clone())).bind(request);
+        Reply::bind(request.call.id, answer)
+    }
+
+    fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+        let answer = self.enter(Logged::Find(request.clone())).find(request);
+        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+    }
+
+    fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+        let answer = self.enter(Logged::Read(request.clone())).read(request);
+        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+    }
+}
+
+impl State {
+    fn write(&mut self, workspace: WorkspaceId, source: &SourceName) -> u64 {
+        let writes = self.writes.entry((workspace, source.clone())).or_default();
+        *writes += 1;
+        *writes
+    }
+
+    fn view(&self, workspace: WorkspaceId, source: &SourceName) -> (u64, Freshness) {
+        let key = (workspace, source.clone());
+        let writes = self.writes.get(&key).copied().unwrap_or(0);
+        match self.faults.get(&key) {
+            Some(Fault::Lag) => {
+                let before = writes.saturating_sub(1);
+                (before, Freshness::Behind(View(format!("v{before}"))))
+            }
+            Some(Fault::Down | Fault::Part) | None => (writes, Freshness::Unstated),
+        }
+    }
+
+    fn cover(&self, identity: Identity, source: &SourceName) -> Cover {
+        let freshness = self.view(identity.workspace(), source).1;
+        if self.taken.contains(&(identity, source.clone())) {
+            return Cover::Denied;
+        }
+        match self.faults.get(&(identity.workspace(), source.clone())) {
+            Some(Fault::Down) => Cover::Unavailable,
+            Some(Fault::Part) => Cover::Part(freshness),
+            Some(Fault::Lag) | None => Cover::Whole(freshness),
+        }
+    }
+
+    fn visible<'a>(
+        &'a self,
+        who: Identity,
+        source: &'a SourceName,
+    ) -> impl Iterator<Item = Held<'a>> {
+        let horizon = self.view(who.workspace(), source).0;
+        self.entries
+            .iter()
+            .filter_map(move |((workspace, held_in, key), kept)| {
+                let (_, held) = kept.iter().rev().find(|(write, _)| *write <= horizon)?;
+                let (revision, entry) = held.as_ref()?;
+                let hidden = self.hidden.contains(&(who, source.clone(), key.clone()));
+                let seen = *workspace == who.workspace() && held_in == source && !hidden;
+                (seen && entry.readers.contains(&who.principal())).then_some((key, revision, entry))
+            })
+    }
+
+    fn bind(&mut self, request: &BindRequest) -> BindAnswer {
+        let open = |source: &&SourceName| {
+            **source != SourceName::tod()
+                && !self.taken.contains(&(request.identity, (*source).clone()))
+        };
+        let granted = request.sources.iter().filter(open).cloned().collect();
+        let deadline = request.call.deadline.as_millis();
+        let ends = Timestamp::from_millis(deadline.saturating_add(BINDING_LENGTH_MS));
+        let id = BindingId(format!("b-{}", self.made + 1));
+        let binding = Binding::new(request, id, VERSION, &granted, &request.operations, ends);
+        let refusal = if self.unavailable {
+            Refusal::Unavailable
+        } else if request.operations.is_empty() {
+            Refusal::Rejected
+        } else if let Some(bound) =
+            binding.filter(|b| !b.sources.is_empty() || request.sources.is_empty())
+        {
+            self.made += 1;
+            self.bindings.insert(bound.id.clone(), bound.clone());
+            return BindAnswer::Bound(bound);
+        } else if request.versions.contains(&VERSION) {
+            Refusal::Scope
+        } else {
+            Refusal::Version(BTreeSet::from([VERSION]))
+        };
+        BindAnswer::Refused(refusal)
+    }
+
+    fn find(&self, request: &FindRequest) -> FindAnswer {
+        if self.unavailable {
+            return FindAnswer::Unavailable;
+        }
+        let Some(binding) = self.bindings.get(&request.binding) else {
+            return FindAnswer::Ended;
+        };
+        let sources: BTreeSet<&SourceName> = request.sources.iter().collect();
+        let keys: BTreeSet<&Key> = request.candidates.iter().map(|c| &c.key).collect();
+        if !binding.operations.contains(&Operation::Find)
+            || (sources.is_empty() && keys.is_empty())
+            || keys.len() > PAGE_BOUND
+            || sources.len() < request.sources.len()
+            || keys.len() < request.candidates.len()
+            || !sources.iter().all(|s| binding.sources.contains(*s))
+        {
+            return FindAnswer::Rejected;
+        }
+        let tod = (!keys.is_empty()).then(SourceName::tod);
+        let (mut covers, mut ranked) = (BTreeMap::new(), Vec::new());
+        for source in tod.iter().chain(&request.sources) {
+            let cover = self.cover(binding.identity, source);
+            let mut matched = self.matches(binding.identity, source, request);
+            match &cover {
+                Cover::Whole(_) => {}
+                Cover::Part(_) => matched.truncate(matched.len() / 2),
+                Cover::Denied | Cover::Unavailable => matched.clear(),
+            }
+            ranked.append(&mut matched);
+            covers.insert(source.clone(), cover);
+        }
+        ranked.sort();
+        let limit = request.limit.get();
+        let more = ranked.len() > limit;
+        let hits = ranked.into_iter().take(limit).map(|(.., h)| h).collect();
+        FindAnswer::Found(Found { hits, more, covers })
+    }
+
+    fn matches(&self, who: Identity, source: &SourceName, find: &FindRequest) -> Vec<Ranked> {
+        let query = find.query.as_str().as_bytes();
+        let rank = |place: usize, text: &[u8], hit: Hit| {
+            let count = text.windows(query.len()).filter(|w| *w == query).count();
+            (count > 0).then_some((Reverse(count), place, hit))
+        };
+        if *source == SourceName::tod() {
+            let records = find
+                .candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(place, record)| {
+                    let hit = Hit::Record(record.key.clone(), record.version);
+                    rank(place, record.text.as_str().as_bytes(), hit)
+                });
+            return records.collect();
+        }
+        let index = find.sources.iter().position(|asked| asked == source);
+        let place = find.candidates.len() + index.unwrap_or_default();
+        let memories = self
+            .visible(who, source)
+            .filter_map(|(key, revision, entry)| {
+                let hit = Hit::Memory(source.clone(), key.clone(), revision.clone());
+                rank(place, entry.content.as_bytes(), hit)
+            });
+        memories.collect()
+    }
+
+    fn read(&self, request: &ReadRequest) -> ReadAnswer {
+        if self.unavailable {
+            return ReadAnswer::Unavailable;
+        }
+        let Some(binding) = self.bindings.get(&request.binding) else {
+            return ReadAnswer::Ended;
+        };
+        if !binding.operations.contains(&Operation::Read)
+            || !binding.sources.contains(&request.source)
+        {
+            return ReadAnswer::Rejected;
+        }
+        let freshness = match self.cover(binding.identity, &request.source) {
+            Cover::Denied => return ReadAnswer::Denied,
+            Cover::Unavailable => return ReadAnswer::Unavailable,
+            Cover::Whole(freshness) | Cover::Part(freshness) => freshness,
+        };
+        let mut visible = self.visible(binding.identity, &request.source);
+        match visible.find(|(key, ..)| **key == request.key) {
+            None => ReadAnswer::Missing,
+            Some((_, revision, _)) if *revision != request.expected => {
+                ReadAnswer::Changed(revision.clone())
+            }
+            Some((_, revision, entry)) => ReadAnswer::Content(Served {
+                content: entry.content.clone(),
+                revision: revision.clone(),
+                provenance: entry.provenance.clone(),
+                freshness,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Staging {
+    Record(Entry),
+    Delete(WorkspaceId, SourceName, MemoryKey),
+    Hide(Identity, SourceName, MemoryKey),
+    TakeSource(Identity, SourceName),
+    Available(bool),
+    Restart,
+    Fault(WorkspaceId, SourceName, Fault),
+    HoldReply,
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declined;
+
+pub trait Factory {
+    fn port(&self) -> &dyn Retrieval;
+
+    fn now(&self) -> Timestamp;
+
+    fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Played {
+    pub calls: Vec<String>,
+    pub not_played: Vec<String>,
+    pub ends: Vec<(Timestamp, Timestamp)>,
+}
+
+const DEADLINE_MS: u64 = 1_000;
+const ACCEPTED: &str =
+    "a reply names its call, its binding and its version, and is read by its deadline";
+const TAKEN: &str = "a binding stands within the Bind that asked for it";
+const LIMIT: &str = "a Find holds at most its limit of hits";
+const DISTINCT: &str = "the hits of a Find are distinct";
+const NO_MORE: &str = "a Find with no hit under whole covers states more false";
+const CANDIDATES: &str = "every record hit is a candidate at the version sent";
+const ASKED: &str = "every memory hit is of an asked source";
+const COVERED: &str = "no hit is of a source that is denied or unavailable";
+const REPORTED: &str = "every asked source has one cover";
+const TOKENS: &str = "no key, revision, view or binding id holds a fixture's token";
+
+pub fn conformance(factory: &dyn Factory, set: &fixture::Set) -> Played {
+    let tokens = set.tokens();
+    let mut played = Played::default();
+    let mut place = 0;
+    for (file, cases) in &set.files {
+        for case in &cases.cases {
+            place += 1;
+            let at = format!("{file} {}", case.id);
+            let mut play = Play::new(factory, set, &tokens, place, at.clone());
+            for step in &case.steps {
+                let at = format!("{at} {}", step.id);
+                if play.declined {
+                    played.not_played.push(at);
+                } else {
+                    play.step(step, &at, &mut played);
+                }
+            }
+        }
+    }
+    played
+}
+
+enum Done {
+    Bind(Option<BindAnswer>),
+    Find(Option<FindAnswer>),
+    Read(Option<ReadAnswer>),
+}
+
+type Labels = BTreeMap<(WorkspaceId, SourceName, MemoryKey, String), Revision>;
+
+struct Play<'a> {
+    factory: &'a dyn Factory,
+    set: &'a fixture::Set,
+    tokens: &'a BTreeSet<String>,
+    place: u16,
+    workspaces: BTreeMap<&'a str, WorkspaceId>,
+    principals: BTreeMap<&'a str, Identity>,
+    labels: Labels,
+    done: BTreeMap<&'a str, Done>,
+    replies: BTreeMap<&'a str, Reply<BindAnswer>>,
+    bound: BTreeMap<&'a str, Binding>,
+    bindings: BTreeSet<BindingId>,
+    calls: u128,
+    declined: bool,
+}
+
+impl<'a> Play<'a> {
+    fn new(
+        factory: &'a dyn Factory,
+        set: &'a fixture::Set,
+        tokens: &'a BTreeSet<String>,
+        place: u16,
+        at: String,
+    ) -> Self {
+        let mut play = Self {
+            factory,
+            set,
+            tokens,
+            place,
+            workspaces: BTreeMap::new(),
+            principals: BTreeMap::new(),
+            labels: Labels::new(),
+            done: BTreeMap::new(),
+            replies: BTreeMap::new(),
+            bound: BTreeMap::new(),
+            bindings: BTreeSet::new(),
+            calls: 0,
+            declined: false,
+        };
+        let roots: BTreeMap<&str, Scope> = set
+            .records
+            .workspaces
+            .iter()
+            .map(|w| (w.name.as_str(), play.scope(&w.id, None)))
+            .collect();
+        for principal in &set.records.principals {
+            let root = roots
+                .get(principal.workspace.as_str())
+                .unwrap_or_else(|| play.unknown(&at, &principal.workspace));
+            let own = principal
+                .id
+                .as_ref()
+                .map(|id| play.scope(id, Some(root.id)));
+            let identity = Identity::of_chain(own.iter().chain([root]))
+                .unwrap_or_else(|| play.unknown(&at, &principal.name));
+            play.workspaces
+                .insert(principal.workspace.as_str(), identity.workspace());
+            play.principals.insert(principal.name.as_str(), identity);
+        }
+        for entry in &set.records.entries {
+            play.stage(&fixture::Stage::Record(entry.clone()), &at);
+        }
+        play
+    }
+
+    fn scope(&self, id: &str, parent: Option<ScopeId>) -> Scope {
+        let mut bytes = id
+            .parse::<ScopeId>()
+            .map_or_else(|_| self.unknown(id, "id"), ScopeId::to_bytes);
+        bytes[..2].copy_from_slice(&self.place.to_be_bytes());
+        let id = ScopeId::from_bytes(bytes);
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let at = Timestamp::from_millis(0);
+        let mut scope = Scope::new(id, Authority::empty(), budget, CompartmentId::of(id), at);
+        scope.parent = parent;
+        scope
+    }
+
+    fn unknown(&self, at: &str, name: &str) -> ! {
+        panic!("{at}: the set names no {name} of the place {}", self.place)
+    }
+
+    fn workspace(&self, name: &str, at: &str) -> WorkspaceId {
+        *self
+            .workspaces
+            .get(name)
+            .unwrap_or_else(|| self.unknown(at, name))
+    }
+
+    fn principal(&self, name: &str, at: &str) -> Identity {
+        *self
+            .principals
+            .get(name)
+            .unwrap_or_else(|| self.unknown(at, name))
+    }
+
+    fn revision(
+        &self,
+        workspace: WorkspaceId,
+        source: &SourceName,
+        key: &MemoryKey,
+        label: &str,
+    ) -> Revision {
+        let located = (workspace, source.clone(), key.clone(), label.to_owned());
+        let made = self.labels.get(&located).cloned();
+        made.unwrap_or_else(|| {
+            Revision::new(label).unwrap_or_else(|_| self.unknown(label, "revision"))
+        })
+    }
+
+    fn entry(&self, entry: &fixture::Entry, at: &str) -> Entry {
+        Entry {
+            workspace: self.workspace(&entry.workspace, at),
+            source: entry.source.clone(),
+            key: entry.key.clone(),
+            content: Content::new(entry.text.clone().into_bytes()),
+            readers: entry
+                .readers
+                .iter()
+                .map(|name| self.principal(name, at).principal())
+                .collect(),
+            provenance: entry.provenance.clone(),
+        }
+    }
+
+    fn stage(&mut self, stage: &fixture::Stage, at: &str) {
+        use fixture::Stage as S;
+        let (staging, state) = match stage {
+            S::Record(entry) => (Staging::Record(self.entry(entry, at)), true),
+            S::Delete(l) => (
+                Staging::Delete(
+                    self.workspace(&l.workspace, at),
+                    l.source.clone(),
+                    l.key.clone(),
+                ),
+                true,
+            ),
+            S::Hide(h) => (
+                Staging::Hide(
+                    self.principal(&h.principal, at),
+                    h.source.clone(),
+                    h.key.clone(),
+                ),
+                true,
+            ),
+            S::TakeSource(t) => (
+                Staging::TakeSource(self.principal(&t.principal, at), t.source.clone()),
+                true,
+            ),
+            S::Available(up) => (Staging::Available(*up), true),
+            S::Restart => (Staging::Restart, true),
+            S::SourceDown(s) => (
+                Staging::Fault(
+                    self.workspace(&s.workspace, at),
+                    s.source.clone(),
+                    Fault::Down,
+                ),
+                false,
+            ),
+            S::SourcePart(s) => (
+                Staging::Fault(
+                    self.workspace(&s.workspace, at),
+                    s.source.clone(),
+                    Fault::Part,
+                ),
+                false,
+            ),
+            S::LagStated(s) => (
+                Staging::Fault(
+                    self.workspace(&s.workspace, at),
+                    s.source.clone(),
+                    Fault::Lag,
+                ),
+                false,
+            ),
+            S::HoldReply => (Staging::HoldReply, false),
+            S::Clear => (Staging::Clear, false),
+        };
+        match (self.factory.stage(&staging), staging, stage) {
+            (Ok(Some(revision)), Staging::Record(made), S::Record(entry)) => {
+                let label = (
+                    made.workspace,
+                    made.source,
+                    made.key,
+                    entry.revision.clone(),
+                );
+                self.labels.insert(label, revision);
+            }
+            (Ok(None), Staging::Record(_), _) => {
+                panic!("{at}: a factory gives the revision that a record made")
+            }
+            (Ok(_), _, _) => {}
+            (Err(Declined), ..) if state => panic!("{at}: the factory declines a state"),
+            (Err(Declined), ..) => self.declined = true,
+        }
+    }
+}
+
+impl<'a> Play<'a> {
+    fn step(&mut self, step: &'a fixture::Step, at: &str, played: &mut Played) {
+        match (&step.stage, &step.bind, &step.find, &step.read) {
+            (Some(stage), None, None, None) => return self.stage(stage, at),
+            (None, Some(bind), None, None) => self.bind(step, bind, at, played),
+            (None, None, Some(find), None) => self.find(step, find, at),
+            (None, None, None, Some(read)) => self.read(step, read, at),
+            _ => panic!("{at}: a step holds one of stage, bind, find and read"),
+        }
+        played.calls.push(at.to_owned());
+    }
+
+    fn call(&mut self, step: &fixture::Step) -> Call {
+        self.calls += 1;
+        let now = self.factory.now().as_millis();
+        let deadline = match step.deadline {
+            Some(fixture::Deadline::Past) => now
+                .checked_sub(1)
+                .expect("the factory's clock reads past 0"),
+            None => now.saturating_add(DEADLINE_MS),
+        };
+        let draw = (u128::from(self.place) << 32) | self.calls;
+        let id = CorrelationId::mint(Timestamp::from_millis(0), draw)
+            .expect("time 0 lies inside the id range");
+        Call {
+            id,
+            deadline: Timestamp::from_millis(deadline),
+        }
+    }
+
+    fn opened<T>(&self, step: &fixture::Step, at: &str, accepted: Result<T, Dropped>) -> Option<T> {
+        let late = step.expect == Some(fixture::Expect::Dropped(fixture::Drop::Late));
+        match accepted {
+            Err(Dropped::Late) if late => None,
+            Ok(body) if !late => Some(body),
+            Ok(_) => panic!("{}: {at}", rule(step, at)),
+            Err(Dropped::Mismatched | Dropped::Version | Dropped::Late) => {
+                panic!("{ACCEPTED}: {at}")
+            }
+        }
+    }
+
+    fn under(&self, step: &fixture::Step, at: &str) -> Binding {
+        let name = step
+            .under
+            .as_deref()
+            .unwrap_or_else(|| self.unknown(at, "bind step"));
+        self.bound
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| self.unknown(at, name))
+    }
+
+    fn clean(&self, text: &str, at: &str) {
+        let held = self
+            .tokens
+            .iter()
+            .find(|token| text.contains(token.as_str()));
+        assert!(held.is_none(), "{TOKENS}: {at}");
+    }
+
+    fn bind(
+        &mut self,
+        step: &'a fixture::Step,
+        bind: &fixture::Bind,
+        at: &str,
+        played: &mut Played,
+    ) {
+        let call = self.call(step);
+        let request = BindRequest {
+            call,
+            identity: self.principal(&bind.principal, at),
+            sources: bind.sources.iter().cloned().collect(),
+            operations: bind.operations.iter().copied().collect(),
+            session: bind.session.clone(),
+            versions: bind.versions.iter().copied().collect(),
+        };
+        if let Some(earlier) = step.earlier.as_deref() {
+            let sentence = Rule::EarlierBindIsDropped.sentence();
+            let Some(reply) = self.replies.get(earlier) else {
+                self.unknown(at, earlier)
+            };
+            let now = self.factory.now();
+            assert_eq!(
+                reply.clone().accept(&call, now),
+                Err(Dropped::Mismatched),
+                "{sentence}: {at}"
+            );
+            let taken = self
+                .bound
+                .get(earlier)
+                .and_then(|binding| request.take(binding.clone()));
+            assert_eq!(taken, None, "{sentence}: {at}");
+        }
+        let reply = self.factory.port().bind(&request);
+        let now = self.factory.now();
+        let body = self.opened(step, at, reply.clone().accept(&call, now));
+        if let Some(BindAnswer::Bound(binding)) = &body {
+            let taken = request
+                .take(binding.clone())
+                .unwrap_or_else(|| panic!("{TAKEN}: {at}"));
+            self.clean(taken.id().as_str(), at);
+            let own = self.bindings.insert(taken.id().clone());
+            assert!(own, "{}: {at}", Rule::ScopeOfItsOwn.sentence());
+            played.ends.push((now, taken.ends()));
+            self.bound.insert(step.id.as_str(), taken);
+        }
+        if let Some(answer) = &body {
+            let fits = match step.expect.as_ref() {
+                Some(fixture::Expect::SameAs(earlier)) => {
+                    match (self.done.get(earlier.as_str()), answer) {
+                        (Some(Done::Bind(Some(BindAnswer::Bound(a)))), BindAnswer::Bound(b)) => {
+                            (a.version, &a.sources, &a.operations)
+                                == (b.version, &b.sources, &b.operations)
+                        }
+                        (Some(Done::Bind(Some(earlier))), answer) => earlier == answer,
+                        (Some(Done::Bind(None) | Done::Find(_) | Done::Read(_)) | None, _) => {
+                            self.unknown(at, earlier)
+                        }
+                    }
+                }
+                expect => self.bind_fits(expect, answer, at),
+            };
+            assert!(fits, "{}: {at}", rule(step, at));
+        }
+        self.replies.insert(step.id.as_str(), reply);
+        self.done.insert(step.id.as_str(), Done::Bind(body));
+    }
+
+    fn bind_fits(&self, expect: Option<&fixture::Expect>, answer: &BindAnswer, at: &str) -> bool {
+        use fixture::Expect as E;
+        match (expect, answer) {
+            (Some(E::Bound(bound)), BindAnswer::Bound(binding)) => {
+                let sources: BTreeSet<SourceName> = bound.sources.iter().cloned().collect();
+                let operations: BTreeSet<Operation> = bound.operations.iter().copied().collect();
+                (binding.version, &binding.sources, &binding.operations)
+                    == (bound.version, &sources, &operations)
+            }
+            (Some(E::RefusedVersion(list)), BindAnswer::Refused(Refusal::Version(accepts))) => {
+                list.accepts.iter().all(|version| accepts.contains(version))
+            }
+            (Some(E::RefusedScope), answer) => *answer == BindAnswer::Refused(Refusal::Scope),
+            (Some(E::Unavailable), answer) => *answer == BindAnswer::Refused(Refusal::Unavailable),
+            (Some(E::Rejected), answer) => *answer == BindAnswer::Refused(Refusal::Rejected),
+            (Some(E::Bound(_) | E::RefusedVersion(_)), _) => false,
+            (Some(E::Found(_) | E::Content(_) | E::Changed(_) | E::Missing | E::Denied), _)
+            | (Some(E::Ended | E::SameAs(_) | E::Dropped(_)) | None, _) => {
+                self.unknown(at, "expectation of a Bind")
+            }
+        }
+    }
+
+    fn find(&mut self, step: &'a fixture::Step, find: &fixture::Find, at: &str) {
+        let binding = self.under(step, at);
+        let call = self.call(step);
+        let candidates = find
+            .candidates
+            .iter()
+            .map(|name| self.candidate(name, at))
+            .collect();
+        let request = FindRequest {
+            call,
+            binding: binding.id().clone(),
+            query: find.query.clone(),
+            sources: find.sources.clone(),
+            candidates,
+            limit: PageLimit::new(find.limit).unwrap_or_else(|| self.unknown(at, "limit")),
+        };
+        let reply = self.factory.port().find(&request);
+        let body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
+        if let Some(answer) = &body {
+            if let FindAnswer::Found(found) = answer {
+                self.general(&request, found, at);
+            }
+            let workspace = binding.identity().workspace();
+            let fits = match (step.expect.as_ref(), answer) {
+                (Some(fixture::Expect::Found(expected)), FindAnswer::Found(found)) => {
+                    self.found(expected, found, workspace, at)
+                }
+                (Some(fixture::Expect::Found(_)), _) => false,
+                (Some(fixture::Expect::Unavailable), answer) => *answer == FindAnswer::Unavailable,
+                (Some(fixture::Expect::Ended), answer) => *answer == FindAnswer::Ended,
+                (Some(fixture::Expect::Rejected), answer) => *answer == FindAnswer::Rejected,
+                (Some(fixture::Expect::SameAs(earlier)), answer) => {
+                    match self.done.get(earlier.as_str()) {
+                        Some(Done::Find(Some(earlier))) => earlier == answer,
+                        Some(Done::Find(None) | Done::Bind(..) | Done::Read(_)) | None => {
+                            self.unknown(at, earlier)
+                        }
+                    }
+                }
+                (expect, _) => self.unknown(at, &format!("{expect:?} of a Find")),
+            };
+            assert!(fits, "{}: {at}", rule(step, at));
+        }
+        self.done.insert(step.id.as_str(), Done::Find(body));
+    }
+
+    fn candidate(&self, name: &str, at: &str) -> Candidate {
+        let record = self.set.records.candidates.iter().find(|c| c.name == name);
+        let record = record.unwrap_or_else(|| self.unknown(at, name));
+        Candidate {
+            key: self.record(&record.record, at),
+            version: record.record.version,
+            text: record.text.clone(),
+        }
+    }
+
+    fn record(&self, hit: &fixture::RecordHit, at: &str) -> Key {
+        Key::Claim(
+            hit.claim
+                .parse()
+                .unwrap_or_else(|_| self.unknown(at, &hit.claim)),
+        )
+    }
+
+    fn general(&self, request: &FindRequest, found: &Found, at: &str) {
+        let tod = SourceName::tod();
+        let mut asked: BTreeSet<&SourceName> = request.sources.iter().collect();
+        if !request.candidates.is_empty() {
+            asked.insert(&tod);
+        }
+        let distinct: BTreeSet<&Hit> = found.hits.iter().collect();
+        let whole = found
+            .covers
+            .values()
+            .all(|cover| word(cover) == fixture::CoverWord::Whole);
+        assert!(found.hits.len() <= request.limit.get(), "{LIMIT}: {at}");
+        assert_eq!(distinct.len(), found.hits.len(), "{DISTINCT}: {at}");
+        assert!(
+            !found.hits.is_empty() || !whole || !found.more,
+            "{NO_MORE}: {at}"
+        );
+        assert_eq!(
+            found.covers.keys().collect::<BTreeSet<_>>(),
+            asked,
+            "{REPORTED}: {at}"
+        );
+        for hit in &found.hits {
+            let source = match hit {
+                Hit::Record(key, version) => {
+                    let sent = request
+                        .candidates
+                        .iter()
+                        .any(|c| (&c.key, c.version) == (key, *version));
+                    assert!(sent, "{CANDIDATES}: {at}");
+                    &tod
+                }
+                Hit::Memory(source, key, revision) => {
+                    assert!(request.sources.contains(source), "{ASKED}: {at}");
+                    self.clean(key.as_str(), at);
+                    self.clean(revision.as_str(), at);
+                    source
+                }
+            };
+            let open = found.covers.get(source).map(word);
+            assert!(
+                matches!(
+                    open,
+                    Some(fixture::CoverWord::Whole | fixture::CoverWord::Part)
+                ),
+                "{COVERED}: {at}"
+            );
+        }
+        for cover in found.covers.values() {
+            if let Some(view) = cover_view(cover) {
+                self.clean(view.as_str(), at);
+            }
+        }
+    }
+
+    fn found(
+        &self,
+        expected: &fixture::Found,
+        found: &Found,
+        workspace: WorkspaceId,
+        at: &str,
+    ) -> bool {
+        let among: Vec<Hit> = expected
+            .among
+            .iter()
+            .map(|hit| self.hit(hit, workspace, at))
+            .collect();
+        let covers: BTreeMap<SourceName, fixture::CoverWord> = found
+            .covers
+            .iter()
+            .map(|(source, cover)| (source.clone(), word(cover)))
+            .collect();
+        let behind: BTreeSet<&SourceName> = found
+            .covers
+            .iter()
+            .filter(|(_, cover)| cover_behind(cover))
+            .map(|(source, _)| source)
+            .collect();
+        found.hits.len() == expected.count
+            && found.hits.iter().all(|hit| among.contains(hit))
+            && found.more == expected.more
+            && covers == expected.covers
+            && behind == expected.behind.iter().collect()
+    }
+
+    fn hit(&self, hit: &fixture::Hit, workspace: WorkspaceId, at: &str) -> Hit {
+        match hit {
+            fixture::Hit::Record(record) => Hit::Record(self.record(record, at), record.version),
+            fixture::Hit::Memory(memory) => {
+                let revision =
+                    self.revision(workspace, &memory.source, &memory.key, &memory.revision);
+                Hit::Memory(memory.source.clone(), memory.key.clone(), revision)
+            }
+        }
+    }
+
+    fn read(&mut self, step: &'a fixture::Step, read: &fixture::Read, at: &str) {
+        let binding = self.under(step, at);
+        let workspace = binding.identity().workspace();
+        let call = self.call(step);
+        let revision = |label: &str| self.revision(workspace, &read.source, &read.key, label);
+        let request = ReadRequest {
+            call,
+            binding: binding.id().clone(),
+            source: read.source.clone(),
+            key: read.key.clone(),
+            expected: revision(&read.expected),
+        };
+        let reply = self.factory.port().read(&request);
+        let body = self.opened(step, at, reply.accept(&call, self.factory.now(), &binding));
+        if let Some(answer) = &body {
+            use fixture::Expect as E;
+            let fits = match (step.expect.as_ref(), answer) {
+                (Some(E::Content(expected)), ReadAnswer::Content(served)) => {
+                    self.clean(served.revision.as_str(), at);
+                    served.content.as_bytes() == expected.text.as_bytes()
+                        && served.revision == revision(&expected.revision)
+                        && served.provenance == expected.provenance
+                        && behind(&served.freshness) == expected.behind
+                }
+                (Some(E::Changed(label)), ReadAnswer::Changed(now)) => {
+                    self.clean(now.as_str(), at);
+                    *now == revision(label)
+                }
+                (Some(E::Content(_) | E::Changed(_)), _) => false,
+                (Some(E::Missing), answer) => *answer == ReadAnswer::Missing,
+                (Some(E::Denied), answer) => *answer == ReadAnswer::Denied,
+                (Some(E::Unavailable), answer) => *answer == ReadAnswer::Unavailable,
+                (Some(E::Ended), answer) => *answer == ReadAnswer::Ended,
+                (Some(E::Rejected), answer) => *answer == ReadAnswer::Rejected,
+                (Some(E::SameAs(earlier)), answer) => match self.done.get(earlier.as_str()) {
+                    Some(Done::Read(Some(earlier))) => earlier == answer,
+                    Some(Done::Read(None) | Done::Bind(..) | Done::Find(_)) | None => {
+                        self.unknown(at, earlier)
+                    }
+                },
+                (expect, _) => self.unknown(at, &format!("{expect:?} of a Read")),
+            };
+            assert!(fits, "{}: {at}", rule(step, at));
+        }
+        self.done.insert(step.id.as_str(), Done::Read(body));
+    }
+}
+
+fn rule(step: &fixture::Step, at: &str) -> &'static str {
+    step.rule.map_or_else(
+        || panic!("{at}: a call step names its rule"),
+        Rule::sentence,
+    )
+}
+
+fn behind(freshness: &Freshness) -> bool {
+    match freshness {
+        Freshness::Behind(_) => true,
+        Freshness::Current(_) | Freshness::Unstated => false,
+    }
+}
+
+fn cover_behind(cover: &Cover) -> bool {
+    match cover {
+        Cover::Whole(freshness) | Cover::Part(freshness) => behind(freshness),
+        Cover::Denied | Cover::Unavailable => false,
+    }
+}
+
+fn cover_view(cover: &Cover) -> Option<&View> {
+    match cover {
+        Cover::Whole(Freshness::Current(view) | Freshness::Behind(view))
+        | Cover::Part(Freshness::Current(view) | Freshness::Behind(view)) => Some(view),
+        Cover::Whole(Freshness::Unstated)
+        | Cover::Part(Freshness::Unstated)
+        | Cover::Denied
+        | Cover::Unavailable => None,
+    }
+}
+
+fn word(cover: &Cover) -> fixture::CoverWord {
+    match cover {
+        Cover::Whole(_) => fixture::CoverWord::Whole,
+        Cover::Part(_) => fixture::CoverWord::Part,
+        Cover::Denied => fixture::CoverWord::Denied,
+        Cover::Unavailable => fixture::CoverWord::Unavailable,
+    }
+}
+
+pub use fixture::Rule;
+
+pub mod fixture {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{MemoryKey, Operation, Provenance, Query, SessionName, SourceName};
+    use crate::records::Statement;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Set {
+        pub records: Records,
+        pub files: Vec<(String, CaseFile)>,
+    }
+
+    impl Set {
+        pub fn steps(&self) -> impl Iterator<Item = &Step> {
+            self.files
+                .iter()
+                .flat_map(|(_, file)| &file.cases)
+                .flat_map(|case| &case.steps)
+        }
+
+        pub fn tokens(&self) -> BTreeSet<String> {
+            let staged = self.steps().filter_map(|step| match &step.stage {
+                Some(Stage::Record(entry)) => Some(entry),
+                Some(
+                    Stage::Delete(_)
+                    | Stage::Hide(_)
+                    | Stage::TakeSource(_)
+                    | Stage::Available(_)
+                    | Stage::Restart,
+                ) => None,
+                Some(
+                    Stage::SourceDown(_)
+                    | Stage::SourcePart(_)
+                    | Stage::LagStated(_)
+                    | Stage::HoldReply
+                    | Stage::Clear,
+                )
+                | None => None,
+            });
+            let entries = self
+                .records
+                .entries
+                .iter()
+                .chain(staged)
+                .map(|entry| entry.text.as_str());
+            let candidates = self
+                .records
+                .candidates
+                .iter()
+                .map(|candidate| candidate.text.as_str());
+            let last = |text: &str| text.rsplit(' ').next().unwrap_or_default().to_owned();
+            entries.chain(candidates).map(last).collect()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Records {
+        pub format: u32,
+        pub contract: u32,
+        pub workspaces: Vec<Workspace>,
+        pub principals: Vec<Principal>,
+        pub sources: Vec<SourceName>,
+        pub entries: Vec<Entry>,
+        pub candidates: Vec<Candidate>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Workspace {
+        pub name: String,
+        pub organization: String,
+        pub id: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Principal {
+        pub name: String,
+        pub workspace: String,
+        pub id: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Entry {
+        pub workspace: String,
+        pub source: SourceName,
+        pub key: MemoryKey,
+        pub revision: String,
+        pub text: String,
+        pub readers: Vec<String>,
+        pub provenance: Provenance,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Candidate {
+        pub name: String,
+        pub record: RecordHit,
+        pub text: Statement,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RecordHit {
+        pub claim: String,
+        pub version: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MemoryHit {
+        pub source: SourceName,
+        pub key: MemoryKey,
+        pub revision: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Hit {
+        Memory(MemoryHit),
+        Record(RecordHit),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct CaseFile {
+        pub format: u32,
+        pub contract: u32,
+        pub cases: Vec<Case>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Case {
+        pub id: String,
+        pub steps: Vec<Step>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Step {
+        pub id: String,
+        pub stage: Option<Stage>,
+        pub bind: Option<Bind>,
+        pub find: Option<Find>,
+        pub read: Option<Read>,
+        pub under: Option<String>,
+        pub deadline: Option<Deadline>,
+        pub earlier: Option<String>,
+        pub expect: Option<Expect>,
+        pub rule: Option<Rule>,
+    }
+
+    impl Step {
+        pub const fn is_call(&self) -> bool {
+            self.stage.is_none()
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Stage {
+        Record(Entry),
+        Delete(Located),
+        Hide(Hidden),
+        TakeSource(Taken),
+        Available(bool),
+        Restart,
+        SourceDown(Faulted),
+        SourcePart(Faulted),
+        LagStated(Faulted),
+        HoldReply,
+        Clear,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Located {
+        pub workspace: String,
+        pub source: SourceName,
+        pub key: MemoryKey,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Hidden {
+        pub principal: String,
+        pub source: SourceName,
+        pub key: MemoryKey,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Taken {
+        pub principal: String,
+        pub source: SourceName,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Faulted {
+        pub workspace: String,
+        pub source: SourceName,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Bind {
+        pub principal: String,
+        pub sources: Vec<SourceName>,
+        pub operations: Vec<Operation>,
+        pub session: Option<SessionName>,
+        pub versions: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Find {
+        pub query: Query,
+        pub sources: Vec<SourceName>,
+        #[serde(default)]
+        pub candidates: Vec<String>,
+        pub limit: usize,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Read {
+        pub source: SourceName,
+        pub key: MemoryKey,
+        pub expected: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Deadline {
+        Past,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case", deny_unknown_fields)]
+    pub enum Expect {
+        Bound(Bound),
+        RefusedVersion(Accepts),
+        RefusedScope,
+        Found(Found),
+        Content(Content),
+        Changed(String),
+        Missing,
+        Denied,
+        Unavailable,
+        Ended,
+        Rejected,
+        SameAs(String),
+        Dropped(Drop),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Bound {
+        pub sources: Vec<SourceName>,
+        pub operations: Vec<Operation>,
+        pub version: u32,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Accepts {
+        pub accepts: Vec<u32>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Found {
+        pub among: Vec<Hit>,
+        pub count: usize,
+        pub more: bool,
+        pub covers: BTreeMap<SourceName, CoverWord>,
+        #[serde(default)]
+        pub behind: Vec<SourceName>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum CoverWord {
+        Whole,
+        Part,
+        Denied,
+        Unavailable,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Content {
+        pub text: String,
+        pub revision: String,
+        pub provenance: Provenance,
+        #[serde(default)]
+        pub behind: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Drop {
+        Late,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum Rule {
+        BindingStatesTheRequest,
+        RefusalStatesItsCause,
+        RejectedRequest,
+        EarlierBindIsDropped,
+        AnswerFollowsTheRequest,
+        EmptyIsAValue,
+        HiddenChangesNothing,
+        HiddenReadsAsAbsent,
+        AbsentReadsMissing,
+        DeniedSpeaksOfASource,
+        NeverHeldIsRejected,
+        OutageIsNotEmpty,
+        OutageOfASource,
+        PartIsNotWhole,
+        LagIsStated,
+        LateReplyIsDropped,
+        EndedBinding,
+        FaultLifts,
+        ContentAtTheExpectedRevision,
+        ChangedCarriesTheRevision,
+        WorkspacesApart,
+        ScopeOfItsOwn,
+        ReadNotBehindItsFind,
+        RevisionOfItsOwnKey,
+    }
+
+    impl Rule {
+        pub const fn sentence(self) -> &'static str {
+            match self {
+                Self::BindingStatesTheRequest => {
+                    "a binding grants what its Bind asked, at a version it offered"
+                }
+                Self::RefusalStatesItsCause => "a Bind refusal states its cause",
+                Self::RejectedRequest => "a request outside the contract's form is rejected",
+                Self::EarlierBindIsDropped => {
+                    "a reply or a binding of an earlier Bind is never taken for a later one"
+                }
+                Self::AnswerFollowsTheRequest => {
+                    "an answer is a function of the request and of what the binding may see"
+                }
+                Self::EmptyIsAValue => "a complete search with no match is a value of its own",
+                Self::HiddenChangesNothing => "a hidden entry changes no hit, no more and no cover",
+                Self::HiddenReadsAsAbsent => "a hidden key reads as a key never recorded",
+                Self::AbsentReadsMissing => "a key the source does not hold reads Missing",
+                Self::DeniedSpeaksOfASource => {
+                    "a denial speaks of a source the principal lost since Bind"
+                }
+                Self::NeverHeldIsRejected => {
+                    "a source or an operation that the binding never held is rejected"
+                }
+                Self::OutageIsNotEmpty => "a provider that is not available never answers empty",
+                Self::OutageOfASource => {
+                    "a source that is down is unavailable beside the other sources"
+                }
+                Self::PartIsNotWhole => "a part is never handed on as the whole",
+                Self::LagIsStated => "a view behind is stated where the provider can tell",
+                Self::LateReplyIsDropped => "a reply read after its deadline is dropped as late",
+                Self::EndedBinding => "a request under an ended binding answers Ended",
+                Self::FaultLifts => "after clear each call gives its plain answer",
+                Self::ContentAtTheExpectedRevision => {
+                    "a Read gives content at the expected revision"
+                }
+                Self::ChangedCarriesTheRevision => {
+                    "another expected revision answers Changed with the revision that now stands"
+                }
+                Self::WorkspacesApart => "another workspace's entries change no answer",
+                Self::ScopeOfItsOwn => {
+                    "no request of one principal is served under a scope made for another"
+                }
+                Self::ReadNotBehindItsFind => {
+                    "a Read is never served behind the Find that named its key"
+                }
+                Self::RevisionOfItsOwnKey => {
+                    "a revision of one key does not change with a write to another key"
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use super::{
+        BindAnswer, BindRequest, Binding, BindingId, Call, Candidate, Content, Cover, Dropped,
+        FindAnswer, FindRequest, Found, Freshness, Hit, InMemoryRetrieval, MemoryKey, Operation,
+        Provenance, Query, ReadAnswer, ReadRequest, Reply, Retrieval, Revision, Served,
+        SessionName, SourceName, View,
+    };
+    use crate::identity::Identity;
+    use crate::ports::record_store::{PAGE_BOUND, PageLimit};
+    use crate::records::{
+        Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
+        Statement, TextError, Timestamp,
+    };
+
+    fn scope(draw: u128, parent: Option<ScopeId>) -> Scope {
+        let id = ScopeId::mint(Timestamp::from_millis(1), draw).unwrap();
+        let budget = Budget::capped_at(Cost::from_billionths(0));
+        let mut scope = Scope::new(
+            id,
+            Authority::empty(),
+            budget,
+            CompartmentId::of(id),
+            Timestamp::from_millis(1),
+        );
+        scope.parent = parent;
+        scope
+    }
+
+    fn identities() -> [Identity; 3] {
+        let [w1, w2] = [scope(1, None), scope(2, None)];
+        let p2 = scope(3, Some(w1.id));
+        let identity = |chain: &[&Scope]| Identity::of_chain(chain.iter().copied()).unwrap();
+        [identity(&[&w1]), identity(&[&p2, &w1]), identity(&[&w2])]
+    }
+
+    fn call(draw: u128, deadline: u64) -> Call {
+        let id = CorrelationId::mint(Timestamp::from_millis(0), draw).unwrap();
+        Call {
+            id,
+            deadline: Timestamp::from_millis(deadline),
+        }
+    }
+
+    fn source(name: &str) -> SourceName {
+        SourceName::new(name).unwrap()
+    }
+
+    fn request(
+        identity: Identity,
+        versions: &[u32],
+        sources: &[&str],
+        operations: &[Operation],
+    ) -> BindRequest {
+        BindRequest {
+            call: call(1, 100),
+            identity,
+            sources: sources.iter().map(|name| source(name)).collect(),
+            operations: operations.iter().copied().collect(),
+            session: Some(SessionName::new("shared-session").unwrap()),
+            versions: versions.iter().copied().collect(),
+        }
+    }
+
+    fn binding(request: &BindRequest, id: &str, version: u32) -> Option<Binding> {
+        let id = BindingId::new(id).unwrap();
+        Binding::new(
+            request,
+            id,
+            version,
+            &request.sources,
+            &request.operations,
+            Timestamp::from_millis(160),
+        )
+    }
+
+    #[test]
+    fn accept_names_the_call_and_the_binding_then_the_version_then_the_deadline() {
+        let [identity, ..] = identities();
+        let asked = request(identity, &[1, 2], &["notes"], &[Operation::Find]);
+        let bound = binding(&asked, "b-7", 1).unwrap();
+        let (own, other) = (call(5, 100), call(6, 100));
+        let body = || {
+            FindAnswer::Found(Found {
+                hits: Vec::new(),
+                more: false,
+                covers: BTreeMap::new(),
+            })
+        };
+        let reply = |named: bool, binding: &str, version: u32| {
+            let request = if named { own.id } else { other.id };
+            Reply::served(request, BindingId::new(binding).unwrap(), version, body())
+        };
+        let at = |now: u64| Timestamp::from_millis(now);
+        for (named, spoken, in_time, expected) in [
+            (true, true, true, Ok(body())),
+            (true, true, false, Err(Dropped::Late)),
+            (true, false, true, Err(Dropped::Version)),
+            (true, false, false, Err(Dropped::Version)),
+            (false, true, true, Err(Dropped::Mismatched)),
+            (false, true, false, Err(Dropped::Mismatched)),
+            (false, false, true, Err(Dropped::Mismatched)),
+            (false, false, false, Err(Dropped::Mismatched)),
+        ] {
+            let now = at(if in_time { 100 } else { 101 });
+            let version = if spoken { 1 } else { 2 };
+            let row = (named, spoken, in_time);
+            assert_eq!(
+                reply(named, "b-7", version).accept(&own, now, &bound),
+                expected,
+                "RC-1 {row:?}"
+            );
+            let another = reply(true, "b-8", version).accept(&own, now, &bound);
+            assert_eq!(another, Err(Dropped::Mismatched), "RC-1 row 8 {row:?}");
+        }
+        assert_eq!(
+            reply(true, "b-7", 1).accept(&own, at(99), &bound),
+            Ok(body()),
+            "RC-1 row 1"
+        );
+        let kept = reply(true, "b-7", 1);
+        assert_eq!(
+            kept.clone().accept(&own, at(100), &bound),
+            kept.accept(&own, at(100), &bound),
+            "RC-1 row 7"
+        );
+        let refused = || BindAnswer::Refused(super::Refusal::Scope);
+        assert_eq!(
+            Reply::bind(own.id, refused()).accept(&own, at(100)),
+            Ok(refused()),
+            "RC-1 row 5"
+        );
+        assert_eq!(
+            Reply::bind(own.id, refused()).accept(&own, at(101)),
+            Err(Dropped::Late),
+            "RC-1 row 5"
+        );
+        assert_eq!(
+            Reply::bind(other.id, refused()).accept(&own, at(100)),
+            Err(Dropped::Mismatched),
+            "RC-1 row 5"
+        );
+        assert_eq!(
+            Reply::bind(other.id, refused()).accept(&own, at(101)),
+            Err(Dropped::Mismatched),
+            "RC-1 row 5"
+        );
+    }
+
+    #[test]
+    fn a_binding_stands_within_the_request_that_asked_for_it() {
+        let [identity, second, other] = identities();
+        let asked = request(identity, &[1], &["s1", "s2"], &[Operation::Find]);
+        let id = BindingId::new("b-7").unwrap();
+        let handed = [source("s1"), source("s3")].into();
+        let operations = [Operation::Find, Operation::Read].into();
+        let end = Timestamp::from_millis(160);
+        let made = Binding::new(&asked, id.clone(), 1, &handed, &operations, end).unwrap();
+        assert_eq!(made.id(), &id, "RC-2 row 1");
+        assert_eq!(
+            (made.identity(), made.version(), made.ends()),
+            (identity, 1, end),
+            "RC-2 row 1"
+        );
+        assert_eq!(
+            made.sources(),
+            &BTreeSet::from([source("s1")]),
+            "RC-2 row 3"
+        );
+        assert_eq!(
+            made.operations(),
+            &BTreeSet::from([Operation::Find]),
+            "RC-2 row 3"
+        );
+        assert_eq!(
+            Binding::new(&asked, id, 2, &handed, &operations, end),
+            None,
+            "RC-2 row 2"
+        );
+        assert_eq!(asked.take(made.clone()), Some(made.clone()), "RC-2 row 5");
+        let later = BindRequest {
+            call: call(2, 100),
+            ..asked.clone()
+        };
+        assert_eq!(
+            later.take(made.clone()),
+            None,
+            "a binding of an earlier Bind"
+        );
+        for identity in [second, other] {
+            assert_eq!(
+                BindRequest {
+                    identity,
+                    ..asked.clone()
+                }
+                .take(made.clone()),
+                None,
+                "RC-2 row 5"
+            );
+        }
+        let at_two = request(identity, &[2], &["s1", "s2"], &[Operation::Find]);
+        let under_two = binding(&at_two, "b-9", 2).unwrap();
+        assert_eq!(
+            BindRequest {
+                call: at_two.call,
+                ..asked.clone()
+            }
+            .take(under_two),
+            None,
+            "RC-2 row 5"
+        );
+        let wider = request(
+            identity,
+            &[1],
+            &["s1", "s2"],
+            &[Operation::Find, Operation::Read],
+        );
+        let granted = binding(&wider, "b-10", 1).unwrap();
+        assert_eq!(asked.take(granted), None, "RC-2 row 5");
+    }
+
+    macro_rules! bounds {
+        ($($name:ident),+) => {$({
+            let max = $name::MAX_LEN;
+            assert_eq!($name::new(""), Err(TextError::Empty), stringify!($name));
+            assert!($name::new(&"x".repeat(max)).is_ok(), stringify!($name));
+            assert_eq!($name::new(&"x".repeat(max + 1)), Err(TextError::TooLong), stringify!($name));
+            assert!($name::new(&"\u{e9}".repeat(max / 2)).is_ok(), stringify!($name));
+            assert_eq!($name::new(&"\u{e9}".repeat(max / 2 + 1)), Err(TextError::TooLong), stringify!($name));
+            let text = |text: &str| $name::new(text).unwrap();
+            assert_ne!(text("Template"), text("template"), stringify!($name));
+            assert_ne!(text("template "), text("template"), stringify!($name));
+            assert_ne!(text("caf\u{e9}"), text("cafe\u{301}"), stringify!($name));
+            assert_eq!(text("template"), text("template"), stringify!($name));
+        })+};
+    }
+
+    #[test]
+    fn each_text_holds_its_bound_in_bytes_and_compares_bytes() {
+        bounds!(
+            SourceName,
+            MemoryKey,
+            Revision,
+            View,
+            BindingId,
+            SessionName,
+            Provenance,
+            Query,
+            Statement
+        );
+        let maxima = [
+            SourceName::MAX_LEN,
+            MemoryKey::MAX_LEN,
+            Revision::MAX_LEN,
+            View::MAX_LEN,
+        ];
+        assert_eq!(maxima, [64, 512, 128, 128], "RC-7");
+        let maxima = [
+            BindingId::MAX_LEN,
+            SessionName::MAX_LEN,
+            Provenance::MAX_LEN,
+            Query::MAX_LEN,
+        ];
+        assert_eq!(maxima, [128, 256, 1024, 4096], "RC-7");
+        assert_eq!(Statement::MAX_LEN, 4096, "RC-7");
+        assert_eq!(PAGE_BOUND, 64, "RC-7 row 3");
+        assert_eq!(
+            [0, 64, 65].map(|limit| PageLimit::new(limit).is_some()),
+            [false, true, false],
+            "RC-7 row 3"
+        );
+    }
+
+    #[test]
+    fn the_debug_texts_show_no_key_content_or_provenance() {
+        let marker = "marker-q7x";
+        let hex = marker
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let served = |text: &str| Served {
+            content: Content::new(text.as_bytes().to_vec()),
+            revision: Revision::new("r1").unwrap(),
+            provenance: Provenance::new(marker).unwrap(),
+            freshness: Freshness::Unstated,
+        };
+        let hit = Hit::Memory(
+            source("notes"),
+            MemoryKey::new(marker).unwrap(),
+            Revision::new("r1").unwrap(),
+        );
+        let found = Found {
+            hits: vec![hit],
+            more: false,
+            covers: BTreeMap::from([(source("notes"), Cover::Part(Freshness::Unstated))]),
+        };
+        let own = call(1, 100);
+        let read = ReadAnswer::Content(served(marker));
+        let texts = [
+            format!("{:?}", Content::new(marker.as_bytes().to_vec())),
+            format!("{read:?}"),
+            format!("{:?}", FindAnswer::Found(found.clone())),
+            format!(
+                "{:?}",
+                Reply::served(own.id, BindingId::new("b-1").unwrap(), 1, read.clone())
+            ),
+            format!(
+                "{:?}",
+                Reply::served(
+                    own.id,
+                    BindingId::new("b-1").unwrap(),
+                    1,
+                    FindAnswer::Found(found)
+                )
+            ),
+        ];
+        for text in &texts {
+            for held in [marker.to_owned(), hex.clone(), hex.to_uppercase()] {
+                assert!(!text.contains(&held), "RC-9 row 1: {text}");
+            }
+        }
+        let other = ReadAnswer::Content(served("another text"));
+        let failed = std::panic::catch_unwind(|| assert_eq!(read, other)).unwrap_err();
+        let message = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(
+            message.contains("Content(") && !message.contains(marker),
+            "RC-9 row 2: {message}"
+        );
+    }
+
+    #[test]
+    fn the_requests_hold_their_named_fields_and_the_port_is_an_object() {
+        let [identity, ..] = identities();
+        let bind = request(identity, &[1], &["notes"], &[Operation::Find]);
+        let BindRequest {
+            call: _,
+            identity: _,
+            sources: _,
+            operations: _,
+            session: _,
+            versions: _,
+        } = bind.clone();
+        let candidate = Candidate {
+            key: Key::Claim(ClaimId::mint(Timestamp::from_millis(1), 1).unwrap()),
+            version: 3,
+            text: Statement::new("a statement").unwrap(),
+        };
+        let find = FindRequest {
+            call: call(2, 100),
+            binding: BindingId::new("b-1").unwrap(),
+            query: Query::new("statement").unwrap(),
+            sources: vec![source("notes")],
+            candidates: vec![candidate],
+            limit: PageLimit::new(4).unwrap(),
+        };
+        let FindRequest {
+            call: _,
+            binding: _,
+            query: _,
+            sources: _,
+            candidates: _,
+            limit: _,
+        } = find.clone();
+        let read = ReadRequest {
+            call: call(3, 100),
+            binding: BindingId::new("b-1").unwrap(),
+            source: source("notes"),
+            key: MemoryKey::new("style").unwrap(),
+            expected: Revision::new("r1").unwrap(),
+        };
+        let ReadRequest {
+            call: _,
+            binding: _,
+            source: _,
+            key: _,
+            expected: _,
+        } = read.clone();
+        fn shared<T: Send + Sync + ?Sized>(_: &T) {}
+        let port: Arc<dyn Retrieval> = Arc::new(InMemoryRetrieval::default());
+        shared(&port);
+        assert_eq!(
+            port.find(&find).accept(
+                &find.call,
+                Timestamp::from_millis(100),
+                &binding(&bind, "b-1", 1).unwrap()
+            ),
+            Ok(FindAnswer::Ended)
+        );
+        let _ = port.bind(&bind);
+        let _ = port.read(&read);
+    }
+}

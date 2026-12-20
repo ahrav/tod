@@ -5,6 +5,10 @@
 //! its `ok` result line. The cases under `controls::`, outside that filter, hold the helper `refuses` to its two
 //! failure messages.
 
+#[path = "support/retrieval_set.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the loader")]
+mod retrieval_set;
+
 mod conformance {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -274,6 +278,513 @@ mod conformance {
             let memory = RecallsOne(InMemoryMemory::default());
             let rule = "the remembered claims are recalled for their subject in their compartment";
             refuses(rule, || conformance(&memory, 1));
+        }
+    }
+
+    mod retrieval {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::{Arc, Mutex, PoisonError};
+
+        use tod_core::identity::WorkspaceId;
+        use tod_core::ports::retrieval::fixture::Set;
+        use tod_core::ports::retrieval::{
+            BindAnswer, BindRequest, Binding, BindingId, Cover, Entry, FindAnswer, FindRequest,
+            Found, Freshness, InMemoryRetrieval, MemoryKey, ReadAnswer, ReadRequest, Reply,
+            Retrieval, Revision, Rule, Served, SourceName, Staging, VERSION, conformance,
+        };
+
+        use super::refuses;
+        use crate::retrieval_set::{FILES, Scripted, Staged, lay, load, parse, texts};
+
+        struct Inner {
+            provider: Arc<InMemoryRetrieval>,
+            staged: Staged,
+            bindings: Mutex<BTreeMap<BindingId, Binding>>,
+        }
+
+        impl Inner {
+            fn new(provider: Arc<InMemoryRetrieval>, staged: Staged) -> Self {
+                let bindings = Mutex::default();
+                Self {
+                    provider,
+                    staged,
+                    bindings,
+                }
+            }
+
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                let reply = self.provider.bind(request);
+                match reply.clone().accept(&request.call, request.call.deadline) {
+                    Ok(BindAnswer::Bound(binding)) => {
+                        let mut bindings =
+                            self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+                        bindings.insert(binding.id().clone(), binding);
+                    }
+                    Ok(BindAnswer::Refused(_)) | Err(_) => {}
+                }
+                reply
+            }
+
+            fn binding(&self, id: &BindingId) -> Option<Binding> {
+                let bindings = self.bindings.lock().unwrap_or_else(PoisonError::into_inner);
+                bindings.get(id).cloned()
+            }
+
+            fn records(
+                &self,
+                binding: &Binding,
+                source: &SourceName,
+                key: Option<&MemoryKey>,
+            ) -> Vec<(Entry, Revision)> {
+                let staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
+                let located = |entry: &Entry| {
+                    entry.workspace == binding.identity().workspace()
+                        && entry.source == *source
+                        && key.is_none_or(|key| entry.key == *key)
+                };
+                let recorded = staged.iter().filter_map(|(staging, revision)| {
+                    Some((recorded(staging)?, revision.clone()?))
+                });
+                recorded
+                    .filter(|(entry, _)| located(entry))
+                    .map(|(entry, revision)| (entry.clone(), revision))
+                    .collect()
+            }
+        }
+
+        fn recorded(staging: &Staging) -> Option<&Entry> {
+            match staging {
+                Staging::Record(entry) => Some(entry),
+                Staging::Delete(..)
+                | Staging::Hide(..)
+                | Staging::TakeSource(..)
+                | Staging::Available(_) => None,
+                Staging::Restart | Staging::Fault(..) | Staging::HoldReply | Staging::Clear => None,
+            }
+        }
+
+        type FindRule = fn(&Inner, &Binding, &FindRequest, FindAnswer) -> FindAnswer;
+
+        type ReadRule = fn(&Inner, &Binding, &ReadRequest, ReadAnswer) -> ReadAnswer;
+
+        struct Wrong {
+            inner: Inner,
+            find: FindRule,
+            read: ReadRule,
+        }
+
+        impl Retrieval for Wrong {
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                self.inner.bind(request)
+            }
+
+            fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+                let reply = self.inner.provider.find(request);
+                let Some(binding) = self.inner.binding(&request.binding) else {
+                    return reply;
+                };
+                match reply
+                    .clone()
+                    .accept(&request.call, request.call.deadline, &binding)
+                {
+                    Ok(answer) => {
+                        let answer = (self.find)(&self.inner, &binding, request, answer);
+                        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+                    }
+                    Err(_) => reply,
+                }
+            }
+
+            fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+                let reply = self.inner.provider.read(request);
+                let Some(binding) = self.inner.binding(&request.binding) else {
+                    return reply;
+                };
+                match reply
+                    .clone()
+                    .accept(&request.call, request.call.deadline, &binding)
+                {
+                    Ok(answer) => {
+                        let answer = (self.read)(&self.inner, &binding, request, answer);
+                        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+                    }
+                    Err(_) => reply,
+                }
+            }
+        }
+
+        fn wrong(find: FindRule, read: ReadRule) -> Scripted {
+            Scripted::wrapped(|provider, staged| {
+                Arc::new(Wrong {
+                    inner: Inner::new(provider, staged),
+                    find,
+                    read,
+                })
+            })
+        }
+
+        fn finds(_: &Inner, _: &Binding, _: &FindRequest, answer: FindAnswer) -> FindAnswer {
+            answer
+        }
+
+        fn reads(_: &Inner, _: &Binding, _: &ReadRequest, answer: ReadAnswer) -> ReadAnswer {
+            answer
+        }
+
+        fn only(file: &str, case: Option<&str>) -> Set {
+            let mut set = load();
+            set.files.retain(|(name, _)| name == file);
+            for (_, cases) in &mut set.files {
+                cases
+                    .cases
+                    .retain(|played| case.is_none_or(|case| played.id == case));
+            }
+            set
+        }
+
+        fn part_as_whole(
+            _: &Inner,
+            _: &Binding,
+            _: &FindRequest,
+            answer: FindAnswer,
+        ) -> FindAnswer {
+            match answer {
+                FindAnswer::Found(mut found) => {
+                    for cover in found.covers.values_mut() {
+                        *cover = match cover.clone() {
+                            Cover::Whole(freshness) | Cover::Part(freshness) => {
+                                Cover::Whole(freshness)
+                            }
+                            other @ (Cover::Denied | Cover::Unavailable) => other,
+                        };
+                    }
+                    FindAnswer::Found(found)
+                }
+                other @ (FindAnswer::Unavailable | FindAnswer::Ended | FindAnswer::Rejected) => {
+                    other
+                }
+            }
+        }
+
+        fn hidden_displaces(
+            inner: &Inner,
+            binding: &Binding,
+            request: &FindRequest,
+            answer: FindAnswer,
+        ) -> FindAnswer {
+            let principal = binding.identity().principal();
+            let query = request.query.as_str().as_bytes();
+            let matching = |entry: &Entry| {
+                entry
+                    .content
+                    .as_bytes()
+                    .windows(query.len())
+                    .any(|w| w == query)
+            };
+            let hidden = request
+                .sources
+                .iter()
+                .flat_map(|source| inner.records(binding, source, None));
+            let hidden = hidden
+                .filter(|(entry, _)| !entry.readers.contains(&principal) && matching(entry))
+                .count();
+            match answer {
+                FindAnswer::Found(mut found) => {
+                    let limit = request.limit.get();
+                    if found.hits.len() + hidden > limit {
+                        found.hits.truncate(limit.saturating_sub(hidden));
+                        found.more = true;
+                    }
+                    FindAnswer::Found(found)
+                }
+                other @ (FindAnswer::Unavailable | FindAnswer::Ended | FindAnswer::Rejected) => {
+                    other
+                }
+            }
+        }
+
+        fn hidden_denied(
+            inner: &Inner,
+            binding: &Binding,
+            request: &ReadRequest,
+            answer: ReadAnswer,
+        ) -> ReadAnswer {
+            let recorded = !inner
+                .records(binding, &request.source, Some(&request.key))
+                .is_empty();
+            if recorded && answer == ReadAnswer::Missing {
+                ReadAnswer::Denied
+            } else {
+                answer
+            }
+        }
+
+        fn expected_served(
+            inner: &Inner,
+            binding: &Binding,
+            request: &ReadRequest,
+            answer: ReadAnswer,
+        ) -> ReadAnswer {
+            let kept = inner.records(binding, &request.source, Some(&request.key));
+            let kept = kept
+                .into_iter()
+                .find(|(_, revision)| *revision == request.expected);
+            match (answer, kept) {
+                (ReadAnswer::Changed(_), Some((entry, revision))) => ReadAnswer::Content(Served {
+                    content: entry.content,
+                    revision,
+                    provenance: entry.provenance,
+                    freshness: Freshness::Unstated,
+                }),
+                (answer, _) => answer,
+            }
+        }
+
+        fn outage_empty(
+            _: &Inner,
+            _: &Binding,
+            request: &FindRequest,
+            answer: FindAnswer,
+        ) -> FindAnswer {
+            if answer != FindAnswer::Unavailable {
+                return answer;
+            }
+            let tod = (!request.candidates.is_empty()).then(SourceName::tod);
+            let asked = tod.into_iter().chain(request.sources.iter().cloned());
+            let covers = asked
+                .map(|source| (source, Cover::Whole(Freshness::Unstated)))
+                .collect();
+            FindAnswer::Found(Found {
+                hits: Vec::new(),
+                more: false,
+                covers,
+            })
+        }
+
+        fn behind_its_find(
+            inner: &Inner,
+            binding: &Binding,
+            request: &ReadRequest,
+            answer: ReadAnswer,
+        ) -> ReadAnswer {
+            let kept = inner.records(binding, &request.source, Some(&request.key));
+            let previous = kept.len().checked_sub(2).map(|place| kept[place].1.clone());
+            match (answer, previous) {
+                (ReadAnswer::Content(_), Some(previous)) => ReadAnswer::Changed(previous),
+                (answer, _) => answer,
+            }
+        }
+
+        fn every_workspace(
+            provider: &InMemoryRetrieval,
+            staging: &Staging,
+            staged: &[(Staging, Option<Revision>)],
+        ) -> Option<Revision> {
+            if let Some(entry) = recorded(staging) {
+                let seen = staged
+                    .iter()
+                    .filter_map(|(staged, _)| recorded(staged))
+                    .map(|entry| entry.workspace);
+                let others: BTreeSet<WorkspaceId> = seen
+                    .filter(|workspace| *workspace != entry.workspace)
+                    .collect();
+                for workspace in others {
+                    provider.record(Entry {
+                        workspace,
+                        ..entry.clone()
+                    });
+                }
+            }
+            lay(provider, staging, staged)
+        }
+
+        struct SessionKeyed {
+            inner: Inner,
+            names: Mutex<BTreeMap<BindingId, BindingId>>,
+        }
+
+        impl SessionKeyed {
+            fn named(&self, made: &BindingId) -> Option<Binding> {
+                let names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+                names.get(made).and_then(|held| self.inner.binding(held))
+            }
+        }
+
+        impl Retrieval for SessionKeyed {
+            fn bind(&self, request: &BindRequest) -> Reply<BindAnswer> {
+                let reply = self.inner.bind(request);
+                let Ok(BindAnswer::Bound(held)) =
+                    reply.clone().accept(&request.call, request.call.deadline)
+                else {
+                    return reply;
+                };
+                let session = request
+                    .session
+                    .as_ref()
+                    .map_or("", |session| session.as_str());
+                let made = format!("w-{}-{session}", request.identity.workspace().scope());
+                let made = BindingId::new(&made).expect("an id inside its bound");
+                let (sources, operations) = (held.sources(), held.operations());
+                let rebuilt = Binding::new(
+                    request,
+                    made.clone(),
+                    held.version(),
+                    sources,
+                    operations,
+                    held.ends(),
+                );
+                let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+                names.insert(made, held.id().clone());
+                Reply::bind(
+                    request.call.id,
+                    BindAnswer::Bound(rebuilt.expect("an offered version")),
+                )
+            }
+
+            fn find(&self, request: &FindRequest) -> Reply<FindAnswer> {
+                let Some(held) = self.named(&request.binding) else {
+                    return self.inner.provider.find(request);
+                };
+                let forwarded = FindRequest {
+                    binding: held.id().clone(),
+                    ..request.clone()
+                };
+                let reply = self.inner.provider.find(&forwarded);
+                match reply
+                    .clone()
+                    .accept(&request.call, request.call.deadline, &held)
+                {
+                    Ok(answer) => {
+                        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+                    }
+                    Err(_) => reply,
+                }
+            }
+
+            fn read(&self, request: &ReadRequest) -> Reply<ReadAnswer> {
+                let Some(held) = self.named(&request.binding) else {
+                    return self.inner.provider.read(request);
+                };
+                let forwarded = ReadRequest {
+                    binding: held.id().clone(),
+                    ..request.clone()
+                };
+                let reply = self.inner.provider.read(&forwarded);
+                match reply
+                    .clone()
+                    .accept(&request.call, request.call.deadline, &held)
+                {
+                    Ok(answer) => {
+                        Reply::served(request.call.id, request.binding.clone(), VERSION, answer)
+                    }
+                    Err(_) => reply,
+                }
+            }
+        }
+
+        #[test]
+        fn suite_refuses_a_part_handed_on_as_the_whole() {
+            let set = only(FILES[1], None);
+            let factory = wrong(part_as_whole, reads);
+            refuses(Rule::PartIsNotWhole.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_hidden_entry_that_displaces_a_visible_one() {
+            let set = only(FILES[2], None);
+            let factory = wrong(hidden_displaces, reads);
+            refuses(Rule::HiddenChangesNothing.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_hidden_key_answered_denied() {
+            let set = only(FILES[2], None);
+            let factory = wrong(finds, hidden_denied);
+            refuses(Rule::HiddenReadsAsAbsent.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_the_expected_revision_served_in_place_of_changed() {
+            let set = only(FILES[3], None);
+            let factory = wrong(finds, expected_served);
+            refuses(Rule::ChangedCarriesTheRevision.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_an_outage_answered_as_an_empty_result() {
+            let set = only(FILES[1], None);
+            let factory = wrong(outage_empty, reads);
+            refuses(Rule::OutageIsNotEmpty.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_entries_keyed_without_the_workspace() {
+            let set = only(FILES[3], None);
+            let mut factory = Scripted::new();
+            factory.lay = every_workspace;
+            refuses(Rule::WorkspacesApart.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_binding_id_made_from_the_session_name() {
+            let set = only(FILES[1], None);
+            let factory = Scripted::wrapped(|provider, staged| {
+                let names = Mutex::default();
+                Arc::new(SessionKeyed {
+                    inner: Inner::new(provider, staged),
+                    names,
+                })
+            });
+            refuses(Rule::ScopeOfItsOwn.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn suite_refuses_a_read_served_behind_its_find() {
+            let set = only(FILES[3], Some("read-behind-its-find"));
+            let factory = wrong(finds, behind_its_find);
+            refuses(Rule::ReadNotBehindItsFind.sentence(), || {
+                drop(conformance(&factory, &set))
+            });
+        }
+
+        #[test]
+        fn fixture_refuses_format() {
+            let committed = texts();
+            let planted = |place: usize, unknown: bool| {
+                let mut copy = committed.clone();
+                let mut value: serde_json::Value =
+                    serde_json::from_str(&copy[place].1).expect("a committed file reads");
+                value["format"] = 2.into();
+                if unknown {
+                    value["shards"] = serde_json::Value::Array(Vec::new());
+                }
+                copy[place].1 = value.to_string();
+                parse(&copy).expect_err(FILES[place])
+            };
+            for (place, name) in FILES.iter().enumerate() {
+                let refused = planted(place, false);
+                assert!(
+                    refused.contains("the fixture's format is 1"),
+                    "{name}: {refused}"
+                );
+            }
+            let refused = planted(1, true);
+            assert!(refused.contains("the fixture's format is 1"), "{refused}");
+            assert!(parse(&committed).is_ok(), "the committed set loads");
         }
     }
 

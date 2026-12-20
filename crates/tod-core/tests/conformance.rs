@@ -1,3 +1,7 @@
+#[path = "support/retrieval_set.rs"]
+#[allow(dead_code, reason = "each test binary uses a part of the loader")]
+mod retrieval_set;
+
 mod conformance {
     mod blob_store {
         use tod_core::ports::blob_store::{InMemoryBlobStore, conformance};
@@ -2317,6 +2321,438 @@ mod conformance {
                     "a killed handle answers the six indexed reads after another handle's commit";
                 assert_eq!(reads(&worker), expected, "{rule}");
             }
+        }
+    }
+
+    mod retrieval {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Weak};
+
+        use tod_core::identity::Identity;
+        use tod_core::ports::record_store::PageLimit;
+        use tod_core::ports::retrieval::fixture::{Expect, Set, Stage};
+        use tod_core::ports::retrieval::{
+            BindAnswer, BindRequest, Binding, Call, Candidate, Content, Entry, FindAnswer,
+            FindRequest, Hit, InMemoryRetrieval, Logged, MemoryKey, Operation, Provenance, Query,
+            ReadAnswer, ReadRequest, Retrieval, Revision, SourceName, conformance,
+        };
+        use tod_core::records::{
+            Authority, Budget, ClaimId, CompartmentId, CorrelationId, Cost, Key, Scope, ScopeId,
+            Statement, Timestamp,
+        };
+
+        use crate::retrieval_set::{FILES, Scripted, directory, load};
+
+        #[test]
+        fn in_memory() {
+            let set = load();
+            let factory = Scripted::new();
+            assert!(
+                factory.provider.requests().is_empty(),
+                "SP-4 row 1: a new adapter's log is empty"
+            );
+            let played = conformance(&factory, &set);
+            assert_eq!(
+                played.not_played,
+                Vec::<String>::new(),
+                "SP-7 row 1: every row is played"
+            );
+            let calls = set.steps().filter(|step| step.is_call()).count();
+            assert_eq!(
+                played.calls.len(),
+                calls,
+                "SP-7 row 1: the suite plays every call step"
+            );
+            let log = factory.provider.requests();
+            assert_eq!(
+                log.len(),
+                calls,
+                "SP-4 rows 1 and 2: the log holds each call, refused ones among them"
+            );
+            for (read, end) in &played.ends {
+                assert!(
+                    end > read,
+                    "RC-3 row 4: a binding ends after the reading that took it"
+                );
+            }
+            assert!(
+                played.ends.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+                "RC-3 row 4"
+            );
+            the_log_holds_requests_alone(&set, &log);
+            the_set_keeps_its_form(&set);
+            every_word_is_used(&set);
+            the_match_rule_and_the_hook();
+        }
+
+        fn the_log_holds_requests_alone(set: &Set, log: &[Logged]) {
+            let queried: BTreeSet<&str> = log
+                .iter()
+                .filter_map(|request| match request {
+                    Logged::Find(find) => Some(find.query.as_str()),
+                    Logged::Bind(_) | Logged::Read(_) => None,
+                })
+                .collect();
+            let tokens = set.tokens();
+            for request in log {
+                let text = format!("{request:?}");
+                assert!(!text.contains("/srv/project"), "RC-16 row 3: {text}");
+                let held = tokens.iter().find(|token| {
+                    !queried.contains(token.as_str()) && text.contains(token.as_str())
+                });
+                assert_eq!(held, None, "SP-4 row 5: {text}");
+            }
+        }
+
+        fn the_set_keeps_its_form(set: &Set) {
+            let mut found: Vec<String> = Vec::new();
+            for (folder, prefix) in [(directory(), ""), (directory().join("cases"), "cases/")] {
+                for entry in std::fs::read_dir(folder).expect("the fixture directory reads") {
+                    let name = entry
+                        .expect("an entry reads")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned();
+                    if name.ends_with(".json") {
+                        found.push(format!("{prefix}{name}"));
+                    }
+                }
+            }
+            found.sort();
+            let mut files = FILES.map(str::to_owned).to_vec();
+            files.sort();
+            assert_eq!(
+                found, files,
+                "SP-11 row 1: the directory holds the six files"
+            );
+            assert_eq!(
+                (set.records.format, set.records.contract),
+                (1, 1),
+                "SP-11 row 2"
+            );
+            for (name, file) in &set.files {
+                assert_eq!((file.format, file.contract), (1, 1), "SP-11 row 2: {name}");
+            }
+            let staged = set.steps().filter_map(|step| match &step.stage {
+                Some(Stage::Record(entry)) => Some(entry.text.clone()),
+                Some(_) | None => None,
+            });
+            let candidates = set
+                .records
+                .candidates
+                .iter()
+                .map(|candidate| candidate.text.as_str().to_owned());
+            let texts: Vec<String> = set
+                .records
+                .entries
+                .iter()
+                .map(|entry| entry.text.clone())
+                .chain(staged)
+                .chain(candidates)
+                .collect();
+            let tokens = set.tokens();
+            for token in &tokens {
+                let shape =
+                    token.len() == 8 && token.bytes().filter(u8::is_ascii_digit).count() == 1;
+                assert!(
+                    shape
+                        && token
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                    "SP-11 row 4: {token}"
+                );
+                for text in texts.iter().filter(|text| text.contains(token.as_str())) {
+                    assert!(
+                        text.ends_with(token.as_str()),
+                        "SP-11 row 4: {text} holds {token}"
+                    );
+                }
+            }
+            for step in set.steps() {
+                if let Some(find) = &step.find {
+                    let query = find.query.as_str();
+                    let held = texts.iter().any(|text| text.contains(query));
+                    assert!(
+                        tokens.contains(query) || !held,
+                        "SP-11 row 4: the query {query}"
+                    );
+                }
+            }
+            for (name, text) in crate::retrieval_set::texts() {
+                let digits = text
+                    .as_bytes()
+                    .windows(12)
+                    .any(|run| run.iter().all(u8::is_ascii_digit));
+                assert!(!digits, "SP-11 row 6: {name} holds twelve digits in a row");
+                for (at, _) in text.match_indices("path=") {
+                    assert!(text[at + 5..].starts_with("/srv/"), "SP-11 row 6: {name}");
+                }
+                assert!(!text.contains('@'), "SP-11 row 6: {name} holds an address");
+            }
+        }
+
+        fn every_word_is_used(set: &Set) {
+            let mut words = BTreeSet::new();
+            for step in set.steps() {
+                let call = [
+                    (step.bind.is_some(), "bind"),
+                    (step.find.is_some(), "find"),
+                    (step.read.is_some(), "read"),
+                ];
+                let call = call
+                    .iter()
+                    .find(|(held, _)| *held)
+                    .map_or("stage", |(_, call)| *call);
+                if let Some(stage) = &step.stage {
+                    words.insert(stage_word(stage).to_owned());
+                }
+                match &step.expect {
+                    Some(Expect::Found(found)) => {
+                        words.extend(
+                            found
+                                .covers
+                                .values()
+                                .map(|cover| format!("cover {cover:?}")),
+                        );
+                        if !found.behind.is_empty() {
+                            words.insert("cover behind".to_owned());
+                        }
+                    }
+                    Some(Expect::Content(content)) if content.behind => {
+                        words.insert("content behind".to_owned());
+                    }
+                    Some(_) | None => {}
+                }
+                if let Some(expect) = &step.expect {
+                    words.insert(format!("{call} {}", expect_word(expect)));
+                }
+            }
+            let stages = "record delete hide take_source available restart source_down source_part lag_stated hold_reply clear";
+            let binds = "bound refused_version refused_scope unavailable rejected same_as";
+            let finds = "found unavailable ended rejected same_as dropped";
+            let reads = "content changed missing denied unavailable ended rejected same_as dropped";
+            let covers =
+                "cover Whole,cover Part,cover Denied,cover Unavailable,cover behind,content behind";
+            let expected = stages
+                .split(' ')
+                .map(str::to_owned)
+                .chain(covers.split(',').map(str::to_owned));
+            let calls = [("bind", binds), ("find", finds), ("read", reads)];
+            let expected = expected.chain(calls.iter().flat_map(|(call, words)| {
+                words.split(' ').map(move |word| format!("{call} {word}"))
+            }));
+            for word in expected {
+                assert!(words.contains(&word), "SP-12: no step uses {word}");
+            }
+        }
+
+        fn stage_word(stage: &Stage) -> &'static str {
+            match stage {
+                Stage::Record(_) => "record",
+                Stage::Delete(_) => "delete",
+                Stage::Hide(_) => "hide",
+                Stage::TakeSource(_) => "take_source",
+                Stage::Available(_) => "available",
+                Stage::Restart => "restart",
+                Stage::SourceDown(_) => "source_down",
+                Stage::SourcePart(_) => "source_part",
+                Stage::LagStated(_) => "lag_stated",
+                Stage::HoldReply => "hold_reply",
+                Stage::Clear => "clear",
+            }
+        }
+
+        fn expect_word(expect: &Expect) -> &'static str {
+            match expect {
+                Expect::Bound(_) => "bound",
+                Expect::RefusedVersion(_) => "refused_version",
+                Expect::RefusedScope => "refused_scope",
+                Expect::Found(_) => "found",
+                Expect::Content(_) => "content",
+                Expect::Changed(_) => "changed",
+                Expect::Missing => "missing",
+                Expect::Denied => "denied",
+                Expect::Unavailable => "unavailable",
+                Expect::Ended => "ended",
+                Expect::Rejected => "rejected",
+                Expect::SameAs(_) => "same_as",
+                Expect::Dropped(_) => "dropped",
+            }
+        }
+
+        fn the_match_rule_and_the_hook() {
+            let id = ScopeId::mint(Timestamp::from_millis(1), 7).expect("an id");
+            let budget = Budget::capped_at(Cost::from_billionths(0));
+            let root = Scope::new(
+                id,
+                Authority::empty(),
+                budget,
+                CompartmentId::of(id),
+                Timestamp::from_millis(1),
+            );
+            let who = Identity::of_chain([&root]).expect("a root scope");
+            let name = |text: &str| SourceName::new(text).expect("a name");
+            let key = |text: &str| MemoryKey::new(text).expect("a key");
+            let provider = Arc::new(InMemoryRetrieval::default());
+            let record = |source: &str, at: &str, text: &str| {
+                provider.record(Entry {
+                    workspace: who.workspace(),
+                    source: name(source),
+                    key: key(at),
+                    content: Content::new(text.as_bytes().to_vec()),
+                    readers: BTreeSet::from([who.principal()]),
+                    provenance: Provenance::new("made by the case").expect("a provenance"),
+                })
+            };
+            for (source, at, text) in [
+                ("notes", "b-one", "qq once"),
+                ("notes", "a-three", "qq qq qq"),
+                ("notes", "c-none", "zz"),
+                ("notes", "d-one", "qq again"),
+                ("decisions", "a-one", "qq here"),
+            ] {
+                assert_eq!(
+                    record(source, at, text).as_str(),
+                    "r1",
+                    "SP-5: a count for each key"
+                );
+            }
+            let mut draws = 0;
+            let mut call = || {
+                draws += 1;
+                let id = CorrelationId::mint(Timestamp::from_millis(0), draws).expect("an id");
+                Call {
+                    id,
+                    deadline: Timestamp::from_millis(100),
+                }
+            };
+            let asked = BindRequest {
+                call: call(),
+                identity: who,
+                sources: [name("notes"), name("decisions")].into(),
+                operations: [Operation::Find, Operation::Read].into(),
+                session: None,
+                versions: [1].into(),
+            };
+            let now = Timestamp::from_millis(100);
+            let binding: Binding = match provider.bind(&asked).accept(&asked.call, now) {
+                Ok(BindAnswer::Bound(binding)) => {
+                    asked.take(binding).expect("a binding within its request")
+                }
+                Ok(BindAnswer::Refused(refusal)) => panic!("{refusal:?}"),
+                Err(dropped) => panic!("{dropped:?}"),
+            };
+            let claim = Key::Claim(ClaimId::mint(Timestamp::from_millis(1), 9).expect("an id"));
+            let text = Statement::new("qq record").expect("a text");
+            let candidate = Candidate {
+                key: claim.clone(),
+                version: 4,
+                text,
+            };
+            let mut find = |sources: &[&str], candidates: Vec<Candidate>| {
+                let request = FindRequest {
+                    call: call(),
+                    binding: binding.id().clone(),
+                    query: Query::new("qq").expect("a query"),
+                    sources: sources.iter().map(|source| name(source)).collect(),
+                    candidates,
+                    limit: PageLimit::new(8).expect("a limit"),
+                };
+                match provider.find(&request).accept(&request.call, now, &binding) {
+                    Ok(FindAnswer::Found(found)) => found.hits,
+                    other => panic!("{other:?}"),
+                }
+            };
+            let memory = |source: &str, at: &str| {
+                Hit::Memory(
+                    name(source),
+                    key(at),
+                    Revision::new("r1").expect("a revision"),
+                )
+            };
+            let one = [
+                memory("notes", "a-three"),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+            ];
+            assert_eq!(
+                find(&["notes"], Vec::new()),
+                one,
+                "SP-5 row 1: more occurrences first, then key bytes"
+            );
+            let two = vec![
+                memory("notes", "a-three"),
+                Hit::Record(claim, 4),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+                memory("decisions", "a-one"),
+            ];
+            assert_eq!(
+                find(&["notes", "decisions"], vec![candidate]),
+                two,
+                "SP-5 row 2: candidates, then sources as asked"
+            );
+            let three = vec![
+                memory("notes", "a-three"),
+                memory("decisions", "a-one"),
+                memory("notes", "b-one"),
+                memory("notes", "d-one"),
+            ];
+            assert_eq!(
+                find(&["decisions", "notes"], Vec::new()),
+                three,
+                "SP-5 row 3: the request's order turns the tie"
+            );
+
+            let runs = Arc::new(AtomicUsize::new(0));
+            let (watched, counted) = (Arc::downgrade(&provider), Arc::clone(&runs));
+            provider.on_call(Box::new(move || {
+                let provider = Weak::upgrade(&watched).expect("the provider stands");
+                let run = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                assert_eq!(
+                    provider.requests().len(),
+                    3 + 1 + run,
+                    "SP-4 row 3: the call in flight is logged"
+                );
+                provider.delete(
+                    who.workspace(),
+                    SourceName::new("notes").expect("a name"),
+                    MemoryKey::new("b-one").expect("a key"),
+                );
+            }));
+            let read = ReadRequest {
+                call: call(),
+                binding: binding.id().clone(),
+                source: name("notes"),
+                key: key("b-one"),
+                expected: Revision::new("r1").expect("a revision"),
+            };
+            let answer = provider.read(&read).accept(&read.call, now, &binding);
+            assert_eq!(
+                answer,
+                Ok(ReadAnswer::Missing),
+                "SP-4 row 3: the answer reads the state the hook left"
+            );
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                1,
+                "SP-4 row 3: the hook runs once in each call"
+            );
+            let later = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&later);
+            provider.on_call(Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+            let _ = provider.read(&ReadRequest {
+                call: call(),
+                ..read
+            });
+            assert_eq!(
+                (runs.load(Ordering::SeqCst), later.load(Ordering::SeqCst)),
+                (1, 1),
+                "SP-4 row 4"
+            );
         }
     }
 
