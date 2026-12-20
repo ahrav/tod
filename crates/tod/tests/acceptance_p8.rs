@@ -2207,10 +2207,10 @@ mod acceptance {
                     "UPDATE meta SET form_level = 2",
                 ),
                 (
-                    "PRAGMA user_version = 4",
+                    "PRAGMA user_version = 5",
                     "layout",
-                    (4, 3),
-                    "PRAGMA user_version = 3",
+                    (5, 4),
+                    "PRAGMA user_version = 4",
                 ),
             ];
             for (plant, number, (new, own), undo) in rows {
@@ -2239,7 +2239,7 @@ mod acceptance {
 
         #[test]
         fn tod_version_prints_the_build_and_the_levels() {
-            let line = "version build=0.1.0 form_level=2 records_layout=3 spool_layout=1\n";
+            let line = "version build=0.1.0 form_level=2 records_layout=4 spool_layout=1\n";
             assert_eq!(
                 tod(words(&["version"])),
                 (0, line.to_owned(), String::new())
