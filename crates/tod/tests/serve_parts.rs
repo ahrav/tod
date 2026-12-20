@@ -158,6 +158,7 @@ fn fns() -> HostFns {
         umask: || Some(0o022),
         file_limit: || Some(u64::MAX),
         sync: fs::File::sync_all,
+        pause: |_| {},
     }
 }
 
@@ -876,6 +877,7 @@ mod sv_02_args_refused_line {
 
 mod sv_05_setup_acts_by_what_it_finds {
     use super::*;
+    use std::{cell::RefCell, time::Duration};
 
     #[test]
     fn no_data_builds_data_with_its_four_parts() {
@@ -2007,6 +2009,137 @@ mod sv_05_setup_acts_by_what_it_finds {
         ];
         assert_eq!(*locked(&seen), expected);
         case.finish(&[], &[]);
+    }
+
+    fn paused(pause: fn(Duration)) -> HostFns {
+        HostFns { pause, ..fns() }
+    }
+
+    const ALONE: &str = "TOD_SERVE_PARTS_SV05_ALONE";
+    const ENTERED: &str = "@sv05 alone";
+
+    fn reran_alone(name: &str) -> bool {
+        let (_, module) = module_path!().split_once("::").expect("the case's module");
+        let name = format!("{module}::{name}");
+        let thread = std::thread::current();
+        let caller = thread.name().expect("the test case's name");
+        let flags = ["--include-ignored", "--nocapture", "--test-threads=1"];
+        let exact = ["--exact", caller].into_iter().chain(flags);
+        if let Ok(parent) = std::env::var(ALONE)
+            && std::env::args_os().skip(1).eq(exact)
+        {
+            assert_eq!(parent, caller, "the guard names its own case");
+            assert_eq!(name, caller, "the guard names its own case");
+            println!("\n{ENTERED}");
+            return false;
+        }
+        let ran =
+            std::process::Command::new(std::env::current_exe().expect("the test binary's path"))
+                .args(["--exact", &name])
+                .args(flags)
+                .env(ALONE, caller)
+                .output()
+                .expect("the isolated case runs");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let err = String::from_utf8_lossy(&ran.stderr);
+        let entered = out.lines().filter(|line| *line == ENTERED).count();
+        assert_eq!(
+            (ran.status.code(), entered),
+            (Some(0), 1),
+            "{name}: {}\n{out}\n{err}",
+            ran.status
+        );
+        eprint!("{err}");
+        true
+    }
+
+    #[test]
+    fn a_start_waits_for_a_word_s_lease_and_goes_on() {
+        if reran_alone("a_start_waits_for_a_word_s_lease_and_goes_on") {
+            return;
+        }
+
+        thread_local! {
+            static LEASE: RefCell<Option<tod::stores::Lock>> = const { RefCell::new(None) };
+            static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+        }
+        fn released(pause: Duration) {
+            PAUSES.with_borrow_mut(|pauses| pauses.push(pause));
+            if PAUSES.with_borrow(Vec::len) == 3 {
+                drop(LEASE.take());
+            }
+        }
+        let case = Case::new("setup-lease-waits");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let lease = tod::stores::lock(&case.data()).expect("the word's lease");
+        LEASE.set(Some(lease));
+        let opened = set_up_with(&case, START, paused(released), &no_stops());
+        drop(opened.expect("the set-up takes the lease at its fourth ask"));
+        assert_eq!(PAUSES.take(), [setup::LEASE_PAUSE; 3]);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_lease_held_past_the_bound_ends_the_set_up_with_stores() {
+        if reran_alone("a_lease_held_past_the_bound_ends_the_set_up_with_stores") {
+            return;
+        }
+
+        thread_local! {
+            static PAUSES: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
+        }
+        fn counted(pause: Duration) {
+            PAUSES.with_borrow_mut(|pauses| pauses.push(pause));
+        }
+        let case = Case::new("setup-lease-bound");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let data = case.data();
+        let lease = tod::stores::lock(&data).expect("the word's lease");
+        let parts = ["blobs", "records", "spool"].map(|part| data.join(part));
+        let watched = [&[data.clone()][..], &parts[..]].concat();
+        let start = || set_up_with(&case, START, paused(counted), &no_stops()).err();
+        let (refused, used) = uses(&case, &watched, start);
+        assert_eq!(refused, Some(Reason::Stores));
+        let bound = usize::try_from(setup::LEASE_TRIES).expect("a count");
+        let figures = (setup::LEASE_TRIES, setup::LEASE_PAUSE);
+        assert_eq!(figures, (2_000, Duration::from_millis(1)), "entry 382");
+        assert_eq!(PAUSES.take(), vec![setup::LEASE_PAUSE; bound]);
+        assert_eq!(used, watch::looked(&data), "one open and one close of data");
+        drop(lease);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_lease_won_on_a_moved_data_ends_the_set_up_with_stores() {
+        if reran_alone("a_lease_won_on_a_moved_data_ends_the_set_up_with_stores") {
+            return;
+        }
+
+        thread_local! {
+            static LEASE: RefCell<Option<(tod::stores::Lock, PathBuf)>> =
+                const { RefCell::new(None) };
+        }
+        fn swapped(_: Duration) {
+            let (_word, tod) = LEASE.take().expect("the word's lease");
+            for (from, to) in [("data", "moved"), ("other", "data")] {
+                fs::rename(tod.join(from), tod.join(to)).expect("a move");
+            }
+        }
+        let case = Case::new("setup-lease-moved");
+        let [data, other, moved] = ["data", "other", "moved"].map(|name| case.tod().join(name));
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        fs::rename(&data, &other).expect("data moves aside");
+        drop(set_up(&case, &no_stops()).expect("a second build"));
+        let lease = tod::stores::lock(&data).expect("the word's lease");
+        LEASE.set(Some((lease, case.tod())));
+        let watched = ["blobs", "records", "spool"].map(|part| other.join(part));
+        let start = || set_up_with(&case, START, paused(swapped), &no_stops()).err();
+        let (refused, used) = uses(&case, &watched, start);
+        assert_eq!(refused, Some(Reason::Stores));
+        assert!(used.is_empty(), "no open of the other data: {used:?}");
+        drop(set_up(&case, &no_stops()).expect("the other data opens"));
+        let compartment = CompartmentId::of(case.scope());
+        case.finish_parts(&[(data, compartment), (moved, compartment)], &[], &[]);
     }
 }
 
@@ -3223,6 +3356,57 @@ mod cq_17_one_lock_a_directory_at_a_time {
             Some(Unlocked::Failed(ErrorKind::NotADirectory))
         );
         case.finish(&[file, alias], &[moved]);
+    }
+
+    #[test]
+    fn a_lock_that_asks_again_pauses_only_behind_a_held_lock() {
+        let case = Case::new("lock-again");
+        let (dir, file) = (case.dir().join("held"), case.dir().join("file"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(&file, "x").expect("a regular file");
+        let first = stores::lock(&dir).expect("the first lock");
+        let (held, mut pauses) = (Some(Unlocked::Held), 0);
+        let once = stores::lock_within(&dir, 0, || pauses += 1).err();
+        assert_eq!((once, pauses), (held, 0), "no further try");
+        let twice = stores::lock_within(&dir, 2, || pauses += 1).err();
+        assert_eq!((twice, pauses), (held, 2), "two further tries");
+        let failed = stores::lock_within(&file, 2, || pauses += 1).err();
+        let refused = Some(Unlocked::Failed(ErrorKind::NotADirectory));
+        assert_eq!((failed, pauses), (refused, 2), "no directory");
+        let (mut first, mut asked) = (Some(first), 0);
+        let last = stores::lock_within(&dir, 1, || drop((asked += 1, first.take())));
+        let last = last.expect("the ask behind the last pause takes the lock");
+        assert_eq!(asked, 1, "one pause behind the held lock");
+        assert_eq!(stores::lock(&dir).err(), held, "the last ask won");
+        drop(last);
+        drop(stores::lock_within(&dir, 2, || pauses += 1).expect("a free lock"));
+        assert_eq!(pauses, 2, "a free lock takes no pause");
+        case.finish(&[file], &[dir]);
+    }
+
+    #[test]
+    fn a_lock_won_behind_a_pause_stands_only_where_its_name_still_names_its_directory() {
+        let case = Case::new("lock-named");
+        let [dir, other, gone] = ["held", "other", "gone"].map(|name| case.dir().join(name));
+        let missing = Some(Unlocked::Failed(ErrorKind::NotFound));
+        fs::create_dir(&dir).expect("a directory");
+        fs::create_dir(&other).expect("another directory");
+        let mut word = stores::lock(&dir).ok();
+        let swap = || {
+            drop(word.take().expect("the held lock"));
+            fs::rename(&dir, &gone).expect("the held directory moves away");
+            fs::rename(&other, &dir).expect("another directory takes the name");
+        };
+        let swapped = stores::lock_within(&dir, 1, swap).err();
+        assert_eq!(swapped, missing, "the name denotes another directory");
+        let mut word = stores::lock(&dir).ok();
+        let leave = || {
+            drop(word.take().expect("the held lock"));
+            fs::rename(&dir, &other).expect("the held directory moves away");
+        };
+        let left = stores::lock_within(&dir, 1, leave).err();
+        assert_eq!(left, missing, "the name denotes no directory");
+        case.finish(&[], &[gone, other]);
     }
 }
 

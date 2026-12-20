@@ -114,6 +114,7 @@ pub fn fns() -> HostFns {
         umask: || Some(0o022),
         file_limit: || Some(u64::MAX),
         sync: fs::File::sync_all,
+        pause: |_| {},
     }
 }
 

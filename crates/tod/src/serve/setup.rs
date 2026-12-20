@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
@@ -29,6 +30,11 @@ use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocke
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+/// When `try_lock` on the data directory returns `WouldBlock`, `set_up` calls `HostFns::pause` with `LEASE_PAUSE`
+/// and retries `try_lock`, at most `LEASE_TRIES` times.
+pub const LEASE_TRIES: u32 = 2_000;
+/// `set_up` passes `LEASE_PAUSE` to `HostFns::pause` before each retry of `try_lock`.
+pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
 pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
@@ -80,6 +86,9 @@ pub struct Opened {
 
 /// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
 /// `UNLIMITED`. If either check fails, `set_up` returns `Err(Reason::Stores)`.
+/// When `try_lock` returns `WouldBlock` on an existing data directory, `set_up` calls `HostFns::pause` with
+/// `LEASE_PAUSE` before each of at most `LEASE_TRIES` retries. If `lock_within` returns an error, `set_up` returns
+/// `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,
@@ -119,8 +128,11 @@ pub fn set_up_named(
     })?;
     let (tod, data) = (layout.tod(), layout.data());
     let lease = match fs::symlink_metadata(data) {
-        Ok(found) if found.is_dir() => stores::lock(data)
-            .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?,
+        Ok(found) if found.is_dir() => {
+            let pause = || (fns.pause)(LEASE_PAUSE);
+            stores::lock_within(data, LEASE_TRIES, pause)
+                .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             on_xfs(fns, tod, Reason::Stores)?;
             let crowded = layout.crowded();

@@ -14,9 +14,14 @@ pub struct HostFns {
     pub umask: fn() -> Option<u32>,
     pub file_limit: fn() -> Option<u64>,
     pub sync: fn(&File) -> io::Result<()>,
+    /// When `try_lock` returns `WouldBlock` on the data directory, `set_up` calls `pause` with `setup::LEASE_PAUSE`
+    /// before retrying.
+    pub pause: fn(std::time::Duration),
 }
 
 impl HostFns {
+    /// `system` gives `std::thread::sleep` as `pause`, which blocks the calling thread for at least the given
+    /// duration.
     #[must_use]
     pub fn system() -> Self {
         Self {
@@ -24,6 +29,7 @@ impl HostFns {
             umask,
             file_limit,
             sync: File::sync_all,
+            pause: std::thread::sleep,
         }
     }
 }

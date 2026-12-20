@@ -3,8 +3,8 @@
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
 //!
-//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
-//! to their caller.
+//! A caller takes an exclusive advisory lock on a directory through `lock` or `lock_within`; `create` and `open`
+//! leave every lock to their caller.
 
 use std::fmt;
 use std::fs::{self, DirBuilder, File, Metadata, Permissions, TryLockError};
@@ -276,7 +276,8 @@ pub struct Lock {
 pub enum Unlocked {
     /// Another open of the directory holds its lock.
     Held,
-    /// Resolving or opening the directory, or the lock call, failed with this kind.
+    /// The directory or lock operation failed with this kind. `NotFound` also means that a retry acquired the
+    /// lock on a directory whose path now names a different directory.
     Failed(ErrorKind),
 }
 
@@ -290,14 +291,39 @@ pub enum Unlocked {
 /// `lock` returns `Held` where another open of the directory holds its lock, and `Failed` with the error's kind
 /// where `dir` does not resolve or open as a directory or where the lock call fails.
 pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
+    lock_within(dir, 0, || {})
+}
+
+/// `lock_within` opens `dir` once and uses that one descriptor for every ask of the lock. Where another open of
+/// the directory holds the lock, it calls `pause` and asks again, at most `tries` more times.
+///
+/// # Errors
+///
+/// `lock_within` returns `Held` where another open still holds the lock at its last ask, and `Failed` with the
+/// error's kind at once where `dir` does not resolve or open as a directory or where a lock call fails.
+pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lock, Unlocked> {
     let failed = |error: io::Error| Unlocked::Failed(error.kind());
     let path = resolve(dir).map_err(failed)?.join(".");
-    let dir = File::open(path).map_err(failed)?;
-    match dir.try_lock() {
-        Ok(()) => Ok(Lock { _dir: dir }),
-        Err(TryLockError::WouldBlock) => Err(Unlocked::Held),
-        Err(TryLockError::Error(error)) => Err(failed(error)),
+    let dir = File::open(&path).map_err(failed)?;
+    let mut left = tries;
+    loop {
+        match dir.try_lock() {
+            Ok(()) if left == tries => return Ok(Lock { _dir: dir }),
+            Ok(()) => return named(dir, &path).map_err(failed),
+            Err(TryLockError::WouldBlock) if left > 0 => left -= 1,
+            Err(TryLockError::WouldBlock) => return Err(Unlocked::Held),
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+        pause();
     }
+}
+
+fn named(dir: File, path: &Path) -> io::Result<Lock> {
+    let (held, named) = (dir.metadata()?, fs::metadata(path)?);
+    if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+        return Ok(Lock { _dir: dir });
+    }
+    Err(ErrorKind::NotFound.into())
 }
 
 fn one_of_two(root: &Path) -> Result<bool, Error> {
