@@ -11,9 +11,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event, Key,
-    Position, Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task,
-    TaskId, Timestamp, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
+    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, Origin, Position,
+    RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId, SubjectKind,
+    Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -31,6 +32,16 @@ pub struct Fixture {
     pub sources: Vec<FixtureSource>,
     pub destinations: Vec<DestinationId>,
     pub subjects: usize,
+    /// A positive `links` value creates the `judges` compartment.
+    pub links: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged {
+    pub compartment: CompartmentId,
+    pub grant: Authority,
+    pub narrowed: Authority,
+    pub last: Vec<ClaimId>,
 }
 
 pub struct Filled {
@@ -103,6 +114,7 @@ pub struct World {
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
+    judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
     names: Arc<Mutex<Names>>,
@@ -152,12 +164,16 @@ impl World {
         host.record_store().set(start);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
+        let judges = (fixture.links > 0).then(|| CompartmentId::of(checked(scope())));
         let root = scope().ok_or(CommitError::Invalid)?;
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
         let publish = fixture.destinations.iter().cloned();
-        let authority = publish.fold(authority, Authority::with_publish);
+        let narrowed = publish.fold(authority, Authority::with_publish);
+        let authority = judges
+            .into_iter()
+            .fold(narrowed.clone(), Authority::with_read);
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let grant =
             |id: ScopeId| Scope::new(id, authority.clone(), budget, CompartmentId::of(id), start);
@@ -178,6 +194,51 @@ impl World {
             let subject = Subject::new(id, finding.clone(), root, CompartmentId::of(root), start);
             Record::Subject(subject)
         }));
+        let judged = judges.map(|compartment| {
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let statement = Statement::new("the verifier ran the copy this result cites");
+            let statement = statement.expect("a valid statement");
+            let mut last = Vec::new();
+            for (at, &finding) in subjects.iter().enumerate() {
+                let mut links: Vec<LinkId> = (0..fixture.links)
+                    .map(|_| checked(LinkId::mint(start, entropy.next_u128())))
+                    .collect();
+                links.sort_unstable();
+                for (n, id) in links.into_iter().enumerate() {
+                    let copy = EvidenceRef::Blob(ContentHash::of(format!("{at}/{n}").as_bytes()));
+                    let from = checked(SubjectId::mint(start, entropy.next_u128()));
+                    let owner = Origin::Owner;
+                    let mut link = Link::new(
+                        id,
+                        from,
+                        finding,
+                        kind.clone(),
+                        owner,
+                        root,
+                        compartment,
+                        start,
+                    );
+                    link.evidence = vec![copy];
+                    let result = checked(ClaimId::mint(start, entropy.next_u128()));
+                    let run = checked(RunId::mint(start, entropy.next_u128()));
+                    let said = statement.clone();
+                    let mut claim =
+                        Claim::new(result, finding, said, run, false, root, compartment, start);
+                    claim.state = ClaimState::Verified;
+                    claim.evidence = vec![copy];
+                    records.extend([Record::Link(link), Record::Claim(claim)]);
+                    if n + 1 == fixture.links {
+                        last.push(result);
+                    }
+                }
+            }
+            Judged {
+                compartment,
+                grant: authority.clone(),
+                narrowed: narrowed.clone(),
+                last,
+            }
+        });
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
@@ -198,6 +259,7 @@ impl World {
             host,
             fixture,
             subjects,
+            judged,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
             names: Arc::new(Mutex::new(names)),
@@ -213,6 +275,10 @@ impl World {
 
     pub const fn fixture(&self) -> &Fixture {
         &self.fixture
+    }
+
+    pub const fn judged(&self) -> Option<&Judged> {
+        self.judged.as_ref()
     }
 
     pub(crate) fn read(&self, key: &Key) -> Option<Record> {
@@ -505,6 +571,7 @@ pub(crate) mod testing {
             sources: vec![source(0), source(1)],
             destinations: vec![to(0), to(1)],
             subjects: 2,
+            links: 0,
         }
     }
 
@@ -926,6 +993,7 @@ mod tests {
             destinations,
             sources: vec![],
             subjects: 0,
+            links: 0,
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
