@@ -88,9 +88,15 @@ the lock is added; #364's entry asks a later step that makes an index on a stand
 and the step's time below is the weighing. A rebuild of the table would write every row where this step reads
 it, and was not taken.
 
-The third step's log budget keeps its statement. A raise from layout 2 now runs the fourth step in the third's
-transaction, and its log holds one frame more, the new index's root: `32 + 444 * 4_120` bytes where #364's case
-read `32 + 443 * 4_120`.
+The third step keeps its log budget. On its test store the fourth step adds one frame, the new index's root:
+`32 + 444 * 4_120` bytes where #364's case read `32 + 443 * 4_120`.
+
+Under the write lock, the fourth step reserves room for the existing log, the commit frame and sector padding.
+It uses the remaining room to cap SQLite's page numbers for the transaction. Repeated spills of the same page
+overwrite its uncommitted frame. This bounds the log a replacement worker may need to open after a crash. If the
+existing database already exceeds the page limit, the open returns `LogBudget` even if no task needs an update.
+If the index needs another page beyond the limit, SQLite returns `Full` and the transaction rolls back. A
+successful migration restores the connection's original page limit before the handle serves requests.
 
 Once the step commits, a binary whose steps end at layout 3 refuses a fresh open of the store with
 `OpenError::NewerLayout { found: 4, known: 3 }`: putting the earlier binary back does not undo the step. Each open

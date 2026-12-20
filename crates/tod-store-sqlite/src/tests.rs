@@ -1813,6 +1813,75 @@ mod adapter {
     }
 
     #[test]
+    fn the_fourth_step_refuses_a_log_with_no_room_for_a_commit() {
+        for call in ["open", "from_connection"] {
+            let dir = layout_subjects("fourth-no-room", 3, 1, "");
+            crate::FRAMES.with(|bound| bound.set(1));
+            let answer = if call == "open" {
+                SqliteStore::open(&dir, clock()).map(drop)
+            } else {
+                SqliteStore::from_connection(connect(&dir), clock()).map(drop)
+            };
+            assert!(
+                matches!(
+                    answer,
+                    Err(crate::OpenError::LogBudget {
+                        step: crate::FOURTH_BUDGET,
+                        ..
+                    })
+                ),
+                "{call}: {answer:?}"
+            );
+            let state = super::state(&connect(&dir));
+            assert_eq!((state.1, (state.2).1), (3, 3), "{call}");
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_fourth_step_enforces_the_page_limit_and_restores_the_adopted_limit() {
+        let dir = layout_subjects("fourth-page-limit", 3, 1, "PRAGMA page_size=4096;");
+        let connection = connect(&dir);
+        connection
+            .execute_batch("VACUUM")
+            .expect("remove free pages");
+        let pages: u32 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("read the compact store's page count");
+        drop(connection);
+        let reserved = 1 + if cfg!(target_os = "nto") { 16 } else { 1 };
+        let frames = ((u64::from(pages) + reserved) * 4120).div_ceil(536);
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let answer = SqliteStore::open(&dir, clock()).map(drop);
+        assert!(
+            matches!(
+                answer,
+                Err(crate::OpenError::Failed {
+                    class: ErrorClass::Full,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        assert!(log_bytes(&dir) <= crate::admitted());
+        let connection = connect(&dir);
+        assert_eq!(super::state(&connection).1, 3);
+        connection
+            .execute_batch("PRAGMA max_page_count=54321")
+            .expect("set the adopted limit");
+        crate::FRAMES.with(|bound| bound.set(frames + 1024));
+        let store = SqliteStore::from_connection(connection, clock()).expect("room for the index");
+        let inner = store.inner.lock().expect("lock");
+        let limit: u32 = super::live(&inner)
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .expect("read the restored limit");
+        assert_eq!(limit, 54321);
+        drop(inner);
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
     fn the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens() {
         let dir = layout_2_subjects("budget-fits", 2_000);
         let budget = step_budget(&dir);

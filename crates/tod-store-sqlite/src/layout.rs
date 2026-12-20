@@ -116,6 +116,10 @@ pub(crate) fn third_pending(steps: &[&str], current: usize) -> bool {
     steps[current..].contains(&STEP_3)
 }
 
+pub(crate) fn fourth_pending(steps: &[&str], current: usize) -> bool {
+    steps[current..].contains(&STEP_4)
+}
+
 /// Each cell retains its SQLite storage class, so TEXT and BLOB values with identical bytes compare unequal.
 pub(crate) type SchemaRow = [(Type, Vec<u8>); 4];
 
