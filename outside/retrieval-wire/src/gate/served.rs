@@ -104,13 +104,28 @@ impl Backed {
         }
     }
 
-    pub fn expose(&self, principal: &'static str) {
+    /// When `fresh` is true, `expose` rereads the task row once on `CommitError::Fenced` and reports `TaskCancelled` if the row shows `TaskState::Cancelled`; otherwise it reports `LeaseLost`.
+    pub fn expose(&self, principal: &'static str, fresh: bool) {
         self.during(Phase::Expose, || {
             let world = self.world();
             let Some(lease) = world.leases.get(principal) else {
                 return;
             };
             let key = RowKey::Task(lease.task);
+            let lost = || {
+                if !fresh {
+                    return KernelError::LeaseLost;
+                }
+                let cancelled = |row: &Record| match row {
+                    Record::Task(task) => task.state == TaskState::Cancelled,
+                    _ => false,
+                };
+                let row = world.store.get(&key).ok().flatten();
+                match row.is_some_and(|row| cancelled(row.record())) {
+                    true => KernelError::TaskCancelled,
+                    false => KernelError::LeaseLost,
+                }
+            };
             for _ in 0..PASSES {
                 let row = match world.store.get(&key) {
                     Ok(Some(row)) => row,
@@ -131,7 +146,7 @@ impl Backed {
                 let error = match world.store.commit(put) {
                     Ok(()) => return,
                     Err(CommitError::Conflict(_)) => continue,
-                    Err(CommitError::Fenced(_)) => KernelError::LeaseLost,
+                    Err(CommitError::Fenced(_)) => lost(),
                     Err(CommitError::Invalid) => KernelError::TooLarge,
                     Err(_) => KernelError::Unavailable,
                 };

@@ -22,7 +22,7 @@ use tod_core::ports::record_store::{
     CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction,
 };
 use tod_core::records::{
-    EffectKind, Key as RowKey, OperationState, Scope, Statement, Task, WorkerId,
+    EffectKind, Key as RowKey, OperationState, Scope, Statement, Task, TaskState, WorkerId,
 };
 use tod_core::verbs::{Denial, EffectRequest, LEASE_TERM_MS};
 use tod_kernel::{DenialKind, Kernel, KernelError};
@@ -1209,4 +1209,51 @@ fn lease_with_a_check_ahead_of_the_bind_no_request_leaves_under_a_lease_taken_in
     assert_eq!(seen.error, None);
     assert_eq!(seen.items, RANKED);
     assert_eq!(seen.spent[Phase::Lease as usize].gets, 14);
+}
+
+fn ruled(each: Each) -> Each {
+    each.checking_the_lease()
+        .checking_the_lease_ahead_of_the_bind()
+        .checking_the_lease_last()
+}
+
+fn at_home_with_a_fresh_read(held: &mut Held) {
+    at_home(held);
+    held.fresh_at_fence = true;
+}
+
+#[test]
+fn lease_a_cancel_between_the_check_behind_a_read_and_the_put_is_met_at_the_refused_fence() {
+    let mut rig = rig_of(at_home, ruled);
+    rig.gate.lay(Kind::Put, Change::Cancel);
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::LeaseLost);
+    assert_eq!(requests(&rig.world), (1, 1, 1), "no Read follows the first");
+    let (after, _) = rig.task(ANA);
+    assert_eq!(after.state, TaskState::Cancelled);
+    assert_eq!(facts(&after), (false, false));
+    let put = seen.spent[Phase::Expose as usize];
+    assert_eq!((put.gets, put.commits, put.refused), (1, 0, 1));
+
+    let mut fresh = rig_of(at_home_with_a_fresh_read, ruled);
+    fresh.gate.lay(Kind::Put, Change::Cancel);
+    let seen = fresh.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::TaskCancelled);
+    assert_eq!(requests(&fresh.world), (1, 1, 1));
+    let put = seen.spent[Phase::Expose as usize];
+    assert_eq!((put.gets, put.commits, put.refused), (2, 0, 1));
+
+    let mut taken = rig_of(at_home_with_a_fresh_read, ruled);
+    taken.gate.lay(Kind::Put, Change::Take);
+    let seen = taken.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::LeaseLost);
+    let put = seen.spent[Phase::Expose as usize];
+    assert_eq!((put.gets, put.commits, put.refused), (2, 0, 1));
+
+    let mut held = rig_of(at_home_with_a_fresh_read, ruled);
+    let seen = held.step(ANA, &need(&ALL, 9));
+    assert_eq!(seen.error, None);
+    assert_eq!(seen.items, RANKED);
+    let put = seen.spent[Phase::Expose as usize];
+    assert_eq!((put.gets, put.commits, put.refused), (5, 1, 0));
 }

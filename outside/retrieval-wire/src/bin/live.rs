@@ -96,7 +96,8 @@ fn wait(epoch: Instant, go: &AtomicU64, offset: u64) {
     }
 }
 
-fn play(cell: Cell, lay: Lay, on: &Store, ports: &Ports, renew_at: u64, loss_at: u64) -> Call {
+fn play(cell: Cell, lay: Lay, on: &Store, ports: &Ports, at: [u64; 3]) -> Call {
+    let [lead, renew_at, loss_at] = at;
     let mut made = set(lay, on, ports);
     let Hands {
         holder,
@@ -150,7 +151,7 @@ fn play(cell: Cell, lay: Lay, on: &Store, ports: &Ports, renew_at: u64, loss_at:
     });
     let start = nanos(epoch) + 300_000;
     go.store(start, Ordering::SeqCst);
-    while nanos(epoch) < start {
+    while nanos(epoch) < start + lead {
         std::hint::spin_loop();
     }
     let began = nanos(epoch);
@@ -202,6 +203,7 @@ struct Tally {
     refused: BTreeMap<String, u64>,
     answered: u64,
     other: BTreeMap<String, u64>,
+    in_flight: u64,
     behind_call: [u64; 2],
     behind_check: [u64; 2],
     meets_check: [u64; 2],
@@ -313,8 +315,8 @@ impl Tally {
             }
             (None, last) => {
                 let class = match last {
-                    _ if loss.began > call.ended => &mut self.behind_call,
-                    Some(last) if loss.began > last.1 => &mut self.behind_check,
+                    _ if loss.ended > call.ended => &mut self.behind_call,
+                    Some(last) if loss.ended > last.1 => &mut self.behind_check,
                     Some(last) if loss.ended >= last.0 => &mut self.meets_check,
                     _ => {
                         faults += 1;
@@ -323,13 +325,16 @@ impl Tally {
                 };
                 class[0] += 1;
                 class[1] += u64::from(call.items > 0);
+                let flying = last.is_some_and(|last| loss.began < last.0);
+                self.in_flight += u64::from(flying);
             }
         }
         self.keep(call, faults);
     }
 
     fn keep(&mut self, call: &Call, faults: u64) {
-        if faults > 0 && self.traces.len() < 4 {
+        let every = std::env::var_os("LIVE_TRACE").is_some();
+        if every || (faults > 0 && self.traces.len() < 4) {
             self.traces.push(trace(call));
         }
     }
@@ -345,48 +350,65 @@ fn pair(class: [u64; 2]) -> String {
     format!("{}\t{}", class[0], class[1])
 }
 
-fn run(on: &Store, kept: usize, home: bool, calls: usize, seed: u64, ports: &Ports) {
-    let lay = Lay {
-        kept,
-        home,
-        down: false,
-        ruled: true,
-    };
+fn verb(call: &Call) -> u64 {
+    call.loss.as_ref().map_or(0, |loss| loss.ended - loss.began)
+}
+
+fn run(on: &Store, lay: Lay, calls: usize, seed: u64, ports: &Ports) {
     let mut rng = Rng(seed | 1);
-    let quiet = Cell {
-        renews: false,
-        loss: None,
-    };
-    let first: Vec<Call> = (0..15).map(|_| play(quiet, lay, on, ports, 0, 0)).collect();
+    let cell = |renews: bool, loss: Option<Loss>| Cell { renews, loss };
+    let first: Vec<Call> = (0..15)
+        .map(|_| play(cell(false, None), lay, on, ports, [0; 3]))
+        .collect();
     let whole = first[0].items;
     let lengths: Vec<u64> = first.iter().map(|call| call.ended - call.began).collect();
     let plain = middle(&lengths);
-    let renewing = Cell {
-        renews: true,
-        loss: None,
-    };
     let lengths: Vec<u64> = (0..15)
-        .map(|_| play(renewing, lay, on, ports, rng.below(plain), 0))
+        .map(|_| play(cell(true, None), lay, on, ports, [0, rng.below(plain), 0]))
         .map(|call| call.ended - call.began)
         .collect();
     let long = middle(&lengths);
-    let stand = if home { "at home" } else { "apart" };
+    let lead_of = |loss: Loss| {
+        let verbs: Vec<u64> = (0..9)
+            .map(|_| verb(&play(cell(false, Some(loss)), lay, on, ports, [0; 3])))
+            .collect();
+        middle(&verbs)
+    };
+    let leads = [lead_of(Loss::Take), lead_of(Loss::Cancel)];
+    let stand = if lay.home { "at home" } else { "apart" };
+    let fresh = if lay.fresh {
+        "one more read"
+    } else {
+        "LeaseLost"
+    };
     for loss in [None, Some(Loss::Take), Some(Loss::Cancel)] {
         for renews in [false, true] {
-            let cell = Cell { renews, loss };
+            let cell = cell(renews, loss);
             let span = if renews { long } else { plain };
+            let lead = match loss {
+                None => 0,
+                Some(Loss::Take) => leads[0],
+                Some(Loss::Cancel) => leads[1],
+            };
             let mut tally = Tally::default();
             for _ in 0..calls {
-                let (renew_at, loss_at) = (rng.below(plain), rng.below(span + span / 8));
-                let call = play(cell, lay, on, ports, renew_at, loss_at);
+                let at = [
+                    lead,
+                    lead + rng.below(plain),
+                    rng.below(lead + span + span / 8),
+                ];
+                let call = play(cell, lay, on, ports, at);
                 tally.judge(&call, cell, whole);
             }
             println!(
-                "live\t{}\t{kept}\t{stand}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "live\t{}\t{}\t{stand}\t{}\t{fresh}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 on.name(),
+                lay.kept,
+                lay.pause_micros,
                 cell.name(),
                 tally.calls,
                 middle(&tally.lengths) / 1_000,
+                lead / 1_000,
                 tally.renewals,
                 tally.renewals_inside,
                 kinds(&tally.renewal_errors),
@@ -398,17 +420,15 @@ fn run(on: &Store, kept: usize, home: bool, calls: usize, seed: u64, ports: &Por
                 pair(tally.behind_check),
                 pair(tally.meets_check),
                 pair(tally.ahead_of_check),
+                tally.in_flight,
                 tally.held_behind,
                 tally.left_behind_failed,
                 tally.left_unchecked,
                 kinds(&tally.unlike),
             );
             for trace in &tally.traces {
-                println!(
-                    "trace\t{}\t{kept}\t{stand}\t{}\t{trace}",
-                    on.name(),
-                    cell.name()
-                );
+                let (name, kept) = (on.name(), lay.kept);
+                println!("trace\t{name}\t{kept}\t{stand}\t{}\t{trace}", cell.name());
             }
         }
     }
@@ -421,11 +441,11 @@ fn main() {
     };
     let mut args = std::env::args().skip(1);
     let root = PathBuf::from(args.next().expect("a directory for the stores"));
-    let calls: usize = args.next().and_then(|text| text.parse().ok()).unwrap_or(50);
-    let seed: u64 = args.next().and_then(|text| text.parse().ok()).unwrap_or(1);
-    let only = args.next();
+    let mut number = |or: u64| args.next().and_then(|text| text.parse().ok()).unwrap_or(or);
+    let (calls, seed, pause_micros) = (number(50), number(1), number(0));
+    let (only, fresh) = (args.next(), args.next());
     println!(
-        "live\tstore\tkept claims\tthe claims stand\tthe holder\tthe second thread\tcalls\tthe call, microseconds: median\trenewals made\trenewals begun inside the call\tthe renewals' errors\tlosses that landed\tlosses refused, by kind\tcalls ended with the kernel's answer for the loss\tcalls ended with another error, by kind\tno error, the loss behind the call's end\twith evidence\tno error, the loss behind the last check\twith evidence\tno error, the loss meets the last check\twith evidence\tno error, the loss ahead of the last check\twith evidence\tchecks that answered held behind a landed loss\trequests behind a failed check\trequests with no check since the request before\tcalls with no landed loss unlike the whole call, by kind"
+        "live\tstore\tkept claims\tthe claims stand\tthe provider answers after, microseconds\tbehind a refused fence the put answers\tthe holder\tthe second thread\tcalls\tthe call, microseconds: median\tthe second thread starts ahead of the call by, microseconds\trenewals made\trenewals begun inside the call\tthe renewals' errors\tlosses that landed\tlosses refused, by kind\tcalls ended with the kernel's answer for the loss\tcalls ended with another error, by kind\tno error, the loss returned behind the call's end\twith evidence\tno error, the loss returned behind the last check\twith evidence\tno error, the loss returned inside the last check\twith evidence\tno error, the loss returned ahead of the last check\twith evidence\tno error, the loss in flight at the last check\tchecks that answered held behind a returned loss\trequests behind a failed check\trequests with no check since the request before\tcalls with no landed loss unlike the whole call, by kind"
     );
     let stores = match only.as_deref() {
         Some("memory") => vec![Store::Memory],
@@ -435,7 +455,15 @@ fn main() {
     for on in &stores {
         for kept in [1, 8] {
             for home in [false, true] {
-                run(on, kept, home, calls, seed, &ports);
+                let lay = Lay {
+                    kept,
+                    home,
+                    down: false,
+                    ruled: true,
+                    fresh: fresh.as_deref() == Some("fresh"),
+                    pause_micros,
+                };
+                run(on, lay, usize::try_from(calls).unwrap_or(50), seed, &ports);
             }
         }
     }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
+use tod_core::ports::record_store::{Expect, Record, RecordStore, TRANSACTION_BOUND, Transaction};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, Cost as Spent, DestinationId,
     FencingToken, Key as RowKey, RunId, Scope, ScopeId, Serves, Statement, SubjectId, Task, TaskId,
@@ -339,5 +339,53 @@ impl Backed {
     pub(super) fn fail<T>(&self, error: KernelError) -> Option<T> {
         locked(&self.fault).get_or_insert(error);
         None
+    }
+}
+
+impl World {
+    /// `fill` puts `count` claims of other subjects, eight to a subject, whose ids spread between the ids of the keys `c00` to `c61`.
+    pub fn fill(&self, count: usize) {
+        let origin = RunId::mint(at(), 0x500).expect("the start lies inside the id range");
+        let mut rows = Vec::with_capacity(TRANSACTION_BOUND);
+        for n in 0..count {
+            let slot = (n % 62) as u128;
+            let digits =
+                ((u128::from(b'0') + slot / 10) << 64) | ((u128::from(b'0') + slot % 10) << 56);
+            let tail = (n as u128 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) & ((1 << 56) - 1);
+            let draw = (u128::from(b'c') << 72) | digits | tail | 1;
+            let subject = SubjectId::mint(at(), 0x1000 + (n / 8) as u128);
+            let scope = scope_at(0x1_0000 + (n % 97) as u128);
+            let text = format!(
+                "filler claim {n}: the figure of subject {} moved by {} points in the period",
+                n / 8,
+                n % 13
+            );
+            let row = Claim::new(
+                ClaimId::mint(at(), draw).expect("the start lies inside the id range"),
+                subject.expect("the start lies inside the id range"),
+                Statement::new(&text).expect("a statement inside its bound"),
+                origin,
+                false,
+                scope,
+                CompartmentId::of(scope),
+                at(),
+            );
+            rows.push(Record::Claim(row));
+            if rows.len() == TRANSACTION_BOUND || n + 1 == count {
+                let mut put = Transaction::new();
+                for row in rows.drain(..) {
+                    put = put.put(row, Expect::Absent);
+                }
+                let done = self.observer.commit(put);
+                assert_eq!(done, Ok(()), "the observer's puts apply");
+            }
+        }
+    }
+
+    /// `clear` puts the principal's task row with both facts false.
+    pub fn clear(&self, principal: &str) {
+        let (mut row, _) = self.task_row(principal);
+        (row.exposed, row.read_private) = (false, false);
+        self.put(Record::Task(row));
     }
 }

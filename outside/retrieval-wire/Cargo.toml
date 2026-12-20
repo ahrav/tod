@@ -17,6 +17,7 @@ mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants", "dep:tod-host
 tod-core = { path = "../../crates/tod-core" }
 tod-kernel = { path = "../../crates/tod-kernel" }
 tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }
 
@@ -72,4 +73,12 @@ name = "gate_cost"
 
 [[bin]]
 name = "live"
+required-features = ["mutants"]
+
+[[bin]]
+name = "locked"
+required-features = ["mutants"]
+
+[[bin]]
+name = "big"
 required-features = ["mutants"]

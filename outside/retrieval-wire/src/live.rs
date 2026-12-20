@@ -25,6 +25,8 @@ pub struct Lay {
     pub home: bool,
     pub down: bool,
     pub ruled: bool,
+    pub fresh: bool,
+    pub pause_micros: u64,
 }
 
 pub struct Set {
@@ -52,6 +54,7 @@ pub fn set(lay: Lay, on: &Store, ports: &Ports) -> Set {
     for key in own.into_iter().filter(|key| lay.home && *key != Key("o3")) {
         base.homes.insert(key, ANA);
     }
+    (base.fresh_at_fence, base.pause_micros) = (lay.fresh, lay.pause_micros);
     gate.restore(&base);
     if lay.down {
         world.provider.controls.down.insert(OWN);

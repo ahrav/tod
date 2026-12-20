@@ -70,6 +70,8 @@ pub enum Kind {
     Read(u32),
     Walk,
     Close,
+    /// `Put` precedes the fenced put of `exposed`.
+    Put,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -88,6 +90,8 @@ pub struct Held {
     pub flagged: BTreeSet<Key>,
     pub loose_version: bool,
     pub deep: bool,
+    pub fresh_at_fence: bool,
+    pub pause_micros: u64,
     pub renewed: u32,
     pub taken: bool,
     pub cancelled: bool,
@@ -289,9 +293,14 @@ impl Gate {
     }
 
     pub fn expose(&self, principal: &'static str) {
-        self.held().exposed = true;
+        self.fire(Kind::Put);
+        let fresh = {
+            let mut held = self.held();
+            held.exposed = true;
+            held.fresh_at_fence
+        };
         if let Some(backed) = &self.backed {
-            backed.expose(principal);
+            backed.expose(principal, fresh);
         }
     }
 
@@ -343,6 +352,10 @@ impl Gate {
     /// Each scheduled change fires once, on the next matching request departure. `Kind::Read(n)` matches the nth read departure after `begin`, counting from 1.
     pub fn left(&self, request: &Request) {
         self.stamp(Met::Left, Instant::now());
+        let pause = self.held().pause_micros;
+        if pause > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(pause));
+        }
         let at = match request {
             Request::Bind(_) => Kind::Bind,
             Request::Find(_) => Kind::Find,
