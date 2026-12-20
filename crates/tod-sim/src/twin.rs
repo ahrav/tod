@@ -13,8 +13,11 @@ use tod_core::ports::record_store::{
 use tod_core::records::{CorrelationId, DeliveryId, EventId, Key, SourceId, TaskId, Timestamp};
 use tod_store_sqlite::{HostClock, SqliteStore};
 
+mod survey;
+
 pub const DIR: &str = "TOD_SIM_TWIN_DIR";
 pub const ANSWERS: &str = "TOD_SIM_TWIN_ANSWERS";
+pub const SURVEY: &str = "TOD_SIM_TWIN_SURVEY";
 
 const CLIP: usize = 1_500;
 
@@ -38,6 +41,8 @@ static HANDLES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNEQUAL: AtomicU64 = AtomicU64::new(0);
 static ROWS: AtomicU64 = AtomicU64::new(0);
+static SURVEYS: AtomicU64 = AtomicU64::new(0);
+static SURVEYED: AtomicU64 = AtomicU64::new(0);
 static CALLS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,8 @@ pub(crate) struct Mirror {
     memory: Arc<dyn RecordStore>,
     host: Option<SqliteStore>,
     calls: AtomicU64,
+    every: Option<u64>,
+    applied: AtomicU64,
 }
 
 fn clipped(text: &str) -> String {
@@ -72,6 +79,8 @@ impl Mirror {
             _ => Answers::Memory,
         };
         let ordinal = WORLDS.fetch_add(1, Ordering::Relaxed);
+        let every = std::env::var(SURVEY).ok();
+        let every = every.and_then(|every| every.parse().ok().filter(|&every: &u64| every > 0));
         let dir = Path::new(&base).join(format!("w{}-{ordinal}", std::process::id()));
         let read = Arc::clone(&memory);
         let clock: HostClock = Arc::new(move || {
@@ -87,7 +96,32 @@ impl Mirror {
             memory,
             host: Some(host),
             calls: AtomicU64::new(0),
+            every,
+            applied: AtomicU64::new(0),
         }))
+    }
+
+    fn survey(&self, host: &SqliteStore) -> Result<(), String> {
+        let reads = survey::survey(self.memory.as_ref(), host)?;
+        SURVEYS.fetch_add(1, Ordering::Relaxed);
+        SURVEYED.fetch_add(reads, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn applied(&self) {
+        let Some(every) = self.every else {
+            return;
+        };
+        let nth = self.applied.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth.is_multiple_of(every) {
+            let surveyed = self.survey(self.host());
+            if let Err(differs) = surveyed {
+                panic!(
+                    "twin: the survey behind applied commit {nth} has two answers: {}",
+                    clipped(&differs)
+                );
+            }
+        }
     }
 
     fn host(&self) -> &SqliteStore {
@@ -153,6 +187,16 @@ impl Mirror {
 impl Drop for Mirror {
     fn drop(&mut self) {
         if let Some(host) = self.host.take() {
+            if self.every.is_some()
+                && let Err(differs) = self.survey(&host)
+            {
+                UNEQUAL.fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "twin: the survey at the end of {} has two answers: {}",
+                    self.dir.display(),
+                    clipped(&differs),
+                );
+            }
             for kind in RecordKind::ALL {
                 let (memory, sqlite) = (self.memory.scan(kind), host.scan(kind));
                 if let Ok(rows) = &memory {
@@ -187,11 +231,13 @@ pub fn closing(status: u8, failed: u8) -> u8 {
         .map(|(method, count)| format!("{method}={}", load(count)))
         .collect();
     eprintln!(
-        "twin: worlds={} handles={} {} refused_commits={} end_rows={} unequal_kinds={}",
+        "twin: worlds={} handles={} {} refused_commits={} surveys={} survey_reads={} end_rows={} unequal_kinds={}",
         load(&WORLDS),
         load(&HANDLES),
         calls.join(" "),
         load(&REFUSED),
+        load(&SURVEYS),
+        load(&SURVEYED),
         load(&ROWS),
         load(&UNEQUAL),
     );
@@ -312,6 +358,10 @@ impl RecordStore for Twin {
         let memory = self.memory.commit(transaction.clone());
         let sqlite = self.sqlite.commit(transaction.clone());
         let call = || format!("commit {transaction:?}");
-        self.mirror.paired(COMMIT, &call, memory, sqlite)
+        let answer = self.mirror.paired(COMMIT, &call, memory, sqlite);
+        if answer.is_ok() {
+            self.mirror.applied();
+        }
+        answer
     }
 }
