@@ -30,8 +30,8 @@ chain holds a pause time or lacks the publish grant of the operation's destinati
 the event's key, fails where the store's scope holds a pause time, the event is absent, or the chain from the
 event's scope resolves and a scope of it holds a pause time. The engine sets the rule in the hook `after` of
 `impl Engine for Run`: at an applied commit under a `Dispatch(id)` mark whose puts hold operation `id` as
-`Dispatched`, and at an applied commit under a `Bind` mark whose puts hold a task row. `Run::judge` folds the
-rule's tally beside `evaluate`, with the oracle on alone, as for the two landed rules. A call of a slot with no
+`Dispatched`, and at an applied commit under a `Bind` mark whose puts hold a task row. With the oracle on,
+`Run::judge` joins the rule's tally to the other checks for that snapshot before it records the result. A call of a slot with no
 verb mark, the operator's own commit among them, sets no rule. The rule is the rig's and no predicate of the
 core: `crates/tod-core/src/predicates/` holds no function that reads a pause time or a publish grant, and the
 rule needs the verb's mark, which a function of one snapshot does not see.
@@ -47,10 +47,9 @@ in the order `burst`, `tasks`, `waits`, `authority`.
 **The oracle's entry.** `28-the-oracle-after-each-change.md` says: "All judging goes through one public entry,
 `engine::evaluate(report, ordinal, point)`, which the loop calls after a change and at a judged probe, the verdict
 calls at the end, and which a case of the edited values calls with values of its own." After a change whose hook
-`after` set the rule, `Run::judge` now folds the tally of `admitted` beside the one of `evaluate`. `evaluate`
-stays the one public entry, and a `Point` carries no verb mark, so the case of the edited values holds no value of
-the third rule; the tests of `slot::tests::rules` and `engine/tests.rs` judge it. A `Point` that carries the mark
-would change `replay_cases.rs`, a file outside this ticket.
+`after` set the rule, `Run::judge` uses the same point tally as `evaluate` and adds `admitted` before reporting.
+The first violation keeps its failure ID, and the detail lists every violation at that snapshot. A `Point` carries
+no admission mark, so the edited-values case does not judge this rule. The rule and engine tests cover it.
 
 **The fixture's grant and the world's writes.** `27-the-world-holds-one-family-of-adapters-the-fixture-and-the-s.md`
 says: "Every scope reads every compartment of the fixture and publishes to every destination, so a task's

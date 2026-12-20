@@ -1209,10 +1209,11 @@ impl Run {
             paths: Some(&paths),
         };
         let mut scratch = Report::new("", 0);
-        evaluate(&mut scratch, ordinal, &point);
+        let (_, mut tally) = point_tally(&point);
         if let Some(mark) = &rules.admitted {
-            fold(&mut scratch, ordinal, &after, admitted(mark, &after), None);
+            tally = tally.join(admitted(mark, &after));
         }
+        fold(&mut scratch, ordinal, &after, tally, Some(&point));
         #[cfg(test)]
         if let Some(observe) = &self.hooks.judgment {
             observe(self, &point, &scratch);
@@ -1972,7 +1973,12 @@ pub enum Point<'a> {
 /// report's failure. The failure detail lists each violation at that point alongside the corresponding snapshot
 /// state. Returns whether the point held a violation.
 pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
-    let (at, tally) = match point {
+    let (at, tally) = point_tally(point);
+    fold(report, ordinal, at, tally, Some(point))
+}
+
+fn point_tally<'a>(point: &Point<'a>) -> (&'a Snapshot, Tally) {
+    match point {
         Point::Change {
             before,
             after,
@@ -2003,8 +2009,7 @@ pub fn evaluate(report: &mut Report, ordinal: u64, point: &Point<'_>) -> bool {
         }
         Point::Probe { at, source, answer } => (*at, i5_e(at, source, answer)),
         Point::End { last, expected } => (*last, check_end(last, expected)),
-    };
-    fold(report, ordinal, at, tally, Some(point))
+    }
 }
 
 fn fold(
