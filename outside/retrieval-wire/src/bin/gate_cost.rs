@@ -17,7 +17,7 @@ fn key(number: usize) -> Key {
     Key(Box::leak(format!("c{number:02}").into_boxed_str()))
 }
 
-fn play(kept: usize, home: bool, (down, deep): (bool, bool), ports: &Ports) -> (usize, [Tally; 5]) {
+fn play(kept: usize, home: bool, (down, deep): (bool, bool), ports: &Ports) -> (usize, [Tally; 6]) {
     let (mut world, config) = world_of(Sides::FIRST, None, false);
     let gate = Gate::over_kernel(&config, &ALL, &[ANA, BEN]);
     let mut base = gate.held().clone();

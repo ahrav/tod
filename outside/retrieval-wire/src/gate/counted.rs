@@ -1,11 +1,12 @@
-//! `Counted` wraps `InMemoryRecordStore` so tests can inject hooks and measure reads and commits by phase.
+//! `Counted` wraps a record store handle so tests can inject hooks and measure reads and commits by phase.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, InMemoryRecordStore, IndexEntry, PageLimit, PendingSummary, RecordKind,
-    RecordStore, Transaction, Versioned,
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
+    Transaction, Versioned,
 };
 use tod_core::records::{
     CorrelationId, DeliveryId, EventId, Key as RowKey, SourceId, TaskId, Timestamp,
@@ -19,15 +20,17 @@ pub enum Phase {
     Check,
     Expose,
     Judge,
+    Lease,
 }
 
 impl Phase {
-    pub const ALL: [Phase; 5] = [
+    pub const ALL: [Phase; 6] = [
         Phase::Walk,
         Phase::Reread,
         Phase::Check,
         Phase::Expose,
         Phase::Judge,
+        Phase::Lease,
     ];
 
     pub fn name(self) -> &'static str {
@@ -37,6 +40,7 @@ impl Phase {
             Phase::Check => "the checks of the identity and the home rule",
             Phase::Expose => "the put of exposed",
             Phase::Judge => "the judge",
+            Phase::Lease => "the checks of the lease",
         }
     }
 }
@@ -51,9 +55,18 @@ pub struct Tally {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Span {
+    pub gets: u64,
+    pub pages: u64,
+    pub commits: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cost {
     pub phase: Phase,
-    pub by: [Tally; 5],
+    pub by: [Tally; 6],
+    /// `nanos[i]` sums the wall time of the inner store's calls in phase `i`, in nanoseconds.
+    pub nanos: [Span; 6],
 }
 
 impl Cost {
@@ -61,7 +74,22 @@ impl Cost {
         &mut self.by[self.phase as usize]
     }
 
-    pub fn since(&self, earlier: &Cost) -> [Tally; 5] {
+    fn span(&mut self) -> &mut Span {
+        &mut self.nanos[self.phase as usize]
+    }
+
+    pub fn spans_since(&self, earlier: &Cost) -> [Span; 6] {
+        std::array::from_fn(|at| {
+            let (now, then) = (self.nanos[at], earlier.nanos[at]);
+            Span {
+                gets: now.gets - then.gets,
+                pages: now.pages - then.pages,
+                commits: now.commits - then.commits,
+            }
+        })
+    }
+
+    pub fn since(&self, earlier: &Cost) -> [Tally; 6] {
         std::array::from_fn(|at| {
             let (now, then) = (self.by[at], earlier.by[at]);
             Tally {
@@ -89,7 +117,7 @@ pub struct Hooks {
 }
 
 pub struct Counted {
-    inner: InMemoryRecordStore,
+    inner: Arc<dyn RecordStore>,
     cost: Arc<Mutex<Cost>>,
     hooks: Mutex<Hooks>,
 }
@@ -99,7 +127,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Counted {
-    pub fn over(inner: InMemoryRecordStore, cost: Arc<Mutex<Cost>>) -> Self {
+    pub fn over(inner: Arc<dyn RecordStore>, cost: Arc<Mutex<Cost>>) -> Self {
         Counted {
             inner,
             cost,
@@ -113,6 +141,14 @@ impl Counted {
 
     fn count(&self, add: impl FnOnce(&mut Tally)) {
         add(locked(&self.cost).at());
+    }
+
+    fn timed<T>(&self, add: impl FnOnce(&mut Span, u64), act: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let done = act();
+        let took = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        add(locked(&self.cost).span(), took);
+        done
     }
 
     fn run_at_get(&self, key: &RowKey) {
@@ -139,7 +175,7 @@ impl RecordStore for Counted {
         if self.hooks().failing_get.as_ref() == Some(key) {
             return Err(PortError::new(PortErrorKind::Unavailable, "a laid fault"));
         }
-        self.inner.get(key)
+        self.timed(|span, took| span.gets += took, || self.inner.get(key))
     }
 
     fn scan(&self, kind: RecordKind) -> Result<Vec<Versioned>, PortError> {
@@ -181,7 +217,8 @@ impl RecordStore for Counted {
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
         self.count(|tally| tally.pages += 1);
-        self.inner.records_with(entry, after, limit)
+        let page = || self.inner.records_with(entry, after, limit);
+        self.timed(|span, took| span.pages += took, page)
     }
 
     fn records_due(
@@ -209,7 +246,10 @@ impl RecordStore for Counted {
         };
         let answer = match refused {
             Some(error) => Err(error),
-            None => self.inner.commit(transaction),
+            None => {
+                let commit = || self.inner.commit(transaction);
+                self.timed(|span, took| span.commits += took, commit)
+            }
         };
         self.count(|tally| match answer {
             Ok(()) => tally.commits += 1,

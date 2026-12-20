@@ -1,12 +1,13 @@
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction,
 };
-use tod_core::records::{ClaimState, Key as RowKey, TaskId};
-use tod_kernel::{DenialKind, KernelError};
+use tod_core::records::{ClaimState, Key as RowKey, TaskId, TaskState};
+use tod_core::verbs::LEASE_TERM_MS;
+use tod_kernel::{DenialKind, Kernel, KernelError};
 
 use super::counted::Phase;
 use super::kernel::{Backed, PASSES, World, claim_id, text_of};
-use super::{Held, Served, State};
+use super::{Change, Held, Served, State};
 use crate::wire::Key;
 
 const DENIED: KernelError = KernelError::Denied(DenialKind::Read);
@@ -164,5 +165,81 @@ impl Backed {
             }
         }
         unlike
+    }
+}
+
+fn fence_error(error: CommitError) -> KernelError {
+    match error {
+        CommitError::Fenced(_) => KernelError::LeaseLost,
+        CommitError::Conflict(_) => KernelError::Contended,
+        CommitError::Invalid => KernelError::TooLarge,
+        _ => KernelError::Unavailable,
+    }
+}
+
+impl Backed {
+    /// `leased` reads the task row through the store port and answers `false` with the error that the kernel's `renew` gives for that row: `NotFound`, `TaskCancelled`, `LeaseLost` behind a refused fence, `NotLeased`, `IllegalTransition`.
+    pub fn leased(&self, principal: &'static str) -> bool {
+        self.during(Phase::Lease, || {
+            let world = self.world();
+            let Some(lease) = world.leases.get(principal) else {
+                return true;
+            };
+            let key = RowKey::Task(lease.task);
+            let row = match world.store.get(&key) {
+                Ok(Some(row)) => row,
+                Ok(None) => return self.fail(KernelError::NotFound(key)).unwrap_or(false),
+                Err(_) => return self.fail(KernelError::Unavailable).unwrap_or(false),
+            };
+            let version = row.version();
+            let Record::Task(task) = row.into_record() else {
+                return self.fail(KernelError::Unavailable).unwrap_or(false);
+            };
+            if task.state == TaskState::Cancelled {
+                return self.fail(KernelError::TaskCancelled).unwrap_or(false);
+            }
+            if task.fencing_token != lease.token {
+                let fence = Transaction::new()
+                    .fence(lease.task, lease.token)
+                    .check(key, Expect::Version(version));
+                let error = match world.store.commit(fence) {
+                    Err(error) => fence_error(error),
+                    Ok(()) => KernelError::Contended,
+                };
+                return self.fail(error).unwrap_or(false);
+            }
+            let granted = (1..u64::MAX).contains(&lease.token.get());
+            if !granted || task.lease_holder.is_none() || !task.is_well_formed() {
+                return self.fail(KernelError::NotLeased).unwrap_or(false);
+            }
+            if task.state != TaskState::Running {
+                return self.fail(KernelError::IllegalTransition).unwrap_or(false);
+            }
+            true
+        })
+    }
+
+    /// `act` runs a lease change through a kernel handle of its own on the same store and answers whether the kernel applied it.
+    pub fn act(&self, principal: &'static str, change: Change) -> bool {
+        let world = self.world();
+        let Some(lease) = world.leases.get(principal) else {
+            return false;
+        };
+        match change {
+            Change::Renew => {
+                let holder = Kernel::new(world.shelf.ports(), world.kernel_worker());
+                holder.renew(lease).is_ok()
+            }
+            Change::Take => {
+                world.shelf.advance(LEASE_TERM_MS + 1);
+                let peer = Kernel::new(world.shelf.ports(), world.peer_worker());
+                peer.claim(lease.task).is_ok()
+            }
+            Change::Cancel => {
+                let host = Kernel::new(world.shelf.ports(), world.peer_worker());
+                host.cancel_task(lease.task).is_ok()
+            }
+            _ => true,
+        }
     }
 }

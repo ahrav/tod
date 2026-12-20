@@ -20,7 +20,7 @@ pub struct Extra {
     pub behind_check: u64,
     pub behind_move: u64,
     pub tie: u8,
-    pub spent: [Tally; 5],
+    pub spent: [Tally; 6],
     pub failed: u64,
     pub unlike: u64,
     pub moved: u64,

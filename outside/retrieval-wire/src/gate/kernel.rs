@@ -1,12 +1,9 @@
-//! `World` claims one task per principal and gives the kernel and observer separate handles to the same in-memory record store.
+//! `World` claims one task per principal and gives the kernel and observer separate handles to the same record store.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tod_core::ports::record_store::{
-    Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
-};
-use tod_core::ports::wiring::InMemoryPorts;
+use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, Cost as Spent, DestinationId,
     Key as RowKey, RunId, Scope, ScopeId, Serves, Statement, SubjectId, Task, TaskId, Timestamp,
@@ -16,6 +13,7 @@ use tod_core::verbs::Lease;
 use tod_kernel::{Kernel, KernelError};
 
 use super::counted::{Cost, Counted, Phase};
+use super::shelf::{Shelf, Store};
 use super::{Held, State};
 use crate::wire::Key;
 
@@ -59,33 +57,36 @@ pub fn text_of(key: Key, statement: &str) -> String {
 
 pub struct World {
     pub store: Arc<Counted>,
-    pub observer: InMemoryRecordStore,
-    pub memory: InMemoryPorts,
+    pub observer: Arc<dyn RecordStore>,
     pub kernel: Kernel,
     pub subject: SubjectId,
     pub scopes: BTreeMap<&'static str, ScopeId>,
     pub tasks: BTreeMap<&'static str, TaskId>,
     pub leases: BTreeMap<&'static str, Lease>,
+    pub shelf: Shelf,
 }
 
 impl World {
-    fn build(held: &Held, principals: &[&'static str], cost: Arc<Mutex<Cost>>) -> World {
-        let memory = InMemoryPorts::new(7);
-        memory.record_store().set(at());
-        let observer = memory.record_store().worker();
-        let store = Arc::new(Counted::over(memory.record_store().worker(), cost));
-        let mut ports = memory.ports();
-        ports.record_store = store.clone();
+    fn build(
+        held: &Held,
+        principals: &[&'static str],
+        cost: Arc<Mutex<Cost>>,
+        on: &Store,
+    ) -> World {
+        let mut shelf = Shelf::of(on, at());
+        let observer = shelf.handle();
+        let store = Arc::new(Counted::over(shelf.open(), cost));
+        let ports = shelf.ports_over(store.clone());
         let worker = WorkerId::mint(at(), 0x300).expect("the start lies inside the id range");
         let mut world = World {
             store,
             observer,
-            memory,
             kernel: Kernel::new(ports, worker),
             subject: SubjectId::mint(at(), 0x400).expect("the start lies inside the id range"),
             scopes: BTreeMap::new(),
             tasks: BTreeMap::new(),
             leases: BTreeMap::new(),
+            shelf,
         };
         for (n, principal) in principals.iter().enumerate() {
             let scope = scope_at(0x100 + n as u128);
@@ -105,6 +106,10 @@ impl World {
             world.leases.insert(principal, lease);
         }
         world
+    }
+
+    pub fn peer_worker(&self) -> WorkerId {
+        WorkerId::mint(at(), 0x301).expect("the start lies inside the id range")
     }
 
     pub fn kernel_worker(&self) -> WorkerId {
@@ -233,20 +238,26 @@ impl World {
 
 pub struct Backed {
     principals: Vec<&'static str>,
+    on: Store,
     cost: Arc<Mutex<Cost>>,
     world: Mutex<World>,
     fault: Mutex<Option<KernelError>>,
 }
 
 impl Backed {
-    pub fn of(held: &Held, principals: &[&'static str]) -> Self {
+    pub fn of(held: &Held, principals: &[&'static str], on: &Store) -> Self {
         let cost = Arc::new(Mutex::new(Cost::default()));
         Backed {
             principals: principals.to_vec(),
-            world: Mutex::new(World::build(held, principals, cost.clone())),
+            on: on.clone(),
+            world: Mutex::new(World::build(held, principals, cost.clone(), on)),
             cost,
             fault: Mutex::new(None),
         }
+    }
+
+    pub fn on(&self) -> &Store {
+        &self.on
     }
 
     pub fn world(&self) -> MutexGuard<'_, World> {
@@ -254,7 +265,7 @@ impl Backed {
     }
 
     pub fn rebuild(&self, held: &Held) {
-        let world = World::build(held, &self.principals, self.cost.clone());
+        let world = World::build(held, &self.principals, self.cost.clone(), &self.on);
         *self.world() = world;
         *locked(&self.fault) = None;
     }

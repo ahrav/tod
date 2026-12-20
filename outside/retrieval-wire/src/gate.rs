@@ -11,9 +11,11 @@ use crate::wire::{Key, Request, Source};
 pub mod counted;
 pub mod kernel;
 mod served;
+pub mod shelf;
 
 use counted::{Cost, Phase};
 use kernel::Backed;
+use shelf::Store;
 
 pub const KEPT: usize = 64;
 
@@ -54,6 +56,9 @@ pub enum Change {
     Move(&'static str),
     Narrow,
     Disable,
+    Renew,
+    Take,
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +67,8 @@ pub enum Kind {
     Find,
     /// `Read(n)` is the n-th Read of the call, counted from 1.
     Read(u32),
+    Walk,
+    Close,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -80,6 +87,9 @@ pub struct Held {
     pub flagged: BTreeSet<Key>,
     pub loose_version: bool,
     pub deep: bool,
+    pub renewed: u32,
+    pub taken: bool,
+    pub cancelled: bool,
     sent: u32,
 }
 
@@ -120,8 +130,17 @@ impl Gate {
     }
 
     pub fn over_kernel(config: &Config, sources: &[Source], principals: &[&'static str]) -> Self {
+        Self::over_kernel_on(config, sources, principals, &Store::Memory)
+    }
+
+    pub fn over_kernel_on(
+        config: &Config,
+        sources: &[Source],
+        principals: &[&'static str],
+        on: &Store,
+    ) -> Self {
         let mut gate = Gate::of(config, sources);
-        let backed = Backed::of(&gate.held(), principals);
+        let backed = Backed::of(&gate.held(), principals, on);
         gate.backed = Some(Arc::new(backed));
         gate
     }
@@ -158,9 +177,18 @@ impl Gate {
 impl Gate {
     pub fn walk(&self) -> Vec<Key> {
         let held = self.held().clone();
-        match &self.backed {
+        let keys = match &self.backed {
             Some(backed) => backed.walk(&held),
             None => held.claims.keys().copied().collect(),
+        };
+        self.fire(Kind::Walk);
+        keys
+    }
+
+    pub fn leased(&self, principal: &'static str) -> bool {
+        match &self.backed {
+            Some(backed) => backed.leased(principal),
+            None => true,
         }
     }
 
@@ -262,24 +290,44 @@ impl Gate {
 
     /// Each scheduled change fires once, on the next matching request departure. `Kind::Read(n)` matches the nth read departure after `begin`, counting from 1.
     pub fn left(&self, request: &Request) {
-        let mut held = self.held();
         let at = match request {
             Request::Bind(_) => Kind::Bind,
             Request::Find(_) => Kind::Find,
             Request::Read(_) => {
+                let mut held = self.held();
                 held.sent += 1;
                 Kind::Read(held.sent)
             }
         };
+        self.fire(at);
+    }
+
+    pub fn reached(&self, at: Kind) {
+        self.fire(at);
+    }
+
+    fn fire(&self, at: Kind) {
+        let mut held = self.held();
         let due = |laid: &(Kind, Change)| (laid.0 == at).then_some(laid.1);
         let changes: Vec<Change> = held.laid.iter().filter_map(due).collect();
         held.laid.retain(|laid| laid.0 != at);
         for change in &changes {
             held.apply(*change);
         }
+        let acting = held.acting;
         drop(held);
-        if !changes.is_empty() {
-            self.follow();
+        if changes.is_empty() {
+            return;
+        }
+        self.follow();
+        for change in changes {
+            let applied = match (&self.backed, acting) {
+                (Some(backed), Some(principal)) => backed.act(principal, change),
+                _ => true,
+            };
+            if applied {
+                self.held().note(change);
+            }
         }
     }
 }
@@ -316,6 +364,16 @@ impl Held {
             Change::Move(principal) => self.moved = Some(principal),
             Change::Narrow => self.narrowed = true,
             Change::Disable => self.disabled = true,
+            Change::Renew | Change::Take | Change::Cancel => {}
+        }
+    }
+
+    fn note(&mut self, change: Change) {
+        match change {
+            Change::Renew => self.renewed += 1,
+            Change::Take => self.taken = true,
+            Change::Cancel => self.cancelled = true,
+            _ => {}
         }
     }
 }

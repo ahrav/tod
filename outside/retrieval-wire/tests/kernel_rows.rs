@@ -1,3 +1,7 @@
+use std::cell::RefCell;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use retrieval_wire::cases::{ALL, ANA, BEN, MAIL, NOTES};
@@ -5,6 +9,7 @@ use retrieval_wire::consumer::{Entry, Lacking};
 use retrieval_wire::each::Each;
 use retrieval_wire::gate::counted::{Phase, Tally};
 use retrieval_wire::gate::kernel::{World as KernelWorld, at, claim_id, tracker};
+use retrieval_wire::gate::shelf::Store;
 use retrieval_wire::gate::{Change, Class, Gate, Held, Kind};
 use retrieval_wire::host::Ports;
 use retrieval_wire::provider::Edit;
@@ -14,7 +19,7 @@ use retrieval_wire::step::{Item, Need, Verdict};
 use retrieval_wire::wire::{Key, OWN, Operation, Request, Source};
 use retrieval_wire::world::World;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordStore, Transaction,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, Transaction,
 };
 use tod_core::records::{
     EffectKind, Key as RowKey, OperationState, Scope, Statement, Task, WorkerId,
@@ -26,6 +31,43 @@ struct Rig {
     world: World,
     gate: Gate,
     consumer: Each,
+    lines: RefCell<Vec<String>>,
+}
+
+fn store() -> Store {
+    match std::env::var("GATE_STORE").as_deref() {
+        Ok("sqlite") => Store::Sqlite(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        _ => Store::Memory,
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let Ok(dir) = std::env::var("GATE_ROWS_DIR") else {
+            return;
+        };
+        let Some(backed) = self.gate.backed() else {
+            return;
+        };
+        let mut lines = self.lines.take();
+        lines.push(format!("reads {:?}", reads(&self.world)));
+        lines.push(format!(
+            "commits {:?}",
+            backed.world().store.hooks().commits
+        ));
+        for who in [ANA, BEN] {
+            lines.push(format!("end {who} {:?}", backed.world().task_row(who)));
+        }
+        lines.push(format!("sum {:?}", self.gate.cost().by));
+        lines.push(String::new());
+        let current = std::thread::current();
+        let name = current.name().unwrap_or("unnamed").replace("::", "-");
+        let path = PathBuf::from(dir).join(format!("{name}.txt"));
+        let file = OpenOptions::new().create(true).append(true).open(path);
+        let mut file = file.expect("the rows directory takes a file");
+        file.write_all(lines.join("\n").as_bytes())
+            .expect("the row's lines are written");
+    }
 }
 
 #[derive(Debug)]
@@ -37,7 +79,7 @@ struct Seen {
     more: bool,
     error: Option<KernelError>,
     cancelled: bool,
-    spent: [Tally; 5],
+    spent: [Tally; 6],
 }
 
 fn need(sources: &[Source], limit: usize) -> Need {
@@ -52,12 +94,20 @@ fn need(sources: &[Source], limit: usize) -> Need {
 }
 
 fn rig(set: impl FnOnce(&mut Held)) -> Rig {
+    rig_of(set, |each| each)
+}
+
+fn leased(set: impl FnOnce(&mut Held)) -> Rig {
+    rig_of(set, Each::checking_the_lease)
+}
+
+fn rig_of(set: impl FnOnce(&mut Held), form: impl FnOnce(Each) -> Each) -> Rig {
     let ports = Ports {
         clock: Arc::new(tod_host_os::OsClock::system()),
         entropy: Arc::new(tod_host_os::OsEntropy::system().expect("the random device opens")),
     };
     let (world, config) = world_of(Sides::FIRST, None, false);
-    let gate = Gate::over_kernel(&config, &ALL, &[ANA, BEN]);
+    let gate = Gate::over_kernel_on(&config, &ALL, &[ANA, BEN], &store());
     let mut base = gate.held().clone();
     set(&mut base);
     gate.restore(&base);
@@ -65,7 +115,8 @@ fn rig(set: impl FnOnce(&mut Held)) -> Rig {
     Rig {
         world,
         gate,
-        consumer,
+        consumer: form(consumer),
+        lines: RefCell::default(),
     }
 }
 
@@ -85,7 +136,7 @@ impl Rig {
             _ => None,
         };
         let (items, own) = (evidence.items.iter(), |item: &&Item| item.source == OWN);
-        Seen {
+        let seen = Seen {
             items: items
                 .clone()
                 .map(|item| (item.source, item.key.0))
@@ -104,18 +155,28 @@ impl Rig {
             error: self.consumer.by.records.error.clone(),
             cancelled: verdict == Verdict::Cancelled,
             spent,
-        }
+        };
+        let line = format!(
+            "step {who} {:?} limit {} {seen:?}",
+            need.sources, need.limit
+        );
+        self.lines.borrow_mut().push(line);
+        seen
     }
 
     fn task(&self, who: &str) -> (Task, u64) {
         let backed = self.gate.backed().expect("a gate over the kernel");
-        backed.world().task_row(who)
+        let row = backed.world().task_row(who);
+        self.lines.borrow_mut().push(format!("task {who} {row:?}"));
+        row
     }
 
     fn version(&self, key: &RowKey) -> u64 {
         let backed = self.gate.backed().expect("a gate over the kernel");
         let row = backed.world().observer.get(key).expect("the store reads");
-        row.expect("the row stands").version()
+        let version = row.expect("the row stands").version();
+        self.lines.borrow_mut().push(format!("version {version}"));
+        version
     }
 }
 
@@ -257,7 +318,7 @@ fn cn13_row_5_a_claim_added_outside_the_read_set_changes_nothing_of_the_next_cal
 fn moving(rig: &Rig, key: &RowKey) {
     let backed = rig.gate.backed().expect("a gate over the kernel");
     let world = backed.world();
-    let (observer, moved) = (world.observer.worker(), key.clone());
+    let (observer, moved) = (Arc::clone(&world.observer), key.clone());
     let hook = move || {
         let row = observer.get(&moved).expect("the store reads");
         let row = row.expect("the claim stands");
@@ -496,8 +557,8 @@ fn cn18_row_5_a_lease_taken_ahead_of_the_put_ends_the_call_lease_lost_with_no_ne
     let peer_id = WorkerId::mint(at(), 0x301).expect("the start lies inside the id range");
     {
         let world = backed.world();
-        let peer = Kernel::new(world.memory.ports(), peer_id);
-        let clock = world.memory.record_store().worker();
+        let peer = Kernel::new(world.shelf.ports(), peer_id);
+        let clock = world.shelf.clock();
         let mut taken = false;
         let hook = move |put: &Transaction| {
             if fenced(put) && !taken {
@@ -559,7 +620,7 @@ fn cn18_row_7_a_claim_of_another_compartment_and_a_served_read_leave_both_facts_
 fn moving_at_third(rig: &Rig, key: &RowKey, times: u32) {
     let backed = rig.gate.backed().expect("a gate over the kernel");
     let world = backed.world();
-    let (observer, moved) = (world.observer.worker(), key.clone());
+    let (observer, moved) = (Arc::clone(&world.observer), key.clone());
     let (mut gets, mut left) = (0_u32, times);
     let hook = move || {
         gets += 1;
@@ -652,7 +713,7 @@ fn cn18_conflicts_of_the_put_to_the_bound_end_the_call_contended() {
     let (task, _) = rig.task(ANA);
     {
         let world = backed.world();
-        let observer = world.observer.worker();
+        let observer = Arc::clone(&world.observer);
         let hook = move |put: &Transaction| {
             if !fenced(put) {
                 return;
@@ -788,8 +849,8 @@ fn under_a_lease_taken_ahead_of_the_walk_the_gate_still_commits_its_fact_and_the
     let peer_id = WorkerId::mint(at(), 0x301).expect("the start lies inside the id range");
     {
         let world = backed.world();
-        world.memory.record_store().advance(LEASE_TERM_MS + 1);
-        let peer = Kernel::new(world.memory.ports(), peer_id);
+        world.shelf.advance(LEASE_TERM_MS + 1);
+        let peer = Kernel::new(world.shelf.ports(), peer_id);
         peer.claim(before.id)
             .expect("the peer takes the expired lease");
     }
@@ -821,7 +882,7 @@ fn a_renewal_between_the_read_of_the_task_row_and_the_put_is_met_by_one_more_pas
     let (_, version) = rig.task(ANA);
     {
         let world = backed.world();
-        let renewing = Kernel::new(world.memory.ports(), world.kernel_worker());
+        let renewing = Kernel::new(world.shelf.ports(), world.kernel_worker());
         let lease = world.leases[ANA].clone();
         let mut renewed = false;
         let hook = move |put: &Transaction| {
@@ -840,4 +901,236 @@ fn a_renewal_between_the_read_of_the_task_row_and_the_put_is_met_by_one_more_pas
     assert_eq!(moved, version + 2, "the renewal and the put");
     let put = seen.spent[Phase::Expose as usize];
     assert_eq!((put.gets, put.commits, put.refused), (4, 1, 1));
+}
+
+fn requests(world: &World) -> (usize, usize, usize) {
+    let count =
+        |kind: fn(&Request) -> bool| world.provider.log.iter().filter(|at| kind(at)).count();
+    (
+        count(|request| matches!(request, Request::Bind(_))),
+        count(|request| matches!(request, Request::Find(_))),
+        count(|request| matches!(request, Request::Read(_))),
+    )
+}
+
+fn ended(seen: &Seen, error: KernelError) {
+    assert_eq!(seen.error, Some(error));
+    assert!(seen.cancelled, "the call gives no result");
+    assert!(seen.items.is_empty() && seen.texts.is_empty());
+    assert!(seen.gaps.is_empty(), "the call records no gap");
+}
+
+#[test]
+fn lease_cn4_rows_3_and_4_a_lease_taken_inside_the_bind_or_the_find_ends_the_call_lease_lost() {
+    for (at, sent) in [(Kind::Bind, (1, 0, 0)), (Kind::Find, (1, 1, 0))] {
+        let mut rig = leased(at_home);
+        rig.gate.lay(at, Change::Take);
+        let seen = rig.step(ANA, &need(&ALL, 9));
+        ended(&seen, KernelError::LeaseLost);
+        assert_eq!(requests(&rig.world), sent, "{at:?}: no request follows");
+        let (after, _) = rig.task(ANA);
+        assert_eq!(facts(&after), (false, false), "{at:?}");
+        let backed = rig.gate.backed().expect("a gate over the kernel");
+        assert_eq!(after.lease_holder, Some(backed.world().peer_worker()));
+        let lease = seen.spent[Phase::Lease as usize];
+        let checks = 1 + sent.0 as u64 + sent.1 as u64;
+        assert_eq!((lease.gets, lease.commits, lease.refused), (checks, 0, 1));
+    }
+}
+
+#[test]
+fn lease_cn4_rows_2_and_5_a_task_cancelled_inside_a_call_ends_it_ahead_of_the_switch() {
+    for (at, sent) in [(Kind::Bind, (1, 0, 0)), (Kind::Find, (1, 1, 0))] {
+        for with_switch in [false, true] {
+            let mut rig = leased(at_home);
+            rig.gate.lay(at, Change::Cancel);
+            if with_switch {
+                rig.gate.lay(at, Change::Disable);
+            }
+            let seen = rig.step(ANA, &need(&ALL, 9));
+            ended(&seen, KernelError::TaskCancelled);
+            assert_eq!(requests(&rig.world), sent, "{at:?}: no request follows");
+            assert_eq!(
+                rig.gate.held().disabled,
+                with_switch,
+                "the switch's hook ran"
+            );
+        }
+    }
+}
+
+#[test]
+fn lease_cn15_a_lease_taken_inside_a_read_ends_the_call_ahead_of_the_put() {
+    let mut rig = leased(|_| {});
+    rig.gate.lay(Kind::Read(1), Change::Take);
+    let (before, version) = rig.task(ANA);
+    let seen = rig.step(ANA, &need(&[NOTES], 9));
+    ended(&seen, KernelError::LeaseLost);
+    assert_eq!(requests(&rig.world), (1, 1, 1), "no Read follows the first");
+    assert_eq!(seen.spent[Phase::Expose as usize], Tally::default());
+    let (after, moved) = rig.task(ANA);
+    assert_eq!(facts(&after), (false, false));
+    assert_eq!(moved, version + 1, "the peer's grant alone");
+    assert_eq!(but_lease(after, &before), before);
+}
+
+fn but_lease(mut task: Task, like: &Task) -> Task {
+    task.lease_holder = like.lease_holder;
+    task.lease_expires_at = like.lease_expires_at;
+    task.fencing_token = like.fencing_token;
+    task.grants_since_step = like.grants_since_step;
+    task
+}
+
+#[test]
+fn lease_a_lease_taken_inside_the_second_read_leaves_exposed_of_the_first_and_no_evidence() {
+    for change in [Change::Take, Change::Cancel] {
+        let mut rig = leased(|_| {});
+        rig.gate.lay(Kind::Read(2), change);
+        let seen = rig.step(ANA, &need(&[NOTES], 9));
+        let error = match change {
+            Change::Take => KernelError::LeaseLost,
+            _ => KernelError::TaskCancelled,
+        };
+        ended(&seen, error);
+        assert_eq!(requests(&rig.world), (1, 1, 2));
+        let put = seen.spent[Phase::Expose as usize];
+        assert_eq!((put.gets, put.commits), (1, 1), "the put of the first Read");
+        assert_eq!(facts(&rig.task(ANA).0), (true, false));
+    }
+}
+
+type Handed<'a> = (
+    &'a [(Source, &'static str)],
+    &'a [u64],
+    &'a [String],
+    &'a [(Source, Lacking)],
+    bool,
+);
+
+fn handed(seen: &Seen) -> Handed<'_> {
+    (
+        &seen.items,
+        &seen.versions,
+        &seen.texts,
+        &seen.gaps,
+        seen.more,
+    )
+}
+
+#[test]
+fn lease_a_renewal_inside_every_provider_call_leaves_the_result_as_without_it() {
+    let mut plain = leased(|_| {});
+    let unrenewed = plain.step(ANA, &need(&ALL, 9));
+    let (settled, plain_version) = plain.task(ANA);
+    let mut rig = leased(|_| {});
+    let hooks = [
+        Kind::Walk,
+        Kind::Bind,
+        Kind::Find,
+        Kind::Read(1),
+        Kind::Read(2),
+        Kind::Read(3),
+        Kind::Read(4),
+        Kind::Read(5),
+        Kind::Close,
+    ];
+    for at in hooks {
+        rig.gate.lay(at, Change::Renew);
+    }
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    assert_eq!(seen.error, None);
+    assert_eq!(seen.items, RANKED);
+    assert_eq!(handed(&seen), handed(&unrenewed));
+    assert_eq!(rig.gate.held().renewed, 9, "each hook's renewal applied");
+    let (after, version) = rig.task(ANA);
+    assert_eq!(version, plain_version + 9, "one commit for each renewal");
+    assert_eq!(
+        after, settled,
+        "the clock stood, so each renewal put the same row"
+    );
+    let (lease, put) = (
+        seen.spent[Phase::Lease as usize],
+        seen.spent[Phase::Expose as usize],
+    );
+    assert_eq!((lease.gets, lease.commits, lease.refused), (13, 0, 0));
+    assert_eq!((put.commits, put.refused), (1, 0));
+    assert_eq!(
+        seen.spent, unrenewed.spent,
+        "the renewals cost the call nothing"
+    );
+}
+
+#[test]
+fn lease_a_lease_taken_inside_the_walk_of_a_call_that_sends_no_request_is_met_by_no_check() {
+    let reference = |held: &mut Held| {
+        at_home(held);
+        held.list.insert(OWN, Class::ReferenceOnly);
+    };
+    let mut rig = leased(reference);
+    rig.gate.lay(Kind::Walk, Change::Take);
+    let seen = rig.step(ANA, &need(&[OWN], 9));
+    assert_eq!(
+        seen.error, None,
+        "the call ends with no error of the kernel"
+    );
+    assert_eq!(seen.items, RANKED[5..], "and hands both records on");
+    assert_eq!(requests(&rig.world), (0, 0, 0));
+    let backed = rig.gate.backed().expect("a gate over the kernel");
+    let peer = backed.world().peer_worker();
+    assert_eq!(rig.task(ANA).0.lease_holder, Some(peer));
+    assert_eq!(
+        seen.spent[Phase::Lease as usize].gets,
+        1,
+        "the check at the start alone"
+    );
+    let mut last = rig_of(reference, |each| {
+        each.checking_the_lease().checking_the_lease_last()
+    });
+    last.gate.lay(Kind::Walk, Change::Take);
+    ended(&last.step(ANA, &need(&[OWN], 9)), KernelError::LeaseLost);
+}
+
+#[test]
+fn lease_a_lease_taken_behind_the_last_return_is_met_by_no_check() {
+    for change in [Change::Take, Change::Cancel] {
+        let mut rig = leased(|_| {});
+        rig.gate.lay(Kind::Close, change);
+        let seen = rig.step(ANA, &need(&ALL, 9));
+        assert_eq!(seen.error, None, "{change:?}: no error of the kernel");
+        assert_eq!(seen.items, RANKED, "{change:?}: every item is handed on");
+        assert_eq!(facts(&rig.task(ANA).0), (true, true));
+        let mut last = rig_of(
+            |_| {},
+            |each| each.checking_the_lease().checking_the_lease_last(),
+        );
+        last.gate.lay(Kind::Close, change);
+        let error = match change {
+            Change::Take => KernelError::LeaseLost,
+            _ => KernelError::TaskCancelled,
+        };
+        let seen = last.step(ANA, &need(&ALL, 9));
+        ended(&seen, error);
+        assert_eq!(seen.spent[Phase::Lease as usize].gets, 14);
+    }
+}
+
+#[test]
+fn lease_without_the_check_a_lost_lease_is_met_at_the_put_alone_or_not_at_all() {
+    let mut rig = rig(at_home);
+    rig.gate.lay(Kind::Bind, Change::Take);
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    ended(&seen, KernelError::LeaseLost);
+    assert_eq!(
+        requests(&rig.world),
+        (1, 1, 1),
+        "a Find and a Read left under the lost lease"
+    );
+    let mut own = rig_of(at_home, |each| each);
+    own.gate.lay(Kind::Bind, Change::Take);
+    let seen = own.step(ANA, &need(&[OWN], 9));
+    assert_eq!(seen.error, None, "no put, so no error");
+    assert_eq!(seen.items, RANKED[5..], "the records are handed on");
+    assert_eq!(requests(&own.world), (1, 1, 0));
+    assert_eq!(seen.spent[Phase::Lease as usize], Tally::default());
 }

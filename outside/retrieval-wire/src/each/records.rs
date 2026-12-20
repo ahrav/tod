@@ -5,7 +5,7 @@ use super::companion::Lacks;
 use super::lacks::of_sources;
 use crate::consumer::{BindEnd, Entry, FindEnd, Lacking, ReadEnd, Why};
 use crate::gate::counted::Phase;
-use crate::gate::{Class, Gate, KEPT, State};
+use crate::gate::{Class, Gate, KEPT, Kind, State};
 use crate::step::{Evidence, Item, Need, Verdict};
 use crate::wire::{
     BindingId, Find, Hit, Key, OWN, Operation, Provenance, Read, Refusal, Reply, Request,
@@ -45,6 +45,8 @@ pub struct Records {
     pub(super) reads_when_late: bool,
     pub(super) keeps_at_off: bool,
     pub(super) skips_last_check: bool,
+    pub(super) checks_lease: bool,
+    pub(super) checks_lease_last: bool,
     /// `met[i]` counts the times the event `MET[i]` occurred.
     pub met: [u64; 17],
     pub fell_back: Vec<Key>,
@@ -126,6 +128,16 @@ impl Each {
         self.by.records.skips_last_check = true;
         self
     }
+
+    pub fn checking_the_lease(mut self) -> Self {
+        self.by.records.checks_lease = true;
+        self
+    }
+
+    pub fn checking_the_lease_last(mut self) -> Self {
+        self.by.records.checks_lease_last = true;
+        self
+    }
 }
 
 impl Each {
@@ -158,6 +170,10 @@ impl Each {
             read: false,
             failed: false,
         };
+        if self.lease_lost(&gate, principal) {
+            self.fails(&gate);
+            return Verdict::Cancelled;
+        }
         if need.sources.contains(&OWN) {
             self.walked(&mut call);
         }
@@ -168,8 +184,16 @@ impl Each {
         call.deadline = link.now() + CALL * need.wait + self.by.records.slack;
         self.provided(link, session, &mut call);
         self.held = None;
+        if self.by.records.checks_lease && self.fails(&gate) {
+            return Verdict::Cancelled;
+        }
+        gate.reached(Kind::Close);
         self.last_check(&mut call);
         self.fallback(&mut call);
+        if self.by.records.checks_lease_last && !gate.leased(principal) {
+            self.fails(&gate);
+            return Verdict::Cancelled;
+        }
         if self.fails(&gate) {
             return Verdict::Cancelled;
         }
@@ -186,6 +210,10 @@ impl Each {
     fn fails(&mut self, gate: &Gate) -> bool {
         self.by.records.error = gate.failed();
         self.by.records.error.is_some()
+    }
+
+    fn lease_lost(&self, gate: &Gate, principal: &'static str) -> bool {
+        self.by.records.checks_lease && !gate.leased(principal)
     }
 
     fn last_check(&mut self, call: &mut Call) {
@@ -296,6 +324,9 @@ impl Each {
         }
         let asked = self.asks(call.principal, &names, reads);
         let end = self.bind_under(link, gate, asked, session, call.deadline);
+        if self.lease_lost(gate, call.principal) {
+            return;
+        }
         let why = match end {
             _ if Self::off(link, gate) => Some(Lacking::SwitchedOff),
             BindEnd::Bound => None,
@@ -346,6 +377,7 @@ impl Each {
                 .for_each(|source| call.lacks.put(*source, why));
         };
         let found = match self.find_under(link, call, granted) {
+            _ if call.gate.failed().is_some() => return,
             FindEnd::Found(found) => found,
             FindEnd::Cancelled => {
                 self.by.records.met[9] += 1;
@@ -406,6 +438,9 @@ impl Each {
         link.send(find.clone());
         call.gate.left(&find);
         let reply = self.heard(link, call.gate, (id, binding.id), call.deadline);
+        if self.lease_lost(call.gate, call.principal) {
+            return FindEnd::NoReply;
+        }
         if Self::off(link, call.gate) {
             return FindEnd::Cancelled;
         }
@@ -526,6 +561,9 @@ impl Each {
     fn one(&mut self, link: &mut dyn Link, call: &Call, hit: &Hit) -> Used {
         let mut expected = hit.revision;
         for refresh in [false, true] {
+            if self.lease_lost(call.gate, call.principal) {
+                return Used::Failed;
+            }
             if Self::off(link, call.gate) {
                 return Used::Off;
             }
@@ -533,6 +571,9 @@ impl Each {
                 return Used::Moved;
             }
             let (end, stands) = self.read_under(link, call, hit, expected);
+            if self.lease_lost(call.gate, call.principal) {
+                return Used::Failed;
+            }
             if Self::off(link, call.gate) {
                 return Used::Off;
             }

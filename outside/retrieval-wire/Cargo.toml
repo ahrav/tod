@@ -16,6 +16,7 @@ mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants", "dep:tod-host
 [dependencies]
 tod-core = { path = "../../crates/tod-core" }
 tod-kernel = { path = "../../crates/tod-kernel" }
+tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }
 
