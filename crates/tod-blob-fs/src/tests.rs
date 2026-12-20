@@ -5523,6 +5523,47 @@ mod first_use {
         drop((store, peer.connection));
         peer.dir.finish();
 
+        let peer = self::peer("a_refusal_beside_a_failing_sync", 89, Durability::Full);
+        let mut store = adopted(&peer, |connection| {
+            no_wait(connection);
+            threshold(connection);
+        });
+        store.sync = super::failed_sync;
+        let log = sidecar(&peer.path, "-wal");
+        let cut = fs::metadata(&log).expect("read the log").len() - 512;
+        File::options()
+            .write(true)
+            .open(&log)
+            .and_then(|file| file.set_len(cut))
+            .expect("cut the log inside its last admitted frame");
+        let before = snapshot(&peer.path);
+        super::SYNCED.take();
+        let error = store
+            .put(peer.at, B)
+            .expect_err("the comparison refuses the short log");
+        assert_eq!(
+            super::SYNCED.take(),
+            Vec::new(),
+            "the refusal tries no sync"
+        );
+        assert_eq!(
+            (error.kind(), error.detail()),
+            (PortErrorKind::Unavailable, REFUSED)
+        );
+        let fault = store.fault().expect("the refusal quarantines the handle");
+        assert_eq!(
+            (fault.step, fault.class, fault.code),
+            (
+                "compare the log with the engine's index",
+                ErrorClass::Other,
+                0
+            )
+        );
+        assert!(snapshot(&peer.path) == before, "the refusal copies nothing");
+        assert_eq!(settings(&store, peer.at), (77, true));
+        drop((store, peer.connection));
+        peer.dir.finish();
+
         let peer = self::peer(
             "a_failed_sync_behind_a_peers_truncation",
             88,
@@ -5985,6 +6026,16 @@ mod first_use {
 
         const C: &[u8] = b"the handle's payload C";
 
+        fn index_header(path: &Path) -> Vec<u8> {
+            let index = File::open(sidecar(path, "-shm")).expect("open the index");
+            let mut header = vec![0; 100];
+            index
+                .read_exact_at(&mut header, 0)
+                .expect("read the index header");
+            std::mem::forget(index);
+            header
+        }
+
         fn read(root: &Path, at: CompartmentId) -> [Option<Vec<u8>>; 4] {
             let later = open(root);
             let read = [STORED, A, B, C].map(|bytes| {
@@ -6160,7 +6211,7 @@ mod first_use {
             }
 
             fn admitted(path: &Path) -> usize {
-                let index = fs::read(sidecar(path, "-shm")).expect("read the index");
+                let index = index_header(path);
                 let count = u32::from_ne_bytes([index[16], index[17], index[18], index[19]]);
                 usize::try_from(count).expect("a frame count fits usize")
             }
@@ -6945,6 +6996,51 @@ mod first_use {
                 dir.finish();
             }
 
+            struct Witness(Arc<Mutex<Option<Vec<Listed>>>>, (u64, u64));
+
+            impl Drop for Witness {
+                fn drop(&mut self) {
+                    *self.0.lock().expect("lock the witness") = Some(listed(self.1));
+                }
+            }
+
+            #[test]
+            fn a_compartments_connection_closes_ahead_of_its_share() {
+                let watched = watched(
+                    "a_compartments_connection_closes_ahead_of_its_share",
+                    425,
+                    |_| {},
+                );
+                assert_eq!(watched.store.put(watched.at, B), Ok(ContentHash::of(B)));
+                let file = key(&watched.path);
+                let index = key(&sidecar(&watched.path, "-shm"));
+                let seen = Arc::new(Mutex::new(None));
+                let witness = Witness(Arc::clone(&seen), file);
+                let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8;
+                watched.store.lock().open[&watched.at]
+                    .connection
+                    .create_scalar_function("witness", 0, flags, move |_| {
+                        std::hint::black_box(&witness);
+                        Ok(0_i64)
+                    })
+                    .expect(
+                        "register a function whose closure drops inside the connection's close",
+                    );
+                let Watched { dir, store, .. } = watched;
+                drop(store);
+                assert_eq!(
+                    *seen.lock().expect("lock the witness"),
+                    Some(vec![(1, Some(index))]),
+                    "inside the connection's close the share and its descriptor still stand"
+                );
+                assert_eq!(
+                    listed(file),
+                    Vec::<Listed>::new(),
+                    "behind the close the share has dropped"
+                );
+                dir.finish();
+            }
+
             #[cfg(target_os = "linux")]
             #[test]
             fn a_compartment_opened_with_no_step_keeps_its_locks() {
@@ -7174,6 +7270,38 @@ mod first_use {
             }
 
             #[test]
+            fn a_get_where_the_block_passed_answers_beside_a_compartment_the_block_quarantined() {
+                let (passed, failed) = (compartment(426), compartment(427));
+                let dir = fresh("a_get_where_the_block_passed_answers");
+                let root = dir.join("root");
+                made_store(&dir, &root, &[passed, failed]);
+                let mut store = created(&dir, &root, Durability::Full);
+                assert_eq!(store.put(passed, A), Ok(ContentHash::of(A)));
+                store.sync = crate::tests::failed_sync;
+                let error = store.put(failed, B).expect_err("the block's sync fails");
+                let detail = "sync the compartment's log failed: I/O error, code 22";
+                assert_eq!(
+                    (error.kind(), error.detail()),
+                    (PortErrorKind::Unavailable, detail)
+                );
+                assert_eq!(
+                    store.get(passed, &ContentHash::of(A)),
+                    Ok(Some(A.to_vec())),
+                    "where the block passed, a get answers as landed"
+                );
+                assert_eq!(
+                    answered(store.get(failed, &ContentHash::of(B))),
+                    Err((
+                        PortErrorKind::Unavailable,
+                        format!("the handle is quarantined by its first fault: {detail}")
+                    )),
+                    "where the block failed, a get answers the quarantine"
+                );
+                drop(store);
+                dir.finish();
+            }
+
+            #[test]
             fn a_failed_sync_of_the_written_log_quarantines_ahead_of_the_pass() {
                 let watched = watched("a_failed_sync_of_the_written_log", 420, |_| {});
                 let before = snapshot(&watched.path);
@@ -7234,7 +7362,7 @@ mod first_use {
             fn a_refusal_by_the_checksum_tries_no_sync() {
                 let (watched, file, copy) =
                     refusing("a_refusal_by_the_checksum_tries_no_sync", 421);
-                let index = fs::read(sidecar(&watched.path, "-shm")).expect("read the index");
+                let index = index_header(&watched.path);
                 assert_eq!(
                     copy[16..24],
                     index[32..40],
@@ -10073,7 +10201,12 @@ mod first_use {
 
         #[test]
         fn beside_an_empty_log_at_admission_a_failed_first_use_holds_the_close_checkpoint() {
-            for (leg, draw) in [("begin", 141), ("pass", 144), ("sync", 145)] {
+            for (leg, draw) in [
+                ("begin", 141),
+                ("pass", 144),
+                ("sync", 145),
+                ("compare", 146),
+            ] {
                 let peer = peer(
                     &format!("beside_an_empty_log_at_admission_{leg}"),
                     draw,
@@ -10118,6 +10251,14 @@ mod first_use {
                 insert(&peer.connection, b"the peer's payload C");
                 assert!(log_len(&peer.path) > 0, "{leg}: the peer fills the log");
                 drop(peer.connection);
+                if leg == "compare" {
+                    let log = sidecar(&peer.path, "-wal");
+                    let mut bytes = fs::read(&log).expect("read the log");
+                    let end = bytes.len();
+                    bytes[end - 64..].fill(0);
+                    fs::write(&log, &bytes)
+                        .expect("write a log whose last page differs from the admitted one");
+                }
                 let before = snapshot(&peer.path);
                 armed.store(true, Ordering::SeqCst);
                 if leg == "sync" {
@@ -10129,6 +10270,12 @@ mod first_use {
                 let fault = store.fault().expect("the handle is quarantined");
                 let expected = if leg == "sync" {
                     ("sync the compartment's log", ErrorClass::Io, 22)
+                } else if leg == "compare" {
+                    (
+                        "compare the log with the engine's index",
+                        ErrorClass::Other,
+                        0,
+                    )
                 } else {
                     ("empty the compartment's log", ErrorClass::Other, 23)
                 };
@@ -10139,7 +10286,7 @@ mod first_use {
                 );
                 assert_eq!(
                     fired.load(Ordering::SeqCst),
-                    leg != "sync",
+                    !matches!(leg, "sync" | "compare"),
                     "{leg}: the authorizer refuses the statement its leg names"
                 );
                 assert!(
@@ -12612,7 +12759,7 @@ mod admission {
             assert_eq!(store.put(at, LATER), Err(answer(refusal.clone())), "{row}");
             assert_eq!(
                 store.put(at, LATER),
-                Err(answer(refusal)),
+                Err(answer(refusal.clone())),
                 "{row}: the next put judges the entry again"
             );
             assert_eq!(store.fault(), None, "{row}: the refusal sets no fault");
@@ -12624,6 +12771,11 @@ mod admission {
             assert_eq!(
                 payload, PAYLOAD,
                 "{row}: the connection reads the stored payload"
+            );
+            assert_eq!(
+                store.get(at, &ContentHash::of(PAYLOAD)),
+                Err(answer(refusal)),
+                "{row}: a get runs the owed block and meets the entry"
             );
             drop(held);
             unplant(&log, &aside, row, second);
@@ -12731,6 +12883,16 @@ mod admission {
         fs::rename(&aside, &log).expect("restore the log");
         let payload = super::first_use::warm(&store, at, &ContentHash::of(PAYLOAD));
         assert_eq!(payload, PAYLOAD, "the connection reads the stored payload");
+        let read = store
+            .get(at, &ContentHash::of(PAYLOAD))
+            .map_err(|error| error.detail().to_owned());
+        assert_eq!(
+            read,
+            Err(format!(
+                "the handle is quarantined by its first fault: {fault}"
+            )),
+            "a get of the compartment whose block failed answers the quarantine"
+        );
         drop(store);
         dir.finish();
     }

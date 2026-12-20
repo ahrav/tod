@@ -318,6 +318,7 @@ struct Compartment {
     /// nonempty WAL. `first_use` restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
+    /// Fields drop in declaration order, so `connection` closes before `share` drops.
     share: Option<file::Share>,
 }
 

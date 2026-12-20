@@ -258,6 +258,7 @@ impl FsBlobStore {
         &self,
         state: &mut State,
         compartment: CompartmentId,
+        // Parameters drop in reverse declaration order, so on an error return `connection` closes before `share` drops.
         share: Option<Share>,
         connection: Connection,
         saved: Option<bool>,
@@ -772,7 +773,7 @@ pub(crate) fn scalar<T: FromSql>(
 }
 
 /// `INDEXES` groups live shares by device and inode.
-pub(crate) static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
 
 pub(crate) struct Index {
     pub(crate) file: (u64, u64),
@@ -813,7 +814,8 @@ impl Share {
             .as_ref()
             .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
-            entry.descriptor = Some(File::open(index).ok()?);
+            let opened = File::open(index).ok()?;
+            drop(entry.descriptor.replace(opened));
         }
         let mut header = [0; 100];
         let descriptor = entry.descriptor.as_ref()?;
