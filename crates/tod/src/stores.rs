@@ -257,7 +257,11 @@ impl Lock {
     pub fn holds(&self, dir: &Path) -> io::Result<bool> {
         let held = self.dir.metadata()?;
         let named = fs::metadata(resolve(dir)?.join("."))?;
-        Ok((held.dev(), held.ino()) == (named.dev(), named.ino()))
+        Ok(Self::matches_identity(&held, (named.dev(), named.ino())))
+    }
+
+    fn matches_identity(held: &Metadata, named: (u64, u64)) -> bool {
+        (held.dev(), held.ino()) == named
     }
 
     /// `stands` returns `true` when `dir` resolves to the leased directory (same device and inode). A mismatch or
@@ -1205,11 +1209,22 @@ mod tests {
             let other = |(_, other, number): &&(&str, u64, u64)| number == ino && other != dev;
             Some((*held, found.iter().find(other)?.0))
         });
-        let (held, named) = pair.expect("two mounted roots with one inode number on two devices");
+        let Some((held, named)) = pair else {
+            eprintln!("passed over: no two mounted roots with one inode number on two devices");
+            return;
+        };
         let dir = File::open(held).expect("a mounted root opens");
         let lease = super::Lock { dir };
         let holds = |path: &str| lease.holds(Path::new(path)).map_err(|error| error.kind());
         assert_eq!(holds(named), Ok(false), "{named} against {held}");
         assert_eq!(holds(held), Ok(true), "{held} against itself");
+    }
+
+    #[test]
+    fn matches_identity_takes_the_device_with_the_inode() {
+        let held = fs::metadata(".").expect("the working directory");
+        let matches = |dev| super::Lock::matches_identity(&held, (dev, held.ino()));
+        assert!(matches(held.dev()));
+        assert!(!matches(held.dev() ^ 1));
     }
 }

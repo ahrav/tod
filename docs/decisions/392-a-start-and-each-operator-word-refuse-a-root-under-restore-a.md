@@ -34,8 +34,10 @@ concurrent` and the drills run the set-up on a root of their own making and pass
 
 **The words.** `leased` of `crates/tod/src/main.rs` calls the same function with the word's root as its first
 statement, ahead of the lease's open of the root, and answers the failed open where the function answers a
-refusal. Each of `tod status`, `tod pause`, `tod resume` and `tod cancel` so prints
-`tod <word>: the stores did not open` at status 1 with nothing on standard output, and opens no store. Behind
+refusal. Each of `tod status`, `tod pause`, `tod resume` and `tod cancel` exits at status 1 with nothing on
+standard output and opens no store. The error line is `tod <word>: the stores did not open`. For an absent
+service `data` directory, `tod status` appends the count clause described under "The bound of 8" when that
+count reaches 8; `restoring` itself counts as one entry. Behind
 `stores::lock` and ahead of `stores::open`, `leased` calls the same function a second time and answers the same
 way, so a word that read no entry ahead of its lease and finds the entry behind it drops the lease and opens no
 store. A word whose lease stands at the laying holds an open of the root, the directory `data` itself, until it
@@ -93,10 +95,9 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
   `stores::Lock::stands`, which answers yes exactly where `stores::Lock::holds` answers yes. `holds` answers
   whether the root, resolved as `stores::lock` resolves it, names the
   directory that the lease's own descriptor holds, by device and inode. Where it answers no or its read fails, the
-  word drops the lease and ends as the second read ends it, with the fixed line `tod <word>: the stores did not
-  open`, and opens no store. So a word that takes its lease behind the put-back's read of the holders and makes its
-  second read after the put-back has exchanged `data` and taken the entry away refuses: its lease stands on the
-  retired directory, and `data` names the laid copy. A start that finds `data` standing makes the same check behind
+  word drops the lease, opens no store and ends as described under "The words". A word that holds the retired
+  directory and makes its second read after the put-back has exchanged `data` and removed the entry still refuses:
+  `data` names the laid copy. A start that finds `data` standing makes the same check behind
   its lease and ahead of `open`, which reads the root's parts and opens the stores, and refuses with
   `tod serve: stores: <root>/var/tod/data: a directory other than the one the lease holds`, or with the error's own
   text as the last field where a read fails, and ends `unhealthy` with `stores` at status 1. A replacement of `data`
@@ -112,7 +113,7 @@ the start does not judge, and the prefix `setup-` alone would let an entry that 
   and the drills run the set-up on roots of their own making.
 - A word whose root is a directory named `restoring`, or a path that the system opens as one, reads the root itself
   as the entry and refuses, and so does a word on any other root in the directory that holds it. The data directory
-  of a service is named `data`, so a start meets neither.
+  of a service is named `data`, so a start can meet the sibling marker but cannot mistake `data` itself for it.
 - The loads and the drills get no call of their own.
 - A start beside the entry still takes the service's lock, writes the health file in `var/tod` and gives `var` and
   `var/tod` an owner bit that they lack.

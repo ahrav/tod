@@ -1016,16 +1016,20 @@ mod sv_05_setup_acts_by_what_it_finds {
         let case = Case::new("serve-setup-status-foreign");
         leftovers(&case, 7);
         let layout = case.layout();
-        std::fs::write(layout.tod().join("copy"), "a copy\n").expect("a file that no start makes");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("status").arg(layout.data());
-        let ran = support::ran(command, "status");
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        assert!(ran.stdout.is_empty(), "{ran:?}");
         let tod = layout.tod().display();
         let named = format!("{tod}: 8 entries beside data, at the bound of 8");
         let line = format!("tod status: the stores did not open: {named}\n");
-        assert_eq!(stderr(&ran), line, "seven staging directories and one file");
+        for name in ["copy", "restoring"] {
+            let file = layout.tod().join(name);
+            std::fs::write(&file, "a copy\n").expect("a file beside the staging directories");
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(layout.data());
+            let ran = support::ran(command, "status");
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            assert_eq!(stderr(&ran), line, "seven staging directories and {name}");
+            std::fs::remove_file(file).expect("the planted file is removed");
+        }
         case.finish();
     }
 
@@ -7564,11 +7568,13 @@ mod cq_17_a_root_has_one_owning_process {
         let Some((_, body)) = source.split_once(head) else {
             return false;
         };
-        let body: Vec<&str> = body.lines().take_while(|line| *line != "}").collect();
-        let [ahead, checks, opens] = calls.map(|call| -> Vec<usize> {
-            (0..body.len())
-                .filter(|at| body[*at].contains(call))
-                .collect()
+        let Some((body, _)) = body.split_once("\n}") else {
+            return false;
+        };
+        let [ahead, checks, opens] = calls.map(|call| {
+            body.match_indices(call)
+                .map(|(at, _)| at)
+                .collect::<Vec<_>>()
         });
         matches!(
             (ahead.last(), &checks[..], &opens[..]),
@@ -7582,11 +7588,17 @@ mod cq_17_a_root_has_one_owning_process {
         let main = std::fs::read_to_string(src.join("main.rs")).expect("src/main.rs");
         let setup = src.join("serve").join("setup.rs");
         let setup = std::fs::read_to_string(setup).expect("src/serve/setup.rs");
+        let guard = "if !lease.stands(root) {\n        return Err(Exit::Failed);\n    }";
         let word = [
             "tod::serve::setup::restoring(root)",
-            "lease.stands(root)",
+            guard,
             "stores::open(root)",
         ];
+        let discarded = main.replace(guard, "let _ = lease.stands(root);");
+        assert!(
+            !compared(&discarded, "fn leased(", word),
+            "a discarded lease check"
+        );
         let start = [
             "stores::lock(data)",
             "lease.holds(data)",
