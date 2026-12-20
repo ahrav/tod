@@ -262,23 +262,28 @@ fn kept(base: &Base, reads: &[Result<[u64; 2], String>]) -> bool {
     reads.iter().all(whole)
 }
 
+const COMPARED: &str =
+    "Failed { step: \"compare the log with the engine's index\", class: Other, code: 0 }";
+
 #[test]
-fn first_use_empties_the_wal_of_a_store_that_a_copy_from_the_page_cache_left_whole() {
+fn first_use_refuses_a_store_that_a_copy_from_the_page_cache_left_whole_while_the_copier_lives() {
     let (base, second) = copied_before_eviction("cache", &[LOW, HIGH]);
     let step = opened(&base.root());
-    assert_eq!(admitted(&step), Ok(false));
-    assert_eq!(row(&second, NOOP), (0, 0, 0), "first use truncated the WAL");
-    let whole = Ok([base.acknowledged + 1, 2]);
-    assert_eq!(base.reads(step), [whole.clone(), whole]);
+    assert_eq!(admitted(&step), Err(COMPARED.to_owned()));
+    assert_eq!(
+        row(&second, NOOP),
+        (0, 6, 6),
+        "the refused step leaves the WAL"
+    );
+    assert_eq!(base.reads(step), [Ok([base.acknowledged, 2])]);
 }
 
 #[test]
-fn an_adopted_connection_that_copied_from_the_page_cache_is_admitted_whole() {
+fn an_adopted_connection_that_copied_from_the_page_cache_is_refused() {
     let (base, second) = copied_before_eviction("cache-adopted", &[LOW, HIGH]);
     let step = SqliteStore::from_connection(second, clock());
-    assert_eq!(admitted(&step), Ok(false));
-    let whole = Ok([base.acknowledged + 1, 2]);
-    assert_eq!(base.reads(step), [whole.clone(), whole]);
+    assert_eq!(admitted(&step), Err(COMPARED.to_owned()));
+    assert_eq!(base.reads(step), [Ok([base.acknowledged, 2])]);
 }
 
 /// The device's WAL ends at the fourth rewrite. Recovery reads the lowest subject's page from that frame and
@@ -586,12 +591,11 @@ fn ended(base: &Base, mut child: std::process::Child) {
 }
 
 #[test]
-fn first_use_admits_a_whole_store_beside_a_process_that_copied_from_the_page_cache() {
+fn first_use_refuses_a_whole_store_beside_a_process_that_copied_from_the_page_cache() {
     let (base, child) = beside_a_process("process-cache", "before");
     let step = opened(&base.root());
-    assert_eq!(admitted(&step), Ok(false));
-    let whole = Ok([base.acknowledged + 1, 1]);
-    assert_eq!(base.reads(step), [whole.clone(), whole]);
+    assert_eq!(admitted(&step), Err(COMPARED.to_owned()));
+    assert_eq!(base.reads(step), [Ok([base.acknowledged, 1])]);
     ended(&base, child);
 }
 
