@@ -310,10 +310,7 @@ fn child() {
             store_clock = Some(Arc::new(move || {
                 let mut sample = sample.lock().unwrap_or_else(PoisonError::into_inner);
                 if sample.is_none() && !support::listeners().is_empty() {
-                    let table = std::fs::read_dir("/proc/self/fd").expect("the descriptor table");
-                    let targets =
-                        table.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok());
-                    *sample = Some(targets.filter(|target| *target == next).count());
+                    *sample = Some(support::watch::descriptors_under(&next).len());
                 }
                 drop(sample);
                 read()
@@ -3619,9 +3616,9 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
             match stop {
                 Stop::Cleared => {
-                    let next = std::fs::symlink_metadata(at.tod().join("health.json.next"));
+                    let next = std::fs::File::open(at.tod().join("health.json.next"));
                     let mut staged = staged.lock().unwrap_or_else(PoisonError::into_inner);
-                    staged.push(next.ok().map(|next| next.ino()));
+                    staged.push(next.ok());
                 }
                 Stop::Written(status) => {
                     let inode = support::inode(at.health_new());
@@ -3678,10 +3675,11 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             0,
             "no write fills the stale file: {written:?}"
         );
-        let cleared = cleared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let pins = std::mem::take(&mut *cleared.lock().unwrap_or_else(PoisonError::into_inner));
+        let cleared: Vec<Option<u64>> = pins
+            .iter()
+            .map(|pin| Some(pin.as_ref()?.metadata().expect("a pinned file").ino()))
+            .collect();
         let filled: Vec<Option<u64>> = written.iter().map(|(_, inode, _)| Some(*inode)).collect();
         assert_eq!(
             cleared,

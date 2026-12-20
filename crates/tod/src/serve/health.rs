@@ -204,17 +204,16 @@ impl HealthFile {
         };
         let linked = fs::hard_link(self.layout.health_next(), self.layout.health_new());
         let _ = fs::remove_file(self.layout.health_next());
-        if linked
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            return None;
+        if let Err(error) = linked {
+            return (error.kind() != io::ErrorKind::NotFound).then_some(Err(error));
         }
-        if linked.is_ok() && !names(&file, self.layout.health_new()) {
+        if let Err(error) = names(&file, self.layout.health_new()) {
             let _ = fs::remove_file(self.layout.health_new());
-            return Some(Err(io::Error::other("the staged name names another file")));
+            return Some(Err(error));
         }
-        let written = linked.and_then(|()| file.write_all(line.as_bytes()));
+        let mode = Permissions::from_mode(0o600);
+        let reset = file.set_len(0).and_then(|()| file.set_permissions(mode));
+        let written = reset.and_then(|()| file.write_all(line.as_bytes()));
         Some(written.and_then(|()| {
             (self.stops)(Stop::Written(status));
             fs::rename(self.layout.health_new(), self.layout.health())?;
@@ -243,18 +242,19 @@ impl HealthFile {
 impl Drop for HealthFile {
     fn drop(&mut self) {
         if let Some(Ok(file)) = &self.staged
-            && names(file, self.layout.health_next())
+            && names(file, self.layout.health_next()).is_ok()
         {
             let _ = fs::remove_file(self.layout.health_next());
         }
     }
 }
 
-fn names(file: &File, name: &Path) -> bool {
+fn names(file: &File, name: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let id = |found: fs::Metadata| (found.dev(), found.ino());
-    let held = file.metadata().map(id).ok();
-    held.is_some() && held == fs::symlink_metadata(name).map(id).ok()
+    let same = id(file.metadata()?) == id(fs::symlink_metadata(name)?);
+    same.then_some(())
+        .ok_or_else(|| io::Error::other("the staged name names another file"))
 }
 
 const fn follows(last: Option<Status>, next: Status) -> bool {

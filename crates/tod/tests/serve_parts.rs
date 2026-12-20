@@ -3123,13 +3123,21 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         file.stage();
         let first = slots();
         assert_eq!(first.len(), 1, "one descriptor of the staged file");
+        let pin = fs::File::open(&next).expect("the first staged file");
         file.stage();
         assert_eq!(
             slots(),
             first,
             "the second staging reuses the slot of the first"
         );
+        let pinned = pin.metadata().expect("the first staged file");
+        assert_eq!(
+            pinned.nlink(),
+            0,
+            "the second staging removes the first's name"
+        );
         let staged = fs::symlink_metadata(&next).expect("a staged file").ino();
+        assert_ne!(staged, pinned.ino(), "the second staging makes a new file");
         file.write(Status::Healthy).expect("a staged write");
         assert_eq!(
             inode(&case),
@@ -3186,11 +3194,169 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let (mut file, _) = health(&case, no_stops());
         file.write(Status::Starting).expect("a first write");
         file.stage();
+        let staged = identity(&case.tod().join("health.json.next"));
+        #[cfg(target_os = "linux")]
+        assert_eq!(holders(staged), 1, "the value holds the staged file");
         let next = replace_the_staged_name(&case);
+        assert_ne!(
+            identity(&next),
+            staged,
+            "another file stands at the staged name"
+        );
         drop(file);
         let kept = fs::read_to_string(&next).expect("the replacement survives");
         assert_eq!(kept, "other\n");
         fs::remove_file(&next).expect("the replacement is removed");
+        case.finish(&[], &[]);
+    }
+
+    fn identity(path: &Path) -> (u64, u64) {
+        let found = fs::symlink_metadata(path).expect("an entry at the name");
+        (found.dev(), found.ino())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn holders(identity: (u64, u64)) -> usize {
+        let table = fs::read_dir("/proc/self/fd").expect("the process's descriptors");
+        let held = table.filter_map(|entry| fs::metadata(entry.ok()?.path()).ok());
+        held.filter(|found| (found.dev(), found.ino()) == identity)
+            .count()
+    }
+
+    #[test]
+    fn a_staged_write_over_bytes_put_into_the_staged_file_publishes_one_line_at_mode_0600() {
+        let case = Case::new("health-filled");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let next = case.tod().join("health.json.next");
+        let staged = identity(&next);
+        let long = "x".repeat(1024);
+        fs::write(&next, format!("{long}\n{long}\n")).expect("bytes put into the staged file");
+        fs::set_permissions(&next, Permissions::from_mode(0o644)).expect("another mode");
+        assert_eq!(identity(&next), staged, "the staged file keeps its inode");
+        file.write(Status::Healthy).expect("a staged write");
+        assert_eq!(
+            identity(&path(&case)),
+            staged,
+            "the write fills the staged file"
+        );
+        let published = fs::read_to_string(path(&case)).expect("the health file");
+        let (line, rest) = published.split_once('\n').expect("a line end");
+        assert_eq!(rest, "", "the health file holds one line alone");
+        let value: serde_json::Value = serde_json::from_str(line).expect("the line parses");
+        assert_eq!(
+            (value["status"].as_str(), value["reason"].clone()),
+            (Some("healthy"), serde_json::Value::Null)
+        );
+        assert_eq!(mode(&path(&case)), 0o600);
+        drop(file);
+        case.finish(&[], &[]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_staged_write_whose_rename_fails_closes_its_staged_file_and_stages_nothing() {
+        let case = Case::new("health-rename-refused");
+        let armed = Arc::new(Mutex::new(false));
+        let (planted, arm) = (path(&case), Arc::clone(&armed));
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Written(_) = stop
+                && std::mem::take(&mut *locked(&arm))
+            {
+                fs::remove_file(&planted).expect("the health file is removed");
+                fs::create_dir(&planted).expect("a directory at the health file's name");
+            }
+        });
+        let (mut file, _) = health(&case, stops);
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let staged = identity(&case.tod().join("health.json.next"));
+        assert_eq!(holders(staged), 1, "the value holds the staged file");
+        *locked(&armed) = true;
+        let refused = file.write(Status::Healthy).expect_err("the rename fails");
+        let rename = fs::rename(temporary(&case), path(&case)).expect_err("a refused rename");
+        assert_eq!(
+            (refused.kind(), refused.to_string()),
+            (rename.kind(), rename.to_string())
+        );
+        assert_eq!(
+            holders(staged),
+            0,
+            "the failed write closes the staged file"
+        );
+        assert_eq!(
+            names(&listing(&case.tod())),
+            ["health.json", "health.json.new"],
+            "nothing is staged behind a failed rename"
+        );
+        fs::remove_dir(path(&case)).expect("the planted directory is removed");
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        drop(file);
+        case.finish(&[], &[]);
+    }
+
+    fn link_the_staged_name(case: &Case) -> (PathBuf, PathBuf) {
+        let (other, next) = (
+            case.tod().join("other"),
+            case.tod().join("health.json.next"),
+        );
+        fs::hard_link(&next, &other).expect("a second name of the staged file");
+        fs::remove_file(&next).expect("the staged name is removed");
+        symlink(&other, &next).expect("a symlink at the staged name");
+        (other, next)
+    }
+
+    #[test]
+    fn a_staged_write_over_a_symlink_to_the_staged_file_fails_and_leaves_the_health_file() {
+        let case = Case::new("health-symlinked");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let stood = (
+            identity(&path(&case)),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        let (other, _) = link_the_staged_name(&case);
+        let refused = file.write(Status::Healthy).expect_err("the write fails");
+        assert_eq!(
+            (refused.kind(), refused.to_string().as_str()),
+            (
+                std::io::ErrorKind::Other,
+                "the staged name names another file"
+            )
+        );
+        let stands = (
+            identity(&path(&case)),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        assert_eq!(
+            stands, stood,
+            "the health file keeps its inode and its bytes"
+        );
+        assert_eq!(names(&listing(&case.tod())), ["health.json", "other"]);
+        let filled = fs::read_to_string(&other).expect("the staged file's second name");
+        assert_eq!(filled, "", "no line goes into the staged file");
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        drop(file);
+        fs::remove_file(&other).expect("the second name is removed");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_drop_leaves_a_symlink_that_replaced_the_staged_name() {
+        let case = Case::new("health-symlinked-drop");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let (other, next) = link_the_staged_name(&case);
+        drop(file);
+        assert_eq!(fs::read_link(&next).expect("the symlink survives"), other);
+        fs::remove_file(&next).expect("the symlink is removed");
+        fs::remove_file(&other).expect("the second name is removed");
         case.finish(&[], &[]);
     }
 
