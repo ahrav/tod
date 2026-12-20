@@ -10355,3 +10355,102 @@ mod batch {
         dir.finish();
     }
 }
+
+type Ran = std::sync::Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;
+
+fn traced(path: &Path) -> (rusqlite::Connection, Ran) {
+    let mut connection = open_file(path).expect("open the file");
+    let ran = recorded(&mut connection);
+    (connection, ran)
+}
+
+fn recorded(connection: &mut rusqlite::Connection) -> Ran {
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let ran = Ran::default();
+    let sink = std::sync::Arc::clone(&ran);
+    let record = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let run = statement.get_status(StatementStatus::Run);
+            let recompiled = statement.get_status(StatementStatus::RePrepare);
+            let mut ran = sink.lock().expect("the trace's record");
+            ran.push((statement.sql().into_owned(), run, recompiled));
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(record))
+        .expect("install the trace");
+    ran
+}
+
+fn taken(ran: &Ran) -> Vec<(String, i32, i32)> {
+    std::mem::take(&mut *ran.lock().expect("the trace's record"))
+}
+
+#[test]
+fn the_kept_statements_of_an_adopted_handle_run_with_no_compile_past_their_first_use() {
+    let at = compartment(75);
+    let (dir, root) = stored("the_kept_statements_of_an_adopted_handle", at, b"stored");
+    let store = open(&root);
+    let (connection, ran) = traced(&store.path(at));
+    store.adopt(at, connection).expect("adopt the connection");
+    taken(&ran);
+    for payload in [&b"first"[..], b"second", b"stored"] {
+        let hash = ContentHash::of(payload);
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.put(at, payload), Ok(hash));
+        assert_eq!(store.get(at, &hash), Ok(Some(payload.to_vec())));
+    }
+    let batch: [&[u8]; 2] = [b"third", b"fourth"];
+    let hashes = batch.map(ContentHash::of);
+    assert_eq!(store.put_batch(at, &batch), Ok(hashes.to_vec()));
+    let mut outside = taken(&ran);
+    let second = ContentHash::of(b"second");
+    let mut bounded = Vec::new();
+    for bound in 1..=17_u64 {
+        let expected = if bound < 6 {
+            BoundedBlob::Longer(6)
+        } else {
+            BoundedBlob::Within(b"second".to_vec())
+        };
+        assert_eq!(store.get_within(at, &second, bound), Ok(expected));
+        bounded.push(taken(&ran));
+    }
+    assert_eq!(store.put(at, b"fifth"), Ok(ContentHash::of(b"fifth")));
+    assert_eq!(store.get(at, &second), Ok(Some(b"second".to_vec())));
+    outside.extend(taken(&ran));
+    let all = outside.iter().chain(bounded.iter().flatten());
+    let recompiled: Vec<_> = all.filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = std::collections::BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &outside {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let each: Vec<Vec<i32>> = bounded
+        .iter()
+        .map(|read| read.iter().map(|(_, run, _)| *run).collect())
+        .collect();
+    assert_eq!(
+        each,
+        vec![vec![1]; 17],
+        "each read within a bound runs one new statement"
+    );
+    println!(
+        "the trace showed {} data texts outside the reads within a bound",
+        runs.len()
+    );
+    drop(store);
+    dir.finish();
+}

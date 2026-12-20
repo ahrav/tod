@@ -5,7 +5,7 @@
 //! in a new step.
 
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, Statement, Transaction};
 use tod_core::records::FORM_LEVEL as CORE_FORM_LEVEL;
 
 /// The application id of a Tod record store, `0x546F6452` (`TodR`).
@@ -107,9 +107,17 @@ pub(crate) fn scratch_rows(steps: &[&str]) -> rusqlite::Result<Vec<SchemaRow>> {
 /// expected count. Each cell keeps its storage class. The statement's `LIMIT` of one row past the expected
 /// count bounds the rows the engine's sort keeps; the engine still scans every catalog row into that sort.
 pub(crate) fn holds(connection: &Connection, expected: &[SchemaRow]) -> rusqlite::Result<bool> {
-    let mut statement = connection.prepare(
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1",
-    )?;
+    compare(&mut connection.prepare(SCHEMA)?, expected)
+}
+
+pub(crate) const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+
+/// The caller must prepare `statement` from `SCHEMA`.
+pub(crate) fn compare(
+    statement: &mut Statement<'_>,
+    expected: &[SchemaRow],
+) -> rusqlite::Result<bool> {
     // One row past the expected count shows an added object.
     let limit = i64::try_from(expected.len().saturating_add(1)).unwrap_or(i64::MAX);
     let mut rows = statement.query([limit])?;

@@ -12234,3 +12234,74 @@ fn is_dead_on_a_shared_handle_waits_for_the_call_in_flight_and_reads_its_end() {
     drop(handle);
     case.remove();
 }
+
+#[test]
+fn the_kept_statements_of_an_adopted_spool_run_with_no_compile_past_their_first_use() {
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let mut case = case("kept-statements");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let ran = Arc::new(Mutex::new(Vec::<(String, i32, i32)>::new()));
+    let sink = Arc::clone(&ran);
+    let record = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let run = statement.get_status(StatementStatus::Run);
+            let recompiled = statement.get_status(StatementStatus::RePrepare);
+            let mut ran = sink.lock().expect("the trace's record");
+            ran.push((statement.sql().into_owned(), run, recompiled));
+        }
+    };
+    let mut connection = other(&dir, Duration::from_secs(5));
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(record))
+        .expect("install the trace");
+    let path = dir.join(FILE_NAME);
+    let handle = IntakeSpool::adopt(connection, &path, None, None, &File::sync_all)
+        .expect("adopt the connection");
+    ran.lock().expect("the trace's record").clear();
+    for name in ["source-a", "source-b"] {
+        let name = source(name);
+        let first = handle.append(&name, &arrival("key-1")).expect("append");
+        let second = handle.append(&name, &arrival("key-2")).expect("append");
+        let read = |after| {
+            handle
+                .read(&name, after, 8)
+                .map(|batch| batch.arrivals().len())
+        };
+        assert_eq!(read(at(1)), Ok(2));
+        handle.ack(&name, first).expect("acknowledge the first");
+        assert_eq!(read(first), Ok(1));
+        handle.ack(&name, second).expect("acknowledge the second");
+        assert_eq!(handle.acked(&name), Ok(second));
+        handle.left(&name).expect("the positions left");
+        assert_eq!(handle.last(&name), Ok(second));
+    }
+    let ran = std::mem::take(&mut *ran.lock().expect("the trace's record"));
+    let recompiled: Vec<_> = ran.iter().filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &ran {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let first = runs.values().next().map(|counted| counted[0]);
+    assert_eq!(first, Some(1), "the trace shows the data statements");
+    println!("the trace showed {} data texts", runs.len());
+    drop(handle);
+    case.remove();
+}
