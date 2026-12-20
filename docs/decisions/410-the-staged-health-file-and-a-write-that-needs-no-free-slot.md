@@ -43,7 +43,9 @@ its base `96019fd0` it ends the child at status 1 with that line in 20 of 20.
 `Layout` gains `HEALTH_NEXT`, the name `health.json.next`, and its path `Layout::health_next` beside the path of
 the temporary name. `Layout::leftovers` keeps the name beside `data`, `health.json`, `health.json.new` and
 `client`, so the count of leftovers, its bound of 8 and the texts of `Layout::crowded` and `Layout::beside` stay
-as they are over a root that holds it.
+as they are over a root that holds it. The staged name is an entry that a start makes: it stands in `KEPT`, the
+list that `Layout::leftovers` and `Layout::foreign` read, so the rule of decision 392 on a root with no `data`
+passes it and the count of leftovers leaves it out.
 
 `HealthFile::stage` first closes a staged file that the value holds, then removes an entry at `health.json.next`
 where one stands, creates the file by a create that fails where the name exists, at mode 0600, sets mode 0600
