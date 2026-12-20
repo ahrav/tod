@@ -7592,7 +7592,7 @@ impl Look {
             "look at_ms={} unit={} main_pid={} file={} doc={} doc_ms={} pid={:?} passes={:?} \
              status={} state={} paused={:?} accepted={:?} pending={:?} oldest_ms={:?} \
              refused={:?}/{:?} anon={} at_max={} oom_kills={} bad_lines={} last_bad={:?} scheduled={} alerts={:?} \
-             kinds={:?} source={:?} modes={} spool={:?}",
+             kinds={:?} source={:?} modes={} spool={:?} doc_unread={:?}",
             self.at.saturating_sub(began),
             state_of(&self.unit),
             self.main_pid(),
@@ -7623,7 +7623,8 @@ impl Look {
             self.kinds,
             self.source,
             self.modes,
-            self.spool
+            self.spool,
+            self.doc_unread()
         )
     }
 
@@ -7640,6 +7641,10 @@ impl Look {
         let words = self.spool.split_whitespace();
         let mut counts = words.filter_map(|word| word.strip_prefix("unread="));
         counts.next().and_then(|count| count.parse().ok())
+    }
+
+    fn doc_unread(&self) -> Option<u64> {
+        self.number(&["sources", "0", "unread"])
     }
 
     fn file_gone(&self) -> bool {
@@ -7728,7 +7733,7 @@ struct Terms {
     over: u64,
 }
 
-const RULES: [&str; 33] = [
+const RULES: [&str; 37] = [
     "document-no-answer-twice",
     "document-status",
     "document-state",
@@ -7762,6 +7767,10 @@ const RULES: [&str; 33] = [
     "observe:unread-above-0-at-two-status-reads",
     "observe:unread-above-0-until-a-read-of-0",
     "one-look:unread-above-0",
+    "observe:document-unread-above-0-at-two-reads",
+    "observe:document-unread-above-0-until-a-read-of-0",
+    "one-look:document-unread-above-0",
+    "one-look:document-unread-differs-from-the-status",
 ];
 
 fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
@@ -7942,6 +7951,30 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
         .take_while(|index| looks[*index].unread() != Some(0));
     if since_zero.any(twice_above) {
         on.push("observe:unread-above-0-until-a-read-of-0");
+    }
+    let counted = |look: &Look| look.doc_unread().is_some_and(|count| count > 0);
+    if counted(look) {
+        on.push("one-look:document-unread-above-0");
+        if back(10_000).is_some_and(counted) {
+            on.push("observe:document-unread-above-0-at-two-reads");
+        }
+    }
+    let counted_twice = |index: usize| {
+        let one = &looks[index];
+        let earlier = looks[..index].iter().rev();
+        let mut earlier = earlier.skip_while(|earlier| earlier.at + 10_000 > one.at);
+        counted(one) && earlier.next().is_some_and(counted)
+    };
+    let mut since_counted_zero = (0..=at)
+        .rev()
+        .take_while(|index| looks[*index].doc_unread() != Some(0));
+    if since_counted_zero.any(counted_twice) {
+        on.push("observe:document-unread-above-0-until-a-read-of-0");
+    }
+    if let (Some(by_status), Some(by_document)) = (look.unread(), look.doc_unread())
+        && by_status != by_document
+    {
+        on.push("one-look:document-unread-differs-from-the-status");
     }
     debug_assert!(on.iter().all(|rule| RULES.contains(rule)));
     on
