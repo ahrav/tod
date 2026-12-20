@@ -1676,7 +1676,7 @@ mod ep_11_health_is_the_last_pass {
         "store_ahead_ms",
         "v",
     ];
-    const SOURCE: [&str; 7] = [
+    const SOURCE: [&str; 8] = [
         "accepted",
         "append_failure_age_ms",
         "append_failure_kind",
@@ -1684,6 +1684,7 @@ mod ep_11_health_is_the_last_pass {
         "pending",
         "source",
         "state",
+        "unread",
     ];
 
     fn figures(document: &serde_json::Value) -> (u64, u64, String, bool) {
@@ -1769,6 +1770,7 @@ mod ep_11_health_is_the_last_pass {
             oldest_pending_age_ms: Some(5),
             append_failure_kind: None,
             append_failure_age_ms: None,
+            unread: Some(2),
             refused_direct: 3,
             refused_verified: 2,
             passes: 4,
@@ -2902,6 +2904,150 @@ mod figures_of_a_pass {
                     append_failure_kind=- append_failure_age_ms=-";
         assert_eq!(spool_line(&served), line);
         served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn the_documents_unread_and_the_status_lines_unread_read_one_figure() {
+        let case = Case::new("figures-unread-member");
+        let served = Served::new(&case, &StoreClock::at(START), quiet());
+        for id in ["one", "two", "three"] {
+            let request = post("/v1/intake", &event("mail", id, "body"));
+            assert_eq!(served.exchange(&request), ACCEPTED, "{id}");
+        }
+        let null = serde_json::Value::Null;
+        assert_eq!(posted(&served), [null.clone(), null, "quiet".into()]);
+        let document = support::document(&served.exchange(&get("/v1/health")));
+        let source = intake(&document);
+        let read = (&source["unread"], &source["pending"]);
+        assert_eq!(read, (&3.into(), &0.into()));
+        let line = "spool source=intake layout=1 left=1048573 unread=3 range=open \
+                    append_failure_kind=- append_failure_age_ms=-";
+        assert_eq!(spool_line(&served), line);
+        served.close();
+        case.finish();
+    }
+
+    #[test]
+    fn a_take_in_moves_the_unread_deliveries_to_pending_and_drops_the_repeat() {
+        let case = Case::new("figures-unread-taken");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        for id in ["a", "b", "a"] {
+            let arrival = support::arrival(id);
+            let appended = wired.producer.append(&support::source(), &arrival);
+            appended.expect("one append");
+        }
+        let counts = tod::serve::run::GateCounts::default;
+        let read = stepper.figures(&wired.opened.spool, counts());
+        assert_eq!(read.unread, Some(3), "ahead of the take-in");
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 2));
+        let read = stepper.figures(&wired.opened.spool, counts());
+        let figures = (read.unread, read.pending, read.accepted);
+        assert_eq!(figures, (Some(0), Some(2), Some(3)), "behind the take-in");
+        let document = published(&wired, &read);
+        let source = intake(&document);
+        let members = (&source["unread"], &source["pending"], &source["accepted"]);
+        assert_eq!(members, (&0.into(), &2.into(), &3.into()));
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_cursor_or_of_the_spool_reads_null_unread() {
+        let case = Case::new("figures-unread-null");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let stepper = stepper(&wired, &calls);
+        let appended = wired
+            .producer
+            .append(&support::source(), &support::arrival("a"));
+        appended.expect("one append");
+        calls.fail_get(Key::SourceCursor(support::source()));
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let figures_read = (read.unread, read.accepted);
+        assert_eq!(figures_read, (None, Some(1)), "the cursor did not read");
+        assert!(
+            null(intake(&published(&wired, &read)), "unread"),
+            "the cursor"
+        );
+        let connection = orphan(&wired.layout);
+        let read = figures(&wired);
+        let figures_read = (read.unread, read.accepted, read.pending);
+        assert_eq!(
+            figures_read,
+            (None, None, Some(0)),
+            "the spool did not read"
+        );
+        assert!(
+            null(intake(&published(&wired, &read)), "unread"),
+            "the spool"
+        );
+        drop(connection);
+        drop(stepper);
+        drop(wired);
+        case.finish();
+    }
+
+    #[test]
+    fn a_cursor_ahead_of_the_acknowledged_position_counts_its_deliveries_as_read() {
+        let case = Case::new("figures-unread-cursor");
+        let clock = StoreClock::at(START);
+        let wired = support::wired(&case, &clock);
+        let calls = Calls::default();
+        let mut stepper = stepper(&wired, &calls);
+        for id in ["a", "b", "c"] {
+            let appended = wired
+                .producer
+                .append(&support::source(), &support::arrival(id));
+            appended.expect("one append");
+        }
+        let at = last(&wired.layout).get();
+        let stored = i64::try_from(at).expect("a stored position");
+        let connection = support::spool_file(&wired.layout);
+        let name = support::source();
+        let name = name.as_str().as_bytes();
+        connection.execute(
+            "CREATE TEMP TABLE kept AS SELECT * FROM delivery WHERE source = ?1 AND position > ?2",
+            rusqlite::params![name, stored - 2],
+        ).expect("keep the last two deliveries");
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 3));
+        let lowered = "UPDATE source SET acked = ?2 WHERE name = ?1";
+        let lowered = connection.execute(lowered, rusqlite::params![name, stored - 2]);
+        assert_eq!(
+            lowered.expect("the update"),
+            1,
+            "the acknowledged position under the cursor"
+        );
+        let restored = connection.execute("INSERT INTO delivery SELECT * FROM kept", []);
+        assert_eq!(restored.expect("restore the retained deliveries"), 2);
+        let acked = wired.opened.spool.acked(&support::source()).expect("acked");
+        assert_eq!(acked.get(), at - 2, "the spool reads the planted position");
+        let kept = wired
+            .opened
+            .spool
+            .read(&support::source(), acked, 2)
+            .expect("read the retained deliveries");
+        assert_eq!(
+            kept.arrivals(),
+            [support::arrival("b"), support::arrival("c")]
+        );
+        let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
+        let figures_read = (read.unread, read.pending, read.accepted);
+        assert_eq!(
+            figures_read,
+            (Some(0), Some(3), Some(3)),
+            "the cursor's position"
+        );
+        drop(connection);
+        drop(stepper);
+        drop(wired);
         case.finish();
     }
 

@@ -66,15 +66,18 @@ pub fn kind(kind: PortErrorKind) -> &'static str {
     }
 }
 
+/// A cursor that has taken nothing in stands at 0, under the spool's base, so `acked` bounds what reads as
+/// taken; a delivery between `acked` and the cursor's `position` is stored and counts as read.
+#[must_use]
+pub fn unread(last: Option<u64>, acked: Option<u64>, position: Option<u64>) -> Option<u64> {
+    Some(last?.saturating_sub(acked?.max(position?)))
+}
+
 /// `spool` returns a string with `unread` equal to `max(0, last - max(acked, position))` when all three inputs
 /// are present.
 #[must_use]
 pub fn spool(spooled: &Spooled, position: Option<u64>, at: Timestamp) -> String {
-    let read = spooled.acked.zip(position).map(|(acked, at)| acked.max(at));
-    let unread = spooled
-        .last
-        .zip(read)
-        .map(|(last, read)| last.saturating_sub(read));
+    let unread = unread(spooled.last, spooled.acked, position);
     let since = spooled.failed.and(spooled.failing_since_ms);
     format!(
         "spool source={} layout={} left={} unread={} range={} append_failure_kind={} \

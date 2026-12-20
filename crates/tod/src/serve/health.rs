@@ -393,6 +393,7 @@ pub struct Figures {
     pub oldest_pending_age_ms: Option<u64>,
     pub append_failure_kind: Option<&'static str>,
     pub append_failure_age_ms: Option<u64>,
+    pub unread: Option<u64>,
     pub refused_direct: u64,
     pub refused_verified: u64,
     pub passes: u64,
@@ -426,6 +427,7 @@ struct Source<'a> {
     oldest_pending_age_ms: Option<u64>,
     append_failure_kind: Option<&'a str>,
     append_failure_age_ms: Option<u64>,
+    unread: Option<u64>,
 }
 
 #[derive(serde::Serialize)]
@@ -472,6 +474,7 @@ impl HealthFile {
                 oldest_pending_age_ms: figures.oldest_pending_age_ms,
                 append_failure_kind: figures.append_failure_kind,
                 append_failure_age_ms: figures.append_failure_age_ms,
+                unread: figures.unread,
             }],
             gate: Gate {
                 refused_direct: figures.refused_direct,
