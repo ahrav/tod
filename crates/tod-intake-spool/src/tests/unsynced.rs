@@ -655,9 +655,9 @@ fn mark(first: &mut IntakeSpool) {
     first.threshold = 1;
     first.threshold_sql = failing(first);
     assert_eq!(
-        (first.ack(&name, at(BASE + 1)), first.is_dead()),
-        (Ok(()), true),
-        "the lowered acknowledgement answers its committed value, and its handle closes"
+        (first.ack(&name, at(BASE + 1)), kept(first), first.is_dead()),
+        (Ok(()), None, true),
+        "the lowered acknowledgement answers its committed value, its connection closes inside the call, and its handle reads dead"
     );
 }
 
@@ -695,17 +695,14 @@ fn a_failed_threshold_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the
     let mut case = case("marked-threshold");
     let (dir, mut first, second) = pair(&mut case);
     let name = source("producer");
-    for key in ["a", "b"] {
-        first.append(&name, &arrival(key)).expect("append");
-    }
-    first.threshold = 1;
-    first.threshold_sql = failing(&first);
-    assert_eq!(
-        (first.ack(&name, at(BASE + 1)), first.is_dead()),
-        (Ok(()), true),
-        "the lowered acknowledgement answers its committed value, and its handle closes"
-    );
+    let reader = IntakeSpool::open(&dir).expect("a third handle joins ahead of the mark");
+    mark(&mut first);
     let marked = image(&dir);
+    assert_eq!(
+        read_len(&reader),
+        closed(),
+        "a third handle that joined ahead of the mark: its first call, a read, answers the closed handle's text"
+    );
     assert_eq!(
         second.append(&name, &arrival("c")),
         closed(),
@@ -717,7 +714,7 @@ fn a_failed_threshold_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the
         "the refused append committed nothing"
     );
     assert_eq!(read_len(&second), closed(), "the second handle's next read");
-    drop((first, second));
+    drop((first, second, reader));
     assert_eq!(
         image(&dir),
         marked,
@@ -731,6 +728,7 @@ fn a_failed_truncating_checkpoint_behind_a_lowered_ack_closes_every_handle_of_th
     let mut case = case("marked-truncation");
     let (dir, mut first, second) = pair(&mut case);
     let name = source("producer");
+    let reader = IntakeSpool::open(&dir).expect("a third handle joins ahead of the mark");
     lower(&first);
     first.frames = 0;
     first.truncate_sql = failing(&first);
@@ -744,6 +742,11 @@ fn a_failed_truncating_checkpoint_behind_a_lowered_ack_closes_every_handle_of_th
         "the engine's answer at the truncating checkpoint, and the handle closed"
     );
     assert_eq!(
+        read_len(&reader),
+        closed(),
+        "a third handle that joined ahead of the mark: its first call, a read, answers the closed handle's text"
+    );
+    assert_eq!(
         second.append(&name, &arrival("c")),
         closed(),
         "the second handle's next append"
@@ -754,7 +757,7 @@ fn a_failed_truncating_checkpoint_behind_a_lowered_ack_closes_every_handle_of_th
         "the refused append committed nothing"
     );
     assert_eq!(read_len(&second), closed(), "the second handle's next read");
-    drop((first, second));
+    drop((first, second, reader));
     case.remove();
 }
 
@@ -763,6 +766,7 @@ fn a_failed_commit_behind_a_lowered_ack_closes_every_handle_of_the_file() {
     let mut case = case("marked-commit");
     let (dir, mut first, second) = pair(&mut case);
     let name = source("producer");
+    let reader = IntakeSpool::open(&dir).expect("a third handle joins ahead of the mark");
     lower(&first);
     first.commit_sql = failing(&first);
     let failed = PortError::new(
@@ -775,6 +779,11 @@ fn a_failed_commit_behind_a_lowered_ack_closes_every_handle_of_the_file() {
         "the commit's answer, and the handle closed"
     );
     assert_eq!(
+        read_len(&reader),
+        closed(),
+        "a third handle that joined ahead of the mark: its first call, a read, answers the closed handle's text"
+    );
+    assert_eq!(
         second.append(&name, &arrival("d")),
         closed(),
         "the second handle's next append"
@@ -785,7 +794,7 @@ fn a_failed_commit_behind_a_lowered_ack_closes_every_handle_of_the_file() {
         "neither append committed"
     );
     assert_eq!(read_len(&second), closed(), "the second handle's next read");
-    drop((first, second));
+    drop((first, second, reader));
     case.remove();
 }
 
@@ -846,21 +855,22 @@ fn a_commit_asked_while_another_handle_is_inside_its_failing_checkpoint_answers_
     case.remove();
 }
 
-fn denied(case: &mut Scratch, statement: &'static str) -> (IntakeSpool, IntakeSpool) {
+fn denied(case: &mut Scratch, statement: &'static str) -> (IntakeSpool, IntakeSpool, Arc<Levels>) {
     let (dir, created) = spool(case);
     drop(created);
     let second = IntakeSpool::open(&dir).expect("the second handle opens");
     let (first, levels) = levels(&dir, None);
     lower(&first);
+    levels.take();
     *levels.armed.lock().expect("the arming's lock") = Some((statement, Authorization::Deny));
-    (first, second)
+    (first, second, levels)
 }
 
 #[test]
 fn another_code_at_each_place_keeps_todays_road_with_a_lowered_commit_standing() {
     let name = source("producer");
     let mut threshold = case("denied-threshold");
-    let (mut first, second) = denied(&mut threshold, "wal_checkpoint FULL");
+    let (mut first, second, levels) = denied(&mut threshold, "wal_checkpoint FULL");
     first.threshold = 1;
     assert_eq!(
         (
@@ -871,10 +881,15 @@ fn another_code_at_each_place_keeps_todays_road_with_a_lowered_commit_standing()
         (Ok(at(BASE + 3)), false, Ok(at(BASE + 4))),
         "a denied threshold checkpoint: its answer is dropped, and both handles go on"
     );
+    assert_eq!(
+        levels.take(),
+        texts([BEGIN, COMMIT, "wal_checkpoint NOOP", "wal_checkpoint FULL"]),
+        "the append reached its threshold checkpoint, which the authorizer denied"
+    );
     drop((first, second));
     threshold.remove();
     let mut truncation = case("denied-truncation");
-    let (mut first, second) = denied(&mut truncation, "wal_checkpoint TRUNCATE");
+    let (mut first, second, _) = denied(&mut truncation, "wal_checkpoint TRUNCATE");
     first.frames = 0;
     let truncate = PortError::new(
         PortErrorKind::Unavailable,
@@ -892,7 +907,7 @@ fn another_code_at_each_place_keeps_todays_road_with_a_lowered_commit_standing()
     drop((first, second));
     truncation.remove();
     let mut commit_case = case("denied-commit");
-    let (first, second) = denied(&mut commit_case, COMMIT);
+    let (first, second, _) = denied(&mut commit_case, COMMIT);
     let commit = PortError::new(
         PortErrorKind::OutcomeUnknown,
         "commit the write failed with code 23",
@@ -919,7 +934,19 @@ fn an_io_error_at_the_threshold_checkpoint_with_no_lowered_commit_on_the_file_is
         first.append(&name, &arrival(key)).expect("append");
     }
     first.threshold = 1;
-    first.threshold_sql = failing(&first);
+    let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counted = Arc::clone(&calls);
+    first
+        .lock()
+        .as_ref()
+        .expect("a live connection")
+        .create_scalar_function("spool_fail", 0, FunctionFlags::SQLITE_UTF8, move |_| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_FSYNC);
+            Err::<i64, _>(rusqlite::Error::SqliteFailure(error, None))
+        })
+        .expect("register the counted failing function");
+    first.threshold_sql = "SELECT spool_fail()";
     assert_eq!(
         (
             first.append(&name, &arrival("c")),
@@ -928,6 +955,11 @@ fn an_io_error_at_the_threshold_checkpoint_with_no_lowered_commit_on_the_file_is
         ),
         (Ok(at(BASE + 3)), false, Ok(at(BASE + 4))),
         "the threshold checkpoint's answer is dropped, and both handles go on"
+    );
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "the append ran its threshold checkpoint, which answered the I/O error"
     );
     drop((first, second));
     case.remove();
@@ -1061,8 +1093,8 @@ fn an_image_that_lacks_the_lowered_acks_frames_keeps_every_accepted_arrival() {
     if second.append(&name, &arrival("c")).is_ok() {
         accepted.push(arrival("c"));
     }
-    drop((first, second));
     let copy = case.image(&dir, log_length(&dir), "image");
+    drop((first, second));
     let mut log = std::fs::read(log_of(&copy)).expect("read the image's log");
     let mut before = ahead.clone();
     before.resize(log.len(), 0);
@@ -1099,6 +1131,16 @@ fn a_writer_that_finds_the_gate_held_past_its_busy_timeout_answers_busy_and_keep
         (handle.append(&name, &arrival("a")), handle.is_dead()),
         (Err(busy), false),
         "a gate that another thread holds past the busy timeout answers as a busy lock, and the handle stays"
+    );
+    assert_eq!(
+        share.with(|entry| entry.gate),
+        Some(elsewhere),
+        "the timed-out write leaves the other thread's gate"
+    );
+    assert_eq!(
+        (handle.last(&name), share.with(|entry| entry.gate)),
+        (Ok(at(BASE)), Some(elsewhere)),
+        "a read answers and leaves the other thread's gate"
     );
     share.with(|entry| entry.gate = None);
     assert_eq!(
@@ -1222,4 +1264,181 @@ fn a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_still_marks_th
     );
     drop((first, second));
     case.remove();
+}
+
+#[test]
+fn a_failed_commit_of_a_handle_that_lowered_nothing_closes_the_handle_whose_acks_were_lowered() {
+    let mut case = case("marked-by-another-handle");
+    let (dir, kernel, mut producer) = pair(&mut case);
+    let name = source("producer");
+    for key in ["a", "b", "c", "d"] {
+        producer.append(&name, &arrival(key)).expect("append");
+    }
+    for position in [BASE + 1, BASE + 2, BASE + 3] {
+        assert_eq!(
+            kernel.ack(&name, at(position)),
+            Ok(()),
+            "the kernel's acknowledgements: the first at FULL, the next two lowered"
+        );
+    }
+    producer.commit_sql = failing(&producer);
+    let failed = PortError::new(
+        PortErrorKind::OutcomeUnknown,
+        "commit the write failed with code 1034",
+    );
+    assert_eq!(
+        (producer.append(&name, &arrival("e")), producer.is_dead()),
+        (Err(failed), true),
+        "the producer's commit answers the I/O error, and its handle closes"
+    );
+    assert_eq!(
+        read_len(&kernel),
+        closed(),
+        "the kernel's next read meets the mark that the producer's commit set"
+    );
+    assert_eq!(
+        stored(&dir),
+        positions(BASE + 4, BASE + 3),
+        "the failed append committed nothing"
+    );
+    drop((kernel, producer));
+    case.remove();
+}
+
+fn file_lowered(dir: &Path) -> bool {
+    let share = Share::take(&dir.join(FILE_NAME)).expect("a share of the file");
+    share.with(|entry| entry.lowered)
+}
+
+#[test]
+fn the_file_s_lowered_is_set_by_a_lowered_commit_alone_and_kept_behind_a_passed_commit() {
+    let name = source("producer");
+    let mut full = case("lowered-unset-at-full");
+    let (dir, kernel, mut producer) = pair(&mut full);
+    for key in ["a", "b"] {
+        producer.append(&name, &arrival(key)).expect("append");
+    }
+    assert_eq!(
+        (kernel.ack(&name, at(BASE + 1)), file_lowered(&dir)),
+        (Ok(()), false),
+        "an acknowledgement of a handle that has synced no commit commits at FULL and leaves the file's lowered"
+    );
+    producer.threshold = 1;
+    producer.threshold_sql = failing(&producer);
+    assert_eq!(
+        (
+            producer.append(&name, &arrival("c")),
+            producer.is_dead(),
+            read_len(&kernel)
+        ),
+        (Ok(at(BASE + 3)), false, Ok(2)),
+        "the threshold checkpoint's I/O error is dropped, and both handles go on"
+    );
+    drop((kernel, producer));
+    full.remove();
+    let mut kept = case("lowered-kept");
+    let (dir, first, mut second) = pair(&mut kept);
+    lower(&first);
+    assert_eq!(
+        (first.append(&name, &arrival("c")), file_lowered(&dir)),
+        (Ok(at(BASE + 3)), true),
+        "a passed commit at FULL behind the lowered acknowledgement keeps the file's lowered"
+    );
+    second.commit_sql = failing(&second);
+    let failed = PortError::new(
+        PortErrorKind::OutcomeUnknown,
+        "commit the write failed with code 1034",
+    );
+    assert_eq!(
+        (second.append(&name, &arrival("d")), read_len(&first)),
+        (Err(failed), closed()),
+        "a failed commit behind it marks the file, and the other handle's next read meets the mark"
+    );
+    drop((first, second));
+    kept.remove();
+}
+
+/// `alone` opens one handle on a new spool, appends two arrivals and returns the spool file's bytes behind them.
+fn alone(case: &mut Scratch) -> (PathBuf, IntakeSpool, Vec<u8>) {
+    let (dir, created) = spool(case);
+    drop(created);
+    let handle = IntakeSpool::open(&dir).expect("the one handle opens");
+    let name = source("producer");
+    for key in ["a", "b"] {
+        handle.append(&name, &arrival(key)).expect("append");
+    }
+    let main = std::fs::read(dir.join(FILE_NAME)).expect("read the spool file");
+    (dir, handle, main)
+}
+
+fn closed_alone(dir: &Path, handle: &IntakeSpool, main: &[u8], row: &str) {
+    assert_eq!(
+        kept(handle),
+        None,
+        "{row}: the call closed the file's one connection"
+    );
+    let (now, log) = image(dir);
+    assert_eq!(
+        (now.as_slice(), log.is_some_and(|log| !log.is_empty())),
+        (main, true),
+        "{row}: the last close held its checkpoint: the spool file keeps its bytes and the log stands"
+    );
+}
+
+#[test]
+fn a_handle_that_meets_the_failure_as_the_file_s_one_connection_closes_with_its_checkpoint_held() {
+    let name = source("producer");
+    let mut threshold = case("alone-threshold");
+    let (dir, mut handle, main) = alone(&mut threshold);
+    handle.threshold = 1;
+    handle.threshold_sql = failing(&handle);
+    assert_eq!(
+        handle.ack(&name, at(BASE + 1)),
+        Ok(()),
+        "threshold: the answer"
+    );
+    closed_alone(&dir, &handle, &main, "threshold");
+    drop(handle);
+    threshold.remove();
+    let mut truncation = case("alone-truncation");
+    let (dir, mut handle, main) = alone(&mut truncation);
+    assert_eq!(
+        handle.ack(&name, at(BASE + 1)),
+        Ok(()),
+        "the lowered acknowledgement"
+    );
+    handle.frames = 0;
+    handle.truncate_sql = failing(&handle);
+    let failed = PortError::new(
+        PortErrorKind::Unavailable,
+        "truncate the log failed with code 1034",
+    );
+    assert_eq!(
+        handle.ack(&name, at(BASE + 2)),
+        Err(failed),
+        "truncation: the answer"
+    );
+    closed_alone(&dir, &handle, &main, "truncation");
+    drop(handle);
+    truncation.remove();
+    let mut commit = case("alone-commit");
+    let (dir, mut handle, main) = alone(&mut commit);
+    assert_eq!(
+        handle.ack(&name, at(BASE + 1)),
+        Ok(()),
+        "the lowered acknowledgement"
+    );
+    handle.commit_sql = failing(&handle);
+    let failed = PortError::new(
+        PortErrorKind::OutcomeUnknown,
+        "commit the write failed with code 1034",
+    );
+    assert_eq!(
+        handle.append(&name, &arrival("c")),
+        Err(failed),
+        "commit: the answer"
+    );
+    closed_alone(&dir, &handle, &main, "commit");
+    drop(handle);
+    commit.remove();
 }
