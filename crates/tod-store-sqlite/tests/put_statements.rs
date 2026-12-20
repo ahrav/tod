@@ -20,6 +20,10 @@ use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 use crate::scratch::Scratch;
 
 const AT: u64 = 1_700_000_000_000;
+const META: &str = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
+const SCHEMA: &str =
+    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
+const OLD: [&str; 3] = ["BEGIN IMMEDIATE", META, SCHEMA];
 const INDEX_COLUMNS: [&str; 14] = [
     "delivery",
     "pending_source",
@@ -139,27 +143,17 @@ fn put(
     (store, texts): &(SqliteStore, Texts),
     record: Record,
     held: u64,
+    ahead: &[&str],
 ) -> (Result<(), CommitError>, Vec<Step>) {
     texts.lock().expect("the trace's texts").clear();
     let answer = store.commit(Transaction::new().put(record, Expect::Version(held)));
     let texts = texts.lock().expect("the trace's texts");
-    let schema =
-        "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name LIMIT ?1";
-    let start = texts
-        .iter()
-        .position(|sql| sql == schema)
-        .expect("the schema check before the put")
-        + 1;
+    let start = ahead.len().min(texts.len());
     let end = texts
         .iter()
         .rposition(|sql| sql == if answer.is_ok() { "COMMIT" } else { "ROLLBACK" })
         .expect("the transaction ends");
-    let meta = "SELECT layout, form_level, clock_mark FROM main.meta WHERE id = 1";
-    assert_eq!(
-        texts[..start],
-        ["BEGIN IMMEDIATE", meta, schema],
-        "the statements ahead of the put"
-    );
+    assert_eq!(texts[..start], *ahead, "the statements ahead of the put");
     let word = if answer.is_ok() { "COMMIT" } else { "ROLLBACK" };
     assert_eq!(texts[end..], [word], "the statements from the end word on");
     let mut statements = &texts[start..end];
@@ -274,7 +268,7 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
     ];
     let mut kept_cells = None;
     for (name, record, held, answer, steps) in rows {
-        assert_eq!(put(&handle, record, held), (answer, steps), "{name}");
+        assert_eq!(put(&handle, record, held, &OLD), (answer, steps), "{name}");
         assert_eq!(fault_of(&handle.0), None, "{name}");
         if name == "an event at the held version" {
             kept_cells = Some(cells(&dir, &taken_key));
@@ -301,7 +295,7 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
         retype("ANY", "INTEGER");
         for (name, record) in [("its delivery", &moved), ("another delivery", &handled)] {
             let handle = traced(&dir);
-            let found = put(&handle, Record::Event(record.clone()), 3);
+            let found = put(&handle, Record::Event(record.clone()), 3, &OLD);
             let damage = (Err(CommitError::Unavailable), read.clone());
             assert_eq!(found, damage, "a version cell of {planted}, {name}");
             let fault = Some((Phase::Put, ErrorClass::Corrupt, 0));
@@ -412,7 +406,7 @@ fn a_put_that_changes_the_delivery_leaves_each_index_cell_at_the_put_s_value() {
         );
         let steps = vec![Step::Kept, Step::Version, Step::Full];
         let record = Record::Event(record);
-        let found = put(&handle, record.clone(), held);
+        let found = put(&handle, record.clone(), held, &OLD);
         assert_eq!(found, (Ok(()), steps), "the put under version {held}");
         let next = held + 1;
         let stored = Value::Integer(i64::try_from(next).expect("a small version"));
@@ -454,7 +448,7 @@ fn an_engine_error_of_each_update_is_a_fault_at_the_put() {
             .authorizer(Some(deny))
             .expect("install the authorizer");
         let handle = adopted(connection);
-        let found = put(&handle, Record::Event(record), 1);
+        let found = put(&handle, Record::Event(record), 1, &OLD);
         let refused = (Err(CommitError::Unavailable), steps);
         assert_eq!(found, refused, "an update of {denied} denied");
         let fault = Some((Phase::Put, ErrorClass::Other, SQLITE_AUTH));
