@@ -1550,6 +1550,14 @@ mod tests {
         }
 
         #[test]
+        fn the_protected_check_fails_a_task_that_the_snapshot_does_not_hold() {
+            let held = judging(Box::new(|_, _| ()));
+            assert!(protected(&held, task()));
+            let absent = TaskId::mint(START, 26).expect("a time inside the id range");
+            assert!(!protected(&held, absent));
+        }
+
+        #[test]
         fn admitted_fails_a_mark_or_a_bind_by_its_absent_row() {
             let [mark, bind] = marks();
             let sent = Key::Operation(operation().id);
