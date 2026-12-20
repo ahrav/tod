@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::COMMIT_BOUND;
-use tod_core::ports::record_store::{CommitError, Record, RecordKind, RecordStore, Versioned};
+use tod_core::ports::record_store::{
+    CommitError, Record, RecordKind, RecordStore, TRANSACTION_BOUND, Versioned,
+};
 use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
@@ -32,7 +34,7 @@ use crate::faults::{
 };
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Verb, hold,
+    Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -40,7 +42,8 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, registration,
+    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, protected,
+    registration,
 };
 use crate::world::World;
 
@@ -199,6 +202,7 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
+    windows: BTreeMap<SlotId, (TaskId, Window)>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -479,6 +483,7 @@ fn launch(
         parked: BTreeMap::new(),
         paths: Paths::default(),
         lost_send: None,
+        windows: BTreeMap::new(),
         granted: None,
         lost_answer: None,
         stale: None,
@@ -1185,6 +1190,13 @@ impl Run {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
+            for (task, window) in core.windows.values_mut() {
+                if protected(&after, *task) {
+                    window.passed = true;
+                } else {
+                    window.refused = true;
+                }
+            }
             (before, core.snapshots, core.paths.clone())
         };
         // The registration rule judges the applied commit that creates a wait the mark names.
@@ -1370,6 +1382,11 @@ struct Rules {
 }
 
 impl Engine for Run {
+    fn window(&self, slot: SlotId) -> Option<Window> {
+        let core = self.core();
+        core.windows.get(&slot).map(|(_, window)| *window)
+    }
+
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
         if self.fail_at_bound() {
             return Grant::Crash;
@@ -1779,6 +1796,24 @@ impl Engine for Run {
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::CommitStep { .. } if on_scope => core.count(witness::STEP_REFUSED),
+                Verb::CommitStep {
+                    then: StepEnd::Finish,
+                    ..
+                } => {
+                    let task = mark.lease.as_ref().map(|lease| Key::Task(lease.task));
+                    let done = applied && task.is_some_and(|task| puts.contains(&task));
+                    if done && self.world.judged().is_some() {
+                        let entries = call.fences.len() + call.checks.len() + puts.len();
+                        let counted = |(key, _): &(Key, _)| matches!(key, Key::Link(_));
+                        if call.checks.iter().any(counted) {
+                            core.count(witness::FINISH_COUNTED);
+                        }
+                        if entries >= TRANSACTION_BOUND {
+                            core.count(witness::FINISH_FULL);
+                        }
+                    }
+                }
                 Verb::Dispatch(id) if applied => {
                     let sends = |put: &OperationPut| {
                         put.id == *id && put.state == OperationState::Dispatched
@@ -1816,7 +1851,27 @@ impl Engine for Run {
             }
             _ => false,
         };
+        let finish = matches!(
+            verb,
+            Verb::CommitStep {
+                then: StepEnd::Finish,
+                ..
+            }
+        );
+        let judged = finish && self.oracle == Oracle::On && self.world.judged().is_some();
+        let window = lease.filter(|_| judged).map(|lease| {
+            let passed = protected(&self.world.snapshot(), lease.task);
+            let window = Window {
+                passed,
+                refused: !passed,
+            };
+            (lease.task, window)
+        });
         let mut core = self.core();
+        core.windows.remove(&slot);
+        if let Some(window) = window {
+            core.windows.insert(slot, window);
+        }
         let flight = Flight {
             mark: Mark {
                 slot,

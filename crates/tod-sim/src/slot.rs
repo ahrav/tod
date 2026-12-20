@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore};
+use tod_core::ports::record_store::{Record, RecordStore, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    CompartmentId, CorrelationId, EventStatus, Key, Scope, ScopeId, SourceId, Timestamp, WaitState,
-    WorkerId,
+    ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
+    ScopeId, Serves, SourceId, TaskId, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb, hold};
+use crate::ports::{Engine, Probe, SlotId, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, World};
@@ -319,6 +319,10 @@ impl SlotContext {
     pub fn drop_lease(&mut self) {
         self.lease = None;
     }
+
+    pub fn window(&self) -> Option<Window> {
+        self.shared.engine.window(self.slot)
+    }
 }
 
 /// A verb's start mark as the engine records it.
@@ -451,6 +455,51 @@ fn store_paused(snapshot: &Snapshot) -> bool {
     store.is_some_and(
         |held| matches!(held.record(), Record::Scope(scope) if scope.paused_at.is_some()),
     )
+}
+
+/// A link counts when it targets the task's finding, its origin is the owner, its kind is `judges` and every
+/// scope in the task's chain has authority to read the link's compartment.
+pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
+    let Some(task) = snapshot.task(task) else {
+        return false;
+    };
+    let Serves::Finding(finding) = task.serves else {
+        return true;
+    };
+    let Some(chain) = chain(snapshot, task.scope) else {
+        return false;
+    };
+    let rows = || snapshot.records().values().map(Versioned::record);
+    let counts = |link: &Link| {
+        link.to == finding
+            && link.origin == Origin::Owner
+            && link.kind.as_str() == "judges"
+            && chain
+                .iter()
+                .all(|scope| scope.authority.can_read(link.compartment))
+    };
+    let mut links = rows().filter_map(|row| match row {
+        Record::Link(link) if counts(link) => Some(link),
+        _ => None,
+    });
+    links.all(|link| {
+        let blob = |piece: &&EvidenceRef| matches!(piece, EvidenceRef::Blob(_));
+        let mut blobs = link.evidence.iter().filter(blob);
+        let (Some(copy), None) = (blobs.next(), blobs.next()) else {
+            return false;
+        };
+        let states: Vec<ClaimState> = rows()
+            .filter_map(|row| match row {
+                Record::Claim(claim)
+                    if claim.subject == finding && claim.evidence.first() == Some(copy) =>
+                {
+                    Some(claim.state)
+                }
+                _ => None,
+            })
+            .collect();
+        states.contains(&ClaimState::Verified) && !states.contains(&ClaimState::Disputed)
+    })
 }
 
 /// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
@@ -1196,14 +1245,16 @@ mod tests {
         use tod_core::ports::record_store::{Record, Versioned};
         use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
-            Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
-            DeliveryId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key, Operation,
-            OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId, Trigger, Wait, WaitState,
+            Authority, Budget, CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash,
+            CorrelationId, Cost, DeliveryId, DeliveryKey, EventId, EventKind, EventStatus,
+            EvidenceRef, FencingToken, Key, Link, LinkId, LinkKind, Operation, OperationId, Origin,
+            RunId, Scope, ScopeId, Serves, SourceId, Statement, SubjectId, Task, TaskId, Trigger,
+            Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, admitted, commit_step, registration};
+        use super::super::{Mark, admitted, commit_step, protected, registration};
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1396,6 +1447,65 @@ mod tests {
                 assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
                 assert_eq!(concerns(&admitted(&bind, &held)), []);
             }
+        }
+
+        type Judged = Box<dyn FnOnce(&mut Vec<Scope>, &mut Claim)>;
+
+        fn finding() -> SubjectId {
+            SubjectId::mint(START, 20).expect("a time inside the id range")
+        }
+
+        fn judging(edit: Judged) -> Snapshot {
+            let judges = CompartmentId::of(ScopeId::mint(START, 21).expect("a time in range"));
+            let reading = |id| {
+                let mut held = granting(id);
+                held.authority = held.authority.with_read(judges);
+                held
+            };
+            let mut scopes = vec![reading(scope()), reading(root())];
+            let copy = EvidenceRef::Blob(ContentHash::of(b"copy"));
+            let id = LinkId::mint(START, 22).expect("a time inside the id range");
+            let from = SubjectId::mint(START, 23).expect("a time inside the id range");
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let owner = Origin::Owner;
+            let mut link = Link::new(id, from, finding(), kind, owner, root(), judges, START);
+            link.evidence = vec![copy];
+            let id = ClaimId::mint(START, 24).expect("a time inside the id range");
+            let run = RunId::mint(START, 25).expect("a time inside the id range");
+            let said = Statement::new("the verifier ran the copy").expect("a valid statement");
+            let mut claim = Claim::new(id, finding(), said, run, false, root(), judges, START);
+            claim.state = ClaimState::Verified;
+            claim.evidence = vec![copy];
+            edit(&mut scopes, &mut claim);
+            let serves = Serves::Finding(finding());
+            let held = Task::new(task(), serves, scope(), home(), START);
+            let rows = [Record::Task(held), Record::Link(link), Record::Claim(claim)];
+            let scopes = scopes.into_iter().map(Record::Scope);
+            snapshot(rows.into_iter().chain(scopes).collect())
+        }
+
+        fn unread(scope: &mut Scope) {
+            scope.authority = Authority::empty();
+        }
+
+        #[test]
+        fn the_protected_check_fails_by_a_disputed_result_of_a_link_that_the_chain_reads() {
+            let passing: [Judged; 3] = [
+                Box::new(|_, _| ()),
+                Box::new(|scopes, claim| {
+                    unread(&mut scopes[0]);
+                    claim.state = ClaimState::Disputed;
+                }),
+                Box::new(|scopes, claim| {
+                    unread(&mut scopes[1]);
+                    claim.state = ClaimState::Disputed;
+                }),
+            ];
+            for (at, edit) in passing.into_iter().enumerate() {
+                assert!(protected(&judging(edit), task()), "snapshot {at}");
+            }
+            let disputed: Judged = Box::new(|_, claim| claim.state = ClaimState::Disputed);
+            assert!(!protected(&judging(disputed), task()));
         }
 
         #[test]

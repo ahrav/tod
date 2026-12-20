@@ -13,15 +13,17 @@ use tod_core::records::{
     TaskState, WaitState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::{DenialKind, Kernel, KernelError};
+use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::Verb;
+use crate::ports::{Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
 
 /// The decision kind of a claim's pick: the candidate count and the chosen task's plan ordinal.
 pub const CLAIM: u16 = 0x0200;
+
+pub const FINISH_UNPROVEN: &str = "finish.unproven";
 
 /// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
 /// enabled attempt is held on unchanged state.
@@ -44,6 +46,8 @@ pub trait Role: Send {
 /// `TaskCancelled`, `OutcomeUnknown` and `SourceUnreadable`, and the two refusals of `claim`, `Paused` and
 /// `RestartBound`. `Contended` is a correct kernel's answer where the records kept changing under the call; the
 /// decision file of the error classes lists its sources.
+/// For `Unproven(ProtectedCheck)`, `finish_class` returns `Refused` when `judged` is true and `window` is `None`
+/// or contains a `Window` with `refused` set to true; otherwise it delegates to `classify(error, false)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -330,6 +334,20 @@ pub fn claim(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure>
     })
 }
 
+/// `finish_class` returns `Class::Refused` for `Unproven(ProtectedCheck)` when `judged` is true and `window` is
+/// either `None` or `Some(w)` with `w.refused` true.
+fn finish_class(
+    error: &KernelError,
+    window: Option<Window>,
+    judged: bool,
+) -> Result<Class, Failure> {
+    let unproven = *error == KernelError::Unproven(CheckStage::ProtectedCheck);
+    if unproven && judged && window.is_none_or(|window| window.refused) {
+        return Ok(Class::Refused);
+    }
+    classify(error, false)
+}
+
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
@@ -375,7 +393,12 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
             ctx.drop_lease();
             return Ok(None);
         };
-        classify(&error, false).map(Some)
+        let judged = ctx.world().judged().is_some();
+        let class = finish_class(&error, ctx.window(), judged)?;
+        if matches!(error, KernelError::Unproven(_)) {
+            ctx.count(FINISH_UNPROVEN);
+        }
+        Ok(Some(class))
     })
 }
 
@@ -403,9 +426,12 @@ mod tests {
         PARK_DEADLINE, another, before_calls, claims, methods_since, operation_at, park, park_step,
         past, planned, send_request, starts, step_and_dispatch, step_to,
     };
-    use super::{Class, Did, RowState, attempt, claim, classify, fenced, finish, rows, step_verb};
+    use super::{
+        Class, Did, RowState, attempt, claim, classify, fenced, finish, finish_class, rows,
+        step_verb,
+    };
     use crate::ports::scripted::Seen;
-    use crate::ports::{Grant, Method, Outcome, SlotId, Verb};
+    use crate::ports::{Grant, Method, Outcome, SlotId, Verb, Window};
     use crate::report::FailureId;
     use crate::roles::faults::grant_delivery;
     use crate::seed::below;
@@ -1955,6 +1981,29 @@ mod tests {
         assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
         assert_eq!(slot.lease().map(|lease| lease.task), Some(task));
         rig.engine.release();
+    }
+
+    #[test]
+    fn a_refused_protected_check_is_a_refusal_where_a_state_inside_the_call_fails_it() {
+        let unproven = KernelError::Unproven(CheckStage::ProtectedCheck);
+        let window = |passed, refused| Some(Window { passed, refused });
+        for held in [None, window(false, true), window(true, true)] {
+            assert_eq!(finish_class(&unproven, held, true), Ok(Class::Refused));
+        }
+        let unclassified = [
+            (&unproven, window(true, false), true),
+            (&unproven, window(false, true), false),
+            (&unproven, None, false),
+            (&KernelError::Unproven(CheckStage::Evidence), None, true),
+            (&KernelError::TooLarge, window(false, true), true),
+        ];
+        for (error, held, judged) in unclassified {
+            let failure = finish_class(error, held, judged).expect_err("no class");
+            assert_eq!(failure.id, FailureId::UnclassifiedError);
+            assert_eq!(failure.detail, format!("{error:?}"));
+        }
+        let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
+        assert_eq!(lost, Ok(Class::Refused));
     }
 
     #[test]
