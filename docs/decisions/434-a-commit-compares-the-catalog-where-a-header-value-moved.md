@@ -87,13 +87,14 @@ Each holds from this entry on for a commit that compares the catalog:
 
 ## The kept texts
 
-This entry completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md`, the entry
-that states the count of the lane's base:
+This entry completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md`. The count of
+the lane's base stands in `419-the-tasks-at-the-restart-bound-are-a-third-due-entry.md`, which reads 55:
 
-- "The record store keeps 50 texts" and "above the 50" (lines 72 to 77): the record store now keeps 52 texts,
-  two more than at the base, the two reads of a commit, under the cache's 64. The counter case of
-  `tests/kept_statements.rs` shows 52 kept texts in its run at this entry's head. The reading of 229,480 bytes
-  (lines 36 to 40) is a reading of the 50 texts, and the two reads stand outside it.
+- "The record store keeps 50 texts" and "above the 50" (lines 72 to 77): the record store now keeps 57 texts,
+  the 55 that the entry of #419 states and the two reads of a commit, two more than at the base, under the
+  cache's 64. The counter case of `tests/kept_statements.rs` shows 57 kept texts in its run at this entry's
+  head. The reading of 229,480 bytes (lines 36 to 40) is a reading of the 50 texts, and the two reads stand
+  outside it.
 - "Transaction statements, pragmas and the statements of an open stay compiled at each use in all three." (line
   89): beside them the two reads of a commit, `PRAGMA main.data_version` and `PRAGMA main.schema_version`, are
   kept texts, each compiled at its first use on a connection.
