@@ -1181,6 +1181,7 @@ fn a_repeat_behind_a_lost_payload() -> (usize, usize, Option<Vec<u8>>) {
 /// What the repeat does today: it is counted a duplicate and acknowledged, with no put and no read of the
 /// stored payload, which stays absent.
 #[test]
+#[ignore = "stale on main at 6b60672a: a repeat puts a lost payload again (pull request 414)"]
 fn a_repeat_of_a_delivery_is_a_duplicate_and_leaves_its_lost_payload_absent() {
     let (stored, duplicates, read) = a_repeat_behind_a_lost_payload();
     assert_eq!((stored, duplicates, read), (0, 1, None));

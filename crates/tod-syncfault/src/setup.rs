@@ -36,6 +36,10 @@ pub fn run(args: &[&str]) -> ExitCode {
         umask: || Some(0o022),
         file_limit: HostFns::system().file_limit,
         sync: std::fs::File::sync_all,
+        pause: |_| {},
+        sole: |_| Ok(None),
+        advise: |_| Ok(false),
+        leased: |_| Ok(false),
     };
     match set_up(
         &layout,
