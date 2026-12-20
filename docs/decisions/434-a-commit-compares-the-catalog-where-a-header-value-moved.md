@@ -1,0 +1,170 @@
+# A commit compares the catalog where a header value moved
+Area: SQLite record store
+
+This entry replaces a sentence of `37-one-contract-transaction-is-one-sql-transaction.md`, narrows a sentence of
+that entry and one of `37-the-closing-round-s-declines-on-the-record-store.md` to a commit that compares the
+catalog, and completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md`, each quoted
+below. Every other line of those entries stands. The change is the optimization that follows #408: the
+measurement that #434 cites read the comparison's cost behind the kept statements of #408.
+
+## The replaced sentence
+
+Lines 19 to 22 of `37-one-contract-transaction-is-one-sql-transaction.md`:
+
+> Step 3 also compares the rows of `main.sqlite_schema`, cell by cell as the cursor reaches them, with the rows
+> the handle's checks validated, so a schema change that another connection made after `open`, a trigger for
+> one or an edit of the stored text, quarantines the handle at its next commit, whatever the header's schema
+> version holds; a `VACUUM` by a peer, which raises that version and keeps the rows, leaves the handle usable.
+
+In its place: behind the `meta` row, step 3 reads two values through kept statements, the data version
+(`PRAGMA main.data_version`) and then the schema version (`PRAGMA main.schema_version`), each one row of one
+integer. The handle keeps the pair, the two values that its last passed comparison read, and the count, the
+number of its commits that left the comparison out since then. The comparison runs at the handle's first
+commit, where the data version or the schema version differs from the pair, and where the count stands at
+1,023, so it runs at least once in 1,024 consecutive commits of a handle that reach step 3, applied or refused.
+It no longer runs at each commit. Where it runs, it compares as the replaced sentence says, with the same
+statement and the same verdicts. A comparison that passes keeps the two values it read as the pair and sets
+the count to 0, also where a guard or a put then refuses the commit; a commit that leaves the comparison out
+raises the count by one, also where a guard or a put then refuses it. A comparison that fails quarantines the
+handle with the fault `(Phase::Meta, ErrorClass::Other, 0)`, as before, and a quarantine leaves the pair and
+the count as they stand, since a quarantined handle's commit returns ahead of the transaction. No open, read,
+`now` or checkpoint reads or writes them, so no open takes a pair: the open's checks stand in an earlier
+transaction, behind which a peer may commit. An engine error of either read, or a read that answers no row, is
+a fault at `Phase::Meta`, as an error of the comparison's read is; no case plants one, and the mutation stage
+names its mutant with a case or the reason none can tell it. The `meta` row's read stays in every commit.
+
+## What the form holds and its window
+
+A change of the catalog by another connection or another process is met at the handle's next commit (the data
+version moves once at each transaction of this handle that finds a commit of another connection). At most
+1,023 commits of a handle leave the comparison out behind a passed one, so a change that moves neither value is
+met at the 1,024th commit at the latest. There are two such changes: a wrap of the data version's 32 bits
+(between two commits of the handle, its own reads find a commit of another connection a multiple of 2^32 times,
+and the schema version stands as it was), and an edit of `sqlite_schema` through the store's own connection,
+which a caller reaches only by an unsafe function of the engine's binding, since `from_connection` takes the
+connection by value.
+
+The engine's rules under it, read in the bundled `sqlite3.c` of `libsqlite3-sys` 0.40.0 (engine 3.54.1). The
+data version is the pager's count plus the connection's own correction (`sqlite3BtreeGetMeta`, 83227 to 83228).
+The count rises at the connection's own commit (65730), which the correction takes back (77178), and in
+`pager_reset` (60780 to 60784), which a transaction's start runs once where it finds the log's index changed
+(`pagerBeginReadTransaction`, 62273 to 62276). `BEGIN IMMEDIATE` starts such a transaction, so the value a
+commit reads holds every commit of a peer up to the commit's own snapshot, and no peer commits behind it until
+the transaction ends. The handle's own checkpoints read the log's index header in `sqlite3WalCheckpoint`: the
+truncating checkpoint of `room` ahead of `apply`, and behind a commit the NOOP read and the full checkpoint of
+`copy` at the threshold. Where one of them loads a peer's header, the engine zeroes the connection's cached
+header (71366 to 71374), in every mode, so the handle's next transaction still finds the peer's change and its
+data version moves. The engine's page on its pragmas says the same of `data_version`
+(https://www.sqlite.org/pragma.html, read on 20 December 2026): "The integer values returned by two
+invocations of "PRAGMA data_version" from the same connection will be different if changes were committed to
+the database by any other connection in the interim. The "PRAGMA data_version" value is unchanged for commits
+made on the same database connection. The behavior of "PRAGMA data_version" is the same for all database
+connections, including database connections in separate processes and shared cache database connections."
+
+The schema version is the header's cookie, which the engine raises at each statement that changes the schema
+and which the connection's own transaction reads with its own change; an `UPDATE` of `sqlite_schema` under
+`writable_schema` leaves it as it was. Both pragmas compile to a program the engine marks reusable (147645 to
+147683), so each is compiled at its first use on a connection and again only behind an expiry of the
+connection's statements. The data version and the schema version are values of the main database: a peer's
+write to a database it attached moves neither, so the handle's next commit leaves the comparison out and passes,
+where the form's base compared and passed.
+
+Behind its admission no statement of a caller's runs on the store's connection: `from_connection` also refuses
+an attachment, a connection under `writable_schema` and a `temp` object, and the binding's one safe callback
+that is handed the connection (`collation_needed`, behind a feature this workspace leaves off) fires only for a
+collation that a statement names and the connection lacks, which no text of the store does.
+
+## The narrowed sentences
+
+Each holds from this entry on for a commit that compares the catalog:
+
+- The table row of step 3 at line 36 of `37-one-contract-transaction-is-one-sql-transaction.md`: "or the
+  schema's rows differ". A commit that leaves the comparison out reads no schema rows; the rest of the row holds
+  at every commit.
+- Lines 9 to 10 of `37-the-closing-round-s-declines-on-the-record-store.md`: "the commit guard compares the
+  catalog rows on disk". The guard compares them at a commit that compares, which the pair and the count of this
+  entry choose.
+
+## The kept texts
+
+This entry completes three sentences of `408-the-three-stores-keep-their-statements-compiled.md`, the entry
+that states the count of the lane's base:
+
+- "The record store keeps 50 texts" and "above the 50" (lines 72 to 77): the record store now keeps 52 texts,
+  two more than at the base, the two reads of a commit, under the cache's 64. The counter case of
+  `tests/kept_statements.rs` shows 52 kept texts in its run at this entry's head. The reading of 229,480 bytes
+  (lines 36 to 40) is a reading of the 50 texts, and the two reads stand outside it.
+- "Transaction statements, pragmas and the statements of an open stay compiled at each use in all three." (line
+  89): beside them the two reads of a commit, `PRAGMA main.data_version` and `PRAGMA main.schema_version`, are
+  kept texts, each compiled at its first use on a connection.
+- "A commit prepares the same text through the cache by `layout::holds_kept`" (lines 92 to 93): this holds where
+  a commit compares.
+
+## What a caller sees
+
+- Every commit runs the two reads, and a commit that leaves the comparison out runs no read of the catalog.
+- An authorizer of a connection handed to `SqliteStore::from_connection`, which that function's rustdoc asks a
+  caller to hand over without one, is asked about each of the two reads where the engine compiles it, at the
+  handle's first commit and behind an expiry; one that answers `Deny` or `Ignore` for either fails that commit
+  with a fault at `Phase::Meta`, where a commit before this entry compiled neither.
+- An edit of the catalog through the store's own connection that moves neither value quarantines the handle
+  after at most 1,023 further commits, where before this entry the next commit did.
+
+No port's sentence or signature, no stored byte, no layout step and no statement's text but the two new ones
+changes.
+
+## What was weighed
+
+- Both values, with a bound. Either value alone leaves the comparison out over a changed catalog: the schema
+  version alone in 6 of the independent measurement's cases, 5 of them a peer's, and the data version alone over
+  a trigger added through the store's own connection.
+- Two kept pragma texts. `rusqlite` 0.43.0 gives the data version three ways and the schema version by the first
+  and the third: `Connection::pragma_query_value`, which compiles the pragma at each call;
+  `FileControl::DataVersion`, the pager's raw count with no statement, which the connection's own commits raise;
+  and any text through `prepare_cached`. The store takes the two pragma texts through `query_row_kept`, one
+  statement for each value: one statement for both would read them through the pragmas' table functions, which
+  compile the inner pragma at every scan (`pragmaVtabFilter`, 148299 to 148344).
+- The pair is kept at a passed comparison, and not at the commit's end, and each commit that leaves the
+  comparison out raises the count, applied or refused.
+- The handle's first commit compares, and no open takes a pair: the open's checks stand in an earlier
+  transaction, behind which a peer may commit.
+
+## The builder's rows
+
+- A commit of one put on a memory file system: twelve rounds of 2,000 commits, interleaved with the order
+  alternating between the head and a scratch copy of the head without the form, by a program outside the
+  repository, on the aarch64 host. Medians 16.37 microseconds at the head and 22.61 without the form, 6.24
+  less; the paired differences have a mean of 6.20 microseconds with a standard error of 0.041. A commit of 30
+  puts, twelve rounds of 500 commits in the same form: medians 119.90 and 126.46 microseconds, 6.56 less, mean
+  paired difference 6.64 with a standard error of 0.151.
+- A peer killed inside its commit, run once in a scratch copy of the head by the unit module's landed child
+  pattern, with no file of it in the repository: a child of the test binary opens the store file, edits the
+  stored text of `record_delivery` under `writable_schema` at the same schema version, and exits from its
+  commit hook, ahead of its commit, or from its log hook, behind it. Behind the first the handle's data version
+  and schema version read as before and its next commit answers `Ok`; behind the second its data version moved
+  from 2 to 3 and its next commit answers `Unavailable` with the fault `(Phase::Meta, ErrorClass::Other, 0)`.
+- A later layout step at an open. No open takes a pair, so the opening handle's first commit compares against
+  the rows its checks found behind the step: `a_handle_opened_across_a_layout_step_commits` of `src/tests.rs` and
+  `a_store_of_layout_2_reads_equal_behind_the_third_step` of `tests/indexed.rs` open across a step and then
+  commit, and both pass at the head. Behind another handle's layout step the `meta` row's read stays in every
+  commit: `a_moved_meta_row_quarantines_an_open_handle` holds it at a handle's first commit, and the seven lists
+  of `tests/put_statements.rs` without the catalog's read hold it in a commit behind a pair.
+- A second handle of one process on one store file: the port's suite commits through two handles of one process
+  in turns and at once (`sqlite` and `two_handles_at_once` of `tests/conformance.rs`), and both pass at the
+  head. Each commit behind the other handle's reads a moved data version, compares and passes.
+- A wrap of the data version cannot be run; it is the window of the section above.
+- The independent measurement's table of 25 rows: its author runs it on the pull request's head, and its counts
+  stand in the pull request's description. The rows with no case of the crate rest on it and on the engine's
+  rules above.
+- The measure gate's six readings, base against head, are read on the bench host at the lane's stand step and
+  stand in the pull request's description.
+
+## What waits
+
+- The same form for the blob store and the spool: neither runs a catalog comparison of this kind at each commit,
+  and it comes forward with a measurement that shows such a read on their commit paths.
+- A bound other than 1,024: the bound costs one comparison in 1,024 commits, which the independent measurement
+  reads as under 0.006 microseconds a commit, and it moves with a ruling of the decision panel.
+- #415 reads the same text `PRAGMA main.data_version` in `pending_event_summary`. The ticket of the two that
+  lands second makes the two reads one kept text, states the count of kept texts against its base, and says
+  whether one stored value serves the commit's comparison and the summary or why two stay.
