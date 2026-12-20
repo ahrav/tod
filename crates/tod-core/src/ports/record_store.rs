@@ -3346,6 +3346,12 @@ fn pending_summary_counts_one_source(store: &dyn RecordStore, mint: &mut Mint) {
         matches!(&lowered, Record::Event(event) if event.created_at > Timestamp::from_millis(HIGH_TIME)),
         "{rule}"
     );
+    let rule =
+        "the refused lowering puts the oldest event at a created_at below the summary's least time";
+    assert!(
+        matches!((&lowered, first.oldest()), (Record::Event(event), Some(least)) if event.created_at < least),
+        "{rule}"
+    );
     let failing = put(&lowered, Expect::Version(1)).put(conflicting.clone(), Expect::Version(1));
     let rule = "a lowered created_at beside a put that conflicts is refused";
     refused(
