@@ -1,14 +1,21 @@
+use std::path::Path;
 use std::sync::Arc;
 #[cfg(feature = "listener-https")]
-use std::{collections::BTreeSet, io::Write, net::IpAddr, path::Path};
+use std::{
+    collections::BTreeSet,
+    fmt::Display,
+    net::{IpAddr, Ipv4Addr, SocketAddrV4},
+};
 
 use tod_core::ports::clock::Clock;
 use tod_core::ports::compute::InMemoryCompute;
 use tod_core::ports::entropy::Entropy;
+use tod_core::ports::intake::{COMMIT_BOUND, Intake};
 use tod_core::ports::model_access::InMemoryModelAccess;
 use tod_core::ports::runner::InMemoryRunner;
 use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
+use tod_core::records::{DeliveryId, Position, SourceId};
 use tod_core::{
     ports::blob_store::BlobStore,
     ports::record_store::{IndexEntry, PageLimit, RecordStore},
@@ -21,17 +28,18 @@ use tod_intake_spool::IntakeSpool;
 #[cfg(feature = "listener-https")]
 use tod_listener_https::{Bound, Gate, Listener, ListenerError};
 #[cfg(feature = "listener-https")]
-use tod_reference_reader::{Kind, Reader};
+use tod_reference_reader::{Fault, Kind, Reader};
 #[cfg(feature = "listener-https")]
 use tod_store_sqlite::HostClock;
 
 use super::peer;
+use super::run::POSITIONS;
 use super::setup::Opened;
 #[cfg(feature = "listener-https")]
 use super::{
     Reads, References, Stops,
     args::Args,
-    health::{HealthFile, Reason, Status},
+    health::{HealthFile, Reason, Refusal, Status, refused},
     host::HostFns,
     layout::{Layout, SPOOL},
     setup,
@@ -96,6 +104,7 @@ pub fn service_ports(
     }
 }
 
+/// `wire` attempts to write `tod serve: <refusal>` to stderr.
 #[cfg(feature = "listener-https")]
 pub fn wire(
     args: &Args,
@@ -110,28 +119,37 @@ pub fn wire(
     } else {
         root
     };
-    let layout = Layout::new(root).ok()?;
+    let layout = match Layout::new(root) {
+        Ok(layout) => layout,
+        Err(error) if super::layout::unread(&error) => return said("the run's user", error),
+        Err(error) => return said(root.display(), error),
+    };
     let clock = Arc::new(OsClock::system());
-    layout.make().ok()?;
+    if let Err((dir, error)) = layout.made() {
+        let (entry, found) = setup::unmade(dir, &error);
+        return said(entry, found);
+    }
     let lock = match stores::lock(layout.tod()) {
         Ok(lock) => lock,
         Err(Unlocked::Held) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "tod serve: another process holds the root"
-            );
+            super::said("another process holds the root");
             return None;
         }
-        Err(Unlocked::Failed(_)) => return None,
+        Err(Unlocked::Failed(kind)) => return said(layout.tod().display(), kind),
     };
     let mut health = HealthFile::new(&layout, args.region().clone(), clock.clone(), stops.clone());
-    health.write(Status::Starting).ok()?;
+    if let Err(error) = health.write(Status::Starting) {
+        return said(layout.health().display(), error);
+    }
     let region = args.region().as_str().to_owned();
     let home = layout.client().to_path_buf();
     let reader = Reader::new(reads.client, region, home, reads.deadline, reads.wait);
     let started =
         open(&layout, store_clock, &clock, stops, fns).and_then(|(opened, entropy, producer)| {
-            layout.make_client().map_err(|_| Reason::Listener)?;
+            let client = layout.client().display();
+            layout
+                .make_client()
+                .map_err(refused(Reason::Listener, client))?;
             let listener = bound(args, &reader, &reads.references)?;
             Ok((opened, entropy, listener, producer))
         });
@@ -148,40 +166,69 @@ pub fn wire(
             listener,
             lock,
         }),
-        Err(reason) => {
-            let _ = health.write(Status::Unhealthy(reason));
+        Err(refusal) => {
+            let _ = health.write(Status::Unhealthy(refusal.reason()));
+            super::said(refusal);
             None
         }
     }
 }
 
+#[cfg(feature = "listener-https")]
+fn said(entry: impl Display, found: impl Display) -> Option<Wired> {
+    super::said(super::rooted(entry, found));
+    None
+}
+
 /// `bound` reads the key, the chain and the trust anchor in that order, and binds a listener over them.
 #[cfg(feature = "listener-https")]
-fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Reason> {
-    let (Some(key), Some(chain)) = (&references.key, &references.chain) else {
-        return Err(Reason::Listener);
+fn bound(args: &Args, reader: &Reader, references: &References) -> Result<Bound, Refusal> {
+    let absent = |name| Refusal::new(Reason::Listener, name, "absent");
+    let key = references.key.as_ref().ok_or_else(|| absent(KEY))?;
+    let chain = references.chain.as_ref().ok_or_else(|| absent(CHAIN))?;
+    let read = |reference, kind, reason, name| {
+        let fault = |fault: Fault| Refusal::new(reason, name, fault.word());
+        reader.read(reference, kind).map_err(fault)
     };
-    let key = reader
-        .read(key, Kind::Sealed)
-        .map_err(|_| Reason::Listener)?;
-    let chain = reader
-        .read(chain, Kind::Plain)
-        .map_err(|_| Reason::Listener)?;
+    let key = read(key, Kind::Sealed, Reason::Listener, KEY)?;
+    let chain = read(chain, Kind::Plain, Reason::Listener, CHAIN)?;
     let gate = match &references.anchor {
         None => Gate::unwired(),
         Some(anchor) => {
-            let bundle = reader.read(anchor, Kind::Plain).map_err(|_| Reason::Gate)?;
-            Gate::anchored(&bundle).map_err(|_| Reason::Gate)?
+            let bundle = read(anchor, Kind::Plain, Reason::Gate, "the anchor reference")?;
+            Gate::anchored(&bundle).map_err(|error| {
+                Refusal::new(Reason::Gate, "the trust anchor", format!("{error:?}"))
+            })?
         }
     };
-    let reason = |error| match error {
-        ListenerError::Anchor => Reason::Gate,
-        _ => Reason::Listener,
+    let asked = SocketAddrV4::new(args.bind(), args.port());
+    let host = if gate.wired() {
+        args.bind()
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let tried = SocketAddrV4::new(host, args.port());
+    let failed = |error| {
+        let (reason, at) = match error {
+            ListenerError::Key => (Reason::Listener, "the key and the chain's leaf".to_owned()),
+            ListenerError::Chain => (Reason::Listener, "the certificate chain".to_owned()),
+            ListenerError::Anchor => (Reason::Gate, "the trust anchor".to_owned()),
+            ListenerError::Bind(_) => (Reason::Listener, tried.to_string()),
+            ListenerError::Address | ListenerError::Spawn(_) => {
+                (Reason::Listener, asked.to_string())
+            }
+        };
+        Refusal::new(reason, at, format!("{error:?}"))
     };
     Listener::new(&key, &chain, gate)
         .and_then(|unbound| unbound.bind(IpAddr::V4(args.bind()), args.port()))
-        .map_err(reason)
+        .map_err(failed)
 }
+
+#[cfg(feature = "listener-https")]
+const KEY: &str = "the key reference";
+#[cfg(feature = "listener-https")]
+const CHAIN: &str = "the chain reference";
 
 #[cfg(feature = "listener-https")]
 fn open(
@@ -190,48 +237,198 @@ fn open(
     clock: &Arc<OsClock>,
     stops: &Stops,
     fns: HostFns,
-) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Reason> {
-    let entropy = Arc::new(OsEntropy::system().map_err(|_| Reason::Stores)?);
+) -> Result<(Opened, Arc<OsEntropy>, IntakeSpool), Refusal> {
+    let device = tod_host_os::RANDOM_DEVICE;
+    let entropy = Arc::new(OsEntropy::system().map_err(refused(Reason::Stores, device))?);
     let ids: (&dyn Clock, &dyn Entropy) = (&**clock, &*entropy);
-    let opened = setup::set_up(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let opened = setup::set_up_named(layout, store_clock, &BTreeSet::new(), ids, stops, fns)?;
+    let spool = layout.data().join(SPOOL);
     let producer_directory =
-        std::fs::File::open(layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
+        std::fs::File::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
     producer_directory
         .try_lock_shared()
-        .map_err(|_| Reason::Spool)?;
+        .map_err(std::io::Error::from)
+        .map_err(refused(Reason::Spool, spool.display()))?;
     drop(producer_directory);
-    let producer = IntakeSpool::open(&layout.data().join(SPOOL)).map_err(|_| Reason::Spool)?;
-    registered(&opened, &BTreeSet::new())?;
+    let producer = IntakeSpool::open(&spool).map_err(refused(Reason::Spool, spool.display()))?;
+    registered_in(layout.data(), &opened, &BTreeSet::new())?;
     Ok((opened, entropy, producer))
 }
 
 const SOURCES: PageLimit = PageLimit::new(2).expect("2 lies inside the page bound");
 
+pub fn judged(data: &Path, lease: crate::stores::Lock) -> Result<Opened, super::health::Refusal> {
+    use super::health::{Reason, refused};
+    let data = crate::stores::resolve(data).map_err(refused(Reason::Stores, data.display()))?;
+    let uid = crate::stores::run_user().map_err(refused(Reason::Stores, data.display()))?;
+    let clock: tod_store_sqlite::HostClock = Arc::new(tod_store_sqlite::system_clock);
+    let fns = super::host::HostFns::system();
+    let opened = super::setup::judge(&data, uid, &clock, lease, fns)?;
+    registered_in(&data, &opened, &Publish::new())?;
+    Ok(opened)
+}
+
 type Publish = std::collections::BTreeSet<tod_core::records::DestinationId>;
 type Registered = Result<CompartmentId, super::health::Reason>;
 
 pub(crate) fn registered(opened: &Opened, publish: &Publish) -> Registered {
-    use super::{health::Reason, setup};
+    let data = Path::new(super::layout::DATA);
+    registered_in(data, opened, publish).map_err(|refusal| refusal.reason())
+}
+
+fn registered_in(
+    data: &Path,
+    opened: &Opened,
+    publish: &Publish,
+) -> Result<CompartmentId, super::health::Refusal> {
+    use super::health::{Reason, Refusal};
+    use super::setup;
+    use crate::stores::{BLOBS, RECORDS};
+    let at = |part| data.join(part);
     let sources = opened
         .records
         .records_with(&IndexEntry::Source, None, SOURCES);
     if !sources.is_ok_and(|sources| sources.len() == 1) {
-        return Err(Reason::Stores);
+        let found = "the store holds another count of source cursors than one";
+        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
     }
-    let (cursor, scope) = setup::intake_root(&*opened.records).ok_or(Reason::Stores)?;
+    let (cursor, scope) = setup::intake_root(&*opened.records).ok_or_else(|| {
+        let found = "the cursor of intake or its scope does not read as a root scope";
+        Refusal::new(Reason::Stores, at(RECORDS).display(), found)
+    })?;
     let compartment = CompartmentId::of(scope.id);
     let placed = cursor.compartment == compartment
         && scope.compartment == compartment
         && scope.authority.can_read(compartment)
         && scope.authority.publish_set().eq(publish.iter());
-    let empty = opened.blobs.get(compartment, &ContentHash::of(&[]));
-    let stored = matches!(empty, Ok(Some(ref bytes)) if bytes.is_empty());
-    (placed && stored)
-        .then_some(compartment)
-        .ok_or(Reason::Stores)?;
-    let last = opened.spool.last(&setup::source());
-    let last = last.map_err(|_| Reason::Spool)?;
-    (cursor.position <= last)
-        .then_some(compartment)
-        .ok_or(Reason::Spool)
+    if !placed {
+        let found = "the registration names another compartment, grant or publish set";
+        return Err(Refusal::new(Reason::Stores, at(RECORDS).display(), found));
+    }
+    let found = match opened.blobs.get(compartment, &ContentHash::of(&[])) {
+        Ok(Some(bytes)) if bytes.is_empty() => None,
+        Ok(Some(bytes)) => Some(format!("{} bytes", bytes.len())),
+        Ok(None) => Some("absent".to_owned()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(found) = found {
+        let found = format!("the blob of no bytes does not read back: {found}");
+        return Err(Refusal::new(Reason::Stores, at(BLOBS).display(), found));
+    }
+    let spool = at(super::layout::SPOOL);
+    let source = setup::source();
+    let unread = || super::health::refused_at(Reason::Spool, data, super::layout::SPOOL);
+    let (last, left) = spool_extent(|| opened.spool.last(&source), || opened.spool.left(&source))
+        .map_err(unread())?;
+    if cursor.position > last {
+        let (stored, last) = (cursor.position.get(), last.get());
+        let found = format!("the stored cursor {stored} stands past the last position {last}");
+        let spool = at(super::layout::SPOOL);
+        return Err(Refusal::new(Reason::Spool, spool.display(), found));
+    }
+    let acked = opened.spool.acked(&source).map_err(unread())?.get();
+    let stored = cursor.position.get();
+    if !covered(stored, acked, last.get(), left) {
+        let found =
+            format!("the acknowledged position {acked} stands above the stored cursor {stored}");
+        return Err(Refusal::new(Reason::Spool, spool.display(), found));
+    }
+    held(opened, &source, (acked, stored), data)?;
+    Ok(compartment)
+}
+
+fn spool_extent<E>(
+    last: impl FnOnce() -> Result<Position, E>,
+    left: impl FnOnce() -> Result<u64, E>,
+) -> Result<(Position, u64), E> {
+    let left = left()?;
+    Ok((last()?, left))
+}
+
+const fn covered(cursor: u64, acked: u64, last: u64, left: u64) -> bool {
+    let full_and_drained = acked == last && left == 0;
+    let acknowledged_nothing = acked.is_multiple_of(POSITIONS) && !full_and_drained;
+    cursor >= acked || acknowledged_nothing
+}
+
+fn held(
+    opened: &Opened,
+    source: &SourceId,
+    (acked, cursor): (u64, u64),
+    data: &Path,
+) -> Result<(), super::health::Refusal> {
+    use super::health::{Reason, Refusal, refused_at};
+    let spool = data.join(super::layout::SPOOL);
+    let (mut after, mut at) = (Position::START, acked);
+    while at < cursor {
+        let count = usize::try_from(cursor - at).map_or(COMMIT_BOUND, |n| n.min(COMMIT_BOUND));
+        let batch = opened.spool.read(source, after, count);
+        let batch = batch.map_err(refused_at(Reason::Spool, data, super::layout::SPOOL))?;
+        let (read, end) = (batch.arrivals().len(), batch.position().get());
+        if read != count || end.checked_sub(at) != u64::try_from(count).ok() {
+            let found = format!(
+                "the read behind position {at} answers {read} of {count} deliveries and ends at position {end}"
+            );
+            return Err(Refusal::new(Reason::Spool, spool.display(), found));
+        }
+        for arrival in batch.arrivals() {
+            at += 1;
+            let delivery = DeliveryId::new(source.clone(), arrival.key().clone());
+            let event = opened.records.event_by_delivery(&delivery);
+            if event
+                .map_err(refused_at(Reason::Stores, data, crate::stores::RECORDS))?
+                .is_none()
+            {
+                let found = format!(
+                    "the delivery at position {at}, under the stored cursor {cursor}, has no event"
+                );
+                return Err(Refusal::new(Reason::Spool, spool.display(), found));
+            }
+        }
+        after = batch.position();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covered;
+
+    #[test]
+    fn appends_between_extent_reads_do_not_turn_an_unacknowledged_spool_into_a_drained_one() {
+        use super::{POSITIONS, Position, spool_extent};
+        use std::cell::Cell;
+        let base = 5 * POSITIONS;
+        let appended = Cell::new(0);
+        let (last, left) = spool_extent(
+            || Ok::<_, ()>(Position::new(base + appended.replace(POSITIONS)).unwrap()),
+            || Ok(POSITIONS - appended.replace(POSITIONS)),
+        )
+        .unwrap();
+        assert!(covered(0, base, last.get(), left));
+    }
+
+    #[test]
+    fn the_cursor_covers_the_acknowledged_position_or_the_spool_acknowledged_nothing() {
+        const B: u64 = 5 << 20;
+        let range = 1 << 20;
+        let rows = [
+            ((0, B, B, range), true),
+            ((0, B, B + 2, range - 2), true),
+            ((B, B, B, range), true),
+            ((B + 2, B, B + 2, range - 2), true),
+            ((B + 2, B + 2, B + 4, range - 4), true),
+            ((B - (2 << 20) + 7, B, B, range), true),
+            ((0, B, B + range, 0), true),
+            ((B + 1, B + 2, B + 2, range - 2), false),
+            ((0, B + 2, B + 2, range - 2), false),
+            ((B, B + 3, B + 3, range - 3), false),
+            ((0, B + range / 2, B + range / 2, range / 2), false),
+            ((0, B + range, B + range, 0), false),
+        ];
+        for ((cursor, acked, last, left), answer) in rows {
+            let row = (cursor, acked, last, left);
+            assert_eq!(covered(cursor, acked, last, left), answer, "{row:?}");
+        }
+    }
 }

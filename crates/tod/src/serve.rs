@@ -7,6 +7,7 @@ pub mod layout;
 pub mod peer;
 pub mod run;
 pub mod setup;
+pub mod status;
 pub mod stop;
 #[cfg(feature = "host-os")]
 pub mod wire;
@@ -16,8 +17,10 @@ use std::sync::Arc;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use std::{
     ffi::OsString,
+    fmt::Display,
     io::Write,
     net::SocketAddr,
+    os::fd::AsFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     sync::mpsc,
@@ -31,7 +34,7 @@ use self::stop::Stop;
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 use self::{
     endpoints::{Endpoints, Sink},
-    health::{HealthFile, Reason, Status},
+    health::{HealthFile, Reason, Refusal, Status},
     run::{Board, Faults, GateCounts, Stepper},
 };
 #[cfg(feature = "host-os")]
@@ -119,9 +122,94 @@ impl Announcer {
 }
 
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn listener_down(health: &mut HealthFile) -> u8 {
-    let _ = health.write(Status::Unhealthy(Reason::Listener));
+fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
+    let refusal = Refusal::new(Reason::Listener, address, found);
+    let _ = health.write(Status::Unhealthy(refusal.reason()));
+    said(refusal)
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn said(line: impl Display) -> u8 {
+    let line = format!("tod serve: {line}\n");
+    let descriptor = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from);
+    let until = std::time::Instant::now() + run::IDLE;
+    let retry = || {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        std::time::Instant::now() < until
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{FileTypeExt, OpenOptionsExt},
+        };
+        const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
+            [b'm', b'i', b'p', b's', ..] => 0x0080,
+            b"sparc" | b"sparc64" => 0x4000,
+            _ => 0o4000,
+        };
+        if let Ok(mut file) = descriptor.as_ref()
+            && file.metadata().is_ok_and(|meta| meta.file_type().is_fifo())
+            && file.write(&[]).is_ok()
+            && let Ok(mut pipe) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(NONBLOCK)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        {
+            let mut bytes = line.as_bytes();
+            while !bytes.is_empty() {
+                match pipe.write(bytes) {
+                    Ok(0) => break,
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::Interrupted
+                            && std::time::Instant::now() < until =>
+                    {
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
+                    Err(_) => break,
+                }
+            }
+            return 1;
+        }
+    }
+    static WRITING: AtomicBool = AtomicBool::new(false);
+    while WRITING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if !retry() {
+            return 1;
+        }
+    }
+    let (written, acknowledged) = mpsc::channel();
+    let writer = move || {
+        let _ = match descriptor {
+            Ok(mut file) => file.write_all(line.as_bytes()),
+            Err(_) => std::io::stderr().write_all(line.as_bytes()),
+        };
+        WRITING.store(false, Ordering::Release);
+        let _ = written.send(());
+    };
+    if std::thread::Builder::new().spawn(writer).is_ok() {
+        let _ =
+            acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    } else {
+        WRITING.store(false, Ordering::Release);
+    }
     1
+}
+
+#[cfg(all(feature = "host-os", feature = "listener-https"))]
+fn rooted(entry: impl Display, found: impl Display) -> String {
+    format!("root: {entry}: {found}")
 }
 
 /// `entry` runs the service over `root` on the calling thread and returns the process's exit status.
@@ -160,8 +248,15 @@ pub fn entry(
     };
     let (faults, mut health) = (Faults::of(&wired.opened, &wired.producer), wired.health);
     let ports = wire::service_ports(&wired.opened, &wired.fixed, wired.clock, wired.entropy);
-    let Ok(stepper) = Stepper::new(ports.clone(), wired.fixed.runner.clone()) else {
-        return run::unhealthy(&mut health);
+    let stepper = match Stepper::new(ports.clone(), wired.fixed.runner.clone()) {
+        Ok(stepper) => stepper,
+        Err(error) => {
+            let records = wired.layout.data().join(crate::stores::RECORDS);
+            let found = format!("the worker was not built: {error}");
+            let status = run::unhealthy(&mut health);
+            said(Refusal::new(run::FAULTED, records.display(), found));
+            return status;
+        }
     };
     let settled = if wired.listener.wired() {
         Status::Healthy
@@ -180,6 +275,7 @@ pub fn entry(
     let settled_flag = Arc::new(AtomicBool::new(false));
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
+        spool: wired.opened.spool.clone(),
         wake: host.wake,
         stops: host.stops.clone(),
         shown: board.shown.clone(),
@@ -189,22 +285,31 @@ pub fn entry(
         settled: settled_flag.clone(),
     });
     let address = wired.listener.address();
-    let Ok(_serving) = wired.listener.serve(handler) else {
-        return listener_down(&mut health);
+    let _serving = match wired.listener.serve(handler) {
+        Ok(serving) => serving,
+        Err(error) => return listener_down(&mut health, address, format!("{error:?}")),
     };
-    let Ok(announcer) = announce(address) else {
-        return listener_down(&mut health);
+    let announcer = match announce(address) {
+        Ok(announcer) => announcer,
+        Err(error) => return listener_down(&mut health, address, error),
     };
-    if health.write(settled).is_err() {
-        return 1;
+    if let Err(error) = health.write(settled) {
+        return said(rooted(wired.layout.health().display(), error));
     }
     settled_flag.store(true, Ordering::Release);
     board.post(&stepper, &health);
     let receipt = announcer.release();
     let wait = host.wait;
     let status = run::run(stepper, &faults, wait, &host.stops, &mut health, &board);
-    if status == 0 && receipt.recv_timeout(Duration::from_millis(100)).is_err() {
-        return 1;
+    if status != 0 {
+        if let Some(refusal) = faults.named(wired.layout.data()) {
+            said(refusal);
+        }
+        return status;
+    }
+    if receipt.recv_timeout(Duration::from_millis(100)).is_err() {
+        let found = "the start line was not written inside 100 ms";
+        return said(rooted("standard output", found));
     }
     status
 }

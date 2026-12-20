@@ -8,11 +8,12 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
 }
 
-/// The reading changes only through [`InMemoryClock::advance`] and [`InMemoryClock::set`], and each keeps it
-/// nondecreasing.
+/// The reading of a clock from [`InMemoryClock::new`] changes only through [`InMemoryClock::advance`] and
+/// [`InMemoryClock::set`], and each keeps it nondecreasing.
 #[derive(Debug)]
 pub struct InMemoryClock {
     reading: Mutex<Timestamp>,
+    tick: u64,
 }
 
 impl InMemoryClock {
@@ -20,6 +21,17 @@ impl InMemoryClock {
     pub const fn new(start: Timestamp) -> Self {
         Self {
             reading: Mutex::new(start),
+            tick: 0,
+        }
+    }
+
+    /// The reading starts at `start`. Each `now` call returns the current reading, then advances it by one
+    /// millisecond, saturating at the largest timestamp.
+    #[must_use]
+    pub const fn ticking(start: Timestamp) -> Self {
+        Self {
+            reading: Mutex::new(start),
+            tick: 1,
         }
     }
 
@@ -42,7 +54,10 @@ impl InMemoryClock {
 
 impl Clock for InMemoryClock {
     fn now(&self) -> Timestamp {
-        *self.lock()
+        let mut reading = self.lock();
+        let now = *reading;
+        *reading = Timestamp::from_millis(now.as_millis().saturating_add(self.tick));
+        now
     }
 }
 

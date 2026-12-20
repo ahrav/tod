@@ -51,8 +51,11 @@ mod tests {
             accepted: None,
             pending: None,
             oldest_pending_age_ms: None,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
             refused_direct: 0,
             refused_verified: 0,
+            passes: 0,
         };
         let document = file.document(&figures);
         let supplied = document.bytes().to_vec();
