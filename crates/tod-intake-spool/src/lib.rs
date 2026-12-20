@@ -900,9 +900,6 @@ impl IntakeSpool {
         body: impl Fn(&Connection) -> Result<(T, bool), Fault>,
     ) -> Result<T, PortError> {
         let mut slot = self.lock();
-        if self.lowered.load(Ordering::Relaxed) {
-            *slot = None;
-        }
         let Some(connection) = slot.as_mut() else {
             let detail = "the spool handle closed after an engine error";
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
@@ -955,9 +952,14 @@ impl IntakeSpool {
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<LiveConnection>> {
-        self.connection
+        let mut slot = self
+            .connection
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.lowered.load(Ordering::Relaxed) {
+            *slot = None;
+        }
+        slot
     }
 
     fn room(&self, write: &Connection, kind: WriteKind<'_>) -> Result<bool, Fault> {
@@ -1137,6 +1139,9 @@ impl Intake for IntakeSpool {
     /// If the reserve exceeds the available log space, `ack` attempts a truncating checkpoint.
     /// A completed checkpoint permits one retry. A blocked checkpoint leaves the cursor and deliveries unchanged.
     /// The handle closes if rollback leaves the transaction open.
+    /// After a successful commit of this handle, an advancing acknowledgement commits at
+    /// `PRAGMA synchronous = NORMAL`, and `ack` returns with the handle open only after the level reads back as
+    /// `FULL`.
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";

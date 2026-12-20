@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,8 +25,7 @@ const PAST: &str = "the acknowledgement passes the source's last position";
 #[derive(Default)]
 struct Levels {
     seen: Mutex<Vec<String>>,
-    armed: AtomicBool,
-    denied: &'static str,
+    armed: Mutex<Option<(&'static str, Authorization)>>,
 }
 
 impl Levels {
@@ -44,18 +43,11 @@ fn level(handle: &IntakeSpool) -> u64 {
     pragma(handle, "synchronous")
 }
 
-/// `levels` adopts a connection whose authorizer records into the returned `Levels` and denies
-/// `PRAGMA synchronous = FULL` while `armed` is true. After `adopt` returns, `levels` clears the record and sets
-/// `armed` to `deny`.
-fn levels(dir: &Path, deny: bool) -> (IntakeSpool, Arc<Levels>) {
-    denying(dir, SET, deny)
-}
-
-fn denying(dir: &Path, denied: &'static str, deny: bool) -> (IntakeSpool, Arc<Levels>) {
-    let levels = Arc::new(Levels {
-        denied,
-        ..Levels::default()
-    });
+/// `levels` adopts a connection whose authorizer records into the returned `Levels`. After `adopt` returns,
+/// `levels` clears the record and stores `armed`. The authorizer returns the stored answer for the statement that
+/// `armed` names and `Authorization::Allow` for every other statement.
+fn levels(dir: &Path, armed: Option<(&'static str, Authorization)>) -> (IntakeSpool, Arc<Levels>) {
+    let levels = Arc::new(Levels::default());
     let seen = Arc::clone(&levels);
     let path = dir.join(FILE_NAME);
     let connection = watching(&path, move |action| {
@@ -78,19 +70,18 @@ fn denying(dir: &Path, denied: &'static str, deny: bool) -> (IntakeSpool, Arc<Le
             },
             _ => return Authorization::Allow,
         };
-        let denied = statement == seen.denied && seen.armed.load(Ordering::Relaxed);
+        let answer = match *seen.armed.lock().expect("the arming's lock") {
+            Some((named, answer)) if statement == named => answer,
+            _ => Authorization::Allow,
+        };
         seen.seen.lock().expect("the record's lock").push(statement);
-        if denied {
-            Authorization::Deny
-        } else {
-            Authorization::Allow
-        }
+        answer
     })
     .expect("connect");
     let handle = IntakeSpool::adopt(connection, &path, None, None, &File::sync_all)
         .expect("adopt the connection");
     levels.take();
-    levels.armed.store(deny, Ordering::Relaxed);
+    *levels.armed.lock().expect("the arming's lock") = armed;
     (handle, levels)
 }
 
@@ -145,31 +136,52 @@ fn an_ack_whose_level_does_not_read_back_as_full_closes_its_handle() {
     let rows = [
         (
             "denied-after-a-write",
+            Authorization::Deny,
             BASE + 1,
             PortError::new(
                 PortErrorKind::OutcomeUnknown,
                 "set synchronous to FULL failed with code 23",
             ),
+            texts([LOWER, BEGIN, COMMIT, SET]),
             BASE + 1,
         ),
         (
             "denied-after-a-refusal",
+            Authorization::Deny,
             BASE + 2,
             PortError::new(PortErrorKind::Refused, PAST),
+            texts([LOWER, BEGIN, ROLLBACK, SET]),
             BASE,
         ),
+        (
+            "ignored-after-a-write",
+            Authorization::Ignore,
+            BASE + 1,
+            PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "set synchronous to FULL failed with code 0",
+            ),
+            texts([LOWER, BEGIN, COMMIT, SET, READ]),
+            BASE + 1,
+        ),
     ];
-    for (row, through, denied, acked) in rows {
+    for (row, answer, through, denied, statements, acked) in rows {
         let mut case = case(row);
         let (dir, created) = spool(&mut case);
         drop(created);
-        let (handle, _levels) = levels(&dir, true);
+        let (handle, levels) = levels(&dir, Some((SET, answer)));
         let name = source("producer");
         handle.append(&name, &arrival("a")).expect("append");
+        levels.take();
         assert_eq!(
             (handle.ack(&name, at(through)), handle.is_dead()),
             (Err(denied), true),
             "{row}: the answer, and the handle closed"
+        );
+        assert_eq!(
+            levels.take(),
+            statements,
+            "{row}: the statements of the acknowledgement"
         );
         drop(handle);
         let opened = IntakeSpool::open(&dir).expect("open again");
@@ -192,7 +204,7 @@ fn an_advancing_ack_lowers_the_level_around_its_write_and_sets_full_before_a_che
         created.append(&name, &arrival(key)).expect("append");
     }
     drop(created);
-    let (mut handle, levels) = levels(&dir, false);
+    let (mut handle, levels) = levels(&dir, None);
     assert_eq!(
         (handle.ack(&name, at(BASE + 1)), levels.take()),
         (Ok(()), texts([BEGIN, COMMIT])),
@@ -251,6 +263,42 @@ fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
 }
 
 #[test]
+fn a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored() {
+    let name = source("producer");
+    let closed = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "the spool handle closed after an engine error",
+    ));
+    for row in ["poll-first", "append-first", "ack-first"] {
+        let mut case = case(row);
+        let (dir, created) = spool(&mut case);
+        created.append(&name, &arrival("a")).expect("append");
+        drop(created);
+        let handle = IntakeSpool::open(&dir).expect("open");
+        handle.lowered.store(true, Ordering::Relaxed);
+        let first = match row {
+            "append-first" => handle.append(&name, &arrival("b")).map(drop),
+            "ack-first" => handle.ack(&name, at(BASE + 1)),
+            _ => closed.clone(),
+        };
+        assert_eq!(
+            (first, handle.is_dead()),
+            (closed.clone(), true),
+            "{row}: the first call answers the closed handle's text, and the handle reads as closed"
+        );
+        drop(handle);
+        let opened = IntakeSpool::open(&dir).expect("open again");
+        assert_eq!(
+            (opened.last(&name), opened.acked(&name)),
+            (Ok(at(BASE + 1)), Ok(at(BASE))),
+            "{row}: a new handle reads the positions that stood before the mark"
+        );
+        drop(opened);
+        case.remove();
+    }
+}
+
+#[test]
 fn an_ack_that_commits_nothing_leaves_its_handle_unsynced_and_a_repeat_runs_no_statement() {
     let mut case = case("unsynced-marks");
     let (dir, created) = spool(&mut case);
@@ -259,7 +307,7 @@ fn an_ack_that_commits_nothing_leaves_its_handle_unsynced_and_a_repeat_runs_no_s
         created.append(&name, &arrival(key)).expect("append");
     }
     drop(created);
-    let (handle, levels) = levels(&dir, false);
+    let (handle, levels) = levels(&dir, None);
     let refused = || Err(PortError::new(PortErrorKind::Refused, PAST));
     assert_eq!(
         (handle.ack(&name, at(BASE)), levels.take()),
@@ -295,7 +343,7 @@ fn a_lowered_ack_at_a_full_log_sets_full_before_the_truncating_checkpoint() {
     let mut case = case("lowered-full-log");
     let (dir, created) = spool(&mut case);
     drop(created);
-    let (mut handle, levels) = levels(&dir, false);
+    let (mut handle, levels) = levels(&dir, None);
     let name = source("producer");
     handle.append(&name, &arrival("a")).expect("append");
     levels.take();
@@ -328,7 +376,7 @@ fn an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle() {
     let mut case = case("denied-lowering");
     let (dir, created) = spool(&mut case);
     drop(created);
-    let (handle, levels) = denying(&dir, LOWER, true);
+    let (handle, levels) = levels(&dir, Some((LOWER, Authorization::Deny)));
     let name = source("producer");
     handle.append(&name, &arrival("a")).expect("append");
     levels.take();
@@ -363,7 +411,7 @@ fn a_call_that_commits_nothing_leaves_its_handle_unsynced() {
     let name = source("producer");
     created.append(&name, &arrival("a")).expect("append");
     drop(created);
-    let (mut handle, levels) = levels(&dir, false);
+    let (mut handle, levels) = levels(&dir, None);
     assert_eq!(
         (handle.acked(&name), levels.take()),
         (Ok(at(BASE)), texts([])),

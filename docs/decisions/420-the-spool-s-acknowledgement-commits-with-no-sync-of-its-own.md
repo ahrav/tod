@@ -6,8 +6,9 @@ spool's acknowledgement commits with no sync of its own", with its seven conditi
 advancing acknowledgement on a handle that has synced a commit of its own lowers its connection's level to
 `NORMAL` for its one write transaction, inside the handle's lock, and sets `FULL` and reads it back before any
 checkpoint statement and before the lock is released. A handle whose level does not read back as `FULL` is closed
-inside the lock, and a handle that a call left lowered is closed at its next call. Every `append`, and a handle's
-first advancing acknowledgement, commit at `FULL`. No port's sentence or signature, no stored form, no statement of
+inside the lock, and a handle that a call left lowered is closed at its next call or at `is_dead`. Every `append`
+commits at `FULL` on every path, and so does the first advancing acknowledgement of a handle that has synced no
+commit of its own. No port's sentence or signature, no stored form, no statement of
 `append`, no statement of the acknowledgement's transaction and no line of the kernel changes.
 
 ## What it replaces and narrows
@@ -32,6 +33,12 @@ It narrows these landed sentences as well:
   `349-the-first-open-compares-the-log-with-the-engine-s-index.md` lines 106 to 107, where a commit's writer syncs
   it).
 - The traces of entries 224 and 226 stand as read at their commits, with 88 synced acknowledgements in the span.
+- The drained reading of a replaced spool, `acked` equal to `last`, and the start's count of recovered deliveries
+  rest on an acknowledgement that a power loss can now undo until a synced commit or a checkpoint of that file
+  covers it (`162-replace-a-spool-through-one-checked-call-on-its-handle.md` lines 36 to 40, step 5, and
+  `369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md` lines 64 to 66): a retired spool can read
+  as undrained again behind a power loss, and a start on the active spool can count more than one commit's
+  deliveries above `acked`, each of them at or below the stored cursor.
 
 No landed entry changes a byte.
 
@@ -63,9 +70,10 @@ last; a *repeat* is one at or below the acknowledged position.
   closes the connection whatever that fault would keep. With none it answers `OutcomeUnknown` with the set-back's
   text, "set synchronous to FULL failed with code N", and closes the connection. `settle` runs inside `run`'s
   lock, so the connection closes before the lock is released.
-- *`run`* reads `lowered` at its entry. Where it finds the mark standing, an earlier call of the handle did not
-  reach its set-back (it unwound inside its lowered section, and `lock` takes a poisoned lock as it is), so `run`
-  drops the connection and answers the closed handle's `Unavailable`: no call of the handle runs on a connection
+- *`run`* reads `lowered` through `lock` at its entry. Where `lock` finds the mark standing, an earlier call of the
+  handle did not reach its set-back (it unwound inside its lowered section, and `lock` takes a poisoned lock as it
+  is), so `lock` drops the connection, `is_dead` reads `true`, and `run` answers the closed handle's `Unavailable`:
+  no call of the handle runs on a connection
   that was left at `NORMAL`. The set-back stands inside the body that `run` calls, so each checkpoint statement of
   `run` starts behind a set-back that read `FULL`: the truncating checkpoint, the second run behind it, which
   lowers again, and the threshold reading with its checkpoint. `run` matches `Fault::LogFull` alone, so a full-log
@@ -83,10 +91,14 @@ E, F, G and H are four more cases of that file, which the probe step added:
 `a_lowered_ack_at_a_full_log_sets_full_before_the_truncating_checkpoint`,
 `an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle` and
 `a_call_that_commits_nothing_leaves_its_handle_unsynced`.
+I is a case of that file that the round step added:
+`a_marked_handle_reads_as_closed_at_once_and_its_first_call_changes_nothing_stored`. Its rows hold that `is_dead`
+reads a marked handle as closed with no call before it, and that an `append` or an acknowledgement as the first
+call on a marked handle answers the closed handle's text and leaves `last` and `acked` as they stood.
 
 | Condition | Where the form meets it | Held by |
 |---|---|---|
-| 1. The level is lowered and set back inside the handle's one lock, and the lock is released only with `FULL` read back or the connection closed | the set-back on every return, `Fault::Lowered`, and the mark `lowered` that `run` reads: a call that unwinds inside its lowered section releases the lock with the mark standing, and the handle's next call closes it | B; C; D; G; the landed case of a full log whose rollback fails |
+| 1. The level is lowered and set back inside the handle's one lock, and the lock is released only with `FULL` read back or the connection closed | the set-back on every return, `Fault::Lowered`, and the mark `lowered` that `lock` reads for `run` and `is_dead`: a call that unwinds inside its lowered section releases the lock with the mark standing, and the handle's next call closes it | B; C; D; G; I; the landed case of a full log whose rollback fails |
 | 2. `append` commits at `FULL` on every path, with a unit test that reads `FULL` after an acknowledgement that passed, one that was refused, one that met a busy lock and one that failed | `append` gains no statement; a lowered acknowledgement returns at `FULL` or with its handle closed; a section that did not reach its set-back closes the handle at its next call | A; C, its third list; D |
 | 3. `FULL` stands before any checkpoint statement behind the commit | `run`'s order | C, at a lowered threshold; F, at the truncating checkpoint |
 | 4. `acked` and the delete stay one transaction | the transaction's statements keep their lines | landed: `ack_is_old_or_new_and_releases_nothing_early`, `append_and_ack_each_commit_once` |
@@ -130,8 +142,9 @@ event and asks nothing of the acknowledgement's own durability, and issue 53 has
 kill is made again". An advancing acknowledgement that answered `Ok` on a handle that has synced stands in the log
 unsynced until the next synced commit or checkpoint of the file. A power loss before then can remove it whole, the
 position and the delete together, since they are one commit. The spool then reads the earlier acknowledged
-position with every delivery above it, and the kernel's next committed chunk of that source, an empty one
-included, acknowledges again. The kernel does not read those deliveries twice: its cursor is durable ahead of the
+position with every delivery above it, and while a kernel still runs `intake` on that spool, its next committed
+chunk of that source, an empty one included, acknowledges again; a spool that no kernel reads any more keeps the
+earlier position. The kernel does not read those deliveries twice: its cursor is durable ahead of the
 acknowledgement, and a read starts after the greater of the cursor and the acknowledged position. The lowered
 level is `NORMAL`, which keeps a checkpoint's syncs; `OFF` drops them too.
 
@@ -178,15 +191,15 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the eight cases passing and the trace below repeated.
+A change of the engine's version lands only with the nine cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
 A call that unwinds inside its lowered section leaves `lowered` standing and the lock released, poisoned or not.
-The handle's next call reads the mark at `run`'s entry, drops the connection inside the lock and answers
-`Unavailable`, "the spool handle closed after an engine error"; so does every later call. The mark and no catch
-holds this: an argument that no call of the section can panic would leave condition 2 unchecked, and a set-back in
-a drop guard cannot report its own failure.
+The handle's next call, or `is_dead`, reads the mark in `lock`, drops the connection inside the lock, and the call
+answers `Unavailable`, "the spool handle closed after an engine error"; so does every later call. The mark and no
+catch holds this: an argument that no call of the section can panic would leave condition 2 unchecked, and a
+set-back in a drop guard cannot report its own failure.
 
 ## What no case observes
 
@@ -194,7 +207,13 @@ No case of this entry observes a sync call or its absence; a power loss behind a
 failed sync of the log; a lowering that fails with the engine's busy code, whose handle is kept; the set-back
 behind a refused commit, whose handle closes; an acknowledgement found old under the write lock; a panic inside a
 lowered section, of which D sets the mark alone; a second process on the spool; and the gain. The trace below, the
-independent measurement and the measure gate carry the first three and the last. E holds that a repeat runs no
+independent measurement and the measure gate carry the first three and the last. Of the three, the trace ran this
+change's code; the independent measurement's rows ran on the scratch form that its section names, and its rows
+over this branch, like the gate's readings, are pending. No measure times a producer's `append` beside a running
+take-in: the gain is read in the bench's wiring, where one handle appends every delivery ahead of the span and
+then acknowledges, while in the service a lowered acknowledgement's frames are written back by the next synced
+commit or checkpoint of the file, a producer's `append` or the kernel's own threshold checkpoint, and the
+direction of that cost is unmeasured. E holds that a repeat runs no
 statement on the level and that a repeat or a refusal leaves a handle unsynced, F that the set-back stands ahead
 of the truncating checkpoint, G the answer of a lowering that an authorizer denies, with the set-back behind it
 and the handle closed, and H that a reading of the acknowledged position, a read, an append refused for its
@@ -241,11 +260,13 @@ and the set-back's call of `full`, whose two statements keep their lines.
 
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`. The measure gate measures the base and the head on the
-hardware class at the lane's stand step, behind this entry's commit; its readings of the six measures, each
-`better` with its second reading, and the pair's distances from those limits stand in the pull request's
-description. Runs on a host outside the hardware class are a rehearsal that grades nothing, and this entry takes no
-distance from them: six interleaved runs of each bench on the builder's host read `burst_intake` at a mean of
-2,920.8 events/s at the base and 3,489.0 events/s at the head, and `oldest_pending_age` at 0.638 s and 0.536 s.
+hardware class at the lane's stand step, behind this entry's commit. Its readings are pending: no gate has read
+this head, so this entry states no outcome word, and the stand step writes the readings of the six measures, each
+`better` with its second reading, and the pair's distances from those limits into this section, with the
+description repeating them. Runs on a host outside the hardware class are a rehearsal that grades nothing, and
+this entry takes no distance from them: six interleaved runs of each bench on the builder's host read
+`burst_intake` at a mean of 2,920.8 events/s at the base and 3,489.0 events/s at the head, and
+`oldest_pending_age` at 0.638 s and 0.536 s.
 
 Behind this change the span holds 184 synced commits, the stair that entry 224 names behind the acknowledgement's
 ticket, where the derived limit counts 18. Term B4 reads removed: the trace counts no synced acknowledgement in
