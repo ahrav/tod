@@ -1554,9 +1554,11 @@ mod acceptance {
                 long
             });
             fx.walk_refused(&bent, &pages, "a page one row longer than its limit");
+            let below = fx.forged(8, RESTART_BOUND - 1, false);
             for (task, what) in [
                 (held, "a row due past the cutoff"),
                 (done, "a row of no index time"),
+                (below, "a claimable row below the bound"),
             ] {
                 let (bent, pages) = fx.bent(1);
                 pages.queue(move |store, _, _| vec![store.get(&Key::Task(task)).unwrap().unwrap()]);
