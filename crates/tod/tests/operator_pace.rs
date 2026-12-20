@@ -9876,6 +9876,10 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
         for state in states.split(',') {
             let id = format!("reader-{name}-{state}");
             let good = one_arrival(root, &side, &id, &mut ids);
+            let word = (state == "status").then(|| word_on(root, "status", None));
+            if let Some(word) = word {
+                println!("{label}: reader={name} state={state} ahead of the reader: {word}");
+            }
             let logs = log_bytes(root);
             if state == "cold" {
                 let dropped = format!(
@@ -9894,35 +9898,39 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
                 .stderr(Stdio::null());
             let from = Instant::now();
             let mut reader = reader.spawn().expect("the reader runs");
-            std::thread::sleep(head);
+            let ended_ms = std::sync::atomic::AtomicU64::new(0);
             let (mut refused, mut first, mut last) = (0_u64, None, None);
             let mut said: BTreeMap<String, u64> = BTreeMap::new();
-            let mut reader_ms = None;
-            let came = loop {
-                let ended = reader.try_wait().expect("the reader's state").is_some();
-                if reader_ms.is_none() && ended {
-                    reader_ms = Some(from.elapsed().as_millis());
-                }
-                let spawned = from.elapsed().as_millis();
-                assert!(spawned < 600_000, "{label}: a start came up beside {name}");
-                let start = tried(root, &side);
-                if start.up.is_some() && start.end.is_none() {
-                    let up = spawned + start.up.unwrap_or(0);
+            let (came, status) = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    let status = reader.wait().expect("the reader is reaped");
+                    let took = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    ended_ms.store(took, Ordering::SeqCst);
+                    status
+                });
+                std::thread::sleep(head);
+                let came = loop {
+                    let spawned = from.elapsed().as_millis();
+                    assert!(spawned < 600_000, "{label}: a start came up beside {name}");
+                    let start = tried(root, &side);
+                    if start.up.is_some() && start.end.is_none() {
+                        let up = spawned + start.up.unwrap_or(0);
+                        start.stop();
+                        break (spawned, up);
+                    }
+                    refused += 1;
+                    first.get_or_insert(spawned);
+                    last = Some(spawned);
+                    *said.entry(start.err.clone()).or_default() += 1;
                     start.stop();
-                    break (spawned, up);
-                }
-                refused += 1;
-                first.get_or_insert(spawned);
-                last = Some(spawned);
-                *said.entry(start.err.clone()).or_default() += 1;
-                start.stop();
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            let status = reader.wait().expect("the reader is reaped");
-            let reader_ms = reader_ms.unwrap_or_else(|| from.elapsed().as_millis());
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                (came, waiter.join().expect("the waiter ends"))
+            });
+            let reader_ms = ended_ms.load(Ordering::SeqCst);
             println!(
                 "{label}: reader={name} state={state} arrival_good={good} logs={logs:?} \
-                 reader_exit={:?} reader_ms<={reader_ms} refused_starts={refused} \
+                 reader_exit={:?} reader_ms={reader_ms} refused_starts={refused} \
                  first_refused_ms={first:?} last_refused_ms={last:?} the_good_start: \
                  spawned_ms={} up_ms={} lines={said:?}",
                 status.code(),
