@@ -3,8 +3,8 @@
 //! The caller keeps the root and every directory above it in place and writable by the owner alone, from the
 //! call of `create` or `open` until both returned handles are dropped.
 //!
-//! A caller takes an exclusive advisory lock on a directory through `lock`; `create` and `open` leave every lock
-//! to their caller.
+//! A caller takes an exclusive advisory lock on a directory through `lock` or `lock_within`; `create` and `open`
+//! leave every lock to their caller.
 //!
 //! The caller holds the root's lock while it runs `drop_logs` before `open` or `open_on`.
 
@@ -51,9 +51,30 @@ pub enum Error {
     Log(PathBuf, ErrorKind),
 }
 
+impl Error {
+    /// `is_newer` is true for `Records(NewerFormLevel)` and `Records(NewerLayout)`, for which `source` is `None`.
+    #[must_use]
+    pub const fn is_newer(&self) -> bool {
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+        matches!(
+            self,
+            Self::Records(NewerFormLevel { .. } | NewerLayout { .. })
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
         match self {
+            Self::Records(NewerFormLevel { found, known }) => write!(
+                f,
+                "the record store's form level {found} is newer than this binary's form level {known}"
+            ),
+            Self::Records(NewerLayout { found, known }) => write!(
+                f,
+                "the record store's layout {found} is newer than this binary's layout {known}"
+            ),
             Self::Records(_) => f.write_str("the record store's adapter refused the store"),
             Self::Blobs(_) => f.write_str("the blob store's adapter refused the store"),
             Self::OneOfTwo => f.write_str("the root holds one store of the two"),
@@ -73,6 +94,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            _ if self.is_newer() => None,
             Self::Records(error) => Some(error),
             Self::Blobs(error) => Some(error),
             _ => None,
@@ -237,7 +259,10 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
-    let uid = run_user()?;
+    make_private_root_of(root, run_user()?)
+}
+
+pub(crate) fn make_private_root_of(root: &Path, uid: u32) -> io::Result<Metadata> {
     match DirBuilder::new().mode(0o700).create(root) {
         Ok(()) => _ = restore_private(root, uid, |dir, mode| fs::set_permissions(dir, mode))?,
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
@@ -249,7 +274,7 @@ pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
 #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub(crate) fn make_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
     let dir = resolve(dir)?;
-    let found = make_private_root(&dir)?;
+    let found = make_private_root_of(&dir, uid)?;
     if found.uid() != uid || found.mode() & 0o077 != 0 {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -329,7 +354,8 @@ pub struct Lock {
 pub enum Unlocked {
     /// Another open of the directory holds its lock.
     Held,
-    /// Resolving or opening the directory, or the lock call, failed with this kind.
+    /// The directory or lock operation failed with this kind. `NotFound` also means that a retry acquired the
+    /// lock on a directory whose path now names a different directory.
     Failed(ErrorKind),
 }
 
@@ -343,14 +369,39 @@ pub enum Unlocked {
 /// `lock` returns `Held` where another open of the directory holds its lock, and `Failed` with the error's kind
 /// where `dir` does not resolve or open as a directory or where the lock call fails.
 pub fn lock(dir: &Path) -> Result<Lock, Unlocked> {
+    lock_within(dir, 0, || {})
+}
+
+/// `lock_within` opens `dir` once and uses that one descriptor for every ask of the lock. Where another open of
+/// the directory holds the lock, it calls `pause` and asks again, at most `tries` more times.
+///
+/// # Errors
+///
+/// `lock_within` returns `Held` where another open still holds the lock at its last ask, and `Failed` with the
+/// error's kind at once where `dir` does not resolve or open as a directory or where a lock call fails.
+pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lock, Unlocked> {
     let failed = |error: io::Error| Unlocked::Failed(error.kind());
     let path = resolve(dir).map_err(failed)?.join(".");
-    let dir = File::open(path).map_err(failed)?;
-    match dir.try_lock() {
-        Ok(()) => Ok(Lock { _dir: dir }),
-        Err(TryLockError::WouldBlock) => Err(Unlocked::Held),
-        Err(TryLockError::Error(error)) => Err(failed(error)),
+    let dir = File::open(&path).map_err(failed)?;
+    let mut left = tries;
+    loop {
+        match dir.try_lock() {
+            Ok(()) if left == tries => return Ok(Lock { _dir: dir }),
+            Ok(()) => return named(dir, &path).map_err(failed),
+            Err(TryLockError::WouldBlock) if left > 0 => left -= 1,
+            Err(TryLockError::WouldBlock) => return Err(Unlocked::Held),
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+        pause();
     }
+}
+
+fn named(dir: File, path: &Path) -> io::Result<Lock> {
+    let (held, named) = (dir.metadata()?, fs::metadata(path)?);
+    if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+        return Ok(Lock { _dir: dir });
+    }
+    Err(ErrorKind::NotFound.into())
 }
 
 fn one_of_two(root: &Path) -> Result<bool, Error> {
@@ -1429,5 +1480,35 @@ mod tests {
             Error::Log(main, ErrorKind::Other).to_string(),
             "the advice on the log of /root/records/store.db: other error"
         );
+    }
+
+    #[test]
+    fn a_newer_record_store_names_both_numbers_and_hands_on_no_source() {
+        use std::error::Error as _;
+        use tod_store_sqlite::OpenError::{NewerFormLevel, NewerLayout};
+
+        let rows = [
+            (
+                Error::Records(NewerFormLevel { found: 3, known: 2 }),
+                "the record store's form level 3 is newer than this binary's form level 2",
+            ),
+            (
+                Error::Records(NewerLayout { found: 5, known: 4 }),
+                "the record store's layout 5 is newer than this binary's layout 4",
+            ),
+        ];
+        for (error, text) in rows {
+            assert!(error.is_newer(), "{text}");
+            assert_eq!(error.to_string(), text);
+            assert!(error.source().is_none(), "{text}");
+        }
+        let others = [
+            Error::Records(tod_store_sqlite::OpenError::PathExists),
+            Error::Blobs(tod_blob_fs::OpenError::NewerLayout { found: 3 }),
+        ];
+        for error in others {
+            assert!(!error.is_newer(), "{error:?}");
+            assert!(error.source().is_some(), "{error:?}: the adapter's error");
+        }
     }
 }

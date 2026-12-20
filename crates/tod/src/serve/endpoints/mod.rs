@@ -20,7 +20,10 @@ use super::health::Shown;
 use super::run::Wake;
 
 pub struct Endpoints {
+    /// The intake's handler appends through `producer`.
     pub producer: Arc<IntakeSpool>,
+    /// `status` reads through `spool`, which shares the `IntakeSpool` behind `wired.opened.spool`.
+    pub spool: Arc<IntakeSpool>,
     pub wake: Wake,
     pub stops: Stops,
     pub shown: Shown,
@@ -37,7 +40,11 @@ pub fn handler(endpoints: Endpoints) -> Handler {
             unavailable()
         }
         Action::Intake => intake::answer(&endpoints, admission, body),
-        Action::Operator => operator::answer(&endpoints.root, &endpoints.ports, admission, body),
+        Action::Operator => {
+            let answer = operator::answer(&endpoints, admission, body);
+            (endpoints.wake)();
+            answer
+        }
         Action::Health => health::answer(&endpoints.shown),
         Action::Reports => reports::answer(&endpoints.sink),
     })

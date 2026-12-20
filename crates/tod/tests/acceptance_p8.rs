@@ -1078,6 +1078,156 @@ mod acceptance {
         }
 
         #[test]
+        fn status_prints_the_hosts_clock_and_the_span_of_a_store_ahead() {
+            let at = Timestamp::from_millis(10 * HOUR);
+            let memory = Memory::new(at);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(cursor("one", scope, at)),
+            ];
+            put(&memory.records, records);
+            let command = Command::Status {
+                root: unused_root(),
+            };
+            let header = |at: Timestamp| {
+                format!(
+                    "status at_ms={} paused=no paused_at_ms=- sources=1",
+                    at.as_millis()
+                )
+            };
+            let printed = |host: Box<dyn Fn() -> Timestamp>| {
+                let ports = memory.ports(memory.records.worker());
+                let beside = operator::Beside {
+                    host: Some(host),
+                    service: None,
+                    spooled: None,
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let (out, err) = (
+                    String::from_utf8(out).unwrap(),
+                    String::from_utf8(err).unwrap(),
+                );
+                assert_eq!((exit, err.as_str()), (Exit::Ran, ""), "{out}");
+                let lines: Vec<String> = out.lines().map(str::to_owned).collect();
+                assert_eq!(lines.len(), 2, "the header and one source: {out}");
+                lines[0].clone()
+            };
+            let behind = at.as_millis() - 60_000;
+            assert_eq!(
+                printed(Box::new(move || Timestamp::from_millis(behind))),
+                format!("{} host_ms={behind} store_ahead_ms=60000", header(at)),
+                "a host 60,000 ms under the store"
+            );
+            assert_eq!(
+                printed(Box::new(move || later(at, 5))),
+                format!(
+                    "{} host_ms={} store_ahead_ms=0",
+                    header(at),
+                    at.as_millis() + 5
+                ),
+                "a host 5 ms above the store"
+            );
+            let ports = memory.ports(memory.records.worker());
+            let word = operator::LastWord {
+                status: Some("healthy".to_owned()),
+                reason: None,
+                pid: Some(4242),
+                process: operator::Process::Gone,
+                at_ms: Some(behind - 1_000),
+            };
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0_u64));
+            let counted = std::rc::Rc::clone(&calls);
+            let beside = operator::Beside {
+                host: Some(Box::new(move || {
+                    counted.set(counted.get() + 1);
+                    Timestamp::from_millis(behind + 7_000 * (counted.get() - 1))
+                })),
+                service: Some(word),
+                spooled: None,
+            };
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!((exit, err.len()), (Exit::Ran, 0), "{out}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(
+                lines.len(),
+                3,
+                "the header, one source and the service: {out}"
+            );
+            assert_eq!(
+                lines[0],
+                format!("{} host_ms={behind} store_ahead_ms=60000", header(at))
+            );
+            assert_eq!(
+                lines[2], "service status=healthy reason=- pid=4242 process=gone at_age_ms=1000",
+                "the last line, its age counted from the host's reading"
+            );
+            assert_eq!(
+                calls.get(),
+                1,
+                "one reading serves the header and the service line"
+            );
+            for passed in [0, 1] {
+                let reading = Arc::new(NoScan::over(memory.records.worker()));
+                reading.fail_source_read_after(passed);
+                let mut ports = memory.ports(memory.records.worker());
+                ports.record_store = reading.clone();
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let rule = format!("a status read that fails after {passed} reads prints no line");
+                assert_eq!(reading.faults_fired(), 1, "{rule}");
+                assert_eq!(exit, Exit::Failed, "{rule}");
+                assert_eq!(String::from_utf8(out).unwrap(), "", "{rule}");
+                assert_eq!(
+                    String::from_utf8(err).unwrap(),
+                    "tod status: the status read failed\n",
+                    "{rule}"
+                );
+                assert_eq!(calls.get(), 1, "{rule} and takes no reading");
+            }
+            let alone = operator::Beside {
+                host: None,
+                service: beside.service.clone(),
+                spooled: None,
+            };
+            let ports = memory.ports(memory.records.worker());
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let exit = operator::run_with(&command, &ports, &alone, &mut out, &mut err);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!((exit, err.len()), (Exit::Ran, 0), "{out}");
+            let lines: Vec<&str> = out.lines().collect();
+            assert_eq!(lines.len(), 3, "a word with no reading: {out}");
+            assert_eq!(lines[0], header(at), "the header of the base");
+            assert_eq!(
+                lines[2], "service status=healthy reason=- pid=4242 process=gone at_age_ms=-",
+                "a word with no reading prints its line with no age"
+            );
+            let store = memory.records.worker();
+            let moving = Box::new(move || {
+                let read = store.now().unwrap();
+                store.advance(1_000);
+                read
+            });
+            assert_eq!(
+                printed(moving),
+                format!("{} host_ms={} store_ahead_ms=0", header(at), at.as_millis()),
+                "the reading stands behind the fleet read that the header prints"
+            );
+            let after = memory.records.now().unwrap();
+            assert_eq!(after, later(at, 1_000), "the function ran once");
+            let (exit, out, _) = run(&memory.ports(memory.records.worker()), &command);
+            assert_eq!(exit, Exit::Ran);
+            assert_eq!(
+                out.lines().next(),
+                Some(header(after).as_str()),
+                "run's header"
+            );
+        }
+
+        #[test]
         fn pause_and_its_alert_share_a_commit() {
             let mut stream = Stream::new("pause_and_its_alert_share_a_commit");
             let at = Timestamp::from_millis(stream.between(1, 1 << 47));
@@ -2034,6 +2184,165 @@ mod acceptance {
             assert_eq!((code, out.as_str()), (2, ""), "a prefix of the id is no id");
             drop(stores);
             case.remove(&[scope]);
+        }
+
+        #[test]
+        fn a_word_over_a_store_at_a_newer_form_level_prints_both_numbers() {
+            let mut case = Case::new("newer-level");
+            let (root, stores) = case.stores("newer");
+            drop(stores);
+            let file = root.join(stores::RECORDS).join(tod_store_sqlite::FILE_NAME);
+            let set = |statement: &str| {
+                let connection = rusqlite::Connection::open(&file).expect("the store file");
+                connection
+                    .execute_batch(statement)
+                    .expect("the planted number");
+            };
+            let task = "0123456789abcdef0123456789abcdef";
+            let rows = [
+                (
+                    "UPDATE meta SET form_level = 3",
+                    "form level",
+                    "UPDATE meta SET form_level = 2",
+                ),
+                (
+                    "PRAGMA user_version = 3",
+                    "layout",
+                    "PRAGMA user_version = 2",
+                ),
+            ];
+            for (plant, number, undo) in rows {
+                set(plant);
+                let clause =
+                    format!("the record store's {number} 3 is newer than this binary's {number} 2");
+                for (word, id) in [
+                    ("status", None),
+                    ("pause", None),
+                    ("resume", None),
+                    ("cancel", Some(task)),
+                ] {
+                    let line = format!("tod {word}: the stores did not open: {clause}\n");
+                    assert_eq!(
+                        Case::run(&root, word, id),
+                        (1, String::new(), line),
+                        "{word}"
+                    );
+                }
+                set(undo);
+            }
+            assert_eq!(Case::run(&root, "status", None).0, 0, "the undone store");
+            case.remove(&[]);
+        }
+
+        #[test]
+        fn tod_version_prints_the_build_and_the_levels() {
+            let line = "version build=0.1.0 form_level=2 records_layout=2 spool_layout=1\n";
+            assert_eq!(
+                tod(words(&["version"])),
+                (0, line.to_owned(), String::new())
+            );
+            let usage = "usage: tod version\n".to_owned();
+            assert_eq!(tod(words(&["version", "x"])), (2, String::new(), usage));
+        }
+
+        #[test]
+        fn tod_version_over_a_standard_output_with_no_reader_prints_one_line_at_status_1() {
+            let (read, write) = std::io::pipe().expect("a pipe");
+            drop(read);
+            let output = Process::new(env!("CARGO_BIN_EXE_tod"))
+                .arg("version")
+                .stdin(std::process::Stdio::null())
+                .stdout(write)
+                .output()
+                .expect("the binary runs");
+            let err = String::from_utf8(output.stderr).unwrap();
+            let failed = "tod version: standard output failed\n";
+            assert_eq!((output.status.code(), err.as_str()), (Some(1), failed));
+        }
+
+        #[test]
+        fn status_counts_unread_from_the_greater_of_the_cursor_and_the_acknowledged_position() {
+            let at = Timestamp::from_millis(10 * HOUR);
+            let memory = Memory::new(at);
+            let scope = ScopeId::mint(at, 1).unwrap();
+            let mut intake = cursor("intake", scope, at);
+            intake.position = Position::new(7).unwrap();
+            let records = vec![
+                Record::Scope(scope_record(scope, at)),
+                Record::SourceCursor(intake),
+            ];
+            put(&memory.records, records);
+            let command = Command::Status {
+                root: unused_root(),
+            };
+            let spooled = operator::Spooled {
+                source: "intake".to_owned(),
+                layout: 1,
+                left: Some(100),
+                range: Some("low"),
+                last: Some(10),
+                acked: Some(5),
+                failed: None,
+                failing_since_ms: None,
+                form_level: 2,
+                records_layout: 2,
+            };
+            let spool = |spooled: &operator::Spooled| {
+                let ports = memory.ports(memory.records.worker());
+                let beside = operator::Beside {
+                    host: None,
+                    service: None,
+                    spooled: Some(spooled.clone()),
+                };
+                let (mut out, mut err) = (Vec::new(), Vec::new());
+                let exit = operator::run_with(&command, &ports, &beside, &mut out, &mut err);
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!((exit, err.as_slice()), (Exit::Ran, &b""[..]), "{out}");
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter(|line| line.starts_with("spool "))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{out}");
+                lines[0].to_owned()
+            };
+            let line = |source: &str, unread: &str| {
+                format!(
+                    "spool source={source} layout=1 left=100 unread={unread} range=low \
+                     append_failure_kind=- append_failure_age_ms=-"
+                )
+            };
+            assert_eq!(
+                spool(&spooled),
+                line("intake", "3"),
+                "the cursor stands above acked"
+            );
+            let behind = operator::Spooled {
+                acked: Some(8),
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&behind),
+                line("intake", "2"),
+                "acked stands above the cursor"
+            );
+            let unacked = operator::Spooled {
+                acked: None,
+                ..spooled.clone()
+            };
+            assert_eq!(
+                spool(&unacked),
+                line("intake", "-"),
+                "no acknowledged position"
+            );
+            let elsewhere = operator::Spooled {
+                source: "elsewhere".to_owned(),
+                ..spooled
+            };
+            assert_eq!(
+                spool(&elsewhere),
+                line("elsewhere", "-"),
+                "no cursor of the source"
+            );
         }
 
         #[test]

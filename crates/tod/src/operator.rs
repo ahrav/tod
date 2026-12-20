@@ -3,6 +3,7 @@ use std::fmt;
 use std::io::Write;
 use std::sync::Arc;
 
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::blob_store::BlobStore;
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::compute::InMemoryCompute;
@@ -60,6 +61,62 @@ const ATTEMPTS: usize = 8;
 const PAUSE_VERSIONS: u64 = 2;
 const NO_VERSION: &str = "the store's scope has no version left for its resume";
 
+#[derive(Default)]
+pub struct Beside {
+    /// After the fleet read succeeds, `status` calls `host` once if present and passes the reading to
+    /// `render::fleet`, which adds `host_ms` and `store_ahead_ms` to the status header.
+    pub host: Option<Box<dyn Fn() -> Timestamp>>,
+    pub service: Option<LastWord>,
+    pub spooled: Option<Spooled>,
+}
+
+/// `status` passes `Spooled` to `render::spool` and its `form_level` and `records_layout` to `render::store`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spooled {
+    pub source: String,
+    pub layout: i64,
+    pub left: Option<u64>,
+    pub range: Option<&'static str>,
+    pub last: Option<u64>,
+    pub acked: Option<u64>,
+    pub failed: Option<PortErrorKind>,
+    pub failing_since_ms: Option<u64>,
+    pub form_level: u64,
+    pub records_layout: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastWord {
+    pub status: Option<String>,
+    pub reason: Option<String>,
+    pub pid: Option<u32>,
+    pub process: Process,
+    /// The `at_ms` member of the health file, which `HealthFile::write` takes from its own clock's `now`.
+    pub at_ms: Option<u64>,
+}
+
+/// On Linux, `process(pid)` classifies `/proc/<pid>/stat`: `Gone` for an absent entry beside a present
+/// `/proc/self/stat` or for a state `Z` or `X`, `Live` for any other state, and `Unknown` for the rest.
+/// On every other target it answers `Unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Process {
+    Live,
+    Gone,
+    #[default]
+    Unknown,
+}
+
+impl Process {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Gone => "gone",
+            Self::Unknown => "-",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub at: Timestamp,
@@ -73,9 +130,21 @@ pub struct Header {
 /// `run` uses the kernel only to read rows, raise alerts and cancel a task.
 /// `Load::Recovery` claims leases in `recovery::drain_after_stop` under worker ids that `worker_id` mints.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    run_with(command, ports, &Beside::default(), out, err)
+}
+
+/// For `status`, `run_with` prints the fleet lines first, followed by the `spool` line and the `store` line where
+/// `beside.spooled` is set, then the `service` line where `beside.service` is set.
+pub fn run_with(
+    command: &Command,
+    ports: &Ports,
+    beside: &Beside,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
-        Command::Status { .. } => status(&kernel(ports), out),
+        Command::Status { .. } => status(&kernel(ports), beside, out),
         Command::Pause { .. } => pause(ports).and_then(print_header),
         Command::Resume { .. } => resume(ports).and_then(print_header),
         Command::Cancel { task, .. } => cancel(ports, *task).and_then(|line| print(out, line)),
@@ -123,7 +192,7 @@ fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
 
 /// If `raise_alerts` fails, `status` processes the remaining sources and attempts to print a second status read
 /// before returning an error.
-fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
+fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), Failure> {
     let read = || {
         kernel
             .status()
@@ -133,7 +202,22 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
     for source in read()?.sources {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
-    print(out, render::fleet(&read()?).join("\n"))?;
+    let fleet = read()?;
+    let host = beside.host.as_ref().map(|host| host());
+    let mut lines = render::fleet(&fleet, host);
+    if let Some(spooled) = &beside.spooled {
+        let cursor = fleet
+            .sources
+            .iter()
+            .find(|one| one.source.as_str() == spooled.source);
+        let position = cursor.map(|one| one.health.position.get());
+        lines.push(render::spool(spooled, position, fleet.at));
+        lines.push(render::store(spooled.form_level, spooled.records_layout));
+    }
+    if let Some(word) = &beside.service {
+        lines.push(render::service(word, host));
+    }
+    print(out, lines.join("\n"))?;
     raised
         .then_some(())
         .ok_or_else(|| failure("an alert's record failed"))
