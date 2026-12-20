@@ -6262,6 +6262,29 @@ mod sv_27_the_listeners_rows {
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
+    fn a_held_root_ends_at_status_1_on_a_socket_whose_peer_closed() {
+        let case = Case::new("serve-held-socket-closed");
+        let layout = case.layout();
+        layout.make().unwrap();
+        let lock = tod::stores::lock(layout.tod()).unwrap();
+        let stand_in = support::StandIn::serving(&support::keys());
+        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(peer);
+        command
+            .stderr(std::os::fd::OwnedFd::from(end))
+            .stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        drop(lock);
+        case.finish();
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
     fn a_held_root_is_reported_in_a_regular_file_without_a_spare_thread() {
         held_in_a_file("serve-held-file", 2, "fit 0");
     }
