@@ -121,6 +121,10 @@ pub fn fixture() -> Fixture {
         ],
         destinations: Vec::new(),
         subjects: 0,
+        ladders: Vec::new(),
+        links: 0,
+        filler: 0,
+        crowd: None,
     }
 }
 

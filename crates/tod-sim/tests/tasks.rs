@@ -96,13 +96,75 @@ macro_rules! graded {
 mod sim {
     mod i2 {
         graded!(one_action_one_write_across_workers);
+        graded!(
+            a_failed_operation_takes_no_receipt_and_bars_its_finish,
+            tod_sim::cases::all()
+        );
     }
     mod i3 {
         graded!(waits_settle_once_under_racing_settlers);
+        graded!(
+            a_completion_that_names_another_task_settles_no_wait,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_wait_finds_its_completion_behind_a_page_of_others,
+            tod_sim::cases::all()
+        );
+    }
+    mod i4 {
+        graded!(
+            a_bind_and_a_send_commit_under_the_stored_authority,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_reads_again_the_counted_rows_its_commit_has_no_room_for,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_size_refusal_rests_on_one_state_of_the_chain,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_chain_tied_under_itself_blocks_a_send_and_a_finish,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_counts_one_blob_and_one_verified_result_for_each_link,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_beside_two_results_disputed_in_turn,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_that_counts_no_link_beside_two_owner_links_in_turn,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_finish_that_counts_no_link_beside_two_judges_links_in_turn,
+            tod_sim::cases::all()
+        );
     }
     mod i6 {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
+        graded!(
+            a_step_over_the_bound_is_refused_under_its_lease,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_step_at_the_bound_s_edge_commits_or_is_refused_by_its_count,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_park_over_the_bound_that_names_a_wait_is_refused,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_task_parked_beside_a_settled_wait_runs_again,
+            tod_sim::cases::all()
+        );
     }
     mod i11 {
         graded!(each_receipt_and_error_walks_to_the_event_that_started_its_task);
@@ -111,6 +173,30 @@ mod sim {
             tod_sim::replay_cases::CASES
         );
     }
+}
+
+#[test]
+fn each_listed_case_outside_the_burst_scenario_is_a_test_of_this_file() {
+    let exe = std::env::current_exe().expect("the test binary");
+    let listed = std::process::Command::new(exe)
+        .args(["--list", "--format", "terse"])
+        .output()
+        .expect("list the tests of this binary");
+    let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let tests: Vec<&str> = listed
+        .lines()
+        .filter_map(|line| line.strip_suffix(": test"))
+        .collect();
+    let burst = tod_sim::scenarios::burst::cases();
+    let graded = |name: &str| burst.iter().any(|case| case.name == name) || tests.contains(&name);
+    let cases = tod_sim::cases::all();
+    let missing: Vec<&str> = cases.iter().map(|case| case.name).collect();
+    let missing: Vec<&str> = missing.into_iter().filter(|name| !graded(name)).collect();
+    assert_eq!(
+        missing,
+        Vec::<&str>::new(),
+        "a replay command of these runs no test"
+    );
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};
@@ -789,8 +875,11 @@ mod witness {
     use tod_sim::scenarios::waits as wait_cases;
 
     /// The effect-row cases must reach `step.named_stored` in addition to the wrong-kernel table rows.
-    const WITNESSES: [(&str, Option<&str>); 39] = [
+    const WITNESSES: [(&str, Option<&str>); 42] = [
         (engine::ROW_2, None),
+        (engine::STEP_REPLACED, None),
+        (engine::STEP_UNLISTED, None),
+        (engine::STEP_WOKEN, None),
         (roles::ROW_3_AGAIN, None),
         (roles::ROW_3_SUCCESSOR, None),
         (roles::ROW_4_RECORD_RECEIPT, Some("sim::i2::")),
@@ -851,6 +940,7 @@ mod witness {
     fn dev_seeds_reach_every_witness() {
         let premises = [
             ("end_work", "sim::i2::"),
+            ("stepped", "sim::i2::"),
             ("i6_c", "sim::i6::"),
             ("fact_paths", "sim::i11::"),
         ];

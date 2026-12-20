@@ -1,6 +1,7 @@
 //! The world of a run: the fixture, the observer's reads, the snapshot builder and the slot fill.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::intake::Arrival;
@@ -11,14 +12,17 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, CompartmentId, Cost, DeliveryId, DeliveryKey, DestinationId, Event, Key,
-    Position, Scope, ScopeId, SourceCursor, SourceId, Subject, SubjectId, SubjectKind, Task,
-    TaskId, Timestamp, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, DestinationId, Event, EventId, EventKind, EvidenceRef, Key, Link,
+    LinkId, LinkKind, OperationId, Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
 
-use crate::ports::{Call, Engine, Gate, Grant, Keys, Outcome, Probe, SlotId, Verb, hold, wired};
+use crate::ports::{
+    Call, Engine, Gate, Grant, Keys, Outcome, Probe, Reading, SlotId, Verb, hold, wired_over,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixtureSource {
@@ -31,10 +35,38 @@ pub struct Fixture {
     pub sources: Vec<FixtureSource>,
     pub destinations: Vec<DestinationId>,
     pub subjects: usize,
+    /// The length of each ladder: a line of scopes that hold the fixture's grant, each the child of the next
+    /// and the last the child of the root. No source's scope stands under a ladder at the start.
+    pub ladders: Vec<usize>,
+    /// Each finding has `links` owner `judges` links. Each link cites one blob, and one `Verified` claim on
+    /// the finding cites that blob first. Every link stands in one compartment, which the fixture's grant
+    /// reads.
+    pub links: usize,
+    /// Each finding also has `filler` owner links of kind `cites` and `filler` `Verified` claims, each
+    /// citing a blob of its own. In key order the `judges` links hold the first `links - 1` places and the
+    /// last place among the finding's links. With `links` at 0 every link of the finding is a `cites` link.
+    pub filler: usize,
+    /// When `crowd` is `Some((correlation, count))`, the fixture seeds `count` unbound `Pending` events with
+    /// correlation ID `correlation` in the root's compartment.
+    pub crowd: Option<(CorrelationId, usize)>,
+}
+
+/// `Judged` groups the compartment of the fixture's links, the two grants and one claim id for each finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judged {
+    /// The compartment of every link.
+    pub compartment: CompartmentId,
+    /// The fixture's `grant` extends `narrowed` with read access to `compartment`.
+    pub grant: Authority,
+    pub narrowed: Authority,
+    /// For each finding, the result of its last link in key order.
+    pub last: Vec<ClaimId>,
 }
 
 pub struct Filled {
     pub kernel: Kernel,
+    /// The slot's wrapped record store, the one its kernel commits through, for a host's own commit.
+    pub store: Arc<dyn RecordStore>,
     pub gate: Arc<Gate>,
     pub worker: WorkerId,
 }
@@ -91,6 +123,10 @@ impl Engine for Watch {
     fn local(&self, slot: SlotId) -> bool {
         self.engine.local(slot)
     }
+
+    fn reading(&self, slot: SlotId, read: &mut dyn FnMut() -> Reading) {
+        self.engine.reading(slot, read);
+    }
 }
 
 const NAMES: &str = "the world's names";
@@ -98,14 +134,23 @@ const NAMES: &str = "the world's names";
 pub struct World {
     #[cfg(test)]
     pub(crate) snapshot_builds: Option<Arc<std::sync::atomic::AtomicU64>>,
+    #[cfg(feature = "twin")]
+    mirror: Option<Arc<crate::twin::Mirror>>,
     host: InMemoryPorts,
     fixture: Fixture,
     subjects: Vec<SubjectId>,
+    ladders: Vec<Vec<ScopeId>>,
+    judged: Option<Judged>,
     pushes: Mutex<BTreeMap<SourceId, Vec<DeliveryKey>>>,
     seats: Mutex<BTreeMap<SlotId, Seat>>,
+    /// `retired` holds the applied commits of each seat that `wire` replaced.
+    retired: AtomicU64,
     names: Arc<Mutex<Names>>,
+    refusals: Mutex<BTreeMap<OperationId, bool>>,
     pub(crate) no_cause: bool,
 }
+
+const REFUSALS: &str = "the armed refusals";
 
 const fn shifted(at: Timestamp, offset: i64) -> Timestamp {
     let shifted = at.as_millis().checked_add_signed(offset);
@@ -148,14 +193,21 @@ impl World {
     pub fn try_new(seed: u64, start: Timestamp, fixture: Fixture) -> Result<Self, CommitError> {
         let host = InMemoryPorts::new(seed).worker();
         host.record_store().set(start);
+        #[cfg(feature = "twin")]
+        let mirror = crate::twin::Mirror::from_env(host.ports().record_store);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
+        let judges =
+            (fixture.links + fixture.filler > 0).then(|| CompartmentId::of(checked(scope())));
         let root = scope().ok_or(CommitError::Invalid)?;
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
         let authority = compartments.fold(Authority::empty(), Authority::with_read);
         let publish = fixture.destinations.iter().cloned();
-        let authority = publish.fold(authority, Authority::with_publish);
+        let narrowed = publish.fold(authority, Authority::with_publish);
+        let authority = judges
+            .into_iter()
+            .fold(narrowed.clone(), Authority::with_read);
         let budget = Budget::capped_at(Cost::from_billionths(0));
         let grant =
             |id: ScopeId| Scope::new(id, authority.clone(), budget, CompartmentId::of(id), start);
@@ -176,9 +228,109 @@ impl World {
             let subject = Subject::new(id, finding.clone(), root, CompartmentId::of(root), start);
             Record::Subject(subject)
         }));
+        let mut ladders = Vec::new();
+        for &length in &fixture.ladders {
+            let rungs: Vec<ScopeId> = (0..length).map(|_| checked(scope())).collect();
+            for (at, &id) in rungs.iter().enumerate() {
+                let mut rung = grant(id);
+                rung.parent = Some(rungs.get(at + 1).copied().unwrap_or(root));
+                records.push(Record::Scope(rung));
+            }
+            ladders.push(rungs);
+        }
+        let judged = judges.map(|compartment| {
+            let kind = LinkKind::new("judges").expect("a valid label");
+            let cites = LinkKind::new("cites").expect("a valid label");
+            let statement = Statement::new("the verifier ran the copy this result cites");
+            let statement = statement.expect("a valid statement");
+            let mut last = Vec::new();
+            for (at, &finding) in subjects.iter().enumerate() {
+                let total = fixture.links + fixture.filler;
+                let mut links: Vec<LinkId> = (0..total)
+                    .map(|_| checked(LinkId::mint(start, entropy.next_u128())))
+                    .collect();
+                links.sort_unstable();
+                let mut n = 0;
+                for (place, id) in links.into_iter().enumerate() {
+                    let from = checked(SubjectId::mint(start, entropy.next_u128()));
+                    let owner = Origin::Owner;
+                    if place + 1 >= fixture.links && (place + 1 < total || fixture.links == 0) {
+                        let kind = cites.clone();
+                        let link =
+                            Link::new(id, from, finding, kind, owner, root, compartment, start);
+                        records.push(Record::Link(link));
+                        continue;
+                    }
+                    let copy = EvidenceRef::Blob(ContentHash::of(format!("{at}/{n}").as_bytes()));
+                    n += 1;
+                    let mut link = Link::new(
+                        id,
+                        from,
+                        finding,
+                        kind.clone(),
+                        owner,
+                        root,
+                        compartment,
+                        start,
+                    );
+                    link.evidence = vec![copy];
+                    let result = checked(ClaimId::mint(start, entropy.next_u128()));
+                    let run = checked(RunId::mint(start, entropy.next_u128()));
+                    let said = statement.clone();
+                    let mut claim =
+                        Claim::new(result, finding, said, run, false, root, compartment, start);
+                    claim.state = ClaimState::Verified;
+                    claim.evidence = vec![copy];
+                    records.extend([Record::Link(link), Record::Claim(claim)]);
+                    if n == fixture.links {
+                        last.push(result);
+                    }
+                }
+                for n in 0..fixture.filler {
+                    let id = checked(ClaimId::mint(start, entropy.next_u128()));
+                    let run = checked(RunId::mint(start, entropy.next_u128()));
+                    let said = statement.clone();
+                    let mut claim =
+                        Claim::new(id, finding, said, run, false, root, compartment, start);
+                    claim.state = ClaimState::Verified;
+                    let remark = ContentHash::of(format!("{at}/remark/{n}").as_bytes());
+                    claim.evidence = vec![EvidenceRef::Blob(remark)];
+                    records.push(Record::Claim(claim));
+                }
+            }
+            Judged {
+                compartment,
+                grant: authority.clone(),
+                narrowed: narrowed.clone(),
+                last,
+            }
+        });
+        if let Some((correlation, count)) = fixture.crowd {
+            let kind = EventKind::new("completion").expect("a valid label");
+            let source = SourceId::new("crowd").expect("a valid source");
+            for n in 1..=count {
+                let draw = u128::try_from(n).expect("a small count");
+                let id = checked(EventId::mint(Timestamp::from_millis(0), draw));
+                let key = DeliveryKey::new(&format!("crowd{n}")).expect("a valid delivery key");
+                let delivery = DeliveryId::new(source.clone(), key);
+                let payload = ContentHash::of(b"crowd");
+                let home = CompartmentId::of(root);
+                let mut event = Event::new(id, delivery, kind.clone(), payload, root, home, start);
+                event.correlation_id = Some(correlation);
+                records.push(Record::Event(event));
+            }
+        }
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
+            #[cfg(feature = "twin")]
+            let setup = match &mirror {
+                Some(mirror) => {
+                    mirror.commit(setup)?;
+                    continue;
+                }
+                None => setup,
+            };
             host.record_store().commit(setup)?;
         }
         let names = Names {
@@ -193,12 +345,18 @@ impl World {
         Ok(Self {
             #[cfg(test)]
             snapshot_builds: None,
+            #[cfg(feature = "twin")]
+            mirror,
             host,
             fixture,
             subjects,
+            ladders,
+            judged,
             pushes: Mutex::new(BTreeMap::new()),
             seats: Mutex::new(BTreeMap::new()),
+            retired: AtomicU64::new(0),
             names: Arc::new(Mutex::new(names)),
+            refusals: Mutex::new(BTreeMap::new()),
             no_cause: false,
         })
     }
@@ -264,6 +422,18 @@ impl World {
         }
     }
 
+    /// `arm_refusal` returns `true` exactly when the call newly arms a refusal for `operation`.
+    pub(crate) fn arm_refusal(&self, operation: OperationId, overtaken: bool) -> bool {
+        hold(&self.refusals, REFUSALS)
+            .insert(operation, overtaken)
+            .is_none()
+    }
+
+    /// `take_refusal` returns the `overtaken` flag of the armed refusal it removes.
+    pub(crate) fn take_refusal(&self, operation: OperationId) -> Option<bool> {
+        hold(&self.refusals, REFUSALS).remove(&operation)
+    }
+
     pub(crate) fn holds_write(&self, operation: &tod_core::records::Operation) -> bool {
         let to = &operation.destination;
         hold(&self.names, NAMES).destinations.contains(to)
@@ -282,6 +452,16 @@ impl World {
     /// Where the fixture holds no subject of that ordinal.
     pub fn subject(&self, ordinal: usize) -> SubjectId {
         self.subjects[ordinal]
+    }
+
+    /// The rungs of each ladder of the fixture, from the rung farthest from the root to the root's child.
+    pub fn ladders(&self) -> &[Vec<ScopeId>] {
+        &self.ladders
+    }
+
+    /// `judged` is `Some` exactly when `fixture.links > 0`.
+    pub const fn judged(&self) -> Option<&Judged> {
+        self.judged.as_ref()
     }
 
     /// Pushes `arrival` to the fixture's source at ordinal `source` through the host handle, logs its key for
@@ -356,9 +536,11 @@ impl World {
     /// overflows or underflows, and at the reserved slot number `Decision::NO_SLOT`.
     pub fn fill(&self, slot: SlotId, offset: i64, engine: Arc<dyn Engine>) -> Filled {
         let (ports, gate, worker) = self.wire(slot, offset, engine);
+        let store = Arc::clone(&ports.record_store);
         let kernel = Kernel::new(ports, worker);
         Filled {
             kernel,
+            store,
             gate,
             worker,
         }
@@ -378,10 +560,32 @@ impl World {
         let worker = worker.expect("the slot's clock lies inside the time range of an id");
         let names = Arc::clone(&self.names);
         let engine = Arc::new(Watch { engine, names });
-        let (ports, gate) = wired(slot, Arc::clone(&adapters), engine, self.no_cause);
+        let store = adapters.ports().record_store;
+        #[cfg(feature = "twin")]
+        let store = match &self.mirror {
+            Some(mirror) => mirror.seat(store),
+            None => store,
+        };
+        let (ports, gate) = wired_over(slot, Arc::clone(&adapters), engine, self.no_cause, store);
         let seat = Seat { adapters, offset };
-        hold(&self.seats, "the world's seats").insert(slot, seat);
+        let replaced = hold(&self.seats, "the world's seats").insert(slot, seat);
+        if let Some(replaced) = replaced {
+            let commits = replaced.adapters.record_store().commits();
+            self.retired.fetch_add(commits, Ordering::Relaxed);
+        }
         (ports, gate, worker)
+    }
+
+    /// `commits` sums applied commits from the host and current seat handles, plus each replaced seat
+    /// handle's count at replacement.
+    pub(crate) fn commits(&self) -> u64 {
+        let seats = hold(&self.seats, "the world's seats");
+        let seated = seats.values();
+        let seated: u64 = seated
+            .map(|seat| seat.adapters.record_store().commits())
+            .sum();
+        let retired = self.retired.load(Ordering::Relaxed);
+        self.host.record_store().commits() + seated + retired
     }
 
     /// The store clock, read through the host's in-memory record store.
@@ -501,6 +705,10 @@ pub(crate) mod testing {
             sources: vec![source(0), source(1)],
             destinations: vec![to(0), to(1)],
             subjects: 2,
+            ladders: Vec::new(),
+            links: 0,
+            filler: 0,
+            crowd: None,
         }
     }
 
@@ -527,6 +735,10 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn rig() -> Rig {
+        rig_with(fixture())
+    }
+
+    pub(crate) fn rig_with(fixture: Fixture) -> Rig {
         let engine = Arc::new(Scripted::default());
         let applied = Arc::new(AtomicU64::new(0));
         let written = Arc::new(AtomicU64::new(0));
@@ -542,7 +754,7 @@ pub(crate) mod testing {
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&decisions);
         let shared = Shared {
-            world: Arc::new(World::new(5, START, fixture())),
+            world: Arc::new(World::new(5, START, fixture)),
             engine: engine.clone(),
             applied,
             written,
@@ -922,6 +1134,10 @@ mod tests {
             destinations,
             sources: vec![],
             subjects: 0,
+            ladders: Vec::new(),
+            links: 0,
+            filler: 0,
+            crowd: None,
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
@@ -943,6 +1159,30 @@ mod tests {
     }
 
     #[test]
+    fn a_crowded_fixture_holds_its_pending_events_ahead_of_every_event_of_the_run() {
+        use tod_core::records::EventStatus;
+        let id = CorrelationId::mint(START, 7).expect("an id");
+        let mut crowded = fixture();
+        crowded.crowd = Some((id, TRANSACTION_BOUND));
+        let world = World::new(5, START, crowded);
+        let snapshot = world.snapshot();
+        let held: Vec<&Event> = snapshot
+            .events()
+            .filter(|event| event.correlation_id == Some(id))
+            .collect();
+        assert_eq!(held.len(), TRANSACTION_BOUND);
+        let first = EventId::mint(Timestamp::from_millis(1), 0).expect("an id");
+        for event in held {
+            assert_eq!((event.status, event.task), (EventStatus::Pending, None));
+            assert!(event.id < first, "{:?}", event.id);
+        }
+        assert_eq!(
+            World::new(5, START, fixture()).snapshot().events().count(),
+            0
+        );
+    }
+
+    #[test]
     fn a_fixture_past_the_transaction_bound_is_written_whole() {
         let mut large = fixture();
         large.subjects = TRANSACTION_BOUND;
@@ -952,6 +1192,87 @@ mod tests {
         assert_eq!(snapshot.records().len(), TRANSACTION_BOUND + 5);
         let last = Key::Subject(world.subject(TRANSACTION_BOUND - 1));
         assert!(snapshot.records().contains_key(&last));
+    }
+
+    #[test]
+    fn a_filled_finding_holds_its_judges_links_first_and_last_and_a_claim_for_each_link() {
+        use tod_core::records::{ClaimState, Origin};
+        let mut filled = fixture();
+        (filled.links, filled.filler) = (2, TRANSACTION_BOUND - 2);
+        let world = World::new(5, START, filled);
+        let snapshot = world.snapshot();
+        let judged = world.judged().expect("a fixture with links");
+        for (at, counted) in judged.last.iter().enumerate() {
+            let finding = world.subject(at);
+            let links = snapshot.records().values().filter_map(|held| {
+                let Record::Link(link) = held.record() else {
+                    return None;
+                };
+                (link.to == finding).then_some(link)
+            });
+            let links: Vec<_> = links.collect();
+            assert_eq!(links.len(), TRANSACTION_BOUND);
+            assert!(links.iter().all(|link| link.origin == Origin::Owner));
+            let places = links.iter().enumerate();
+            let places = places.filter(|(_, link)| link.kind.as_str() == "judges");
+            let places: Vec<usize> = places.map(|(place, _)| place).collect();
+            assert_eq!(places, [0, TRANSACTION_BOUND - 1]);
+            let claims = snapshot.records().values().filter_map(|held| {
+                let Record::Claim(claim) = held.record() else {
+                    return None;
+                };
+                (claim.subject == finding).then_some(claim)
+            });
+            let claims: Vec<_> = claims.collect();
+            assert_eq!(claims.len(), TRANSACTION_BOUND);
+            assert!(
+                claims
+                    .iter()
+                    .all(|claim| claim.state == ClaimState::Verified)
+            );
+            let copies: Vec<_> = links
+                .iter()
+                .filter_map(|link| link.evidence.first())
+                .collect();
+            assert_eq!(copies.len(), 2);
+            let cited = claims.iter().filter_map(|claim| claim.evidence.first());
+            assert_eq!(cited.filter(|first| copies.contains(first)).count(), 2);
+            let last = links[TRANSACTION_BOUND - 1].evidence.first();
+            let result = claims.iter().find(|claim| claim.id == *counted);
+            assert_eq!(result.and_then(|claim| claim.evidence.first()), last);
+        }
+    }
+
+    #[test]
+    fn a_finding_with_filler_alone_holds_a_page_of_cites_links_and_a_claim_for_each() {
+        use tod_core::records::{ClaimState, Origin};
+        let mut filled = fixture();
+        (filled.links, filled.filler) = (0, TRANSACTION_BOUND);
+        let world = World::new(5, START, filled);
+        let snapshot = world.snapshot();
+        let judged = world.judged().expect("a fixture with filler");
+        assert!(judged.last.is_empty());
+        for at in 0..2 {
+            let finding = world.subject(at);
+            let links = snapshot.records().values().filter_map(|held| {
+                let Record::Link(link) = held.record() else {
+                    return None;
+                };
+                (link.to == finding).then_some(link)
+            });
+            let links: Vec<_> = links.collect();
+            assert_eq!(links.len(), TRANSACTION_BOUND);
+            let cites = |link: &&tod_core::records::Link| {
+                link.kind.as_str() == "cites" && link.evidence.is_empty()
+            };
+            assert!(links.iter().all(|link| link.origin == Origin::Owner));
+            assert!(links.iter().all(cites));
+            let claims = snapshot.records().values().filter(|held| {
+                matches!(held.record(), Record::Claim(claim)
+                    if claim.subject == finding && claim.state == ClaimState::Verified)
+            });
+            assert_eq!(claims.count(), TRANSACTION_BOUND);
+        }
     }
 
     #[test]
