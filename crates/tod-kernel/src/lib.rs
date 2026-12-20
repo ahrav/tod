@@ -45,6 +45,7 @@ use tod_core::trace::TraceError;
 mod context;
 mod entries;
 mod gate;
+mod identity;
 mod intake;
 mod leases;
 mod ledger;
