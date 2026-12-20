@@ -260,3 +260,53 @@ fn puts_timed_under_the_directory_named_by_the_environment() {
     drop(store);
     fs::remove_dir_all(&at).expect("remove the directory");
 }
+
+/// SQLite's profile event carries a statement's time in whole milliseconds.
+#[test]
+fn a_commits_statements_timed_under_the_directory_named_by_the_environment() {
+    let Ok(dir) = std::env::var("COMMIT_COST_DIR") else {
+        return;
+    };
+    let tag = word("COMMIT_COST_TAG", "-");
+    let count: usize = word("COMMIT_COST_COUNT", "100000")
+        .parse()
+        .expect("a count");
+    let at = PathBuf::from(&dir).join(format!("commits-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&at);
+    drop(SqliteStore::create(&at, Arc::new(system_clock)).expect("create the record store"));
+    let seen = Seen::default();
+    let file = at.join(tod_store_sqlite::FILE_NAME);
+    let store = SqliteStore::from_connection(traced(&file, &seen), Arc::new(system_clock))
+        .expect("adopt the traced connection");
+    let created = store.now().expect("the store's time");
+    let scope = ScopeId::mint(Timestamp::from_millis(1_800_000_000_000), 7).expect("a scope id");
+    for (name, expect) in [("insert", Expect::Absent), ("update", Expect::Version(1))] {
+        seen.lock().expect("the tally").clear();
+        let begun = Instant::now();
+        for nth in 0..count {
+            let put = Transaction::new().put(cursor(nth, scope, created), expect);
+            store.commit(put).expect("the commit lands");
+        }
+        let wall = micros(begun.elapsed()) / count as f64;
+        let tally = seen.lock().expect("the tally").clone();
+        let mut ran = Duration::ZERO;
+        for (sql, seen) in &tally {
+            ran += seen.time;
+            println!(
+                "PART\t{tag}\t{name}\truns_a_commit={:.3}\trun_us={:.3}\tus_a_commit={:.3}\t\
+                 most_recompiles_of_one_statement={}\t{sql}",
+                seen.runs as f64 / count as f64,
+                micros(seen.time) / seen.runs as f64,
+                micros(seen.time) / count as f64,
+                seen.recompiled,
+            );
+        }
+        println!(
+            "COMMIT\t{tag}\t{name}\tcount={count}\twall_us_a_commit_under_the_trace={wall:.2}\t\
+             statements_us_a_commit={:.2}",
+            micros(ran) / count as f64,
+        );
+    }
+    drop(store);
+    fs::remove_dir_all(&at).expect("remove the directory");
+}
