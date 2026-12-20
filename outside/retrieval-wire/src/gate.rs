@@ -105,6 +105,8 @@ pub enum Met {
     Check(bool),
     /// A request left for the provider.
     Left,
+    /// A gate read of one claim.
+    Read,
 }
 
 /// For `Met::Check`, `began` and `ended` bracket the lease check. For `Met::Left`, `left` reads `began` and `stamp` reads `ended`.
@@ -252,7 +254,10 @@ impl Gate {
         self.held().reads += 1;
         if let Some(backed) = &self.backed {
             let loose = self.held().loose_version;
-            return backed.read(principal, key, loose);
+            let began = Instant::now();
+            let served = backed.read(principal, key, loose);
+            self.stamp(Met::Read, began);
+            return served;
         }
         let held = self.held();
         let claim = held.claims.get(&key)?;

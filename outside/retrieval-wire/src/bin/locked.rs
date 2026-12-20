@@ -1,18 +1,22 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use retrieval_wire::cases::BEN;
+use retrieval_wire::cases::{ANA, BEN};
+use retrieval_wire::gate::kernel::at;
 use retrieval_wire::gate::shelf::Store;
 use retrieval_wire::host::{BASE, Ports};
 use retrieval_wire::live::{Hands, Lay, Set, hands, set};
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::record_store::PageLimit;
 use tod_core::ports::record_store::{CommitError, Expect, Record, RecordStore, Transaction};
-use tod_core::records::{Key as RowKey, Timestamp};
+use tod_core::ports::runner::{InMemoryRunner, Runner};
+use tod_core::records::{Key as RowKey, SourceCursor, SourceId, Timestamp};
 use tod_core::verbs::Lease;
+use tod_kernel::{PassKind, RunLimits, Worker};
 use tod_store_sqlite::FILE_NAME;
 
 const EDGES: [u64; 11] = [
@@ -199,49 +203,127 @@ fn beside(root: PathBuf, scale: u64, ports: &Ports) {
     ];
     for (period, seconds) in cells {
         let seconds = (seconds * scale / 10).max(2);
-        let made = set(LAY, &Store::Sqlite(root.clone()), ports);
-        let Hands {
-            holder,
-            lease,
-            store,
-            ..
-        } = hands(&made.gate);
-        let (second, _) = second_lease(&made);
-        let stop = Arc::new(AtomicBool::new(false));
-        let renewer = period.map(|period| {
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || {
-                let mut waits = Waits::default();
-                while !stop.load(Ordering::SeqCst) {
-                    let began = Instant::now();
-                    let answer = renewal(holder.renew(&lease));
-                    waits.take((micros(began), answer));
-                    let due = Instant::now() + Duration::from_micros(period);
-                    while Instant::now() < due && !stop.load(Ordering::SeqCst) {
-                        let left = due.saturating_duration_since(Instant::now());
-                        std::thread::sleep(left.min(Duration::from_millis(20)));
-                    }
-                }
-                waits
-            })
-        });
-        let began = Instant::now();
-        let mut waits = Waits::default();
-        while began.elapsed() < Duration::from_secs(seconds) || waits.all.len() < 12 {
-            waits.take(put(&store, &second));
-        }
-        stop.store(true, Ordering::SeqCst);
-        let mut renewals = renewer.map(|thread| thread.join().expect("the renewing thread ends"));
-        let renewals = renewals
-            .as_mut()
-            .map_or("0\t0\t0\t0\t0\t0\tnone".to_owned(), |waits| {
-                let line = waits.line();
-                let cells: Vec<&str> = line.split('\t').take(7).collect();
-                cells.join("\t")
-            });
+        let line = cell(&root, period, 0, seconds, ports, false);
         let period = period.map_or("no renewal".to_owned(), |period| period.to_string());
-        println!("beside\t{period}\t{seconds}\t{}\t{renewals}", waits.line());
+        println!("beside\t{period}\t{seconds}\t{line}");
     }
+}
+
+fn paced(root: PathBuf, seconds: u64, ports: &Ports) {
+    println!(
+        "paced\tthe second worker pauses between two commits, microseconds\tthe holder renews every, microseconds\tseconds\tcommits of the second worker\tthe commit, microseconds: least\tmedian\t99 in 100\tmost\tended Unavailable\tanswers, by kind\t{BUCKETS}\trenewals\tthe renewal, microseconds: least\tmedian\t99 in 100\tmost\trenewals ended Unavailable\tthe renewals' answers, by kind"
+    );
+    for pace in [0, 20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000] {
+        let line = cell(&root, Some(100_000), pace, seconds, ports, false);
+        println!("paced\t{pace}\t100000\t{seconds}\t{line}");
+    }
+}
+
+fn worked(root: PathBuf, seconds: u64, ports: &Ports) {
+    println!(
+        "worker\tthe worker pauses between two passes, microseconds\tthe holder renews every, microseconds\tseconds\tpasses of the worker\tthe pass, microseconds: least\tmedian\t99 in 100\tmost\tended Unavailable\tpasses, by kind\t{BUCKETS}\trenewals\tthe renewal, microseconds: least\tmedian\t99 in 100\tmost\trenewals ended Unavailable\tthe renewals' answers, by kind"
+    );
+    for pace in [0, 200, 1_000, 5_000, 20_000] {
+        let line = cell(&root, Some(100_000), pace, seconds, ports, true);
+        println!("worker\t{pace}\t100000\t{seconds}\t{line}");
+    }
+    let line = cell(&root, Some(10_000_000), 0, 28, ports, true);
+    println!("worker\t0\t10000000\t28\t{line}");
+}
+
+fn worker_of(made: &Set) -> Worker {
+    let backed = made.gate.backed().expect("a gate over the kernel");
+    let world = backed.world();
+    let ports = world.shelf.ports();
+    let runner: Arc<dyn Runner> = Arc::new(InMemoryRunner::default());
+    let feed = SourceId::new("feed").expect("a valid source");
+    let cursor = SourceCursor::new(
+        feed.clone(),
+        10_000,
+        world.scopes[ANA],
+        world.home(ANA),
+        at(),
+    );
+    world.put(Record::SourceCursor(cursor));
+    let page = PageLimit::new(8).expect("a page of 8 rows");
+    let limits = RunLimits::new(8, 60_000, page);
+    Worker::new(ports, runner, vec![feed], limits).expect("a worker")
+}
+
+fn passed(worker: &mut Worker) -> (u64, &'static str) {
+    let began = Instant::now();
+    let kind = match worker.pass().did {
+        PassKind::Idle => "Idle",
+        PassKind::Claimed => "Claimed",
+        PassKind::Started => "Started",
+        PassKind::Quiet => "Quiet",
+        PassKind::Relayed(_) => "Relayed",
+        PassKind::Ended(_) => "Ended",
+    };
+    (micros(began), kind)
+}
+
+fn cell(
+    root: &Path,
+    period: Option<u64>,
+    pace: u64,
+    seconds: u64,
+    ports: &Ports,
+    by_worker: bool,
+) -> String {
+    let made = set(LAY, &Store::Sqlite(root.to_path_buf()), ports);
+    let Hands {
+        holder,
+        lease,
+        store,
+        clock,
+        ..
+    } = hands(&made.gate);
+    let (second, _) = second_lease(&made);
+    let mut worker = by_worker.then(|| worker_of(&made));
+    let stop = Arc::new(AtomicBool::new(false));
+    let renewer = period.map(|period| {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let mut waits = Waits::default();
+            while !stop.load(Ordering::SeqCst) {
+                let began = Instant::now();
+                let answer = renewal(holder.renew(&lease));
+                waits.take((micros(began), answer));
+                let due = Instant::now() + Duration::from_micros(period);
+                while Instant::now() < due && !stop.load(Ordering::SeqCst) {
+                    let left = due.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left.min(Duration::from_millis(20)));
+                }
+            }
+            waits
+        })
+    });
+    let began = Instant::now();
+    let mut waits = Waits::default();
+    while began.elapsed() < Duration::from_secs(seconds) || waits.all.len() < 12 {
+        waits.take(match worker.as_mut() {
+            Some(worker) => {
+                clock.advance(1);
+                passed(worker)
+            }
+            None => put(&store, &second),
+        });
+        let due = Instant::now() + Duration::from_micros(pace);
+        while Instant::now() < due {
+            std::hint::spin_loop();
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    let mut renewals = renewer.map(|thread| thread.join().expect("the renewing thread ends"));
+    let renewals = renewals
+        .as_mut()
+        .map_or("0\t0\t0\t0\t0\t0\tnone".to_owned(), |waits| {
+            let line = waits.line();
+            let cells: Vec<&str> = line.split('\t').take(7).collect();
+            cells.join("\t")
+        });
+    format!("{}\t{renewals}", waits.line())
 }
 
 fn main() {
@@ -250,14 +332,21 @@ fn main() {
         entropy: Arc::new(InMemoryEntropy::new(7)),
     };
     let mut args = std::env::args().skip(1);
+    let number =
+        |text: Option<String>, or: u64| text.and_then(|text| text.parse().ok()).unwrap_or(or);
     match (args.next().as_deref(), args.next(), args.next()) {
         (Some("held"), Some(root), _) => held(PathBuf::from(root), &ports),
         (Some("beside"), Some(root), scale) => {
-            let scale = scale.and_then(|text| text.parse().ok()).unwrap_or(10);
-            beside(PathBuf::from(root), scale, &ports);
+            beside(PathBuf::from(root), number(scale, 10), &ports)
+        }
+        (Some("worker"), Some(root), seconds) => {
+            worked(PathBuf::from(root), number(seconds, 20), &ports);
+        }
+        (Some("paced"), Some(root), seconds) => {
+            paced(PathBuf::from(root), number(seconds, 20), &ports)
         }
         _ => eprintln!(
-            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds]"
+            "locked held <directory> | locked beside <directory> [tenths of the cells' seconds] | locked paced <directory> [seconds a cell] | locked worker <directory> [seconds a cell]"
         ),
     }
 }

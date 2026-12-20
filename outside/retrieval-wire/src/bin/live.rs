@@ -63,11 +63,13 @@ struct Call {
     error: Option<KernelError>,
     checks: Vec<(u64, u64, bool)>,
     lefts: Vec<u64>,
+    reads: Vec<u64>,
     renewal: Option<Act>,
     loss: Option<Act>,
     taken: bool,
     cancelled: bool,
     exposed: bool,
+    read_private: bool,
 }
 
 struct Rng(u64);
@@ -163,10 +165,12 @@ fn play(cell: Cell, lay: Lay, on: &Store, ports: &Ports, at: [u64; 3]) -> Call {
     let loss = loser.map(|thread| thread.join().expect("the second thread ends"));
     let since = |at: Instant| u64::try_from(at.duration_since(epoch).as_nanos()).unwrap_or(0);
     let (mut checks, mut lefts) = (Vec::new(), Vec::new());
+    let mut reads = Vec::new();
     for stamp in made.gate.stamps() {
         match stamp.met {
             Met::Check(held) => checks.push((since(stamp.began), since(stamp.ended), held)),
             Met::Left => lefts.push(since(stamp.began)),
+            Met::Read => reads.push(since(stamp.began)),
         }
     }
     let backed = made.gate.backed().expect("a gate over the kernel");
@@ -185,11 +189,13 @@ fn play(cell: Cell, lay: Lay, on: &Store, ports: &Ports, at: [u64; 3]) -> Call {
         error: made.consumer.by.records.error.clone(),
         checks,
         lefts,
+        reads,
         renewal,
         loss,
         taken: row.lease_holder == Some(world.peer_worker()),
         cancelled: row.state == TaskState::Cancelled,
         exposed: row.exposed,
+        read_private: row.read_private,
     }
 }
 
@@ -211,6 +217,7 @@ struct Tally {
     held_behind: u64,
     left_behind_failed: u64,
     left_unchecked: u64,
+    fact_behind: [u64; 2],
     unlike: BTreeMap<String, u64>,
     lengths: Vec<u64>,
     traces: Vec<String>,
@@ -299,6 +306,15 @@ impl Tally {
             return self.keep(call, faults);
         };
         self.landed += 1;
+        if call
+            .reads
+            .iter()
+            .min()
+            .is_some_and(|first| *first > loss.ended)
+        {
+            self.fact_behind[0] += 1;
+            self.fact_behind[1] += u64::from(call.read_private);
+        }
         let behind = |check: &&(u64, u64, bool)| check.2 && check.0 > loss.ended;
         let held = call.checks.iter().filter(behind).count() as u64;
         self.held_behind += held;
@@ -401,7 +417,7 @@ fn run(on: &Store, lay: Lay, calls: usize, seed: u64, ports: &Ports) {
                 tally.judge(&call, cell, whole);
             }
             println!(
-                "live\t{}\t{}\t{stand}\t{}\t{fresh}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "live\t{}\t{}\t{stand}\t{}\t{fresh}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 on.name(),
                 lay.kept,
                 lay.pause_micros,
@@ -425,6 +441,7 @@ fn run(on: &Store, lay: Lay, calls: usize, seed: u64, ports: &Ports) {
                 tally.left_behind_failed,
                 tally.left_unchecked,
                 kinds(&tally.unlike),
+                pair(tally.fact_behind),
             );
             for trace in &tally.traces {
                 let (name, kept) = (on.name(), lay.kept);
@@ -445,7 +462,7 @@ fn main() {
     let (calls, seed, pause_micros) = (number(50), number(1), number(0));
     let (only, fresh) = (args.next(), args.next());
     println!(
-        "live\tstore\tkept claims\tthe claims stand\tthe provider answers after, microseconds\tbehind a refused fence the put answers\tthe holder\tthe second thread\tcalls\tthe call, microseconds: median\tthe second thread starts ahead of the call by, microseconds\trenewals made\trenewals begun inside the call\tthe renewals' errors\tlosses that landed\tlosses refused, by kind\tcalls ended with the kernel's answer for the loss\tcalls ended with another error, by kind\tno error, the loss returned behind the call's end\twith evidence\tno error, the loss returned behind the last check\twith evidence\tno error, the loss returned inside the last check\twith evidence\tno error, the loss returned ahead of the last check\twith evidence\tno error, the loss in flight at the last check\tchecks that answered held behind a returned loss\trequests behind a failed check\trequests with no check since the request before\tcalls with no landed loss unlike the whole call, by kind"
+        "live\tstore\tkept claims\tthe claims stand\tthe provider answers after, microseconds\tbehind a refused fence the put answers\tthe holder\tthe second thread\tcalls\tthe call, microseconds: median\tthe second thread starts ahead of the call by, microseconds\trenewals made\trenewals begun inside the call\tthe renewals' errors\tlosses that landed\tlosses refused, by kind\tcalls ended with the kernel's answer for the loss\tcalls ended with another error, by kind\tno error, the loss returned behind the call's end\twith evidence\tno error, the loss returned behind the last check\twith evidence\tno error, the loss returned inside the last check\twith evidence\tno error, the loss returned ahead of the last check\twith evidence\tno error, the loss in flight at the last check\tchecks that answered held behind a returned loss\trequests behind a failed check\trequests with no check since the request before\tcalls with no landed loss unlike the whole call, by kind\tcalls whose every gate read began behind the returned loss\tof them the task row holds read_private at the end"
     );
     let stores = match only.as_deref() {
         Some("memory") => vec![Store::Memory],

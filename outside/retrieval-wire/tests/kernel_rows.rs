@@ -1257,3 +1257,30 @@ fn lease_a_cancel_between_the_check_behind_a_read_and_the_put_is_met_at_the_refu
     let put = seen.spent[Phase::Expose as usize];
     assert_eq!((put.gets, put.commits, put.refused), (5, 1, 0));
 }
+
+#[test]
+fn lease_a_cancel_or_a_take_inside_the_walk_leaves_the_gates_fact_on_the_task_row() {
+    let losses = [
+        (Change::Cancel, KernelError::TaskCancelled),
+        (Change::Take, KernelError::LeaseLost),
+    ];
+    for (change, error) in losses {
+        let mut rig = rig_of(|_| {}, ruled);
+        rig.gate.lay(Kind::Walk, change);
+        let seen = rig.step(ANA, &need(&ALL, 9));
+        ended(&seen, error);
+        assert_eq!(requests(&rig.world), (0, 0, 0), "no request leaves");
+        let (after, _) = rig.task(ANA);
+        assert_eq!(
+            facts(&after),
+            (false, true),
+            "the gate's unfenced commit stands"
+        );
+        assert_eq!(
+            after.state == TaskState::Cancelled,
+            change == Change::Cancel
+        );
+        let walk = seen.spent[Phase::Walk as usize];
+        assert_eq!((walk.gate_reads, walk.commits), (3, 1));
+    }
+}
