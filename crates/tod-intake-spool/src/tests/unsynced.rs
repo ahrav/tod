@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use rusqlite::hooks::{AuthAction, Authorization, TransactionOperation};
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::intake::Intake;
+use tod_core::ports::intake::{Arrival, Intake};
+use tod_core::records::{DeliveryKey, EventKind, MAX_BODY_LEN};
 
 use super::{BASE, arrival, at, case, other, pragma, short, source, spool, watching};
-use crate::{FILE_NAME, IntakeSpool, LOG_FULL};
+use crate::{FILE_FULL, FILE_NAME, IntakeSpool, LOG_FULL, MAX_FRAMES};
 
 const LOWER: &str = "synchronous NORMAL";
 const SET: &str = "synchronous FULL";
@@ -352,5 +353,49 @@ fn an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle() {
         "the acknowledged position a new handle reads"
     );
     drop(opened);
+    case.remove();
+}
+
+#[test]
+fn a_call_that_commits_nothing_leaves_its_handle_unsynced() {
+    let mut case = case("uncommitted-calls");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    created.append(&name, &arrival("a")).expect("append");
+    drop(created);
+    let (mut handle, levels) = levels(&dir, false);
+    let key = DeliveryKey::new("big").expect("a key");
+    let kind = EventKind::new("failure-bundle").expect("a kind");
+    let big = Arrival::new(key, kind, Vec::new(), vec![0; MAX_BODY_LEN + 1]);
+    let long = PortError::new(
+        PortErrorKind::Refused,
+        "the payload is longer than 1,048,576 bytes",
+    );
+    assert_eq!(
+        (handle.append(&name, &big), levels.take()),
+        (Err(long), texts([])),
+        "an append refused for its payload's length runs no statement"
+    );
+    handle.frames = 0;
+    let room = PortError::new(PortErrorKind::Unavailable, FILE_FULL);
+    assert_eq!(
+        (handle.append(&name, &arrival("b")), levels.take()),
+        (Err(room), texts([BEGIN, ROLLBACK])),
+        "an append that finds no room rolls back"
+    );
+    let full = PortError::new(PortErrorKind::Unavailable, LOG_FULL);
+    let order = [BEGIN, ROLLBACK, "wal_checkpoint TRUNCATE", BEGIN, ROLLBACK];
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Err(full), texts(order)),
+        "an acknowledgement that finds no room on a handle that has synced nothing runs at FULL"
+    );
+    handle.frames = MAX_FRAMES;
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Ok(()), texts([BEGIN, COMMIT])),
+        "behind three calls that committed nothing the first advancing acknowledgement commits at FULL"
+    );
+    drop(handle);
     case.remove();
 }
