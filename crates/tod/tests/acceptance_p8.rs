@@ -1815,8 +1815,12 @@ mod acceptance {
             assert_eq!(err.lines().count(), 1, "one line on standard error");
             let rule = "the line names the command and holds no path";
             assert!(err.starts_with("tod status: "), "{rule}: {err}");
-            let rule = "the line holds the fixed reason and no text of the adapter's error";
-            assert_eq!(err, "tod status: the stores did not open\n", "{rule}");
+            let rule = "the line holds the fixed reason and its cause, and no path";
+            assert_eq!(
+                err,
+                "tod status: the stores did not open: the blob store's adapter refused the store: NotDirectory\n",
+                "{rule}"
+            );
             assert!(!err.contains(empty.to_str().unwrap()), "{rule}: {err}");
             assert!(!err.contains("empty"), "{rule}: {err}");
             let stands = fs::symlink_metadata(&empty).map(|found| found.is_dir());
