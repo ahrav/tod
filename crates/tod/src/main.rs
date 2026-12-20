@@ -9,6 +9,7 @@ use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
 use tod::serve::health::{self, Refusal};
+use tod::serve::host::HostFns;
 use tod::serve::layout::{self, Layout};
 use tod::serve::setup::Opened;
 use tod::serve::{status, wire};
@@ -158,6 +159,10 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
             .map(Leased::Served)
             .map_err(Unopened::Refused);
     }
+    let fns = HostFns::system();
+    let mains = stores::main_files(root).map_err(|_| Unopened::Failed(None))?;
+    fns.drop_logs(&mains)
+        .map_err(|error| Unopened::Failed(Some(error)))?;
     let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
     Ok(Leased::Stores(Box::new(stores), lease))
 }

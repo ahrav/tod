@@ -375,7 +375,7 @@ pub fn judge(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main, false, Reason::Spool),
+        (spool_main.clone(), false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
@@ -401,6 +401,19 @@ pub fn judge(
         return Err(Refusal::new(Reason::Spool, index.display(), stated(found)));
     }
     listed(&data.join(BLOBS), uid)?;
+    let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
+    mains.push(spool_main.clone());
+    fns.drop_logs(&mains).map_err(|error| match &error {
+        stores::Error::Held(main) | stores::Error::Log(main, _) => {
+            let reason = if *main == spool_main {
+                Reason::Spool
+            } else {
+                Reason::Stores
+            };
+            Refusal::new(reason, main.display(), &error)
+        }
+        _ => Refusal::new(Reason::Stores, data.display(), &error),
+    })?;
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
