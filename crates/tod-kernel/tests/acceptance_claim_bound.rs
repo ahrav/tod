@@ -145,7 +145,8 @@ impl RecordStore for Bent {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        if index == DueIndex::AtRestartBound {
+        if index == DueIndex::AtRestartBound || (self.cap == 0 && index == DueIndex::ClaimableFrom)
+        {
             let mut reads = locked(&self.due_reads);
             *reads += 1;
             assert!(*reads <= self.cap, "a walk of {} pages at most", self.cap);
@@ -490,6 +491,14 @@ fn guards_and_puts(transaction: &Transaction) -> (Vec<Guard>, Vec<(Key, Expect)>
 mod acceptance {
     mod claim_bound {
         use super::super::*;
+
+        #[test]
+        #[should_panic(expected = "a walk of 0 pages at most")]
+        fn zero_cap_rejects_a_claimable_read() {
+            let fx = Fx::new("zero_cap_rejects_a_claimable_read");
+            let (_, store) = fx.bent(0);
+            let _ = store.records_due(DueIndex::ClaimableFrom, fx.now(), None, PageLimit::MAX);
+        }
 
         #[test]
         fn paused_store_refuses_every_claim() {
