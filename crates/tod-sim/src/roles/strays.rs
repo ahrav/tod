@@ -556,7 +556,7 @@ impl Role for Stray {
             let class: Option<Class> = match made {
                 None => None,
                 Some(Err(error)) if error == owed => {
-                    if plans && planned(ctx, &error, true) == Some(false) {
+                    if plans && planned(ctx, &error) == Some(false) {
                         return Err(unclassified(&error));
                     }
                     ctx.count(form.name());
@@ -568,7 +568,7 @@ impl Role for Stray {
                     if passed(form, &error, &after, task) {
                         None
                     } else {
-                        let judged = plans.then(|| planned(ctx, &error, true)).flatten();
+                        let judged = plans.then(|| planned(ctx, &error)).flatten();
                         match judged {
                             Some(true) => Some(classify(&error, true)?),
                             Some(false) => return Err(unclassified(&error)),

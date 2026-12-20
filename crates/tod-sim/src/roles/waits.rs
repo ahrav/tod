@@ -262,7 +262,7 @@ pub(crate) fn register(
                 }
                 Ok(None)
             }
-            Some(Err(error)) => class_of(ctx, &error, true, not_running(task)),
+            Some(Err(error)) => class_of(ctx, &error, not_running(task)),
             None => Ok(None),
         }
     })
@@ -344,7 +344,7 @@ pub(crate) fn park(ctx: &mut SlotContext, held: &Held, rows: &[RowPlan]) -> Resu
                 ctx.drop_lease();
                 Ok(None)
             }
-            Some(Err(error)) => class_of(ctx, &error, true, |view| {
+            Some(Err(error)) => class_of(ctx, &error, |view| {
                 not_running(task)(view) || !open(view)
             }),
             None => Ok(None),
@@ -378,7 +378,7 @@ fn refused(
     if illegal && state == Some(TaskState::Running) {
         ctx.count(witness::PARK_NO_OPEN_WAIT);
     }
-    if planned(ctx, &error, true) == Some(false) {
+    if planned(ctx, &error) == Some(false) {
         return Err(unclassified(&error));
     }
     classify(&error, illegal).map(Some)

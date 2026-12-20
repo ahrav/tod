@@ -399,14 +399,13 @@ pub const PLAN_UNREPEATED: &str = "plan.unrepeated";
 
 /// For a plan refusal of the slot's last step, registration or request, `planned` returns whether the
 /// refusal's ground held in the store at the call's last new read. It returns `None` for any other error and
-/// for a call with no window. For a refusal with a matching window, `second` makes the call eligible for
-/// `PLAN_UNREPEATED`; `window.fresh.repeated` records whether the read repeated.
-pub(crate) fn planned(ctx: &mut SlotContext, error: &KernelError, second: bool) -> Option<bool> {
+/// for a call with no window.
+pub(crate) fn planned(ctx: &mut SlotContext, error: &KernelError) -> Option<bool> {
     let refusal = Refusal::of(error)?;
     ctx.count(PLAN_REFUSED);
     let window = ctx.window(refusal.stage())?;
     let rowless = matches!(error, KernelError::NotFound(Key::Task(_)));
-    if second && !rowless && !window.fresh.repeated {
+    if !rowless && !window.fresh.repeated {
         ctx.count(PLAN_UNREPEATED);
     }
     if window.refused && !window.fresh.held {

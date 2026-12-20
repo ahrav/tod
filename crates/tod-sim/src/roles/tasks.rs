@@ -193,10 +193,9 @@ pub(crate) fn class_after(
 pub(crate) fn class_of(
     ctx: &mut SlotContext,
     error: &KernelError,
-    second: bool,
     moved: impl FnOnce(&Snapshot) -> bool,
 ) -> Result<Option<Class>, Failure> {
-    match planned(ctx, error, second) {
+    match planned(ctx, error) {
         Some(true) => classify(error, true).map(Some),
         Some(false) => Err(unclassified(error)),
         None => class_after(ctx, error, moved),
@@ -703,7 +702,7 @@ impl Run {
                 }
                 Some(Err(error)) => {
                     ctx.count(witness::EDGE_OTHER);
-                    class_of(ctx, &error, true, not_running(task))
+                    class_of(ctx, &error, not_running(task))
                 }
                 Some(Ok(())) => {
                     ctx.count(witness::EDGE_COMMITTED);
@@ -760,7 +759,7 @@ impl Run {
                     // A park is refused once its witness settled: the kernel's second plan finds no open wait.
                     let settled =
                         |view: &Snapshot| then == StepEnd::Park && !open_wait(view, task, waits);
-                    class_of(ctx, &error, true, |view| {
+                    class_of(ctx, &error, |view| {
                         not_running(task)(view) || settled(view)
                     })
                 }
@@ -845,7 +844,7 @@ impl Run {
                     }
                     Ok(None)
                 }
-                Some(Err(error)) => class_of(ctx, &error, step.is_some(), not_running(task)),
+                Some(Err(error)) => class_of(ctx, &error, not_running(task)),
                 None => Ok(None),
             }
         })
