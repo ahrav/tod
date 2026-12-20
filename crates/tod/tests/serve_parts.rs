@@ -3016,6 +3016,57 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         case.finish(&[], &[]);
     }
 
+    #[test]
+    fn a_failed_staging_names_itself_in_a_failed_write_and_a_removed_staged_name_stages_nothing() {
+        let case = Case::new("health-unstaged");
+        let armed = Arc::new(Mutex::new(false));
+        let (planted, arm) = (temporary(&case), Arc::clone(&armed));
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Cleared = stop
+                && std::mem::take(&mut *locked(&arm))
+            {
+                fs::write(&planted, "planted\n").expect("an entry at the temporary name");
+            }
+        });
+        let (mut file, _) = health(&case, stops);
+        file.write(Status::Starting).expect("a first write");
+        let next = case.tod().join("health.json.next");
+        fs::create_dir(&next).expect("a directory at the staged name");
+        file.stage();
+        *locked(&armed) = true;
+        let refused = file.write(Status::Healthy).expect_err("the create fails");
+        let removal = fs::remove_file(&next).expect_err("a removal of the directory fails");
+        let create = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temporary(&case))
+            .expect_err("a create over the planted entry fails");
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            refused.to_string(),
+            format!("{create}: no file was staged ahead of this write: {removal}")
+        );
+        assert_eq!(read(&case)["status"], "starting");
+        fs::remove_file(temporary(&case)).expect("the planted entry is removed");
+        fs::remove_dir(&next).expect("the planted directory is removed");
+        file.write(Status::Healthy).expect("the same change again");
+        assert_eq!(read(&case)["status"], "healthy");
+        drop(file);
+        case.finish(&[], &[]);
+        let case = Case::new("health-unlinked");
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a first write");
+        file.stage();
+        let next = case.tod().join("health.json.next");
+        fs::remove_file(next).expect("the staged name is removed");
+        file.write(Status::Healthy)
+            .expect("a write behind the removed name");
+        assert_eq!(read(&case)["status"], "healthy");
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        drop(file);
+        case.finish(&[], &[]);
+    }
+
     #[cfg(all(
         target_os = "linux",
         any(

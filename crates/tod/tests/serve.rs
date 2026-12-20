@@ -285,6 +285,40 @@ fn child() {
             }));
             (dir.clone(), stops)
         }
+        #[cfg(all(
+            target_os = "linux",
+            target_pointer_width = "64",
+            not(any(
+                target_arch = "mips64",
+                target_arch = "mips64r6",
+                target_arch = "sparc64"
+            ))
+        ))]
+        "limited at the clear" => {
+            unsafe extern "C" {
+                // On these targets a limit is two 64-bit values, and the limit of open descriptors is resource 7.
+                safe fn getrlimit(resource: i32, limit: &mut [u64; 2]) -> i32;
+                safe fn setrlimit(resource: i32, limit: &[u64; 2]) -> i32;
+            }
+            let mut limit = [0_u64; 2];
+            assert_eq!(getrlimit(7, &mut limit), 0, "the limit reads");
+            let cleared = std::sync::atomic::AtomicUsize::new(0);
+            let lowered = std::sync::atomic::AtomicBool::new(false);
+            let stops = support::stops(move |stop| match stop {
+                Stop::Cleared if cleared.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 => {
+                    let set = setrlimit(7, &[0, limit[1]]) == 0;
+                    lowered.store(set, std::sync::atomic::Ordering::SeqCst);
+                    println!("\n@cleared full={}", full());
+                }
+                Stop::Written(status) if cleared.load(std::sync::atomic::Ordering::SeqCst) == 2 => {
+                    let set = setrlimit(7, &limit) == 0;
+                    let restored = set && lowered.load(std::sync::atomic::Ordering::SeqCst);
+                    println!("\n@written {} restored={restored}", status.word());
+                }
+                _ => {}
+            });
+            (dir.clone(), stops)
+        }
         "stacks" => {
             println!("@fit {}", fitting());
             let stepped = std::sync::atomic::AtomicBool::new(false);
@@ -3511,6 +3545,92 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_eq!(names, [CLIENT, "data", HEALTH]);
         case.finish();
     }
+
+    #[test]
+    fn each_write_of_one_start_fills_a_new_file_and_takes_no_byte_of_a_stale_staged_file() {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+        let case = Case::new("serve-health-staged");
+        let layout = case.layout();
+        let tod = layout.tod().to_path_buf();
+        support::private_dirs(&tod);
+        let long = "x".repeat(512);
+        std::fs::write(tod.join("health.json.next"), format!("{long}\n{long}\n"))
+            .expect("a stale staged file");
+        assert_eq!(layout.leftovers().expect("a count"), 0, "the staged name");
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let handles = Arc::new(Mutex::new(Vec::new()));
+        let (seen, held, at) = (Arc::clone(&written), Arc::clone(&handles), layout.clone());
+        let stepped = std::sync::atomic::AtomicBool::new(false);
+        let stops = support::stops(move |stop| {
+            let open = || std::fs::File::open(at.health()).expect("the health file opens");
+            let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+            match stop {
+                Stop::Written(status) => {
+                    let inode = support::inode(at.health_new());
+                    let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+                    seen.push((status.word(), inode));
+                }
+                Stop::Starting => held.push(open()),
+                Stop::Stepped(_) if !stepped.swap(true, std::sync::atomic::Ordering::SeqCst) => {
+                    held.push(open());
+                }
+                _ => {}
+            }
+        });
+        let records = layout.data().join("records");
+        let mut waits = 0;
+        let wait = Box::new(move |_| {
+            waits += 1;
+            if waits > 1 {
+                return Woke::Done;
+            }
+            let file = records.join(tod_store_sqlite::FILE_NAME);
+            let connection = rusqlite::Connection::open(file).expect("a connection of the case");
+            connection
+                .execute("DELETE FROM meta", [])
+                .expect("the meta row is deleted");
+            Woke::Again
+        });
+        let clock = StoreClock::at(START);
+        let host = support::host(&clock, wait, stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        let mut handles =
+            std::mem::take(&mut *handles.lock().unwrap_or_else(PoisonError::into_inner));
+        handles.push(std::fs::File::open(layout.health()).expect("the health file opens"));
+        let written = written
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let words: Vec<&str> = written.iter().map(|(word, _)| *word).collect();
+        assert_eq!(words, ["starting", "healthy", "unhealthy"]);
+        let inodes: Vec<u64> = handles
+            .iter()
+            .map(|handle| handle.metadata().expect("the handle's metadata").ino())
+            .collect();
+        let distinct: BTreeSet<u64> = inodes.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "{inodes:?}");
+        for (at, (word, inode)) in written.iter().enumerate() {
+            assert_eq!(*inode, inodes[at], "{word}: {written:?} {inodes:?}");
+            let ahead = inodes[..at].iter().filter(|ahead| *ahead == inode).count();
+            assert_eq!(ahead, 0, "{word}: {written:?} {inodes:?}");
+        }
+        let null = serde_json::Value::Null;
+        let read = [
+            ("starting", &null),
+            ("healthy", &null),
+            ("unhealthy", &"stores".into()),
+        ];
+        for (mut handle, (status, reason)) in handles.into_iter().zip(read) {
+            let mut text = String::new();
+            handle.read_to_string(&mut text).expect("the handle reads");
+            let (line, rest) = text.split_once('\n').expect("a line end");
+            assert_eq!(rest, "", "{status}: one line: {text}");
+            let line: serde_json::Value = serde_json::from_str(line).expect("the line parses");
+            assert_eq!((&line["status"], &line["reason"]), (&status.into(), reason));
+        }
+        case.finish();
+    }
 }
 
 mod sv_27_a_start_settles_in_one_of_these_states {
@@ -3543,6 +3663,35 @@ mod sv_27_a_start_settles_in_one_of_these_states {
             "the table stays free behind the free: {out}"
         );
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        target_pointer_width = "64",
+        not(any(
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc64"
+        ))
+    ))]
+    #[test]
+    fn a_settled_write_under_a_limit_of_no_descriptors_settles_healthy() {
+        let case = Case::new("serve-row-limited");
+        let output = support::spawn("child", "limited at the clear", case.root(), &LINE);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            marks(&out),
+            ["cleared full=true", "written healthy restored=true"],
+            "no new descriptor from the clear to the stop point: {out}"
+        );
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        let names: Vec<String> = support::listing(case.layout().tod())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["client", "data", "health.json"]);
         case.finish();
     }
 

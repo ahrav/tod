@@ -9,6 +9,7 @@ use crate::stores;
 pub const HEALTH: &str = "health.json";
 pub const TOD: &str = "var/tod";
 pub const HEALTH_NEW: &str = "health.json.new";
+pub const HEALTH_NEXT: &str = "health.json.next";
 pub const DATA: &str = "data";
 pub const CLIENT: &str = "client";
 pub const SPOOL: &str = "spool";
@@ -20,6 +21,7 @@ pub struct Layout {
     tod: PathBuf,
     health: PathBuf,
     health_new: PathBuf,
+    health_next: PathBuf,
     data: PathBuf,
     client: PathBuf,
     user: u32,
@@ -32,6 +34,7 @@ impl Layout {
         Ok(Self {
             health: tod.join(HEALTH),
             health_new: tod.join(HEALTH_NEW),
+            health_next: tod.join(HEALTH_NEXT),
             data: tod.join(DATA),
             client: tod.join(CLIENT),
             tod,
@@ -53,6 +56,11 @@ impl Layout {
     #[must_use]
     pub fn health_new(&self) -> &Path {
         &self.health_new
+    }
+
+    #[must_use]
+    pub fn health_next(&self) -> &Path {
+        &self.health_next
     }
 
     #[must_use]
@@ -92,7 +100,7 @@ impl Layout {
     }
 
     pub fn leftovers(&self) -> io::Result<usize> {
-        let kept = [DATA, HEALTH, HEALTH_NEW, CLIENT];
+        let kept = [DATA, HEALTH, HEALTH_NEW, HEALTH_NEXT, CLIENT];
         let mut count = 0;
         for entry in fs::read_dir(&self.tod)? {
             let name = entry?.file_name();
@@ -101,9 +109,9 @@ impl Layout {
         Ok(count)
     }
 
-    /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, and `CLIENT` toward
-    /// `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count at or
-    /// above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
+    /// `crowded` counts entries in `self.tod` other than `DATA`, `HEALTH`, `HEALTH_NEW`, `HEALTH_NEXT`, and `CLIENT`
+    /// toward `LEFTOVERS`. It returns `Some("<count> entries beside data, at the bound of <LEFTOVERS>")` for a count
+    /// at or above `LEFTOVERS` and `None` below `LEFTOVERS`. `crowded` propagates errors from `self.leftovers()`.
     pub fn crowded(&self) -> io::Result<Option<String>> {
         let count = self.leftovers()?;
         let text = || format!("{count} entries beside data, at the bound of {LEFTOVERS}");
