@@ -1276,7 +1276,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{ClaimState, Key};
 
-    use crate::ports::Window;
+    use crate::ports::{Stage, Window};
     let linked = |oracle| {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
@@ -1306,7 +1306,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
                 }
                 Err::<(), _>(KernelError::Unavailable)
             });
-            hold(&sink, "the windows").push(ctx.window());
+            hold(&sink, "the windows").push(ctx.window(Stage::Protected));
             Some(taken(answer))
         });
         let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
@@ -1341,13 +1341,54 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let answer = ctx.call(finishing(), Some(&lease), |_| {
             Err::<(), _>(KernelError::Unavailable)
         });
-        *hold(&sink, "the window") = Some(ctx.window());
+        let held = [Stage::Protected, Stage::Size].map(|stage| ctx.window(stage));
+        *hold(&sink, "the window") = Some(held);
         Some(taken(answer))
     });
     let mut bare = scenario(vec![vec![pump(), role]], finding_arrival());
     bare.profile.drawn_crashes = false;
     let _ = run(bare, CASE, 0, Oracle::On);
-    assert_eq!(*hold(&unlinked, "the window"), Some(None));
+    let held = Some([None, window(true, false)]);
+    assert_eq!(*hold(&unlinked, "the window"), held);
+}
+
+#[test]
+fn a_bind_and_a_dispatch_open_the_windows_of_their_grounds() {
+    use crate::ports::{Stage, Window};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let (mut sent, mut calls) = (None, 0);
+    let role = holder(move |ctx, event, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        calls += 1;
+        let answer = match calls {
+            1 => ctx.call(Verb::Bind(event), None, |kernel| {
+                kernel.bind(event).map(|_| ())
+            }),
+            2 => ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                kernel.dispatch(&lease, id).map(|_| ())
+            }),
+            _ => return None,
+        };
+        hold(&sink, "the windows").push(ctx.window(Stage::Size));
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    assert!(scenario.fixture.ladders.is_empty());
+    let report = run(scenario, CASE, 0, Oracle::On);
+    let text = report.failure_text().unwrap_or_default();
+    let window = Some(Window {
+        passed: true,
+        refused: false,
+    });
+    assert_eq!(*hold(&seen, "the windows"), [window, window], "{text}");
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

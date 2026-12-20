@@ -17,11 +17,14 @@ use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
-use crate::ports::{Verb, hold};
+use crate::ports::{Stage, Verb, hold};
 use crate::report::{Failure, Word};
 use crate::roles::intake::Pump;
 use crate::roles::waits;
-use crate::roles::{Class, Did, Role, attempt, claim, classify, fenced, finish, step_verb};
+use crate::roles::{
+    BIND_TOO_LARGE, Class, Did, MARK_TOO_LARGE, Role, attempt, claim, classify, fenced, finish,
+    step_verb, windowed,
+};
 use crate::slot::{Attempt, SlotContext};
 
 // An order kind's value is the Lehmer code of the order drawn (see `order`). `SlotContext::pick` packs a pick
@@ -331,7 +334,14 @@ impl Host {
             if matches!(bound, Ok(None)) {
                 ctx.count(witness::BIND_HELD);
             }
-            bound.err().map(|error| classify(&error, false)).transpose()
+            let Err(error) = bound else {
+                return Ok(None);
+            };
+            let class = windowed(&error, ctx.window(Stage::Size))?;
+            if error == KernelError::TooLarge {
+                ctx.count(BIND_TOO_LARGE);
+            }
+            Ok(Some(class))
         })
     }
 
@@ -665,7 +675,14 @@ impl Run {
             if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
                 ctx.count(witness::SEND_DENIED);
             }
-            error.map(|error| classify(&error, false)).transpose()
+            let Some(error) = error else {
+                return Ok(None);
+            };
+            let class = windowed(&error, ctx.window(Stage::Size))?;
+            if error == KernelError::TooLarge {
+                ctx.count(MARK_TOO_LARGE);
+            }
+            Ok(Some(class))
         })
     }
 

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::record_store::{Record, RecordStore, Versioned};
+use tod_core::ports::record_store::{Record, RecordStore, TRANSACTION_BOUND, Versioned};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
     ClaimState, CompartmentId, CorrelationId, EventStatus, EvidenceRef, Key, Link, Origin, Scope,
@@ -14,7 +14,7 @@ use tod_core::records::{
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
-use crate::ports::{Engine, Probe, SlotId, Verb, Window, hold};
+use crate::ports::{Engine, Probe, SlotId, Stage, Verb, Window, hold};
 use crate::report::{Counts, Word};
 use crate::seed::below;
 use crate::world::{Filled, JUDGES, World};
@@ -320,8 +320,8 @@ impl SlotContext {
         self.lease = None;
     }
 
-    pub fn window(&self) -> Option<Window> {
-        self.shared.engine.window(self.slot)
+    pub fn window(&self, stage: Stage) -> Option<Window> {
+        self.shared.engine.window(self.slot, stage)
     }
 }
 
@@ -507,6 +507,87 @@ pub fn protected(snapshot: &Snapshot, task: TaskId) -> bool {
         }
         verified && !disputed
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ground {
+    Unproven(TaskId),
+    TooLarge { scope: ScopeId, least: usize },
+}
+
+impl Ground {
+    #[must_use]
+    pub const fn stage(&self) -> Stage {
+        match self {
+            Self::Unproven(_) => Stage::Protected,
+            Self::TooLarge { .. } => Stage::Size,
+        }
+    }
+
+    #[must_use]
+    pub fn holds(&self, snapshot: &Snapshot) -> bool {
+        match *self {
+            Self::Unproven(task) => !protected(snapshot, task),
+            Self::TooLarge { scope, least } => {
+                chain(snapshot, scope).is_some_and(|chain| chain.len() >= least)
+            }
+        }
+    }
+}
+
+/// `least(beside)` is the minimum chain length at which a commit with `beside` entries beside the chain passes
+/// `TRANSACTION_BOUND`.
+#[must_use]
+pub fn grounds(
+    verb: &Verb,
+    lease: Option<&Lease>,
+    snapshot: &Snapshot,
+    judged: bool,
+) -> Vec<Ground> {
+    let least = |beside: usize| (TRANSACTION_BOUND + 1).saturating_sub(beside);
+    let mut grounds = Vec::new();
+    match (verb, lease) {
+        (Verb::Bind(event), _) => {
+            if let Some(event) = snapshot.event(*event) {
+                let scope = event.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (Verb::Dispatch(_), Some(lease)) => {
+            if let Some(task) = snapshot.task(lease.task) {
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge {
+                    scope,
+                    least: least(4),
+                });
+            }
+        }
+        (
+            Verb::CommitStep {
+                then: StepEnd::Finish,
+                handled,
+                waits,
+                ..
+            },
+            Some(lease),
+        ) => {
+            if judged {
+                grounds.push(Ground::Unproven(lease.task));
+            }
+            if let Some(task) = snapshot.task(lease.task) {
+                let chained = matches!(task.serves, Serves::Finding(_));
+                let beside = 2 + handled.len() + waits.len();
+                let least = if chained { least(beside) } else { usize::MAX };
+                let scope = task.scope;
+                grounds.push(Ground::TooLarge { scope, least });
+            }
+        }
+        _ => {}
+    }
+    grounds
 }
 
 /// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
@@ -1261,7 +1342,7 @@ mod tests {
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, admitted, commit_step, protected, registration};
+        use super::super::{Ground, Mark, admitted, commit_step, grounds, protected, registration};
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1527,6 +1608,39 @@ mod tests {
 
         fn unread(scope: &mut Scope) {
             *scope = granting(scope.id);
+        }
+
+        #[test]
+        fn the_grounds_of_a_mark_a_bind_and_a_finish_count_the_entries_beside_the_chain() {
+            let held = admitting(|_| ());
+            let [mark, bind] = marks();
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &held, true);
+            let size = |least| Ground::TooLarge {
+                scope: scope(),
+                least,
+            };
+            assert_eq!(of(&mark), [size(61)]);
+            assert_eq!(of(&bind), [size(61)]);
+            assert_eq!(of(&step_mark(&[])), []);
+            let finish = |handled: Vec<EventId>, waits: Vec<CorrelationId>| Mark {
+                verb: Verb::CommitStep {
+                    then: super::StepEnd::Finish,
+                    handled,
+                    waits,
+                    destinations: Vec::new(),
+                },
+                ..step_mark(&[])
+            };
+            let unchained = [Ground::Unproven(task()), size(usize::MAX)];
+            assert_eq!(of(&finish(Vec::new(), Vec::new())), unchained);
+            let serving = judging(Box::new(|_, _| ()));
+            let of = |mark: &Mark| grounds(&mark.verb, mark.lease.as_ref(), &serving, false);
+            assert_eq!(of(&finish(Vec::new(), Vec::new())), [size(63)]);
+            let handled = vec![event(4, "k1").id];
+            assert_eq!(of(&finish(handled.clone(), Vec::new())), [size(62)]);
+            assert_eq!(of(&finish(handled, vec![correlation()])), [size(61)]);
+            assert!(size(2).holds(&held));
+            assert!(!size(3).holds(&held));
         }
 
         #[test]

@@ -350,11 +350,11 @@ mod tests {
     };
 
     use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, targets, witness};
-    use crate::ports::{Grant, Method, Verb};
+    use crate::ports::{Grant, Method, Stage, Verb};
     use crate::roles::fixture::{before_calls, methods_since, planned, step_to};
     use crate::roles::{Did, Role, claim};
     use crate::scenarios::authority::LADDERS;
-    use crate::slot::{Phase, SlotContext};
+    use crate::slot::{Phase, SlotContext, grounds};
     use crate::world::testing::{A, START, arrival, fixture, rig, rig_with, source, to};
     use crate::world::{Fixture, World};
     use tod_kernel::KernelError;
@@ -846,6 +846,37 @@ mod tests {
         assert_eq!(depth(&world), 58);
         assert!(matches!(bind(&mut slot), Ok(Some(_))));
         rig.engine.release();
+    }
+
+    #[test]
+    fn a_bind_is_refused_by_size_from_the_chain_length_that_its_ground_names() {
+        for (rungs, refused) in [(58, false), (59, true)] {
+            let rig = rig_with(laddered(&[rungs]));
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let event = open_bind(&world, &mut slot);
+            let top = world.ladders()[0][0];
+            assert!(Operator::put(
+                &mut slot,
+                own_scope(&world),
+                Form::Hang(top),
+                &[]
+            ));
+            assert_eq!(depth(&world), rungs + 2);
+            let state = world.snapshot();
+            let held = grounds(&Verb::Bind(event), None, &state, false);
+            let size = held.iter().find(|ground| ground.stage() == Stage::Size);
+            let size = size.expect("the size ground of a bind");
+            assert_eq!(size.holds(&state), refused, "{rungs} rungs");
+            let bound = slot.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            let too_large = bound == Err(KernelError::TooLarge);
+            assert_eq!(
+                (too_large, bound.is_ok()),
+                (refused, !refused),
+                "{rungs} rungs"
+            );
+            rig.engine.release();
+        }
     }
 
     #[test]

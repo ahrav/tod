@@ -34,7 +34,7 @@ use crate::faults::{
 };
 use crate::ports::{
     Call, DEAD_SLOT_PANIC, Engine, Grant, Keys, Method, OperationPut, Outcome, Port, Probe, SlotId,
-    Verb, Window, hold,
+    Stage, Verb, Window, hold,
 };
 use crate::report::{Counts, Decision, Failure, FailureId, Oracle, Report, Word};
 use crate::roles::waits::witness::{ROW_5_EARLY, ROW_5_REGISTER};
@@ -42,7 +42,7 @@ use crate::roles::{Did, Role, classify};
 use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
-    Attempt, Evidence, Mark, Phase, Shared, SlotContext, admitted, commit_step, protected,
+    Attempt, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted, commit_step, grounds,
     registration,
 };
 use crate::world::World;
@@ -202,7 +202,8 @@ struct Core {
     parked: BTreeMap<TaskId, WorkerId>,
     paths: Paths,
     lost_send: Option<(OperationId, Option<WorkerId>)>,
-    windows: BTreeMap<SlotId, (TaskId, Window)>,
+    /// Each slot's latest bind, dispatch or finishing step replaces the slot's held grounds and their windows.
+    windows: BTreeMap<SlotId, Vec<Held>>,
     /// The slot and task of the last grant, as `witness::grants` reads one behind an applied commit of `claim`.
     /// Episode 2 clears it ahead of its nested claim and takes it behind that claim.
     granted: Option<(SlotId, TaskId)>,
@@ -1186,19 +1187,33 @@ impl Run {
             judged.fetch_add(1, Ordering::Relaxed);
         }
         let after = Arc::new(self.world.snapshot());
-        let (before, ordinal, paths) = {
+        let (before, ordinal, paths, mut open) = {
             let mut core = self.core();
             core.snapshots = core.snapshots.wrapping_add(1);
             let before = core.last.replace(Arc::clone(&after));
-            for (task, window) in core.windows.values_mut() {
-                if protected(&after, *task) {
-                    window.passed = true;
-                } else {
-                    window.refused = true;
+            let open: Vec<(SlotId, Vec<Held>)> = core
+                .windows
+                .iter()
+                .map(|(slot, held)| (*slot, held.clone()))
+                .collect();
+            (before, core.snapshots, core.paths.clone(), open)
+        };
+        for held in open.iter_mut().flat_map(|(_, held)| held.iter_mut()) {
+            held.take(&after);
+        }
+        if !open.is_empty() {
+            let mut core = self.core();
+            for (slot, taken) in open {
+                let Some(held) = core.windows.get_mut(&slot) else {
+                    continue;
+                };
+                for (held, took) in held.iter_mut().zip(taken) {
+                    if held.ground == took.ground {
+                        held.window = took.window;
+                    }
                 }
             }
-            (before, core.snapshots, core.paths.clone())
-        };
+        }
         // The registration rule judges the applied commit that creates a wait the mark names.
         let absent = |id: CorrelationId| before.as_deref().is_none_or(|b| b.wait(id).is_none());
         let registration = rules
@@ -1382,10 +1397,37 @@ struct Rules {
     admitted: Option<Mark>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    ground: Ground,
+    window: Window,
+}
+
+impl Held {
+    fn open(ground: Ground, state: &Snapshot) -> Self {
+        let mut held = Self {
+            ground,
+            window: Window::default(),
+        };
+        held.take(state);
+        held
+    }
+
+    fn take(&mut self, state: &Snapshot) {
+        if self.ground.holds(state) {
+            self.window.refused = true;
+        } else {
+            self.window.passed = true;
+        }
+    }
+}
+
 impl Engine for Run {
-    fn window(&self, slot: SlotId) -> Option<Window> {
+    fn window(&self, slot: SlotId, stage: Stage) -> Option<Window> {
         let core = self.core();
-        core.windows.get(&slot).map(|(_, window)| *window)
+        let held = core.windows.get(&slot)?;
+        let held = held.iter().find(|held| held.ground.stage() == stage)?;
+        Some(held.window)
     }
 
     fn before(&self, slot: SlotId, call: &Call) -> Grant {
@@ -1856,26 +1898,27 @@ impl Engine for Run {
             }
             _ => false,
         };
-        let finish = matches!(
+        let windowed = matches!(
             verb,
-            Verb::CommitStep {
-                then: StepEnd::Finish,
-                ..
-            }
+            Verb::Bind(_)
+                | Verb::Dispatch(_)
+                | Verb::CommitStep {
+                    then: StepEnd::Finish,
+                    ..
+                }
         );
-        let judged = finish && self.oracle == Oracle::On && self.world.judged().is_some();
-        let window = lease.filter(|_| judged).map(|lease| {
-            let passed = protected(&self.world.snapshot(), lease.task);
-            let window = Window {
-                passed,
-                refused: !passed,
-            };
-            (lease.task, window)
-        });
+        let held: Vec<Held> = if windowed && self.oracle == Oracle::On {
+            let state = self.world.snapshot();
+            let judged = self.world.judged().is_some();
+            let grounds = grounds(verb, lease, &state, judged).into_iter();
+            grounds.map(|ground| Held::open(ground, &state)).collect()
+        } else {
+            Vec::new()
+        };
         let mut core = self.core();
         core.windows.remove(&slot);
-        if let Some(window) = window {
-            core.windows.insert(slot, window);
+        if !held.is_empty() {
+            core.windows.insert(slot, held);
         }
         let flight = Flight {
             mark: Mark {

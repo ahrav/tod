@@ -15,7 +15,7 @@ use tod_core::records::{
 use tod_core::verbs::{Lease, Step, StepEnd};
 use tod_kernel::{CheckStage, DenialKind, Kernel, KernelError};
 
-use crate::ports::{Verb, Window};
+use crate::ports::{Stage, Verb, Window};
 use crate::report::{Failure, FailureId};
 use crate::slot::{Attempt, SlotContext};
 use crate::world::World;
@@ -24,6 +24,10 @@ use crate::world::World;
 pub const CLAIM: u16 = 0x0200;
 
 pub const FINISH_UNPROVEN: &str = "finish.unproven";
+
+pub const BIND_TOO_LARGE: &str = "bound.bind_too_large";
+pub const MARK_TOO_LARGE: &str = "bound.mark_too_large";
+pub const FINISH_TOO_LARGE: &str = "bound.finish_too_large";
 
 /// `Acted`: the step took an action, whatever its verb answered. `Idle`: nothing was enabled, or the only
 /// enabled attempt is held on unchanged state.
@@ -48,6 +52,8 @@ pub trait Role: Send {
 /// decision file of the error classes lists its sources.
 /// For `Unproven(ProtectedCheck)`, `finish_class` returns `Refused` when `judged` is true and `window` is `None`
 /// or contains a `Window` with `refused` set to true; otherwise it delegates to `classify(error, false)`.
+/// For `TooLarge`, `windowed` returns `Refused` when `size` is `None` or contains a `Window` with `refused` set to
+/// true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     Refused,
@@ -348,6 +354,27 @@ fn finish_class(
     classify(error, false)
 }
 
+/// `windowed` returns `Ok(Class::Refused)` for `TooLarge` when `size` is `None` or the window's `refused` field
+/// is `true`. It delegates every other error to `classify(error, false)`.
+///
+/// # Errors
+///
+/// If `error` is `TooLarge` and `size` contains a window with `refused == false`, `windowed` returns a
+/// `Failure` with `id` set to `FailureId::UnclassifiedError` and `detail` set to the debug representation of
+/// `error`.
+pub fn windowed(error: &KernelError, size: Option<Window>) -> Result<Class, Failure> {
+    if *error != KernelError::TooLarge {
+        return classify(error, false);
+    }
+    if size.is_none_or(|window| window.refused) {
+        return Ok(Class::Refused);
+    }
+    Err(Failure {
+        id: FailureId::UnclassifiedError,
+        detail: format!("{error:?}"),
+    })
+}
+
 /// Finishes the task of the slot's lease value once, when each of its rows is closed. The lease value is
 /// dropped when the finish answers `Ok`. Where the stored task is other than `Running`, or no row is open and
 /// one is passed, the step sets the value aside and returns `Did::Acted`; a later claim takes up the task where
@@ -394,7 +421,13 @@ pub fn finish(ctx: &mut SlotContext, work: &ExpectedWork) -> Result<Did, Failure
             return Ok(None);
         };
         let judged = ctx.world().judged().is_some();
-        let class = finish_class(&error, ctx.window(), judged)?;
+        let class = if error == KernelError::TooLarge {
+            let class = windowed(&error, ctx.window(Stage::Size))?;
+            ctx.count(FINISH_TOO_LARGE);
+            class
+        } else {
+            finish_class(&error, ctx.window(Stage::Protected), judged)?
+        };
         if matches!(error, KernelError::Unproven(_)) {
             ctx.count(FINISH_UNPROVEN);
         }
@@ -428,7 +461,7 @@ mod tests {
     };
     use super::{
         Class, Did, RowState, attempt, claim, classify, fenced, finish, finish_class, rows,
-        step_verb,
+        step_verb, windowed,
     };
     use crate::ports::scripted::Seen;
     use crate::ports::{Grant, Method, Outcome, SlotId, Verb, Window};
@@ -2004,6 +2037,34 @@ mod tests {
         }
         let lost = finish_class(&KernelError::LeaseLost, window(true, false), true);
         assert_eq!(lost, Ok(Class::Refused));
+    }
+
+    #[test]
+    fn a_size_refusal_is_a_refusal_where_a_state_inside_the_call_holds_it() {
+        let window = |passed, refused| Some(Window { passed, refused });
+        let windows = [
+            None,
+            window(false, true),
+            window(true, true),
+            window(true, false),
+        ];
+        let too_large = KernelError::TooLarge;
+        for size in &windows[..3] {
+            assert_eq!(windowed(&too_large, *size), Ok(Class::Refused), "{size:?}");
+        }
+        let failure = windowed(&too_large, windows[3]).expect_err("no class");
+        assert_eq!(failure.id, FailureId::UnclassifiedError);
+        assert_eq!(failure.detail, "TooLarge");
+        let landed = [
+            (KernelError::Denied(DenialKind::Publish), Class::Refused),
+            (KernelError::LeaseLost, Class::Refused),
+            (KernelError::Contended, Class::Contended),
+        ];
+        for (error, class) in landed {
+            for size in windows {
+                assert_eq!(windowed(&error, size), Ok(class), "{error:?} {size:?}");
+            }
+        }
     }
 
     #[test]
