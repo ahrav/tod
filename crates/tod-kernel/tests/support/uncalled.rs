@@ -12,8 +12,8 @@ use tod_core::ports::entropy::Entropy;
 use tod_core::ports::intake::{Batch, Intake};
 use tod_core::ports::model_access::{ModelAccess, ModelAnswer, ModelError, ModelRequest};
 use tod_core::ports::record_store::{
-    CommitError, DueIndex, IndexEntry, PageLimit, PendingSummary, RecordKind, RecordStore,
-    Transaction, Versioned,
+    CommitError, DueIndex, IndexEntry, PageLimit, PendingEvent, PendingSummary, RecordKind,
+    RecordStore, Transaction, Versioned,
 };
 use tod_core::ports::sandbox::{
     JobLog, Presence, Recovery, ResourceHandle, ResourceKind, Sandbox, Submitted,
@@ -127,6 +127,7 @@ fail_on_use!(GetOnly, RecordStore {
     fn open_waits_of_task(TaskId, Option<CorrelationId>, PageLimit)
         -> Result<Vec<Versioned>, PortError>;
     fn records_with(&IndexEntry, Option<&Key>, PageLimit) -> Result<Vec<Versioned>, PortError>;
+    fn pending_of(&SourceId, Option<EventId>, PageLimit) -> Result<Vec<PendingEvent>, PortError>;
     fn records_due(DueIndex, Timestamp, Option<&(Timestamp, Key)>, PageLimit)
         -> Result<Vec<Versioned>, PortError>;
     fn commit(Transaction) -> Result<(), CommitError>;

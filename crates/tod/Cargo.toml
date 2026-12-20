@@ -11,11 +11,11 @@ layer = "bin"
 
 [[bin]]
 name = "tod"
-required-features = ["intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "acceptance_p8"
-required-features = ["intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "load"
@@ -23,7 +23,7 @@ required-features = ["intake-spool", "host-os", "destination-file", "listener-ht
 
 [[test]]
 name = "drill"
-required-features = ["intake-spool", "host-os", "destination-file"]
+required-features = ["intake-spool", "host-os", "destination-file", "listener-https"]
 
 [[test]]
 name = "start"
