@@ -314,8 +314,8 @@ fn a_row_that_moves_inside_a_pass_is_read_again() {
     let (at, home) = (rig.at(), CompartmentId::of(a1));
     let (store, reader) = world.hooked();
     let pair = |task: TaskId| {
-        let answer = reader.identity(task).unwrap();
-        (answer.workspace().scope(), answer.principal().scope())
+        let answer = reader.identity(task)?;
+        Ok::<_, KernelError>((answer.workspace().scope(), answer.principal().scope()))
     };
     let mint = || TaskId::mint(at, rig.draw()).unwrap();
     let task_at = |scope| Task::new(mint(), Serves::Goal, scope, home, at);
@@ -346,12 +346,12 @@ fn a_row_that_moves_inside_a_pass_is_read_again() {
     late.lease_holder = None;
     let lease_cleared = peer_put(rig, Record::Task(late.clone()));
     store.after_get(Key::Task(late.id), lease_cleared);
-    assert_eq!(pair(late.id), (a1, a1), "a task row that moved");
+    assert_eq!(pair(late.id), Ok((a1, a1)), "a task row that moved");
     let orphan = task_at(z);
     denied(&orphan);
     let appears = peer_put(rig, Record::Scope(child(z, Some(a1))));
     store.after_get(Key::Scope(z), appears);
-    assert_eq!(pair(orphan.id), (a1, z), "a scope key that was absent");
+    assert_eq!(pair(orphan.id), Ok((a1, z)), "a scope key that was absent");
     assert_eq!(store.ran().after_get, 3, "each commit ran inside a pass");
     world.assert_table();
 }
