@@ -29,7 +29,8 @@ peer's commit behind the step's `ROLLBACK`. The sum is the engine's 64-bit runni
 3. It reads both copies of the engine's index header and the copied count behind them, the first 100 bytes of the
    index file, through the descriptor of the section below. It takes the count of admitted frames, the log's salts
    and the checksum of the last admitted frame from the header. Where the two copies differ, where the first copy's
-   byte 12 is 0, or where the first copy's own checksum does not hold, it refuses.
+   byte 12 is 0, where its own checksum does not hold, or where its first word, the index's format version, is not
+   3007000, it refuses.
 4. Where the admitted count is 0, it requires nothing of the log and reads and writes none of it.
 5. Else, where the copied count stands above the admitted count, or the log's file is shorter than its header and
    that many frames, it refuses and writes nothing.
@@ -108,7 +109,9 @@ Each fact is read in the engine's source, SQLite 3.54.1 as the workspace's bindi
 - **A header that the engine would not take.** A reader takes a header only where its two copies are equal, its byte
   12 (`isInit`) is not 0, and the running checksum over its first 40 bytes, of words in the host's byte order from a
   sum of 0, equals its two words at bytes 40 and 44 (`aCksum`); else it runs recovery under the write lock
-  (`walIndexTryHdr`, `69573` to `69582`). The step takes the header by the same rule and refuses another, at a count
+  (`walIndexTryHdr`, `69573` to `69582`). Behind a header it takes, a reader refuses the open where the header's first
+  word, the index's format version in the host's byte order, is not 3007000 (`WALINDEX_MAX_VERSION`, `67150`,
+  `69700`). The step takes the header by the same rules and refuses another, at a count
   of 0 too, so an index page of zeros reads as a refusal and not as a count of 0. The rule tells a malformed header
   from a whole one at the read; it tells no stale header that is whole from a fresh one, as limit 11 states.
 - **Where the connection holds no index file.** A connection whose locking mode was exclusive at its first read of the
@@ -329,7 +332,13 @@ the same stop with no drop.
    unlinked index, so every later step of the process on that store file refuses until its last handle drops; the
    refusal copies nothing, and no case makes that span. A handle whose `ROLLBACK` left its transaction open closes
    its connection and drops its share where that close succeeds; where the close fails, the engine's handle and its
-   locks on the index stand, and the share stays to the handle's drop.
+   locks on the index stand, and the share stays to the handle's drop. That drop, where it holds the last share,
+   closes the shared descriptor and so releases the process's locks on the index while the engine's handle that the
+   failed close left still counts on them; the handle's drop of its connection, `settle`'s refused close and the
+   adoption's early returns also drop their share behind a close that fails. An `Ok` from the close of a connection
+   that does not own its engine handle, one wrapped by `Connection::from_handle`, closes nothing: the engine's handle,
+   its transaction and its locks on the index stand, and the share drops all the same. The early drop rests on
+   `from_connection`'s duty that the caller's connection owns its handle.
    Where another program removes and creates the index again under a live connection, the step reads a header that
    its write lock does not hold still, as every connection of the engine then does.
 9. **An index kept in the process's memory.** A connection in the engine's exclusive locking mode keeps the index in
@@ -347,8 +356,12 @@ the same stop with no drop.
 11. **The index's own pages.** The comparison trusts the index header as the engine's record of what it admitted, and
     the engine syncs no page of the index. Where the kernel's write-back of an index page fails and memory pressure
     then drops it, a later read finds the page as the device last held it: zeros, which the engine's recovery
-    rebuilds, or an older header, under which the step compares and the pass copies a shorter range. The base has the
-    same exposure at every checkpoint; no case or run drops the index's pages.
+    rebuilds, or an older header that is whole. Under an older header with a count of 0 the step reads nothing of the
+    log; under an older count with the log's salts, the shorter prefix passes. Either way the truncating pass copies
+    no frame behind that count and empties the log, and the call answers `Ok`, so commits behind the older count that
+    the store file does not yet hold are lost, where the engine still reads that count at the truncation. The header
+    rule tells a malformed header from a whole one and detects no older whole header. The base has the same exposure
+    at every checkpoint; no case or run drops the index's pages.
 12. **A refusal behind a copy outside the step.** It needs a connection that copies the log's frames into the store
     file outside the adapter's step, by the engine's unchecked read: another program's checkpoint, the engine's
     automatic checkpoint, or another handle's pass or close. Where such a copy has already carried the frames that
@@ -461,14 +474,24 @@ later `open` that a case names passes the engine's integrity check before it rea
 - `the_comparison_takes_an_index_header_only_where_the_engine_would` calls `compare` over files of the case's own,
   with no connection on them: the checksum of four words is 7 and 14 in the big-endian order and 7 and 14 times
   2^24 in the little-endian one; a call with no share answers the refusal and makes no entry; an index of a count
-  of 0 beside a copied count of 5 answers `Ok` with no sync; a header of zeros, one whose byte 12 is 0, two equal
-  copies of another checksum and two copies that differ are refused; with the entry's descriptor held, another file
-  renamed onto the index's name and the name removed are refused with the descriptor kept; and a symbolic link at
+  of 0 beside a copied count of 5 answers `Ok` with no sync; a header of zeros, one whose byte 12 is 0 and that holds
+  the version, two equal copies of another checksum, two copies that differ and two sealed copies of another version
+  are refused; with the entry's descriptor held, another file
+  renamed onto the index's name and the name removed are refused with the descriptor kept, each read in the entry;
+  and a symbolic link at
   the index's name is refused with no descriptor in the entry.
+- `the_rewrite_reads_the_checksum_order_from_byte_3_of_the_log` calls `rewrite_prefix` over a log of one frame of 32
+  bytes, once with the low bit of byte 3 set and once with it clear, each with asymmetric words and the frame
+  header's bytes 8 to 23 at 0xff: each leg sums to 41 and 64, worked out by hand, and leaves the file's bytes as they
+  were. It covers the parser's choice of order; no store of this host writes the big-endian order.
 - `a_handle_that_closes_its_connection_behind_an_ignored_rollback_drops_its_share`: a handle whose open ran the step
   is left in a transaction whose `ROLLBACK` its authorizer ignores; its commit answers `Unavailable`, the handle
   closes its connection, and the list holds no entry and no link names the index while the handle stands. A writer
   then commits record 3 beside the closed handle, and a later `open` beside that log reads it.
+- `the_last_share_stands_through_its_connection_s_close`: an adopted connection with a close trace is the last share
+  on a store whose adoption ran the step and opened the descriptor, so a second share masks no early drop. At the
+  engine's close event the list holds one share and one descriptor; behind the handle's drop it holds no entry, and
+  on Linux no link names the index. It reads the close event alone, and no concurrent take.
 
 The case over a file of holes, `the_second_write_puts_each_piece_back_at_its_own_offset` on the `293` branch, is
 renamed `a_refusal_by_the_salts_writes_nothing_into_a_file_of_holes` for what it holds: a refusal by the salts writes
@@ -482,8 +505,8 @@ case's file checks the offset of each read. A change of the log's bytes between 
 step has no case, since the crate gives a case no call between them; the diff shows each piece written from the
 buffer that was summed. No case holds the index header's two copies differing under the write lock, which the engine
 repairs at the step's `BEGIN IMMEDIATE` behind the crate's last stop; the direct case reads them differing in files
-of its own. No case reads the big-endian order on a log, since no store of this host writes it; the direct case
-holds both orders of the checksum. No case holds a
+of its own. No case reads the big-endian order on a log, since no store of this host writes it; the direct cases
+hold both orders of the checksum and of `rewrite_prefix`'s choice by byte 3. No case holds a
 share dropped outside the list's lock or taken behind the connection's open, each of which needs another thread's take
 or last drop on the file inside that span.
 

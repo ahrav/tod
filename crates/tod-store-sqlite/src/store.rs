@@ -381,6 +381,7 @@ impl Inner {
         };
         if !connection.is_autocommit() {
             let closed = self.connection.take().map(Connection::close);
+            // If `Connection::close` returns `Err`, `_share` stays until `Inner` drops.
             if closed.is_some_and(|closed| closed.is_ok()) {
                 self._share = None;
             }

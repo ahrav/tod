@@ -8085,7 +8085,7 @@ mod directory_sync {
             let count = Arc::clone(&stop);
             let call = stopped(&dir, move || {
                 write_over(&at, &copy);
-                *count.lock().expect("the count") = written_by_this_thread();
+                *count.lock().expect("the count") = Some(written_by_this_thread());
             });
             let ended = written_by_this_thread();
             let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
@@ -8093,13 +8093,14 @@ mod directory_sync {
             let moved = time.ok().map(|time| time != fixed());
             assert_eq!(moved, Some(true), "the log's time moved");
             let started = stop.lock().expect("the count").take();
-            let wrote = started.zip(ended).map(|(started, ended)| ended - started);
-            let wrote = wrote.or(no_proc_io().then_some(3_914_032));
-            assert_eq!(
-                wrote,
-                Some(3_914_032),
-                "the step wrote back the admitted range"
-            );
+            match started.expect("the stop ran").zip(ended) {
+                Some((started, ended)) => assert_eq!(
+                    ended.checked_sub(started),
+                    Some(3_914_032),
+                    "the step wrote back the admitted range"
+                ),
+                None => assert!(no_proc_io(), "a reading of the bytes written failed"),
+            }
             let store = SqliteStore::open(&dir, clock()).expect("the later open");
             sound(&store);
             whole(&store, subject(1));
@@ -8219,16 +8220,8 @@ mod directory_sync {
                     big,
                 );
             }
-            let stored = |at: usize| {
-                let word = [
-                    frame(1)[at],
-                    frame(1)[at + 1],
-                    frame(1)[at + 2],
-                    frame(1)[at + 3],
-                ];
-                u32::from_be_bytes(word)
-            };
-            let chained = frame(1)[8..16] == spilled[16..24] && sum == [stored(16), stored(20)];
+            let stored = [sum[0].to_be_bytes(), sum[1].to_be_bytes()].concat();
+            let chained = frame(1)[8..16] == spilled[16..24] && frame(1)[16..24] == stored[..];
             assert!(
                 chained,
                 "the spilled frame holds the log's salts and its own chain"
@@ -8256,7 +8249,7 @@ mod directory_sync {
             let old = read_log(&dir, 32);
             let big = old[3] & 1 == 1;
             let word = |at: usize| {
-                let word = [old[at], old[at + 1], old[at + 2], old[at + 3]];
+                let word = old.as_chunks::<4>().0[at / 4];
                 if big {
                     u32::from_be_bytes(word)
                 } else {
@@ -8410,7 +8403,7 @@ mod directory_sync {
             index
                 .read_exact_at(&mut header, 0)
                 .expect("read the index header");
-            let count = u32::from_ne_bytes([header[16], header[17], header[18], header[19]]);
+            let count = u32::from_ne_bytes(header.as_chunks::<4>().0[4]);
             let state = (count, header[32..40] == old[16..24], old.len() > 32);
             assert_eq!(
                 state,
@@ -8578,10 +8571,12 @@ mod directory_sync {
             }
         }
 
-        fn index_bytes(init: u8, frames: u32, copied: u32) -> Vec<u8> {
+        const VERSION: u32 = 3_007_000;
+
+        fn index_bytes(init: u8, version: u32, copied: u32) -> Vec<u8> {
             let mut copy = [0; 48];
+            copy[..4].copy_from_slice(&version.to_ne_bytes());
             copy[12] = init;
-            copy[16..20].copy_from_slice(&frames.to_ne_bytes());
             let sum = crate::checksum([0, 0], &copy[..40], cfg!(target_endian = "big"));
             copy[40..44].copy_from_slice(&sum[0].to_ne_bytes());
             copy[44..48].copy_from_slice(&sum[1].to_ne_bytes());
@@ -8617,21 +8612,26 @@ mod directory_sync {
                 fs::write(shm(&dir), index).expect("write the index");
                 compare()
             };
-            assert_eq!(call(&index_bytes(1, 0, 0)), refusal, "no entry");
+            assert_eq!(call(&index_bytes(1, VERSION, 0)), refusal, "no entry");
             assert_eq!(entry(&dir), None, "the call makes no entry");
             let found = fs::symlink_metadata(&main).expect("read the store file");
             let share = crate::Share::take(&found);
-            let answer = call(&index_bytes(1, 0, 5));
+            let answer = call(&index_bytes(1, VERSION, 5));
             assert_eq!(answer, Ok(()), "a count of 0 beside a copied count of 5");
             assert_eq!(syncs.get(), 0, "no sync at a count of 0");
             assert_eq!(entry(&dir), Some((1, true)), "one share and one descriptor");
             assert_eq!(call(&[0; 100]), refusal, "a header of zeros");
+            assert_ne!(
+                index_bytes(0, VERSION, 0),
+                [0; 100],
+                "the uninitialized header holds a version"
+            );
             assert_eq!(
-                call(&index_bytes(0, 0, 0)),
+                call(&index_bytes(0, VERSION, 0)),
                 refusal,
                 "an uninitialized header"
             );
-            let mut sealed = index_bytes(1, 0, 0);
+            let mut sealed = index_bytes(1, VERSION, 0);
             sealed[40] ^= 1;
             sealed[88] ^= 1;
             assert_eq!(
@@ -8639,12 +8639,18 @@ mod directory_sync {
                 refusal,
                 "two equal copies of another checksum"
             );
-            let mut unequal = index_bytes(1, 0, 0);
+            let mut unequal = index_bytes(1, VERSION, 0);
             unequal[68] ^= 1;
             assert_eq!(call(&unequal), refusal, "two copies that differ");
-            assert_eq!(call(&index_bytes(1, 0, 0)), Ok(()), "the held descriptor");
+            let version = index_bytes(1, VERSION + 1, 0);
+            assert_eq!(call(&version), refusal, "another version, sealed");
+            assert_eq!(
+                call(&index_bytes(1, VERSION, 0)),
+                Ok(()),
+                "the held descriptor"
+            );
             let other = dir.join(format!("{FILE_NAME}-journal"));
-            fs::write(&other, index_bytes(1, 0, 0)).expect("write another file");
+            fs::write(&other, index_bytes(1, VERSION, 0)).expect("write another file");
             fs::rename(&other, shm(&dir)).expect("another file at the index's name");
             assert_eq!(compare(), refusal, "another file at the index's name");
             assert_eq!(
@@ -8654,9 +8660,14 @@ mod directory_sync {
             );
             fs::remove_file(shm(&dir)).expect("remove the index's name");
             assert_eq!(compare(), refusal, "the index's name gone");
+            assert_eq!(
+                entry(&dir),
+                Some((1, true)),
+                "the entry keeps its descriptor behind the name's removal"
+            );
             drop(share);
             assert_eq!(entry(&dir), None, "no entry behind the share's drop");
-            fs::write(&other, index_bytes(1, 0, 0)).expect("write another file");
+            fs::write(&other, index_bytes(1, VERSION, 0)).expect("write another file");
             std::os::unix::fs::symlink(&other, shm(&dir)).expect("a link at the index's name");
             let share = crate::Share::take(&found);
             assert_eq!(compare(), refusal, "a link at the index's name");
@@ -8670,6 +8681,31 @@ mod directory_sync {
             fs::remove_file(shm(&dir)).expect("remove the link");
             fs::remove_file(&other).expect("remove the other file");
             drop(file);
+            remove(&dir);
+        }
+
+        #[test]
+        fn the_rewrite_reads_the_checksum_order_from_byte_3_of_the_log() {
+            let dir = fresh("checksum-order");
+            fs::create_dir(&dir).expect("make the directory");
+            let path = log(&dir);
+            for (leg, first) in [
+                ("big-endian", [0, 0, 0, 1]),
+                ("little-endian", [1, 0, 0, 0]),
+            ] {
+                let mut bytes = [0; 64];
+                bytes[..4].copy_from_slice(&first);
+                bytes[32..36].copy_from_slice(&first.map(|byte| byte * 2));
+                bytes[40..56].fill(0xff);
+                bytes[56..60].copy_from_slice(&first.map(|byte| byte * 3));
+                fs::write(&path, bytes).expect("write the log");
+                let file = File::options().read(true).write(true).open(&path);
+                let file = file.expect("open the log");
+                let sum = crate::rewrite_prefix(&file, 64, 32, &[0; 8]);
+                assert_eq!(sum.ok(), Some(Some([41, 64])), "the sum; {leg}");
+                let back = fs::read(&path).ok();
+                assert_eq!(back, Some(bytes.to_vec()), "the bytes written back; {leg}");
+            }
             remove(&dir);
         }
 

@@ -1102,7 +1102,7 @@ fn compare(main: &Path, log: &File, frame: u64, sync: SyncDir<'_>) -> Result<(),
     let (frames, copied) = (word(16), word(96));
     let sealed =
         checksum([0, 0], &header[..40], cfg!(target_endian = "big")) == [word(40), word(44)];
-    if header[..48] != header[48..96] || header[12] == 0 || !sealed {
+    if header[..48] != header[48..96] || header[12] == 0 || !sealed || word(0) != 3_007_000 {
         return Err(REFUSED);
     }
     if frames == 0 {
@@ -1131,9 +1131,9 @@ fn index_header(main: &Path) -> std::io::Result<[u8; 100]> {
     let mut list = shares();
     let key = (found.dev(), found.ino());
     let entry = list.get_mut(&key).ok_or(ErrorKind::NotFound)?;
-    let named = fs::symlink_metadata(&index)?;
+    let named = Some(fs::symlink_metadata(&index)?).filter(fs::Metadata::is_file);
+    let named = named.ok_or(ErrorKind::NotFound)?;
     let held = match &mut entry.index {
-        _ if !named.is_file() => return Err(ErrorKind::NotFound.into()),
         Some(held) => held,
         empty => empty.insert(File::open(&index)?),
     };
