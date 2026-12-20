@@ -521,6 +521,15 @@ fn child() {
         return;
     };
     let dir = std::env::current_dir().expect("the child's working directory");
+    if role == "named" {
+        let name = dir.file_name().expect("the case directory's name");
+        for spelled in [PathBuf::from("."), Path::new("..").join(name)] {
+            let values = std::array::from_fn(|at| words.get(at).cloned());
+            let front = tod::forward::named(&spelled, values).is_some();
+            println!("\n@named {} {front}", spelled.display());
+        }
+        return;
+    }
     let late = START + tod_core::verbs::LEASE_TERM_MS + 1;
     let clock = StoreClock::at(if role == "late" { late } else { START });
     let (wait, wake, lines) = waking(&clock);
@@ -3485,6 +3494,65 @@ mod held_words_go_through_the_front {
         }
         assert_eq!(front.starts(), 0, "no client started");
         other.finish();
+        front.finish();
+    }
+
+    #[test]
+    fn a_word_is_forwarded_for_its_root_however_the_root_is_spelled() {
+        let (front, case, other) = (
+            Front::new(),
+            Case::new("forward-spelled"),
+            Case::new("forward-spelled-other"),
+        );
+        let root = case.root().to_path_buf();
+        let name = root.file_name().expect("the case directory's name");
+        let (link, elsewhere) = (
+            front.dir.root().join("root"),
+            front.dir.root().join("other"),
+        );
+        std::os::unix::fs::symlink(&root, &link).expect("a link to the root");
+        std::os::unix::fs::symlink(other.root(), &elsewhere).expect("a link to another directory");
+        let dotted = root.join("..").join(name);
+        let document = br#"{"v":1,"exit":0,"out":["an out"],"err":["an err"]}"#;
+        let ran = |served: &Path, given: &Path| {
+            let command = word(&["status", &given.display().to_string()]);
+            front.ran(&command, (named(served), front.client()), |_| {
+                Some((0, document.to_vec()))
+            })
+        };
+        let plain = ran(&root, &root);
+        let answered = (Exit::Ran, "an out\n".to_owned(), "an err\n".to_owned());
+        assert_eq!(plain, answered, "the plain row");
+        let rows = [(&root, &link), (&root, &dotted), (&link, &root)];
+        for (served, given) in rows {
+            let row = format!("{} for {}", given.display(), served.display());
+            assert_eq!(ran(served, given), plain, "{row}");
+        }
+        let command = word(&["status", &elsewhere.display().to_string()]);
+        let unnamed = front.ran(&command, (named(&root), front.client()), |_| {
+            panic!("a client started for another directory")
+        });
+        let line = format!("tod status: {UNNAMED}\n");
+        assert_eq!(unnamed, (Exit::Held, String::new(), line));
+        assert_eq!(
+            front.starts(),
+            rows.len() + 1,
+            "one start for each named row"
+        );
+        let plainly = root.display().to_string();
+        let words = [plainly.as_str(), ADDRESS, REGION];
+        let command = support::rerun(CHILD, "named", &root, &words);
+        let child = support::ran_with(command, "named", "");
+        assert_eq!(child.status.code(), Some(0), "{child:?}");
+        let out = String::from_utf8_lossy(&child.stdout);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("@named "))
+            .collect();
+        let above = format!("@named ../{} true", name.display());
+        assert_eq!(lines, ["@named . true", above.as_str()], "{child:?}");
+        other.finish();
+        case.finish();
         front.finish();
     }
 

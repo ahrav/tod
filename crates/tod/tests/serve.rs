@@ -1186,6 +1186,37 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn the_leftovers_clause_is_printed_in_each_spelling_of_the_data_directory() {
+        let case = Case::new("serve-setup-spelled");
+        leftovers(&case, 8);
+        let layout = case.layout();
+        let link = case.root().join("root-link");
+        std::os::unix::fs::symlink(case.root(), &link).expect("a link to the root");
+        let tod = layout.tod().display().to_string();
+        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+        let line = format!("tod status: the stores did not open: {named}\n");
+        let rows = [
+            (layout.data().to_path_buf(), None),
+            (link.join("var").join("tod").join(DATA), None),
+            (Path::new(&format!("{tod}/../tod/data")).to_path_buf(), None),
+            (Path::new(DATA).to_path_buf(), Some(layout.tod())),
+        ];
+        for (path, within) in rows {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(&path);
+            if let Some(within) = within {
+                command.current_dir(within);
+            }
+            let ran = support::ran(command, "status");
+            let row = format!("{} from {within:?}", path.display());
+            assert_eq!(ran.status.code(), Some(1), "{row}: {ran:?}");
+            assert!(ran.stdout.is_empty(), "{row}: {ran:?}");
+            assert_eq!(stderr(&ran), line, "{row}");
+        }
+        case.finish();
+    }
+
+    #[test]
     fn a_word_counts_an_entry_of_another_name_beside_an_absent_data() {
         let case = Case::new("serve-setup-status-foreign");
         leftovers(&case, 7);

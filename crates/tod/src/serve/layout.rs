@@ -138,9 +138,9 @@ impl Layout {
 
     #[must_use]
     pub fn beside(data: &Path) -> Option<String> {
+        let data = stores::resolved(data).ok()?;
         let layout = Self::new(data.ancestors().nth(3)?).ok()?;
-        let absolute = std::path::absolute(data).ok()?;
-        let same = absolute.components().eq(layout.data().components());
+        let same = data.components().eq(layout.data().components());
         let gone = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
         (same && fs::symlink_metadata(layout.data()).is_err_and(gone)).then_some(())?;
         let text = layout.crowded().ok()??;

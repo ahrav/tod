@@ -258,6 +258,26 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     Ok(std::path::absolute(path)?.components().collect())
 }
 
+/// `resolved` canonicalizes `path`, following symlinks and resolving `..`. Where `fs::canonicalize` answers
+/// `NotFound` and `path` ends in a name, `resolved` canonicalizes the parent instead, an empty parent as `.`, and
+/// joins that name to it.
+pub(crate) fn resolved(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let (Some(above), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            let above = if above.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                above
+            };
+            Ok(fs::canonicalize(above)?.join(name))
+        }
+        resolved => resolved,
+    }
+}
+
 pub(crate) fn make_private_root(root: &Path) -> io::Result<Metadata> {
     make_private_root_of(root, run_user()?)
 }
