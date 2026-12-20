@@ -149,51 +149,47 @@ fn said(line: impl Display) -> u8 {
             fd::AsRawFd,
             unix::fs::{FileTypeExt, OpenOptionsExt},
         };
-        let file = descriptor.as_ref().ok();
-        let kind = file
-            .and_then(|file| file.metadata().ok())
-            .map(|meta| meta.file_type());
-        if let Some(mut file) = file
-            && kind.is_some_and(|kind| kind.is_file())
+        if let Ok(mut file) = descriptor.as_ref()
+            && let Ok(meta) = file.metadata()
         {
-            let _ = file.write_all(line.as_bytes());
-            return 1;
-        }
-        let mut pipe = None;
-        if let Some(mut file) = file
-            && kind.is_some_and(|kind| kind.is_fifo())
-            && let Some(flag) = tod_host_os::nowait::open_flag()
-            && file.write(&[]).is_ok()
-        {
-            pipe = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(flag)
-                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-                .ok();
-        }
-        if let Some(file) = file
-            && (pipe.is_some() || kind.is_some_and(|kind| kind.is_socket()))
-        {
-            let mut bytes = line.as_bytes();
-            while !bytes.is_empty() {
-                let put = match pipe.as_mut() {
-                    Some(pipe) => pipe.write(bytes),
-                    None => tod_host_os::nowait::send(file.as_fd(), bytes),
-                };
-                match put {
-                    Ok(0) => break,
-                    Ok(n) => bytes = &bytes[n..],
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::Interrupted
-                            && std::time::Instant::now() < until =>
-                    {
-                        continue;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
-                    Err(_) => break,
-                }
+            let kind = meta.file_type();
+            if kind.is_file() {
+                let _ = file.write_all(line.as_bytes());
+                return 1;
             }
-            return 1;
+            let mut pipe = None;
+            if kind.is_fifo()
+                && let Some(flag) = tod_host_os::nowait::open_flag()
+                && file.write(&[]).is_ok()
+            {
+                pipe = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(flag)
+                    .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+                    .ok();
+            }
+            if pipe.is_some() || kind.is_socket() {
+                let mut bytes = line.as_bytes();
+                while !bytes.is_empty() {
+                    let put = match pipe.as_mut() {
+                        Some(pipe) => pipe.write(bytes),
+                        None => tod_host_os::nowait::send(file.as_fd(), bytes),
+                    };
+                    match put {
+                        Ok(0) => break,
+                        Ok(n) => bytes = &bytes[n..],
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::Interrupted
+                                && std::time::Instant::now() < until =>
+                        {
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
+                        Err(_) => break,
+                    }
+                }
+                return 1;
+            }
         }
     }
     static WRITING: AtomicBool = AtomicBool::new(false);

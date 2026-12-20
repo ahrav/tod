@@ -6257,19 +6257,27 @@ mod sv_27_the_listeners_rows {
         layout.make().unwrap();
         let lock = tod::stores::lock(layout.tod()).unwrap();
         let stand_in = support::StandIn::serving(&support::keys());
-        let mut command = stack_command(&case, 2, &stand_in, &support::references());
-        let path = case.root().join("stderr");
-        let file = std::fs::File::create_new(&path).unwrap();
-        command.stderr(file).stdout(std::process::Stdio::piped());
-        let ran = support::Child::start(command, "stacks").ended();
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        let out = String::from_utf8_lossy(&ran.stdout);
-        let first = marks(&out).into_iter().next();
-        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "tod serve: another process holds the root\n"
-        );
+        let line = "tod serve: another process holds the root\n";
+        for (stacks, fit) in [(2, "fit 0"), (10, "fit 8")] {
+            let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+            let path = case.root().join(format!("stderr-{stacks}"));
+            let file = std::fs::File::create_new(&path).unwrap();
+            let kept = file.try_clone().unwrap();
+            let read = std::fs::File::open(&path).unwrap();
+            command.stderr(file).stdout(std::process::Stdio::piped());
+            let ran = support::Child::start(command, "stacks").ended();
+            assert_eq!(ran.status.code(), Some(1), "{stacks}: {ran:?}");
+            let out = String::from_utf8_lossy(&ran.stdout);
+            let first = marks(&out).into_iter().next();
+            assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+            let mut written = String::new();
+            let bound = u64::try_from(line.len() + 1).unwrap();
+            std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written)
+                .unwrap();
+            assert_eq!(written, line, "{stacks}");
+            let at = std::io::Seek::stream_position(&mut &kept).unwrap();
+            assert_eq!(at, bound - 1, "{stacks}");
+        }
         drop(lock);
         case.finish();
     }
@@ -6292,6 +6300,14 @@ mod sv_27_the_listeners_rows {
         };
         assert_eq!(full, std::io::ErrorKind::WouldBlock, "{filled} bytes");
         end.set_nonblocking(false).unwrap();
+        let kept = end.try_clone().unwrap();
+        let flags = || {
+            let at = std::os::fd::AsRawFd::as_raw_fd(&kept);
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{at}")).unwrap();
+            let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+            flags.expect("a flags line").trim().to_owned()
+        };
+        let before = flags();
         child
             .stderr(std::os::fd::OwnedFd::from(end))
             .stdout(std::process::Stdio::piped());
@@ -6301,6 +6317,7 @@ mod sv_27_the_listeners_rows {
             support::status(&case.layout()),
             support::unhealthy("listener")
         );
+        assert_eq!(flags(), before);
         drop(peer);
         case.finish();
     }

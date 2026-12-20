@@ -1,5 +1,5 @@
-use std::io;
-use std::os::fd::BorrowedFd;
+#[cfg(unix)]
+use std::{io, os::fd::BorrowedFd};
 
 #[cfg(target_os = "linux")]
 pub fn send(socket: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
@@ -18,7 +18,7 @@ pub fn send(socket: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
     usize::try_from(sent).map_err(|_| io::Error::last_os_error())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn send(_: BorrowedFd<'_>, _: &[u8]) -> io::Result<usize> {
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -29,4 +29,34 @@ pub fn open_flag() -> Option<i32> {
     return Some(libc::O_NONBLOCK);
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn a_send_answers_its_count_and_would_block_on_a_full_socket() {
+        let (mut end, mut peer) = UnixStream::pair().unwrap();
+        assert_eq!(super::send(end.as_fd(), b"line\n").unwrap(), 5);
+        let mut read = [0; 5];
+        peer.read_exact(&mut read).unwrap();
+        assert_eq!(&read, b"line\n");
+        end.set_nonblocking(true).unwrap();
+        let full = loop {
+            if let Err(error) = end.write(&[0; 4096]) {
+                break error.kind();
+            }
+        };
+        assert_eq!(full, ErrorKind::WouldBlock);
+        end.set_nonblocking(false).unwrap();
+        let sent = super::send(end.as_fd(), &[0; 4096]);
+        assert_eq!(
+            sent.map_err(|error| error.kind()),
+            Err(ErrorKind::WouldBlock)
+        );
+        drop(peer);
+    }
 }
