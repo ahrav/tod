@@ -42,6 +42,13 @@ const UPDATE: &str = "UPDATE main.record SET version = :version, body = :body, d
     wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
     pending_compartment = :pending_compartment \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer'";
+const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :body, \
+    pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
+    open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
+    result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
+    wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline \
+    WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer' \
+    AND delivery IS :delivery";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
 const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AND key = ?2";
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
@@ -725,6 +732,18 @@ fn put_row(connection: &Connection, put: &Encoded) -> Result<(), Stop> {
                 return Err(conflict());
             };
             row.extend_from_slice(named_params! { ":version": next, ":held": held });
+            let kept = connection
+                .execute(UPDATE_KEPT, row.as_slice())
+                .map_err(engine_stop(Phase::Put))?;
+            if kept > 0 {
+                return Ok(());
+            }
+            if !put
+                .expect
+                .holds(version_of(connection, &put.key, Phase::Put)?)
+            {
+                return Err(conflict());
+            }
             connection.execute(UPDATE, row.as_slice())
         }
     }
