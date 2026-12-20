@@ -1339,7 +1339,7 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
         let role = holder(move |ctx, _, lease| {
             calls += 1;
             let state = match calls {
-                1 | 4 | 6 => None,
+                1 | 4 | 6 | 7 => None,
                 2 => Some(ClaimState::Verified),
                 3 => Some(ClaimState::Disputed),
                 5 => Some(ClaimState::Verified),
@@ -1397,16 +1397,17 @@ fn the_window_of_a_finishing_step_holds_the_check_at_each_state_inside_the_call(
             window(true, true),
             window(false, true),
             window(true, true),
-            None
+            None,
+            window(true, false)
         ],
         "{text}"
     );
-    let open = |(made, _): &&(usize, Option<Window>)| (1..=5).contains(made);
+    let open = |(made, _): &&(usize, Option<Window>)| *made == windows.len();
     assert!(beside.iter().filter(open).count() > 0, "{beside:?}");
     let read: Vec<_> = beside.iter().filter_map(|(_, window)| *window).collect();
     assert_eq!(read, [], "{text}");
     let (windows, _, text) = linked(Oracle::Off);
-    assert_eq!(windows, [None; 6], "{text}");
+    assert_eq!(windows, [None; 7], "{text}");
     let unlinked = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&unlinked);
     let mut asked = false;
