@@ -78,10 +78,11 @@ A, B, C and D are the cases of `crates/tod-intake-spool/src/tests/unsynced.rs`:
 `an_ack_whose_level_does_not_read_back_as_full_closes_its_handle`,
 `an_advancing_ack_lowers_the_level_around_its_write_and_sets_full_before_a_checkpoint` and
 `a_handle_that_a_call_left_lowered_closes_at_its_next_call`.
-E, F and G are three more cases of that file, which the probe step added:
+E, F, G and H are four more cases of that file, which the probe step added:
 `an_ack_that_commits_nothing_leaves_its_handle_unsynced_and_a_repeat_runs_no_statement`,
-`a_lowered_ack_at_a_full_log_sets_full_before_the_truncating_checkpoint` and
-`an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle`.
+`a_lowered_ack_at_a_full_log_sets_full_before_the_truncating_checkpoint`,
+`an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle` and
+`a_call_that_commits_nothing_leaves_its_handle_unsynced`.
 
 | Condition | Where the form meets it | Held by |
 |---|---|---|
@@ -91,7 +92,7 @@ E, F and G are three more cases of that file, which the probe step added:
 | 4. `acked` and the delete stay one transaction | the transaction's statements keep their lines | landed: `ack_is_old_or_new_and_releases_nothing_early`, `append_and_ack_each_commit_once` |
 | 5. The kernel still acknowledges after every committed chunk | no line of the kernel changes | landed: `second_chunk_with_a_peer_present` and `unregistered_source_and_empty_read_answer_as_today` of the kernel's crate; `kill_at_each_cut_of_the_hand_over` of the package `tod`, on a spool |
 | 6. The trace reads one sync an `append` and none an advancing acknowledgement | the level at each commit | C, by the statements' order; the system-call trace below |
-| 7. A handle's acknowledgement commits at `NORMAL` only after a commit of that handle has synced the log (an `append`'s, or an earlier acknowledgement's at `FULL`) | the mark `synced` | C, its first two lists; B, whose rows are reached only where an `append` marks the handle; E, behind a repeat and a refusal |
+| 7. A handle's acknowledgement commits at `NORMAL` only after a commit of that handle has synced the log (an `append`'s, or an earlier acknowledgement's at `FULL`) | the mark `synced` | C, its first two lists; B, whose rows are reached only where an `append` marks the handle; E and H, behind calls that committed nothing |
 
 ## The answers of an advancing acknowledgement on a handle that has synced
 
@@ -177,7 +178,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the seven cases passing and the trace below repeated.
+A change of the engine's version lands only with the eight cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
@@ -195,8 +196,9 @@ behind a refused commit, whose handle closes; an acknowledgement found old under
 lowered section, of which D sets the mark alone; a second process on the spool; and the gain. The trace below, the
 independent measurement and the measure gate carry the first three and the last. E holds that a repeat runs no
 statement on the level and that a repeat or a refusal leaves a handle unsynced, F that the set-back stands ahead
-of the truncating checkpoint, and G the answer of a lowering that an authorizer denies, with the set-back behind
-it and the handle closed.
+of the truncating checkpoint, G the answer of a lowering that an authorizer denies, with the set-back behind it
+and the handle closed, and H that an append refused for its payload's length, an append that finds no room and an
+acknowledgement that finds no room leave a handle unsynced.
 
 ## The span's syncs at the base and at the head
 
