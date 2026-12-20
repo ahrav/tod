@@ -10453,3 +10453,42 @@ fn the_kept_statements_of_an_adopted_handle_run_with_no_compile_past_their_first
     drop(store);
     dir.finish();
 }
+
+#[test]
+fn an_authorizer_installed_behind_a_kept_read_hides_the_payload_from_the_next_get() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let at = compartment(76);
+    let (dir, root) = stored("an_authorizer_installed_behind_a_kept_read", at, b"kept");
+    let hash = ContentHash::of(b"kept");
+    let store = open(&root);
+    assert_eq!(store.get(at, &hash), Ok(Some(b"kept".to_vec())));
+    let ran = {
+        let mut state = store.lock();
+        let entry = state.open.get_mut(&at).expect("the compartment is open");
+        let ran = recorded(&mut entry.connection);
+        entry
+            .connection
+            .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "blob",
+                    column_name: "hash",
+                } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            }))
+            .expect("install the authorizer");
+        ran
+    };
+    assert_eq!(store.get(at, &hash), Ok(None));
+    let counters: Vec<(i32, i32)> = taken(&ran)
+        .into_iter()
+        .map(|(_, run, recompiled)| (run, recompiled))
+        .collect();
+    assert_eq!(
+        counters,
+        [(2, 1)],
+        "the kept read runs again, compiled once more"
+    );
+    assert_eq!(store.fault(), None);
+    drop(store);
+    dir.finish();
+}

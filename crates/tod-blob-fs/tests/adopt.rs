@@ -411,8 +411,10 @@ mod adopt {
         )
     }
 
-    /// An authorizer that ignores reads of `blob.hash` turns the key into NULL, so `get` answers none for a
-    /// stored payload, as `adopt` documents; a second handle still reads the bytes. The engine refuses the
+    /// The engine substitutes NULL for reads of `blob.hash` in statements compiled while `armed` is true. The
+    /// engine consults the authorizer only during compilation, so the second `get` reuses the read compiled
+    /// before `armed` became true and returns the payload. A second handle also reads the payload. The put's
+    /// probe and upsert compile while `armed` is true. The engine refuses the
     /// upsert, whose conflict target names `blob.hash`, so the put fails at "write the payload" inside its
     /// transaction and quarantines the handle.
     #[test]
@@ -427,8 +429,8 @@ mod adopt {
         armed.store(true, Ordering::SeqCst);
         assert_eq!(
             store.get(at, &hash),
-            Ok(None),
-            "the ignored read hides the row"
+            Ok(Some(b"kept".to_vec())),
+            "the read compiled before the switch answers the row"
         );
         assert_eq!(store.fault(), None);
         assert_eq!(open(&root).get(at, &hash), Ok(Some(b"kept".to_vec())));
