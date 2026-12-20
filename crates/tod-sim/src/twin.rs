@@ -42,7 +42,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 static UNEQUAL: AtomicU64 = AtomicU64::new(0);
 static ROWS: AtomicU64 = AtomicU64::new(0);
 static SURVEYS: AtomicU64 = AtomicU64::new(0);
-static SURVEYED: AtomicU64 = AtomicU64::new(0);
+static SURVEYED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static CALLS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +102,11 @@ impl Mirror {
     }
 
     fn survey(&self, host: &SqliteStore) -> Result<(), String> {
-        let reads = survey::survey(self.memory.as_ref(), host)?;
+        let counts = survey::survey(self.memory.as_ref(), host)?;
         SURVEYS.fetch_add(1, Ordering::Relaxed);
-        SURVEYED.fetch_add(reads, Ordering::Relaxed);
+        for (total, count) in SURVEYED.iter().zip(counts) {
+            total.fetch_add(count, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -230,14 +232,19 @@ pub fn closing(status: u8, failed: u8) -> u8 {
         .zip(&CALLS)
         .map(|(method, count)| format!("{method}={}", load(count)))
         .collect();
+    let surveyed: Vec<String> = survey::COUNTS
+        .iter()
+        .zip(&SURVEYED)
+        .map(|(name, count)| format!("{name}={}", load(count)))
+        .collect();
     eprintln!(
-        "twin: worlds={} handles={} {} refused_commits={} surveys={} survey_reads={} end_rows={} unequal_kinds={}",
+        "twin: worlds={} handles={} {} refused_commits={} surveys={} {} end_rows={} unequal_kinds={}",
         load(&WORLDS),
         load(&HANDLES),
         calls.join(" "),
         load(&REFUSED),
         load(&SURVEYS),
-        load(&SURVEYED),
+        surveyed.join(" "),
         load(&ROWS),
         load(&UNEQUAL),
     );

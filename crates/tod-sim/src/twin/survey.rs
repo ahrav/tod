@@ -13,10 +13,22 @@ use tod_core::records::{Key, Timestamp};
 const PAGES: usize = 4_096;
 const TIMES: usize = 6;
 
+pub(super) const COUNTS: [&str; 5] = [
+    "survey_reads",
+    "survey_scan",
+    "survey_records_due",
+    "survey_pending_of",
+    "survey_commits",
+];
+
 struct Pair<'a> {
     memory: &'a dyn RecordStore,
     sqlite: &'a dyn RecordStore,
     reads: u64,
+    scans: u64,
+    due: u64,
+    pending: u64,
+    commits: u64,
 }
 
 impl Pair<'_> {
@@ -41,14 +53,22 @@ fn limits() -> [PageLimit; 3] {
     [1, 2, PAGE_BOUND].map(|limit| PageLimit::new(limit).expect("a limit of one page"))
 }
 
-pub(super) fn survey(memory: &dyn RecordStore, sqlite: &dyn RecordStore) -> Result<u64, String> {
+pub(super) fn survey(
+    memory: &dyn RecordStore,
+    sqlite: &dyn RecordStore,
+) -> Result<[u64; 5], String> {
     let mut pair = Pair {
         memory,
         sqlite,
         reads: 0,
+        scans: 0,
+        due: 0,
+        pending: 0,
+        commits: 0,
     };
     let mut rows = Vec::new();
     for kind in RecordKind::ALL {
+        pair.scans += 1;
         rows.extend(pair.same(&|| format!("scan {kind:?}"), &|store| store.scan(kind))?);
     }
     let keys: Vec<Key> = rows.iter().map(|row| row.record().key()).collect();
@@ -99,7 +119,7 @@ pub(super) fn survey(memory: &dyn RecordStore, sqlite: &dyn RecordStore) -> Resu
         due(&mut pair, index, &times, &cursors)?;
     }
     refusals(&mut pair, &samples)?;
-    Ok(pair.reads)
+    Ok([pair.reads, pair.scans, pair.due, pair.pending, pair.commits])
 }
 
 fn refusals(pair: &mut Pair<'_>, samples: &[&Versioned]) -> Result<(), String> {
@@ -129,7 +149,7 @@ fn refusals(pair: &mut Pair<'_>, samples: &[&Versioned]) -> Result<(), String> {
             refused.push(fence(task.fencing_token).put(record.clone(), above));
         }
         for transaction in refused {
-            pair.reads += 1;
+            pair.commits += 1;
             let memory = pair.memory.commit(transaction.clone());
             let sqlite = pair.sqlite.commit(transaction.clone());
             if memory != sqlite || memory.is_ok() {
@@ -181,6 +201,7 @@ fn indexed(pair: &mut Pair<'_>, entry: &IndexEntry, cursors: &[Key]) -> Result<(
                 let mut after = None;
                 for _ in 0..PAGES {
                     let call = || format!("pending_of {source:?} {after:?} {limit:?}");
+                    pair.pending += 1;
                     let page = pair.same(&call, &|store| store.pending_of(source, after, limit))?;
                     let Some(last) = page.last().filter(|_| page.len() == limit.get()) else {
                         break;
@@ -240,6 +261,7 @@ fn due(
             let mut after: Option<(Timestamp, Key)> = None;
             for _ in 0..PAGES {
                 let call = || format!("records_due {index:?} {through:?} {after:?} {limit:?}");
+                pair.due += 1;
                 let page = pair.same(&call, &|store| {
                     store.records_due(index, through, after.as_ref(), limit)
                 })?;
@@ -257,6 +279,7 @@ fn due(
         for cursor in cursors {
             let after = (*at, cursor.clone());
             let call = || format!("records_due {index:?} {through:?} {after:?} 2");
+            pair.due += 1;
             pair.same(&call, &|store| {
                 store.records_due(index, through, Some(&after), limits()[1])
             })?;
