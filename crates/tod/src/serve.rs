@@ -134,7 +134,8 @@ fn said(line: impl Display) -> u8 {
     let descriptor = std::io::stderr()
         .as_fd()
         .try_clone_to_owned()
-        .map(std::fs::File::from);
+        .map(std::fs::File::from)
+        .map(Arc::new);
     let until = std::time::Instant::now() + run::IDLE;
     let retry = || {
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -143,20 +144,23 @@ fn said(line: impl Display) -> u8 {
         }
         std::time::Instant::now() < until
     };
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut copy: Option<String> = None;
+    #[cfg(target_os = "linux")]
+    let mut regular = None;
     #[cfg(target_os = "linux")]
     {
         use std::os::{
             fd::AsRawFd,
             unix::fs::{FileTypeExt, OpenOptionsExt},
         };
-        if let Ok(mut file) = descriptor.as_ref()
+        if let Ok(mut file) = descriptor.as_deref()
             && let Ok(meta) = file.metadata()
         {
             let kind = meta.file_type();
             if kind.is_file() {
-                copy = Some(line.clone());
+                regular = descriptor
+                    .as_ref()
+                    .ok()
+                    .map(|file| (Arc::clone(file), line.clone()));
             }
             let mut pipe = None;
             if kind.is_fifo()
@@ -216,8 +220,9 @@ fn said(line: impl Display) -> u8 {
             acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
     } else {
         WRITING.store(false, Ordering::Release);
-        if let Some(line) = copy {
-            let _ = std::io::stderr().write_all(line.as_bytes());
+        #[cfg(target_os = "linux")]
+        if let Some((mut file, line)) = regular {
+            let _ = file.write_all(line.as_bytes());
         }
     }
     1

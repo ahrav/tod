@@ -6281,11 +6281,15 @@ mod sv_27_the_listeners_rows {
         let out = String::from_utf8_lossy(&ran.stdout);
         let first = marks(&out).into_iter().next();
         assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
-        let expected = format!("{ahead}tod serve: another process holds the root\n");
+        let line = "tod serve: another process holds the root\n";
         let mut written = String::new();
-        let bound = u64::try_from(expected.len() + 1).unwrap();
+        let bound = u64::try_from(ahead.len() + line.len() + 1).unwrap();
         std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written).unwrap();
-        assert_eq!(written, expected);
+        let (earlier, behind) = written
+            .split_at_checked(ahead.len())
+            .unwrap_or((&written, ""));
+        assert_eq!(earlier, ahead);
+        assert_eq!(behind, line);
         let at = std::io::Seek::stream_position(&mut &kept).unwrap();
         assert_eq!(at, bound - 1);
         drop(lock);
