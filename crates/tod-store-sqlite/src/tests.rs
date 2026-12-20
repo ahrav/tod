@@ -9080,8 +9080,8 @@ mod directory_sync {
                 let lengths = (first.len(), live.len());
                 assert_eq!(
                     lengths,
-                    (4_152, 8_272),
-                    "two admitted frames; dropped: {dropped}"
+                    (8_272, 16_512),
+                    "four admitted frames; dropped: {dropped}"
                 );
                 let main = read_live(&dir.join(FILE_NAME));
                 let (at, copy) = (dir.clone(), device_copy(&first, &live));
@@ -9100,7 +9100,7 @@ mod directory_sync {
                     drop(store);
                 } else {
                     let syncs = [
-                        "the log at 8272, moved: true",
+                        "the log at 16512, moved: true",
                         "the log at 0, moved: true",
                         "the directory",
                     ];
@@ -9130,7 +9130,7 @@ mod directory_sync {
             writer.commit(one(6)).expect("commit the last large record");
             drop(writer);
             let live = read_log(&dir, u64::MAX);
-            assert_eq!(live.len(), 3_914_032, "the log holds 950 frames");
+            assert_eq!(live.len(), 3_934_632, "the log holds 955 frames");
             let piece = 32 + crate::PIECE / 4_120 * 4_120;
             assert!(
                 earlier.len() > piece && live.starts_with(&earlier),
@@ -9153,7 +9153,7 @@ mod directory_sync {
             match started.expect("the stop ran").zip(ended) {
                 Some((started, ended)) => assert_eq!(
                     ended.checked_sub(started),
-                    Some(3_914_032),
+                    Some(3_934_632),
                     "the step wrote back the admitted range"
                 ),
                 None => assert!(no_proc_io(), "a reading of the bytes written failed"),
@@ -9224,7 +9224,7 @@ mod directory_sync {
                 } else {
                     let store = call.answer.expect("the control's call");
                     let syncs = [
-                        "the log at 8272, moved: true",
+                        "the log at 16512, moved: true",
                         "the log at 0, moved: true",
                         "the directory",
                     ];
@@ -9262,26 +9262,33 @@ mod directory_sync {
             writer.commit(put(3)).expect("commit record 3");
             drop(writer);
             let logged = read_log(&dir, u64::MAX);
-            let place = 32 + 4_120..32 + 2 * 4_120;
-            let guard = spilled.len() >= place.end
-                && spilled[place.clone()] != logged[place.clone()]
-                && spilled[place.clone()].iter().any(|&byte| byte != 0);
-            assert!(guard, "a spilled frame stands at record 3's place");
-            let frame = |at: usize| &spilled[32 + at * 4_120..32 + (at + 1) * 4_120];
+            let place = |at: usize| 32 + at * 4_120..32 + (at + 1) * 4_120;
+            let guard = spilled.len() >= place(3).end
+                && [2, 3].into_iter().all(|at| {
+                    spilled[place(at)] != logged[place(at)]
+                        && spilled[place(at)].iter().any(|&byte| byte != 0)
+                });
+            assert!(
+                guard,
+                "a spilled frame stands at each of record 3's two places"
+            );
+            let frame = |at: usize| &spilled[place(at)];
             let big = spilled[3] & 1 == 1;
             let mut sum = crate::checksum([0, 0], &spilled[..24], big);
-            for at in 0..2 {
+            let mut chained = true;
+            for at in 0..4 {
                 sum = crate::checksum(
                     crate::checksum(sum, &frame(at)[..8], big),
                     &frame(at)[24..],
                     big,
                 );
+                let stored = [sum[0].to_be_bytes(), sum[1].to_be_bytes()].concat();
+                let own = frame(at)[8..16] == spilled[16..24] && frame(at)[16..24] == stored[..];
+                chained &= at < 2 || own;
             }
-            let stored = [sum[0].to_be_bytes(), sum[1].to_be_bytes()].concat();
-            let chained = frame(1)[8..16] == spilled[16..24] && frame(1)[16..24] == stored[..];
             assert!(
                 chained,
-                "the spilled frame holds the log's salts and its own chain"
+                "each spilled frame holds the log's salts and its own chain"
             );
             let main = read_live(&dir.join(FILE_NAME));
             let (at, copy) = (dir.clone(), device_copy(&spilled, &logged));
@@ -9433,7 +9440,7 @@ mod directory_sync {
                 peer.execute(sql, [MARK]).expect("the peer commits");
             });
             let syncs = [
-                "the log at 12392, moved: true",
+                "the log at 20632, moved: true",
                 "the log at 0, moved: true",
                 "the directory",
             ];
@@ -9484,9 +9491,9 @@ mod directory_sync {
 
         #[test]
         fn a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written() {
-            for cut in [4_052, 0] {
+            for cut in [8_172, 0] {
                 let dir = logged_store("cut-log");
-                assert_eq!(len(&dir), Some(4_152), "the log holds one frame");
+                assert_eq!(len(&dir), Some(8_272), "the log holds two frames");
                 let main = read_live(&dir.join(FILE_NAME));
                 let at = dir.clone();
                 let call = stopped(&dir, move || {
@@ -9942,10 +9949,10 @@ mod directory_sync {
             let pass = live(&writer.raw()).query_row(sql, [], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
             });
-            assert_eq!(pass, Ok((0, 1)), "a whole pass behind the first commit");
+            assert_eq!(pass, Ok((0, 2)), "a whole pass behind the first commit");
             writer.commit(put(3)).expect("commit record 3");
             let counts = reading(live(&writer.raw()));
-            assert_eq!(counts, (0, 2, 1), "one frame copied of two admitted");
+            assert_eq!(counts, (0, 4, 2), "two frames copied of four admitted");
             let index = read_live(&shm(&dir));
             let word = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks::<4>().0[at / 4]));
             assert_eq!(
@@ -9956,11 +9963,11 @@ mod directory_sync {
             reader.execute_batch("COMMIT").expect("end the reader");
             let call = stopped(&dir, || {});
             let syncs = [
-                "the log at 8272, moved: true",
+                "the log at 16512, moved: true",
                 "the log at 0, moved: true",
                 "the directory",
             ];
-            assert_eq!(call.syncs, syncs, "the syncs beside a copied count of 1");
+            assert_eq!(call.syncs, syncs, "the syncs beside a copied count of 2");
             assert_eq!(call.checkpoints, 1, "the one checkpoint statement");
             let store = call.answer.expect("the call");
             for draw in 1..=3 {
@@ -9980,12 +9987,12 @@ mod directory_sync {
                 let pass = live(&writer.raw()).query_row(sql, [], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
                 });
-                assert_eq!(pass, Ok((0, 1)), "a whole pass; dropped: {dropped}");
+                assert_eq!(pass, Ok((0, 2)), "a whole pass; dropped: {dropped}");
                 let counts = reading(live(&writer.raw()));
                 assert_eq!(
                     counts,
-                    (0, 1, 1),
-                    "one frame copied of one admitted; dropped: {dropped}"
+                    (0, 2, 2),
+                    "two frames copied of two admitted; dropped: {dropped}"
                 );
                 let logged = read_log(&dir, u64::MAX);
                 let main = read_live(&dir.join(FILE_NAME));
@@ -10005,7 +10012,7 @@ mod directory_sync {
                     drop(store);
                 } else {
                     let syncs = [
-                        "the log at 4152, moved: true",
+                        "the log at 8272, moved: true",
                         "the log at 0, moved: true",
                         "the directory",
                     ];
