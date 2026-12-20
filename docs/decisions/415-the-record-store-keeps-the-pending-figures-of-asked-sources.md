@@ -131,6 +131,12 @@ rows on which `UPDATE` runs. Their bytes stand, and each sentence is quoted word
 
 ## Limits
 
+- A full count stores one `u64` per pending event before grouping equal times. On a 32-bit target, 268,435,456
+  events need 2 GiB for that list alone, more than a single Rust allocation can hold. The SQL aggregate it
+  replaces could return that count. Available address space or memory can limit a full count sooner.
+- The unchanged put outcomes assume the delivery index holds its entries. If an already handled event's index
+  entry is missing, putting it again with the same delivery used to leave the missing entry untouched. The
+  pending-pair mismatch now selects the full update, which detects the damage and faults at `Phase::Put`.
 - The check that each pending row's time is an integer runs at a full count alone. Between two full counts the
   handle answers from what its own commits wrote.
 - Each asked source holds a map, at the bytes an entry of the rows below. The count of sources is the callers':

@@ -149,6 +149,8 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
     summary(&third, &a);
     let fresh = event(25, &b, AT + 1);
     assert_eq!(put(&third, &fresh, Expect::Absent), Ok(()));
+    assert_eq!(counted(&first, &b), (4, Some(at(AT + 1))));
+    check("a third handle inserts an older event of the second source");
     let found = summary(&third, &b);
     assert_eq!(
         found,
@@ -304,9 +306,9 @@ fn a_commit_of_another_connection_inside_a_summary_is_counted_by_the_next() {
         .expect("install the trace");
     let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
     armed.store(true, Ordering::SeqCst);
-    let inside = store.pending_event_summary(&a).map(|_| ());
+    let inside = summary(&store, &a);
     armed.store(false, Ordering::SeqCst);
-    assert_eq!(inside, Ok(()), "the summary under test answers");
+    assert_eq!(inside, (5, Some(at(AT - 11))), "the overlapping summary");
     let seen = std::mem::take(&mut *seen.lock().expect("the trace's texts"));
     let texts: Vec<&str> = seen.iter().map(|(sql, _)| sql.as_str()).collect();
     let ordered = matches!(texts[..], ["PRAGMA main.data_version", times]
