@@ -16,7 +16,7 @@ use retrieval_wire::world::World;
 use tod_core::ports::record_store::{
     CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordStore, Transaction,
 };
-use tod_core::records::{Key as RowKey, Statement, Task, WorkerId};
+use tod_core::records::{Key as RowKey, Scope, Statement, Task, WorkerId};
 use tod_core::verbs::{Denial, LEASE_TERM_MS};
 use tod_kernel::{Kernel, KernelError};
 
@@ -658,4 +658,88 @@ fn cn18_conflicts_of_the_put_to_the_bound_end_the_call_contended() {
     let put = seen.spent[Phase::Expose as usize];
     assert_eq!((put.gets, put.commits, put.refused), (8, 0, 8));
     assert!(!rig.task(ANA).0.exposed && seen.items.is_empty());
+}
+
+#[test]
+fn behind_a_task_row_put_under_the_sibling_scope_the_reread_is_judged_by_the_sibling_chain() {
+    for (change, own) in [
+        (Change::Move(BEN), &RANKED[5..6]),
+        (Change::Narrow, &RANKED[5..]),
+    ] {
+        let mut rig = rig(|_| {});
+        rig.gate.lay(Kind::Read(1), change);
+        let seen = rig.step(ANA, &need(&ALL, 9));
+        assert_eq!(reads(&rig.world), RANKED[..1], "{change:?}");
+        assert_eq!(seen.items, own, "{change:?}");
+        let moved = change == Change::Move(BEN);
+        let denied = [NOTES, MAIL].map(|source| (source, Lacking::Denied));
+        assert_eq!(seen.gaps[..2], denied, "{change:?}");
+        assert_eq!(
+            seen.gaps[2..],
+            [(OWN, Lacking::Denied)][..usize::from(moved)]
+        );
+        let (task, _) = rig.task(ANA);
+        assert!(task.exposed, "{change:?}");
+    }
+}
+
+#[test]
+fn a_consumer_that_takes_the_version_of_whatever_row_it_reads_passes_rows_1_to_5_of_cn13() {
+    let loose = |set: fn(&mut Held)| {
+        move |held: &mut Held| {
+            set(held);
+            held.loose_version = true;
+        }
+    };
+    let mut row = rig(loose(at_home));
+    let seen = row.step(ANA, &need(&[OWN], 9));
+    assert_eq!(candidates(&row.world), ["o1", "o2"]);
+    assert_eq!(
+        (seen.items.as_slice(), seen.versions.as_slice()),
+        (&RANKED[5..], &[1, 1][..])
+    );
+    let mut row = rig(loose(|held| held.apply(Change::Dispute(Key("o1")))));
+    row.step(ANA, &need(&[OWN], 9));
+    assert_eq!(candidates(&row.world), ["o2"]);
+    let mut row = rig(loose(sixty_five));
+    let seen = row.step(ANA, &need(&[OWN], 9));
+    assert_eq!(candidates(&row.world).len(), 64);
+    assert!(seen.gaps.contains(&(OWN, Lacking::Part)));
+    let mut row = rig(loose(|held| {
+        held.list.insert(OWN, Class::ReferenceOnly);
+    }));
+    let seen = row.step(ANA, &need(&[MAIL, OWN], 9));
+    assert_eq!(candidates(&row.world), [""; 0]);
+    assert_eq!(seen.items[2..], RANKED[5..]);
+    assert_eq!(seen.gaps, [(OWN, Lacking::WithheldReference)]);
+    let mut row = rig(loose(at_home));
+    let first = row.step(ANA, &need(&[OWN], 9));
+    row.gate.held().apply(Change::Add(Key("o9"), BEN));
+    let second = row.step(ANA, &need(&[OWN], 9));
+    assert_eq!(
+        (&second.items, &second.versions),
+        (&first.items, &first.versions)
+    );
+    assert_eq!((second.more, &second.gaps), (first.more, &first.gaps));
+}
+
+#[test]
+fn a_pause_of_the_store_laid_behind_the_lease_stops_no_gate_read_and_no_put_of_the_call() {
+    let mut rig = rig(|_| {});
+    {
+        let backed = rig.gate.backed().expect("a gate over the kernel");
+        let mut paused = Scope::store(at());
+        paused.paused_at = Some(at());
+        backed.world().put(Record::Scope(paused));
+    }
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    assert_eq!(seen.items, RANKED);
+    assert_eq!(seen.error, None);
+    let (task, _) = rig.task(ANA);
+    assert_eq!(facts(&task), (true, true));
+    let backed = rig.gate.backed().expect("a gate over the kernel");
+    assert_eq!(
+        backed.world().kernel.claim(task.id),
+        Err(KernelError::Paused)
+    );
 }

@@ -45,7 +45,7 @@ impl Asked {
             third: number(5, 2) == 3,
             lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
-            form: Form::ALL[(number(8, 0) as usize).min(10)],
+            form: Form::ALL[(number(8, 0) as usize).min(11)],
         }
     }
 }
@@ -83,6 +83,8 @@ struct Tally {
     more: [u64; 8],
     met: [u64; 17],
     ties: [u64; 7],
+    kernel: crate::kernel::Kernel,
+    differs_made: Vec<String>,
     traces: Vec<String>,
 }
 
@@ -218,6 +220,8 @@ fn sequence(
     let twin = made(ports, played, None, lacks);
     let other = |form: Form| made(ports, &Played { form, ..*played }, None, lacks);
     let others = [Form::OneRead, Form::CompanionKeeps].map(other);
+    let over_kernel = played.form == Form::RecordsOverKernel;
+    let made_gate = over_kernel.then(|| other(Form::Records));
     let mut second = Vec::new();
     for principal in principals {
         let apart = apart(served, ports, played, Some(principal), lacks)?;
@@ -254,6 +258,24 @@ fn sequence(
             tally.fired[rule] += u64::from(*fired > 0);
         }
         weigh(&mut tally, out, &again.outs[at], &twin[at]);
+        let over_made = made_gate.as_ref().map(|outs| &outs[at]);
+        tally.kernel.weigh(out, &twin[at], over_made);
+        if let Some(made) = over_made.filter(|made| !same(&twin[at], made)) {
+            let line = format!(
+                "gates\tseed {} sequence {} step {at} for {}: over the kernel {:?} with {:?}; over the made gate {:?} with {:?}; met {:?}",
+                played.seed,
+                played.sequence,
+                out.who,
+                twin[at].verdict,
+                twin[at].record,
+                made.verdict,
+                made.record,
+                twin[at].extra.met
+            );
+            if tally.differs_made.len() < 6 {
+                tally.differs_made.push(line);
+            }
+        }
         let Some((_, other, other_made)) = second.iter().find(|world| world.0 == out.who) else {
             continue;
         };
@@ -443,6 +465,12 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
         }
         for (name, steps) in TIES.iter().zip(tally.ties) {
             println!("tie\t{name}\t{steps}");
+        }
+    }
+    if asked.form == Form::RecordsOverKernel {
+        tally.kernel.print();
+        for line in &tally.differs_made {
+            println!("{line}");
         }
     }
     for trace in &tally.traces {

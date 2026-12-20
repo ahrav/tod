@@ -154,7 +154,7 @@ impl World {
 
     fn claim(&self, held: &Held, key: Key) -> Claim {
         let claim = &held.claims[&key];
-        let owner = held.homes.get(&key).or(claim.readers.first());
+        let owner = held.homes.get(&key);
         let scope = owner.map_or(scope_at(draw_of(key)), |owner| self.scopes[owner]);
         let statement = Statement::new(&text_of(key, &claim.statement));
         let origin = RunId::mint(at(), 0x500).expect("the start lies inside the id range");
