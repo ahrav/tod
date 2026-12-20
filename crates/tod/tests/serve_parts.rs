@@ -4179,11 +4179,18 @@ mod the_compartment_files_at_the_reopen {
         );
         drop(opened);
         assert_eq!(
-            (identity(&registered), identity(&private)),
-            named,
-            "both names stay"
+            (
+                fs::symlink_metadata(&private)
+                    .map(drop)
+                    .map_err(|error| error.kind()),
+                fs::symlink_metadata(&registered)
+                    .map(|found| found.nlink())
+                    .ok(),
+                identity(&registered),
+            ),
+            (Err(std::io::ErrorKind::NotFound), Some(1), named.0),
+            "the get removes the private name, and the registered file keeps one name and its identity"
         );
-        fs::remove_file(&private).expect("the private name is removed");
         case.finish(&[], &[]);
     }
 

@@ -2394,8 +2394,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::intake::{Batch, Intake};
-    use tod_core::ports::record_store::{RecordStore, Transaction};
-    use tod_core::records::{Position, SourceId};
+    use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Transaction};
+    use tod_core::records::{EventStatus, Position, SourceId};
     use tod_store_sqlite::SqliteStore;
 
     struct Down(Arc<AtomicUsize>);
@@ -2428,6 +2428,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     enum Plant {
+        Nothing,
         Records,
         RecordsAtBusy,
         RecordsAtWait,
@@ -3229,6 +3230,63 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             "{err}"
         );
         case.finish();
+    }
+
+    fn with_a_pending_event(case: &Case) -> std::path::PathBuf {
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            ..
+        } = support::wired(case, &clock);
+        support::append(&layout, &["a"]);
+        let scope = support::registered(&*opened.records);
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let at = tod_core::records::Timestamp::from_millis(START);
+        let worker = tod_core::records::WorkerId::mint(at, 2).expect("a worker id");
+        let took = tod_kernel::Kernel::new(ports, worker).intake(&support::source(), 8);
+        assert_eq!(took.map(|took| took.stored.len()), Ok(1));
+        layout.data().join("blobs").join(format!("{scope}.db"))
+    }
+
+    fn change(file: &Path, sql: &str) {
+        let connection = Connection::open(file).expect("open the compartment's file");
+        let changed = connection.execute(sql, []).expect("the statement runs");
+        assert_eq!(changed, 1, "{sql}");
+    }
+
+    fn served_behind(name: &str, sql: &str) -> ((u8, usize, usize), EventStatus) {
+        let case = Case::new(name);
+        let file = with_a_pending_event(&case);
+        change(&file, sql);
+        let looped = looped(&case, Plant::Nothing);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let events = support::rows(&records, RecordKind::Event);
+        let [Record::Event(event)] = &events[..] else {
+            panic!("one event: {events:?}");
+        };
+        let status = event.status;
+        drop(records);
+        case.finish();
+        (looped, status)
+    }
+
+    #[test]
+    fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
+        let sql = "DELETE FROM blob WHERE length(data) > 0";
+        let served = served_behind("serve-payload-absent", sql);
+        assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
+    }
+
+    #[test]
+    fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
+        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE length(data) > 0";
+        let served = served_behind("serve-payload-changed", sql);
+        assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
     }
 }
 
