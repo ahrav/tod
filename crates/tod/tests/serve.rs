@@ -1249,44 +1249,26 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn the_leftovers_clause_of_a_root_with_a_line_feed_is_one_line() {
-        let case = Case::new("serve-setup-line\nfeed");
-        leftovers(&case, 8);
-        let layout = case.layout();
-        let tod = layout.tod().display().to_string().replace('\n', "\\n");
-        assert!(
-            tod.contains("line\\nfeed"),
-            "the root's name holds a line feed"
-        );
-        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("status").arg(layout.data());
-        let ran = support::ran(command, "status");
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        assert!(ran.stdout.is_empty(), "{ran:?}");
-        let line = format!("tod status: the stores did not open: {named}\n");
-        assert_eq!(stderr(&ran), line);
-        case.finish();
-    }
-
-    #[test]
-    fn the_leftovers_clause_of_a_root_with_a_carriage_return_is_one_line() {
-        let case = Case::new("serve-setup-carriage\rreturn");
-        leftovers(&case, 8);
-        let layout = case.layout();
-        let tod = layout.tod().display().to_string().replace('\r', "\\r");
-        assert!(
-            tod.contains("carriage\\rreturn"),
-            "the root's name holds a carriage return"
-        );
-        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
-        command.arg("status").arg(layout.data());
-        let ran = support::ran(command, "status");
-        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
-        assert!(ran.stdout.is_empty(), "{ran:?}");
-        let line = format!("tod status: the stores did not open: {named}\n");
-        assert_eq!(stderr(&ran), line);
-        case.finish();
+        for (name, end, escape) in [
+            ("line\nfeed", '\n', "\\n"),
+            ("carriage\rreturn", '\r', "\\r"),
+        ] {
+            let case = Case::new(name);
+            leftovers(&case, 8);
+            let layout = case.layout();
+            let tod = layout.tod().display().to_string();
+            assert!(tod.contains(name), "the root contains {name:?}");
+            let tod = tod.replace(end, escape);
+            let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+            command.arg("status").arg(layout.data());
+            let ran = support::ran(command, "status");
+            assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+            assert!(ran.stdout.is_empty(), "{ran:?}");
+            let line = format!("tod status: the stores did not open: {named}\n");
+            assert_eq!(stderr(&ran), line);
+            case.finish();
+        }
     }
 
     #[test]
@@ -8471,6 +8453,34 @@ mod cq_17_a_root_has_one_owning_process {
         succeeded(&behind, "the pause behind the holder's kill");
         assert!(behind.stderr.is_empty(), "{behind:?}");
         case.finish();
+
+        let case = Case::new("serve-link-restoring");
+        let layout = case.layout();
+        assert_eq!(start(&case), 0);
+        let data = layout.data().to_path_buf();
+        let alias = case.root().join("alias");
+        std::os::unix::fs::symlink(&data, &alias).expect("a link to data");
+        let mark = layout.tod().join("restoring");
+        let words = ["status", "pause", "resume", "cancel"];
+        for held in [true, false] {
+            let _lease = held.then(|| stores::lock(&data).expect("the case's lease"));
+            std::fs::write(&mark, "").expect("the mark as a regular file");
+            let (ran, events) = watched(&case, &[layout.tod()], || {
+                words.map(|word| command(word, &alias))
+            });
+            for (word, ran) in words.iter().zip(&ran) {
+                assert_eq!(ran.status.code(), Some(1), "held={held}, {word}: {ran:?}");
+                assert!(ran.stdout.is_empty(), "held={held}, {word}: {ran:?}");
+                let err = String::from_utf8_lossy(&ran.stderr);
+                assert_eq!(err, format!("tod {word}: the stores did not open\n"));
+            }
+            assert_eq!(events, Vec::new(), "held={held}: no word opens an entry");
+            std::fs::remove_file(&mark).expect("the mark is removed");
+            if held {
+                refused(&command("status", &alias), "status");
+            }
+        }
+        case.finish();
     }
 
     #[test]
@@ -8836,52 +8846,6 @@ mod cq_17_a_root_has_one_owning_process {
             &command("status", &data),
             "the status behind the mark's removal",
         );
-        case.finish();
-    }
-
-    #[test]
-    fn a_word_through_a_link_to_a_held_root_beside_the_entry_restoring_ends_at_status_1() {
-        if reran_alone(
-            "a_word_through_a_link_to_a_held_root_beside_the_entry_restoring_ends_at_status_1",
-        ) {
-            return;
-        }
-
-        let case = Case::new("serve-link-restoring");
-        let layout = case.layout();
-        assert_eq!(start(&case), 0);
-        let data = layout.data().to_path_buf();
-        let alias = case.root().join("alias");
-        std::os::unix::fs::symlink(&data, &alias).expect("a link to data");
-        let lease = stores::lock(&data).expect("the case's lease");
-        let mark = layout.tod().join("restoring");
-        std::fs::write(&mark, "").expect("the mark as a regular file");
-        let words = ["status", "pause", "resume", "cancel"];
-        let (ran, events) = watched(&case, &[layout.tod()], || {
-            words.map(|word| command(word, &alias))
-        });
-        for (word, ran) in words.iter().zip(&ran) {
-            assert_eq!(ran.status.code(), Some(1), "{word}: {ran:?}");
-            assert!(ran.stdout.is_empty(), "{word}: {ran:?}");
-            let err = String::from_utf8_lossy(&ran.stderr);
-            assert_eq!(err, format!("tod {word}: the stores did not open\n"));
-        }
-        assert_eq!(events, Vec::new(), "no word opens or changes an entry");
-        std::fs::remove_file(&mark).expect("the mark is removed");
-        refused(&command("status", &alias), "status");
-        drop(lease);
-        std::fs::write(&mark, "").expect("the mark laid again beside the free root");
-        let (ran, events) = watched(&case, &[layout.tod()], || {
-            words.map(|word| command(word, &alias))
-        });
-        for (word, ran) in words.iter().zip(&ran) {
-            assert_eq!(ran.status.code(), Some(1), "free, {word}: {ran:?}");
-            assert!(ran.stdout.is_empty(), "free, {word}: {ran:?}");
-            let err = String::from_utf8_lossy(&ran.stderr);
-            assert_eq!(err, format!("tod {word}: the stores did not open\n"));
-        }
-        assert_eq!(events, Vec::new(), "no free word opens an entry");
-        std::fs::remove_file(&mark).expect("the mark is removed again");
         case.finish();
     }
 

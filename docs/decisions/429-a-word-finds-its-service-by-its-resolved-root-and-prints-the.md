@@ -230,5 +230,7 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   root." and lines 140 to 141: "(ahead of the lease a word reads one name of the directory above its root)". Now:
   ahead of the lease a word reads the name `restoring` beside the root as given, as that entry gives it, and, where
   `fs::canonicalize` of the root succeeds, beside that resolved root as well, on a held root and on a free one, so a
-  root that is a link is read beside the link and beside its target; where either read refuses, the word ends at
-  status 1 with the fixed line ahead of the lease. The read behind the lease stays beside the root as given.
+  root that is a link is read beside the link and beside its target. Where either read refuses, the word ends at
+  status 1 before taking the lease. It prints the fixed line, except that `status` appends the leftovers clause
+  for an absent data directory with eight or more entries counted beside it. `restoring` counts as one of them.
+  The read behind the lease stays beside the root as given.
