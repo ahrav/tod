@@ -723,17 +723,30 @@ mod adopt {
         let linked = OpenError::Unsupported {
             check: "refuse a linked compartment's file",
         };
-        for (row, name, inside) in [
-            ("alias.db in the root", "alias.db", true),
-            ("alias.db outside the root", "alias.db", false),
-            ("a name of another form", ".new-x.db", true),
-            ("a builder's private name", ".new-12-34.db", true),
+        for (row, names, inside, admits) in [
+            ("alias inside", &["alias.db"][..], true, false),
+            ("alias outside", &["alias.db"], false, false),
+            ("malformed", &[".new-x.db"], true, false),
+            ("one leftover", &[".new-12-34.db"], true, true),
+            (
+                "two leftovers",
+                &[".new-12-34.db", ".new-12-35.db"],
+                true,
+                true,
+            ),
+            ("mixed names", &[".new-12-34.db", "alias.db"], true, false),
         ] {
-            let (dir, root) = stored(&format!("adopt_beside_{name}_{inside}"), at, payload);
+            let (dir, root) = stored(&format!("adopt_beside_{row}"), at, payload);
             let outside = dir.owner_dir(dir.join("outside"));
             let file = file_of(&root, at);
-            let second = dir.made_file(if inside { &root } else { &outside }.join(name));
-            fs::hard_link(&file, &second).expect("link a second name to the file");
+            let aliases: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let alias = dir.made_file(if inside { &root } else { &outside }.join(name));
+                    fs::hard_link(&file, &alias).expect("link another name to the file");
+                    alias
+                })
+                .collect();
             let before = (
                 crate::scratch::listing(&root),
                 crate::scratch::listing(&outside),
@@ -741,11 +754,12 @@ mod adopt {
             let store = open(&root);
             let answered = store.adopt(at, engine_open(&file));
             let links = fs::symlink_metadata(&file).expect("read the file").nlink();
-            if name == ".new-12-34.db" {
+            if admits {
                 assert_eq!(answered, Ok(()), "{row}");
                 assert!(
-                    fs::symlink_metadata(&second).is_err(),
-                    "{row}: the name is gone"
+                    aliases.iter().all(|path| fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+                    "{row}: every private name is gone"
                 );
                 assert_eq!(links, 1, "{row}: the file keeps one name");
             } else {
@@ -757,7 +771,9 @@ mod adopt {
                     ) == before,
                     "{row}: every name and byte as found"
                 );
-                fs::remove_file(&second).expect("remove the second name");
+                for alias in aliases {
+                    fs::remove_file(alias).expect("remove the planted name");
+                }
                 assert_eq!(
                     store.adopt(at, engine_open(&file)),
                     Ok(()),

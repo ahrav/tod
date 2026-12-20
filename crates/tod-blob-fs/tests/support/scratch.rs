@@ -36,11 +36,11 @@ const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 /// `LISTED` caps the file size in bytes eligible for content capture by `listing`.
 const LISTED: u64 = 1 << 20;
 
-/// An entry's name, kind, mode, count of hard links, inode, length, and bytes.
 pub type Entry = (
     std::ffi::OsString,
     char,
     u32,
+    u64,
     u64,
     u64,
     u64,
@@ -73,7 +73,16 @@ pub fn listing(dir: &Path) -> Vec<Entry> {
             let bytes = readable.then(|| fs::read(&path).expect("read a listed file"));
             let name = path.file_name().expect("an entry's name").to_owned();
             let (mode, links, inode) = (found.mode(), found.nlink(), found.ino());
-            (name, kind, mode, links, inode, found.len(), bytes)
+            (
+                name,
+                kind,
+                mode,
+                links,
+                inode,
+                found.len(),
+                found.blocks(),
+                bytes,
+            )
         })
         .collect();
     entries.sort();

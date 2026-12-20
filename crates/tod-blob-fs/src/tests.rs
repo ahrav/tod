@@ -10294,6 +10294,11 @@ mod admission {
         let sparse = OpenOptions::new().write(true).open(log);
         let sparse = sparse.expect("open the log");
         sparse.set_len(len).expect("set the log's length");
+        assert_eq!(
+            sparse.metadata().unwrap().blocks(),
+            0,
+            "the log is all holes"
+        );
         sparse
     }
 
@@ -10541,7 +10546,7 @@ mod admission {
                 }
                 other => panic!("no plant for the row {other}"),
             }
-            let before = listing(&root);
+            let before = (listing(&root), listing(&outside));
             let store = open(&root);
             assert_eq!(
                 store.get(at, &ContentHash::of(PAYLOAD)),
@@ -10550,7 +10555,7 @@ mod admission {
             );
             assert_eq!(store.fault(), None, "{row}");
             assert!(
-                listing(&root) == before,
+                (listing(&root), listing(&outside)) == before,
                 "{row}: the leftover and every byte stay"
             );
             match row {
@@ -10859,6 +10864,7 @@ mod admission {
         let index = sidecar(&file, "-shm");
         let held = fs::symlink_metadata(&index).expect("read the index").len();
         assert!(held > 0, "the index holds bytes");
+        let index_bytes = fs::read(&index).expect("read the index before the refusal");
         mode(&index, 0o200);
         if File::open(&index).is_ok() {
             macro_rules! arm {
@@ -10891,6 +10897,7 @@ mod admission {
             assert!(listing(&root) == unreadable, "the files stay as found");
         }
         mode(&index, 0o600);
+        assert_eq!(fs::read(&index).unwrap(), index_bytes);
         reads(&store, at, LATER);
         reads(&store, at, PAYLOAD);
         drop(store);
@@ -10940,16 +10947,19 @@ mod admission {
                 return;
             }
             let log = sidecar(&file, "-wal");
+            let mut frames = None;
             let planted = match row {
                 "second name" => Some(linked_to(&dir, &file, root.join("alias.db"))),
                 "leftover" => Some(linked_to(&dir, &file, root.join(".new-9-0.db"))),
                 "log" => {
                     framed(&file);
+                    frames = Some(fs::read(&log).unwrap());
                     mode(&log, 0o200);
                     None
                 }
                 _ => None,
             };
+            let main_bytes = fs::read(&file).unwrap();
             mode(&file, 0o200);
             let before = listing(&root);
             let store = open(&root);
@@ -10972,8 +10982,10 @@ mod admission {
                 }
             }
             mode(&file, 0o600);
-            if row == "log" {
+            assert_eq!(fs::read(&file).unwrap(), main_bytes);
+            if let Some(frames) = frames {
                 mode(&log, 0o600);
+                assert_eq!(fs::read(&log).unwrap(), frames);
                 reads(&store, at, LATER);
             }
             reads(&store, at, PAYLOAD);
@@ -11121,6 +11133,14 @@ mod admission {
             Some(OpenError::NotRegularFile),
             "a replaced entry"
         );
+        let directory = log_entry(&log, |path| {
+            fs::rename(path, &aside)?;
+            fs::create_dir(path)?;
+            opener(path)
+        });
+        fs::remove_dir(&log).expect("remove the replacement directory");
+        fs::rename(&aside, &log).expect("restore the regular log");
+        assert_eq!(directory.err(), Some(OpenError::NotRegularFile));
         fs::remove_file(&log).expect("remove the log");
         let made = log_entry(&log, |path| {
             owner_file(path, b"");
@@ -11170,6 +11190,16 @@ mod admission {
         let log = sidecar(&file, "-wal");
         let sparse = long_log(&log, BOUND + 536);
         let before = listing(&root);
+        use std::os::unix::fs::FileExt;
+        sparse.write_all_at(&[1], BOUND).unwrap();
+        sparse.sync_data().unwrap();
+        assert!(
+            listing(&root) != before,
+            "a write into a hole is observable"
+        );
+        sparse.set_len(0).unwrap();
+        sparse.set_len(BOUND + 536).unwrap();
+        assert!(listing(&root) == before);
         let store = open(&root);
         let refused = log_length();
         assert_eq!(
@@ -11182,6 +11212,7 @@ mod admission {
             listing(&root) == before,
             "the file and the log stay as found"
         );
+        let main_bytes = fs::read(&file).unwrap();
         mode(&file, 0o200);
         let unreadable = listing(&root);
         assert_eq!(
@@ -11191,6 +11222,7 @@ mod admission {
         );
         assert!(listing(&root) == unreadable, "the files stay as found");
         mode(&file, 0o640);
+        assert_eq!(fs::read(&file).unwrap(), main_bytes);
         assert_eq!(
             store.get(at, &ContentHash::of(PAYLOAD)),
             Err(answer(OpenError::ModeBits)),

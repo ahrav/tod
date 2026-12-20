@@ -3,8 +3,9 @@ Area: Local blob store
 
 This adds checks to the lazy open of a compartment's file (`opened` in `crates/tod-blob-fs/src/file.rs`), to the
 admission of a connection that `adopt` receives, to the builder of a new compartment's file and to a handle's
-first use of a compartment. Each check reads metadata that the admission already reads, with no link followed,
-and runs before the engine opens the file it judges.
+first use of a compartment. The lazy checks run before SQLite opens the file. On the adopted route, the caller
+has already opened it. At first use, the adapter checks the WAL name before opening it and compares identities
+after the open attempt.
 
 ## The checks of the lazy open, in order
 
@@ -14,19 +15,21 @@ and runs before the engine opens the file it judges.
 3. The owner of the compartment's file and of its log. A file or a log whose owner is another user than this
    process's answers `Unsupported` at `refuse a file of another owner`, whatever its mode.
 4. The landed refusals in their landed order: a group or other bit (`ModeBits`) and the file's length
-   (`ApplicationId { found: 0 }`, `Length`); then a log past the frame bound; then a rollback journal, an
-   engine file that holds bytes without its owner's write bit, and an engine file with a second name.
-5. A log that holds bytes without its owner's read bit answers the landed `Unsupported` at
+   (`ApplicationId { found: 0 }`, `Length`); then a log past the frame bound; then a rollback journal; then a
+   file without its owner's write bit (except an empty engine file eligible for mode repair).
+   A log that holds bytes without its owner's read bit answers the same `Unsupported` at
    `check that the files write`, beside the missing write bit. The engine would open such a log and fail
    inside its own open (`Unavailable` at `set the synchronous level` with the engine's code 14).
+5. An engine file with a second name answers `Unsupported` at `refuse a linked engine file`.
 6. The count of names of the compartment's file, last of the refusals, since it is the one step that can
    remove names: every refusal that changes nothing answers first.
 7. The landed repair of an empty log or index at a masked mode, and then the engine's open.
 
 On the adopted route the order is the owner, the landed length bound and the count of names, each behind the
 landed check that the connection names this root's file and ahead of the admission's first statement on the
-caller's connection. The adopted route judges no engine file's owner or mode, as before: the caller keeps that
-duty.
+caller's connection that configures the engine or loads the schema. For a non-UTF-8 path, the preceding identity
+check reads `PRAGMA database_list` to recover the native filename. The caller checks the engine files' owners
+and modes before handing over the connection.
 
 Through the landed conversion of an open error into a call's failure, each refusal answers a `put` or a `get`
 as `Refused` with the handle usable. A failed read of this process's user, a failed removal of the sweep and a
@@ -109,7 +112,8 @@ a second name of another file was synced in the log's place. So, in the first us
 block and ahead of that open, the block reads the entry's metadata with no link followed and judges it by the
 functions that the lazy open uses for an engine file: an entry that is no regular file answers
 `NotRegularFile`, and a regular file with a second name answers `Unsupported` at `refuse a linked engine file`.
-Behind the open it compares the opened file's device and inode with the metadata read by name, and answers
+After a successful open it compares the descriptor's device and inode with the metadata read by name. If the
+open fails, it checks the name again to distinguish a replacement from a stable open failure. It answers
 `NotRegularFile` for a file that another entry replaced in between and for an entry that was absent at the read
 and stands at the open (a peer's connection can make the log in that span; the handle's next put passes). The
 landed precedent is the root's marker, whose one answer covers a marker of another type and one whose opened

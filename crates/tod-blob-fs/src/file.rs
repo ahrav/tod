@@ -591,7 +591,13 @@ pub(crate) fn log_entry(
     }
     let log = match open(path) {
         Ok(log) => log,
-        Err(error) => return Ok(Err(error)),
+        Err(error) => {
+            let identity = |file: &Metadata| (file.dev(), file.ino());
+            if found.as_ref().map(identity) != regular(path)?.as_ref().map(identity) {
+                return Err(OpenError::NotRegularFile);
+            }
+            return Ok(Err(error));
+        }
     };
     let opened = match log.metadata() {
         Ok(opened) => opened,
