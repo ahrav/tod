@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod identity;
 pub mod machines;
 pub mod message;
 pub mod port_error;
