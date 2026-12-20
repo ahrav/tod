@@ -212,3 +212,6 @@ with it out of the cache (dropped by `dd iflag=nocache count=0`, read back by `f
 step wrote 3 frames. An open of the raised store, with no step pending, took 4 to 6 ms out of the cache. Out of
 the cache the step passes the busy timeout of 5 s that a second connection asking for the write lock inside the
 step would meet; the open holds the data directory's lock while it runs, and the step runs once in a store's life.
+For as long as the step runs, the open holds the store's write lock, so a second handle's busy timeout of 5 s ends
+ahead of it; a deployment runs a build that carries a layout step by a start outside its service unit, on a root
+that no other process holds. No read ahead of the lock is added.
