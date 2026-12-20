@@ -1087,6 +1087,21 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn a_start_beside_a_stale_staged_health_file_and_no_data_builds_and_settles_healthy() {
+        let case = Case::new("serve-setup-staged");
+        let layout = case.layout();
+        support::private_dirs(layout.tod());
+        std::fs::write(layout.health_next(), "a stale staged line\n").expect("a stale staged file");
+        assert_eq!(start(&case), 0, "the staged name and no data");
+        let listing = support::listing(layout.tod());
+        assert_eq!(names(&listing), [CLIENT, DATA, HEALTH]);
+        let health = std::fs::read_to_string(layout.health()).expect("the health file");
+        assert!(!health.contains("stale"), "{health}");
+        assert_eq!(support::status(&layout), support::healthy());
+        case.finish();
+    }
+
+    #[test]
     fn leftovers_stay_and_a_build_beside_them_settles() {
         for count in [1, 7] {
             let case = Case::new("serve-setup-leftovers");
