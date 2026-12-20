@@ -54,10 +54,11 @@ pub enum Form {
     LeaseAbsent,
     DispatchLeaseAbsent,
     RegisterParked,
+    StepNamed,
 }
 
 impl Form {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::ClaimAbsent,
         Self::BindAbsent,
         Self::ReconcileAbsent,
@@ -83,6 +84,7 @@ impl Form {
         Self::LeaseAbsent,
         Self::DispatchLeaseAbsent,
         Self::RegisterParked,
+        Self::StepNamed,
     ];
 
     #[must_use]
@@ -113,6 +115,7 @@ impl Form {
             Self::LeaseAbsent => "stray.lease_absent",
             Self::DispatchLeaseAbsent => "stray.dispatch_lease_absent",
             Self::RegisterParked => "stray.register_parked",
+            Self::StepNamed => "stray.step_named",
         }
     }
 }
@@ -134,6 +137,7 @@ enum Call {
     DispatchAs(Lease, OperationId),
     RegisterAs(Lease, WaitRequest),
     StepNaming(EventId, WaitRequest),
+    StepNamed(WaitRequest),
 }
 
 fn stranger() -> Option<(TaskId, EventId)> {
@@ -208,6 +212,16 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
             let own = own?;
             let other = view.waits().find(|wait| wait.task != own)?;
             Call::Register(WaitRequest::new(
+                other.correlation_id,
+                other.trigger,
+                other.deadline,
+                other.cancel_rule,
+            ))
+        }
+        Form::StepNamed => {
+            let own = own?;
+            let other = view.waits().find(|wait| wait.task != own)?;
+            Call::StepNamed(WaitRequest::new(
                 other.correlation_id,
                 other.trigger,
                 other.deadline,
@@ -336,7 +350,7 @@ fn ready(form: Form, view: &Snapshot, lease: Option<&Lease>) -> Option<Call> {
 fn owed(form: Form, call: &Call) -> KernelError {
     use KernelError as E;
     match (form, call) {
-        (Form::BindCompletion, _) => E::NotBuilt,
+        (Form::BindCompletion, _) | (_, Call::StepNamed(_)) => E::NotBuilt,
         (_, Call::Intake(source) | Call::Health(source)) => {
             E::NotFound(Key::SourceCursor(source.clone()))
         }
@@ -406,6 +420,11 @@ fn make(
             let verb = step_verb(&step);
             fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
         }
+        Call::StepNamed(wait) => {
+            let step = Step::new(Vec::new(), vec![wait], Vec::new(), StepEnd::Continue);
+            let verb = step_verb(&step);
+            fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step))
+        }
         Call::Register(wait) => {
             let verb = Verb::RegisterWait(wait.correlation_id);
             let answer = fenced(ctx, verb, |kernel, lease| kernel.register_wait(lease, wait));
@@ -467,7 +486,7 @@ fn settled(form: Form, call: &Call, after: &Snapshot) -> bool {
             && stored.is_none_or(|wait| wait.state != WaitState::Open);
     }
     let Call::Dispatch(id) = call else {
-        return form == Form::BindCompletion;
+        return matches!(form, Form::BindCompletion | Form::StepNamed);
     };
     let stored = after.operation(*id).map(|held| held.state);
     form == Form::DispatchUnknown && stored.is_some_and(|state| state != OperationState::Unknown)
@@ -484,6 +503,19 @@ fn passed(form: Form, error: &KernelError, after: &Snapshot, task: Option<TaskId
 #[derive(Default)]
 pub struct Stray {
     made: BTreeSet<Form>,
+    named: bool,
+}
+
+impl Stray {
+    /// The returned role treats `Form::StepNamed` as a candidate when `ready` returns `Some` and `made` does
+    /// not contain the form.
+    #[must_use]
+    pub fn naming() -> Self {
+        Self {
+            made: BTreeSet::new(),
+            named: true,
+        }
+    }
 }
 
 impl Role for Stray {
@@ -496,6 +528,7 @@ impl Role for Stray {
         let mut candidates = Vec::new();
         for (at, form) in Form::ALL.into_iter().enumerate() {
             if !self.made.contains(&form)
+                && (self.named || form != Form::StepNamed)
                 && let Some(call) = ready(form, &view, lease.as_ref())
             {
                 candidates.push((at, (at, form, call)));
@@ -511,6 +544,7 @@ impl Role for Stray {
             call,
             Call::Step(..)
                 | Call::StepNaming(..)
+                | Call::StepNamed(_)
                 | Call::Register(_)
                 | Call::StepAs(_)
                 | Call::RegisterAs(..)
@@ -543,7 +577,7 @@ impl Role for Stray {
                     }
                 }
                 Some(Ok(())) if settled(form, &call, &ctx.world().snapshot()) => {
-                    if form == Form::BindCompletion {
+                    if matches!(form, Form::BindCompletion | Form::StepNamed) {
                         ctx.count(form.name());
                     }
                     None

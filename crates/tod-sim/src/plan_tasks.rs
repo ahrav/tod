@@ -229,6 +229,35 @@ impl TaskPlan {
         }
         pushes
     }
+
+    #[must_use]
+    pub fn crossed(&self) -> Vec<Push> {
+        let mut pushes = Vec::new();
+        for (task, planned) in self.tasks.iter().enumerate().skip(1) {
+            let wait = planned.rows.iter().find_map(|row| match row {
+                RowPlan::Wait(wait) => Some(wait.correlation),
+                RowPlan::Effect(_) => None,
+            });
+            let Some(correlation) = wait else {
+                continue;
+            };
+            let other = task - 1;
+            pushes.push(Push {
+                source: 0,
+                ready: Box::new(move |view| {
+                    stored_task(view, other).is_some() && stored_task(view, task).is_some()
+                }),
+                content: Box::new(move |view| {
+                    let id = stored_task(view, other).expect("the task is stored");
+                    let kind = EventKind::new("completion").expect("a valid label");
+                    Arrival::new(key(&format!("x{task}")), kind, Vec::new(), b"done".to_vec())
+                        .with_task(id)
+                        .with_correlation_id(correlation)
+                }),
+            });
+        }
+        pushes
+    }
 }
 
 /// The count of intents in a step over the bound. With the step's fence, its task and one more entry (a

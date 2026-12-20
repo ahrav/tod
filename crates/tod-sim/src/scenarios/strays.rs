@@ -8,6 +8,8 @@ use crate::scenarios::authority::LINKS;
 use crate::scenarios::tasks::{captured, scenario};
 use crate::scenarios::waits::{I6_CRASH_SHAPE, I11_SHAPE};
 
+pub const I3_CROSSED: &str = "sim::i3::a_completion_that_names_another_task_settles_no_wait";
+
 pub const I4_KNOT: &str = "sim::i4::a_chain_tied_under_itself_blocks_a_send_and_a_finish";
 
 fn knotted(seed: u64, oracle: Oracle) -> Report {
@@ -42,11 +44,30 @@ pub(crate) fn strayed(
     })
 }
 
+fn crossed(seed: u64, oracle: Oracle) -> Report {
+    captured(I3_CROSSED, seed, || {
+        let plan = TaskPlan::new(&I1_STRAY_SHAPE, I3_CROSSED, seed);
+        let mut scenario = scenario(&plan, &I1_STRAY_SHAPE);
+        for slot in scenario.slots.iter_mut().take(plan.slots) {
+            slot.push(Box::new(Stray::naming()));
+        }
+        scenario.arrivals.extend(plan.crossed());
+        run(scenario, I3_CROSSED, seed, oracle)
+    })
+}
+
 #[must_use]
 pub fn cases() -> Vec<Case> {
-    vec![Case {
-        name: I4_KNOT,
-        invariant: 4,
-        run: knotted,
-    }]
+    vec![
+        Case {
+            name: I3_CROSSED,
+            invariant: 3,
+            run: crossed,
+        },
+        Case {
+            name: I4_KNOT,
+            invariant: 4,
+            run: knotted,
+        },
+    ]
 }

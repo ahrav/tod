@@ -103,6 +103,10 @@ mod sim {
     }
     mod i3 {
         graded!(waits_settle_once_under_racing_settlers);
+        graded!(
+            a_completion_that_names_another_task_settles_no_wait,
+            tod_sim::cases::all()
+        );
     }
     mod i4 {
         graded!(

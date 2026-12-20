@@ -6,7 +6,7 @@ use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::SEND_DENIED;
 use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED, PLAN_REFUSED, PLAN_STALE, PLAN_UNREPEATED};
 use tod_sim::scenarios::refusals::I2_FAILED;
-use tod_sim::scenarios::strays::I4_KNOT;
+use tod_sim::scenarios::strays::{I3_CROSSED, I4_KNOT};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
     let cases = tod_sim::cases::all();
@@ -42,11 +42,20 @@ fn every_dev_seed_passes_and_each_form_meets_its_own_answer() {
     let answered = swept(I2_FAILED, &Form::ALL.map(Form::name));
     let unmet: Vec<&str> = Form::ALL
         .into_iter()
-        .filter(|form| *form != Form::BindCompletion)
+        .filter(|form| !matches!(form, Form::BindCompletion | Form::StepNamed))
         .map(Form::name)
         .filter(|name| answered[name] == 0)
         .collect();
     assert_eq!(unmet, Vec::<&str>::new(), "{answered:?}");
+    assert_eq!(answered[Form::StepNamed.name()], 0, "{answered:?}");
+}
+
+#[test]
+fn every_dev_seed_passes_beside_a_completion_that_names_another_task() {
+    let forms = [Form::StepNamed, Form::StepCompletion].map(Form::name);
+    let counted = swept(I3_CROSSED, &forms);
+    assert!(counted[forms[0]] >= 16, "{counted:?}");
+    assert!(counted[forms[1]] >= 8, "{counted:?}");
 }
 
 #[test]
