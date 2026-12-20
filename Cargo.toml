@@ -7,7 +7,7 @@ edition = "2024"
 
 [workspace.dependencies]
 # The SQLite engine, compiled in by `bundled`; docs/decisions/, "SQLite record store", gives the reason.
-rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 
 [workspace.metadata.kani.flags]
 package = ["tod-core"]

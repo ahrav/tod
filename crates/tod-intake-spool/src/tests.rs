@@ -13599,3 +13599,149 @@ fn a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames() {
     drop(handle);
     case.remove();
 }
+
+type Profiled = Arc<std::sync::Mutex<Vec<(String, i32, i32)>>>;
+
+fn profiled(connection: &mut Connection) -> Profiled {
+    use rusqlite::StatementStatus;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let ran = Profiled::default();
+    let sink = Arc::clone(&ran);
+    let record = move |event: TraceEvent<'_>| {
+        if let TraceEvent::Profile(statement, _) = event {
+            let run = statement.get_status(StatementStatus::Run);
+            let recompiled = statement.get_status(StatementStatus::RePrepare);
+            let mut ran = sink.lock().expect("the trace's record");
+            ran.push((statement.sql().into_owned(), run, recompiled));
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(record))
+        .expect("install the trace");
+    ran
+}
+
+fn profile(ran: &Profiled) -> Vec<(String, i32, i32)> {
+    std::mem::take(&mut *ran.lock().expect("the trace's record"))
+}
+
+fn kept_in_order(handle: &IntakeSpool, ran: &Profiled) {
+    use std::collections::BTreeMap;
+
+    for name in ["source-a", "source-b"] {
+        let name = source(name);
+        let first = handle.append(&name, &arrival("key-1")).expect("append");
+        let second = handle.append(&name, &arrival("key-2")).expect("append");
+        let read = |after| {
+            handle
+                .read(&name, after, 8)
+                .map(|batch| batch.arrivals().len())
+        };
+        assert_eq!(read(at(1)), Ok(2));
+        handle.ack(&name, first).expect("acknowledge the first");
+        assert_eq!(read(first), Ok(1));
+        handle.ack(&name, second).expect("acknowledge the second");
+        assert_eq!(handle.acked(&name), Ok(second));
+        handle.left(&name).expect("the positions left");
+        assert_eq!(handle.last(&name), Ok(second));
+    }
+    let ran = profile(ran);
+    let recompiled: Vec<_> = ran.iter().filter(|(_, _, again)| *again != 0).collect();
+    assert_eq!(
+        recompiled,
+        Vec::<&(String, i32, i32)>::new(),
+        "recompiled statements"
+    );
+    let mut runs = BTreeMap::<&str, Vec<i32>>::new();
+    for (sql, run, _) in &ran {
+        let word = sql.split_whitespace().next().unwrap_or_default();
+        if ["SELECT", "INSERT", "UPDATE", "DELETE"].contains(&word) {
+            runs.entry(sql).or_default().push(*run);
+        }
+    }
+    for (sql, counted) in &runs {
+        let uses = i32::try_from(counted.len().max(2)).expect("a short trace");
+        let expected: Vec<i32> = (1..=uses).collect();
+        assert_eq!(*counted, expected, "the run counters of {sql}");
+    }
+    let first = runs.values().next().map(|counted| counted[0]);
+    assert_eq!(first, Some(1), "the trace shows the data statements");
+    println!("the trace showed {} data texts", runs.len());
+}
+
+#[test]
+fn the_kept_statements_of_an_adopted_spool_run_with_no_compile_past_their_first_use() {
+    let mut case = case("kept-statements");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let mut connection = other(&dir, Duration::from_secs(5));
+    let ran = profiled(&mut connection);
+    let path = dir.join(FILE_NAME);
+    let handle = IntakeSpool::adopt(connection, &path, None, None, &File::sync_all)
+        .expect("adopt the connection");
+    ran.lock().expect("the trace's record").clear();
+    kept_in_order(&handle, &ran);
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn the_kept_statements_of_an_opened_spool_run_with_no_compile_past_their_first_use() {
+    let mut case = case("kept-statements-opened");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let handle = IntakeSpool::open(&dir).expect("open the spool");
+    let ran = profiled(handle.lock().as_mut().expect("a live connection"));
+    kept_in_order(&handle, &ran);
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_refused_append_runs_no_write_statement_whatever_its_rollback_does() {
+    let mut case = case("refused-append-runs-no-write");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (mut handle, statements) = counted(&dir, Duration::from_millis(20));
+    let ran = profiled(handle.lock().as_mut().expect("a live connection"));
+    let writes = |ran: &[(String, i32, i32)]| {
+        let words = ["INSERT", "UPDATE", "DELETE"];
+        let first = |sql: &str| sql.split_whitespace().next().unwrap_or_default().to_owned();
+        ran.iter()
+            .filter(|(sql, _, _)| words.contains(&first(sql).as_str()))
+            .count()
+    };
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    assert_eq!(
+        writes(&profile(&ran)),
+        2,
+        "the control: an append runs both inserts"
+    );
+    handle.budget = pragma(&handle, "page_count");
+    for deny in [false, true] {
+        statements.rollback.store(deny, Ordering::Relaxed);
+        let answer = handle
+            .append(&name, &arrival("b"))
+            .expect_err("an append at the budget");
+        assert_eq!(
+            (answer.kind(), answer.detail()),
+            (PortErrorKind::Unavailable, super::FILE_FULL),
+            "the append at the budget is refused (rollback denied: {deny})"
+        );
+        let refused = profile(&ran);
+        assert!(!refused.is_empty(), "the refused append ran statements");
+        assert_eq!(
+            writes(&refused),
+            0,
+            "no write statement ran (rollback denied: {deny})"
+        );
+    }
+    assert!(
+        handle.lock().is_none(),
+        "the denied rollback closed the handle"
+    );
+    drop(handle);
+    case.remove();
+}
