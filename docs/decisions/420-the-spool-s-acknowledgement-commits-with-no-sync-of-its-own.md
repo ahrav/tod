@@ -197,8 +197,8 @@ lowered section, of which D sets the mark alone; a second process on the spool; 
 independent measurement and the measure gate carry the first three and the last. E holds that a repeat runs no
 statement on the level and that a repeat or a refusal leaves a handle unsynced, F that the set-back stands ahead
 of the truncating checkpoint, G the answer of a lowering that an authorizer denies, with the set-back behind it
-and the handle closed, and H that an append refused for its payload's length, an append that finds no room and an
-acknowledgement that finds no room leave a handle unsynced.
+and the handle closed, and H that a reading of the acknowledged position, a read, an append refused for its
+payload's length, an append that finds no room and an acknowledgement that finds no room leave a handle unsynced.
 
 ## The span's syncs at the base and at the head
 
