@@ -14,7 +14,7 @@ use tod_core::records::{
     Serves, Task, TaskId, TaskState,
 };
 use tod_core::verbs::{Lease, Step, StepEnd};
-use tod_kernel::KernelError;
+use tod_kernel::{DenialKind, KernelError};
 
 use crate::plan_tasks::{Closing, MAX_ROWS, RowPlan, TaskPlan, delivery, destination, request};
 use crate::ports::{Verb, hold};
@@ -57,6 +57,8 @@ pub mod witness {
     pub const RECEIPT_AGAIN: &str = "fault.receipt_again";
     /// A step returns `Ok` after naming a previously stored intent.
     pub const NAMED_STORED: &str = "step.named_stored";
+    pub const BIND_HELD: &str = "authority.bind_held";
+    pub const SEND_DENIED: &str = "authority.send_denied";
 }
 
 /// The order of `count` actions: one draw below `count!`, recorded under `kind`, read as a Lehmer code.
@@ -326,6 +328,9 @@ impl Host {
         };
         attempt(ctx, Attempt("bind", at, 0), |ctx| {
             let bound = ctx.call(Verb::Bind(event), None, |kernel| kernel.bind(event));
+            if matches!(bound, Ok(None)) {
+                ctx.count(witness::BIND_HELD);
+            }
             bound.err().map(|error| classify(&error, false)).transpose()
         })
     }
@@ -657,6 +662,9 @@ impl Run {
             });
             hold(&self.sending, SENDING).remove(&operation);
             let error = sent.and_then(Result::err);
+            if matches!(error, Some(KernelError::Denied(DenialKind::Publish))) {
+                ctx.count(witness::SEND_DENIED);
+            }
             error.map(|error| classify(&error, false)).transpose()
         })
     }

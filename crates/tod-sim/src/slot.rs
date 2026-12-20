@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::record_store::{Record, RecordStore};
 use tod_core::predicates::{Concern, Snapshot, Tally, Violation};
 use tod_core::records::{
-    CompartmentId, CorrelationId, EventStatus, Key, SourceId, Timestamp, WaitState, WorkerId,
+    CompartmentId, CorrelationId, EventStatus, Key, Scope, ScopeId, SourceId, Timestamp, WaitState,
+    WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, StepEnd};
 use tod_kernel::{Kernel, KernelError};
@@ -120,6 +122,13 @@ impl SlotContext {
 
     pub fn clock(&self) -> Timestamp {
         self.shared.world.slot_time(self.slot)
+    }
+
+    /// The slot's wrapped record store, the one its kernel commits through. A role that acts as the host
+    /// itself, with a commit that is no kernel verb, calls it; each call takes its grant from the engine as a
+    /// verb's does, outside every verb mark.
+    pub fn store(&self) -> &Arc<dyn RecordStore> {
+        &self.filled.store
     }
 
     /// Marks the start of `verb` with `lease`, hands the kernel to `run` and marks the verb's end. The engine
@@ -417,6 +426,75 @@ pub fn registration(mark: &Mark, start: &Snapshot, after: &Snapshot) -> Tally {
         }
     }
     tally
+}
+
+/// `chain` returns the scopes in `snapshot` from `scope` to the root, in that order. It returns `None` for a
+/// chain with an absent or ill-formed row, a repeated scope, or the store's own scope.
+fn chain(snapshot: &Snapshot, scope: ScopeId) -> Option<Vec<&Scope>> {
+    let (mut chain, mut next) = (Vec::<&Scope>::new(), Some(scope));
+    while let Some(id) = next {
+        if id == ScopeId::STORE || chain.iter().any(|held| held.id == id) {
+            return None;
+        }
+        let held = snapshot.records().get(&Key::Scope(id))?;
+        let Record::Scope(held) = held.record() else {
+            return None;
+        };
+        next = held.is_well_formed().then_some(held.parent)?;
+        chain.push(held);
+    }
+    Some(chain)
+}
+
+fn store_paused(snapshot: &Snapshot) -> bool {
+    let store = snapshot.records().get(&Key::Scope(ScopeId::STORE));
+    store.is_some_and(
+        |held| matches!(held.record(), Record::Scope(scope) if scope.paused_at.is_some()),
+    )
+}
+
+/// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
+///
+/// A paused store fails `Dispatch(id)`. Dispatch also requires an operation at `id` whose task's chain
+/// resolves, holds no pause time and grants the operation's destination in every scope. A failure is clause
+/// `admitted.mark` at the operation's key.
+///
+/// A paused store fails `Bind(event)`. Bind also requires a stored event whose chain, where it resolves,
+/// holds no pause time. A failure is clause `admitted.bind` at the event's key.
+///
+/// Each `Dispatch` or `Bind` mark counts one premise.
+pub fn admitted(mark: &Mark, after: &Snapshot) -> Tally {
+    const NAME: &str = "admitted";
+    let unpaused = |chain: &[&Scope]| chain.iter().all(|scope| scope.paused_at.is_none());
+    match &mark.verb {
+        Verb::Dispatch(id) => {
+            let mut tally = rule(NAME, true);
+            let operation = after.operation(*id);
+            let task = operation.and_then(|operation| after.task(operation.task));
+            let granted = operation.zip(task).is_some_and(|(operation, task)| {
+                let to = &operation.destination;
+                chain(after, task.scope).is_some_and(|chain| {
+                    unpaused(&chain) && chain.iter().all(|scope| scope.authority.can_publish(to))
+                })
+            });
+            if store_paused(after) || !granted {
+                fail(&mut tally, NAME, "admitted.mark", Key::Operation(*id));
+            }
+            tally
+        }
+        Verb::Bind(event) => {
+            let mut tally = rule(NAME, true);
+            let scope = after.event(*event).map(|event| event.scope);
+            let paused = scope
+                .and_then(|scope| chain(after, scope))
+                .is_some_and(|chain| !unpaused(&chain));
+            if store_paused(after) || scope.is_none() || paused {
+                fail(&mut tally, NAME, "admitted.bind", Key::Event(*event));
+            }
+            tally
+        }
+        _ => rule(NAME, false),
+    }
 }
 
 fn settles(
@@ -1118,14 +1196,14 @@ mod tests {
         use tod_core::ports::record_store::{Record, Versioned};
         use tod_core::predicates::{Concern, Snapshot, Tally};
         use tod_core::records::{
-            CancelRule, CompartmentId, ContentHash, CorrelationId, DeliveryId, DeliveryKey,
-            EventId, EventKind, EventStatus, FencingToken, Key, Operation, OperationId, ScopeId,
-            Serves, SourceId, Task, TaskId, Trigger, Wait, WaitState,
+            Authority, Budget, CancelRule, CompartmentId, ContentHash, CorrelationId, Cost,
+            DeliveryId, DeliveryKey, EventId, EventKind, EventStatus, FencingToken, Key, Operation,
+            OperationId, Scope, ScopeId, Serves, SourceId, Task, TaskId, Trigger, Wait, WaitState,
         };
         use tod_core::records::{EffectKind, Event};
         use tod_core::verbs::Lease;
 
-        use super::super::{Mark, commit_step, registration};
+        use super::super::{Mark, admitted, commit_step, registration};
         use crate::ports::{SlotId, Verb};
         use crate::world::testing::{START, to};
 
@@ -1221,6 +1299,103 @@ mod tests {
             found
                 .map(|violation| (violation.clause, violation.concern.clone()))
                 .collect()
+        }
+
+        fn root() -> ScopeId {
+            ScopeId::mint(START, 8).expect("a time inside the id range")
+        }
+
+        fn granting(id: ScopeId) -> Scope {
+            let authority = Authority::empty().with_publish(to(0));
+            let budget = Budget::capped_at(Cost::from_billionths(0));
+            let mut held = Scope::new(id, authority, budget, CompartmentId::of(id), START);
+            held.parent = (id == scope()).then(root);
+            held
+        }
+
+        type Edit = Box<dyn FnOnce(&mut Vec<Scope>)>;
+
+        fn admitting(edit: impl FnOnce(&mut Vec<Scope>)) -> Snapshot {
+            let mut scopes = vec![granting(scope()), granting(root())];
+            edit(&mut scopes);
+            let mut event = event(4, "k1");
+            event.task = None;
+            let held = Task::new(task(), Serves::Goal, scope(), home(), START);
+            let rows = [
+                Record::Event(event),
+                Record::Task(held),
+                Record::Operation(operation()),
+            ];
+            let scopes = scopes.into_iter().map(Record::Scope);
+            snapshot(rows.into_iter().chain(scopes).collect())
+        }
+
+        fn marks() -> [Mark; 2] {
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            let mark = |verb, lease| Mark {
+                slot: SlotId(0),
+                verb,
+                lease,
+            };
+            [
+                mark(Verb::Dispatch(operation().id), Some(lease)),
+                mark(Verb::Bind(event(4, "k1").id), None),
+            ]
+        }
+
+        #[test]
+        fn admitted_passes_a_mark_and_a_bind_under_the_fixture_s_grant() {
+            let held = admitting(|_| ());
+            for mark in marks() {
+                let tally = admitted(&mark, &held);
+                assert_eq!(concerns(&tally), [], "{:?}", mark.verb);
+                assert_eq!(tally.premises["admitted"], 1);
+            }
+            let other = admitted(&step_mark(&[]), &held);
+            assert_eq!((concerns(&other), other.premises["admitted"]), (vec![], 0));
+        }
+
+        #[test]
+        fn admitted_fails_a_mark_and_a_bind_by_each_pause() {
+            let paused = |scope: &mut Scope| scope.paused_at = Some(START);
+            let mut store = Scope::store(START);
+            paused(&mut store);
+            let edits: [Edit; 3] = [
+                Box::new(move |scopes| paused(&mut scopes[0])),
+                Box::new(move |scopes| paused(&mut scopes[1])),
+                Box::new(move |scopes| scopes.push(store)),
+            ];
+            let [mark, bind] = marks();
+            let (sent, bound) = (
+                Key::Operation(operation().id),
+                Key::Event(event(4, "k1").id),
+            );
+            for edit in edits {
+                let held = admitting(edit);
+                let failed = concerns(&admitted(&mark, &held));
+                assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
+                let failed = concerns(&admitted(&bind, &held));
+                assert_eq!(failed, [("admitted.bind", Concern::Key(bound.clone()))]);
+            }
+        }
+
+        #[test]
+        fn admitted_fails_a_mark_alone_by_a_missing_grant_and_a_broken_chain() {
+            let narrowed = |scope: &mut Scope| scope.authority = Authority::empty();
+            let edits: [Edit; 4] = [
+                Box::new(move |scopes| narrowed(&mut scopes[0])),
+                Box::new(move |scopes| narrowed(&mut scopes[1])),
+                Box::new(|scopes| scopes.truncate(1)),
+                Box::new(|scopes| scopes[1].parent = Some(scope())),
+            ];
+            let [mark, bind] = marks();
+            let sent = Key::Operation(operation().id);
+            for edit in edits {
+                let held = admitting(edit);
+                let failed = concerns(&admitted(&mark, &held));
+                assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
+                assert_eq!(concerns(&admitted(&bind, &held)), []);
+            }
         }
 
         #[test]

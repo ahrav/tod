@@ -1,0 +1,88 @@
+use tod_sim::engine::witness::{BIND_REFUSED, MARK_REFUSED};
+use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
+use tod_sim::roles::operator::witness::{NARROWED, PAUSED, RESTORED};
+use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
+use tod_sim::scenarios::authority::{I4, cases};
+
+#[path = "support/search.rs"]
+mod search;
+
+const WITNESSES: [(&str, Option<&str>); 5] = [
+    (PAUSED, Some(I4)),
+    (NARROWED, Some(I4)),
+    (RESTORED, Some(I4)),
+    (BIND_HELD, Some(I4)),
+    (SEND_DENIED, Some(I4)),
+];
+
+const ORACLE_SEED: u64 = SWEEP_SEEDS.start;
+
+const SEARCH_BOUND: u64 = 1024;
+
+fn run_case(name: &str, seed: u64) -> Report {
+    let cases = cases();
+    let case = cases.iter().find(|case| case.name == name);
+    (case.expect("a listed case").run)(seed, Oracle::On)
+}
+
+fn run(seed: u64) -> Report {
+    run_case(I4, seed)
+}
+
+fn first_run_counting_in(name: &str, witness: &str) -> (u64, Report) {
+    let premise = format!("a run of {name} with the oracle on that counts {witness}");
+    let counts = |seed: u64| {
+        let report = run_case(name, seed);
+        let count = report.witnesses.get(witness).copied().unwrap_or(0);
+        (count > 0).then_some(report)
+    };
+    search::first_seed(0..SEARCH_BOUND, &premise, counts)
+}
+
+fn first_run_counting(witness: &str) -> (u64, Report) {
+    first_run_counting_in(I4, witness)
+}
+
+#[test]
+fn dev_seeds_reach_every_witness_of_moved_authority() {
+    let found = sweep(
+        &cases(),
+        ORACLE_SEED,
+        &WITNESSES,
+        &[("admitted", "sim::i4::")],
+    );
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+#[test]
+fn every_dev_seed_passes_and_restores_each_move() {
+    let cases = cases();
+    let case = cases.iter().find(|case| case.name == I4);
+    let case = case.expect("a listed case");
+    for seed in SWEEP_SEEDS {
+        let report = run(seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        assert_eq!(
+            count(PAUSED) + count(NARROWED),
+            count(RESTORED),
+            "seed {seed}"
+        );
+        assert!(report.premises["admitted"] > 0, "seed {seed}");
+        let off = (case.run)(seed, Oracle::Off);
+        let text = off.failure_text().unwrap_or_default();
+        assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
+        assert_eq!(off.digest(), report.digest(), "seed {seed}");
+    }
+}
+
+#[test]
+fn the_first_run_with_a_refused_mark_and_with_a_refused_bind_passes() {
+    for witness in [MARK_REFUSED, BIND_REFUSED] {
+        let (seed, report) = first_run_counting(witness);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
+        assert!(report.premises["admitted"] > 0, "{witness}, seed {seed}");
+    }
+}
