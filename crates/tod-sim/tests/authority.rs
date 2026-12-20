@@ -2,21 +2,27 @@ use tod_sim::engine::witness::{
     BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED, STORE_REFUSED,
 };
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
-use tod_sim::roles::FINISH_UNPROVEN;
-use tod_sim::roles::operator::witness::{NARROWED, PAUSED, RESTORED};
+use tod_sim::roles::operator::witness::{HUNG, NARROWED, PAUSED, RESTORED, SPANNED, UNHUNG};
 use tod_sim::roles::reviewer::witness as review;
 use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
-use tod_sim::scenarios::authority::{I4, I4_ROOM, cases};
+use tod_sim::roles::{BIND_TOO_LARGE, FINISH_TOO_LARGE, FINISH_UNPROVEN, MARK_TOO_LARGE};
+use tod_sim::scenarios::authority::{I4, I4_ROOM, I4_SPAN, cases};
 
 #[path = "support/search.rs"]
 mod search;
 
-const WITNESSES: [(&str, Option<&str>); 15] = [
+const WITNESSES: [(&str, Option<&str>); 21] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
     (BIND_HELD, Some(I4)),
     (SEND_DENIED, Some(I4)),
+    (HUNG[0], Some(I4_SPAN)),
+    (HUNG[1], Some(I4_SPAN)),
+    (UNHUNG, Some(I4_SPAN)),
+    (SPANNED, Some(I4_SPAN)),
+    (BIND_TOO_LARGE, Some(I4_SPAN)),
+    (MARK_TOO_LARGE, Some(I4_SPAN)),
     (review::DISPUTED, Some(I4_ROOM)),
     (review::VERIFIED, Some(I4_ROOM)),
     (review::NARROWED[0], Some(I4_ROOM)),
@@ -145,6 +151,32 @@ fn every_dev_seed_of_the_room_case_passes_and_puts_each_moved_row_back() {
 #[test]
 fn the_first_step_that_the_store_refuses_on_a_scope_key_passes() {
     let (seed, report) = first_run_counting_in(I4_ROOM, STEP_REFUSED);
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "seed {seed}: {text}");
+}
+
+#[test]
+fn every_dev_seed_of_the_span_case_passes_and_takes_each_hung_row_back() {
+    let cases = cases();
+    let case = cases.iter().find(|case| case.name == I4_SPAN);
+    let case = case.expect("a listed case");
+    for seed in SWEEP_SEEDS {
+        let report = run_case(I4_SPAN, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let hung = count(HUNG[0]) + count(HUNG[1]) + count(SPANNED);
+        assert_eq!(hung, count(UNHUNG), "seed {seed}");
+        let off = (case.run)(seed, Oracle::Off);
+        let text = off.failure_text().unwrap_or_default();
+        assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
+        assert_eq!(off.digest(), report.digest(), "seed {seed}");
+    }
+}
+
+#[test]
+fn the_first_finish_that_a_chain_past_the_bound_refuses_passes() {
+    let (seed, report) = first_run_counting_in(I4_SPAN, FINISH_TOO_LARGE);
     let text = report.failure_text().unwrap_or_default();
     assert_eq!(report.failure, None, "seed {seed}: {text}");
 }
