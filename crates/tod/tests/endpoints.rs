@@ -1676,7 +1676,7 @@ mod ep_11_health_is_the_last_pass {
         "store_ahead_ms",
         "v",
     ];
-    const SOURCE: [&str; 7] = [
+    const SOURCE: [&str; 8] = [
         "accepted",
         "append_failure_age_ms",
         "append_failure_kind",
@@ -1684,6 +1684,7 @@ mod ep_11_health_is_the_last_pass {
         "pending",
         "source",
         "state",
+        "unread",
     ];
 
     fn figures(document: &serde_json::Value) -> (u64, u64, String, bool) {
