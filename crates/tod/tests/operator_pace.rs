@@ -10607,8 +10607,42 @@ fn a_put_back_by_the_unit_and_a_hosts_tools_ends_at_the_count_read_ahead_of_the_
                 let retired_before = stamps(&retired);
                 let _ = support::signal(pid, 18);
                 let output = child.wait_with_output().expect("the word ends");
-                let data_same = stamps(&data(root)) == data_before;
+                let data_behind = stamps(&data(root));
+                let data_same = data_behind == data_before;
                 let retired_same = stamps(&retired) == retired_before;
+                let mut moved: Vec<String> = Vec::new();
+                for stamp in data_before.iter().chain(&data_behind) {
+                    let both = data_before.contains(stamp) && data_behind.contains(stamp);
+                    if !both && !moved.contains(&stamp.0) {
+                        moved.push(stamp.0.clone());
+                    }
+                }
+                moved.sort();
+                let over = if point == 3 && state != "ahead-of-its-lease" {
+                    lifted(&entry);
+                    let read = word_on(root, "status", None);
+                    let paused = stopped_status(root).1.first().cloned().unwrap_or_default();
+                    let paused = paused.contains("paused=yes");
+                    let start = tried(root, &side);
+                    let came = start.up.is_some() && start.end.is_none();
+                    let line = start.line();
+                    start.stop();
+                    let scan = std::panic::catch_unwind(|| {
+                        came.then(|| {
+                            let rows = rows(root, &ids);
+                            (rows.events, rows.faults)
+                        })
+                    });
+                    let scan = scan.ok().flatten();
+                    format!(
+                        "; the laid copy behind the word: {read}; paused={paused}; a start came_up={came}; \
+                         events_and_faults={scan:?} of {}; {}",
+                        ids.len(),
+                        if came { String::new() } else { line }
+                    )
+                } else {
+                    String::new()
+                };
                 let err = String::from_utf8_lossy(&output.stderr);
                 let err = err.trim_end().replace(&shown(root), "<root>");
                 let out_lines = String::from_utf8_lossy(&output.stdout).lines().count();
@@ -10618,6 +10652,15 @@ fn a_put_back_by_the_unit_and_a_hosts_tools_ends_at_the_count_read_ahead_of_the_
                      retired_unchanged={retired_same}",
                     output.status.code()
                 );
+                if point == 3 && state != "ahead-of-its-lease" {
+                    println!(
+                        "{label}: g: round word={word} delay_us={} stopped={state}: code={:?} \
+                         first_out={:?} changed_under_the_laid_data={moved:?}{over}",
+                        nth * step,
+                        output.status.code(),
+                        String::from_utf8_lossy(&output.stdout).lines().next()
+                    );
+                }
                 *met.entry(key).or_default() += 1;
                 if fs::symlink_metadata(&entry).is_ok() {
                     lifted(&entry);
