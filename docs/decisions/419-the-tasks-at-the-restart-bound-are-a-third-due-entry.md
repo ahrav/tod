@@ -169,7 +169,7 @@ queued pages and `due_pair` read that index. The walk behind a row that a commit
 tasks below it reads 1 page, where it read 2; and the row due past the cutoff is a task at the bound under a live
 lease, where it was a task granted once.
 
-The adapter's 31 cases move by one step, as #364's moved by one: the count of steps, the layout a refusal names,
+Thirty of the adapter's 31 cases move by one step, as #364's moved by one: the count of steps, the layout a refusal names,
 each `meta` row and `user_version` that a case pins, and the schema's rows. `created_schema_equals_the_pinned_rows`
 pins 16 rows, the new index's and the table's text with `at_restart_bound BLOB` behind `body`, and two cases count
 16 schema objects. The case of the third step's log moves by one frame, the new index's root, to
