@@ -6227,12 +6227,23 @@ mod sv_27_the_listeners_rows {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_held_root_is_reported_on_a_socket_without_a_spare_thread() {
-        let case = Case::new("serve-held-socket");
+        held_on_a_socket("serve-held-socket", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_on_a_socket_with_a_spare_thread() {
+        held_on_a_socket("serve-held-socket-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_on_a_socket(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
         let layout = case.layout();
         layout.make().unwrap();
         let lock = tod::stores::lock(layout.tod()).unwrap();
         let stand_in = support::StandIn::serving(&support::keys());
-        let mut command = stack_command(&case, 2, &stand_in, &support::references());
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
         let (end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
         command
             .stderr(std::os::fd::OwnedFd::from(end))
@@ -6243,7 +6254,7 @@ mod sv_27_the_listeners_rows {
         assert_eq!(ran.status.code(), Some(1), "{ran:?}");
         let out = String::from_utf8_lossy(&ran.stdout);
         let first = marks(&out).into_iter().next();
-        assert_eq!(first.as_deref(), Some("fit 0"), "{ran:?}");
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
         assert_eq!(stderr(&ran), "tod serve: another process holds the root\n");
         drop(lock);
         case.finish();
