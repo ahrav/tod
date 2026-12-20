@@ -171,10 +171,13 @@ of another owner by binding `/etc/passwd`, a regular file of the host's root wit
 over a compartment's file and over an empty log, and then `/proc/version`, a file of the host's root with the
 same bits that counts 0 bytes, over the same two names, in a child run of the test binary under
 `unshare --user --map-root-user --mount`. Where the host gives the process no user namespace with a mount, or
-`/etc/passwd` or `/proc/version` is no such file of another owner than the case's directory (as for a run as
+`/etc/passwd` is no such file of another owner than the case's directory (as for a run as
 the host's root), the case
 fails with `TOD_P1_WAIVED_ARMS does not list the key other-owner: <arm>` unless `TOD_P1_WAIVED_ARMS` lists
-`other-owner`; with the key it writes `passed over: <arm>` to standard error, runs its controls and passes. The
+`other-owner`; with the key it writes `passed over: <arm>` to standard error, runs its controls and passes.
+Where `/proc/version` is no empty file of another owner, the child writes
+`passed over: /proc/version is no empty file of another owner` to standard error and runs the legs over
+`/etc/passwd` alone. The
 record store's ticket of the same checks landed first, and its entry
 `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md` holds the row that adds the key to the six
 of `244-an-arm-the-host-cannot-run-fails-its-case-unless-tod-p1-waiv.md`; this case reads the same key, and
