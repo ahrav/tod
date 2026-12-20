@@ -1385,7 +1385,8 @@ mod tests {
         };
         store_state(&world, task, TaskState::Pending);
         let peer = Arc::clone(&world);
-        rig.engine.nest(A, before_calls(&rig, A) + 1, move || {
+        let first = before_calls(&rig, A);
+        rig.engine.nest(A, first + 1, move || {
             peer.move_store(past(expiry));
             let worker = WorkerId::mint(START, 99).expect("an id");
             let taken = Kernel::new(peer.host().ports(), worker).claim(task);
@@ -1396,6 +1397,11 @@ mod tests {
         assert_eq!(world.task_operations(task).len(), 0, "no intent is stored");
         let requests = |verb: &Verb| matches!(verb, Verb::RequestEffect(_));
         assert_eq!(starts(&rig, A, requests), 1, "one request");
+        let reads = methods_since(&rig, A, first).filter(|method| *method == Method::Get);
+        assert!(
+            reads.count() >= 4,
+            "two plans, each with a read of the task"
+        );
         rig.engine.release();
     }
 
