@@ -6981,6 +6981,71 @@ fn an_unchanged_request_answers_under_the_task_version_it_read() {
     assert_eq!(store.commit_attempts(), vec![], "no commit attempt");
 }
 
+#[test]
+fn a_refused_request_checks_its_lease_again_after_a_peer_claims_the_task() {
+    let rig = Rig::new();
+    let lease = rig.leased_task("start");
+    let correlation = rig.correlation();
+    let waits = vec![wait_on(correlation, START + 50)];
+    let park = Step::new(vec![], waits, vec![], StepEnd::Park);
+    assert_eq!(rig.kernel.commit_step(&lease, park), Ok(()));
+    let past = Timestamp::from_millis(lease.expires_at.as_millis() + 1);
+    rig.ports.record_store().set(past);
+    let timeout = rig.kernel.settle_wait(correlation, Settlement::Timeout);
+    assert_eq!(timeout, Ok(SettleOutcome::Settled));
+    let (pending, _) = rig.task(lease.task);
+    assert_eq!(pending.state, TaskState::Pending);
+    assert_eq!(pending.fencing_token, lease.token);
+    let request = comment(b"x");
+    let (kind, destination) = (&request.kind, &request.destination);
+    let id = OperationId::derive(
+        pending.compartment,
+        pending.id,
+        pending.serves,
+        kind,
+        destination,
+    );
+    let store = Hooked::over(rig.worker_store());
+    let kernel = kernel_on(&rig, store.clone());
+    let (peer, task, successor) = (rig.other_worker(), lease.task, lease.token.successor());
+    store.before_get(Key::Operation(id), move || {
+        assert_eq!(
+            peer.claim(task).map(|taken| Some(taken.token)),
+            Ok(successor)
+        );
+    });
+    let answer = kernel.request_effect(&lease, request);
+    assert_eq!(answer, Err(KernelError::LeaseLost));
+    assert_eq!(
+        store.ran().before_get,
+        1,
+        "the peer claimed inside the call"
+    );
+    assert_eq!(
+        store.reads(&Key::Task(task)),
+        3,
+        "two lease reads and a check"
+    );
+    assert_eq!(
+        store.gets(),
+        vec![
+            Key::Task(task),
+            Key::Operation(id),
+            Key::Task(task),
+            Key::Task(task)
+        ],
+        "the second plan ends at its lease read"
+    );
+    assert_eq!(
+        store.commit_attempts(),
+        vec![Err(CommitError::Fenced(task))]
+    );
+    let (taken, _) = rig.task(task);
+    assert_eq!(taken.state, TaskState::Running);
+    assert_eq!(Some(taken.fencing_token), successor);
+    assert_eq!(rig.observer().get(&Key::Operation(id)), Ok(None));
+}
+
 struct Capped {
     inner: Arc<Hooked>,
     bound: u64,
