@@ -46,7 +46,7 @@ use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Called, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted,
     answered, changed, commit_step, counted, finished_by, grounds, ranged, rebound, registration,
-    stepped, woke,
+    requested, stepped, woke,
 };
 use crate::world::World;
 
@@ -1366,6 +1366,9 @@ impl Run {
         if let Some((mark, same)) = &rules.changed {
             fold(&mut scratch, ordinal, &after, changed(mark, same), None);
         }
+        if let Some(mark) = &rules.requested {
+            fold(&mut scratch, ordinal, &after, requested(mark, &after), None);
+        }
         if rules.rebound.0 > 0 {
             fold(
                 &mut scratch,
@@ -1551,6 +1554,7 @@ struct Rules {
     registration: Option<(Mark, Arc<Snapshot>)>,
     admitted: Option<Mark>,
     changed: Option<(Mark, Vec<Key>)>,
+    requested: Option<Mark>,
     woke: Option<witness::Settled>,
     stepped: Option<witness::Stepped>,
     rebound: (usize, Vec<Key>),
@@ -2113,6 +2117,9 @@ impl Engine for Run {
                 Verb::Bind(_) if applied && !call.tasks.is_empty() => {
                     rules.admitted = Some(mark.clone());
                 }
+                Verb::RequestEffect(_) if applied && !call.operations.is_empty() => {
+                    rules.requested = Some(mark.clone());
+                }
                 Verb::CommitStep {
                     then: StepEnd::Finish,
                     ..
@@ -2231,11 +2238,12 @@ impl Engine for Run {
     }
 
     fn answered(&self, slot: SlotId, error: &KernelError) {
-        use KernelError::{Contended, OutOfRange, TooLarge};
+        use KernelError::{Contended, LeaseLost, OutOfRange, TooLarge};
         let name = match error {
-            Contended => witness::FENCED_CONTENDED,
-            OutOfRange => witness::FENCED_OUT_OF_RANGE,
-            TooLarge => witness::FENCED_TOO_LARGE,
+            Contended => Some(witness::FENCED_CONTENDED),
+            OutOfRange => Some(witness::FENCED_OUT_OF_RANGE),
+            TooLarge => Some(witness::FENCED_TOO_LARGE),
+            LeaseLost => None,
             _ => return,
         };
         if self.failed() {
@@ -2245,9 +2253,10 @@ impl Engine for Run {
             let mut core = self.core();
             let flight = core.flights.get(&slot);
             let flight = flight.map(|f| (f.mark.clone(), f.applied, f.payload, f.commit_attempts));
-            if flight
-                .as_ref()
-                .is_some_and(|(mark, ..)| mark.lease.is_some())
+            if let Some(name) = name
+                && flight
+                    .as_ref()
+                    .is_some_and(|(mark, ..)| mark.lease.is_some())
             {
                 core.count(name);
             }
@@ -2264,11 +2273,16 @@ impl Engine for Run {
             _ => self.standing(),
         };
         let max = self.world.host().record_store().max_version();
+        let lost = |lease: &Lease| {
+            let held = view.task(lease.task);
+            held.is_none_or(|held| held.fencing_token != lease.token)
+        };
         let called = Called {
             moved: applied != self.applied.load(Ordering::Relaxed),
             stored,
             committed: commits > 0,
             ranged: *error == OutOfRange && ranged(&view, max),
+            lost: *error == LeaseLost && mark.lease.as_ref().is_some_and(lost),
         };
         let mut scratch = Report::new("", 0);
         let tally = answered(&mark, error, called);

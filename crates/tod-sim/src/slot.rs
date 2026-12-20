@@ -1346,6 +1346,22 @@ pub fn changed(mark: &Mark, same: &[Key]) -> Tally {
     tally
 }
 
+/// `requested` judges an applied commit when `mark.verb` is `RequestEffect` and `mark.lease` is `Some`. The
+/// lease's task must be `Running` in `after`; any other state, or an absent row, fails clause
+/// `requested.task` at the task's key. Each judged commit counts one premise.
+pub fn requested(mark: &Mark, after: &Snapshot) -> Tally {
+    const NAME: &str = "requested";
+    let (Verb::RequestEffect(_), Some(lease)) = (&mark.verb, &mark.lease) else {
+        return rule(NAME, false);
+    };
+    let mut tally = rule(NAME, true);
+    let held = after.task(lease.task);
+    if held.is_none_or(|held| held.state != TaskState::Running) {
+        fail(&mut tally, NAME, "requested.task", Key::Task(lease.task));
+    }
+    tally
+}
+
 pub fn rebound(moved: &[Key]) -> Tally {
     const NAME: &str = "rebound";
     let mut tally = rule(NAME, true);
@@ -1449,13 +1465,14 @@ pub fn ranged(view: &Snapshot, max: u64) -> bool {
 
 /// The engine's record of one verb call between its marks. `moved`: a commit applied in the run. `stored`: the
 /// calling slot put a payload. `committed`: the calling slot sent a commit. `ranged`: `ranged` holds of the
-/// store behind the call.
+/// store behind the call. `lost` records whether the call supports a `LeaseLost` answer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Called {
     pub moved: bool,
     pub stored: bool,
     pub committed: bool,
     pub ranged: bool,
+    pub lost: bool,
 }
 
 pub fn answered(mark: &Mark, error: &KernelError, called: Called) -> Tally {
@@ -1473,6 +1490,7 @@ pub fn answered(mark: &Mark, error: &KernelError, called: Called) -> Tally {
             (!called.ranged).then_some("answer.range")
         }
         KernelError::Contended => (!called.moved).then_some("answer.contended"),
+        KernelError::LeaseLost => (!called.lost).then_some("answer.lost"),
         KernelError::TooLarge if step.is_some_and(|then| then != StepEnd::Finish) => {
             let unsent = called.stored && !called.committed && !called.moved;
             unsent.then_some("answer.payload")
@@ -2210,8 +2228,8 @@ mod tests {
         use super::super::{
             COMPOSED, Called, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, ROOM, Refusal,
             UNCOUNTED, Unproven, admitted, answered, changed, commit_step, counted, denied,
-            finished, finished_by, found, grounds, planned, ranged, rebound, registration, reread,
-            stepped, steps, unproven, wakes, woke,
+            finished, finished_by, found, grounds, planned, ranged, rebound, registration,
+            requested, reread, stepped, steps, unproven, wakes, woke,
         };
         use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -2439,6 +2457,37 @@ mod tests {
         }
 
         #[test]
+        fn requested_fails_a_request_s_commit_behind_which_the_task_is_not_running() {
+            use tod_core::records::TaskState::{Cancelled, Done, Pending, Running, Waiting};
+            let held = |state| {
+                let mut held = Task::new(task(), Serves::Goal, scope(), home(), START);
+                held.state = state;
+                snapshot(vec![Record::Task(held)])
+            };
+            let lease = Lease::new(task(), FencingToken::INITIAL, START);
+            let request = Mark {
+                slot: SlotId(0),
+                verb: Verb::RequestEffect(to(0)),
+                lease: Some(lease),
+            };
+            let read = |tally: Tally| (concerns(&tally), tally.premises["requested"]);
+            let fails = vec![("requested.task", Concern::Key(Key::Task(task())))];
+            assert_eq!(read(requested(&request, &held(Running))), (vec![], 1));
+            for state in [Pending, Waiting, Done, Cancelled] {
+                assert_eq!(read(requested(&request, &held(state))), (fails.clone(), 1));
+            }
+            let absent = snapshot(Vec::new());
+            assert_eq!(read(requested(&request, &absent)), (fails, 1));
+            let unleased = Mark {
+                lease: None,
+                ..request
+            };
+            for other in [unleased, step_mark(&[])] {
+                assert_eq!(read(requested(&other, &held(Pending))), (vec![], 0));
+            }
+        }
+
+        #[test]
         fn woke_fails_a_task_the_settlement_leaves_unwoken_and_a_put_that_wakes_no_task() {
             use tod_core::records::TaskState::{Cancelled, Done, Pending, Running, Waiting};
             let held = |state, woken| {
@@ -2546,7 +2595,9 @@ mod tests {
         #[test]
         fn answered_fails_an_error_whose_ground_the_call_did_not_show() {
             use tod_core::verbs::StepEnd::{Continue, Finish, Park};
-            use tod_kernel::KernelError::{Contended, IllegalTransition, OutOfRange, TooLarge};
+            use tod_kernel::KernelError::{
+                Contended, IllegalTransition, LeaseLost, OutOfRange, TooLarge,
+            };
             let lease = Lease::new(task(), FencingToken::INITIAL, START);
             let mark = |verb| Mark {
                 slot: SlotId(0),
@@ -2589,6 +2640,13 @@ mod tests {
                 };
                 assert_eq!(read(answered(mark, &Contended, moved)), (vec![], 1));
                 assert_eq!(read(answered(mark, &IllegalTransition, quiet)), (vec![], 0));
+                let failed = read(answered(mark, &LeaseLost, quiet));
+                assert_eq!(failed, (fails("answer.lost"), 1));
+                let lost = Called {
+                    lost: true,
+                    ..quiet
+                };
+                assert_eq!(read(answered(mark, &LeaseLost, lost)), (vec![], 1));
             }
             let stored = Called {
                 stored: true,
