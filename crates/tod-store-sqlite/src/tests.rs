@@ -1487,7 +1487,7 @@ mod adapter {
         Timestamp, Trigger, Wait, WaitState,
     };
 
-    use super::{clock, connect, fresh, remove, subject};
+    use super::{clock, connect, fresh, live, remove, subject};
     use crate::{ErrorClass, FILE_NAME, Phase, SqliteStore};
 
     const AT: u64 = 1_700_000_000_000;
@@ -2731,6 +2731,77 @@ mod adapter {
         assert_ne!(cookie(&dir), before, "the vacuum raised the schema version");
         assert_eq!(store.commit(put(subject(2))), Ok(()));
         assert_eq!(store.fault(), None);
+        drop(store);
+        remove(&dir);
+    }
+
+    fn header(store: &SqliteStore) -> [i64; 2] {
+        let inner = store.raw();
+        let read = |sql: &str| {
+            live(&inner)
+                .query_row(sql, [], |row| row.get(0))
+                .expect(sql)
+        };
+        [
+            read("PRAGMA main.data_version"),
+            read("PRAGMA main.schema_version"),
+        ]
+    }
+
+    #[test]
+    fn a_handle_compares_the_catalog_at_least_once_in_1_024_commits() {
+        let (dir, store) = store_with("window", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        sql(
+            &dir,
+            "UPDATE meta SET clock_mark = clock_mark + 1 WHERE id = 1",
+        );
+        let conflict = || Err(CommitError::Conflict(subject(1).key()));
+        assert_eq!(
+            store.commit(put(subject(1))),
+            conflict(),
+            "the third commit"
+        );
+        let before = header(&store);
+        let edit = "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+                    WHERE name = 'record_delivery'; PRAGMA writable_schema = OFF;";
+        live(&store.raw()).execute_batch(edit).expect(edit);
+        assert_eq!(header(&store), before, "the edit moves neither value");
+        for count in 1..1_024 {
+            let (transaction, answer) = if count == 512 {
+                (put(subject(1)), conflict())
+            } else {
+                (put(subject(2 + count)), Ok(()))
+            };
+            assert_eq!(
+                store.commit(transaction),
+                answer,
+                "commit {count} behind the edit"
+            );
+        }
+        let last = store.commit(put(subject(2_000)));
+        assert_eq!(
+            last,
+            Err(CommitError::Unavailable),
+            "commit 1,024 behind the edit"
+        );
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
+        drop(store);
+        remove(&dir);
+    }
+
+    /// A trigger added through the handle's own connection moves the schema version alone, and the next commit
+    /// compares the catalog and quarantines the handle.
+    #[test]
+    fn a_trigger_through_the_handle_s_own_connection_quarantines_the_next_commit() {
+        let (dir, store) = store_with("own-trigger", subject(1));
+        assert_eq!(store.commit(put(subject(2))), Ok(()));
+        let [data, _] = header(&store);
+        let trigger = "CREATE TRIGGER noted AFTER INSERT ON record BEGIN SELECT 1; END;";
+        live(&store.raw()).execute_batch(trigger).expect(trigger);
+        assert_eq!(header(&store)[0], data, "the data version stands");
+        assert_eq!(store.commit(put(subject(3))), Err(CommitError::Unavailable));
+        assert_eq!(fault_of(&store), Some((Phase::Meta, ErrorClass::Other, 0)));
         drop(store);
         remove(&dir);
     }

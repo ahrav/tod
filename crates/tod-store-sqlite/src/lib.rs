@@ -134,9 +134,14 @@ struct Inner {
     connection: Option<Connection>,
     /// The greatest reading `now` has returned on this handle, in milliseconds.
     last: u64,
-    /// A commit requires the `meta` row and the schema to hold what the handle's checks found.
+    /// A commit requires the `meta` row to match the handle's checked `meta` value. A commit that compares the
+    /// catalog also requires its rows to equal `schema`.
     meta: Meta,
     schema: Vec<layout::SchemaRow>,
+    /// The `DATA_VERSION` and `SCHEMA_VERSION` values that `judge` read ahead of the last `layout::holds_kept`
+    /// call that returned `true`, and the count of later commits that reused that result. `passed` is `None`
+    /// until the first `layout::holds_kept` call that returns `true`.
+    passed: Option<([i64; 2], u16)>,
     fault: Option<Fault>,
     threshold: i64,
     bound: u64,
@@ -699,6 +704,7 @@ impl SqliteStore {
             inner: Mutex::new(Inner {
                 connection: Some(connection),
                 schema,
+                passed: None,
                 last: 0,
                 meta,
                 fault: None,
