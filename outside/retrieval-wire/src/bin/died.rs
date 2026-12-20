@@ -295,7 +295,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let mode = args.next().unwrap_or_default();
     let dir = PathBuf::from(args.next().unwrap_or_default());
-    if mode == "caller" || mode == "next" {
+    if ["caller", "next", "loser", "row"].contains(&mode.as_str()) {
         let kept = args.next().and_then(|text| text.parse().ok()).unwrap_or(1);
         let home = args.next().as_deref() == Some("at home");
         let pause = args.next().and_then(|text| text.parse().ok()).unwrap_or(0);
@@ -303,9 +303,14 @@ fn main() {
         let lay = child::lay(kept, home, pause);
         return match mode.as_str() {
             "caller" => child::caller(dir, lay, Some(last).filter(|halt| halt != "-")),
+            "loser" => child::loser(dir, lay, last == "take"),
+            "row" => child::row(dir, lay),
             _ if last == "wall" => child::next_by_the_wall(dir, lay),
             _ => child::next(dir, lay, last == "same"),
         };
+    }
+    if mode == "race" && Path::new(&dir).is_dir() {
+        return races(dir, args);
     }
     if mode == "wall" && Path::new(&dir).is_dir() {
         let plays = args.next().and_then(|text| text.parse().ok()).unwrap_or(4);
@@ -313,7 +318,7 @@ fn main() {
     }
     if mode != "plays" || !Path::new(&dir).is_dir() {
         eprintln!(
-            "died plays <directory> <plays a cell> <seed> <provider micros> <plays a place> [kept] | died wall <directory> <plays>"
+            "died plays <directory> <plays a cell> <seed> <provider micros> <plays a place> [kept] | died wall <directory> <plays> | died race <directory> <plays a cell> <seed> <provider micros> [kept]"
         );
         return;
     }
@@ -355,4 +360,174 @@ fn wall(root: &Path, plays: u64) {
             println!("wall\t{n}\t{last}\t{found}\t{}", made.next_error);
         }
     });
+}
+
+#[derive(Default)]
+struct Races {
+    plays: u64,
+    landed: u64,
+    refused: BTreeMap<String, u64>,
+    answered: u64,
+    other: BTreeMap<String, u64>,
+    behind_call: [u64; 2],
+    behind_check: [u64; 2],
+    meets_check: [u64; 2],
+    ahead_of_check: [u64; 2],
+    held_behind: u64,
+    left_behind_failed: u64,
+    error_with_evidence: u64,
+    unlike: u64,
+    lost: u64,
+    exposed: u64,
+    traces: Vec<String>,
+}
+
+impl Races {
+    fn judge(&mut self, raced: &play::Raced, take: bool, whole: &Whole) {
+        self.plays += 1;
+        let number = |cells: &[String], at: usize| -> u128 {
+            cells
+                .get(at)
+                .and_then(|cell| cell.parse().ok())
+                .unwrap_or(0)
+        };
+        let of = |kind: &'static str| raced.stamps.iter().filter(move |stamp| stamp[0] == kind);
+        let call = of("call").next().cloned().unwrap_or_default();
+        let (ended, error) = (number(&call, 2), call.get(3).cloned().unwrap_or_default());
+        let checks: Vec<(u128, u128, bool)> = of("check")
+            .map(|stamp| (number(stamp, 1), number(stamp, 2), stamp[3] == "true"))
+            .collect();
+        let lefts: Vec<u128> = of("left").map(|stamp| number(stamp, 1)).collect();
+        let evidence = items(&raced.out).len();
+        let (loss_ended, answer) = (number(&raced.loss, 2), raced.loss.get(3).cloned());
+        let answer = answer.unwrap_or_else(|| "no answer".to_owned());
+        let row = |at: usize| raced.row.get(at).map_or("", String::as_str);
+        self.lost += u64::from(row(3) == "Cancelled" || row(4) == "the second worker");
+        self.exposed += u64::from(row(1) == "true");
+        let mut faults = 0;
+        if let Some(failed) = checks.iter().find(|check| !check.2) {
+            let behind = lefts.iter().filter(|left| **left > failed.1).count() as u64;
+            self.left_behind_failed += behind;
+            faults += behind;
+        }
+        if error != "none" && evidence > 0 {
+            self.error_with_evidence += 1;
+            faults += 1;
+        }
+        if answer != "Ok" {
+            note(&mut self.refused, &answer);
+            let unlike = error != "none" || evidence != whole.items;
+            self.unlike += u64::from(unlike);
+            return self.keep(raced, faults + u64::from(unlike));
+        }
+        self.landed += 1;
+        let held = |check: &&(u128, u128, bool)| check.2 && check.0 > loss_ended;
+        let held = checks.iter().filter(held).count() as u64;
+        self.held_behind += held;
+        faults += held;
+        let expected = if take { "LeaseLost" } else { "TaskCancelled" };
+        match (error.as_str(), checks.last()) {
+            (error, _) if error == expected => self.answered += 1,
+            ("none", last) => {
+                let class = match last {
+                    _ if loss_ended > ended => &mut self.behind_call,
+                    Some(last) if loss_ended > last.1 => &mut self.behind_check,
+                    Some(last) if loss_ended >= last.0 => &mut self.meets_check,
+                    _ => {
+                        faults += 1;
+                        &mut self.ahead_of_check
+                    }
+                };
+                class[0] += 1;
+                class[1] += u64::from(evidence > 0);
+            }
+            (other, _) => {
+                note(&mut self.other, other);
+                faults += 1;
+            }
+        }
+        self.keep(raced, faults);
+    }
+
+    fn keep(&mut self, raced: &play::Raced, faults: u64) {
+        let every = std::env::var_os("DIED_TRACE").is_some();
+        if every || (faults > 0 && self.traces.len() < 3) {
+            let stamps: Vec<String> = raced.stamps.iter().map(|stamp| stamp.join(" ")).collect();
+            self.traces.push(format!(
+                "faults {faults}\tloss {}\tstamps {}\tout {} bytes\trow {}\tcode {:?}",
+                raced.loss.join(" "),
+                stamps.join(" | "),
+                raced.out.len(),
+                raced.row.join("|"),
+                raced.code
+            ));
+        }
+    }
+}
+
+fn raced(run: &mut Run, lay: Lay, plays: u64, rng: &mut Rng) {
+    let whole = run.whole(lay);
+    let span = u64::try_from(whole.span.as_nanos()).unwrap_or(u64::MAX);
+    for take in [true, false] {
+        let verb = |raced: &play::Raced| {
+            let at = |n: usize| raced.loss.get(n).and_then(|cell| cell.parse::<u128>().ok());
+            let length = at(2).unwrap_or(0).saturating_sub(at(1).unwrap_or(0));
+            u64::try_from(length).unwrap_or(0)
+        };
+        let none = Duration::ZERO;
+        let mut verbs: Vec<u64> = (0..5)
+            .map(|_| verb(&play::race(&run.dir(), lay, take, none, none)))
+            .collect();
+        verbs.sort_unstable();
+        let lead = Duration::from_nanos(verbs[2]);
+        let mut races = Races::default();
+        for _ in 0..plays {
+            let over = u64::try_from(lead.as_nanos()).unwrap_or(0) + span + span / 8;
+            let at = Duration::from_nanos(rng.below(over));
+            let made = play::race(&run.dir(), lay, take, lead, at);
+            races.judge(&made, take, &whole);
+        }
+        let pair = |class: [u64; 2]| format!("{}\t{}", class[0], class[1]);
+        let loss = if take { "a take" } else { "a cancel" };
+        println!(
+            "race\t{}\t{}\t{}\t{loss}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            lay.kept,
+            stand(lay),
+            lay.pause_micros,
+            races.plays,
+            races.landed,
+            kinds(&races.refused),
+            races.answered,
+            kinds(&races.other),
+            pair(races.behind_call),
+            pair(races.behind_check),
+            pair(races.meets_check),
+            pair(races.ahead_of_check),
+            races.held_behind,
+            races.left_behind_failed,
+            races.error_with_evidence,
+            races.unlike,
+            races.lost,
+            races.exposed,
+        );
+        for trace in &races.traces {
+            println!("trace\t{}\t{}\t{loss}\t{trace}", lay.kept, stand(lay));
+        }
+    }
+}
+
+fn races(dir: PathBuf, mut args: impl Iterator<Item = String>) {
+    let mut number = |or: u64| args.next().and_then(|text| text.parse().ok()).unwrap_or(or);
+    let (plays, seed, pause, only) = (number(20), number(1), number(0), number(0));
+    println!(
+        "race\tkept claims\tthe claims stand\tthe provider answers after, microseconds\tthe second process\tplays\tlosses that landed\tlosses refused, by kind\tcalls ended with the kernel's answer for the loss\tcalls ended with another error, by kind\tno error, the loss returned behind the call's end\twith evidence\tno error, the loss returned behind the last check\twith evidence\tno error, the loss returned inside the last check\twith evidence\tno error, the loss returned ahead of the last check\twith evidence\tchecks that answered held behind a returned loss\trequests behind a failed check\tcalls with an error that handed evidence on\tcalls with a refused loss unlike the whole call\trows taken or cancelled at the end\trows that hold exposed at the end"
+    );
+    let mut run = Run { root: dir, made: 0 };
+    let mut rng = Rng(seed | 1);
+    for kept in [1, 8].into_iter().filter(|kept| only == 0 || only == *kept) {
+        for home in [false, true] {
+            let lay = child::lay(usize::try_from(kept).unwrap_or(1), home, pause);
+            raced(&mut run, lay, plays, &mut rng);
+        }
+    }
 }

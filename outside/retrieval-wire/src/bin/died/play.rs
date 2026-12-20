@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -161,6 +161,108 @@ pub fn play_as(dir: &Path, lay: Lay, death: &Death, who: &str, contents: &[Strin
         }
     }
     made.hits = hits(dir, contents, &mut made.files);
+    clear(dir);
+    made
+}
+
+#[derive(Debug, Default)]
+pub struct Raced {
+    pub marks: Vec<String>,
+    pub stamps: Vec<Vec<String>>,
+    pub out: Vec<u8>,
+    pub loss: Vec<String>,
+    pub row: Vec<String>,
+    pub code: Option<i32>,
+}
+
+fn cells(line: &str) -> Vec<String> {
+    line.trim_end().split('\t').map(str::to_owned).collect()
+}
+
+pub fn race(dir: &Path, lay: Lay, take: bool, lead: Duration, at: Duration) -> Raced {
+    drop(set(lay, &Store::Kept(dir.to_path_buf()), &child::ports()));
+    let exe = std::env::current_exe().expect("the program's own path");
+    let mut loser = Command::new(&exe)
+        .arg("loser")
+        .args(args(dir, lay))
+        .arg(if take { "take" } else { "cancel" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the second process starts");
+    let answers = loser.stdout.take().expect("the second process's output");
+    let mut answers = BufReader::new(answers);
+    let mut line = String::new();
+    let _ = answers.read_line(&mut line);
+    let mut caller = Command::new(&exe)
+        .arg("caller")
+        .args(args(dir, lay))
+        .arg("-")
+        .env("DIED_STAMPS", "1")
+        .env("DIED_WAIT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the caller starts");
+    let errors = caller.stderr.take().expect("the caller's standard error");
+    let mut output = caller.stdout.take().expect("the caller's standard output");
+    let (send, marks) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(errors).lines().map_while(Result::ok) {
+            let _ = send.send((line, Instant::now()));
+        }
+    });
+    let taker = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = output.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut made = Raced::default();
+    let mut first = loser.stdin.take();
+    let mut second = caller.stdin.take();
+    let gap = if at < lead {
+        lead - at
+    } else {
+        std::mem::swap(&mut first, &mut second);
+        at - lead
+    };
+    while let Ok((line, _)) = marks.recv() {
+        if let Some(stamp) = line.strip_prefix("stamp\t") {
+            made.stamps.push(cells(stamp));
+            continue;
+        }
+        let place = line.strip_prefix("mark\t").unwrap_or(&line).to_owned();
+        if place == "ready" {
+            let began = Instant::now();
+            if let Some(mut pipe) = first.take() {
+                let _ = pipe.write_all(b"go\n");
+            }
+            while began.elapsed() < gap {
+                std::hint::spin_loop();
+            }
+            if let Some(mut pipe) = second.take() {
+                let _ = pipe.write_all(b"go\n");
+            }
+        }
+        made.marks.push(place);
+    }
+    made.code = caller.wait().expect("the caller ends").code();
+    let _ = reader.join();
+    made.out = taker.join().unwrap_or_default();
+    drop((first, second));
+    line.clear();
+    let _ = answers.read_line(&mut line);
+    made.loss = cells(&line);
+    let _ = loser.wait();
+    let found = Command::new(&exe)
+        .arg("row")
+        .args(args(dir, lay))
+        .arg("-")
+        .output()
+        .expect("the row's reader starts");
+    made.row = cells(&String::from_utf8_lossy(&found.stdout));
     clear(dir);
     made
 }

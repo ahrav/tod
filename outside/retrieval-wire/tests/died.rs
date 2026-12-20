@@ -112,3 +112,32 @@ fn the_judge_is_red_for_a_caller_that_puts_exposed_behind_its_hand_on() {
         assert_eq!(column(ahead, 21), "none", "{ahead}");
     }
 }
+
+#[test]
+fn a_loss_from_a_second_process_ends_the_call_with_the_kernels_answer_or_returns_behind_it() {
+    let out = Command::new(env!("CARGO_BIN_EXE_died"))
+        .args(["race", env!("CARGO_TARGET_TMPDIR"), "6", "1", "0", "1"])
+        .output()
+        .expect("the program starts");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("the output is text");
+    let data = |line: &&str| line.starts_with("race\t") && column(line, 1) != "kept claims";
+    let rows: Vec<&str> = text.lines().filter(data).collect();
+    assert_eq!(rows.len(), 4, "{text}");
+    let count = |line: &str, at: usize| column(line, at).parse::<u64>().unwrap_or(u64::MAX);
+    for line in rows {
+        assert_eq!((column(line, 5), column(line, 6)), ("6", "6"), "{line}");
+        assert_eq!(
+            (column(line, 7), column(line, 9)),
+            ("none", "none"),
+            "{line}"
+        );
+        for at in 16..=21 {
+            assert_eq!(column(line, at), "0", "column {at} of {line}");
+        }
+        let ended = count(line, 8) + count(line, 10) + count(line, 12) + count(line, 14);
+        assert_eq!(ended, 6, "{line}");
+        assert_eq!(column(line, 22), "6", "{line}");
+        assert_eq!(count(line, 23), 6 - count(line, 8), "{line}");
+    }
+}
