@@ -216,6 +216,11 @@ binary's step will meet stores that stand, and this step is the first that chang
   at `42a435f9` read 12.6 to 14.8 ms, 490.8 to 533.9 ms and 3,461 to 3,558 ms, and form Ln at `585fb8a2` read
   12.2 to 14.5 ms, 603.6 to 613.4 ms and 3,524 to 3,548 ms. The times include the fill's second write of each
   pending row. The six measures run on stores made at layout 3 and do not see the step.
+- With the budget for both pending steps (`5d446529`), three warm-file runs of the same layout-2 fixtures took
+  15.3, 10.5 and 14.2 ms for 389,120 bytes; 563.0, 561.1 and 562.4 ms for 32,841,728 bytes; and 2,983.7,
+  2,948.8 and 2,973.1 ms for 268,668,928 bytes. The one-minute load average at the start of each open ranged
+  from 2.34 to 2.82. Other verification work shared the host. These times describe the migration; they do not
+  grade the six measures.
 
 The limit for the step that comes next: a later layout step that makes an index anew on a standing store reads the
 whole table under the write lock, so its ticket weighs a read of the file ahead of the lock, or a form that walks
