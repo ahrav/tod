@@ -73,6 +73,11 @@ the root's sync of `create`, and both of the block's syncs go through it. A put 
 sync; the base's line compiled for tests alone that swapped the log's descriptor at the last sync leaves, so the
 shipped block and the tested block are the same lines.
 
+The block's statements, `PRAGMA main.page_size`, `BEGIN IMMEDIATE`, `ROLLBACK`, `PRAGMA busy_timeout` and
+`PRAGMA main.wal_checkpoint(TRUNCATE)`, are statements of a first use, as those of an open in
+`408-the-three-stores-keep-their-statements-compiled.md`: each stays compiled at each use, none has the text of the
+probe, the upsert or the read of `get`, and the blob store keeps the 3 texts that entry counts.
+
 ## How the step reads the index header
 
 Each fact is read in the engine's source, SQLite 3.54.1 as the workspace's binding compiles it; lines are
