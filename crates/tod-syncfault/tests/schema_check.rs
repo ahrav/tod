@@ -464,3 +464,110 @@ fn a_vacuum_by_a_second_process_leaves_the_handle_usable() {
     );
     usable(name, &records, &store);
 }
+
+const TRUNCATE: &str = "PRAGMA main.wal_checkpoint(TRUNCATE)";
+
+#[test]
+fn a_trigger_added_by_a_peer_that_then_truncates_the_log_quarantines_the_next_commit() {
+    let name = "truncate-trigger";
+    let (records, store) = store_of(name);
+    let other = peer(&records);
+    other
+        .execute_batch(&format!("{TRIGGER}; {TRUNCATE}"))
+        .expect("add the trigger");
+    drop(other);
+    let log = records.join(format!("{FILE_NAME}-wal"));
+    assert_eq!(
+        fs::metadata(log).expect("the log").len(),
+        0,
+        "{name}: the log is empty"
+    );
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_stored_text_edited_by_a_peer_that_then_truncates_the_log_quarantines_the_next_commit() {
+    let name = "truncate-edit";
+    let (records, store) = store_of(name);
+    let other = peer(&records);
+    let before = cookie(&other);
+    other
+        .execute_batch(&format!("PRAGMA writable_schema = ON; {EDIT}; {TRUNCATE}"))
+        .expect("edit the stored text");
+    assert_eq!(cookie(&other), before, "{name}: the cookie stands");
+    drop(other);
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_truncating_checkpoint_by_a_peer_leaves_the_handle_usable() {
+    let name = "truncate-alone";
+    let (records, store) = store_of(name);
+    peer(&records)
+        .execute_batch(TRUNCATE)
+        .expect("truncate the log");
+    usable(name, &records, &store);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_behind_a_refused_commit_quarantines_the_next_commit() {
+    let name = "behind-a-conflict";
+    let (records, store) = store_of(name);
+    let conflict = store.commit(put(1));
+    assert_eq!(
+        conflict,
+        Err(CommitError::Conflict(subject(1).key())),
+        "{name}: the put of a held key"
+    );
+    assert!(
+        store.fault().is_none(),
+        "{name}: a conflict leaves no fault"
+    );
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_quarantines_the_next_commit_of_each_of_two_handles() {
+    let name = "two-handles";
+    let (records, first) = store_of(name);
+    let second = SqliteStore::open(&records, clock()).expect("open a second handle");
+    assert_eq!(
+        second.commit(put(5)),
+        Ok(()),
+        "{name}: the second handle commits"
+    );
+    assert_eq!(
+        first.commit(put(6)),
+        Ok(()),
+        "{name}: the first handle commits behind it"
+    );
+    assert_eq!(
+        second.commit(put(7)),
+        Ok(()),
+        "{name}: the second handle commits again"
+    );
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    refused(name, &records, &first);
+    assert_eq!(
+        second.commit(put(8)),
+        Err(CommitError::Unavailable),
+        "{name}: the second handle"
+    );
+    let fault = second
+        .fault()
+        .map(|fault| (fault.phase(), fault.class(), fault.code()));
+    assert_eq!(
+        fault,
+        Some((Phase::Meta, ErrorClass::Other, 0)),
+        "{name}: the second handle's fault"
+    );
+    assert!(
+        !held(&records, 8),
+        "{name}: the second handle's put is absent"
+    );
+}
