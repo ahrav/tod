@@ -201,7 +201,7 @@ fn store_with_rows(name: &str) -> (PathBuf, Vec<Row>) {
 fn a_second_step_moves_a_store_that_holds_rows() {
     let (dir, held) = store_with_rows("second-step");
     let steps = after_steps(&[SECOND_STEP]);
-    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 4");
+    let store = SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 5");
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
@@ -220,7 +220,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
 }
 
 /// A store of layout 1 that holds a record is refused for the least populated layout, 2, also where the step list
-/// runs to layout 4, and the refusal writes nothing.
+/// runs to layout 5, and the refusal leaves the store unchanged.
 #[test]
 fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
     use std::os::unix::fs::DirBuilderExt;
@@ -302,7 +302,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     assert_eq!(before.2, (1, 4, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
-    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 3");
+    SqliteStore::open(&dir, clock()).expect("the store still opens at layout 4");
     remove(&dir);
 }
 
@@ -597,7 +597,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     let (dir, _) = store_with_rows("recheck");
     let three = after_steps(&[REPEATABLE_STEP, THIRD_STEP]);
     let two = after_steps(&[REPEATABLE_STEP]);
-    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 5"));
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &three).expect("move to layout 6"));
     let stale = connect(&dir);
     let writer = connect(&dir);
     writer
@@ -634,7 +634,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
     assert_eq!(
         found,
         Ok((6, 2)),
-        "the store already at layout 5 needs no step"
+        "the store already at layout 6 needs no step"
     );
     assert_eq!(
         data_version(),
@@ -767,7 +767,7 @@ fn raise_in_one_transaction(seen: &[String]) -> bool {
 fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
     let (dir, held) = store_with_rows("level-kept");
     let steps = after_steps(&[LEVEL_KEEPING_STEP]);
-    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 4"));
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 5"));
     connect(&dir)
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
@@ -801,7 +801,7 @@ fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
 fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
     let (dir, held) = store_with_rows("level-refused");
     let steps = after_steps(&[LEVEL_REFUSING_STEP]);
-    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 4"));
+    drop(SqliteStore::with_steps(connect(&dir), clock(), &steps).expect("move to layout 5"));
     connect(&dir)
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
