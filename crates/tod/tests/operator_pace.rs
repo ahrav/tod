@@ -7728,7 +7728,7 @@ struct Terms {
     over: u64,
 }
 
-const RULES: [&str; 32] = [
+const RULES: [&str; 33] = [
     "document-no-answer-twice",
     "document-status",
     "document-state",
@@ -7760,6 +7760,7 @@ const RULES: [&str; 32] = [
     "one-look:unit-state",
     "a-minute-apart:gate-refused-rose",
     "observe:unread-above-0-at-two-status-reads",
+    "observe:unread-above-0-until-a-read-of-0",
     "one-look:unread-above-0",
 ];
 
@@ -7929,6 +7930,18 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
         if back(10_000).is_some_and(unread) {
             on.push("observe:unread-above-0-at-two-status-reads");
         }
+    }
+    let twice_above = |index: usize| {
+        let one = &looks[index];
+        let earlier = looks[..index].iter().rev();
+        let mut earlier = earlier.skip_while(|earlier| earlier.at + 10_000 > one.at);
+        unread(one) && earlier.next().is_some_and(unread)
+    };
+    let mut since_zero = (0..=at)
+        .rev()
+        .take_while(|index| looks[*index].unread() != Some(0));
+    if since_zero.any(twice_above) {
+        on.push("observe:unread-above-0-until-a-read-of-0");
     }
     debug_assert!(on.iter().all(|rule| RULES.contains(rule)));
     on
