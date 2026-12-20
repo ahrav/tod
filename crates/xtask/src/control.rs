@@ -8,9 +8,15 @@
 //! block's median to the second's. For each tree the report counts the ordered pairs whose shift exceeds each
 //! `--band`, split into `worse` and `better` by the measure's direction.
 //!
+//! Under `--order closed` a call runs as under `passes` and then runs every measure once more on the first
+//! tree. For each measure, two kept blocks of the first tree enclose each kept block of a later tree. The
+//! report reads each such block against the mean of the two enclosing medians. For a band that the distance
+//! between those two medians exceeds, the block's word is `void`.
+//!
 //! `--read <file>` takes the blocks from reports printed by this command or by `cargo xtask sensitivity`.
 //! A side labelled `<tree>-<number>` is a block of `<tree>`, each file is one call, and the header line of a
-//! report names the measure of the blocks below it.
+//! report names the measure of the blocks below it. With `--read`, `--order closed` adds a closed reading of
+//! the stored blocks.
 
 use std::io::Write;
 use std::ops::Range;
@@ -21,15 +27,17 @@ use crate::host::{self, Counters, Host};
 use crate::sensitivity::{Banded, Better, MEASURES, Side, banded, bench, spread};
 
 const USAGE: &str = "usage: cargo xtask control --measure <measure>... [--blocks <n>] [--runs <n>] \
-                     [--unread <n>] [--order blocks|turns|passes] [--band <percent>]... --tree <label> \
-                     <dir> [--set <NAME>=<value>]... [--tree <label> <dir> [--set <NAME>=<value>]...]...\n       \
-                     cargo xtask control [--band <percent>]... --read <file>...";
+                     [--unread <n>] [--order blocks|turns|passes|closed] [--band <percent>]... --tree \
+                     <label> <dir> [--set <NAME>=<value>]... [--tree <label> <dir> [--set \
+                     <NAME>=<value>]...]...\n       cargo xtask control [--band <percent>]... [--order \
+                     closed] --read <file>...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Order {
     Blocks,
     Turns,
     Passes,
+    Closed,
 }
 
 impl Order {
@@ -38,6 +46,7 @@ impl Order {
             Self::Blocks => "blocks",
             Self::Turns => "turns",
             Self::Passes => "passes",
+            Self::Closed => "closed",
         }
     }
 }
@@ -62,7 +71,7 @@ fn count(word: Option<&String>, least: usize) -> Option<usize> {
 }
 
 /// `--blocks` defaults to 20, `--runs` to 5, and `--unread` to 1. Each `--set` applies to the nearest
-/// preceding `--tree`. Read mode accepts only `--read` and `--band`.
+/// preceding `--tree`. Read mode accepts `--read`, `--band`, and `--order closed`.
 ///
 /// # Errors
 ///
@@ -102,9 +111,10 @@ pub fn plan(args: &[String]) -> Result<Plan, String> {
                     Some("blocks") => Order::Blocks,
                     Some("turns") => Order::Turns,
                     Some("passes") => Order::Passes,
+                    Some("closed") => Order::Closed,
                     _ => return Err(usage()),
                 };
-                (plan.order, sized) = (order, true);
+                (plan.order, sized) = (order, sized || order != Order::Closed);
             }
             "--band" => {
                 let band = rest.next().and_then(|band| band.parse::<f64>().ok());
@@ -178,13 +188,20 @@ pub fn slots(plan: &Plan, measures: Range<usize>) -> Vec<Slot> {
         };
         out.extend(std::iter::repeat_n(slot, times));
     };
-    if plan.order == Order::Passes {
+    if matches!(plan.order, Order::Passes | Order::Closed) {
         for (kept, passes, runs) in [(false, 1, plan.unread), (true, plan.blocks, plan.runs)] {
             for _ in 0..passes {
                 for tree in trees.clone() {
                     for measure in measures.clone() {
                         push(measure, tree, kept, runs);
                     }
+                }
+            }
+        }
+        if plan.order == Order::Closed {
+            for tree in trees.clone().take(1) {
+                for measure in measures.clone() {
+                    push(measure, tree, true, plan.runs);
                 }
             }
         }
@@ -324,26 +341,10 @@ fn tally(past: &mut [(f64, usize, usize)], before: f64, after: f64, better: Bett
     reason = "a count of blocks stays far below 2^52"
 )]
 fn against(blocks: &[Block], base: &str, tree: &str, better: Better, bands: &[f64]) -> Against {
-    let medians = |label: &str| -> Vec<(usize, f64)> {
-        let own = blocks.iter().filter(|block| block.tree == label);
-        own.filter_map(|block| Some((block.call, spread(&block.runs)?.median)))
-            .collect()
-    };
-    let (before, after) = (medians(base), medians(tree));
-    let mut calls: Vec<usize> = Vec::new();
-    for (call, _) in &before {
-        if !calls.contains(call) {
-            calls.push(*call);
-        }
-    }
     let mut past: Vec<(f64, usize, usize)> = bands.iter().map(|band| (*band, 0, 0)).collect();
     let mut shifts = Vec::new();
-    for call in calls {
-        let of = |read: &[(usize, f64)]| -> Vec<f64> {
-            let own = read.iter().filter(|(held, _)| *held == call);
-            own.map(|(_, median)| *median).collect()
-        };
-        for (before, after) in of(&before).into_iter().zip(of(&after)) {
+    for (before, after) in by_call(blocks, base, tree) {
+        for (before, after) in before.into_iter().zip(after) {
             shifts.push(shift(before, after));
             tally(&mut past, before, after, better);
         }
@@ -366,14 +367,99 @@ fn against(blocks: &[Block], base: &str, tree: &str, better: Better, bands: &[f6
     }
 }
 
-/// Returns one summary per tree, in the order each tree first appears in `blocks`.
-pub fn summaries(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<Summary> {
+/// `by_call` returns one entry per call with a `base` median: the `base` and `tree` block medians, each
+/// in input order. `by_call` orders calls by the first `base` block that yields a median for each call.
+fn by_call(blocks: &[Block], base: &str, tree: &str) -> Vec<(Vec<f64>, Vec<f64>)> {
+    let medians = |label: &str| -> Vec<(usize, f64)> {
+        let own = blocks.iter().filter(|block| block.tree == label);
+        own.filter_map(|block| Some((block.call, spread(&block.runs)?.median)))
+            .collect()
+    };
+    let (before, after) = (medians(base), medians(tree));
+    let mut calls: Vec<usize> = Vec::new();
+    for (call, _) in &before {
+        if !calls.contains(call) {
+            calls.push(*call);
+        }
+    }
+    let of = |read: &[(usize, f64)], call: usize| -> Vec<f64> {
+        let own = read.iter().filter(|(held, _)| *held == call);
+        own.map(|(_, median)| *median).collect()
+    };
+    let both = |call: usize| (of(&before, call), of(&after, call));
+    calls.into_iter().map(both).collect()
+}
+
+/// The trees of `blocks` in the order each first appears.
+fn trees_of(blocks: &[Block]) -> Vec<&str> {
     let mut trees: Vec<&str> = Vec::new();
     for block in blocks {
         if !trees.contains(&block.tree.as_str()) {
             trees.push(&block.tree);
         }
     }
+    trees
+}
+
+/// A closed pass holds three block medians in order: opening base, tree, and closing base.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pass {
+    pub opening: f64,
+    pub head: f64,
+    pub closing: f64,
+}
+
+impl Pass {
+    pub const fn level(&self) -> f64 {
+        f64::midpoint(self.opening, self.closing)
+    }
+
+    pub fn apart(&self) -> f64 {
+        (100.0 * (self.closing - self.opening) / self.level()).abs()
+    }
+
+    pub fn shift(&self) -> f64 {
+        shift(self.level(), self.head)
+    }
+
+    /// `word` returns `void` when `apart` exceeds `band`; otherwise, `banded` classifies the change from
+    /// `level` to `head`.
+    pub fn word(&self, better: Better, band: f64) -> &'static str {
+        if self.apart() > band {
+            return "void";
+        }
+        banded(self.level(), self.head, better, band).word()
+    }
+}
+
+/// `closed` counts the block medians of `base` and of `tree` in each call. Where `base` has one more than
+/// `tree`, pass `n` takes the `base` medians `n` and `n + 1`, counted from 1, so each closing median opens
+/// the next pass. Where `base` has twice as many as `tree`, pass `n` takes the `base` medians `2n - 1` and
+/// `2n`. A call with any other pair of counts adds zero passes.
+pub fn closed(blocks: &[Block], base: &str, tree: &str) -> Vec<Pass> {
+    let mut passes = Vec::new();
+    for (before, after) in by_call(blocks, base, tree) {
+        let step = if before.len() == after.len() + 1 {
+            1
+        } else if before.len() == 2 * after.len() {
+            2
+        } else {
+            continue;
+        };
+        for (at, head) in after.into_iter().enumerate() {
+            passes.push(Pass {
+                opening: before[step * at],
+                head,
+                closing: before[step * at + 1],
+            });
+        }
+    }
+    passes
+}
+
+/// Returns one summary per tree, in the order each tree first appears in `blocks`.
+pub fn summaries(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<Summary> {
+    let trees = trees_of(blocks);
     let summary = |tree: &str| {
         let own = blocks.iter().filter(|block| block.tree == tree);
         let read: Vec<(usize, _)> = own
@@ -530,6 +616,45 @@ pub fn summary_lines(summaries: &[Summary]) -> Vec<String> {
     out
 }
 
+pub fn closed_lines(blocks: &[Block], better: Better, bands: &[f64]) -> Vec<String> {
+    let trees = trees_of(blocks);
+    let mut out = Vec::new();
+    let Some((base, later)) = trees.split_first() else {
+        return out;
+    };
+    for tree in later {
+        let passes = closed(blocks, base, tree);
+        for (at, pass) in passes.iter().enumerate() {
+            let words = bands
+                .iter()
+                .map(|band| format!(", {band}%: {}", pass.word(better, *band)));
+            let words: String = words.collect();
+            out.push(format!(
+                "{tree} pass {}: {:+.3}% against the mean of two blocks of {base} that stand {:.3}% \
+                 apart{words}",
+                at + 1,
+                pass.shift(),
+                pass.apart()
+            ));
+        }
+        let count = |band: f64, word: &str| {
+            let read = passes.iter().filter(|pass| pass.word(better, band) == word);
+            read.count()
+        };
+        let past = bands.iter().map(|band| {
+            let (worse, improved) = (count(*band, "worse"), count(*band, "better"));
+            let void = count(*band, "void");
+            format!(", past {band}%: {worse} worse {improved} better {void} void")
+        });
+        let past: String = past.collect();
+        let count = passes.len();
+        out.push(format!(
+            "{tree} against {base} closed: {count} passes{past}"
+        ));
+    }
+    out
+}
+
 /// One measure's direction and blocks.
 pub type Read = (&'static str, Better, Vec<Block>);
 
@@ -614,7 +739,7 @@ fn run(plan: &Plan) -> u8 {
     let clock = Instant::now();
     let all = 0..plan.measures.len();
     let walks: Vec<Range<usize>> = match plan.order {
-        Order::Passes => vec![all],
+        Order::Passes | Order::Closed => vec![all],
         Order::Blocks | Order::Turns => all.map(|measure| measure..measure + 1).collect(),
     };
     for walk in walks {
@@ -639,6 +764,9 @@ fn run(plan: &Plan) -> u8 {
             )]);
             print(&block_lines(done));
             print(&summary_lines(&summaries(done, better, &plan.bands)));
+            if plan.order == Order::Closed {
+                print(&closed_lines(done, better, &plan.bands));
+            }
         }
         if let Some((measure, failure)) = failure {
             let measure = plan.measures[measure].0;
@@ -665,6 +793,9 @@ fn replay(plan: &Plan) -> u8 {
                     plan.read.len()
                 )]);
                 print(&summary_lines(&summaries(blocks, *better, &plan.bands)));
+                if plan.order == Order::Closed {
+                    print(&closed_lines(blocks, *better, &plan.bands));
+                }
             }
             0
         }
@@ -694,8 +825,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Block, Order, Plan, Slot, USAGE, block_lines, blocks, parse, plan, slots, summaries,
-        summary_lines,
+        Block, Order, Pass, Plan, Slot, USAGE, block_lines, blocks, closed, closed_lines, parse,
+        plan, slots, summaries, summary_lines,
     };
     use crate::host::{Counters, Host};
     use crate::sensitivity::{Better, Side};
@@ -756,6 +887,7 @@ mod tests {
             ("blocks", Order::Blocks),
             ("turns", Order::Turns),
             ("passes", Order::Passes),
+            ("closed", Order::Closed),
         ] {
             let line = format!("--measure hot_bytes --order {word} --tree tip /a");
             let found = plan(&words(&line)).expect("a plan with an order");
@@ -766,6 +898,8 @@ mod tests {
         assert_eq!(read.read, [PathBuf::from("a.txt"), PathBuf::from("b.txt")]);
         assert_eq!((read.measures.len(), read.trees.len()), (0, 0));
         assert_eq!(read.bands, [0.0]);
+        let stored = plan(&words("--read a.txt --order closed")).expect("a plan that reads closed");
+        assert_eq!((stored.order, stored.read.len()), (Order::Closed, 1));
     }
 
     #[test]
@@ -790,6 +924,9 @@ mod tests {
             "--measure hot_bytes --order pass --tree tip /a",
             "--measure hot_bytes --tree tip /a --order",
             "--read a.txt --order turns",
+            "--read a.txt --order passes",
+            "--read a.txt --order closed --blocks 2",
+            "--read a.txt --order turns --order closed",
             "--read",
             "--read a.txt --measure hot_bytes",
             "--read a.txt --tree tip /a",
@@ -1217,5 +1354,156 @@ mod tests {
         ];
         let read = parse(&[report.concat().join("\n")]).expect("the report reads back");
         assert_eq!(read, [("burst_intake", Better::Higher, done.to_vec())]);
+    }
+
+    #[test]
+    fn a_closed_call_ends_with_a_block_of_the_first_tree() {
+        let line = "--measure burst_intake --measure hot_bytes --blocks 2 --runs 2 --order closed --tree a /a \
+                    --tree b /b";
+        let mut plan = plan(&words(line)).expect("a closed plan of two trees");
+        assert_eq!(plan.order, Order::Closed);
+        assert_eq!(
+            slot_words(&plan, 0..2),
+            "a0? a1? b0? b1? a0 a0 a1 a1 b0 b0 b1 b1 a0 a0 a1 a1 b0 b0 b1 b1 a0 a0 a1 a1"
+        );
+        plan.unread = 0;
+        plan.blocks = 1;
+        assert_eq!(slot_words(&plan, 1..2), "a1 a1 b1 b1 a1 a1");
+        let mut next = 0.0;
+        let mut run = |_: usize, _: &Side| {
+            next += 1.0;
+            Ok(next)
+        };
+        let (done, failure) = blocks(&plan, 0..2, &mut run, &mut unsampled);
+        assert_eq!(failure, None);
+        let first = [
+            block("a", 0, &[1.0, 2.0]),
+            block("b", 0, &[5.0, 6.0]),
+            block("a", 0, &[9.0, 10.0]),
+        ];
+        let second = [
+            block("a", 0, &[3.0, 4.0]),
+            block("b", 0, &[7.0, 8.0]),
+            block("a", 0, &[11.0, 12.0]),
+        ];
+        assert_eq!(done, [first, second]);
+    }
+
+    fn pass(opening: f64, head: f64, closing: f64) -> Pass {
+        Pass {
+            opening,
+            head,
+            closing,
+        }
+    }
+
+    #[test]
+    fn a_pass_reads_its_block_against_the_mean_of_the_two_base_blocks() {
+        let read = pass(100.0, 99.0, 102.0);
+        assert!(near(read.level(), 101.0), "{}", read.level());
+        assert!(near(read.apart(), 200.0 / 101.0), "{}", read.apart());
+        assert!(near(read.shift(), -200.0 / 101.0), "{}", read.shift());
+        assert_eq!(read.word(Better::Higher, 2.0), "same");
+        assert_eq!(read.word(Better::Higher, 1.98), "void");
+        let moved = pass(100.0, 98.5, 100.0);
+        let words = [
+            moved.word(Better::Higher, 1.0),
+            moved.word(Better::Lower, 1.0),
+            moved.word(Better::Higher, 1.5),
+        ];
+        assert_eq!(words, ["worse", "better", "same"]);
+    }
+
+    #[test]
+    fn a_pass_is_void_where_the_two_base_blocks_stand_apart_past_the_band() {
+        let started = pass(100.0, 98.2, 98.2);
+        assert!(near(started.apart(), 180.0 / 99.1), "{}", started.apart());
+        assert_eq!(started.word(Better::Higher, 1.0), "void");
+        assert_eq!(started.word(Better::Higher, 2.0), "same");
+        let ended = pass(98.2, 98.2, 100.0);
+        assert_eq!(ended.word(Better::Higher, 1.0), "void");
+        assert_eq!(ended.word(Better::Lower, 1.0), "void");
+        let edge = pass(99.5, 100.0, 100.5);
+        assert_eq!(
+            (edge.apart(), edge.word(Better::Higher, 1.0)),
+            (1.0, "same")
+        );
+        let between = pass(100.0, 98.2, 100.0);
+        assert_eq!(between.word(Better::Higher, 1.0), "worse");
+    }
+
+    #[test]
+    fn a_closed_reading_takes_shared_or_own_base_blocks_call_by_call() {
+        let shared = [
+            block("base", 0, &[100.0]),
+            block("head", 0, &[101.0]),
+            block("base", 0, &[102.0]),
+            block("head", 0, &[103.0]),
+            block("base", 0, &[104.0]),
+        ];
+        assert_eq!(
+            closed(&shared, "base", "head"),
+            [pass(100.0, 101.0, 102.0), pass(102.0, 103.0, 104.0)]
+        );
+        let own = [
+            block("base", 1, &[1.0]),
+            block("head", 1, &[2.0]),
+            block("base", 1, &[3.0]),
+            block("base", 1, &[5.0]),
+            block("head", 1, &[6.0]),
+            block("base", 1, &[7.0]),
+        ];
+        assert_eq!(
+            closed(&own, "base", "head"),
+            [pass(1.0, 2.0, 3.0), pass(5.0, 6.0, 7.0)]
+        );
+        let both = [shared.to_vec(), own.to_vec()].concat();
+        let found = closed(&both, "base", "head");
+        assert_eq!((found.len(), found[3]), (4, pass(5.0, 6.0, 7.0)));
+        assert_eq!(closed(&shared[..4], "base", "head"), []);
+        assert_eq!(closed(&shared[..2], "base", "head"), []);
+        let mut unread = shared.to_vec();
+        unread[2].runs.clear();
+        assert_eq!(closed(&unread, "base", "head"), []);
+    }
+
+    #[test]
+    fn the_closed_lines_give_each_pass_with_its_words_and_read_back() {
+        let done = [
+            block("a", 0, &[100.0]),
+            block("b", 0, &[98.0]),
+            block("a", 0, &[100.0]),
+            block("b", 0, &[99.0]),
+            block("a", 0, &[98.0]),
+        ];
+        let lines = closed_lines(&done, Better::Higher, &[2.0, 1.0]);
+        let expected = [
+            "b pass 1: -2.000% against the mean of two blocks of a that stand 0.000% apart, 2%: same, 1%: \
+             worse",
+            "b pass 2: +0.000% against the mean of two blocks of a that stand 2.020% apart, 2%: void, 1%: \
+             void",
+            "b against a closed: 2 passes, past 2%: 0 worse 0 better 1 void, past 1%: 1 worse 0 better 1 \
+             void",
+        ];
+        assert_eq!(lines, expected);
+        let lower = closed_lines(&done, Better::Lower, &[1.0]);
+        assert_eq!(
+            lower[2],
+            "b against a closed: 2 passes, past 1%: 0 worse 1 better 1 void"
+        );
+        let header = "control burst_intake: higher is better, 2 blocks of 1 runs a tree, 0 unread, order \
+                      closed";
+        let summary = summary_lines(&summaries(&done, Better::Higher, &[2.0, 1.0]));
+        let report = [
+            vec![header.to_string()],
+            block_lines(&done),
+            summary,
+            lines.clone(),
+        ];
+        let read = parse(&[report.concat().join("\n")]).expect("the report reads back");
+        assert_eq!(read, [("burst_intake", Better::Higher, done.to_vec())]);
+        assert_eq!(closed_lines(&read[0].2, Better::Higher, &[2.0, 1.0]), lines);
+        let one = closed_lines(&done[..1], Better::Higher, &[2.0]);
+        assert_eq!(one, Vec::<String>::new());
     }
 }
