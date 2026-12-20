@@ -3,10 +3,10 @@ use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Deserializer};
-use tod_core::ports::wiring::Ports;
 use tod_listener_https::{Admission, Answer, Code};
 
-use super::{read, refused};
+use super::{Endpoints, read, refused};
+use crate::serve::status;
 use crate::{cli, operator};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -40,12 +40,8 @@ struct Ran {
 }
 
 /// `answer` returns HTTP 200 for every runner exit status; `exit` carries the command result.
-pub(crate) fn answer(
-    root: &Path,
-    ports: &Ports,
-    admission: &Admission,
-    body: &mut dyn Read,
-) -> Answer {
+pub(crate) fn answer(endpoints: &Endpoints, admission: &Admission, body: &mut dyn Read) -> Answer {
+    let (root, ports) = (&endpoints.root, &endpoints.ports);
     let bytes = match read(admission, body) {
         Ok(bytes) => bytes,
         Err(answer) => return answer,
@@ -55,9 +51,14 @@ pub(crate) fn answer(
     };
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let clock = ports.clock.clone();
+    let spooled = matches!(command, cli::Command::Status { .. }).then(|| {
+        let (failed, since) = endpoints.shown.failure();
+        status::read(&endpoints.spool, failed, since)
+    });
     let beside = operator::Beside {
         host: Some(Box::new(move || clock.now())),
         service: None,
+        spooled,
     };
     let exit = operator::run_with(&command, ports, &beside, &mut out, &mut err);
     let lines = |text: &[u8]| {

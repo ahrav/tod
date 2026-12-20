@@ -62,6 +62,8 @@ type SyncDir<'a> = &'a dyn Fn(&File) -> std::io::Result<()>;
 
 /// The store file's name inside the store directory.
 pub const FILE_NAME: &str = "store.db";
+/// The layout number that `layout::STEPS` reach.
+pub const LAYOUT: i64 = layout::STEPS.len() as i64;
 
 /// The suffixes of the engine's files beside the store file: the write-ahead log, its shared-memory index
 /// and the rollback journal.
