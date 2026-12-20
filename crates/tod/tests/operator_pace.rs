@@ -10014,13 +10014,18 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
     let only = std::env::var("TOD_READERS_ONLY").unwrap_or_default();
     let states = std::env::var("TOD_READERS_STATES").unwrap_or_else(|_| "cold,warm".to_owned());
     let head = Duration::from_millis(knob("TOD_READERS_HEAD_MS", 30));
+    let runs = knob("TOD_READERS_RUNS", 1);
     let mut ids: Vec<String> = Vec::new();
+    let mut inside = 0_u64;
     for (name, line) in &readers {
         if !only.is_empty() && !only.split(',').any(|one| one == *name) {
             continue;
         }
-        for state in states.split(',') {
-            let id = format!("reader-{name}-{state}");
+        let turns = states
+            .split(',')
+            .flat_map(|state| (0..runs).map(move |run| (state, run)));
+        for (state, run) in turns {
+            let id = format!("reader-{name}-{state}-{}-{run}", now_ms());
             let good = one_arrival(root, &side, &id, &mut ids);
             let word = (state == "status").then(|| timed_status(root));
             if let Some((took, word)) = word {
@@ -10076,11 +10081,13 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
                 (came, waiter.join().expect("the waiter ends"))
             });
             let reader_ms = ended_ms.load(Ordering::SeqCst);
+            let stood_inside = u64::try_from(came.1).unwrap_or(u64::MAX) < reader_ms;
+            inside += u64::from(stood_inside);
             println!(
-                "{label}: reader={name} state={state} arrival_good={good} logs={logs:?} \
+                "{label}: reader={name} state={state} run={run} arrival_good={good} logs={logs:?} \
                  reader_exit={:?} reader_ms={reader_ms} refused_starts={refused} \
                  first_refused_ms={first:?} last_refused_ms={last:?} the_good_start: \
-                 spawned_ms={} up_ms={} lines={said:?}",
+                 spawned_ms={} up_ms={} stood_inside_the_readers_run={stood_inside} lines={said:?}",
                 status.code(),
                 came.0,
                 came.1
@@ -10090,7 +10097,8 @@ fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_store
     let before = knob("TOD_READERS_HELD", 0);
     let rows = rows(root, &ids);
     println!(
-        "{label}: rows {}; arrivals of this case={} held before={before}",
+        "{label}: rows {}; arrivals of this case={} held before={before}; starts that stood inside a \
+         reader's run={inside}",
         rows.line(),
         ids.len()
     );
