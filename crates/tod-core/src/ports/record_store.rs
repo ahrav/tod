@@ -10709,6 +10709,10 @@ mod tests {
                 Fault::StoppedReadsOnlyThrough(DueIndex::OpenWaitDeadline),
                 "the stopped handle's whole due walk equals the live handle's: OpenWaitDeadline",
             ),
+            (
+                Fault::StoppedReadsOnlyThrough(DueIndex::AtRestartBound),
+                "the stopped handle's whole due walk equals the live handle's: AtRestartBound",
+            ),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);
@@ -10838,6 +10842,24 @@ mod tests {
                 "the refusal of {fault:?} names the rule: {text}"
             );
         }
+    }
+
+    #[test]
+    fn the_second_suite_catches_a_live_due_read_of_one_time_alone_at_the_restart_bound() {
+        let inner = InMemoryRecordStore::new();
+        inner.set(Timestamp::from_millis(1_000));
+        let (worker, stopped) = (inner.worker(), inner.worker());
+        stopped.kill_after(0);
+        let fault = Fault::StoppedReadsOnlyThrough(DueIndex::AtRestartBound);
+        let live = Faulty::new(&inner, fault);
+        let call = AssertUnwindSafe(|| conformance_indexed(&live, &worker, &stopped, 1));
+        let refusal = std::panic::catch_unwind(call).expect_err("the suite refuses the store");
+        let text = refusal
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        let rule = "tasks at the restart bound: a walk through 1099511627775 in pages of 64 equals a filter of scan in time order";
+        assert!(text.contains(rule), "the refusal names the rule: {text}");
     }
 
     #[test]
