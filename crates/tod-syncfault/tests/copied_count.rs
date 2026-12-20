@@ -608,3 +608,15 @@ fn first_use_keeps_each_acknowledged_rewrite_beside_a_process_that_copied_the_de
         "first use answered {answer:?}; reads {reads:?}"
     );
 }
+
+#[test]
+fn first_use_admits_a_whole_store_after_a_recovery_and_a_copy_that_both_follow_the_eviction() {
+    let base = Base::make("device-recovered", true, &[LOW]);
+    base.drop_pages();
+    let second = engine(&base.root());
+    assert_eq!(row(&second, FULL), (0, 4, 4));
+    let step = opened(&base.root());
+    assert_eq!(admitted(&step), Ok(false));
+    let whole = Ok([base.acknowledged, 1]);
+    assert_eq!(base.reads(step), [whole.clone(), whole]);
+}
