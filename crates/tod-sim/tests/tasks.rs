@@ -100,6 +100,12 @@ mod sim {
     mod i3 {
         graded!(waits_settle_once_under_racing_settlers);
     }
+    mod i4 {
+        graded!(
+            a_bind_and_a_send_commit_under_the_stored_authority,
+            tod_sim::cases::all()
+        );
+    }
     mod i6 {
         graded!(two_workers_crash_one_other_finishes);
         graded!(stale_holder_is_fenced_inside_a_verb);
@@ -111,6 +117,45 @@ mod sim {
             tod_sim::replay_cases::CASES
         );
     }
+}
+
+#[test]
+fn each_listed_case_outside_the_burst_scenario_is_a_test_of_this_file() {
+    let list = |only_ignored: bool| {
+        let exe = std::env::current_exe().expect("the test binary");
+        let mut command = std::process::Command::new(exe);
+        command.args(["--list", "--format", "terse"]);
+        if only_ignored {
+            command.arg("--ignored");
+        }
+        let listing = command.output().expect("list the tests of this binary");
+        assert!(listing.status.success(), "the listing failed: {listing:?}");
+        String::from_utf8(listing.stdout).expect("a listing in UTF-8")
+    };
+    let (listed, ignored) = (list(false), list(true));
+    let names = |listed: &str| -> Vec<String> {
+        let names = listed
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test"));
+        names.map(str::to_owned).collect()
+    };
+    let ignored = names(&ignored);
+    let tests: Vec<String> = names(&listed)
+        .into_iter()
+        .filter(|name| !ignored.contains(name))
+        .collect();
+    let burst = tod_sim::scenarios::burst::cases();
+    let graded = |name: &str| {
+        burst.iter().any(|case| case.name == name) || tests.iter().any(|test| test == name)
+    };
+    let cases = tod_sim::cases::all();
+    let missing: Vec<&str> = cases.iter().map(|case| case.name).collect();
+    let missing: Vec<&str> = missing.into_iter().filter(|name| !graded(name)).collect();
+    assert_eq!(
+        missing,
+        Vec::<&str>::new(),
+        "a replay command of these runs no test"
+    );
 }
 
 use tod_sim::replay_cases::{ALL_WORDS, ALL_WORDS_SHAPE};

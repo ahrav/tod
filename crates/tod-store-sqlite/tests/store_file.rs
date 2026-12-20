@@ -28,7 +28,7 @@ const RECORD: &str = "CREATE TABLE \"record\" (
   kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
   delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
   operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB, wait_task BLOB,
-  claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL,
+  claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL, at_restart_bound BLOB,
   PRIMARY KEY (kind, key),
   CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
   CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
@@ -44,7 +44,15 @@ const INDEXES_1: [&str; 4] = [
     "CREATE INDEX record_pending_source ON record (pending_source, pending_since) WHERE pending_source IS NOT NULL",
 ];
 
-const CREATED_SCHEMA: [(&str, &str, &str, Option<&str>); 15] = [
+const CREATED_SCHEMA: [(&str, &str, &str, Option<&str>); 16] = [
+    (
+        "index",
+        "record_at_restart_bound",
+        "record",
+        Some(
+            "CREATE INDEX record_at_restart_bound ON record (at_restart_bound, key, kind) WHERE at_restart_bound IS NOT NULL",
+        ),
+    ),
     (
         "index",
         "record_child_of",
@@ -276,7 +284,7 @@ fn created_schema_equals_the_pinned_rows() {
             })
             .expect("meta"),
     );
-    assert_eq!(header, (0x546F_6452, 3, "wal".to_owned(), (1, 3, 2, 0)));
+    assert_eq!(header, (0x546F_6452, 4, "wal".to_owned(), (1, 4, 2, 0)));
     drop(store);
     drop(statement);
     drop(connection);
@@ -612,7 +620,7 @@ fn the_earlier_reason_wins_when_two_hold() {
         (
             "newer_and_delete",
             "PRAGMA user_version = 5; PRAGMA journal_mode = DELETE;",
-            OpenError::NewerLayout { found: 5, known: 3 },
+            OpenError::NewerLayout { found: 5, known: 4 },
         ),
         (
             "delete_and_analyzed",
@@ -874,7 +882,7 @@ fn open_refuses_a_level_1_store_whose_log_has_a_second_link() {
         .expect("lower the form level");
     assert_eq!(
         layout_of(&file),
-        (pinned_schema(), 3, (1, 3, 1, 0)),
+        (pinned_schema(), 4, (1, 4, 1, 0)),
         "the fixture stands at form level 1"
     );
     let bytes = vec![0x5a_u8; 8192];
@@ -1549,7 +1557,6 @@ fn pinned_schema() -> Vec<(String, String, String, Option<String>)> {
         .collect()
 }
 
-/// A hand-built empty store of layout 1 opens and moves to layout 3, in either UTF-16 encoding.
 #[test]
 fn a_store_in_utf16_opens() {
     let mut case =
@@ -1565,8 +1572,8 @@ fn a_store_in_utf16_opens() {
         drop(store);
         assert_eq!(
             layout_of(&path),
-            (pinned_schema(), 3, (1, 3, 2, 0)),
-            "{encoding}: the empty store moves to layout 3"
+            (pinned_schema(), 4, (1, 4, 2, 0)),
+            "{encoding}: the empty store moves to layout 4"
         );
     }
     case.remove();
@@ -1699,9 +1706,9 @@ fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteSto
         };
         edit(&format!(
             "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = {level};
-             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES ({second}, 3, {level}, 0);"
+             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES ({second}, 4, {level}, 0);"
         ));
-        let mut planted = vec![(1, 3, level, 0), (second, 3, level, 0)];
+        let mut planted = vec![(1, 4, level, 0), (second, 4, level, 0)];
         planted.sort_unstable();
         assert_eq!(meta_rows(&file), planted, "{name}: the fixture's two rows");
         let before = listing(&dir);
@@ -1709,7 +1716,7 @@ fn a_second_meta_row_is_refused(case: &str, enter: fn(&Path) -> Result<SqliteSto
         assert_eq!(listing(&dir), before, "{name}");
         edit(&format!("DELETE FROM meta WHERE id = {second}"));
         drop(enter(&dir).expect(&name));
-        assert_eq!(meta_rows(&file), [(1, 3, 2, 0)], "{name}: the one row");
+        assert_eq!(meta_rows(&file), [(1, 4, 2, 0)], "{name}: the one row");
     }
     case.remove();
 }
@@ -1799,7 +1806,7 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         "newer_layout",
         "rollback_mode",
         "analyzed",
-        "meta_layout_4",
+        "meta_layout_5",
         "damaged",
         "good",
     ] {
@@ -1818,8 +1825,8 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         ("no_layout", "PRAGMA user_version = 0", OpenError::NoLayout),
         (
             "newer_layout",
-            "PRAGMA user_version = 4",
-            OpenError::NewerLayout { found: 4, known: 3 },
+            "PRAGMA user_version = 5",
+            OpenError::NewerLayout { found: 5, known: 4 },
         ),
         (
             "rollback_mode",
@@ -1828,8 +1835,8 @@ fn from_connection_keeps_the_callers_hook_and_a_refusal_attempts_no_write() {
         ),
         ("analyzed", "ANALYZE", OpenError::Schema),
         (
-            "meta_layout_4",
-            "UPDATE meta SET layout = 4",
+            "meta_layout_5",
+            "UPDATE meta SET layout = 5",
             OpenError::Meta,
         ),
     ] {
@@ -2392,7 +2399,7 @@ fn a_damaged_schema_table_is_damaged_before_a_header_reason() {
     let tables: i64 = connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
         .expect("load the schema");
-    assert_eq!(tables, 15);
+    assert_eq!(tables, 16);
     Connection::open(reread.join(FILE_NAME))
         .and_then(|other| {
             other.execute_batch(
@@ -2718,7 +2725,7 @@ fn from_connection_refuses_schema_repair_mode() {
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
         .expect("load the schema in repair mode");
     assert_eq!(
-        objects, 15,
+        objects, 16,
         "repair mode loads the schema with its error suppressed"
     );
     assert!(
@@ -3358,8 +3365,8 @@ fn every_refusal_of_a_store_beside_a_log_keeps_the_store_file_and_the_log() {
         case(
             "newer_layout",
             Some(&edited(&parent, "newer", &base, "PRAGMA user_version = 5")),
-            OpenError::NewerLayout { found: 5, known: 3 },
-            Some(OpenError::NewerLayout { found: 5, known: 3 }),
+            OpenError::NewerLayout { found: 5, known: 4 },
+            Some(OpenError::NewerLayout { found: 5, known: 4 }),
         ),
         case(
             "schema",
@@ -3725,7 +3732,7 @@ fn the_second_step_adds_eight_nullable_blob_columns_on_a_fresh_store() {
     let dir = case.store("store");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
     let path = dir.join(FILE_NAME);
-    assert_eq!(layout_of(&path), (pinned_schema(), 3, (1, 3, 2, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 2, 0)));
     let connection = Connection::open(&path).expect("open a reader");
     let mut statement = connection
         .prepare(
@@ -3860,7 +3867,7 @@ fn a_populated_store_of_layout_1_is_refused_and_an_empty_one_moves() {
         .and_then(|connection| connection.execute_batch("DELETE FROM record"))
         .expect("delete the record");
     drop(SqliteStore::open(&dir, clock()).expect("the empty store moves"));
-    assert_eq!(layout_of(&path), (pinned_schema(), 3, (1, 3, 2, 0)));
+    assert_eq!(layout_of(&path), (pinned_schema(), 4, (1, 4, 2, 0)));
     case.remove();
 }
 

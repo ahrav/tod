@@ -21,6 +21,7 @@ pub const PER_WAIT_ROW: u32 = 31;
 pub const PER_EFFECT_ROW: u32 = 20;
 /// The liveness bound's port calls for each arrival, where the scenario plans no task.
 pub const PER_ARRIVAL: u32 = 6;
+pub const PER_FLOOR_ARRIVAL: u32 = 7;
 /// For a taskless scenario, each source that receives an arrival contributes `MIN_ARRIVALS` to the aggregate
 /// arrival floor.
 pub const MIN_ARRIVALS: usize = 2;
@@ -41,7 +42,7 @@ fn times(count: usize, each: u32) -> u32 {
 pub fn bound(expected: &ExpectedWork, arrivals: usize, sources: usize) -> u32 {
     let sum = if expected.tasks.is_empty() {
         let floor = MIN_ARRIVALS.saturating_mul(sources.max(1));
-        times(arrivals.max(floor), PER_ARRIVAL)
+        times(arrivals, PER_ARRIVAL).max(times(floor, PER_FLOOR_ARRIVAL))
     } else {
         let rows = expected.tasks.iter().flat_map(|task| &task.rows);
         let waits = rows
@@ -256,15 +257,15 @@ mod tests {
         );
         assert_eq!(bound(&none, 50, 2), 600, "the burst plan's largest size");
         assert_eq!(bound(&none, 20, 2), 240, "the burst plan's smallest size");
-        assert_eq!(bound(&none, 1, 1), 24, "one arrival counts as two");
+        assert_eq!(bound(&none, 1, 1), 28, "one arrival counts as two");
         assert_eq!(
             bound(&none, 2, 2),
-            48,
+            56,
             "one arrival on each of two sources counts as four"
         );
         assert_eq!(
             bound(&none, 0, 0),
-            24,
+            28,
             "a scenario with nothing planned has a bound above 0"
         );
     }
