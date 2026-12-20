@@ -90,9 +90,10 @@ Each fact is read in the source of the engine that the workspace's binding compi
 - The engine writes both copies under the write lock (`67846` to `67858`), and a reader that finds them unequal
   runs recovery under that lock (`69573`, `69668` to `69684`). Two copies that differ under the step's lock are no
   state the engine leaves, and the step refuses them. A reader takes a header only where its initialization byte,
-  `isInit` at byte 12, is set and the checksum of its first 40 bytes, over words in the host's byte order, equals
-  `aCksum`, the words at bytes 40 and 44 (`69576` to `69581`); the step requires the same, so it refuses a header
-  of zeros and one whose own checksum fails.
+  `isInit` at byte 12, is set, the checksum of its first 40 bytes, over words in the host's byte order, equals
+  `aCksum`, the words at bytes 40 and 44 (`69576` to `69581`), and its format version, `iVersion` at byte 0, is
+  3007000 (`69700`); the step requires the same three, so it refuses a header of zeros, one whose own checksum
+  fails and one of another format version.
 - A connection whose locking mode was exclusive at its first read of the log keeps the index in its own memory
   (`68626`, `67684`) and cannot leave that mode (`66370`). The kept connection is opened by the crate with no
   locking mode set, so it holds an index file. The connection of the open's check beside a log that holds bytes is
