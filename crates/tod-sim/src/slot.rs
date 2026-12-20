@@ -1485,7 +1485,7 @@ mod tests {
         }
 
         fn unread(scope: &mut Scope) {
-            scope.authority = Authority::empty();
+            *scope = granting(scope.id);
         }
 
         #[test]

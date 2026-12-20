@@ -164,7 +164,8 @@ impl World {
         host.record_store().set(start);
         let entropy = host.ports().entropy;
         let scope = || ScopeId::mint(start, entropy.next_u128());
-        let judges = (fixture.links > 0).then(|| CompartmentId::of(checked(scope())));
+        let judges = (fixture.links > 0).then(|| scope().ok_or(CommitError::Invalid));
+        let judges = judges.transpose()?.map(CompartmentId::of);
         let root = scope().ok_or(CommitError::Invalid)?;
         let scopes: Vec<ScopeId> = fixture.sources.iter().map(|_| checked(scope())).collect();
         let compartments = scopes.iter().copied().chain([root]).map(CompartmentId::of);
