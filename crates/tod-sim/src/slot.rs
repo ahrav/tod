@@ -1315,6 +1315,15 @@ pub fn changed(mark: &Mark, same: &[Key]) -> Tally {
     tally
 }
 
+pub fn rebound(moved: &[Key]) -> Tally {
+    const NAME: &str = "rebound";
+    let mut tally = rule(NAME, true);
+    for key in moved {
+        fail(&mut tally, NAME, "rebound.event", key.clone());
+    }
+    tally
+}
+
 /// `wakes` returns the expected post-settlement task given its pre-commit value: a `Waiting` task stands
 /// `Pending`, a `Running` task has `woken = true`, and tasks in other states retain their values. Every other
 /// field keeps its value.
@@ -2157,8 +2166,8 @@ mod tests {
         use super::super::{
             COMPOSED, Called, Counted, Found, Ground, Mark, PAST_ROOM, REREAD, ROOM, Refusal,
             UNCOUNTED, Unproven, admitted, answered, changed, commit_step, counted, denied,
-            finished, finished_by, found, grounds, planned, ranged, registration, reread, stepped,
-            steps, unproven, wakes, woke,
+            finished, finished_by, found, grounds, planned, ranged, rebound, registration, reread,
+            stepped, steps, unproven, wakes, woke,
         };
         use crate::ports::{Reading, SlotId, Verb};
         use crate::world::testing::{START, to};
@@ -2477,6 +2486,17 @@ mod tests {
             let stored = held(Waiting, false, 0);
             let tally = stepped(task(), Park, (None, Some(&stored)), false, &[], &[]);
             assert_eq!(concerns(&tally), [fails("stepped.task", &own)]);
+        }
+
+        #[test]
+        fn rebound_fails_each_event_whose_task_a_commit_changed() {
+            let kept = rebound(&[]);
+            assert_eq!((concerns(&kept), kept.premises["rebound"]), (vec![], 1));
+            let keys = [1, 2].map(|draw| Key::Event(event(draw, "k").id));
+            let moved = rebound(&keys);
+            let fails = |key: &Key| ("rebound.event", Concern::Key(key.clone()));
+            assert_eq!(concerns(&moved), keys.each_ref().map(fails));
+            assert_eq!(moved.premises["rebound"], 1);
         }
 
         #[test]

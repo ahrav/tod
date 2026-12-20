@@ -45,8 +45,8 @@ use crate::scenarios::{Push, Scenario, View};
 use crate::seed::{Streams, below};
 use crate::slot::{
     Attempt, Called, Counted, Evidence, Ground, Mark, Phase, Shared, SlotContext, admitted,
-    answered, changed, commit_step, counted, finished_by, grounds, ranged, registration, stepped,
-    woke,
+    answered, changed, commit_step, counted, finished_by, grounds, ranged, rebound, registration,
+    stepped, woke,
 };
 use crate::world::World;
 
@@ -1366,6 +1366,15 @@ impl Run {
         if let Some((mark, same)) = &rules.changed {
             fold(&mut scratch, ordinal, &after, changed(mark, same), None);
         }
+        if rules.rebound.0 > 0 {
+            fold(
+                &mut scratch,
+                ordinal,
+                &after,
+                rebound(&rules.rebound.1),
+                None,
+            );
+        }
         if let Some(settled) = &rules.woke {
             let (ahead, behind) = (settled.ahead.as_ref(), settled.behind.as_ref());
             let tally = woke(settled.task, ahead, behind, &settled.puts);
@@ -1544,6 +1553,7 @@ struct Rules {
     changed: Option<(Mark, Vec<Key>)>,
     woke: Option<witness::Settled>,
     stepped: Option<witness::Stepped>,
+    rebound: (usize, Vec<Key>),
     finished: Option<(Mark, usize, Option<Vec<Reading>>)>,
 }
 
@@ -2026,6 +2036,7 @@ impl Engine for Run {
             let mut rules = Rules::default();
             rules.woke.clone_from(&shown.settled);
             rules.stepped.clone_from(&shown.stepped);
+            rules.rebound.clone_from(&shown.rebound);
             if applied && matches!(mark.verb, Verb::SettleWait(..) | Verb::RegisterWait(_)) {
                 rules.changed = Some((mark.clone(), shown.same.clone()));
             }

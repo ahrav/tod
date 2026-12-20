@@ -1254,6 +1254,51 @@ fn the_payload_flag_of_a_call_follows_the_grant_of_its_blob_put() {
     assert_eq!(counted(&committed, witness::FENCED_TOO_LARGE), 1);
 }
 
+fn rebinding(moves: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, TaskId};
+    let mut done = false;
+    let role = holder(move |ctx, event, _| {
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let host = ctx.world().host().record_store();
+        let row = host.get(&Key::Event(event)).expect("a read");
+        let row = row.expect("the task's event");
+        let Record::Event(mut held) = row.record().clone() else {
+            panic!("an event row");
+        };
+        if moves {
+            held.task = TaskId::mint(super::STORE_START, 9);
+        }
+        let put = Transaction::new().put(Record::Event(held), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let answer = ctx.call(Verb::Bind(event), None, |_| {
+            store.commit(put).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_commit_that_gives_a_bound_event_another_task_fails_the_call_rule() {
+    let named = |report: &Report| {
+        let failure = report.failure.as_ref();
+        failure.is_some_and(|failure| failure.detail.contains("rebound.event"))
+    };
+    let moved = run(rebinding(true), CASE, 0, Oracle::On);
+    assert_eq!(moved.premises["rebound"], 1, "{}", moved.line());
+    assert!(named(&moved), "{:?}", moved.failure_text());
+    let kept = run(rebinding(false), CASE, 0, Oracle::On);
+    assert_eq!(kept.premises["rebound"], 1, "{}", kept.line());
+    assert!(!named(&kept), "{:?}", kept.failure_text());
+    let unjudged = run(rebinding(true), CASE, 0, Oracle::Off);
+    assert!(!named(&unjudged), "{:?}", unjudged.failure_text());
+}
+
 fn finishing() -> Verb {
     Verb::CommitStep {
         then: StepEnd::Finish,

@@ -478,6 +478,10 @@ pub(crate) struct Applied {
     pub(crate) settled: Option<Settled>,
     /// A `CommitStep` call's first applied commit sets `stepped` only if the commit puts the leased task.
     pub(crate) stepped: Option<Stepped>,
+    /// `rebound.0` counts events in `ahead.rows` that had a task before the commit. `rebound.1` holds the keys
+    /// where the post-commit `world.read` returns `None`, a non-event record, or an event with a different
+    /// `task` value.
+    pub(crate) rebound: (usize, Vec<Key>),
 }
 
 /// `unput` lists the keys from `ahead.intents` at whose destination the commit put no operation, and `replaced`
@@ -582,7 +586,19 @@ impl Applied {
             }
             _ => Vec::new(),
         };
+        let bound = |(key, record): &(Key, Record)| match record {
+            Record::Event(held) => held.task.map(|task| (key.clone(), task)),
+            _ => None,
+        };
+        let bound: Vec<(Key, TaskId)> = ahead.rows.iter().filter_map(bound).collect();
+        let moved = |(key, task): &&(Key, TaskId)| match world.read(key) {
+            Some(Record::Event(stored)) => stored.task != Some(*task),
+            _ => true,
+        };
+        let moved = bound.iter().filter(moved).map(|(key, _)| key.clone());
+        let rebound = (bound.len(), moved.collect());
         let mut shown = Self {
+            rebound,
             advanced: ahead.positions.into_iter().filter_map(advanced).collect(),
             same: ahead.rows.into_iter().filter_map(same).collect(),
             settled: settled.map(|(_, task, held)| Settled {
