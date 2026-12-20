@@ -9965,6 +9965,690 @@ fn log_bytes(root: &Path) -> Vec<(String, u64)> {
     sized.collect()
 }
 
+fn word_at(path: &Path, word: &str, hidden: &[(String, &str)]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg(word).arg(path).stdin(Stdio::null());
+    if word == "cancel" {
+        command.arg(NO_TASK);
+    }
+    for name in NAMES {
+        command.env_remove(name);
+    }
+    let output = command.output().expect("the built binary runs");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let mut err = String::from_utf8_lossy(&output.stderr)
+        .trim_end()
+        .to_owned();
+    for (from, to) in hidden {
+        err = err.replace(from, to);
+    }
+    format!(
+        "{word}: code={:?} lines={} err={err:?}",
+        output.status.code(),
+        out.lines().count()
+    )
+}
+
+#[test]
+fn a_word_beside_the_entry_reads_the_same_through_a_link_and_with_a_front_named() {
+    let label = "beside";
+    if std::env::var_os("TOD_BESIDE_WALK").is_none() {
+        return;
+    }
+    let (case, held, celled) = (
+        Case::new("beside-root"),
+        Case::new("beside-side"),
+        Case::new("beside-cell"),
+    );
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    build(root, &side);
+    let entry = root.join("var/tod/restoring");
+    let mut ids = Vec::new();
+    let good = one_arrival(root, &side, "ahead", &mut ids);
+    let data_link = held.root().join("data-link");
+    std::os::unix::fs::symlink(data(root), &data_link).expect("a link to data");
+    let root_link = held.root().join("root-link");
+    std::os::unix::fs::symlink(root, &root_link).expect("a link to the root");
+    let roots = [
+        ("data itself", data(root)),
+        ("a link to data", data_link.clone()),
+        (
+            "data under a link to the root",
+            root_link.join("var/tod/data"),
+        ),
+        ("data through two dots", root.join("var/tod/data/../data")),
+    ];
+    let hidden = [
+        (root.display().to_string(), "<root>"),
+        (held.root().display().to_string(), "<side>"),
+    ];
+    println!("{label}: a: a stopped root with one arrival handled good={good}");
+    for state in ["no entry", "the entry standing"] {
+        if state != "no entry" {
+            laid(&entry, "file");
+        }
+        for (name, path) in &roots {
+            let files = prints(&data(root));
+            let words = ["status", "pause", "resume", "cancel"];
+            let said: Vec<String> = words
+                .iter()
+                .map(|word| word_at(path, word, &hidden))
+                .collect();
+            let same = prints(&data(root)) == files;
+            println!(
+                "{label}: a: {state}: the word's root is {name}: {}; files_under_data_unchanged={same}",
+                said.join("; ")
+            );
+        }
+    }
+    lifted(&entry);
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("{label}: b: this host makes no private mount namespace; the part ran nothing");
+        return;
+    };
+    let process = Lives(Some(start(root, &side)));
+    let names = front_names(CELL_DATA);
+    let halt = AtomicBool::new(false);
+    let served = std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        let _halts = Halts(&halt);
+        for state in ["no entry", "the entry laid"] {
+            if state != "no entry" {
+                laid(&entry, "file");
+            }
+            let rounds = [
+                vec!["status", CELL_DATA],
+                vec!["pause", CELL_DATA],
+                vec!["status", CELL_DATA],
+                vec!["resume", CELL_DATA],
+                vec!["cancel", CELL_DATA, NO_TASK],
+            ];
+            for words in rounds {
+                let heard = cell.word((root, &side), &cell.client, "/", &names, &words);
+                println!(
+                    "{label}: b: beside a running service with a front named, {state}: tod {}: {}",
+                    words[0],
+                    heard.line()
+                );
+            }
+            let direct = word_through(&side, "status", None);
+            let direct = direct.map(|said| (said.exit, said.out.first().cloned()));
+            println!("{label}: b: {state}: a status through the endpoint: {direct:?}");
+        }
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends")
+    });
+    println!("{label}: b: the made front served {served} calls");
+    lifted(&entry);
+    process.end();
+    let good = one_arrival(root, &side, "behind", &mut ids);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: c: a last start with one arrival good={good}; rows {}",
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+fn said_by(line: &str) -> String {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(line).stdin(Stdio::null());
+    let output = command.output().expect("the shell runs");
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+fn opens_of(pid: u32) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(list) = fs::read_dir(format!("/proc/{pid}/fd")) {
+        for entry in list.flatten() {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                found.push(target.display().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+fn stands_at(root: &Path, pid: u32) -> &'static str {
+    let dir = data(root).display().to_string();
+    let under = format!("{dir}/");
+    let opens = opens_of(pid);
+    let lease = opens.iter().any(|target| *target == dir);
+    let stores = opens.iter().any(|target| target.starts_with(&under));
+    match (lease, stores) {
+        (_, true) => "stores-open",
+        (true, false) => "lease-alone",
+        (false, false) => "ahead-of-its-lease",
+    }
+}
+
+fn named_by_the_tools(root: &Path, pid: u32) -> String {
+    let shown = root.display().to_string();
+    let tod = format!("{shown}/var/tod");
+    let reads = [
+        ("fuser-data", format!("fuser {tod}/data")),
+        ("fuser-var-tod", format!("fuser {tod}")),
+        (
+            "fuser-each-file",
+            format!("find {tod}/data -type f -exec fuser {{}} +"),
+        ),
+        ("lsof-data", format!("lsof {tod}/data")),
+        ("lsof-tree", format!("lsof +D {tod}")),
+        (
+            "proc-fd-links",
+            format!("find /proc/[0-9]*/fd -lname '{tod}*' -printf '%h\\n'"),
+        ),
+    ];
+    let wanted = pid.to_string();
+    let names = |text: &str| {
+        let text = text.replace(&shown, "");
+        text.split(|sign: char| !sign.is_ascii_digit())
+            .any(|token| token == wanted)
+    };
+    let told = reads
+        .iter()
+        .map(|(name, line)| format!("{name}={}", names(&said_by(line))));
+    told.collect::<Vec<_>>().join(" ")
+}
+
+fn stamps(dir: &Path) -> Vec<(String, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut found = Vec::new();
+    if dir.is_dir() {
+        support::files_under(dir, &mut found);
+    }
+    found.sort();
+    let stamp = |path: &PathBuf| {
+        let meta = fs::symlink_metadata(path).ok()?;
+        let name = path.strip_prefix(dir).unwrap_or(path);
+        Some((
+            name.display().to_string(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ))
+    };
+    found.iter().filter_map(stamp).collect()
+}
+
+fn comes_inside(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < limit {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(POLL);
+    }
+    done()
+}
+
+fn group_killed(mut laying: std::process::Child) -> bool {
+    let group = format!("-{}", laying.id());
+    let mut kill = Command::new("kill");
+    kill.args(["-KILL", "--", &group]).stdin(Stdio::null());
+    let _ = kill.status();
+    let ended = laying.wait().expect("the laying is reaped");
+    std::thread::sleep(Duration::from_millis(20));
+    ended.success()
+}
+
+fn lay_line(tool: &str, copy: &Path, root: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let tod = root.join("var/tod");
+    let mut command = if tool == "tar" {
+        let mut command = Command::new("tar");
+        command.arg("-C").arg(&tod).arg("-xf").arg(copy);
+        command
+    } else {
+        let mut command = Command::new("rsync");
+        let from = format!("{}/", copy.display());
+        let to = format!("{}/", data(root).display());
+        command.arg("-a").arg(from).arg(to);
+        command
+    };
+    command.stdin(Stdio::null()).process_group(0);
+    command
+}
+
+#[test]
+fn a_put_back_by_the_unit_and_a_hosts_tools_ends_at_the_count_read_ahead_of_the_stop() {
+    let label = "tools";
+    if std::env::var_os("TOD_TOOLS_WALK").is_none() || !manager() {
+        return;
+    }
+    let (case, held) = (Case::new("tools-root"), Case::new("tools-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let shown = |path: &Path| path.display().to_string();
+    let (d, t) = (shown(&data(root)), shown(&tod));
+    let settings: Vec<String> = [
+        "Restart=always",
+        "RestartSec=5s",
+        "StartLimitIntervalSec=0",
+        "UMask=0077",
+    ]
+    .iter()
+    .map(|setting| (*setting).to_owned())
+    .collect();
+    let before = knob("TOD_TOOLS_BEFORE", 400);
+    let last = knob("TOD_TOOLS_LAST", 40);
+    let accepted = || health_through(&side).ok().and_then(|read| read.accepted);
+    let rests = || {
+        std::thread::sleep(Duration::from_millis(300));
+        comes_inside(Duration::from_secs(30), || at_rest(&side))
+    };
+    let mut ids: Vec<String> = Vec::new();
+    let lines = side.lines();
+    let mut unit = Unit::service("tools", &settings, root, &side);
+    until("the unit's first start", Duration::from_secs(60), || {
+        side.lines() > lines
+    });
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    ids.extend(burst_of(&side, "first-life", before, &taken));
+    until(
+        "the first life's arrivals end",
+        Duration::from_secs(120),
+        || accepted() == Some(before) && at_rest(&side),
+    );
+    let _ = rests();
+    let first = accepted();
+    let stop_ms = unit.stop();
+    println!(
+        "{label}: a: the first life: answered_202={} accepted={first:?}; systemctl stop took {stop_ms} \
+         ms; unit={}; health={}; logs={:?}",
+        ids.len(),
+        state_of(&unit.show()),
+        health_of(root),
+        log_bytes(root)
+    );
+    let lines = side.lines();
+    unit = Unit::service("tools", &settings, root, &side);
+    until("the unit's second start", Duration::from_secs(60), || {
+        side.lines() > lines
+    });
+    ids.extend(burst_of(&side, "second-life", last, &taken));
+    let early = accepted();
+    until(
+        "the second life's arrivals end",
+        Duration::from_secs(120),
+        || accepted() == Some(before + last) && at_rest(&side),
+    );
+    let _ = rests();
+    let ahead = accepted();
+    let through = word_through(&side, "status", None).map(|said| said.out.join(" | "));
+    let stop_ms = unit.stop();
+    println!(
+        "{label}: a: the second life: answered_202={} in all; accepted at the last answered post: \
+         {early:?}; the count ahead of the stop, at rest: \
+         accepted={ahead:?}; status through the endpoint: {through:?}; systemctl stop took {stop_ms} \
+         ms; unit={}; health={}; logs={:?}",
+        ids.len(),
+        state_of(&unit.show()),
+        health_of(root),
+        log_bytes(root)
+    );
+    let tools = ["tar", "rsync", "db-pattern", "no-log-pattern"];
+    let copy_of = |tool: &str, stop: &str| held.root().join(format!("copy-{tool}-{stop}"));
+    let copied = |tool: &str, stop: &str| {
+        let c = shown(&copy_of(tool, stop));
+        let line = match tool {
+            "tar" => format!("tar -C {t} -cf {c} data"),
+            "rsync" => format!("rsync -a {d}/ {c}/"),
+            "db-pattern" => {
+                format!("rsync -am --include='*/' --include='*.db' --exclude='*' {d}/ {c}/")
+            }
+            _ => format!("rsync -a --exclude='*-wal' --exclude='*-shm' {d}/ {c}/"),
+        };
+        let made = shell(&line);
+        let held_files = if tool == "tar" {
+            said_by(&format!("tar -tf {c} | grep -c -v '/$'"))
+                .trim()
+                .to_owned()
+        } else {
+            prints(&copy_of(tool, stop)).len().to_string()
+        };
+        println!(
+            "{label}: b: a copy by {tool} behind {stop}: made={made} files={held_files}: {line}"
+        );
+    };
+    for tool in tools {
+        copied(tool, "the-units-stop");
+    }
+    let (status_ms, word) = timed_status(root);
+    println!(
+        "{label}: b: tod status on the stopped root: took_ms={status_ms} {word}; logs={:?}",
+        log_bytes(root)
+    );
+    for tool in tools {
+        copied(tool, "a-status");
+    }
+    let original = held.root().join("original-data");
+    let ahead_count = ahead.unwrap_or(0);
+    {
+        laid(&entry, "file");
+        let said = side.text("err").len();
+        unit = Unit::service("tools", &settings, root, &side);
+        std::thread::sleep(Duration::from_secs(12));
+        let err = side.text("err");
+        let refused = err.get(said..).unwrap_or("");
+        let by_entry = refused.matches("the mark of a root under restore").count();
+        let words = four_words(root);
+        println!(
+            "{label}: c: the unit started beside the entry, 12 s on: unit={}; health={}; starts \
+             refused by the entry={by_entry}; the words: {words}",
+            state_of(&unit.show()),
+            health_of(root)
+        );
+        let lines = side.lines();
+        let from = Instant::now();
+        lifted(&entry);
+        let came = comes_inside(Duration::from_secs(20), || side.lines() > lines);
+        println!(
+            "{label}: c: the entry taken away under the unit that tries again: came_up={came} \
+             {} ms on; accepted={:?}; unit={}",
+            from.elapsed().as_millis(),
+            accepted(),
+            state_of(&unit.show())
+        );
+        let _ = rests();
+        unit.stop();
+    }
+    fs::rename(data(root), &original).expect("data is moved out of var/tod");
+    for stop in ["the-units-stop", "a-status"] {
+        for tool in tools {
+            laid(&entry, "file");
+            let copy = copy_of(tool, stop);
+            let kind = if tool == "tar" { "tar" } else { "rsync" };
+            let mut laying = lay_line(kind, &copy, root);
+            let laid_whole = laying.status().is_ok_and(|status| status.success());
+            let files = prints(&data(root)).len();
+            lifted(&entry);
+            let (lines, said) = (side.lines(), side.text("err").len());
+            unit = Unit::service("tools", &settings, root, &side);
+            let came = comes_inside(Duration::from_secs(8), || side.lines() > lines);
+            let rested = came && rests();
+            let behind = accepted();
+            let unit_reads = state_of(&unit.show());
+            let health = health_of(root);
+            unit.stop();
+            let err = side.text("err");
+            let err = err
+                .get(said..)
+                .unwrap_or("")
+                .replace(&shown(root), "<root>");
+            let err = err.lines().next().unwrap_or("").to_owned();
+            let scanned = if came {
+                let scan = std::panic::catch_unwind(|| rows(root, &ids).line());
+                scan.unwrap_or_else(|_| "the scan did not open the stores".to_owned())
+            } else {
+                "-".to_owned()
+            };
+            let equal = behind == Some(ahead_count);
+            println!(
+                "{label}: d: put-back of the copy by {tool} behind {stop}: laid={laid_whole} \
+                 files={files}; the unit's start: came_up={came} rested={rested} unit={unit_reads} \
+                 health={health} first_line={err:?}; accepted behind={behind:?} ahead={ahead:?} \
+                 equal={equal}; rows {scanned}"
+            );
+            if data(root).exists() {
+                fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+            }
+        }
+    }
+    let kills = knob("TOD_TOOLS_KILLS", 40);
+    for kind in ["tar", "rsync"] {
+        let copy = copy_of(kind, "the-units-stop");
+        let from = Instant::now();
+        let whole_laid = lay_line(kind, &copy, root).status();
+        let lay_micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let whole = prints(&data(root));
+        assert!(
+            whole_laid.is_ok_and(|status| status.success()) && !whole.is_empty(),
+            "{label}: the timed laying by {kind}"
+        );
+        println!(
+            "{label}: e: a whole laying by {kind}: files={} took {lay_micros} us",
+            whole.len()
+        );
+        laid(&entry, "file");
+        let mut classes: BTreeMap<String, u64> = BTreeMap::new();
+        for round in 0..kills {
+            if data(root).exists() {
+                fs::remove_dir_all(data(root)).expect("the cut laying is removed");
+            }
+            let laying = lay_line(kind, &copy, root)
+                .spawn()
+                .expect("the laying runs");
+            let wait = lay_micros * (round % 20 + 1) / 16;
+            std::thread::sleep(Duration::from_micros(wait));
+            let ended_whole = group_killed(laying);
+            let cut = prints(&data(root));
+            let full = cut.iter().filter(|file| whole.contains(file)).count();
+            let with = tried(root, &side);
+            let with_word = word_on(root, "status", None);
+            let with_line = with.line();
+            let refused_by_entry = with.err.contains("the mark of a root under restore");
+            let with_came = with.up.is_some() && with.end.is_none();
+            with.stop();
+            lifted(&entry);
+            let without_word = word_on(root, "status", None);
+            let without = tried(root, &side);
+            let came = without.up.is_some() && without.end.is_none();
+            let without_line = without.line();
+            without.stop();
+            let scan = std::panic::catch_unwind(|| {
+                came.then(|| {
+                    let rows = rows(root, &ids);
+                    (rows.events, rows.faults)
+                })
+            });
+            laid(&entry, "file");
+            let state = if ended_whole { "whole" } else { "cut" };
+            let over = match (came, scan) {
+                (true, Ok(Some((events, [_, _, unheld, _, missing])))) => format!(
+                    "came up: events={events} of {} missing={missing} with_no_payload={unheld}",
+                    ids.len()
+                ),
+                (true, _) => "came up, and the scan did not open the stores".to_owned(),
+                (false, _) => {
+                    let reason = without_line.split("health=").nth(1).unwrap_or("-");
+                    format!("ended: {}", reason.split(' ').next().unwrap_or("-"))
+                }
+            };
+            let class = format!(
+                "{kind}={state}; the entry standing: refused_by_the_entry={refused_by_entry} \
+                 came_up={with_came}; the entry taken away: {over}"
+            );
+            *classes.entry(class).or_default() += 1;
+            println!(
+                "{label}: e: {kind} round={round} killed {wait} us in; files whole={full} of {} \
+                 present={}; the entry standing: a start {with_line}; {with_word}; the entry taken \
+                 away: {without_word}; a start {without_line}",
+                whole.len(),
+                cut.len()
+            );
+        }
+        for (class, count) in &classes {
+            println!("{label}: e: {count} of {kills}: {class}");
+        }
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the cut laying is removed");
+        }
+        lifted(&entry);
+    }
+    fs::rename(&original, data(root)).expect("the original data is laid back");
+    {
+        let lines = side.lines();
+        unit = Unit::service("tools", &settings, root, &side);
+        until(
+            "the unit's start over the original data",
+            Duration::from_secs(60),
+            || side.lines() > lines,
+        );
+        let main = unit.show().get("MainPID").and_then(|pid| pid.parse().ok());
+        let main: u32 = main.unwrap_or(0);
+        println!(
+            "{label}: f: holders: the running service of the unit, {}: {}",
+            stands_at(root, main),
+            named_by_the_tools(root, main)
+        );
+        let _ = rests();
+        unit.stop();
+        let mut follower = Command::new("tail");
+        follower.arg("-f").arg(data(root).join("sink.jsonl"));
+        follower
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut follower = follower.spawn().expect("the follower runs");
+        std::thread::sleep(Duration::from_millis(200));
+        println!(
+            "{label}: f: holders: a follower of the sink by tail -f, {}: {}",
+            stands_at(root, follower.id()),
+            named_by_the_tools(root, follower.id())
+        );
+        let _ = follower.kill();
+        let _ = follower.wait();
+        let standing = standing_word(root);
+        let word_pid = standing.word.id();
+        println!(
+            "{label}: f: holders: a word that stands at its print, {}: {}",
+            stands_at(root, word_pid),
+            named_by_the_tools(root, word_pid)
+        );
+        let lines = side.lines();
+        let mut process = plain(root, &side);
+        std::thread::sleep(Duration::from_millis(200));
+        let at = stands_at(root, process.id());
+        let here = shown(root);
+        let opens: Vec<String> = opens_of(process.id())
+            .into_iter()
+            .filter(|target| target.starts_with(&here))
+            .map(|target| target.replace(&here, "<root>"))
+            .collect();
+        let named = named_by_the_tools(root, process.id());
+        let exit = released(standing);
+        let _ = comes_inside(Duration::from_secs(6), || {
+            side.lines() > lines || support::process_state(process.id()) == 'Z'
+        });
+        let up = side.lines() > lines;
+        println!(
+            "{label}: f: holders: a start that waits for the lease beside that word, {at}, \
+             opens={opens:?}: {named}; the word's exit={exit:?}; the start came_up={up}"
+        );
+        if up {
+            ended_by_term(process);
+        } else {
+            let _ = process.wait();
+        }
+    }
+    let copy = copy_of("rsync", "the-units-stop");
+    let retired = held.root().join("retired-data");
+    let step = knob("TOD_TOOLS_STEP_US", 250);
+    let stops = knob("TOD_TOOLS_STOPS", 24);
+    let mut met: BTreeMap<String, u64> = BTreeMap::new();
+    let mut told: HashSet<&'static str> = HashSet::new();
+    for word in ["status", "pause"] {
+        for point in 1..=4_u64 {
+            for nth in 0..stops {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+                command.arg(word).arg(data(root)).stdin(Stdio::null());
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+                for name in ["TOD_FRONT_FOR", "TOD_FRONT", "TOD_FRONT_REGION"] {
+                    command.env_remove(name);
+                }
+                let child = command.spawn().expect("the word runs");
+                let pid = child.id();
+                std::thread::sleep(Duration::from_micros(nth * step));
+                let _ = support::signal(pid, 19);
+                let from = Instant::now();
+                while !matches!(support::process_state(pid), 'T' | 'Z')
+                    && from.elapsed() < Duration::from_millis(200)
+                {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                let state = if support::process_state(pid) == 'Z' {
+                    "ended-ahead-of-the-stop"
+                } else {
+                    stands_at(root, pid)
+                };
+                if state != "ended-ahead-of-the-stop" && told.insert(state) {
+                    println!(
+                        "{label}: f: holders: a word stopped inside its run, {state}: {}",
+                        named_by_the_tools(root, pid)
+                    );
+                }
+                laid(&entry, "file");
+                if point >= 2 {
+                    fs::rename(data(root), &retired).expect("data is moved away");
+                }
+                if point >= 3 {
+                    let again = shell(&format!("cp -a {} {d}", shown(&copy)));
+                    assert!(again, "{label}: the copy is laid");
+                }
+                if point >= 4 {
+                    lifted(&entry);
+                }
+                let data_before = stamps(&data(root));
+                let retired_before = stamps(&retired);
+                let _ = support::signal(pid, 18);
+                let output = child.wait_with_output().expect("the word ends");
+                let data_same = stamps(&data(root)) == data_before;
+                let retired_same = stamps(&retired) == retired_before;
+                let err = String::from_utf8_lossy(&output.stderr);
+                let err = err.trim_end().replace(&shown(root), "<root>");
+                let out_lines = String::from_utf8_lossy(&output.stdout).lines().count();
+                let key = format!(
+                    "word={word} the put-back stood at step {point} stopped={state}: code={:?} \
+                     out_lines={out_lines} err={err:?} data_unchanged={data_same} \
+                     retired_unchanged={retired_same}",
+                    output.status.code()
+                );
+                *met.entry(key).or_default() += 1;
+                if fs::symlink_metadata(&entry).is_ok() {
+                    lifted(&entry);
+                }
+                if point >= 2 {
+                    if data(root).exists() {
+                        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
+                    }
+                    fs::rename(&retired, data(root)).expect("the retired data is laid back");
+                }
+                if word == "pause" {
+                    let _ = word_on(root, "resume", None);
+                }
+            }
+        }
+    }
+    for (key, count) in &met {
+        println!("{label}: g: {count}: {key}");
+    }
+    let good = one_arrival(root, &side, "behind-the-walk", &mut ids);
+    let rows = rows(root, &ids);
+    println!(
+        "{label}: h: a last start with one arrival good={good}; rows {}",
+        rows.line()
+    );
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    drop(unit);
+    case.finish();
+    held.finish();
+}
+
 #[test]
 fn a_start_beside_a_reader_of_a_kept_root_ends_until_the_reader_leaves_the_stores_files() {
     let label = "readers";
