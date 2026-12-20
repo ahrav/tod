@@ -1783,10 +1783,20 @@ fn the_fourth_step_fills_a_cell_only_where_the_body_is_the_row_s_task_at_the_row
         tasks.is_sorted_by_key(|task| task.id),
         "the tasks stand in key order"
     );
-    let rows: Vec<(Record, u64)> = tasks
+    let mut rows: Vec<(Record, u64)> = tasks
         .iter()
         .map(|task| (Record::Task(task.clone()), 1))
         .collect();
+    let source = SourceId::new("source-a").expect("a source");
+    let mut twin = mint.event(&source, None, EventStatus::Handled);
+    let Ok(Key::Event(id_of_a_task)) =
+        Key::from_bytes(RecordKind::Event, &tasks[CUT + 1].id.to_bytes())
+    else {
+        panic!("a task's 16 bytes are an event's id");
+    };
+    twin.id = id_of_a_task;
+    let twin = Record::Event(twin);
+    rows.push((twin.clone(), 1));
     let mut below = tasks[by_count].clone();
     below.grants_since_step = RESTART_BOUND - 1;
     let filled = |place: usize| place >= CUT && ![by_key, by_count, by_time].contains(&place);
@@ -1849,6 +1859,11 @@ fn the_fourth_step_fills_a_cell_only_where_the_body_is_the_row_s_task_at_the_row
             .iter()
             .map(|task| bound_cell(&reader, task.id))
             .collect();
+        assert_eq!(
+            index_cells(&reader, &twin.key()),
+            layout_2_cells(&twin),
+            "an event whose key holds a filled task's bytes keeps its cells in a store of layout {layout}"
+        );
         drop(reader);
         assert_eq!(
             cells, expected,
