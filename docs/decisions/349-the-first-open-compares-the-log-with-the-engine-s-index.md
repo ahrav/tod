@@ -11,9 +11,9 @@ page size with `PRAGMA main.page_size`, runs `BEGIN IMMEDIATE` on the kept conne
 order:
 
 1. It reads the first 100 bytes of the engine's index, `spool.db-shm`: both copies of the index header and the
-   copied count behind them. Where the two copies differ, where the header's initialization byte is 0, or where
-   the header's own checksum over its first 40 bytes differs from the one it stores, it refuses, at a count of 0
-   too.
+   copied count behind them. Where the two copies differ, where the header's initialization byte is 0, where
+   the header's own checksum over its first 40 bytes differs from the one it stores, or where the header's format
+   version at byte 0 differs from 3007000, it refuses, at a count of 0 too.
 2. Where the header's count of admitted frames is 0, it reads and writes nothing of the log, its length included,
    and the step goes on to its checkpoint, which copies no frame.
 3. Else, where the copied count stands above the admitted count, or the log's file is shorter than its 32-byte
@@ -248,7 +248,8 @@ stop. The first review added a log whose page of `a`'s first frame differs by on
 (refused; the later open reads `first` alone), a copied count that a holder's passive checkpoint set equal to the
 admitted count (passed), an index name with a second name and one that is a symbolic link (each refused, then the
 next open runs the step whole), legs of the made index for a header of zeros, an unset initialization byte, a
-header whose own checksum differs, a call with no share and a new file at the index's name, and three cases with
+header whose own checksum differs, equal copies at a count of 0 whose version word is 3007001 under a checksum
+over that word (refused), a call with no share and a new file at the index's name, and three cases with
 no stop: the share count that the kept connection's open meets, for a first open and for a join; on Linux the
 entry and the crate's descriptor read inside the kept connection's close; and on Linux a second step through the
 held descriptor beside a handle whose lock on the index stays. The probe added a log whose last page differs so
@@ -350,8 +351,9 @@ entry.
    descriptor releases that connection's locks on the index. No case reads such an external connection's locks.
 9. **An index kept in the process's memory.** A file system layer of the engine that keeps the index there gives
    the step no index of the kept connection: the step reads the file at the index's name, and refuses where none
-   stands. A stale index file at that name whose header is initialized, holds its own checksum and admits no frame
-   would pass the step with the log unread; a header of zeros, or one whose own checksum fails, is refused.
+   stands. A stale index file at that name whose header is initialized, holds its own checksum, holds the engine's
+   format version, 3007000, and admits no frame would pass the step with the log unread; a header of zeros, one
+   whose own checksum fails or one of another format version is refused.
    No store opens under such a layer.
 10. **An index header under a writer's update that does not end.** The step's `BEGIN IMMEDIATE` answers the
     engine's protocol error, code 15, at "empty the spool's log", behind about 10 seconds of the engine's own
