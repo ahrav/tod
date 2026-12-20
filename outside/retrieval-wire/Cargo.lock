@@ -183,6 +183,7 @@ version = "0.1.0"
 dependencies = [
  "retrieval-wire",
  "rusqlite",
+ "tod-blob-fs",
  "tod-core",
  "tod-host-os",
  "tod-intake-spool",
@@ -282,6 +283,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "tod-blob-fs"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tod-core",
 ]
 
 [[package]]

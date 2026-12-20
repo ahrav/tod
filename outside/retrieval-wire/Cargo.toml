@@ -18,6 +18,7 @@ tod-core = { path = "../../crates/tod-core" }
 tod-kernel = { path = "../../crates/tod-kernel" }
 tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
 tod-intake-spool = { path = "../../crates/tod-intake-spool" }
+tod-blob-fs = { path = "../../crates/tod-blob-fs" }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }

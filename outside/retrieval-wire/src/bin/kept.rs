@@ -243,6 +243,88 @@ fn left(what: &str, dir: &Path, count: u64) {
     std::process::exit(0);
 }
 
+fn left_blob(dir: &Path, count: u64) {
+    use tod_blob_fs::{Durability, FsBlobStore};
+    use tod_core::ports::blob_store::BlobStore;
+
+    let start = Timestamp::from_millis(START);
+    let made = !dir.exists();
+    let opening = Instant::now();
+    let handle = match made {
+        true => {
+            FsBlobStore::create(dir, Durability::Full).expect("the directory takes a blob store")
+        }
+        false => FsBlobStore::open(dir).expect("the blob store opens"),
+    };
+    let opened = micros(opening);
+    let scope = ScopeId::mint(start, 1).expect("the start lies inside the id range");
+    let compartment = CompartmentId::of(scope);
+    let first = Instant::now();
+    for n in 0..count {
+        let payload = format!("payload {}-{n} {}", std::process::id(), "x".repeat(300));
+        handle
+            .put(compartment, payload.as_bytes())
+            .expect("the put is taken");
+        if n == 0 {
+            println!("left\tleft-blob\tfirst put {}", micros(first));
+        }
+    }
+    println!("left\tleft-blob\tmade {made}\topen {opened}\twrites {count}");
+    std::mem::forget(handle);
+    std::process::exit(0);
+}
+
+/// `root` makes a record store and a blob store under `dir` and closes both.
+fn root(dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    use tod_blob_fs::{Durability, FsBlobStore};
+
+    let made = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    made.expect("the directory is made");
+    let records = SqliteStore::create(&dir.join("records"), clock()).expect("a record store");
+    let blobs = FsBlobStore::create(&dir.join("blobs"), Durability::Full).expect("a blob store");
+    drop((records, blobs));
+    println!("root\t{}", dir.display());
+    std::process::exit(0);
+}
+
+/// `reading` times the statement that a handle runs behind a commit once its log's file stands at the
+/// threshold's length: `PRAGMA main.wal_checkpoint(NOOP)`, on a log that holds one commit's frames.
+fn reading(dir: &Path, count: u64) {
+    let made = std::fs::create_dir_all(dir);
+    made.expect("the directory is made");
+    let file = dir.join(format!("reading-{}.db", std::process::id()));
+    let connection = rusqlite::Connection::open(&file).expect("the file opens");
+    let set = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 0;
+        CREATE TABLE cell (key INTEGER PRIMARY KEY, body BLOB); INSERT INTO cell VALUES (1, x'00');";
+    connection
+        .execute_batch(set)
+        .expect("the log holds one commit");
+    let row = |connection: &rusqlite::Connection| {
+        connection
+            .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .expect("the reading answers")
+    };
+    let first = row(&connection);
+    let began = Instant::now();
+    for _ in 0..count {
+        row(&connection);
+    }
+    let nanos = began.elapsed().as_nanos() / u128::from(count.max(1));
+    println!("reading\tanswer {first:?}\treadings {count}\tnanoseconds a reading {nanos}");
+    drop(connection);
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let what = args.next().unwrap_or_default();
@@ -260,10 +342,19 @@ fn main() {
     if what == "left-store" || what == "left-spool" {
         left(&what, &root, count);
     }
+    if what == "left-blob" {
+        left_blob(&root, count);
+    }
+    if what == "root" {
+        self::root(&root);
+    }
+    if what == "reading" {
+        reading(&root, count);
+    }
     let spooled = what == "spool";
     if !root.is_dir() || !(spooled || what == "store") || (spooled && open == Open::Beside) {
         eprintln!(
-            "kept store|spool <directory> <writes> <an open every so many writes, 0 for none> <never|beside|again|twice> <block device name>\nkept left-store|left-spool <the store's own directory> <writes>"
+            "kept store|spool <directory> <writes> <an open every so many writes, 0 for none> <never|beside|again|twice> <block device name>\nkept left-store|left-spool|left-blob <the store's own directory> <writes>\nkept root <a directory to make>\nkept reading <directory> <readings>"
         );
         std::process::exit(2);
     }
