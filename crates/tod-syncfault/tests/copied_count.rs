@@ -525,3 +525,86 @@ fn first_use_admits_a_whole_store_beside_a_holder_whose_checkpoint_copied_each_f
     assert_eq!(row(&second, NOOP), (0, 0, 0), "first use truncated the WAL");
     assert_eq!(rewrites(&dir, step), [Ok(5), Ok(5)]);
 }
+
+const ROOT: &str = "COPIED_COUNT_ROOT";
+const ORDER: &str = "COPIED_COUNT_ORDER";
+
+fn await_file(path: &Path) -> String {
+    for _ in 0..6_000 {
+        if let Ok(text) = fs::read_to_string(path) {
+            return text;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("no file {path:?} within 30 s");
+}
+
+/// `ROOT` distinguishes a child launched by `beside_a_process` from an ordinary test run.
+#[test]
+fn second_process() {
+    let Ok(root) = std::env::var(ROOT) else {
+        return;
+    };
+    let records = PathBuf::from(root);
+    let signals = records.parent().expect("the case's directory");
+    let second = engine(&records);
+    let before = std::env::var(ORDER).is_ok_and(|order| order == "before");
+    if before {
+        row(&second, FULL);
+    }
+    fs::write(signals.join("recovered"), "").expect("signal the recovery");
+    await_file(&signals.join("evicted"));
+    if !before {
+        row(&second, FULL);
+    }
+    let copied = format!("{:?}", row(&second, NOOP));
+    fs::write(signals.join("copied"), copied).expect("signal the copy");
+    await_file(&signals.join("done"));
+}
+
+/// The child recovers the index from the page cache. With `order` "before" it copies every frame before the
+/// eviction, and with "after" it copies them after it.
+fn beside_a_process(name: &str, order: &str) -> (Base, std::process::Child) {
+    let base = Base::make(name, true, &[LOW]);
+    let child = Command::new(std::env::current_exe().expect("this binary"))
+        .args(["--exact", "second_process"])
+        .env(ROOT, base.root())
+        .env(ORDER, order)
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("start the second process");
+    await_file(&base.dir.join("recovered"));
+    base.drop_pages();
+    fs::write(base.dir.join("evicted"), "").expect("signal the eviction");
+    assert_eq!(await_file(&base.dir.join("copied")), "(0, 5, 5)");
+    (base, child)
+}
+
+fn ended(base: &Base, mut child: std::process::Child) {
+    fs::write(base.dir.join("done"), "").expect("signal the end");
+    assert!(child.wait().is_ok_and(|status| status.success()));
+}
+
+#[test]
+fn first_use_admits_a_whole_store_beside_a_process_that_copied_from_the_page_cache() {
+    let (base, child) = beside_a_process("process-cache", "before");
+    let step = opened(&base.root());
+    assert_eq!(admitted(&step), Ok(false));
+    let whole = Ok([base.acknowledged + 1, 1]);
+    assert_eq!(base.reads(step), [whole.clone(), whole]);
+    ended(&base, child);
+}
+
+#[test]
+#[ignore = "finding 115: first use truncates the WAL behind a copy of the device's frames"]
+fn first_use_keeps_each_acknowledged_rewrite_beside_a_process_that_copied_the_devices_frames() {
+    let (base, child) = beside_a_process("process-device", "after");
+    let step = opened(&base.root());
+    let answer = admitted(&step);
+    let reads = base.reads(step);
+    ended(&base, child);
+    assert!(
+        kept(&base, &reads),
+        "first use answered {answer:?}; reads {reads:?}"
+    );
+}
