@@ -121,6 +121,7 @@ pub struct HealthFile {
     stops: Stops,
     last: Option<Status>,
     kept: Option<File>,
+    staged: Option<io::Result<File>>,
 }
 
 impl HealthFile {
@@ -134,7 +135,25 @@ impl HealthFile {
             stops,
             last: None,
             kept: None,
+            staged: None,
         }
+    }
+
+    pub fn stage(&mut self) {
+        self.staged = None;
+        let made = match fs::remove_file(self.layout.health_next()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.layout.health_next()),
+        };
+        let made = made.and_then(|file| {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        });
+        self.staged = Some(made);
     }
 
     pub fn write(&mut self, status: Status) -> io::Result<()> {
@@ -154,6 +173,9 @@ impl HealthFile {
             _ => {}
         }
         (self.stops)(Stop::Cleared);
+        if let Some(written) = self.write_staged(status, &line) {
+            return written;
+        }
         drop(self.kept.take());
         let created = OpenOptions::new()
             .write(true)
@@ -165,7 +187,13 @@ impl HealthFile {
             file.write_all(line.as_bytes())
         });
         self.kept = File::open(self.layout.tod()).ok();
-        written?;
+        written.map_err(|error| match &self.staged {
+            Some(Err(staging)) => io::Error::new(
+                error.kind(),
+                format!("{error}: no file was staged ahead of this write: {staging}"),
+            ),
+            _ => error,
+        })?;
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -173,6 +201,32 @@ impl HealthFile {
             (self.stops)(Stop::Starting);
         }
         Ok(())
+    }
+
+    fn write_staged(&mut self, status: Status, line: &str) -> Option<io::Result<()>> {
+        let Some(Ok(mut file)) = self.staged.take_if(|staged| staged.is_ok()) else {
+            return None;
+        };
+        let linked = fs::hard_link(self.layout.health_next(), self.layout.health_new());
+        let _ = fs::remove_file(self.layout.health_next());
+        if let Err(error) = linked {
+            return (error.kind() != io::ErrorKind::NotFound).then_some(Err(error));
+        }
+        if let Err(error) = names(&file, self.layout.health_new()) {
+            let _ = fs::remove_file(self.layout.health_new());
+            return Some(Err(error));
+        }
+        let mode = Permissions::from_mode(0o600);
+        let reset = file.set_len(0).and_then(|()| file.set_permissions(mode));
+        let written = reset.and_then(|()| file.write_all(line.as_bytes()));
+        Some(written.and_then(|()| {
+            (self.stops)(Stop::Written(status));
+            fs::rename(self.layout.health_new(), self.layout.health())?;
+            self.last = Some(status);
+            drop(file);
+            self.stage();
+            Ok(())
+        }))
     }
 
     fn line(&self, status: Status, at_ms: u64) -> String {
@@ -188,6 +242,24 @@ impl HealthFile {
             self.region.as_str(),
         )
     }
+}
+
+impl Drop for HealthFile {
+    fn drop(&mut self) {
+        if let Some(Ok(file)) = &self.staged
+            && names(file, self.layout.health_next()).is_ok()
+        {
+            let _ = fs::remove_file(self.layout.health_next());
+        }
+    }
+}
+
+fn names(file: &File, name: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let id = |found: fs::Metadata| (found.dev(), found.ino());
+    let same = id(file.metadata()?) == id(fs::symlink_metadata(name)?);
+    same.then_some(())
+        .ok_or_else(|| io::Error::other("the staged name names another file"))
 }
 
 const fn follows(last: Option<Status>, next: Status) -> bool {

@@ -903,9 +903,14 @@ fn a_step_whose_first_applied_commit_leaves_its_wait_unstored_fails_the_call_rul
     );
 }
 
-/// When `paused` is true, the role models a kernel that commits the dispatch mark against the operation's
-/// version alone while the task's scope is paused.
-fn marked(paused: bool) -> Scenario {
+#[derive(Clone, Copy)]
+enum DispatchCase {
+    Granted,
+    Paused,
+    PausedWithChangedDestination,
+}
+
+fn marked(case: DispatchCase) -> Scenario {
     use tod_core::ports::record_store::{Expect, Record, Transaction};
     use tod_core::records::{Key, OperationState};
     let (mut sent, mut done) = (None, false);
@@ -920,7 +925,7 @@ fn marked(paused: bool) -> Scenario {
         if std::mem::replace(&mut done, true) {
             return None;
         }
-        if !paused {
+        if matches!(case, DispatchCase::Granted) {
             let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
                 kernel.dispatch(&lease, id)
             });
@@ -941,6 +946,9 @@ fn marked(paused: bool) -> Scenario {
             panic!("an operation row");
         };
         operation.state = OperationState::Dispatched;
+        if matches!(case, DispatchCase::PausedWithChangedDestination) {
+            operation.destination = to(1);
+        }
         let expect = Expect::Version(intent.version());
         let mark = Transaction::new().put(Record::Operation(operation), expect);
         let store = Arc::clone(ctx.store());
@@ -956,7 +964,7 @@ fn marked(paused: bool) -> Scenario {
 
 #[test]
 fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
-    let report = run(marked(true), CASE, 0, Oracle::On);
+    let report = run(marked(DispatchCase::Paused), CASE, 0, Oracle::On);
     let failure = report
         .failure
         .as_ref()
@@ -968,15 +976,48 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
         failure.detail
     );
     assert_eq!(report.premises["admitted"], 2, "the bind and the mark");
-    let granted = run(marked(false), CASE, 0, Oracle::On);
+    let granted = run(marked(DispatchCase::Granted), CASE, 0, Oracle::On);
     passed(&granted);
     assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
+
+    let both = run(
+        marked(DispatchCase::PausedWithChangedDestination),
+        CASE,
+        0,
+        Oracle::On,
+    );
+    let failure = both.failure.expect("the dispatch violates both rules");
+    assert_eq!(failure.id, FailureId::Clause("I2.a".to_owned()));
+    assert!(
+        failure.detail.starts_with("2 violation(s) at snapshot "),
+        "{}",
+        failure.detail
+    );
+    assert!(failure.detail.contains("i2_a I2.a:"), "{}", failure.detail);
+    assert!(
+        failure.detail.contains("admitted admitted.mark:"),
+        "{}",
+        failure.detail
+    );
 }
 
-/// The role attempts a stale put inside the selected `Dispatch` or `Bind` mark.
-fn refusing(dispatch: bool, scope: bool) -> Scenario {
-    use tod_core::ports::record_store::{Expect, Transaction};
-    use tod_core::records::Key;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marked {
+    Dispatch,
+    Bind,
+    Request,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Chain,
+    Store,
+    Operation,
+}
+
+fn refusing(marked: Marked, on: Refused) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, Scope, ScopeId};
     let (mut sent, mut done) = (None, false);
     let role = holder(move |ctx, event, lease| {
         let Some(id) = sent else {
@@ -990,20 +1031,25 @@ fn refusing(dispatch: bool, scope: bool) -> Scenario {
             return None;
         }
         let task = ctx.world().task(lease.task).expect("the leased task");
-        let key = if scope {
-            Key::Scope(task.scope)
-        } else {
-            Key::Operation(id)
-        };
         let host = ctx.world().host().record_store();
+        let key = match on {
+            Refused::Chain => Key::Scope(task.scope),
+            Refused::Store => {
+                let row = Record::Scope(Scope::store(ctx.world().store_time()));
+                let first = Transaction::new().put(row, Expect::Absent);
+                host.commit(first).expect("the store's scope row");
+                Key::Scope(ScopeId::STORE)
+            }
+            Refused::Operation => Key::Operation(id),
+        };
         let row = host.get(&key).expect("a read").expect("a stored row");
         crate::world::testing::put_again(ctx.world(), &key);
         let stale = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
         let store = Arc::clone(ctx.store());
-        let (verb, held) = if dispatch {
-            (Verb::Dispatch(id), Some(&lease))
-        } else {
-            (Verb::Bind(event), None)
+        let (verb, held) = match marked {
+            Marked::Dispatch => (Verb::Dispatch(id), Some(&lease)),
+            Marked::Bind => (Verb::Bind(event), None),
+            Marked::Request => (Verb::RequestEffect(to(0)), Some(&lease)),
         };
         let answer = ctx.call(verb, held, |_| {
             store.commit(stale).map_err(|_| KernelError::Unavailable)
@@ -1017,12 +1063,23 @@ fn refusing(dispatch: bool, scope: bool) -> Scenario {
 
 #[test]
 fn a_refused_commit_counts_for_its_verb_where_it_conflicts_on_a_scope_key() {
-    for (dispatch, scope) in [(true, true), (true, false), (false, true), (false, false)] {
-        let report = run(refusing(dispatch, scope), CASE, 0, Oracle::On);
-        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
-        let counted = (count(witness::MARK_REFUSED), count(witness::BIND_REFUSED));
-        let expected = (u64::from(dispatch && scope), u64::from(!dispatch && scope));
-        assert_eq!(counted, expected, "dispatch {dispatch}, scope {scope}");
+    for marked in [Marked::Dispatch, Marked::Bind, Marked::Request] {
+        for on in [Refused::Chain, Refused::Store, Refused::Operation] {
+            let report = run(refusing(marked, on), CASE, 0, Oracle::On);
+            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+            let counted = [
+                count(witness::MARK_REFUSED),
+                count(witness::BIND_REFUSED),
+                count(witness::STORE_REFUSED),
+            ];
+            let scope = on != Refused::Operation;
+            let expected = [
+                u64::from(marked == Marked::Dispatch && scope),
+                u64::from(marked == Marked::Bind && scope),
+                u64::from(marked != Marked::Request && on == Refused::Store),
+            ];
+            assert_eq!(counted, expected, "{marked:?}, {on:?}");
+        }
     }
 }
 

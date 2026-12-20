@@ -58,6 +58,15 @@ fn first_run_counting(witness: &str) -> (u64, Report) {
 }
 
 #[test]
+fn each_case_of_the_file_is_listed_under_the_invariant_of_its_name() {
+    for case in cases() {
+        let named = case.name.split("::").nth(1);
+        let listed = format!("i{}", case.invariant);
+        assert_eq!(named, Some(listed.as_str()), "{}", case.name);
+    }
+}
+
+#[test]
 fn dev_seeds_reach_every_witness_of_moved_authority() {
     let found = sweep(
         &cases(),
