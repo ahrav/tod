@@ -9,6 +9,7 @@ use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OpenFlags, ffi};
@@ -570,4 +571,78 @@ fn a_trigger_added_by_a_peer_quarantines_the_next_commit_of_each_of_two_handles(
         !held(&records, 8),
         "{name}: the second handle's put is absent"
     );
+}
+
+/// If `added.load` returns `true`, the peer has already committed the trigger, so the following
+/// `store.commit` must return `Err(CommitError::Unavailable)`.
+#[test]
+fn no_commit_that_starts_behind_a_peers_trigger_answers_ok_in_60_races() {
+    let name = "race";
+    for round in 0..60_u128 {
+        let (records, store) = store_of(name);
+        let second = SqliteStore::open(&records, clock()).expect("open a second handle");
+        let added = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = peer(&records);
+                other
+                    .busy_timeout(Duration::from_secs(30))
+                    .expect("set the peer's timeout");
+                for nth in 0..round % 5 {
+                    // If `second.commit` times out waiting for the write lock, `second.fault()` remains `None`.
+                    loop {
+                        let answer = second.commit(put(1_000_000 + nth));
+                        if answer == Ok(()) {
+                            break;
+                        }
+                        assert_eq!(
+                            answer,
+                            Err(CommitError::Unavailable),
+                            "{name} {round}: a wait"
+                        );
+                        assert!(
+                            second.fault().is_none(),
+                            "{name} {round}: the second handle's fault"
+                        );
+                    }
+                }
+                other.execute_batch(TRIGGER).expect("add the trigger");
+                added.store(true, Ordering::SeqCst);
+            });
+            for draw in 10_u128..20_000 {
+                let behind = added.load(Ordering::SeqCst);
+                let answer = store.commit(put(draw));
+                if answer == Ok(()) {
+                    assert!(
+                        !behind,
+                        "{name} {round}: draw {draw} committed behind the trigger"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                assert_eq!(
+                    answer,
+                    Err(CommitError::Unavailable),
+                    "{name} {round}: draw {draw}"
+                );
+                if store.fault().is_some() {
+                    break;
+                }
+            }
+        });
+        let fault = store
+            .fault()
+            .map(|fault| (fault.phase(), fault.class(), fault.code()));
+        assert_eq!(
+            fault,
+            Some((Phase::Meta, ErrorClass::Other, 0)),
+            "{name} {round}: the fault"
+        );
+        let later = second.commit(put(2_000_000));
+        assert_eq!(
+            later,
+            Err(CommitError::Unavailable),
+            "{name} {round}: the second handle"
+        );
+    }
 }
