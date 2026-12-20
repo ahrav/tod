@@ -141,6 +141,10 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
         handle(&first, old[index]);
         check(&format!("the first handle handles event {index}"));
     }
+    let mut done = event(18, &a, AT + 5);
+    done.status = EventStatus::Handled;
+    assert_eq!(put(&first, &done, Expect::Absent), Ok(()));
+    check("a handled event lands");
     let news: Vec<Event> = (12..=16)
         .map(|draw| event(draw, &a, AT + 100 + draw as u64))
         .collect();
@@ -326,9 +330,16 @@ fn a_failed_read_of_the_version_behind_the_kept_update_is_a_fault_at_the_put() {
     let dir = case.store("store");
     let held = event(1, &source("source-a"), AT);
     let store = SqliteStore::create(&dir, fixed()).expect("create");
-    assert_eq!(put(&store, &held, Expect::Absent), Ok(()), "the event lands");
+    assert_eq!(
+        put(&store, &held, Expect::Absent),
+        Ok(()),
+        "the event lands"
+    );
     drop(store);
-    let (seen, armed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+    let (seen, armed) = (
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicBool::new(false)),
+    );
     let (sink, gate, mut selecting) = (Arc::clone(&seen), Arc::clone(&armed), false);
     let deny = move |context: AuthContext<'_>| {
         match context.action {
@@ -363,7 +374,11 @@ fn a_failed_read_of_the_version_behind_the_kept_update_is_a_fault_at_the_put() {
     let seen = std::mem::take(&mut *seen.lock().expect("the reads"));
     let denied = seen.iter().filter(|denied| **denied).count();
     let reads = (seen.first().copied(), seen.last().copied(), denied);
-    assert_eq!(reads, (Some(false), Some(true), 1), "the kept update's read, then the denied one");
+    assert_eq!(
+        reads,
+        (Some(false), Some(true), 1),
+        "the kept update's read, then the denied one"
+    );
     drop(store);
     case.remove();
 }

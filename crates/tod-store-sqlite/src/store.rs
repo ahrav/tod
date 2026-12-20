@@ -57,8 +57,8 @@ const ROW: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 AN
 const SCAN: &str = "SELECT key, version, body FROM main.record WHERE kind = ?1 ORDER BY key";
 const BY_DELIVERY: &str = "SELECT key, version, body FROM main.record INDEXED BY record_delivery \
     WHERE delivery = ?1 AND kind = ?2 ORDER BY key LIMIT 1";
-/// `pending_event_summary` reinterprets each integer `pending_since` as `u64` and returns `Bad::Damaged` for any
-/// other value or column read error.
+/// `pending_event_summary` reinterprets each integer `pending_since` as `u64`; a `pending_since` of another
+/// storage class reaches `damaged`, which quarantines the handle and answers `Unavailable`.
 const PENDING_TIMES: &str = "SELECT pending_since FROM main.record INDEXED BY record_pending_source \
     WHERE pending_source = ?1 AND kind = ?2";
 const DATA_VERSION: &str = "PRAGMA main.data_version";
@@ -193,7 +193,7 @@ struct Encoded {
     bytes: Vec<u8>,
     body: Vec<u8>,
     columns: Columns,
-    /// `was` identifies the event's `(pending_source, pending_since)` pair.
+    /// `was` holds the pending row's `(pending_source, pending_since)` pair.
     was: Option<(Vec<u8>, i64)>,
 }
 
