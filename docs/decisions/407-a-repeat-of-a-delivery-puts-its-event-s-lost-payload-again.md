@@ -1,0 +1,186 @@
+# A repeat of a delivery puts its event's lost payload again
+Area: Kernel verbs
+
+Ticket 407, an addition under packages 3, 4 and 6 of the specification (#52), written after their units landed,
+behind tickets 384 and 385. Before it the take-in counted an arrival whose event already stood as a duplicate and
+made no blob call for it, so where the blob store had lost that event's payload the take-in dropped the one other
+copy of its bytes, committed the cursor and acknowledged. The guard of ticket 384 leaves such an event `Pending`.
+This entry adds a second road back for a lost payload beside a restore of the root: a repeat of the delivery that
+brings the same bytes. It amends three places of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` and
+one of `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md`, quoted below; both entries keep
+their bytes.
+
+## The rule
+
+`take_chunk` in `crates/tod-kernel/src/intake/mod.rs` looks each distinct delivery key of its read up once with
+`witness`. `witness` hands back the event and its store version from the row that `event_by_delivery` answers,
+through `unpack`, which answers `Unavailable` for a row of another kind. For each found event the step makes one
+call more, `get_within(event.compartment, &event.payload_hash, 0)`: a read of presence in the event's compartment
+on the row the lookup read, ahead of the chunk's `put_batch`, for an event of any status. No second read of the
+event is made, and the key and the version that the commit checks are those of the same row.
+
+- `Longer` or `Within`: the payload is present, and the arrival stays a duplicate with no blob write.
+- `Absent`: where `cursor.compartment == event.compartment` and `ContentHash::of(arrival.payload()) ==
+  event.payload_hash`, the arrival's bytes join the list of the chunk's one `put_batch` call, behind the payloads
+  of the arrivals with no event, so hash `i` still goes to pending arrival `i`. `brings_lost_payload` tests the
+  read, the compartment and the hash in that order, so a sound repeat pays no hash of up to 1 MiB.
+- `Err`: the chunk fails with `Unavailable`, as every failed blob call of the chunk does: no commit is
+  attempted, nothing is acknowledged, and the deliveries stay in the source.
+
+The batch is made where the joined list holds a payload, so a chunk of repeats alone can make one `put_batch`
+call, and an answer with another count of hashes than the joined list fails the chunk with `Unavailable`. The
+take-in makes no single `put`. A repeat with other bytes under the same key puts nothing, and the event keeps its
+`payload_hash` and its payload stays lost. A repeat whose event stands in another compartment than the cursor's
+puts nothing: the batch names the cursor's compartment alone, and the kernel stores each event in its cursor's
+compartment, so such an event stands only where the cursor's row was written again with another compartment or
+another writer stored the event. The put is the port's own repeat-safe put of bytes whose hash the event already
+names; it adds no record and changes none, and a payload it stores is referenced from the moment it stands.
+
+A key that stands more than once in one read is looked up once and so read once. A plan that runs again reads
+again, at most `ATTEMPTS` times in one chunk. The event's row, its id, its status, its binding to a task and the
+cursor's commit are as before, and `IntakeOutcome` counts the repeat in `duplicates`. `Kernel::intake`,
+`intake_into`, `intake_chunk`, `store_failure` and the refusal of an arrival too large keep their bytes. The guard
+of ticket 384, `payload_stands`, keeps its bytes: this read is a read of presence, so a payload whose row stands
+with other bytes, or with damage that the lookup does not meet, reads present here and no repeat puts it.
+
+The put stands while no writer removes a payload on purpose. The ticket that brings the first writer that
+removes a blob row names this sentence, so that a repeat brings back no payload that was removed on purpose; the
+entry of ticket 226 leaves "a recheck that writes a missing row again" to that writer.
+
+What callers see: `Kernel::intake` and the worker's take-in make one bounded read of the blob store for each
+distinct delivery key of a chunk whose event stands; a chunk's `put_batch` call can hold the payload of a repeat,
+and a chunk of repeats alone can make one; a read of presence that fails ends the chunk with `Unavailable`, so a
+chunk of repeats alone, which passed while the blob store answered no call, fails there. No record gains a field,
+no port's sentence or signature changes, and no verb's signature changes.
+
+## The courses weighed
+
+- `get_within` with a bound of 0, on the row the lookup holds. Weighed against a full `get`, which copies up to
+  1 MiB for each sound repeat; against the guard of ticket 384, which adds a hash to that; and against a second
+  read of the event, which makes a repeat cost one counted call more than the rig charges an arrival. The read
+  copies no payload where a store has its own `get_within`, as the file adapter and the in-memory store have; the
+  trait's default body reads in full, and the rig's wrapper keeps that body.
+- The read first, then the compartment, then the hash. The hash is the one test whose cost grows with the
+  payload. A test of the compartment ahead of the read would save one read for a repeat that the kernel's own
+  writes never make, at the price of a second count of calls for a repeat.
+- A failed read fails the chunk. The take-in cannot tell that the payload stands, so it does not move the cursor
+  past the one other copy. Weighed against leaving such a repeat a duplicate, which keeps a chunk of repeats
+  alone passing over a blob store that answers no call and drops the repeat's bytes in that state.
+- One batch, the lost payloads behind the pending ones. Weighed against a batch of their own, a second blob
+  write of the chunk.
+- No test of the event's status. A repeat of a handled event whose payload is gone puts it again as well: the
+  bytes are what the event's hash names, and a test would add a line that no criterion observes.
+- The class and the formal reach. Class `kernel`, unenrolled. The project's artifact map
+  (`verification/artifact-maps.json`) selects no path of this ticket: the Kani harnesses stand in
+  `crates/tod-core/src/proofs.rs` with subjects in the core, and the Quint model (`quint/tod_kernel.qnt`) holds
+  no action of the take-in, so the formal stage does not run.
+
+## The cases that moved
+
+Three landed cases move, each in a commit of its own, each red once under the change with its old expectation,
+each keeping every other assertion, and each new expectation an exact equality.
+
+| Case | Old expectation | New expectation |
+|---|---|---|
+| `a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit` (`crates/tod-kernel/tests/intake_batch.rs`), behind the chunk of the repeats `a` and `c` | the list of blob calls holds 1 call: "a chunk of repeats alone makes no blob call" | the list behind the first batch equals the bounded reads of `a`'s hash and of `c`'s, each in the cursor's compartment with bound 0 |
+| the same case, behind the chunks of `d` and of `a`, `e`, `f` | the list behind the first batch equals the batch of `d` and the batch of `e` and `f` | it equals the two reads above, the batch of `d`, one read of `a`'s hash, and the batch of `e` and `f` |
+| `engine::tests::waves::eight_deliveries_of_one_planned_key_finish_inside_the_bound_with_its_intake_term` (`crates/tod-sim/src/engine/tests/waves.rs`) | the slots' calls `[57, 32, 0]`, `liveness_calls` 89 | `[64, 32, 0]`, 96: the pump's eight calls for the first delivery and eight for each of the seven repeats |
+| `engine::tests::waves::a_delivery_past_the_bound_with_its_intake_term_fails_with_liveness_bound`, its passing leg | 5 stray deliveries, `PLANNED + INTAKE - 2` | 3 strays, `PLANNED + INTAKE - 6` |
+| the same case, its failing leg | 6 strays | 4 strays; each of its assertions keeps its bytes |
+
+The rig's engine counts each fallible port call of a slot, and its blob wrapper passes the read of presence on as
+one `get`, so a pump of batch one pays 8 counted calls for a repeat where it paid 7, the 8 that the rig's bound
+charges an arrival. No other landed case of the kernel's suites, the rig or the package `tod` changes its verdict,
+the four seed-pinned candidates that the ticket names among them, and no line of `sim/seeds.txt` moves: under each
+planted kernel its lines read red again at the head, K02 at its 44 lines (I11.W5), K03 at 68 (I11.W6), the writer
+of the line of seed 4 at 4 (I11.W7), and the further look without its fence at 10115 (I6.c, I6.d).
+
+## The cost
+
+The read adds one bounded read of the blob store to each repeat that a chunk looks up. The ticket's figures are
+those of the measurement branch, in scratch trees at `97f853ec` with the read laid over them, both stores on disk
+through the SQLite adapters:
+
+| A chunk of 30 repeats | On `97f853ec` | With the read |
+|---|---|---|
+| Blob calls | 0 | 30 bounded reads |
+| Record calls | 34 | 34 |
+| Time, warm | 2.28 to 2.32 ms | 2.48 to 2.51 ms; the measurement states the read at 150 to 171 microseconds more |
+| The first such chunk behind a drop of the blob files' cached pages | | 0.8 ms more at payloads of 1 byte, 19 to 20 ms more at 16,000 bytes |
+
+The builder's figures at the head come from one run on the aarch64 host in a scratch copy of that branch whole
+with this ticket's `intake/mod.rs` laid over it, its harness gaining a row of absent payloads and a count of
+`put_batch`. Each warm figure is the median of eight chunks, and each cold figure the first chunk behind the drop.
+Beside them stands the same harness on the same host with the base's `intake/mod.rs`.
+
+| A chunk of 30 repeats, at the head | Payloads present | Payloads absent |
+|---|---|---|
+| Blob calls | 30 `get_within`, no `put_batch` | 30 `get_within` and 1 `put_batch` of 30 payloads |
+| Record calls | 34 | 34 |
+| Time, warm, 1 byte | 2.44 ms, the reads 150 microseconds (base 2.32 ms) | 4.75 ms, the blob calls 2.47 ms |
+| Time, warm, 16,000 bytes | 2.73 ms, the reads 155 microseconds (base 2.56 ms) | 14.6 ms, the blob calls 11.3 ms |
+| The first chunk behind the drop, 1 byte | 4.76 ms (base 4.43 ms), 0.33 ms more | |
+| The first chunk behind the drop, 16,000 bytes | 7.74 ms (base 4.75 ms), 3.0 ms more | |
+
+The harness counts the calls of the blob and record ports. By the code the chunk's take-in port makes one read
+and one acknowledgement, and the chunk draws no id, at both ends.
+
+A read of presence at a bound of 0 over the file adapter behind a drop of the cached pages reads pages of the
+blob tree alone. The first read of a chunk brings in 4 pages of the compartment's file of 512-byte pages, the root
+and a leaf of the hash's index and the root and a leaf of the table, at payloads of 1 byte and of 16,000 bytes;
+each later read brings in 1 or 2 leaf pages. The pages are counted by the positioned reads the process makes,
+with each page's type read from the file. No read brings in a page of a payload's overflow chain. At 1 byte the
+file holds 10 pages, and the first read's 8,192 bytes from the disk hold every one of them. At 16,000 bytes the
+file holds 967 pages, 930 of them overflow pages, so the leaves stand in 4 KiB blocks of their own, and the first
+chunk's 30 reads take 135,168 bytes from the disk. The cold figure at 16,000 bytes is the price of those leaf
+pages' disk reads, 3.0 ms over the chunk's 30 reads on this host; the measurement branch read 19 to 20 ms on its host.
+
+`crates/tod-kernel/src/intake/mod.rs` feeds `burst_intake` and `oldest_pending_age` through the feed
+`crates/*intake*/**` of the builders' measures file; no other file of this ticket matches a feed. On the
+measurement branch the burst pair read `same` under both clock forms of the drivers, with the burst's 640
+duplicates in them. The bench host's reading of the six measures stands in the pull request's description.
+
+## What this entry amends
+
+In `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`, three places:
+
+- Lines 132 to 133:
+
+  "Where the list is empty it makes no blob call."
+
+  After this ticket the step reads the presence of each found event's payload, and the list of the batch also
+  holds the payload of each repeat that brings a lost payload back under the rule above.
+- Lines 215 to 216:
+
+  "under that wiring intake now makes one `put_batch` call for a plan with pending payloads and no blob call for a plan with none"
+
+  A plan with no pending payload now makes one bounded read for each repeat, and one `put_batch` call where a
+  repeat brings a lost payload back.
+- Lines 332 to 334:
+
+  "the burst holds no chunk of repeats alone; the kernel's case `a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit` shows that such a chunk makes no blob call."
+
+  The case now shows that such a chunk makes one bounded read for each repeat and no write.
+
+In `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md`, its limit:
+
+  "Nothing brings a payload back but the root restored as one unit; a repeat of a delivery puts nothing, and the three sentences of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` on a chunk with no pending payload (its lines 132 to 133, 215 to 216 and 333 to 334) stand."
+
+After this ticket a repeat of the delivery that brings the same bytes, of an event in the cursor's compartment,
+puts a lost payload again, and those three sentences read as amended above.
+
+## Limits
+
+- A repeat mends a payload whose row is gone. A row that stands with other bytes, or with damage that the lookup
+  does not meet, reads present and waits for a restore. The file adapter fails the read where its lookup meets
+  the damage or where a row of 0 bytes stands under another hash, and that repeat then fails its chunk at each
+  call and the source holds there.
+- A repeat with other bytes, or of an event in another compartment than the cursor's, mends nothing.
+- A lost payload of a delivery that its source never repeats stays lost.
+- A failed read of presence holds a chunk of repeats in the source where the base took it.
+- A failed put of one lost payload holds the chunk's new arrivals in the source with it, as the landed case
+  `a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record` (`intake_batch.rs`) holds for a
+  failed batch.
+- Each plan of a chunk reads again.
+- Behind a drop of the cached pages each read of a payload whose pages are out of the cache pays the cold figure.
+- Nothing tells a caller that a repeat put a payload again.
