@@ -5657,6 +5657,47 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         assert_eq!(seen, expected, "no progress behind the refused read");
         let unhealthy = ("unhealthy".to_owned(), serde_json::Value::from("spool"));
         assert_eq!(support::status(&case.layout()), unhealthy);
+        let observed = |case: &Case, fails: usize| {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (layout, log) = (case.layout(), Arc::clone(&seen));
+            let stops = support::stops(move |stop| {
+                if let Stop::Cleared = stop {
+                    let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+                    log.push(support::status(&layout));
+                    if log.len() == fails {
+                        std::fs::write(layout.health_new(), "planted\n")
+                            .expect("an entry at the temporary name");
+                    }
+                }
+            });
+            let host = support::host(&clock, support::done_at_first_wait(), stops);
+            let code = support::entry(support::line(), case.root(), host);
+            let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            (code, seen)
+        };
+        let below = i64::try_from(stored(&case, &clock).get() - 1).expect("a position");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [below]);
+        assert_eq!(removed.expect("the delete"), 1, "a row of the second read");
+        expected[0] = unhealthy.clone();
+        let ran = observed(&case, 0);
+        assert_eq!(ran, (1, expected), "no progress behind the failed read");
+        assert_eq!(support::status(&case.layout()), unhealthy);
+        case.finish();
+
+        let case = Case::new("serve-held-tenths-dropped");
+        let cursor = admitted(&case, &clock, &KEYS, &KEYS);
+        let null = starting(serde_json::Value::Null);
+        let ten = starting("spool-check-10-of-10".into());
+        let expected = vec![support::healthy(), null.clone(), null, ten];
+        let ran = observed(&case, 2);
+        assert_eq!(ran, (0, expected), "the failed write of tenth 0 is dropped");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
         case.finish();
     }
 

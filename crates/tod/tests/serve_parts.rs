@@ -3251,6 +3251,13 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             }
         });
         let (mut file, clock) = health(&case, stops);
+        #[cfg(target_os = "linux")]
+        let kept = || {
+            let tod = fs::canonicalize(case.tod()).expect("var/tod resolves");
+            let held = fs::read_dir("/proc/self/fd").expect("the process's descriptors");
+            let held = held.filter_map(|entry| fs::read_link(entry.ok()?.path()).ok());
+            held.filter(|target| *target == tod).count()
+        };
         let figures = tod::serve::health::Figures {
             at_ms: None,
             paused: Some(false),
@@ -3302,6 +3309,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         assert_ne!(inode(&case), before, "a higher tenth");
         let two = starting("spool-check-2-of-10");
         assert_eq!(both(&file), (two.clone(), two.clone()));
+        #[cfg(target_os = "linux")]
+        assert_eq!(kept(), 1, "the kept descriptor behind a progress write");
         let before = (
             inode(&case),
             fs::read(path(&case)).expect("the health file"),
@@ -3314,6 +3323,8 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         );
         assert_eq!(after, before, "a failed write leaves the last file");
         assert_eq!(both(&file), (two.clone(), two), "the last successful write");
+        #[cfg(target_os = "linux")]
+        assert_eq!(kept(), 1, "the kept descriptor behind a failed create");
         file.walked(2, 5);
         assert_eq!(inode(&case), before.0, "a tenth already tried");
         let left = fs::read(temporary(&case)).expect("the planted entry");
@@ -3342,6 +3353,7 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         let rows = [
             (30, 31, 9),
             (6, 5, 10),
+            (128, 5, 10),
             (u64::MAX, 1, 10),
             (u64::MAX, u64::MAX - 1, 10),
         ];
@@ -3352,6 +3364,18 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
             let reason = format!("spool-check-{tenth}-of-10");
             assert_eq!(pair(&read(&case)), starting(&reason), "{done} of {of}");
         }
+        let (mut file, _) = health(&case, no_stops());
+        file.write(Status::Starting).expect("a write of starting");
+        file.walked(1, 5);
+        let refused = Status::Unhealthy(Reason::Spool);
+        file.write(refused).expect("a write of unhealthy");
+        let unhealthy = (Value::from("unhealthy"), Value::from("spool"));
+        assert_eq!(both(&file), (unhealthy.clone(), unhealthy.clone()));
+        let before = inode(&case);
+        file.walked(5, 5);
+        assert_eq!(inode(&case), before, "behind unhealthy");
+        assert_eq!(both(&file), (unhealthy.clone(), unhealthy));
+        drop(file);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&calls);
         let stops: Stops = Arc::new(move |stop| locked(&log).push(format!("{stop:?}")));

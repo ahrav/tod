@@ -113,11 +113,13 @@ deliveries of 64 kB with the spool out of the cache; by count the check cost 9.1
   tries at most eleven writes of the health file, and the time those writes add was not measured. This entry adds
   no bound on the check's time, no change of the check's reads, no stop point, and no member of the file or of
   the document.
-- No case observes a call behind `unhealthy`; a kill inside a progress write, which by the one road leaves what a
-  kill inside the write of `starting` leaves; a range above 300; the line of `tod status` over a file with a
-  progress reason; the document read through the listener over a root whose check walked; a start through the
-  wiring whose progress write fails; a read of the spool that fails behind a progress write; or that
-  `wire::registered` and `wire::judged` hand `None` down, which a read of their two calls holds.
+- No case observes a kill inside a progress write, which by the one road leaves what a kill inside the write of
+  `starting` leaves; the order of the write and the rename inside a progress write, which passes no stop point
+  between them; a progress write under a full table of descriptors; a read of the spool that answers another
+  count of deliveries than the check asked for, which the spool's adapter does not give; a range above 300; the
+  line of `tod status` over a file with a progress reason; the document read through the listener over a root
+  whose check walked; or that `wire::registered` and `wire::judged` hand `None` down, which a read of their two
+  calls holds.
 
 ## The cases
 
@@ -129,13 +131,20 @@ and the acknowledged position reaches the cursor. With that test file laid over 
 two values alone. The same case then starts a second root over a range of 32 whose second read holds a delivery
 with no event: the list holds the earlier `healthy`, `starting` with a null reason, `spool-check-0-of-10` and
 `spool-check-9-of-10`, the floor of 30 of 32, and no value behind the refused lookup; the start answers 1 and the
-file reads `unhealthy` with `spool`.
+file reads `unhealthy` with `spool`. With one delivery of that root's second read removed from the spool, a
+further start reads the earlier `unhealthy`, then the same three values, and no value behind the failed read. A
+third root starts over a range of 8 with an entry planted at the temporary name at the clear of the first
+progress write: the list holds the earlier `healthy`, `starting` with a null reason twice and
+`spool-check-10-of-10`, the start answers 0 and the file reads `healthy`.
 `sv_25_replaced_by_rename_on_a_change_alone::a_progress_line_is_written_for_a_higher_tenth_alone_and_only_under_starting`
 of `crates/tod/tests/serve_parts.rs` calls `walked` over a health file by hand: ahead of the first write, over an
 empty range, for the same, a higher and a lower tenth, at a write that fails at the temporary name, and behind
 `healthy`, which follows a repeated `write` of `starting` that leaves the file; it reads the document's `status`
 and `reason` beside the file's. On a new value under `starting` for each, it reads 30 of 31 as tenth 9 and 6 of
-5, `u64::MAX` of 1 and `u64::MAX` of `u64::MAX - 1` as tenth 10. Over a staged file a progress write passes
+5, 128 of 5, `u64::MAX` of 1 and `u64::MAX` of `u64::MAX - 1` as tenth 10. Behind a progress write and a write of
+`unhealthy` the file and the document read `unhealthy` with `spool`, and a call of `walked` leaves the file. On
+Linux the value holds one descriptor of `var/tod` behind a progress write and behind one that failed. Over a
+staged file a progress write passes
 `Stop::Cleared` alone and leaves the staged file at its name, and the next write of a status takes that file.
 
 ## Sentences of earlier entries that this entry amends
