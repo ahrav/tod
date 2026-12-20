@@ -240,7 +240,7 @@ the binary `dropped_log_pages` are read at `8a267ea2` of `tod/tod-1/outside/expl
   answers a usable `Unsupported`, as the 312 entry states.
 - Under `Full`, a first `get` or `get_within` whose root comparison holds, beside a log that holds bytes, runs the
   handle's first `pass` where its comparison and sync pass, and that `pass` drops a busy handler that the caller set
-  on an adopted connection, under the handle's lock, as a first put's does; `adopt`'s text names `put_bytes` alone.
+  on an adopted connection under the handle's lock. The `adopt` documentation identifies both the put and the read that runs `first_use`.
   A closure whose `Drop` waits on the same handle deadlocks that handle at that `get` too.
 
 ## Limits

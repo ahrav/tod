@@ -4370,6 +4370,7 @@ mod first_use {
         path: PathBuf,
         cut: usize,
         store: FsBlobStore,
+        index: std::cell::OnceCell<File>,
         record: Arc<Mutex<Vec<String>>>,
         stop: Stop,
     }
@@ -4424,6 +4425,7 @@ mod first_use {
             path,
             cut,
             store,
+            index: Default::default(),
             record,
             stop,
         }
@@ -6362,13 +6364,14 @@ mod first_use {
 
         const C: &[u8] = b"the handle's payload C";
 
-        fn index_header(path: &Path) -> Vec<u8> {
-            let index = File::open(sidecar(path, "-shm")).expect("open the index");
-            let mut header = vec![0; 100];
+        fn index_header(watched: &Watched) -> [u8; 100] {
+            let index = watched.index.get_or_init(|| {
+                File::open(sidecar(&watched.path, "-shm")).expect("open the index")
+            });
+            let mut header = [0; 100];
             index
                 .read_exact_at(&mut header, 0)
                 .expect("read the index header");
-            std::mem::forget(index);
             header
         }
 
@@ -6379,9 +6382,7 @@ mod first_use {
                 468,
                 |_| {},
             );
-            let live: [u8; 100] = index_header(&watched.path)
-                .try_into()
-                .expect("an index header of 100 bytes");
+            let live = index_header(&watched);
             let word = |at: usize| {
                 u32::from_ne_bytes([live[at], live[at + 1], live[at + 2], live[at + 3]])
             };
@@ -6458,9 +6459,7 @@ mod first_use {
         #[test]
         fn each_refusal_of_the_comparison_tries_no_sync_and_a_count_of_0_requires_nothing() {
             let watched = watched("each_refusal_of_the_comparison_tries_no_sync", 473, |_| {});
-            let live: [u8; 100] = index_header(&watched.path)
-                .try_into()
-                .expect("an index header of 100 bytes");
+            let live = index_header(&watched);
             let word = |at: usize| {
                 u32::from_ne_bytes([live[at], live[at + 1], live[at + 2], live[at + 3]])
             };
@@ -6809,6 +6808,7 @@ mod first_use {
                     .expect("install the authorizer");
                 store.adopt(at, connection).expect("adopt the connection");
                 Watched {
+                    index: Default::default(),
                     dir,
                     root,
                     at,
@@ -6862,8 +6862,8 @@ mod first_use {
                 ]
             }
 
-            fn admitted(path: &Path) -> usize {
-                let index = index_header(path);
+            fn admitted(watched: &Watched) -> usize {
+                let index = index_header(watched);
                 let count = u32::from_ne_bytes([index[16], index[17], index[18], index[19]]);
                 usize::try_from(count).expect("a frame count fits usize")
             }
@@ -7099,7 +7099,7 @@ mod first_use {
                     },
                 );
                 let watched = watching(peer);
-                let (count, size) = (admitted(&watched.path), frame(&watched.path));
+                let (count, size) = (admitted(&watched), frame(&watched.path));
                 let [file, log] = files(&watched.path);
                 let end = 32 + count * size;
                 assert!(
@@ -7139,7 +7139,7 @@ mod first_use {
                 let watched = watched("a_log_cut_inside_its_last_admitted_frame", 438, |_| {});
                 let [file, log] =
                     snapshot(&watched.path).map(|bytes| bytes.expect("the file and the log stand"));
-                let (count, size) = (admitted(&watched.path), frame(&watched.path));
+                let (count, size) = (admitted(&watched), frame(&watched.path));
                 let left = log.len() - 512;
                 assert_eq!(
                     log.len(),
@@ -7907,11 +7907,17 @@ mod first_use {
                 let third = open(&root);
                 let adopted = thread::scope(|scope| {
                     let guard = third.lock();
-                    let adopter = thread::Builder::new()
-                        .name("tod-adopter".to_owned())
-                        .spawn_scoped(scope, || third.adopt(at, connection))
-                        .expect("start the adopting thread");
-                    while !parked("tod-adopter", &third.state) {
+                    let (send, recv) = std::sync::mpsc::channel();
+                    let handle = &third;
+                    let adopter = scope.spawn(move || {
+                        let task = fs::canonicalize("/proc/thread-self")
+                            .expect("locate the adopting thread");
+                        send.send(task).expect("send the adopting thread's path");
+                        handle.adopt(at, connection)
+                    });
+                    let task = recv.recv().expect("receive the adopting thread's path");
+                    while !parked(&task, &third.state).expect("observe the adopting thread's wait")
+                    {
                         assert!(
                             !adopter.is_finished(),
                             "the adopting thread waits for the handle's lock"
@@ -7948,11 +7954,8 @@ mod first_use {
                 dir.finish();
             }
 
-            /// The test treats a `futex` syscall by thread `name` with its first argument inside `lock` as evidence
-            /// that the thread is waiting for that lock, and state `S` as that evidence on an architecture outside
-            /// `FUTEX`.
             #[cfg(target_os = "linux")]
-            fn parked<T>(name: &str, lock: &Mutex<T>) -> bool {
+            fn parked<T>(task: &Path, lock: &Mutex<T>) -> std::io::Result<bool> {
                 const FUTEX: [(&str, &str); 5] = [
                     ("aarch64", "98"),
                     ("riscv64", "98"),
@@ -7965,37 +7968,57 @@ mod first_use {
                 let futex = FUTEX
                     .iter()
                     .find(|(arch, _)| *arch == std::env::consts::ARCH);
-                fs::read_dir("/proc/self/task")
-                    .expect("list the process's threads")
-                    .filter_map(Result::ok)
-                    .any(|task| {
-                        let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
-                        let stat = fs::read_to_string(task.path().join("stat")).unwrap_or_default();
-                        let call =
-                            fs::read_to_string(task.path().join("syscall")).unwrap_or_default();
-                        let mut words = call.split_whitespace();
-                        let waits = match futex {
-                            Some((_, number)) => {
-                                words.next() == Some(*number)
-                                    && words
-                                        .next()
-                                        .and_then(|word| {
-                                            u64::from_str_radix(word.trim_start_matches("0x"), 16)
-                                                .ok()
-                                        })
-                                        .is_some_and(|at| span.contains(&at))
-                            }
-                            None => stat
-                                .rsplit_once(") ")
-                                .is_some_and(|(_, rest)| rest.starts_with('S')),
-                        };
-                        comm.trim_end() == name && waits
-                    })
+                let Some((_, number)) = futex else {
+                    return Ok(fs::read_to_string(task.join("stat"))?
+                        .rsplit_once(") ")
+                        .is_some_and(|(_, rest)| rest.starts_with('S')));
+                };
+                let call = fs::read_to_string(task.join("syscall"))?;
+                let mut words = call.split_whitespace();
+                Ok(words.next() == Some(*number)
+                    && words
+                        .next()
+                        .and_then(|word| {
+                            u64::from_str_radix(word.trim_start_matches("0x"), 16).ok()
+                        })
+                        .is_some_and(|at| span.contains(&at)))
+            }
+
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn an_unobservable_adopter_returns_an_error() {
+                let dir = fresh("an_unobservable_adopter_returns_an_error");
+                assert_eq!(
+                    parked(&dir, &Mutex::new(())).unwrap_err().kind(),
+                    ErrorKind::NotFound
+                );
+                dir.finish();
             }
 
             #[cfg(target_os = "linux")]
             #[test]
             fn a_stray_on_another_files_index_closes_once_no_share_stands() {
+                const CHILD: &str = "TOD_TEST_STRAY_LAST_SHARE";
+                if std::env::var_os(CHILD).is_none() {
+                    let case = concat!(
+                        "tests::first_use::compares::compares_c::",
+                        "a_stray_on_another_files_index_closes_once_no_share_stands"
+                    );
+                    let output = std::process::Command::new(
+                        std::env::current_exe().expect("the test binary"),
+                    )
+                    .args(["--exact", case])
+                    .env(CHILD, "1")
+                    .output()
+                    .expect("run the case with its own index list");
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(
+                        output.status.success() && stdout.contains("1 passed"),
+                        "{stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    return;
+                }
                 let (a, b) = (compartment(427), compartment(428));
                 let dir = fresh("a_stray_on_another_files_index_closes");
                 let root = dir.join("root");
@@ -8027,13 +8050,13 @@ mod first_use {
                     "the first file's last share leaves the stray open and the other file's lock in place"
                 );
                 drop(second);
-                let list = crate::file::indexes();
+                let newcomer = crate::file::Share::take(&fs::metadata(&root).unwrap());
                 assert_eq!(
                     links(index, &named),
-                    usize::from(!list.is_empty()),
+                    0,
                     "the drop that leaves the list with no entry closes the stray"
                 );
-                drop(list);
+                drop(newcomer);
                 dir.finish();
             }
 
@@ -8456,7 +8479,11 @@ mod first_use {
             fn a_refusal_by_the_checksum_tries_no_sync() {
                 let (watched, file, copy) =
                     refusing("a_refusal_by_the_checksum_tries_no_sync", 421);
-                let index = index_header(&watched.path);
+                #[cfg(target_os = "linux")]
+                let named = fs::canonicalize(sidecar(&watched.path, "-shm")).unwrap();
+                #[cfg(target_os = "linux")]
+                let inode = key(&named);
+                let index = index_header(&watched);
                 assert_eq!(
                     copy[16..24],
                     index[32..40],
@@ -8479,6 +8506,8 @@ mod first_use {
                 };
                 assert_eq!(calls.get(), 0, "the refusal tries no sync");
                 let (dir, ..) = refused(watched, &error, &file, &copy);
+                #[cfg(target_os = "linux")]
+                assert_eq!(links(inode, &named), 0, "the fixture releases its index");
                 dir.finish();
             }
         }
