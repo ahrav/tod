@@ -3237,6 +3237,110 @@ mod sv_25_replaced_by_rename_on_a_change_alone {
         case.finish(&[], &[]);
     }
 
+    #[test]
+    fn a_progress_line_is_written_for_a_higher_tenth_alone_and_only_under_starting() {
+        use serde_json::Value;
+        let case = Case::new("health-walked");
+        let armed = Arc::new(Mutex::new(false));
+        let (planted, arm) = (temporary(&case), Arc::clone(&armed));
+        let stops: Stops = Arc::new(move |stop| {
+            if let Stop::Cleared = stop
+                && std::mem::take(&mut *locked(&arm))
+            {
+                fs::write(&planted, "planted\n").expect("an entry at the temporary name");
+            }
+        });
+        let (mut file, clock) = health(&case, stops);
+        let figures = tod::serve::health::Figures {
+            at_ms: None,
+            paused: Some(false),
+            leases_held: 0,
+            state: "quiet",
+            accepted: Some(0),
+            pending: Some(0),
+            oldest_pending_age_ms: None,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
+            refused_direct: 0,
+            refused_verified: 0,
+            passes: 0,
+        };
+        let pair = |value: &Value| (value["status"].clone(), value["reason"].clone());
+        let both = |file: &HealthFile| {
+            let document = serde_json::from_slice(file.document(&figures).bytes());
+            (
+                pair(&read(&case)),
+                pair(&document.expect("the document parses")),
+            )
+        };
+        let starting = |reason: &str| (Value::from("starting"), Value::from(reason));
+        let null = (Value::from("starting"), Value::Null);
+        file.walked(1, 2);
+        assert_eq!(listing(&case.tod()), Vec::new(), "ahead of the first write");
+        file.write(Status::Starting).expect("a write of starting");
+        assert_eq!(both(&file), (null.clone(), null));
+        let before = inode(&case);
+        file.walked(0, 0);
+        assert_eq!(inode(&case), before, "an empty range");
+        clock.advance(1_000);
+        file.walked(0, 5);
+        assert_ne!(inode(&case), before, "a new file");
+        let text = fs::read_to_string(path(&case)).expect("the health file reads");
+        assert_eq!(pair(&paste(&text)), starting("spool-check-0-of-10"));
+        assert_eq!(members(&text), KEYS.len(), "{text}");
+        let value = paste(&text);
+        let keys = ["v", "at_ms", "started_at_ms", "pid", "mode", "region"];
+        let others = Value::from(keys.map(|key| value[key].clone()).to_vec());
+        let id = std::process::id();
+        let held = serde_json::json!([1, START + 1_007, START + 7, id, "shadow", "test-1"]);
+        assert_eq!(others, held, "the members at the clock of this write");
+        assert_eq!(mode(&path(&case)), 0o600);
+        let before = inode(&case);
+        file.walked(0, 5);
+        assert_eq!(inode(&case), before, "the same tenth");
+        file.walked(1, 5);
+        assert_ne!(inode(&case), before, "a higher tenth");
+        let two = starting("spool-check-2-of-10");
+        assert_eq!(both(&file), (two.clone(), two.clone()));
+        let before = (
+            inode(&case),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        *locked(&armed) = true;
+        file.walked(2, 5);
+        let after = (
+            inode(&case),
+            fs::read(path(&case)).expect("the health file"),
+        );
+        assert_eq!(after, before, "a failed write leaves the last file");
+        assert_eq!(both(&file), (two.clone(), two), "the last successful write");
+        file.walked(2, 5);
+        assert_eq!(inode(&case), before.0, "a tenth already tried");
+        let left = fs::read(temporary(&case)).expect("the planted entry");
+        assert_eq!(left, b"planted\n", "no write removed the planted entry");
+        file.walked(3, 5);
+        assert_ne!(
+            inode(&case),
+            before.0,
+            "a higher tenth over the planted entry"
+        );
+        assert_eq!(pair(&read(&case)), starting("spool-check-6-of-10"));
+        assert_eq!(names(&listing(&case.tod())), ["health.json"]);
+        let before = inode(&case);
+        file.walked(1, 5);
+        assert_eq!(inode(&case), before, "a lower tenth");
+        file.write(Status::Starting).expect("a repeated status");
+        assert_eq!(inode(&case), before, "a repeated status");
+        file.write(Status::Healthy).expect("a write of healthy");
+        let healthy = (Value::from("healthy"), Value::Null);
+        assert_eq!(both(&file), (healthy.clone(), healthy.clone()));
+        let before = inode(&case);
+        file.walked(5, 5);
+        assert_eq!(inode(&case), before, "behind healthy");
+        assert_eq!(both(&file), (healthy.clone(), healthy));
+        case.finish(&[], &[]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_create_that_fails_takes_the_kept_descriptor_again() {

@@ -5588,6 +5588,41 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "no event holds the delivery"
         );
         drop(records);
+        drop(spool);
+        case.finish();
+    }
+
+    #[test]
+    fn a_check_of_ten_reads_writes_each_tenth_once_and_settles_healthy() {
+        use tod_core::ports::intake::COMMIT_BOUND;
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-tenths");
+        let cursor = admitted(&case, &clock, &cycled(10 * COMMIT_BOUND), &KEYS);
+        assert_eq!(acked(&case).get() + 300, cursor.get(), "a gap of 300");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (layout, log) = (case.layout(), Arc::clone(&seen));
+        let stops = support::stops(move |stop| {
+            if let Stop::Cleared = stop {
+                let status = support::status(&layout);
+                log.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(status);
+            }
+        });
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 0);
+        let starting = |reason| ("starting".to_owned(), reason);
+        let tenths = (0..=10).map(|n| starting(format!("spool-check-{n}-of-10").into()));
+        let mut expected = vec![support::healthy(), starting(serde_json::Value::Null)];
+        expected.extend(tenths);
+        let seen = seen.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(seen, expected);
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
         case.finish();
     }
 

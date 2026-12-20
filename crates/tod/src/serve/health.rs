@@ -122,6 +122,8 @@ pub struct HealthFile {
     last: Option<Status>,
     kept: Option<File>,
     staged: Option<io::Result<File>>,
+    tried: Option<u8>,
+    written: Option<u8>,
 }
 
 impl HealthFile {
@@ -136,6 +138,8 @@ impl HealthFile {
             last: None,
             kept: None,
             staged: None,
+            tried: None,
+            written: None,
         }
     }
 
@@ -163,17 +167,35 @@ impl HealthFile {
         if !follows(self.last, status) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.put(status, self.written, false)
+    }
+
+    pub fn walked(&mut self, done: u64, of: u64) {
+        if self.last != Some(Status::Starting) || of == 0 {
+            return;
+        }
+        let tenth = u8::try_from(u128::from(done) * 10 / u128::from(of)).map_or(10, |n| n.min(10));
+        if self.tried.is_some_and(|tried| tenth <= tried) {
+            return;
+        }
+        self.tried = Some(tenth);
+        if self.put(Status::Starting, Some(tenth), true).is_ok() {
+            self.written = Some(tenth);
+        }
+    }
+
+    fn put(&mut self, status: Status, tenth: Option<u8>, progress: bool) -> io::Result<()> {
         self.layout.make()?;
         if self.kept.is_none() {
             self.kept = File::open(self.layout.tod()).ok();
         }
-        let line = self.line(status, self.clock.now().as_millis());
+        let line = self.line(status, tenth, self.clock.now().as_millis());
         match fs::remove_file(self.layout.health_new()) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
         (self.stops)(Stop::Cleared);
-        if let Some(written) = self.write_staged(status, &line) {
+        if !progress && let Some(written) = self.write_staged(status, &line) {
             return written;
         }
         drop(self.kept.take());
@@ -194,6 +216,9 @@ impl HealthFile {
             ),
             _ => error,
         })?;
+        if progress {
+            return fs::rename(self.layout.health_new(), self.layout.health());
+        }
         (self.stops)(Stop::Written(status));
         fs::rename(self.layout.health_new(), self.layout.health())?;
         self.last = Some(status);
@@ -229,11 +254,9 @@ impl HealthFile {
         }))
     }
 
-    fn line(&self, status: Status, at_ms: u64) -> String {
-        let reason = match status {
-            Status::Unhealthy(reason) => format!("\"{}\"", reason.word()),
-            Status::Starting | Status::Healthy => "null".to_owned(),
-        };
+    fn line(&self, status: Status, tenth: Option<u8>, at_ms: u64) -> String {
+        let reason =
+            reason(status, tenth).map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         format!(
             "{{\"v\":1,\"status\":\"{}\",\"reason\":{reason},\"at_ms\":{at_ms},\"started_at_ms\":{},\"pid\":{},\"mode\":\"shadow\",\"region\":\"{}\"}}\n",
             status.word(),
@@ -270,6 +293,14 @@ const fn follows(last: Option<Status>, next: Status) -> bool {
         (None, Status::Healthy | Status::Unhealthy(_))
         | (Some(_), Status::Starting)
         | (Some(Status::Unhealthy(_)), Status::Healthy) => false,
+    }
+}
+
+fn reason(status: Status, tenth: Option<u8>) -> Option<String> {
+    match (status, tenth) {
+        (Status::Starting, Some(tenth)) => Some(format!("spool-check-{tenth}-of-10")),
+        (Status::Starting, None) | (Status::Healthy, _) => None,
+        (Status::Unhealthy(reason), _) => Some(reason.word().to_owned()),
     }
 }
 
@@ -414,19 +445,15 @@ impl HealthDocument {
 }
 
 impl HealthFile {
-    /// The document reports `starting` when `self.last` is `None`. Only `Status::Unhealthy` supplies a reason.
     #[must_use]
     pub fn document(&self, figures: &Figures) -> HealthDocument {
         let status = self.last.unwrap_or(Status::Starting);
-        let reason = match status {
-            Status::Unhealthy(reason) => Some(reason.word()),
-            Status::Starting | Status::Healthy => None,
-        };
+        let reason = reason(status, self.written);
         let host_ms = self.clock.now().as_millis();
         let document = Document {
             v: 1,
             status: status.word(),
-            reason,
+            reason: reason.as_deref(),
             at_ms: figures.at_ms,
             host_ms,
             store_ahead_ms: figures.at_ms.map(|at| at.saturating_sub(host_ms)),
