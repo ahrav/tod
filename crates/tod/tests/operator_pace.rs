@@ -7255,6 +7255,51 @@ struct Walked {
     left: Option<usize>,
 }
 
+fn unit_kept(arm: &Arm, ran: &Ran, walked: &Walked, spans: &[Span]) {
+    let Some(dir) = std::env::var_os("TOD_UNIT_KEEP") else {
+        return;
+    };
+    let mut text = format!("began {}\n", ran.began);
+    for (at, pid) in &walked.sent {
+        text.push_str(&format!("kill {at} {pid}\n"));
+    }
+    for (entry, line, stop, alone) in spans {
+        text.push_str(&format!("life {entry} {line:?} {stop} {alone}\n"));
+    }
+    for said in &walked.spoken {
+        let heard = &said.heard;
+        let phase = phase_of(spans, said.at, said.at + heard.ms as u64);
+        text.push_str(&format!(
+            "word {} {phase} | calls={} expect={:?} tod {} | {}\n",
+            said.at,
+            said.calls,
+            said.expect,
+            said.label,
+            heard.line()
+        ));
+    }
+    for (at, took, read) in &ran.watched.health {
+        let read = read
+            .as_ref()
+            .map_or_else(|cause| format!("failed {cause}"), Document::line);
+        text.push_str(&format!("health {at} {took} {read}\n"));
+    }
+    for (at, read) in &walked.files {
+        text.push_str(&format!("file {at} {read}\n"));
+    }
+    for (due, taken) in ran.fed.at.iter().zip(&ran.fed.taken) {
+        text.push_str(&format!("post {due} {taken}\n"));
+    }
+    for (at, cause) in &ran.fed.refused {
+        text.push_str(&format!("refused {at} {cause}\n"));
+    }
+    for (at, said) in &ran.journal {
+        text.push_str(&format!("journal {at} {said}\n"));
+    }
+    let named = Path::new(&dir).join(format!("{}.kept", arm.label));
+    fs::write(named, text).expect("the kept readings");
+}
+
 fn unit_told(arm: &Arm, ran: &Ran, rows: &Rows, walked: &Walked) {
     let label = arm.label;
     let found = mapped(&ran.lives, ran.fed.at.len(), &rows.again);
@@ -7279,6 +7324,29 @@ fn unit_told(arm: &Arm, ran: &Ran, rows: &Rows, walked: &Walked) {
     };
     let spans: Vec<Span> = lives.iter().enumerate().map(span).collect();
     let faults = words_told(label, ran.began, &walked.spoken, &spans);
+    let reads = ran.watched.health.iter();
+    let docs = reads.filter_map(|(at, _, read)| Some((*at, read.as_ref().ok()?.pending?)));
+    let docs: Vec<(u64, u64)> = docs.collect();
+    let mut gaps = Vec::new();
+    for said in walked.spoken.iter().filter(|said| said.calls == 1) {
+        let (heard, from) = (&said.heard, said.at.saturating_sub(500));
+        let to = said.at + heard.ms as u64 + 500;
+        let near = docs.iter().filter(|(at, _)| (from..=to).contains(at));
+        let near: Vec<u64> = near.map(|(_, pending)| *pending).collect();
+        let pending = figure(&source_line(&heard.out), "pending=");
+        let (low, high) = (near.iter().min(), near.iter().max());
+        if let ("status", Some(0), Some(pending), Some(low), Some(high)) =
+            (said.word, heard.code, pending, low, high)
+        {
+            gaps.push(low.saturating_sub(pending) + pending.saturating_sub(*high));
+        }
+    }
+    println!(
+        "{label}: the pending count of each forwarded status at 0 against the documents read inside \
+         500 ms of it, as its distance from their range: {}",
+        spread(&mut gaps)
+    );
+    unit_kept(arm, ran, walked, &spans);
     let mut errs: BTreeMap<&str, usize> = BTreeMap::new();
     for line in walked.err.lines() {
         *errs.entry(line).or_default() += 1;
