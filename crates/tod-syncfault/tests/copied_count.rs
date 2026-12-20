@@ -465,18 +465,63 @@ fn judged(records: &Path) -> String {
         .to_owned()
 }
 
+fn bytes(path: &Path) -> Vec<u8> {
+    let output = Command::new("cat").arg(path).output().expect("start cat");
+    assert!(output.status.success(), "read {path:?}");
+    output.stdout
+}
+
+/// For each page among the first `admitted` frames, the store file's page equals the page's last such frame.
+fn file_holds_frames(records: &Path, admitted: i64) -> bool {
+    let (log, file) = (bytes(&log_of(records)), bytes(&records.join(FILE)));
+    let numbers = pages(&log);
+    let size = (log.len() - 32) / numbers.len() - 24;
+    let admitted = usize::try_from(admitted).expect("a count of frames");
+    let last = |frame: usize| !numbers[frame + 1..admitted].contains(&numbers[frame]);
+    (0..admitted).filter(|&frame| last(frame)).all(|frame| {
+        let from = 32 + frame * (24 + size) + 24;
+        let at = (usize::try_from(numbers[frame]).expect("a page number") - 1) * size;
+        file.get(at..at + size) == Some(&log[from..from + size])
+    })
+}
+
+const SAME: &str = "JUDGE\tchain=holds\tsum=same\tsalts=same";
+const DIFFERS: &str = "JUDGE\tchain=breaks\tsum=differs\tsalts=same";
+
 #[test]
-fn the_wal_differs_from_the_index_header_after_either_copy_and_matches_it_under_a_stale_count() {
-    const DIFFERS: &str = "JUDGE\tchain=breaks\tsum=differs\tsalts=same";
-    let (before, _first) = copied_before_eviction("judged-cache", &[LOW]);
-    assert_eq!(judged(&before.root()), DIFFERS);
-    let (after, _second) = copied_after_eviction("judged-device", true, &[LOW]);
-    assert_eq!(judged(&after.root()), DIFFERS);
-    let (dir, _holder, third) = restarted("judged-count");
+fn the_index_header_and_the_store_file_each_compared_with_the_wal_tell_four_states_apart() {
+    let (dir, _holder, checkpointed) = restarted("told-whole");
+    assert_eq!(row(&checkpointed, FULL), (0, 4, 4));
+    let whole = dir.join("root");
+    assert_eq!(
+        (judged(&whole).as_str(), file_holds_frames(&whole, 4)),
+        (SAME, true)
+    );
+
+    let (before, _first) = copied_before_eviction("told-cache", &[LOW]);
+    let cache = (judged(&before.root()), file_holds_frames(&before.root(), 5));
+    assert_eq!((cache.0.as_str(), cache.1), (DIFFERS, false));
+
+    let (after, _second) = copied_after_eviction("told-device", true, &[LOW]);
+    let device = (judged(&after.root()), file_holds_frames(&after.root(), 5));
+    assert_eq!((device.0.as_str(), device.1), (DIFFERS, true));
+
+    let (dir, _holder, third) = restarted("told-count");
     stale(&dir.join("root"), 4);
     assert_eq!(row(&third, NOOP), (0, 4, 4));
+    let count = dir.join("root");
     assert_eq!(
-        judged(&dir.join("root")),
-        "JUDGE\tchain=holds\tsum=same\tsalts=same"
+        (judged(&count).as_str(), file_holds_frames(&count, 4)),
+        (SAME, false)
     );
+}
+
+#[test]
+fn first_use_admits_a_whole_store_beside_a_holder_whose_checkpoint_copied_each_frame() {
+    let (dir, _holder, second) = restarted("count-whole");
+    assert_eq!(row(&second, FULL), (0, 4, 4));
+    let step = opened(&dir.join("root"));
+    assert_eq!(admitted(&step), Ok(false));
+    assert_eq!(row(&second, NOOP), (0, 0, 0), "first use truncated the WAL");
+    assert_eq!(rewrites(&dir, step), [Ok(5), Ok(5)]);
 }
