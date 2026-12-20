@@ -6159,6 +6159,20 @@ thread_local! {
 pub(super) mod recorded {
     use std::fs::File;
 
+    thread_local! {
+        pub(crate) static FAULT: std::cell::Cell<Option<(&'static str, u64, i32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    fn fault(call: &'static str, offset: u64) -> std::io::Result<()> {
+        match FAULT.get() {
+            Some(armed) if (armed.0, armed.1) == (call, offset) => {
+                Err(std::io::Error::from_raw_os_error(armed.2))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) trait FileExt {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()>;
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()>;
@@ -6167,6 +6181,7 @@ pub(super) mod recorded {
     impl FileExt for File {
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("read");
+            fault("read", offset)?;
             std::os::unix::fs::FileExt::read_exact_at(self, buf, offset)?;
             super::note((call, offset, buf.len()));
             Ok(())
@@ -6174,6 +6189,7 @@ pub(super) mod recorded {
 
         fn write_all_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
             let call = super::lock_at("write");
+            fault("write", offset)?;
             std::os::unix::fs::FileExt::write_all_at(self, buf, offset)?;
             super::note((call, offset, buf.len()));
             Ok(())
@@ -13449,4 +13465,57 @@ fn a_first_open_passes_a_log_whose_checksum_words_stand_in_the_other_byte_order(
     );
     drop(handle);
     case.remove();
+}
+
+fn failed_piece(call: &'static str, code: i32, made: usize) {
+    let mut case = case("failed-piece");
+    let (dir, _) = long_log(&mut case);
+    let most = (1 << 20) / 4_120 * 4_120;
+    let (before, length) = (files(&dir), log_length(&dir));
+    assert!(
+        length > 32 + 2 * most,
+        "the log holds more than two pieces of whole frames"
+    );
+    recorded::FAULT.set(Some((call, 32 + most, code)));
+    let open = stepped(&dir, false, || {}, |_| {});
+    recorded::FAULT.set(None);
+    let failed = OpenError::Failed {
+        step: "sync the spool's log",
+        code,
+    };
+    assert_eq!(
+        (open.opened.map(drop), open.record, open.syncs, positioned()),
+        (
+            Err(failed),
+            vec![("BEGIN", 0), ("ROLLBACK", 0)],
+            vec![("directory", length)],
+            pieces(32 + 2 * most, 4_096)[..made].to_vec()
+        ),
+        "a failed {call} of the second piece: the answer at the log's step with the system's code, no sync of \
+         the log and no checkpoint statement, and the positioned calls made ahead of the failed one"
+    );
+    assert_eq!(
+        files(&dir),
+        before,
+        "a failed {call} of the second piece: the file and the log keep their bytes"
+    );
+    let open = stepped(&dir, false, || {}, |_| {});
+    drop(passed_open(
+        &dir,
+        open,
+        length,
+        &long_reads(3),
+        "the next open",
+    ));
+    case.remove();
+}
+
+#[test]
+fn a_failed_read_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the_systems_code() {
+    failed_piece("read", 5, 4);
+}
+
+#[test]
+fn a_failed_write_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the_systems_code() {
+    failed_piece("write", 28, 5);
 }
