@@ -10122,7 +10122,7 @@ fn stands_at(root: &Path, pid: u32) -> &'static str {
     let dir = data(root).display().to_string();
     let under = format!("{dir}/");
     let opens = opens_of(pid);
-    let lease = opens.iter().any(|target| *target == dir);
+    let lease = opens.contains(&dir);
     let stores = opens.iter().any(|target| target.starts_with(&under));
     match (lease, stores) {
         (_, true) => "stores-open",
