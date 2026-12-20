@@ -951,6 +951,37 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
 }
 
 #[test]
+fn a_store_file_one_page_short_beside_no_log_fails_the_length_check() {
+    const PAGE: u64 = 4_096;
+    let dir = fresh("one-page-short");
+    drop(SqliteStore::create(&dir, clock()).expect("create"));
+    let main = dir.join(FILE_NAME);
+    assert!(
+        !super::sidecar(&main, "-wal").exists(),
+        "a dropped store leaves no log"
+    );
+    let length = fs::symlink_metadata(&main)
+        .expect("read the store file")
+        .len();
+    assert!(length >= 2 * PAGE, "the store file holds two pages or more");
+    assert_eq!(length % PAGE, 0, "the store file holds whole pages");
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&main)
+        .expect("open the store file");
+    file.set_len(length - PAGE).expect("cut one page");
+    drop(file);
+    let connection = connect(&dir);
+    assert_eq!(
+        check_length(&connection, &main),
+        Err(OpenError::Damaged { code: 11 }),
+        "a store file one page short beside no log is damaged"
+    );
+    drop(connection);
+    remove(&dir);
+}
+
+#[test]
 fn a_journal_whose_metadata_cannot_be_read_fails_the_preflight() {
     let dir = fresh("long-journal-name");
     drop(SqliteStore::create(&dir, clock()).expect("create"));
@@ -8126,6 +8157,47 @@ mod directory_sync {
                 drop(store);
                 remove(&dir);
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn an_empty_log_at_0600_is_left_as_found_ahead_of_the_directory_handle() {
+            let dir = closed_store("empty-log-at-0600");
+            let path = log(&dir);
+            File::create_new(&path).expect("make an empty log");
+            set_mode(&path, 0o1600);
+            let planted = fs::symlink_metadata(&path).expect("read the planted log");
+            assert_eq!(
+                planted.mode() & 0o7777,
+                0o1600,
+                "the planted log holds 0600 in its nine bits and the sticky bit beside them"
+            );
+            let seen = Cell::new(None);
+            let open = |at: &Path| {
+                let found = fs::symlink_metadata(&path).expect("the log stands");
+                let state = (found.len(), found.mode() & 0o7777);
+                seen.set(Some((
+                    found.ino(),
+                    state,
+                    found.ctime(),
+                    found.ctime_nsec(),
+                )));
+                File::open(at)
+            };
+            let store = SqliteStore::enter(&dir, clock(), &open, &File::sync_all)
+                .unwrap_or_else(|error| panic!("the store opens: {error}"));
+            assert_eq!(
+                seen.get(),
+                Some((
+                    planted.ino(),
+                    (0, 0o1600),
+                    planted.ctime(),
+                    planted.ctime_nsec()
+                )),
+                "when the directory's handle opens, the empty log keeps its inode, its mode and its time of change"
+            );
+            drop(store);
+            remove(&dir);
         }
 
         #[test]
