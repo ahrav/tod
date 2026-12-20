@@ -118,6 +118,10 @@ fn produce(root: &Path, record: &Path, count: usize) -> Result<(), String> {
     let spool = IntakeSpool::open(&layout.data().join(SPOOL));
     let spool = spool.map_err(|error| format!("producer: {error:?}"))?;
     let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
+    if std::env::var_os("CHUNK_READ").is_some() {
+        let acked = spool.acked(&setup::source());
+        println!("R\t{:?}", acked.map(|at| at.get()));
+    }
     let mut record = OpenOptions::new().create(true).append(true).open(record);
     for n in first()..first() + count {
         stand(n - first(), "produced");
