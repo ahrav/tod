@@ -102,6 +102,33 @@ host, held 1,510 runs of the kept update and no run of the full update, so no pu
 update and changed its row. Where a later measurement shows one of the three puts in the ordinary course, the
 kernel's verb is the place to leave the put out.
 
+## The landed entries this replaces
+
+This decision replaces sentences of four landed entries, which describe the removed `SUMMARY` statement or the
+rows on which `UPDATE` runs. Their bytes stand, and each sentence is quoted word for word:
+
+- `37-index-columns-from-index-entries.md`: "The summary therefore reads `min(CASE WHEN pending_since >= 0 THEN
+  pending_since END)` and `min(pending_since)` in its one statement and takes the first where it is set, which is
+  the least time compared as an unsigned value." and "The summary is the one statement that orders or bounds by
+  `pending_since`, and a unit test reads it at the boundary: times of 0, `i64::MAX`, 2^63 and `u64::MAX`." In
+  their place: a full count reads `pending_since` of each pending row by `PENDING_TIMES`, the handle keeps each
+  value as a `u64` in the source's map, whose first key is the least time, and the column keeps its signed stored
+  form; the unit test reads the summary at the same four times.
+- `37-what-a-read-returns.md`: "A read is one statement, so it reads one committed state and returns no partial
+  result" and "The summary counts the index columns alone and decodes no body; its statement adds `HAVING
+  count(*) = count(CASE WHEN typeof(pending_since) = 'integer' THEN 1 END)`, so a time of another storage class
+  beside valid ones leaves no row, which is damage." In their place: a summary reads the data version and then, at
+  a full count, runs the one statement `PENDING_TIMES`, whose text holds no `HAVING` and whose read answers damage
+  at the first row with a `pending_since` of another storage class; a summary that answers from a map reads the
+  data version and no row of the index.
+- `364-the-record-store-s-third-layout-step-puts-pending-events-in.md`: "then `pending_since`, so
+  `pending_event_summary` keeps its statement and still reads the index alone." In its place: the full count's
+  statement is `PENDING_TIMES`, which reads `record_pending_source` alone.
+- `388-a-put-under-a-version-keeps-the-delivery-index-entry.md`: "a put that changes the delivery still runs
+  `UPDATE` and meets it." and "the third statement stands where the delivery changes, which no production put
+  does." In their place: `UPDATE`, the third statement, also runs where the row holds another pending pair than
+  the record names, which the three puts of the kernel named above can meet on a `Handled` row.
+
 ## Limits
 
 - The check that each pending row's time is an integer runs at a full count alone. Between two full counts the
