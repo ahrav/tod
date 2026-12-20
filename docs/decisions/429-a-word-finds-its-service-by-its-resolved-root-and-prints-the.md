@@ -31,10 +31,18 @@ so for each of these spellings it compares the scratch with the same directory t
 path's third ancestor, and asks that the resolved path is that layout's data directory. Its two other conditions
 stand: the data directory's own name is absent, so a dangling link at that name prints no clause, and the count of
 leftovers is at the bound. The clause names the resolved `var/tod`, so `tod status` prints it with the same bytes
-in each spelling of the data directory.
+in each spelling of the same absent data directory: its plain path, through a link above its name, through `..`, or
+relative.
 
-The limit: a word through a link on a root that no process holds is refused as before. This rule changes which
-front is named and which path has leftovers, and no rule of which directory a word opens.
+The limit: on a root that no process holds, a word given through a link at the root's own name is refused as
+before, with the cause `the root: not a directory`, and a word given through a link above that name opens the
+stores of the directory it reaches. This rule changes which front is named and which path has leftovers, and no
+rule of which directory a word opens.
+
+The mark of a root under restore is read beside the root as given, and, ahead of the lease, beside
+`fs::canonicalize` of the root as well. A word given through a link at the root's own name, on a held root whose
+`var/tod/restoring` stands, ends at status 1 with the fixed line and starts no client, as the plain spelling does.
+The read answers for a mark that stands at the moment of the read.
 
 ## A word whose stores do not open prints the cause
 
@@ -45,8 +53,9 @@ A word whose stores do not open prints one line on standard error, in one write,
 2. under `status`, the leftovers' clause where `Layout::beside` answers one, as before;
 3. the cause, where an error is at hand: the error's own text, then the text of each of its sources in order, each
    joined by `: `;
-4. nothing, where the return carries no error: the two reads of the entry `restoring` and a lease that no longer
-   stands on the root (#392) keep the fixed line.
+4. nothing, where the return carries no error: the reads of the entry `restoring` and a lease that no longer
+   stands on the root (#392) keep the fixed line. A read of `restoring` that itself fails, as under a directory
+   that the user may not search, refuses the word ahead of the lease and keeps the fixed line too.
 
 Whichever clause is printed, each carriage return of it is written as the two bytes `\r` and each line feed as the
 two bytes `\n`, as `Refusal::new` writes a refusal's text, so the line stays one line where the root's path holds a
@@ -64,9 +73,13 @@ The causes of the landed states:
 |---|---|
 | an absent root, or a dangling link | `the root: entity not found` |
 | a root that is a link to a directory, the lease free | `the root: not a directory` |
-| a root that the user may not open | `the root: permission denied` |
+| a root directory that refuses its own open, beneath directories that the user may search | `the root: permission denied` |
 | an empty directory of mode 0700 | `the blob store's adapter refused the store: NotDirectory` |
 | a store's main file that another process holds, its log holding bytes | `no sole lease stood on <the main file> or its log` |
+
+`the root: <kind>` also names a failed check or listing of `records` and `blobs` under the root: a `records` or
+`blobs` that is a link or no directory prints `the root: not a directory`, and a `blobs` that the user may not list
+prints `the root: permission denied`. The kind names the failure and no path.
 
 A cause can hold the path of a main file under the root that the operator gave, the words of an error kind, and an
 adapter's own words: a variant's name with its numbers, a sentence, or a step with its class and code. It holds no
@@ -79,7 +92,8 @@ alone, now prints its cause, as the last row of the table shows.
 
 Nine landed expectations of the fixed line in five cases gain their cause; each old expectation is
 `tod <word>: the stores did not open` and a line end, and each new one that line with `: ` and the cause ahead of
-the line end, each an exact equality. The two empty directories of these cases are made at mode 0700, so that the
+the line end, each an exact equality. Three of these expectations stand on an empty directory of mode 0700: the one
+of `acceptance_p8.rs` stood at that mode before, and this change makes the two of `serve.rs` at it, so that the
 cause is one text under every mask that the checks allow.
 
 | Case | State | Old expectation | New expectation |
@@ -106,9 +120,12 @@ empty, in one line with each control character escaped. The two places:
 
 One function of `operator.rs`, `unavailable`, builds that text. The failure's type, its `Display`, the one arm of
 `run_with` that prints `tod <word>: <failure>`, the status 1 and the order of the acts in `set_paused` keep their
-bytes, and nothing is stored at either place: the clock read comes ahead of every write, and the put of the alert
-ahead of the commit. The details that the two stores give at these places hold the adapter's own words (a check,
-or a step with its class and code) and no path, payload byte or engine message.
+bytes, and no record is stored at either place by that attempt: within an attempt the clock read comes ahead of
+the put and the commit, and the put of the alert ahead of the commit. The blob store can hold the alert's text
+behind a put that answers an unknown outcome, or from an earlier attempt of the same `pause` whose commit met a
+conflict at the scope key. `resume` puts no alert. The details that the two stores give at these places hold the
+adapter's own words (a variant's name with its numbers, a sentence, a check, or a step with its class and code) and
+no path, payload byte or engine message.
 
 The limit. Two places keep the fixed text alone, since no port error is at hand there: the kernel's read of the
 store's scope row, whose loader answers one value for three states and drops the port error inside the kernel, so
@@ -147,10 +164,11 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   live service prints the endpoint's lines, which equal those of the command on the stopped root." Corrected: the
   forwarded `status` prints the endpoint's lines, and the command on the stopped root prints those and the
   `service` line of `368-the-host-s-clock-the-service-line-and-the-count-of-passes.md` beside them.
-- The same entry, lines 213 to 218, and `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`,
-  lines 128 to 130, which quote the two clauses of decision 71 below ("with one line on standard error that names
-  the command and a fixed reason" and "the line holds no path, payload byte or engine text") and narrow them: both
-  are narrowed further, as the next item gives them.
+- The same entry, lines 213 to 218, `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`,
+  lines 128 to 130, and `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, lines 155 to 159,
+  which quote the two clauses of decision 71 below ("with one line on standard error that names
+  the command and a fixed reason" and "the line holds no path, payload byte or engine text") and narrow them: all
+  three are narrowed further, as the next item gives them.
 - `71-the-command-line-its-exit-statuses-and-its-lines.md`, lines 8 to 11: "with one line on standard error that
   names the command and a fixed reason" and "the line holds no path, payload byte or engine text". Now: the line
   names the command and a fixed reason, and behind the reason the clause of this entry's order. A cause can hold
@@ -168,7 +186,10 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   prints the fixed line as before." Now: the path is the `data` of a layout by its resolved form, `Layout::new`
   over the third ancestor of `stores::resolved` of the path giving that same resolved path as `data()`; and the
   fixed line alone holds for a return with no error at hand, while a return with an error prints the fixed line
-  and its cause.
+  and its cause. `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, lines 174 to 177, which
+  narrows the second sentence, reads with this entry: behind the fixed line a word prints the clause of a newer
+  record store, `status` on a service's data directory prints the judgment's refusal, and every other failed open
+  with an error at hand prints the cause.
 - `370-tod-status-judges-a-service-s-data-directory-as-a-start-does.md`, lines 54 to 55: "every other failed open
   prints the line it printed before." Now: every other failed open prints the fixed line and its cause, where an
   error is at hand.
@@ -183,6 +204,12 @@ Each quoted sentence keeps its bytes in its own entry; the wording behind it is 
   reads as "the stores did not open" at exit 1." Now: the line holds the cause, `the root: <kind>`, behind the
   fixed line; `367-a-refused-start-and-a-loop-s-fault-print-one-line-that-names.md`, lines 124 to 127, which
   quotes both, reads with this entry.
+- The same entry, lines 145 to 146: "A root that is a link to a directory gives a lease on the target: where another
+  process holds the target, a command ends at status 3, and otherwise the stores' open refuses the link as before."
+  Now: where another process holds the target, a word is forwarded where a front is named for the target's
+  directory, ends at status 1 with the fixed line where the target's `var/tod/restoring` stands, and otherwise
+  ends at status 3 as entry 381 gives it; where the lease is free, the line holds the cause `the root: not a
+  directory`.
 - `386-a-start-drops-the-logs-cached-pages-under-a-sole-write-lease.md`, lines 111 to 112: "under a word on the
   road through `stores::open`, `tod <word>: the stores did not open` and status 1". Now: the line holds the cause,
   as `tod <word>: the stores did not open: no sole lease stood on <the main file> or its log`.

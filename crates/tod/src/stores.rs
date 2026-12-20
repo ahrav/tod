@@ -260,7 +260,8 @@ pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
 
 /// `resolved` canonicalizes `path`, following symlinks and resolving `..`. Where `fs::canonicalize` answers
 /// `NotFound` and `path` ends in a name, `resolved` canonicalizes the parent instead, an empty parent as `.`, and
-/// joins that name to it.
+/// appends the unresolved name to the canonical parent.
+#[cfg(all(feature = "intake-spool", feature = "destination-file"))]
 pub(crate) fn resolved(path: &Path) -> io::Result<PathBuf> {
     match fs::canonicalize(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => {
@@ -710,6 +711,28 @@ mod tests {
             case.remove(&[], &[dir, case.path().to_path_buf()])
                 .expect("the case's names are removed");
         }
+    }
+
+    #[cfg(all(feature = "intake-spool", feature = "destination-file"))]
+    #[test]
+    fn resolved_answers_the_error_of_each_path_that_does_not_resolve() {
+        let case = scratch("resolved");
+        let root = fs::canonicalize(case.path()).expect("the case's directory");
+        let file = case.path().join("file");
+        File::create_new(&file).expect("a regular file");
+        let rows = [
+            (root.join("absent").join(".."), ErrorKind::NotFound),
+            (root.join("absent").join("name"), ErrorKind::NotFound),
+            (root.join("file").join("name"), ErrorKind::NotADirectory),
+        ];
+        for (path, kind) in rows {
+            let answer = super::resolved(&path).map_err(|error| error.kind());
+            assert_eq!(answer, Err(kind), "{}", path.display());
+        }
+        let absent = super::resolved(&case.path().join("name"));
+        assert_eq!(absent.map_err(|error| error.kind()), Ok(root.join("name")));
+        case.remove(&[file], &[case.path().to_path_buf()])
+            .expect("the case's files are removed");
     }
 
     #[test]

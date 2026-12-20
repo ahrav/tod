@@ -35,8 +35,8 @@ pub enum Exit {
 
 /// `Failure` messages use fixed text, plus the task id where `cancel` fails at its task: an absent or `Done`
 /// task, a failed walk, or the read of the task after it.
-/// `pause` and `resume` add `: ` and the `PortError`'s text where the record store's `now` or the blob store's
-/// `put` fails.
+/// `pause` and `resume` add `: ` and the `PortError`'s text where the record store's `now` fails, and `pause`
+/// also where the blob store's `put` fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure(Cow<'static, str>);
 

@@ -158,6 +158,12 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));
     }
+    if root
+        .canonicalize()
+        .is_ok_and(|target| tod::serve::setup::restoring(&target).is_some())
+    {
+        return Err(Unopened::Failed(None));
+    }
     let lease = stores::lock(root).map_err(|unlocked| match unlocked {
         Unlocked::Held => Unopened::Held,
         Unlocked::Failed(kind) => Unopened::Failed(Some(stores::Error::Root(kind))),

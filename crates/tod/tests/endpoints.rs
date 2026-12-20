@@ -1512,6 +1512,29 @@ mod ep_8_operator_answer_is_the_command {
         );
         drop(records);
         served.close();
+        let held = Case::new("ep-8-refused-paused");
+        let clock = StoreClock::at(START);
+        let served = Served::new(&held, &clock, quiet());
+        support::pause(&served.layout, &clock);
+        let records = support::open_records(&served.layout, &clock);
+        let scope = records.get(&Key::Scope(ScopeId::STORE)).expect("a read");
+        let paused = scope.map(|row| match row.into_record() {
+            Record::Scope(scope) => scope.paused_at.is_some(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(paused, Some(true), "the pause stands ahead of the resume");
+        let rows = support::versioned(&records);
+        served.calls.fail_now();
+        let resumed = ran(&served.exchange(&operator("resume", None)));
+        assert_eq!(resumed, (1, Vec::new(), vec![line.to_owned()]));
+        assert_eq!(
+            support::versioned(&records),
+            rows,
+            "the refused resume leaves the pause"
+        );
+        drop(records);
+        served.close();
+        held.finish();
         case.finish();
     }
 }
@@ -3573,6 +3596,29 @@ mod held_words_go_through_the_front {
             front.starts(),
             rows.len() + 1,
             "one start for each named row"
+        );
+        let inside = root.join("scratch");
+        let mode = std::os::unix::fs::PermissionsExt::from_mode;
+        std::fs::create_dir(&inside).expect("a scratch under the root");
+        std::fs::set_permissions(&inside, mode(0o700)).expect("the scratch's mode");
+        let under = || {
+            let mut client = front.client();
+            client.scratch.clone_from(&inside);
+            client
+        };
+        for given in [&link, &dotted] {
+            let command = word(&["status", &given.display().to_string()]);
+            let ran = front.ran(&command, (named(&root), under()), |_| {
+                panic!("a client started with its scratch under the root")
+            });
+            let line = format!("tod status: {UNSENT}\n");
+            let row = format!("a scratch under {}", given.display());
+            assert_eq!(ran, (Exit::Held, String::new(), line), "{row}");
+        }
+        assert_eq!(
+            front.starts(),
+            rows.len() + 1,
+            "no start beside the scratch's rows"
         );
         let plainly = root.display().to_string();
         let words = [plainly.as_str(), ADDRESS, REGION];
