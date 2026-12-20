@@ -5,9 +5,11 @@ use std::sync::Arc;
 
 use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
+use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
 use tod::serve::health;
+use tod::serve::layout::Layout;
 use tod::stores::{self, Lock, Stores, Unlocked};
 use tod_core::ports::clock::Clock;
 use tod_host_os::OsClock;
@@ -62,12 +64,17 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Operator(command)) => match leased(command.root()) {
-            Err(Exit::Held) => {
-                let _ = writeln!(err, "tod {}: the service holds the root", command.word());
-                Exit::Held
-            }
+            Err(Exit::Held) => held(&command, &mut out, &mut err),
             Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
+                };
+                let clause = beside.map(|text| format!(": {text}")).unwrap_or_default();
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok((stores, _lease)) => {
@@ -100,4 +107,13 @@ fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
     })?;
     let stores = stores::open(root).map_err(|_| Exit::Failed)?;
     Ok((stores, lease))
+}
+
+fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    let values = [
+        std::env::var_os("TOD_FRONT_FOR"),
+        std::env::var_os("TOD_FRONT"),
+        std::env::var_os("TOD_FRONT_REGION"),
+    ];
+    forward::held(command, values, Client::system(), out, err)
 }

@@ -201,6 +201,27 @@ fn set_up_from(
     )
 }
 
+fn named(case: &Case, fns: HostFns) -> Option<String> {
+    named_at(case, fns, &no_stops())
+}
+
+fn named_at(case: &Case, fns: HostFns, stops: &Stops) -> Option<String> {
+    let clock = InMemoryClock::new(Timestamp::from_millis(IDS));
+    let entropy = InMemoryEntropy::new(SEED);
+    let ids = (
+        &clock as &dyn tod_core::ports::clock::Clock,
+        &entropy as &dyn Entropy,
+    );
+    let publish = BTreeSet::new();
+    let layout = case.layout();
+    let named = setup::set_up_named(&layout, &store_clock(START), &publish, ids, stops, fns);
+    named.err().map(|refusal| refusal.to_string())
+}
+
+fn user(case: &Case) -> u32 {
+    fs::symlink_metadata(case.dir()).expect("metadata").uid()
+}
+
 fn listing(dir: &Path) -> Vec<(String, u64)> {
     let mut names: Vec<(String, u64)> = fs::read_dir(dir)
         .expect("a listing")
@@ -627,8 +648,12 @@ mod sv_02_args_refused_line {
     }
 
     /// `READS` pairs each permitted environment read outside test modules with its required file.
-    const READS: [(&str, &str); 1] =
-        [("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))")];
+    const READS: [(&str, &str); 4] = [
+        ("src/main.rs", "load::parent(std::env::var_os(\"TMPDIR\"))"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_FOR\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT\")"),
+        ("src/main.rs", "std::env::var_os(\"TOD_FRONT_REGION\")"),
+    ];
 
     fn two_arms(text: &str) -> bool {
         crate::parent_arms::two_arms(&outside_tests(text))
@@ -681,7 +706,10 @@ mod sv_02_args_refused_line {
         );
         let (reads, counts) = judged(&found);
         assert_eq!(reads, Vec::<String>::new());
-        assert_eq!(counts, [1], "each read of the list stands once in its file");
+        assert_eq!(
+            counts, [1; 4],
+            "each read of the list stands once in its file"
+        );
         let read = READS[0].1;
         let at = |file: &str| format!("{}/{file}", env!("CARGO_MANIFEST_DIR"));
         let main = found.iter().find(|(path, _)| *path == at("src/main.rs"));
@@ -757,7 +785,7 @@ mod sv_02_args_refused_line {
             "src/main.rs",
         ];
         assert_eq!(files, expected.map(at), "{reads:?}");
-        assert_eq!(counts, [2], "a second read in its file counts");
+        assert_eq!(counts, [2, 0, 0, 0], "a second read in its file counts");
         let planted = "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn g() { std::env::var(\"X\"); }\n}\nfn h() { std::env::var_os(\"Y\"); }\n";
         let kept = outside_tests(planted);
         assert!(!kept.contains("\"X\"") && kept.contains("\"Y\""), "{kept}");
@@ -1170,6 +1198,150 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     type Main = (&'static str, &'static str, Reason);
     const RECORDS_MAIN: Main = ("records", tod_store_sqlite::FILE_NAME, Reason::Stores);
+
+    #[test]
+    fn each_refused_part_is_named_with_what_stands_there() {
+        let case = Case::new("setup-parts-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (data, uid) = (case.data(), user(&case));
+        let (records, spool) = (data.join("records"), data.join("spool"));
+        let parts = [
+            ("stores", data.clone(), true),
+            ("stores", records.clone(), true),
+            ("stores", records.join(tod_store_sqlite::FILE_NAME), false),
+            ("stores", data.join("blobs"), true),
+            ("spool", spool.clone(), true),
+            ("spool", spool.join(tod_intake_spool::FILE_NAME), false),
+            ("sink", data.join("sink.jsonl"), false),
+        ];
+        for (word, part, dir) in &parts {
+            let at = part.display();
+            let (opened, kept, kind, names) = match dir {
+                true => (0o750, 0o700, "a directory", ""),
+                false => (0o640, 0o600, "a file", ", 1 name"),
+            };
+            fs::set_permissions(part, Permissions::from_mode(opened)).expect("a mode");
+            let line = format!("{word}: {at}: {kind}, mode {opened:04o}, user {uid}{names}");
+            assert_eq!(named(&case, fns()), Some(line), "a group bit");
+            fs::set_permissions(part, Permissions::from_mode(kept)).expect("a mode");
+            if !dir {
+                let second = case.dir().join("second");
+                fs::hard_link(part, &second).expect("a second name outside var/tod");
+                let line = format!("{word}: {at}: a file, mode 0600, user {uid}, 2 names");
+                assert_eq!(named(&case, fns()), Some(line), "a second name");
+                fs::remove_file(&second).expect("the second name is removed");
+            }
+            if *part != data {
+                let away = case.dir().join("part-away");
+                fs::rename(part, &away).expect("the part moves away");
+                symlink(&away, part).expect("a link at the part");
+                let line = format!("{word}: {at}: a link");
+                assert_eq!(named(&case, fns()), Some(line), "a link at a part");
+                if *dir {
+                    let system = HostFns {
+                        file_system: tod::serve::host::file_system,
+                        ..fns()
+                    };
+                    assert_eq!(named(&case, system), Some(format!("{word}: {at}: a link")));
+                }
+                fs::remove_file(part).expect("the link is removed");
+                fs::rename(&away, part).expect("the part moves back");
+            }
+        }
+        let away = case.dir().join("data-away");
+        fs::rename(&data, &away).expect("data moves away");
+        symlink(&away, &data).expect("a link at data");
+        let line = format!("stores: {}: a link", data.display());
+        assert_eq!(named(&case, fns()), Some(line), "a link at data");
+        fs::remove_file(&data).expect("the link is removed");
+        fs::rename(&away, &data).expect("data moves back");
+        let main = &parts[5].1;
+        fs::set_permissions(main, Permissions::from_mode(0o400)).expect("a mode");
+        let line = format!(
+            "spool: {}: a file, mode 0400, user {uid}, 1 name",
+            main.display()
+        );
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "the spool's main file at 0400"
+        );
+        fs::set_permissions(main, Permissions::from_mode(0o600)).expect("a mode");
+        let index = spool.join(format!("{}-shm", tod_intake_spool::FILE_NAME));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&index)
+            .expect("a directory at the index's name");
+        let line = format!(
+            "spool: {}: a directory, mode 0700, user {uid}",
+            index.display()
+        );
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "the spool's index as a directory"
+        );
+        fs::remove_dir(&index).expect("the directory is removed");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    fn unsynced(_: &fs::File) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Interrupted.into())
+    }
+
+    #[test]
+    fn a_refusal_ahead_of_the_parts_is_named_with_its_directory() {
+        let case = Case::new("setup-ahead-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (tod, uid) = (case.tod(), user(&case));
+        let unsynced = HostFns {
+            sync: unsynced,
+            ..fns()
+        };
+        let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+        let line = format!("stores: {}: {interrupted}", tod.display());
+        assert_eq!(named(&case, unsynced), Some(line), "the sync of var/tod");
+        let var = tod.parent().expect("var");
+        fs::set_permissions(var, Permissions::from_mode(0o750)).expect("a mode");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let state = format!("a directory, mode 0750, user {uid}");
+        let line = format!("stores: {}: {state}: {denied}", var.display());
+        assert_eq!(named(&case, fns()), Some(line), "a group bit on var");
+        fs::set_permissions(var, Permissions::from_mode(0o700)).expect("a mode");
+        let data = case.data();
+        fs::set_permissions(&data, Permissions::from_mode(0o300)).expect("a mode");
+        let kind = std::io::ErrorKind::PermissionDenied;
+        let line = format!("stores: {}: {kind}", data.display());
+        assert_eq!(
+            named(&case, fns()),
+            Some(line),
+            "a lease that does not open"
+        );
+        fs::set_permissions(&data, Permissions::from_mode(0o700)).expect("a mode");
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn an_engine_file_beside_a_closed_store_is_named_with_its_path() {
+        for (planted, word) in [
+            ("records/store.db-wal", "stores"),
+            ("spool/spool.db-shm", "spool"),
+        ] {
+            let case = Case::new("setup-engine-named");
+            let stops: Stops = Arc::new(move |stop| {
+                if let Stop::Dropped(path) = stop {
+                    fs::write(path.join(planted), "x").expect("an engine file");
+                }
+            });
+            let file = case.staging().join(planted);
+            let found = "an engine file beside a closed store";
+            let line = format!("{word}: {}: {found}", file.display());
+            assert_eq!(named_at(&case, fns(), &stops), Some(line), "{planted}");
+            case.finish(&[], &[]);
+        }
+    }
     const SPOOL_MAIN: Main = ("spool", tod_intake_spool::FILE_NAME, Reason::Spool);
 
     fn refusal(case: &Case, leg: &str) -> Option<Reason> {
@@ -3299,6 +3471,26 @@ mod the_mask_at_the_set_up {
             case.finish(&[], &[]);
         }
     }
+
+    #[test]
+    fn a_refused_mask_is_named_with_its_value() {
+        for (mask, found) in [
+            (Some(0o277), "0277"),
+            (Some(0o100), "0100"),
+            (None, "unreadable"),
+        ] {
+            let case = Case::new("setup-mask-named");
+            MASK.set(mask);
+            let fns = HostFns {
+                umask: answered,
+                ..fns()
+            };
+            let line = format!("stores: the process's mask: {found}");
+            assert_eq!(named(&case, fns), Some(line), "{mask:?}");
+            assert_eq!(listing(case.dir()), Vec::new(), "{mask:?}: no var");
+            case.finish(&[], &[]);
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3493,6 +3685,36 @@ mod the_file_system_at_the_set_up {
         drop(set_up(&case, &no_stops()).expect("the parts open again"));
         case.finish(&[], &[]);
     }
+
+    #[test]
+    fn a_refused_file_system_is_named_with_its_directory_and_type() {
+        let case = Case::new("setup-fs-named");
+        let fns = HostFns {
+            file_system: asked,
+            ..fns()
+        };
+        let tod = case.tod();
+        ANSWER.set(Some((tod.clone(), Some("tmpfs"))));
+        let line = format!("stores: {}: file system tmpfs", tod.display());
+        assert_eq!(
+            named(&case, fns),
+            Some(line),
+            "var/tod on a root with no data"
+        );
+        ANSWER.set(None);
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let words = ["stores", "stores", "stores", "spool"];
+        for (dir, word) in dirs(&case).iter().zip(words) {
+            for (answer, found) in [(Some("ext4"), "ext4"), (None, "unreadable")] {
+                ANSWER.set(Some((dir.clone(), answer)));
+                let line = format!("{word}: {}: file system {found}", dir.display());
+                assert_eq!(named(&case, fns), Some(line), "{}", dir.display());
+            }
+        }
+        ANSWER.set(None);
+        drop(set_up(&case, &no_stops()).expect("the parts open again"));
+        case.finish(&[], &[]);
+    }
 }
 
 mod the_compartment_files_at_the_reopen {
@@ -3589,6 +3811,35 @@ mod the_compartment_files_at_the_reopen {
             "both names stay"
         );
         fs::remove_file(&private).expect("the private name is removed");
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_refused_compartment_file_is_named() {
+        let case = Case::new("setup-compartments-named");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let registered = file_of(&case, case.scope());
+        let away = case.dir().join("away.db");
+        fs::rename(&registered, &away).expect("the file moves");
+        symlink(&away, &registered).expect("a link at the compartment's name");
+        let line = format!("stores: {}: a link", registered.display());
+        assert_eq!(named(&case, fns()), Some(line), "a link");
+        fs::remove_file(&registered).expect("the link is removed");
+        fs::rename(&away, &registered).expect("the file moves back");
+        let scope = ScopeId::mint(Timestamp::from_millis(IDS), 9).expect("an id");
+        let second = file_of(&case, scope);
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&second)
+            .expect("a directory at a second compartment's name");
+        let uid = user(&case);
+        let line = format!(
+            "stores: {}: a directory, mode 0700, user {uid}",
+            second.display()
+        );
+        assert_eq!(named(&case, fns()), Some(line), "a directory");
+        fs::remove_dir(&second).expect("the directory is removed");
+        drop(set_up(&case, &no_stops()).expect("the untouched root opens"));
         case.finish(&[], &[]);
     }
 }
@@ -3736,5 +3987,47 @@ mod the_set_ups_syncs {
             let line = format!("{MASKED} 600 700 700\n");
             assert!(out.contains(&line), "{mask:o}: {out}");
         }
+    }
+}
+
+mod the_refusal_s_text {
+    use std::error::Error;
+    use std::fmt;
+
+    use tod::serve::health::{Reason, Refusal, refused};
+
+    #[derive(Debug)]
+    struct Layer(&'static str, Option<Box<Layer>>);
+
+    impl fmt::Display for Layer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl Error for Layer {
+        fn source(&self) -> Option<&(dyn Error + 'static)> {
+            self.1
+                .as_deref()
+                .map(|layer| layer as &(dyn Error + 'static))
+        }
+    }
+
+    fn an_error(_: &impl Error) {}
+
+    #[test]
+    fn refused_joins_the_error_and_each_source_behind_it_in_order() {
+        let inner = Layer("the inner cause", None);
+        let middle = Layer("the middle cause", Some(Box::new(inner)));
+        let chained = Layer("the outer error", Some(Box::new(middle)));
+        let refusal: Refusal = refused(Reason::Spool, "/r/var/tod/data/spool")(chained);
+        assert_eq!(
+            refusal.to_string(),
+            "spool: /r/var/tod/data/spool: the outer error: the middle cause: the inner cause"
+        );
+        assert_eq!(refusal.reason(), Reason::Spool);
+        let alone = refused(Reason::Stores, "the process's mask")(Layer("alone", None));
+        assert_eq!(alone.to_string(), "stores: the process's mask: alone");
+        an_error(&alone);
     }
 }
