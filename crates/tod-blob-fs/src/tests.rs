@@ -40,6 +40,23 @@ fn fresh(name: &str) -> Scratch {
     Scratch::new(&base, name, None)
 }
 
+fn deep(dir: &Scratch, len: usize) -> PathBuf {
+    let mut path = dir.to_path_buf();
+    let scratch = path.as_os_str().len();
+    assert!(
+        scratch + 2 <= len,
+        "the scratch directory's path holds {scratch} bytes and leaves no room for a path of {len} bytes"
+    );
+    while path.as_os_str().len() < len {
+        let room = len - path.as_os_str().len() - 1;
+        let part = if room > 200 { 200.min(room - 2) } else { room };
+        path.push("d".repeat(part));
+        fs::create_dir(&path).expect("make a directory of the deep path");
+        dir.made_dir(&path);
+    }
+    path
+}
+
 fn made_store(dir: &Scratch, root: &Path, compartments: &[CompartmentId]) {
     dir.made_dir(root);
     dir.made_file(root.join(crate::root::MARKER));
@@ -3524,6 +3541,74 @@ mod directory_sync {
             reopened(&root, failing);
             dir.finish();
         }
+    }
+
+    #[test]
+    fn a_marker_name_made_behind_the_emptiness_check_answers_path_exists() {
+        for name in [PRIVATE_MARKER, MARKER] {
+            let dir = fresh("a-marker-name-behind-the-check");
+            let root = dir.join("root");
+            made_store(&dir, &root, &[]);
+            let found = dir.made_file(root.join(name));
+            let open = |path: &Path| {
+                if path == root {
+                    File::create_new(&found).expect("make the name behind the emptiness check");
+                }
+                File::open(path)
+            };
+            let answer = FsBlobStore::make(&root, Durability::Full, &open, &File::sync_all);
+            dir.made_dir(&root);
+            let names: Vec<_> = fs::read_dir(&root)
+                .expect("list the root")
+                .map(|entry| entry.expect("read an entry").file_name())
+                .collect();
+            assert_eq!(
+                (answer.map(drop), names),
+                (Err(OpenError::PathExists), vec![name.into()]),
+                "{name}: create answers that the path exists and leaves the one name it found"
+            );
+            assert_eq!(
+                fs::read(&found).expect("read the found file"),
+                b"",
+                "{name}: the found file holds no byte"
+            );
+            dir.finish();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_marker_name_past_the_path_bound_answers_the_markers_step() {
+        const PATH_BOUND: usize = 4095;
+        let dir = fresh("a-private-marker-name-past-the-bound");
+        let root = super::deep(&dir, PATH_BOUND - MARKER.len() - 3).join("r");
+        assert!(
+            root.join(MARKER).as_os_str().len() == PATH_BOUND
+                && root.join(PRIVATE_MARKER).as_os_str().len() > PATH_BOUND,
+            "under the root the marker's name fits the path bound and its private name passes it"
+        );
+        made_store(&dir, &root, &[]);
+        let answer = FsBlobStore::make(
+            &root,
+            Durability::Full,
+            &|path: &Path| File::open(path),
+            &File::sync_all,
+        );
+        dir.made_dir(&root);
+        let entries = fs::read_dir(&root).expect("list the root").count();
+        assert_eq!(
+            (answer.map(drop), entries),
+            (
+                Err(OpenError::Failed {
+                    step: "create the marker",
+                    class: ErrorClass::Io,
+                    code: 36,
+                }),
+                0
+            ),
+            "create answers the system's error at the marker's step and leaves the root empty"
+        );
+        dir.finish();
     }
 
     /// SYNC-5: the first put into a compartment syncs the handle that `open` took. With a socket in its place,
@@ -13689,6 +13774,45 @@ mod admission {
         assert!(listing(&root) == before, "the refusal removes nothing");
         reads(&store, at, PAYLOAD);
         drop(store);
+        dir.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_name_past_the_path_bound_answers_the_metadata_step_and_stays() {
+        const PATH_BOUND: usize = 4095;
+        let (dir, root, at, file) = fixture("a_private_name_past_the_path_bound", 312);
+        let name = format!(".new-1-{}.db", "0".repeat(60));
+        assert!(private(OsStr::new(&name)), "{name} has the private form");
+        let leftover = linked_to(&dir, &file, root.join(&name));
+        let journal = crate::hex(at).len() + ".db-journal".len();
+        let far = super::deep(&dir, PATH_BOUND - journal - 1 - "/root".len()).join("root");
+        assert!(
+            far.as_os_str().len() + 1 + journal == PATH_BOUND
+                && far.as_os_str().len() + 1 + name.len() > PATH_BOUND,
+            "under the far root the file's longest engine name fits the path bound and the private name passes it"
+        );
+        fs::rename(&root, &far).expect("move the root under the deep directory");
+        let store = open(&far);
+        assert_eq!(
+            store.get(at, &ContentHash::of(PAYLOAD)),
+            Err(answer(OpenError::Failed {
+                step: "read a compartment file's metadata",
+                class: ErrorClass::Io,
+                code: 36,
+            })),
+            "the open answers the failed metadata read of the private name at its step"
+        );
+        drop(store);
+        fs::rename(&far, &root).expect("move the root back");
+        assert_eq!(links(&file), 2, "the private name stays");
+        let next = open(&root);
+        reads(&next, at, PAYLOAD);
+        assert!(
+            gone(&leftover),
+            "at the short root the next handle sweeps the private name"
+        );
+        drop(next);
         dir.finish();
     }
 
