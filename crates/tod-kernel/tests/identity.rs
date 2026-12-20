@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tod_core::identity::Identity;
-use tod_core::ports::record_store::{InMemoryRecordStore, Record};
+use tod_core::port_error::PortErrorKind;
+use tod_core::ports::record_store::{
+    Expect, InMemoryRecordStore, Record, RecordStore, Transaction,
+};
 use tod_core::records::{
     Alias, AliasSet, Authority, CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event,
     EventId, EventKind, Key, Purpose, Scope, ScopeId, ScopeName, ScopeState, Serves, SourceId,
@@ -17,7 +20,7 @@ mod support;
 #[path = "support/uncalled.rs"]
 mod uncalled;
 
-use support::{NoScan, Rig, assert_refused, snapshot};
+use support::{Hooked, NoScan, Rig, assert_refused, peer_put, snapshot};
 
 const READ: KernelError = KernelError::Denied(DenialKind::Read);
 const GETS_ALONE: &str = "the identity read calls no port but the record store's get";
@@ -132,6 +135,14 @@ impl World {
     fn pair(&self, task: TaskId) -> (ScopeId, ScopeId) {
         let identity = self.identity(task);
         (identity.workspace().scope(), identity.principal().scope())
+    }
+
+    fn hooked(&self) -> (Arc<Hooked>, Kernel) {
+        let store = Hooked::over(self.rig.worker_store());
+        let only = uncalled::GetOnly::over(GETS_ALONE, store.clone());
+        let worker = WorkerId::mint(self.rig.at(), self.rig.draw()).unwrap();
+        let kernel = Kernel::new(uncalled::ports(GETS_ALONE, only), worker);
+        (store, kernel)
     }
 
     #[track_caller]
@@ -290,7 +301,74 @@ fn a_revoked_access_denies_the_next_read_and_keeps_the_identity() {
     narrowed.authority = Authority::empty();
     world.plant(Record::Scope(narrowed));
     world.denied_read(t_a2, sa1.clone());
+    world.denied_read(t_a2, Key::Task(t_a2));
     assert_eq!((world.identity(t_a1), world.identity(t_a2)), before);
     assert_eq!(kernel.read(t_a1, &sa1), Ok(stored));
+    world.assert_table();
+}
+
+#[test]
+fn a_row_that_moves_inside_a_pass_is_read_again() {
+    let world = World::new();
+    let (rig, a1) = (&world.rig, world.roots[0]);
+    let (at, home) = (rig.at(), CompartmentId::of(a1));
+    let (store, reader) = world.hooked();
+    let pair = |task: TaskId| {
+        let answer = reader.identity(task).unwrap();
+        (answer.workspace().scope(), answer.principal().scope())
+    };
+    let mint = || TaskId::mint(at, rig.draw()).unwrap();
+    let task_at = |scope| Task::new(mint(), Serves::Goal, scope, home, at);
+    let denied = |task: &Task| {
+        world.plant(Record::Task(task.clone()));
+        world.denied_identity(READ, task.id);
+    };
+    let [x, y, z] = [0; 3].map(|_| ScopeId::mint(at, rig.draw()).unwrap());
+    let child = |id, parent| rig.scope_record(id, parent, &[a1]);
+    let (mut bent_child, mut bent_root) = (child(x, Some(y)), child(y, None));
+    (bent_child.scope, bent_root.scope) = (a1, a1);
+    world.plant(Record::Scope(child(x, Some(y))));
+    world.plant(Record::Scope(bent_root));
+    let mixed = task_at(x);
+    denied(&mixed);
+    let version = |scope| Expect::Version(rig.row(&Key::Scope(scope)).version());
+    let swap = Transaction::new()
+        .put(Record::Scope(bent_child), version(x))
+        .put(Record::Scope(child(y, None)), version(y));
+    let peer = rig.worker_store();
+    store.after_get(Key::Scope(x), move || assert_eq!(peer.commit(swap), Ok(())));
+    let answer = reader.identity(mixed.id);
+    assert_eq!(answer, Err(READ), "no instant of the store holds (y, x)");
+    world.denied_identity(READ, mixed.id);
+    let mut late = task_at(a1);
+    late.lease_holder = Some(WorkerId::mint(at, rig.draw()).unwrap());
+    denied(&late);
+    late.lease_holder = None;
+    let lease_cleared = peer_put(rig, Record::Task(late.clone()));
+    store.after_get(Key::Task(late.id), lease_cleared);
+    assert_eq!(pair(late.id), (a1, a1), "a task row that moved");
+    let orphan = task_at(z);
+    denied(&orphan);
+    let appears = peer_put(rig, Record::Scope(child(z, Some(a1))));
+    store.after_get(Key::Scope(z), appears);
+    assert_eq!(pair(orphan.id), (a1, z), "a scope key that was absent");
+    assert_eq!(store.ran().after_get, 3, "each commit ran inside a pass");
+    world.assert_table();
+}
+
+#[test]
+fn a_failed_read_answers_unavailable() {
+    let world = World::new();
+    let (store, reader) = world.hooked();
+    let (t_a1c, a1) = (world.table[1].0, Key::Scope(world.roots[0]));
+    let (failed, down) = (Err(KernelError::Unavailable), PortErrorKind::Unavailable);
+    store.fail_get_of(Key::Task(t_a1c), down);
+    assert_eq!(reader.identity(t_a1c), failed, "the load of the task row");
+    store.fail_get_of(a1.clone(), down);
+    assert_eq!(reader.identity(t_a1c), failed, "the load of a chain row");
+    let arm = store.clone();
+    store.after_get(a1.clone(), move || arm.fail_get_of(a1, down));
+    assert_eq!(reader.identity(t_a1c), failed, "the comparison's read");
+    assert_eq!((store.ran().read_faults, store.ran().after_get), (3, 1));
     world.assert_table();
 }

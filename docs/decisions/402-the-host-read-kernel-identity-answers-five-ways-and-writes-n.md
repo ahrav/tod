@@ -42,6 +42,15 @@ comparison finds every row unchanged makes two `get` calls for each row it loade
 compare it; a mismatch or a failed read ends the comparison sooner. The attempt loop runs at most `ATTEMPTS`
 passes, eight, in all for one call.
 
+Two cases of `crates/tod-kernel/tests/identity.rs` play the comparison on a `Hooked` store behind `GetOnly`.
+`a_row_that_moves_inside_a_pass_is_read_again` commits inside a pass three times: a commit between the reads of
+two scope rows whose mixed rows would name an identity that no instant of the store holds, a task row that turns
+well-formed behind its load, and a scope row stored behind the read that found its key absent. Each answer is the
+one the rows give after the commit. `a_failed_read_answers_unavailable` fails the load of the task row, the load
+of a chain row and the comparison's read of a chain row, and each call answers `Unavailable`. `Contended` after
+`ATTEMPTS` passes has no case of this ticket: the bound stands in the kernel's `attempt`, and the standing cases of
+`publish_denial` in `crates/tod-kernel/tests/acceptance_p6_denial.rs` hold it.
+
 ## It writes nothing
 
 For an answer and for each refusal, the read commits nothing, puts no blob, sets neither fact of the task, scans no
