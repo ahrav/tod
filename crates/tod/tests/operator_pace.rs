@@ -7456,6 +7456,7 @@ struct Look {
     memory: Option<Memory>,
     bad_lines: usize,
     last_bad: String,
+    scheduled: usize,
     alerts: Option<usize>,
     kinds: String,
     source: String,
@@ -7522,7 +7523,7 @@ impl Look {
         format!(
             "look at_ms={} unit={} main_pid={} file={} doc={} doc_ms={} pid={:?} passes={:?} \
              status={} state={} paused={:?} accepted={:?} pending={:?} oldest_ms={:?} \
-             refused={:?}/{:?} anon={} at_max={} oom_kills={} bad_lines={} last_bad={:?} alerts={:?} \
+             refused={:?}/{:?} anon={} at_max={} oom_kills={} bad_lines={} last_bad={:?} scheduled={} alerts={:?} \
              kinds={:?} source={:?}",
             self.at.saturating_sub(began),
             state_of(&self.unit),
@@ -7549,6 +7550,7 @@ impl Look {
             memory.kills,
             self.bad_lines,
             self.last_bad,
+            self.scheduled,
             self.alerts,
             self.kinds,
             self.source
@@ -7580,6 +7582,9 @@ fn looked(root: &Path, side: &Side, unit: &Unit, earlier: Option<&Look>) -> Look
     };
     let bad: Vec<&(u64, String)> = journal.iter().filter(bad).collect();
     let last_bad = bad.last().map(|(_, said)| said.clone()).unwrap_or_default();
+    let scheduled = journal.iter();
+    let scheduled = scheduled.filter(|(_, said)| said.contains("Scheduled restart job"));
+    let scheduled = scheduled.count();
     let due = earlier.is_none_or(|earlier| at / 10_000 != earlier.at / 10_000);
     let (mut alerts, mut kinds, mut source) = (None, String::new(), String::new());
     if let Some(earlier) = earlier.filter(|_| !due) {
@@ -7601,6 +7606,7 @@ fn looked(root: &Path, side: &Side, unit: &Unit, earlier: Option<&Look>) -> Look
         memory,
         bad_lines: bad.len(),
         last_bad,
+        scheduled,
         alerts,
         kinds,
         source,
@@ -7608,7 +7614,7 @@ fn looked(root: &Path, side: &Side, unit: &Unit, earlier: Option<&Look>) -> Look
     }
 }
 
-const RULES: [&str; 19] = [
+const RULES: [&str; 20] = [
     "document-no-answer-twice",
     "document-status",
     "document-state",
@@ -7628,6 +7634,7 @@ const RULES: [&str; 19] = [
     "start-not-good-15s-on",
     "range-an-eighth-left",
     "status-alert-line",
+    "journal-scheduled-restart",
 ];
 
 fn shows(looks: &[Look], at: usize) -> Vec<&'static str> {
@@ -7735,6 +7742,9 @@ fn shows(looks: &[Look], at: usize) -> Vec<&'static str> {
     if !look.kinds.is_empty() {
         on.push(RULES[18]);
     }
+    if before.is_some_and(|before| look.scheduled > before.scheduled) {
+        on.push(RULES[19]);
+    }
     on
 }
 
@@ -7799,6 +7809,27 @@ fn unnamed(side: &Side, a_second: u64, halt: &AtomicBool) -> BTreeMap<String, u6
     answers
 }
 
+fn synced(path: &Path, halt: &AtomicBool) -> u64 {
+    use std::io::Seek;
+
+    let mut file = File::create(path).expect("a writer's file");
+    let (block, mut count) = ([7_u8; 4096], 0_u64);
+    while !halt.load(Ordering::SeqCst) {
+        let fresh = if count.is_multiple_of(256) {
+            file.set_len(0).and_then(|()| file.rewind())
+        } else {
+            Ok(())
+        };
+        let written = fresh.and_then(|()| file.write_all(&block));
+        if written.and_then(|()| file.sync_data()).is_err() {
+            break;
+        }
+        count += 1;
+    }
+    let _ = fs::remove_file(path);
+    count
+}
+
 fn wait_until(at: u64) {
     while now_ms() < at {
         std::thread::sleep(Duration::from_millis(10));
@@ -7849,6 +7880,8 @@ fn play(
         }
         wait_until(fault_at);
         let (mut flood, mut repeaters, mut strange) = (None, Vec::new(), None);
+        let mut writers = Vec::new();
+        let mut lock = None;
         let plain = |said: String| Laid { said, pid: 0 };
         let mut laid = match fault {
             "kill" => signalled(unit, side, KILL),
@@ -7896,6 +7929,31 @@ fn play(
                 plain(format!("anon {anon}, {setting}: {set}"))
             }
             "silent" => plain("the feed ended".to_owned()),
+            "locked" => {
+                let opened = rusqlite::Connection::open(data(root).join("records/store.db"));
+                let began = opened.and_then(|other| {
+                    other.busy_timeout(Duration::from_secs(5))?;
+                    other.execute_batch("BEGIN IMMEDIATE")?;
+                    Ok(other)
+                });
+                let said = began
+                    .as_ref()
+                    .map_or_else(ToString::to_string, |_| "held".to_owned());
+                lock = began.ok();
+                plain(format!(
+                    "a write transaction of another connection on records/store.db: {said}"
+                ))
+            }
+            "volume" => {
+                let count = knob("TOD_WATCH_WRITERS", 32);
+                for nth in 0..count {
+                    let path = side.dir.join(format!("noise-{nth}"));
+                    writers.push(scope.spawn(move || synced(&path, extra)));
+                }
+                plain(format!(
+                    "{count} writers that sync each 4 KiB beside the root"
+                ))
+            }
             "unnamed" => {
                 strange = Some(scope.spawn(move || unnamed(side, rate, extra)));
                 plain(format!(
@@ -7911,6 +7969,13 @@ fn play(
             laid.said = format!("{}; {then_s} s on: {}", laid.said, killed.said);
         }
         wait_until(began + seconds * 1_000);
+        if let Some(lock) = lock {
+            let ended = lock.execute_batch("ROLLBACK");
+            notes.push(format!(
+                "the other connection's transaction ended: {}",
+                ended.is_ok()
+            ));
+        }
         extra.store(true, Ordering::SeqCst);
         halt.store(true, Ordering::SeqCst);
         let fed = feeder.join().expect("the feeder ends");
@@ -7933,6 +7998,13 @@ fn play(
             let taken: u64 = repeats.iter().map(|(taken, _)| taken).sum();
             let refused: u64 = repeats.iter().map(|(_, refused)| refused).sum();
             notes.push(format!("the repeats: taken={taken} refused={refused}"));
+        }
+        let synced: u64 = writers
+            .into_iter()
+            .map(|writer| writer.join().expect("a writer ends"))
+            .sum();
+        if fault == "volume" {
+            notes.push(format!("the writers synced {synced} times"));
         }
         if let Some(strange) = strange {
             notes.push(format!(
