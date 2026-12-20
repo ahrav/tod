@@ -16,6 +16,7 @@ const SET: &str = "synchronous FULL";
 const READ: &str = "synchronous";
 const BEGIN: &str = "BEGIN";
 const COMMIT: &str = "COMMIT";
+const ROLLBACK: &str = "ROLLBACK";
 const PAST: &str = "the acknowledgement passes the source's last position";
 
 /// `Levels` records, in the order the engine prepared them, the statements of one connection that set or read
@@ -24,6 +25,7 @@ const PAST: &str = "the acknowledgement passes the source's last position";
 struct Levels {
     seen: Mutex<Vec<String>>,
     armed: AtomicBool,
+    denied: &'static str,
 }
 
 impl Levels {
@@ -45,7 +47,14 @@ fn level(handle: &IntakeSpool) -> u64 {
 /// `PRAGMA synchronous = FULL` while `armed` is true. After `adopt` returns, `levels` clears the record and sets
 /// `armed` to `deny`.
 fn levels(dir: &Path, deny: bool) -> (IntakeSpool, Arc<Levels>) {
-    let levels = Arc::new(Levels::default());
+    denying(dir, SET, deny)
+}
+
+fn denying(dir: &Path, denied: &'static str, deny: bool) -> (IntakeSpool, Arc<Levels>) {
+    let levels = Arc::new(Levels {
+        denied,
+        ..Levels::default()
+    });
     let seen = Arc::clone(&levels);
     let path = dir.join(FILE_NAME);
     let connection = watching(&path, move |action| {
@@ -62,13 +71,13 @@ fn levels(dir: &Path, deny: bool) -> (IntakeSpool, Arc<Levels>) {
             }
             AuthAction::Transaction { operation } => match operation {
                 TransactionOperation::Begin => BEGIN.to_owned(),
-                TransactionOperation::Rollback => "ROLLBACK".to_owned(),
+                TransactionOperation::Rollback => ROLLBACK.to_owned(),
                 // The wrapper reads the engine's `COMMIT` as `Unknown`.
                 _ => COMMIT.to_owned(),
             },
             _ => return Authorization::Allow,
         };
-        let denied = statement == SET && seen.armed.load(Ordering::Relaxed);
+        let denied = statement == seen.denied && seen.armed.load(Ordering::Relaxed);
         seen.seen.lock().expect("the record's lock").push(statement);
         if denied {
             Authorization::Deny
@@ -237,5 +246,111 @@ fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
         "each call answers the closed handle's text, and the handle closed"
     );
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn an_ack_that_commits_nothing_leaves_its_handle_unsynced_and_a_repeat_runs_no_statement() {
+    let mut case = case("unsynced-marks");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let (handle, levels) = levels(&dir, false);
+    let refused = || Err(PortError::new(PortErrorKind::Refused, PAST));
+    assert_eq!(
+        (handle.ack(&name, at(BASE)), levels.take()),
+        (Ok(()), texts([])),
+        "a repeat on a handle that has synced nothing runs no statement"
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 3)), levels.take()),
+        (refused(), texts([BEGIN, ROLLBACK])),
+        "a refusal on a handle that has synced nothing runs no statement on the level"
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Ok(()), texts([BEGIN, COMMIT])),
+        "behind a repeat and a refusal the handle's first advancing acknowledgement commits at FULL"
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Ok(()), texts([])),
+        "a repeat on a handle that has synced runs no statement"
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 3)), levels.take()),
+        (refused(), texts([LOWER, BEGIN, ROLLBACK, SET, READ])),
+        "a refusal on a handle that has synced sets the level back behind its rollback"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_lowered_ack_at_a_full_log_sets_full_before_the_truncating_checkpoint() {
+    let mut case = case("lowered-full-log");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (mut handle, levels) = levels(&dir, false);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    levels.take();
+    handle.frames = 0;
+    let order = [
+        LOWER,
+        BEGIN,
+        ROLLBACK,
+        SET,
+        READ,
+        "wal_checkpoint TRUNCATE",
+        LOWER,
+        BEGIN,
+        ROLLBACK,
+        SET,
+        READ,
+    ];
+    let full = PortError::new(PortErrorKind::Unavailable, LOG_FULL);
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Err(full), texts(order)),
+        "the level reads back as FULL ahead of the truncating checkpoint and behind the second run"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn an_ack_whose_lowering_is_denied_sets_full_back_and_closes_its_handle() {
+    let mut case = case("denied-lowering");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let (handle, levels) = denying(&dir, LOWER, true);
+    let name = source("producer");
+    handle.append(&name, &arrival("a")).expect("append");
+    levels.take();
+    let denied = PortError::new(
+        PortErrorKind::Unavailable,
+        "lower the sync level failed with code 23",
+    );
+    assert_eq!(
+        (
+            handle.ack(&name, at(BASE + 1)),
+            levels.take(),
+            handle.is_dead()
+        ),
+        (Err(denied), texts([LOWER, SET, READ]), true),
+        "the answer, the set-back behind the denied lowering, and the handle closed"
+    );
+    drop(handle);
+    let opened = IntakeSpool::open(&dir).expect("open again");
+    assert_eq!(
+        opened.acked(&name),
+        Ok(at(BASE)),
+        "the acknowledged position a new handle reads"
+    );
+    drop(opened);
     case.remove();
 }
