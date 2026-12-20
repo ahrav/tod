@@ -17,6 +17,7 @@ mutants = ["dep:wall-clock-urandom", "wall-clock-urandom/mutants", "dep:tod-host
 tod-core = { path = "../../crates/tod-core" }
 tod-kernel = { path = "../../crates/tod-kernel" }
 tod-store-sqlite = { path = "../../crates/tod-store-sqlite" }
+tod-intake-spool = { path = "../../crates/tod-intake-spool" }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 wall-clock-urandom = { path = "../wall-clock-urandom", optional = true }
 tod-host-os = { path = "../../crates/tod-host-os", optional = true }
@@ -89,3 +90,11 @@ required-features = ["mutants"]
 
 [[bin]]
 name = "synced"
+
+[[bin]]
+name = "kept"
+path = "src/bin/kept.rs"
+
+[[bin]]
+name = "classes"
+path = "src/bin/classes.rs"
