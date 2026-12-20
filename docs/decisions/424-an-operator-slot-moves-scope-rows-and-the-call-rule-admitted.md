@@ -60,23 +60,35 @@ from the first snapshot on the rig writes none." Both hold for the world itself.
 snapshot: a pause sets a row's pause time, and a narrowing takes one fixture destination from one row's publish
 set, until the operator's next step restores the row.
 
-**The operator's targets.** `27-the-role-steps-share-one-set-of-rules-and-the-pump-is-the-fi.md` says: "No choice
-reads a minted id or the order of a `scan`.", and C3 of the specification orders choices by the plan's
-ordinals. The operator's pick orders its targets as Scope item 2 of ticket 424 gives them: the store's scope
-first, then the other stored scope rows in key order, which is the order of their minted ids. The world mints
-those ids from its seeded entropy, so the order is a function of the seed, and the trace holds the target's rank
-and no id.
+**The operator's targets.** The operator's pick lists its targets in plan order, as
+`27-the-role-steps-share-one-set-of-rules-and-the-pump-is-the-fi.md` gives for every role: the store's scope, then
+the root, then the scope of each fixture source in fixture order. Each source's `SourceCursor` row names its
+scope, and the root is the first parent that one of those scope rows records. The trace holds the target's
+ordinal and no id. `roles::operator::tests::two_worlds_that_mint_other_ids_list_the_same_targets_by_plan_ordinal`
+holds the order: the world of seed 0 and the first world of seeds 1 to 63 whose scope rows stand in another key
+order list the same targets by their place in the fixture.
 
-**Two rows** that the table of `28-the-engine-s-witness-counters.md` gains:
+**Three rows** that the table of `28-the-engine-s-witness-counters.md` gains:
 
 | Counter | Counted where |
 |---|---|
 | `authority.mark_refused` | a port call of a slot inside a `Dispatch` mark that ended refused with a conflict on a scope key |
 | `authority.bind_refused` | a port call of a slot inside a `Bind` mark that ended refused with a conflict on a scope key |
+| `authority.store_refused` | a port call of a slot inside a `Dispatch` or a `Bind` mark that ended refused with a conflict on `Key::Scope(ScopeId::STORE)`, which the row of its verb also counts |
+
+`the_first_run_with_a_refusal_on_the_store_s_scope_key_passes` in `crates/tod-sim/tests/authority.rs` finds the
+first run of the case that counts `authority.store_refused` by `search::first_seed` over seeds 0 to 1,023 and
+asserts that it passes.
 
 The role counts `authority.paused`, `authority.narrowed` and `authority.restored` for each move that the host's
 read after the commit finds stored. The tasks role counts `authority.bind_held` where the kernel's `bind` answers
 `Ok(None)` and `authority.send_denied` where `dispatch` answers `Denied(Publish)`.
+
+**The case's liveness bound.** `liveness::bound` holds no term for a scope row that the fault phase leaves moved.
+Over seeds 0 to 1,023 at `a1fed951`, 22 runs of the case end the fault phase with a scope row still moved. The
+largest count of port calls and role steps that acted with no port call in a run's liveness phase is 241, against
+its bound of 332 (seed 653), and the thinnest margin between a run's count and its bound is 23 (201 of 224, seed
+619), so no run stands within 2 of its bound.
 
 **The test of the graded lines.** `each_listed_case_outside_the_burst_scenario_is_a_test_of_this_file` in
 `crates/tod-sim/tests/tasks.rs` runs its own test binary with `--list --format terse`, drops each name that the
