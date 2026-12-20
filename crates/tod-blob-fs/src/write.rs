@@ -412,7 +412,7 @@ fn rewrite(
     written.and(rolled)
 }
 
-/// `compare` refuses at `COMPARE` where the index header's two copies differ, and, at an admitted frame count
+/// `compare` refuses at `COMPARE` where `index` is `None` or the index header's two copies differ, and, at an admitted frame count
 /// above 0, where the copied count exceeds the admitted frame count, the log is shorter than its admitted frames,
 /// the log and index headers have different salts, or the running checksum over the admitted frames differs from
 /// `aFrameCksum`. `compare` writes each piece from the buffer it checksummed and calls `sync` after verifying

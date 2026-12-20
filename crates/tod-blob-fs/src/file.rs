@@ -779,6 +779,7 @@ pub(crate) struct Index {
     pub(crate) file: (u64, u64),
     pub(crate) shares: usize,
     pub(crate) descriptor: Option<File>,
+    retired: Vec<File>,
 }
 
 pub(crate) fn indexes() -> MutexGuard<'static, Vec<Index>> {
@@ -798,6 +799,7 @@ impl Share {
                 file: key,
                 shares: 1,
                 descriptor: None,
+                retired: Vec::new(),
             }),
         }
         Self(key)
@@ -808,14 +810,18 @@ impl Share {
     pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
-        let named = fs::symlink_metadata(index).ok()?;
+        let named = fs::symlink_metadata(index).ok().filter(Metadata::is_file)?;
         let held = entry
             .descriptor
             .as_ref()
             .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
             let opened = File::open(index).ok()?;
-            drop(entry.descriptor.replace(opened));
+            let found = opened.metadata().ok()?;
+            if (found.dev(), found.ino()) != (named.dev(), named.ino()) {
+                return None;
+            }
+            entry.retired.extend(entry.descriptor.replace(opened));
         }
         let mut header = [0; 100];
         let descriptor = entry.descriptor.as_ref()?;

@@ -138,7 +138,10 @@ An index whose name names another file than the entry's descriptor arises on one
 of one process on one file, where handle 1's first use ran the step, handle 2 took its share ahead of its
 connection's first read, handle 1 was dropped and the engine removed the log and the index, and handle 2's
 connection made a new index. Handle 2's step then opens the index at its name into the entry, and the old
-descriptor, on a file that no connection uses, closes under the list's lock.
+descriptor, on a file that no connection uses, stays open in the entry beside it until the file's last share drops,
+so no descriptor of the crate on an index closes while a share of its file stands. The step opens the index only
+where its name holds a regular file, no link followed, and reads through the opened descriptor only where its
+device and inode are the name's.
 
 The guard in `copy` reads both of the engine's counters as 32-bit counts through the private function `due`
 (commit `8e50832c` of pull request 324), and a -1 in the mark alone runs no pass; the case
@@ -219,7 +222,7 @@ the binary `dropped_log_pages` are read at `8a267ea2` of `tod/tod-1/outside/expl
 | A count of 0 with no frame in the log | closed: no step runs where the log holds no byte, and the step at a count of 0 reads nothing of it | closed | None. The case of a peer's truncation ahead of the lock holds it. |
 | A handle between its admission and its first use | no | no | It holds frames that no sync of its own covers and copies none: its close checkpoint is held. |
 | A stale copied count that later puts have reached or passed | no | no | It reads as a count that a checkpoint left. It needs a writer killed inside the engine's restart of the log while another connection keeps the index. |
-| Dropped frames beside a second connection that runs a checkpoint of its own while the index counts them, at its pass, at its close or by the engine's automatic checkpoint | no: a refusal protects the calling handle alone, and every further first use meets it until the last connection on the file has ended | no | That connection copies by the unchecked read. No case runs a peer that copies. |
+| Dropped frames beside a second connection that runs a checkpoint of its own while the index counts them, at its pass, at its close or by the engine's automatic checkpoint | no: a refusal protects the calling handle alone, and every further first use meets it until the last connection on the file has ended | no | That connection copies by the unchecked read. No case runs a peer that copies. Where such a peer copied frames ahead of the drop, a refusal leaves the log in place, and the next first connection's recovery can admit a prefix shorter than the frames the peer copied, whose next pass then copies that prefix over pages the peer had written; at a copied count equal to the admitted count the comparison guards no copy. |
 
 The last two rows need a second connection on the compartment's file. With one process and one handle on a root,
 every state of the table that can arise is closed once the handle's first call on that compartment has returned.
