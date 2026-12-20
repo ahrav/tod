@@ -5,6 +5,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -383,4 +384,83 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
         !rows.iter().any(|row| row.contains("noted")),
         "{name}: the rollback took the trigger"
     );
+}
+
+const PEER_FILE: &str = "SCHEMA_CHECK_PEER_FILE";
+const PEER_SQL: &str = "SCHEMA_CHECK_PEER_SQL";
+const PEER: &str =
+    "the_statements_named_by_the_environment_run_on_the_file_named_by_the_environment";
+
+/// `second_process` runs this case alone in a child process of the test binary.
+#[test]
+fn the_statements_named_by_the_environment_run_on_the_file_named_by_the_environment() {
+    let (Ok(file), Ok(sql)) = (std::env::var(PEER_FILE), std::env::var(PEER_SQL)) else {
+        return;
+    };
+    let connection = Connection::open(file).expect("open the store's file");
+    connection.execute_batch(&sql).expect("run the statements");
+}
+
+fn second_process(records: &Path, sql: &str) {
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let done = Command::new(exe)
+        .args(["--exact", PEER, "--nocapture"])
+        .env(PEER_FILE, records.join(FILE_NAME))
+        .env(PEER_SQL, sql)
+        .output()
+        .expect("start the second process");
+    let printed = String::from_utf8_lossy(&done.stdout);
+    assert!(
+        done.status.success() && printed.contains("1 passed"),
+        "the second process: {printed}"
+    );
+}
+
+#[test]
+fn a_trigger_added_by_a_second_process_quarantines_the_next_commit() {
+    let name = "process-trigger";
+    let (records, store) = store_of(name);
+    second_process(&records, TRIGGER);
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_stored_text_edited_by_a_second_process_at_the_same_cookie_quarantines_the_next_commit() {
+    let name = "process-edit";
+    let (records, store) = store_of(name);
+    let before = cookie(&peer(&records));
+    second_process(&records, &format!("PRAGMA writable_schema = ON; {EDIT}"));
+    assert_eq!(cookie(&peer(&records)), before, "{name}: the cookie stands");
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_trigger_added_by_a_second_process_that_sets_the_cookie_back_quarantines_the_next_commit() {
+    let name = "process-cookie-back";
+    let (records, store) = store_of(name);
+    let before = cookie(&peer(&records));
+    second_process(
+        &records,
+        &format!("{TRIGGER}; PRAGMA main.schema_version = {before}"),
+    );
+    assert_eq!(
+        cookie(&peer(&records)),
+        before,
+        "{name}: the cookie reads its earlier value"
+    );
+    refused(name, &records, &store);
+}
+
+#[test]
+fn a_vacuum_by_a_second_process_leaves_the_handle_usable() {
+    let name = "process-vacuum";
+    let (records, store) = store_of(name);
+    let before = cookie(&peer(&records));
+    second_process(&records, "VACUUM");
+    assert_ne!(
+        cookie(&peer(&records)),
+        before,
+        "{name}: the vacuum moved the cookie"
+    );
+    usable(name, &records, &store);
 }
