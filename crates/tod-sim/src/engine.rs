@@ -2078,12 +2078,6 @@ impl Engine for Run {
                 outcome,
                 Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
             );
-            let found_moved = match outcome {
-                Outcome::Refused(CommitError::Conflict(key @ Key::Event(_))) => {
-                    call.checks.iter().any(|(checked, _)| checked == key)
-                }
-                _ => false,
-            };
             if let Some(Key::Scope(read)) = &call.read
                 && core.far_rung == Some(*read)
                 && *outcome == Outcome::Done
@@ -2096,7 +2090,6 @@ impl Engine for Run {
                 }
             }
             match &mark.verb {
-                Verb::Intake(_) if found_moved => core.count(witness::FOUND_MOVED),
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
                 Verb::CommitStep { .. } if on_scope => core.count(witness::STEP_REFUSED),

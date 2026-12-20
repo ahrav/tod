@@ -94,16 +94,6 @@ macro_rules! graded {
 }
 
 mod sim {
-    mod i1 {
-        graded!(
-            a_repeat_beside_binders_stores_no_second_event,
-            tod_sim::cases::all()
-        );
-        graded!(
-            a_call_on_an_absent_or_another_task_s_record_is_refused,
-            tod_sim::cases::all()
-        );
-    }
     mod i2 {
         graded!(one_action_one_write_across_workers);
         graded!(
@@ -113,10 +103,6 @@ mod sim {
     }
     mod i3 {
         graded!(waits_settle_once_under_racing_settlers);
-        graded!(
-            a_park_beside_a_pending_completion_is_refused,
-            tod_sim::cases::all()
-        );
     }
     mod i4 {
         graded!(

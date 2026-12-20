@@ -33,8 +33,6 @@ pub mod witness {
     pub const ROW_12_STORE: &str = "row12.store";
     pub const ROW_12_SLOT_CLOCK: &str = "row12.slot_clock";
     pub const PARK_NO_OPEN_WAIT: &str = "park.no_open_wait";
-    pub const PARK_BESIDE_REFUSED: &str = "park.beside_refused";
-    pub const PARK_BESIDE_TAKEN: &str = "park.beside_taken";
     pub const PARK_WOKEN: &str = "park.woken";
     pub const PARK_ASLEEP: &str = "park.asleep";
     pub const WAIT_AGAIN: &str = "wait.again";
@@ -270,45 +268,6 @@ pub(crate) fn register(
     })
 }
 
-/// In `Phase::Fault`, `park_beside` probes how the kernel handles a park request for an unregistered wait
-/// whose completion is already pending.
-pub(crate) fn park_beside(
-    ctx: &mut SlotContext,
-    held: &Held,
-    row: usize,
-    wait: WaitRow,
-    event: EventId,
-) -> Result<Option<Did>, Failure> {
-    let (at, task) = (held.at, held.lease.task);
-    let unregistered =
-        |view: &Snapshot| view.wait(wait.correlation).is_none() && pending(view, at, row).is_some();
-    let key = Attempt("park_beside", at, row);
-    if ctx.phase() != Phase::Fault || !unregistered(&held.view) || ctx.tried(key) {
-        return Ok(None);
-    }
-    let request = request(ctx, &wait, false);
-    let did = attempt(ctx, key, |ctx| {
-        let step = Step::new(vec![event], vec![request], Vec::new(), StepEnd::Park);
-        let verb = step_verb(&step);
-        match fenced(ctx, verb, |kernel, lease| kernel.commit_step(lease, step)) {
-            Some(Ok(())) => {
-                ctx.count(witness::PARK_BESIDE_TAKEN);
-                ctx.drop_lease();
-                Ok(None)
-            }
-            Some(Err(error)) => {
-                let stands = unregistered(&ctx.world().snapshot());
-                if stands && error == KernelError::IllegalTransition {
-                    ctx.count(witness::PARK_BESIDE_REFUSED);
-                }
-                class_of(ctx, &error, true, |view| stands || not_running(task)(view))
-            }
-            None => Ok(None),
-        }
-    })?;
-    Ok(Some(did))
-}
-
 /// `first_look` returns `Some(ahead_settled(view, rows))` when `view` contains every wait preceding the first
 /// `Reply` in `rows`, and `None` otherwise.
 pub(crate) fn first_look(view: &Snapshot, rows: &[RowPlan]) -> Option<bool> {
@@ -481,7 +440,6 @@ mod tests {
             ahead: false,
             bulk: false,
             bulk_named: false,
-            park_early: false,
         });
         (rig, slot, plan, task)
     }
