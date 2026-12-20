@@ -5682,6 +5682,41 @@ fn walk_alike(
     walk_pending(store, PageLimit::MAX, pages, || {})
 }
 
+fn walk_at_the_bound_passes_a_left_event(
+    store: &dyn RecordStore,
+    other: &dyn RecordStore,
+    source: &SourceId,
+    expected: &[PendingEvent],
+) {
+    let marked = expected[PAGE_BOUND].id;
+    let first_of_page_two = Key::Event(marked);
+    let held = get(store, &first_of_page_two).expect("the event to mark");
+    let (version, pending) = (held.version(), held.into_record());
+    assert!(
+        matches!(pending, Record::Event(_)),
+        "an event key holds an event"
+    );
+    let mut mark = Some(put(&PagedRead::settled(&pending), Expect::Version(version)));
+    let unjudged = |after, limit| pending_page(store, source, after, limit);
+    let walked = walk_pending(store, PageLimit::MAX, unjudged, || {
+        if let Some(transaction) = mark.take() {
+            let rule = "the other handle marks an event past the cursor Handled between two pages";
+            lands(other, transaction, rule);
+        }
+    });
+    let left: Vec<PendingEvent> = expected
+        .iter()
+        .filter(|row| row.id != marked)
+        .copied()
+        .collect();
+    assert!(mark.is_none(), "{PENDING_LEFT}");
+    assert_eq!(walked, left, "{PENDING_LEFT}");
+    let page = judged_pending_page(store, source, Some(marked), PageLimit::MAX);
+    assert_eq!(page, max_page_past(&left, marked), "{PENDING_CURSOR}");
+    let rule = "the live handle puts the event back";
+    lands(store, put(&pending, Expect::Version(version + 1)), rule);
+}
+
 fn pending_of_holds_its_rules(
     store: &dyn RecordStore,
     other: &dyn RecordStore,
@@ -5760,6 +5795,7 @@ fn pending_of_holds_its_rules(
     lands(store, put(&pending, Expect::Version(version + 1)), rule);
     let landed = walk_alike(store, other, stopped, &source);
     assert_eq!(landed, expected, "{PENDING_HANDLES}");
+    walk_at_the_bound_passes_a_left_event(store, other, &source, &expected);
     let twins = [
         source_id(&source.as_str().to_ascii_uppercase()),
         source_id(&format!("{} ", source.as_str())),
@@ -5779,9 +5815,28 @@ fn pending_of_holds_its_rules(
         .iter()
         .find(|event| event.task.is_some() && event.compartment != fixture[plain].compartment)
         .expect("an event with a task in another compartment");
-    let changed = Event {
+    let shared = Event {
         task: lent.task,
         correlation_id: lent.correlation_id,
+        compartment: lent.compartment,
+        ..fixture[plain].clone()
+    };
+    let held = get(store, &Key::Event(shared.id)).expect("the event to change");
+    let (version, stored) = (held.version(), held.into_record());
+    let rule = "the live handle puts a pending event back with another task, correlation id and compartment";
+    let transaction = put(&Record::Event(shared.clone()), Expect::Version(version));
+    lands(store, transaction, rule);
+    let mut rows = expected.clone();
+    rows[plain] = PendingEvent::of(&shared);
+    let walked = walk_pending(store, PageLimit::MAX, judged, || {});
+    assert_eq!(walked, rows, "{PENDING_EQUAL}");
+    let rule = "the live handle puts the event back as it stood";
+    lands(store, put(&stored, Expect::Version(version + 1)), rule);
+    let walked = walk_pending(store, PageLimit::MAX, judged, || {});
+    assert_eq!(walked, expected, "{PENDING_EQUAL}");
+    let changed = Event {
+        task: lent.task,
+        correlation_id: Some(correlation_id(mint)),
         compartment: lent.compartment,
         ..fixture[plain].clone()
     };
@@ -7427,6 +7482,7 @@ mod tests {
         WithHalvesAPendingPageUnderTheLargestLimit,
         PendingLosesTheTask,
         PendingLosesTheCorrelation,
+        PendingRepeatsTheFirstCorrelation,
         PendingTakesTheFirstCompartment,
         PendingKeepsEveryStatusPastACursor,
         PendingAddsAnotherSource,
@@ -7714,6 +7770,12 @@ mod tests {
             }
             if self.fault == Fault::PendingLosesTheCorrelation {
                 rows.iter_mut().for_each(|row| row.correlation_id = None);
+            }
+            if self.fault == Fault::PendingRepeatsTheFirstCorrelation {
+                let first = rows.iter().find_map(|row| row.correlation_id);
+                for row in &mut rows {
+                    row.correlation_id = row.correlation_id.and(first);
+                }
             }
             Ok(rows)
         }
@@ -9084,6 +9146,7 @@ mod tests {
                 | Fault::PendingPassesTheLimit
                 | Fault::PendingLosesTheTask
                 | Fault::PendingLosesTheCorrelation
+                | Fault::PendingRepeatsTheFirstCorrelation
                 | Fault::PendingTakesTheFirstCompartment
                 | Fault::PendingKeepsEveryStatusPastACursor
                 | Fault::PendingKeepsEveryStatusOnAFirstPage
@@ -10521,6 +10584,10 @@ mod tests {
             (Fault::PendingLosesATaskWithNoCorrelation, PENDING_TASK),
             (Fault::PendingMatchesASourcePrefix, PENDING_EQUAL),
             (Fault::PendingKeepsItsFirstSource, PENDING_EQUAL),
+            (
+                Fault::PendingRepeatsTheFirstCorrelation,
+                PENDING_CORRELATION,
+            ),
         ];
         for (fault, rule) in cases {
             let text = refusal_of(fault);

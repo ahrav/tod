@@ -22,10 +22,9 @@ page with the last id it got, and a page shorter than its limit is the last one.
 limit on one committed state, the rows are those of `records_with(&IndexEntry::PendingSource(source), after,
 limit)` in the same order, each holding the four fields of that record's event.
 
-A row carries the four fields alone: the event's record body and its store version stay behind the read. A caller
-that acts on a listed row and commits reads that record by key in its own transaction and conditions its commit on
-the version it read there, as the take-in's `bind_event` and `retire` do today for a row of the `PendingSource`
-listing of `records_with`.
+A row carries neither the event body nor its store version. Before updating a listed event, `bind_event` and
+`retire` fetch the event by key, then build a transaction whose put requires the version they fetched. An
+intervening update causes a conflict at commit.
 
 ## Why the port gains a read
 
@@ -80,7 +79,8 @@ a trailing space, with a trailing NUL and with its accent decomposed, and a sour
 an empty page; and they put one event back with another task, correlation id and compartment, and its row answers
 the new fields. They then land one pending event under each of the four changed names and put that event back
 under the source with no event: the first source answers its other events, and each of the five sources answers
-its one event. Twenty-one wrong stores, each a
+its one event. The updated event has a distinct correlation id, so copying another row's correlation id fails
+the field comparison. Twenty-two wrong stores, each a
 variant of `Fault` under the test wrapper `Faulty` with a row of the table case
 `the_second_suite_catches_a_wrong_pending_of`, are each rejected by the rule text they aim at; three of them are
 wrong `records_with` answers that the default body follows. The case

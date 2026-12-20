@@ -3,20 +3,16 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use tod::cli::{self, Line, USAGE};
+use tod::cli::{self, Command, Line, USAGE};
 use tod::drill::{self, Recovery};
+use tod::forward::{self, Client};
 use tod::load;
 use tod::operator::{self, Exit};
+use tod::serve::health;
+use tod::serve::layout::Layout;
 use tod::stores::{self, Lock, Stores, Unlocked};
-use tod_core::ports::clock::InMemoryClock;
-use tod_core::ports::compute::InMemoryCompute;
-use tod_core::ports::destination::InMemoryDestination;
-use tod_core::ports::entropy::InMemoryEntropy;
-use tod_core::ports::intake::InMemoryIntake;
-use tod_core::ports::model_access::InMemoryModelAccess;
-use tod_core::ports::sandbox::InMemorySandbox;
-use tod_core::ports::wiring::Ports;
-use tod_core::records::Timestamp;
+use tod_core::ports::clock::Clock;
+use tod_host_os::OsClock;
 
 fn parent() -> PathBuf {
     load::parent(std::env::var_os("TMPDIR"))
@@ -68,12 +64,17 @@ fn main() -> ExitCode {
             }
         }
         Ok(Line::Operator(command)) => match leased(command.root()) {
-            Err(Exit::Held) => {
-                let _ = writeln!(err, "tod {}: the service holds the root", command.word());
-                Exit::Held
-            }
+            Err(Exit::Held) => held(&command, &mut out, &mut err),
             Err(_) => {
-                let _ = writeln!(err, "tod {}: the stores did not open", command.word());
+                let beside = if let cli::Command::Status { root } = &command {
+                    Layout::beside(root)
+                } else {
+                    None
+                };
+                let clause = beside.map(|text| format!(": {text}")).unwrap_or_default();
+                let word = command.word();
+                let line = format!("tod {word}: the stores did not open{clause}\n");
+                let _ = err.write_all(line.as_bytes());
                 Exit::Failed
             }
             Ok((stores, _lease)) => {
@@ -83,19 +84,16 @@ fn main() -> ExitCode {
                 // entropy needs host ports in their place first, and one that claims a lease needs a worker id
                 // that tells claimants apart, which the fixed id of `operator::run` does not. No command calls
                 // the model stand-in.
-                let compute = Arc::new(InMemoryCompute::default());
-                let ports = Ports {
-                    record_store: Arc::new(stores.records),
-                    blob_store: Arc::new(stores.blobs),
-                    clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
-                    entropy: Arc::new(InMemoryEntropy::new(0)),
-                    intake: Arc::new(InMemoryIntake::new()),
-                    destination: Arc::new(InMemoryDestination::new()),
-                    sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
-                    compute,
-                    model_access: Arc::new(InMemoryModelAccess::default()),
+                let ports = operator::ports(Arc::new(stores.records), Arc::new(stores.blobs));
+                // `status` reads host time through `Beside::host`, which calls `OsClock::system().now()`.
+                let beside = operator::Beside {
+                    host: Some(Box::new(|| OsClock::system().now())),
+                    service: match command {
+                        Command::Status { .. } => health::beside(command.root()),
+                        _ => None,
+                    },
                 };
-                operator::run(&command, &ports, &mut out, &mut err)
+                operator::run_with(&command, &ports, &beside, &mut out, &mut err)
             }
         },
     };
@@ -109,4 +107,13 @@ fn leased(root: &Path) -> Result<(Stores, Lock), Exit> {
     })?;
     let stores = stores::open(root).map_err(|_| Exit::Failed)?;
     Ok((stores, lease))
+}
+
+fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    let values = [
+        std::env::var_os("TOD_FRONT_FOR"),
+        std::env::var_os("TOD_FRONT"),
+        std::env::var_os("TOD_FRONT_REGION"),
+    ];
+    forward::held(command, values, Client::system(), out, err)
 }

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -5,16 +6,20 @@ use tod_blob_fs::FsBlobStore;
 use tod_core::ports::record_store::{PageLimit, RecordStore};
 use tod_core::ports::runner::Runner;
 use tod_core::ports::wiring::Ports;
-use tod_core::records::Timestamp;
+use tod_core::records::{Position, Timestamp};
 use tod_intake_spool::IntakeSpool;
-use tod_kernel::{Kernel, KernelError, PassKind, RunLimits, TakeIn, Worker, WorkerPass};
+use tod_kernel::{
+    Kernel, KernelError, PassKind, RunLimits, SourceState, TakeIn, Worker, WorkerPass,
+};
 use tod_store_sqlite::SqliteStore;
 
 use super::Stops;
-use super::health::{HealthFile, Reason, Status};
+use super::health::{Figures, HealthFile, Reason, Refusal, Shown, Status};
+use super::layout::SPOOL;
 use super::setup::{Opened, source};
 use super::stop::Stop;
 use crate::operator;
+use crate::stores::{BLOBS, RECORDS};
 
 pub const IDLE: Duration = Duration::from_millis(5_000);
 pub const ALERTS_MS: u64 = 30_000;
@@ -50,6 +55,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     seeking: bool,
+    passes: u64,
 }
 
 impl Stepper {
@@ -65,10 +71,12 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             seeking: true,
+            passes: 0,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
+        self.passes = self.passes.saturating_add(1);
         if self.seeking {
             match self.reader.store_scope_row() {
                 Err(_) => return Stepped::Unread,
@@ -86,6 +94,117 @@ impl Stepper {
         }
         Stepped::Passed(pass)
     }
+
+    /// 1 after a pass that claimed, started or relayed a task, 0 after one that read idle or ended a run, and
+    /// the last pass's figure after a quiet pass.
+    #[must_use]
+    pub fn leases_held(&self) -> u8 {
+        u8::from(!self.seeking)
+    }
+
+    /// `at_ms` timestamps the start of collection; the pause, health, and spool reads follow. A field reads `None`
+    /// where a read it needs fails, and `state` reads `unreadable` where any of these reads fails. `state`
+    /// combines `health.state` with the pause status of the store and the intake cursor's scope.
+    #[must_use]
+    pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
+        let at = self.store.now().ok().map(Timestamp::as_millis);
+        let paused = self.reader.store_scope_row().ok();
+        let paused = paused.map(|row| row.is_some_and(|(scope, _)| scope.paused_at.is_some()));
+        let chain = paused.zip(self.source_paused());
+        let chain = chain.map(|(store, source)| store || source);
+        let health = self.reader.intake_health(&source()).ok();
+        let accepted = accepted(spool);
+        let state = match (&health, chain, at, accepted) {
+            (Some(health), Some(paused), Some(_), Some(_)) => SourceState::of(health.state, paused),
+            _ => None,
+        };
+        let state = state.unwrap_or(SourceState::Unreadable);
+        let oldest = health.as_ref().and_then(|health| health.oldest_pending_at);
+        let age = at
+            .zip(oldest)
+            .map(|(at, oldest)| at.saturating_sub(oldest.as_millis()));
+        let pending = health.map(|health| u64::try_from(health.pending).unwrap_or(u64::MAX));
+        Figures {
+            at_ms: at,
+            paused,
+            leases_held: self.leases_held(),
+            state: state.as_str(),
+            accepted,
+            pending,
+            oldest_pending_age_ms: age,
+            refused_direct: refused.direct,
+            refused_verified: refused.verified,
+            passes: self.passes,
+        }
+    }
+
+    fn source_paused(&self) -> Option<bool> {
+        let (_, scope) = super::setup::intake_root(&*self.store)?;
+        Some(scope.paused_at.is_some())
+    }
+}
+
+/// When `spool.left` returns `0`, `accepted` uses the second `spool.last` remainder, interpreting `0` as
+/// `POSITIONS`.
+fn accepted(spool: &IntakeSpool) -> Option<u64> {
+    let count = spool.last(&source()).ok()?.get() % POSITIONS;
+    if count != 0 {
+        return Some(count);
+    }
+    if spool.left(&source()).ok()? != 0 {
+        return Some(0);
+    }
+    let full = spool.last(&source()).ok()?.get() % POSITIONS;
+    Some(if full == 0 { POSITIONS } else { full })
+}
+
+/// The count of positions of one source in one spool.
+const POSITIONS: u64 = 1 << 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GateCounts {
+    pub direct: u64,
+    pub verified: u64,
+}
+
+pub type Refused = Box<dyn Fn() -> GateCounts + Send>;
+
+/// `Board` holds what the loop builds the health document from after each pass, and the slot it shows it in.
+pub struct Board {
+    pub shown: Shown,
+    spool: Arc<IntakeSpool>,
+    refused: Refused,
+}
+
+impl Board {
+    /// Readers can access the initial health document before the loop calls `post`.
+    #[must_use]
+    pub fn new(
+        stepper: &Stepper,
+        health: &HealthFile,
+        spool: Arc<IntakeSpool>,
+        refused: Refused,
+    ) -> Self {
+        let figures = stepper.figures(&spool, refused());
+        Self {
+            shown: Shown::new(health.document(&figures)),
+            spool,
+            refused,
+        }
+    }
+
+    /// `post` samples the figures at publication time and uses the board's status for the health document.
+    pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
+        let mut figures = stepper.figures(&self.spool, (self.refused)());
+        if self
+            .shown
+            .append_failed
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            figures.state = SourceState::Unreadable.as_str();
+        }
+        self.shown.show(health.document(&figures));
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,27 +215,72 @@ pub enum Woke {
 
 pub type Wait = Box<dyn FnMut(Duration) -> Woke + Send>;
 
+/// The intake's handler calls the host's `Wake` after each append returns.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
 pub struct Faults {
     records: Arc<SqliteStore>,
     blobs: Arc<FsBlobStore>,
     spool: Arc<IntakeSpool>,
+    producer: Arc<IntakeSpool>,
 }
 
 impl Faults {
     #[must_use]
-    pub fn of(opened: &Opened) -> Self {
+    pub fn of(opened: &Opened, producer: &Arc<IntakeSpool>) -> Self {
         Self {
             records: opened.records.clone(),
             blobs: opened.blobs.clone(),
             spool: opened.spool.clone(),
+            producer: Arc::clone(producer),
         }
     }
 
+    /// `any` reads `IntakeSpool::is_dead` on the producer handle last; where a listener's worker holds that
+    /// handle in an append, the read waits for the append to return.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.records.fault().is_some() || self.blobs.fault().is_some() || self.spool.is_dead()
+        self.first().is_some()
+    }
+
+    /// `named` uses the same fault precedence as `any`: records, blobs, spool, then producer.
+    /// `named` reads the handles again and returns `None` when no handle holds a fault at that read; otherwise
+    /// it returns a `FAULTED` refusal whose entry names `data.join(RECORDS)` for records, `data.join(BLOBS)` for
+    /// blobs, and `data.join(SPOOL)` for either spool or producer.
+    #[must_use]
+    pub fn named(&self, data: &Path) -> Option<Refusal> {
+        let (part, found) = match self.first()? {
+            Faulted::Records(fault) => (RECORDS, fault.to_string()),
+            Faulted::Blobs(fault) => (BLOBS, fault.to_string()),
+            Faulted::Spool => (SPOOL, "the spool's handle is dead".to_owned()),
+            Faulted::Producer => (SPOOL, "the producer's handle is dead".to_owned()),
+        };
+        Some(Refusal::new(FAULTED, data.join(part).display(), found))
+    }
+
+    fn first(&self) -> Option<Faulted> {
+        if let Some(fault) = self.records.fault() {
+            return Some(Faulted::Records(fault));
+        }
+        if let Some(fault) = self.blobs.fault() {
+            return Some(Faulted::Blobs(fault));
+        }
+        if self.spool.is_dead() {
+            return Some(Faulted::Spool);
+        }
+        self.producer.is_dead().then_some(Faulted::Producer)
     }
 }
+
+enum Faulted {
+    Records(tod_store_sqlite::Fault),
+    Blobs(tod_blob_fs::Fault),
+    Spool,
+    Producer,
+}
+
+/// The health status and the refusal returned by `named` share the same fault reason.
+pub(super) const FAULTED: Reason = Reason::Stores;
 
 #[must_use]
 pub fn run(
@@ -125,10 +289,12 @@ pub fn run(
     mut wait: Wait,
     stops: &Stops,
     health: &mut HealthFile,
+    board: &Board,
 ) -> u8 {
     let (source, store) = (source(), stepper.store.clone());
     let mut called: Option<Timestamp> = None;
     loop {
+        let before = position(&*store);
         let stepped = stepper.step();
         if let Ok(now) = store.now()
             && due(called, now)
@@ -136,20 +302,37 @@ pub fn run(
             let _ = stepper.reader.raise_alerts(&source);
             called = Some(now);
         }
+        board.post(&stepper, health);
         stops(Stop::Stepped(&stepped));
         if faults.any() {
-            return unhealthy(health);
+            return ended(&stepper, health, board);
         }
-        if stepped.idle() {
+        if stepped.idle() && !behind(before, &*store, &board.spool) {
             let woke = wait(IDLE);
             if faults.any() {
-                return unhealthy(health);
+                return ended(&stepper, health, board);
             }
             if woke == Woke::Done {
                 return 0;
             }
         }
     }
+}
+
+fn position(store: &dyn RecordStore) -> Option<Position> {
+    super::setup::intake_root(store).map(|(cursor, _)| cursor.position)
+}
+
+/// An idle step that advances the intake cursor with spool entries remaining skips the `IDLE` wait.
+fn behind(before: Option<Position>, store: &dyn RecordStore, spool: &IntakeSpool) -> bool {
+    let read = (before, position(store), spool.last(&source()).ok());
+    matches!(read, (Some(before), Some(now), Some(last)) if before < now && now < last)
+}
+
+fn ended(stepper: &Stepper, health: &mut HealthFile, board: &Board) -> u8 {
+    let status = unhealthy(health);
+    board.post(stepper, health);
+    status
 }
 
 fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
@@ -159,7 +342,7 @@ fn due(called: Option<Timestamp>, now: Timestamp) -> bool {
 /// Writes `unhealthy` with the reason `stores` and answers 1, whatever the write answers.
 #[must_use]
 pub fn unhealthy(health: &mut HealthFile) -> u8 {
-    let _ = health.write(Status::Unhealthy(Reason::Stores));
+    let _ = health.write(Status::Unhealthy(FAULTED));
     1
 }
 

@@ -358,17 +358,20 @@ fn same_answers(
     for source in &sources {
         for after in &event_afters {
             for limit in limits() {
-                let answer = memory.pending_of(source, *after, limit);
+                let answer = memory
+                    .pending_of(source, *after, limit)
+                    .expect("in-memory pending page");
                 assert_eq!(
-                    sqlite.pending_of(source, *after, limit),
+                    sqlite
+                        .pending_of(source, *after, limit)
+                        .expect("SQLite pending page"),
                     answer,
                     "pending events of {source:?} after {after:?} at limit {}",
                     limit.get()
                 );
-                let rows = answer.iter().flatten();
-                let compartments: BTreeSet<CompartmentId> =
-                    rows.map(|row| row.compartment).collect();
-                mixed |= compartments.len() > 1;
+                mixed |= answer
+                    .windows(2)
+                    .any(|pair| pair[0].compartment != pair[1].compartment);
             }
         }
     }

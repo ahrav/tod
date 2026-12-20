@@ -92,7 +92,7 @@ fn fill(private: &Path, file: File, compartment: CompartmentId) -> Result<(), Fa
 fn layout(connection: &Connection, compartment: CompartmentId) -> Result<(), Failure> {
     const WAL: &str = "switch the private file to the write-ahead log";
     connection
-        .execute_batch("PRAGMA page_size = 1024")
+        .execute_batch("PRAGMA page_size = 512")
         .map_err(|error| engine("set the page size", &error))?;
     let mode: String = connection
         .query_one("PRAGMA journal_mode = WAL", [], |row| row.get(0))

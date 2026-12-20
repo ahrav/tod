@@ -1,8 +1,19 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write;
+use std::sync::Arc;
 
-use tod_core::ports::record_store::{CommitError, Expect, Record, Transaction, Versioned};
+use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::clock::InMemoryClock;
+use tod_core::ports::compute::InMemoryCompute;
+use tod_core::ports::destination::InMemoryDestination;
+use tod_core::ports::entropy::InMemoryEntropy;
+use tod_core::ports::intake::InMemoryIntake;
+use tod_core::ports::model_access::InMemoryModelAccess;
+use tod_core::ports::record_store::{
+    CommitError, Expect, Record, RecordStore, Transaction, Versioned,
+};
+use tod_core::ports::sandbox::InMemorySandbox;
 use tod_core::ports::wiring::Ports;
 use tod_core::records::{Alert, Key, Scope, ScopeId, TaskId, Timestamp, WorkerId};
 use tod_kernel::{Kernel, KernelError};
@@ -49,6 +60,46 @@ const ATTEMPTS: usize = 8;
 const PAUSE_VERSIONS: u64 = 2;
 const NO_VERSION: &str = "the store's scope has no version left for its resume";
 
+#[derive(Default)]
+pub struct Beside {
+    /// After the fleet read succeeds, `status` calls `host` once if present and passes the reading to
+    /// `render::fleet`, which adds `host_ms` and `store_ahead_ms` to the status header.
+    pub host: Option<Box<dyn Fn() -> Timestamp>>,
+    pub service: Option<LastWord>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LastWord {
+    pub status: Option<String>,
+    pub reason: Option<String>,
+    pub pid: Option<u32>,
+    pub process: Process,
+    /// The `at_ms` member of the health file, which `HealthFile::write` takes from its own clock's `now`.
+    pub at_ms: Option<u64>,
+}
+
+/// On Linux, `process(pid)` classifies `/proc/<pid>/stat`: `Gone` for an absent entry beside a present
+/// `/proc/self/stat` or for a state `Z` or `X`, `Live` for any other state, and `Unknown` for the rest.
+/// On every other target it answers `Unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Process {
+    Live,
+    Gone,
+    #[default]
+    Unknown,
+}
+
+impl Process {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Gone => "gone",
+            Self::Unknown => "-",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub at: Timestamp,
@@ -62,9 +113,19 @@ pub struct Header {
 /// `run` uses the kernel only to read rows, raise alerts and cancel a task.
 /// `Load::Recovery` claims leases in `recovery::drain_after_stop` under worker ids that `worker_id` mints.
 pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
+    run_with(command, ports, &Beside::default(), out, err)
+}
+
+pub fn run_with(
+    command: &Command,
+    ports: &Ports,
+    beside: &Beside,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Exit {
     let print_header = |head: Header| print(out, render::header(head.at, head.paused_at, None));
     let result = match command {
-        Command::Status { .. } => status(&kernel(ports), out),
+        Command::Status { .. } => status(&kernel(ports), beside, out),
         Command::Pause { .. } => pause(ports).and_then(print_header),
         Command::Resume { .. } => resume(ports).and_then(print_header),
         Command::Cancel { task, .. } => cancel(ports, *task).and_then(|line| print(out, line)),
@@ -75,6 +136,23 @@ pub fn run(command: &Command, ports: &Ports, out: &mut dyn Write, err: &mut dyn 
             let _ = writeln!(err, "tod {}: {reason}", command.word());
             Exit::Failed
         }
+    }
+}
+
+/// `ports` supplies `run` with the operator command's open record and blob stores.
+#[must_use]
+pub fn ports(records: Arc<dyn RecordStore>, blobs: Arc<dyn BlobStore>) -> Ports {
+    let compute = Arc::new(InMemoryCompute::default());
+    Ports {
+        record_store: records,
+        blob_store: blobs,
+        clock: Arc::new(InMemoryClock::new(Timestamp::from_millis(0))),
+        entropy: Arc::new(InMemoryEntropy::new(0)),
+        intake: Arc::new(InMemoryIntake::new()),
+        destination: Arc::new(InMemoryDestination::new()),
+        sandbox: Arc::new(InMemorySandbox::new(compute.clone())),
+        compute,
+        model_access: Arc::new(InMemoryModelAccess::default()),
     }
 }
 
@@ -95,7 +173,7 @@ fn print(out: &mut dyn Write, mut text: String) -> Result<(), Failure> {
 
 /// If `raise_alerts` fails, `status` processes the remaining sources and attempts to print a second status read
 /// before returning an error.
-fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
+fn status(kernel: &Kernel, beside: &Beside, out: &mut dyn Write) -> Result<(), Failure> {
     let read = || {
         kernel
             .status()
@@ -105,7 +183,13 @@ fn status(kernel: &Kernel, out: &mut dyn Write) -> Result<(), Failure> {
     for source in read()?.sources {
         raised &= kernel.raise_alerts(&source.source).is_ok();
     }
-    print(out, render::fleet(&read()?).join("\n"))?;
+    let fleet = read()?;
+    let host = beside.host.as_ref().map(|host| host());
+    let mut lines = render::fleet(&fleet, host);
+    if let Some(word) = &beside.service {
+        lines.push(render::service(word, host));
+    }
+    print(out, lines.join("\n"))?;
     raised
         .then_some(())
         .ok_or_else(|| failure("an alert's record failed"))

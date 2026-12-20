@@ -116,6 +116,10 @@ fn identity(path: &std::path::Path) -> (u64, u64) {
     (found.dev(), found.ino())
 }
 
+thread_local! {
+    pub(super) static INDEX_REPAIR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn record_file(dir: &std::path::Path, path: PathBuf, file: fs::Metadata) {
     MADE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7164,6 +7168,8 @@ mod directory_sync {
                 remove(&dir);
             }
         }
+
+        mod repair;
     }
 
     mod a_handle_runs_every_checkpoint_itself {
@@ -9041,6 +9047,9 @@ mod directory_sync {
                     [(&journal, 0o600, JOURNAL), (&index, 0o400, OPEN_FILE)]
                 {
                     File::create_new(blocker).expect("make a blocking file");
+                    if blocker == &index {
+                        fs::write(blocker, [0]).expect("write the index's one byte");
+                    }
                     set_mode(blocker, planted);
                     let before = (entries(&dir), contents(&dir, &skipped));
                     let (answer, opens) = counted(&dir);
