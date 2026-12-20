@@ -9478,8 +9478,14 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
     ));
     let copy_micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
     assert!(timed, "{label}: the timed copy");
+    let copy_logs: Vec<(&str, u64)> = whole
+        .iter()
+        .filter(|(name, _, _)| name.ends_with("-wal"))
+        .map(|(name, size, _)| (name.as_str(), *size))
+        .collect();
     println!(
-        "{label}: d: the copy: files={} bytes={bytes} a whole cp -a took {copy_micros} us",
+        "{label}: d: the copy: files={} bytes={bytes} logs={copy_logs:?} a whole cp -a took \
+         {copy_micros} us",
         whole.len()
     );
     laid(&entry, "file");
@@ -9537,6 +9543,61 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
     }
     if data(root).exists() {
         fs::remove_dir_all(data(root)).expect("the cut copy is removed");
+    }
+
+    for variant in [
+        "no-log-at-all",
+        "no-records-log",
+        "no-blobs-log",
+        "no-spool-log",
+    ] {
+        let short = held.root().join(format!("copy-{variant}"));
+        let made = shell(&format!("cp -a {} {}", shown(&copy), shown(&short)));
+        assert!(made, "{label}: the copy {variant}");
+        let mut found = Vec::new();
+        support::files_under(&short, &mut found);
+        found.sort();
+        let mut left_out = Vec::new();
+        for path in found {
+            let name = path.strip_prefix(&short).unwrap_or(&path);
+            let name = name.display().to_string();
+            let beside = name.ends_with("-wal") || name.ends_with("-shm");
+            let chosen = match variant {
+                "no-records-log" => name.starts_with("records/"),
+                "no-blobs-log" => name.starts_with("blobs/"),
+                "no-spool-log" => name.starts_with("spool/"),
+                _ => true,
+            };
+            if beside && chosen {
+                let size = fs::metadata(&path).map_or(0, |meta| meta.len());
+                fs::remove_file(&path).expect("a log or an index is left out");
+                left_out.push((name, size));
+            }
+        }
+        let again = shell(&format!("cp -a {} {}", shown(&short), shown(&data(root))));
+        assert!(again, "{label}: the copy {variant} is laid");
+        lifted(&entry);
+        let word = word_on(root, "status", None);
+        let start = tried(root, &side);
+        let line = start.line();
+        let came = start.up.is_some() && start.end.is_none();
+        let rested = came
+            && (0..200).any(|_| {
+                std::thread::sleep(POLL);
+                at_rest(&side)
+            });
+        let document = came.then(|| health_through(&side).map(|read| read.line()));
+        start.stop();
+        let events = events_in(root);
+        let held_rows = events.map(|_| rows(root, &in_copy).line());
+        println!(
+            "{label}: g: a copy with {variant}: left out {left_out:?}; the entry taken away: {word}; \
+             a start {line}; rested={rested}; the document: {document:?}; events={events:?} of {}; \
+             rows {held_rows:?}",
+            in_copy.len()
+        );
+        laid(&entry, "file");
+        fs::remove_dir_all(data(root)).expect("the laid copy is removed");
     }
 
     lifted(&entry);
