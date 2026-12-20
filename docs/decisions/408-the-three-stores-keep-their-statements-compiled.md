@@ -6,8 +6,9 @@ the measured read that entry waited for. Every other line of that entry stands.
 
 ## The builder's figures
 
-Read on the aarch64 host at the base `6d7d5ce2` (the default branch behind the landing of #388's pull request)
-and at the head of this ticket's pull request:
+The builder compared the original base (`6d7d5ce2`) with the implementation before it merged `96019fd0`.
+The times below describe that comparison. The merged record store has a third layout step and two more
+statement texts.
 
 - `cargo tree -p rusqlite -e normal,build` counts 10 crates under `rusqlite` at the base and 13 at the head:
   `hashlink` 0.12.3, `hashbrown` 0.17.2 and `foldhash` 0.2.0 join. `Cargo.lock` holds 98 packages at the base
@@ -32,10 +33,10 @@ the three crates' sources for `ctor`, `init_array` and `link_section` finds none
 dependency trees registers a constructor, the condition of
 `244-a-refused-commit-or-put-enters-no-mutex-of-the-engine-on-the.md`.
 
-It costs memory: each handle keeps its statements compiled until it closes. By the engine's own count of a
+Each compiled statement occupies memory while the handle retains it. By the engine's own count of a
 statement's memory (`SQLITE_STMTSTATUS_MEMUSED`, the largest reading of each kept text in a run of the three
 counter cases of #408 that the builder extended, outside the repository, to print it), a handle of the record
-store that has used each of its 50 texts keeps 229,480 bytes, each open compartment of the blob store 7,296
+store that has used each of its 50 texts keeps 229,480 bytes, a blob compartment with its default cache 7,296
 bytes for its 3 texts and a spool 28,752 bytes for its 6. The record store's figure is read on the tree with
 the third layout step, where `pending_of` of that step's ticket (#364) adds two texts; at the 48 texts ahead
 of that step the reading was 228,880 bytes.
@@ -65,7 +66,7 @@ microseconds a stored event on the default branch and 309.1 with the three store
 
 Each adapter takes the data statements of its serving paths through `Connection::prepare_cached`, directly or
 through a private trait `Kept` whose two methods have the shapes of `Connection::execute` and
-`Connection::query_row`. A handle compiles each text at its first use and runs the kept statement from then on.
+`Connection::query_row`. A handle reuses a compiled statement while its connection's cache retains it.
 Each text keeps its bytes.
 
 - The record store keeps 50 texts: the three puts, the version read, the row read of `get` and of a fence, the
@@ -74,9 +75,11 @@ Each text keeps its bytes.
   summary, the clock mark's raise and read, the `meta` read, the schema read of a commit, the 24 texts that
   `records_with` builds and the 6 that `records_due` builds. `hold` sets the connection's statement cache to
   64 texts, above the 50 and above `rusqlite`'s 16.
-- The blob store keeps 3 texts: the probe, the upsert and the read of `get`. The read within a bound keeps the
+- The blob store uses the cache for 3 texts: the probe, the upsert and the read of `get`. An adopted
+  connection retains its caller's cache capacity. Below three entries the texts can evict each other;
+  at zero every use compiles its statement. The read within a bound keeps the
   bound in its text, as `313-the-blob-store-port-reads-within-a-bound-and-the-trace-path.md` has it, and stays
-  compiled at each use, so the cache of 16 holds the three kept texts whatever bounds the reads name. That
+  compiled at each use, so different bounds never evict the three texts from the default cache of 16. That
   costs one compile at each read within a bound, which the kernel makes for a stored manifest, for a tool's
   frame and for each part of a request, and the take-in never.
 - The spool keeps 6 texts: the range read of a source, the two inserts of an append, the batch read, and the
@@ -137,7 +140,7 @@ first compiled behind it, and a read that a `get` kept ahead of that put is comp
   answer.
 - Each adapter sets `SQLITE_DBCONFIG_ENABLE_QPSG` on an adopted connection, and the record store sets its
   statement cache to 64 texts.
-- A handle holds the memory of its kept statements until it closes.
+- A cached statement uses memory until eviction, cache clearance or connection close.
 - A handle of the record store that a commit or a read quarantines keeps no statement from then on.
 
 No port's sentence or signature, no stored form, no layout step, no statement's text and no answer of a call
@@ -149,7 +152,7 @@ changes.
   crate, and it needs a statement that borrows its connection stored beside that connection, in three crates
   that forbid unsafe code. The measured form is the feature.
 - Keeping the record store's `BEGIN IMMEDIATE` and `COMMIT` as the outside measurement did: they stay compiled
-  at each use. In the same twelve rounds the head and the copy of the head whose record store also keeps them
+  at each use. In the twelve pre-merge rounds the head and the copy whose record store also keeps them
   read 3,219.5 and 3,211.1 events a second on `burst_intake` at the medians, a median paired ratio copy / head
   of 0.997, where the base read against itself in the same rounds gave paired ratios from 0.988 to 1.037. The
   medians lie 0.26 percent apart, under the 0.5 percent at which #408 has the description name a difference.
