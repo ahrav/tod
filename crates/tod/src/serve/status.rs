@@ -8,14 +8,13 @@ use crate::operator::Spooled;
 
 pub const LOW: u64 = POSITIONS / 2;
 
-/// `read` reads `last`, `acked`, and `left` independently. Each read error yields `None` for the
+/// `left`, `last`, and `acked` can reflect different spool states. Each read error yields `None` for the
 /// corresponding field.
 #[must_use]
 pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u64>) -> Spooled {
     let source = source();
-    let last = spool.last(&source).ok().map(Position::get);
+    let (left, last) = extent(|| spool.left(&source).ok(), || spool.last(&source).ok());
     let acked = spool.acked(&source).ok().map(Position::get);
-    let left = spool.left(&source).ok();
     Spooled {
         source: SOURCE.to_owned(),
         layout: tod_intake_spool::LAYOUT,
@@ -28,6 +27,15 @@ pub fn read(spool: &IntakeSpool, failed: Option<PortErrorKind>, since: Option<u6
         form_level: FORM_LEVEL.get(),
         records_layout: tod_store_sqlite::LAYOUT,
     }
+}
+
+/// `extent` reads `left` before `last`: once `left` reaches zero, appends cannot advance `last`.
+fn extent(
+    left: impl FnOnce() -> Option<u64>,
+    last: impl FnOnce() -> Option<Position>,
+) -> (Option<u64>, Option<u64>) {
+    let left = left();
+    (left, last().map(Position::get))
 }
 
 /// `ranged` returns the range label for `left` when `last`, `acked`, and `left` are all `Some`; otherwise it
@@ -73,5 +81,20 @@ mod tests {
         assert_eq!(ranged(last, None, left), None, "the acknowledged position");
         assert_eq!(ranged(last, acked, None), None, "what is left");
         assert_eq!(ranged(last, acked, Some(0)), Some("ended"));
+    }
+
+    #[test]
+    fn an_append_between_the_two_extent_reads_leaves_one_position_left_over_its_unread_delivery() {
+        use super::{POSITIONS, Position, extent};
+        use std::cell::Cell;
+        let read = 5 * POSITIONS + POSITIONS - 1;
+        let appended = Cell::new(0);
+        let (left, last) = extent(
+            || Some(1 - appended.replace(1)),
+            || Position::new(read + appended.replace(1)),
+        );
+        let unread = crate::render::unread(last, Some(read), Some(read));
+        let range = ranged(last, Some(read), left);
+        assert_eq!((left, unread, range), (Some(1), Some(1), Some("low")));
     }
 }
