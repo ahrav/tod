@@ -803,6 +803,55 @@ fn a_failed_or_miscounted_batch_of_a_lost_payload_fails_the_call_and_commits_no_
 }
 
 #[test]
+fn a_short_mixed_batch_keeps_both_deliveries_in_the_source() {
+    let rig = Rig::new();
+    rig.take_in(arrival("lost"));
+    let (ports, records) = rig.worker_ports();
+    let (kernel, batches) = doubled(&rig, ports, Arc::new(InMemoryBlobStore::new()));
+    let cursor = Key::SourceCursor(rig.source.clone());
+    let (before, acked) = (rig.row(&cursor), rig.ports.intake().acked(&rig.source));
+    push(&rig, &["lost", "new"]);
+    *locked(&batches.answer) = Answer::Short;
+    assert_eq!(kernel.intake(&rig.source, 2), Err(KernelError::Unavailable));
+    let home = CompartmentId::of(rig.scope);
+    assert_eq!(
+        *locked(&batches.calls),
+        [
+            Call::GetWithin(home, ContentHash::of(b"lost"), 0),
+            Call::Batch(home, vec![b"new".to_vec(), b"lost".to_vec()], 1),
+        ]
+    );
+    assert_eq!(records.commit_attempts(), []);
+    assert_eq!(rig.row(&cursor), before);
+    assert_eq!(rig.ports.intake().acked(&rig.source), acked);
+    *locked(&batches.answer) = Answer::Sound;
+    let outcome = kernel.intake(&rig.source, 2).unwrap();
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (1, 1));
+}
+
+#[test]
+fn a_new_key_can_restore_another_events_payload_in_the_same_compartment() {
+    let rig = Rig::new();
+    let lost = rig.take_in(arrival("goal"));
+    let task = rig.kernel.bind(lost).unwrap().unwrap();
+    let lease = rig.kernel.claim(task).unwrap();
+    let (kernel, _) = over_empty_blobs(&rig);
+    let wait = wait_on(rig.correlation(), START + 2_000);
+    let step = || Step::new(vec![lost], vec![wait.clone()], vec![], StepEnd::Continue);
+    assert_eq!(
+        kernel.commit_step(&lease, step()),
+        Err(KernelError::PayloadMissing)
+    );
+    rig.ports
+        .intake()
+        .push(&rig.source, carrying("new", b"goal"));
+    let outcome = kernel.intake(&rig.source, 1).unwrap();
+    assert_eq!((outcome.stored.len(), outcome.duplicates), (1, 0));
+    assert_eq!(kernel.commit_step(&lease, step()), Ok(()));
+    assert_eq!(rig.event_status(lost), EventStatus::Handled);
+}
+
+#[test]
 fn a_plan_that_runs_again_behind_a_put_reads_the_payload_present_and_batches_the_new_payload_alone()
 {
     let rig = Rig::new();

@@ -116,9 +116,10 @@ the four seed-pinned candidates that ticket 407 names among them (`a_lost_regist
 and `the_fault_phase_hands_the_plan_the_rest_s_end_of_a_task_at_the_restart_bound` of the rig's engine tests,
 `an_intake_in_flight_clears_a_nested_pump_s_failure_ahead_of_any_probe` of `scenarios::burst`, and
 `i1_crashes_before_ack_and_recovers_at_seed_1761` of `crates/tod-sim/tests/intake.rs`), and no line of
-`sim/seeds.txt` moves: under each
-planted kernel its lines read red again at the head, K02 at its 44 lines (I11.W5), K03 at 68 (I11.W6), the writer
-of the line of seed 4 at 4 (I11.W7), and the further look without its fence at 10115 (I6.c, I6.d).
+`sim/seeds.txt` moves. The implementation run reported these failures before the review fixes: K02 at its 44
+lines (I11.W5), K03 at 68 (I11.W6), the writer at seed 4 (I11.W7), and the further look without its fence at
+10115 (I6.c, I6.d). The unmodified seed run at `6ccb8df7` passed. The four planted controls were not run at
+that revision.
 
 The figures of the two `waves` cases also stand in `28-a-run-that-plans-a-task-adds-its-intake-cost-to-the-liveness.md`,
 `205-the-verbs-write-a-task-s-first-trace-entry-and-an-outcome-s.md`, `215-claim-refuses-under-the-store-s-pause.md`
@@ -182,12 +183,30 @@ in more pages, a count no run here measured. Each warm figure is the median of e
 one chunk, the first behind the drop, so the page counts and the 3.0 ms are those of that chunk and no price of a
 read. The figures were taken at `b7207645`, the form ahead of round 1 of the review, and were not taken again.
 On the measured chunks, which hold each of their 30 keys once, the forms of rounds 1 and 2 make no port call more
-and pay one hash for each lost key, as `b7207645` did, and for each lost key they compare its key with each arrival
-of the read.
+and pay one hash for each lost key, as `b7207645` did. For each lost key they compare keys from the start of
+the chunk through its matching arrival: 465 key comparisons for 30 distinct lost keys that all match.
 Beyond them, each arrival of a lost key is hashed in the read's order until one matches, so a lost key that stands
 `k` times in one read with other bytes pays up to `k` hashes where `b7207645` paid one, in each plan that runs
 again, and a later match can add a `put_batch` call to a chunk with no new payload. No figure here covers a key
-that stands more than once in a read, and none times the added comparisons of keys.
+that stands more than once in a read or isolates the cost of comparing keys.
+
+The same release harness at `0f420349` ran with the intake source from `96019fd0` and then from `6ccb8df7`.
+Each column gives two process runs in milliseconds: the median of eight chunks for warm rows and the first
+chunk after a cache drop for cold rows. Each chunk held 30 distinct repeat keys.
+
+| Payload bytes | Cache and state | Base, two runs | Reviewed head, two runs |
+|---:|---|---:|---:|
+| 1 | warm, present | 2.323 / 2.322 | 2.463 / 2.503 |
+| 1 | warm, absent | 2.304 / 2.282 | 4.819 / 4.818 |
+| 1 | cold, present | 4.492 / 4.449 | 5.120 / 5.267 |
+| 16,000 | warm, present | 2.550 / 2.565 | 2.699 / 2.725 |
+| 16,000 | warm, absent | 2.505 / 2.542 | 14.595 / 14.683 |
+| 16,000 | cold, present | 4.854 / 4.757 | 20.795 / 21.696 |
+
+Both builds made 34 record calls per chunk. The base made no blob calls and left missing payloads absent.
+The reviewed head made 30 bounded reads and no full reads; it added one batch of 30 payloads when all were
+absent. Each chunk used one source read and one acknowledgement, by inspection. These local times describe
+the entire chunk, including the key comparisons, and do not establish a verdict for the six campaign measures.
 
 `crates/tod-kernel/src/intake/mod.rs` feeds `burst_intake` and `oldest_pending_age` through the feed
 `crates/*intake*/**` of the builders' measures file; no other file of this ticket matches a feed. On the
@@ -238,7 +257,8 @@ puts a lost payload again, and those three sentences read as amended above.
   the error again while the damage stands, until a restore of the root. A refused read, or a read error of another
   class, fails that chunk alone and leaves the handle usable.
 - A repeat with other bytes, or of an event in another compartment than the cursor's, mends nothing.
-- A lost payload of a delivery that its source never repeats stays lost.
+- Blobs are shared by content hash within a compartment. Even if the source never repeats a delivery, a new
+  delivery under a different key can restore its event's payload by storing the same bytes in that compartment.
 - A failed read of presence holds a chunk of repeats in the source where the base took it, and holds with it
   the chunk's new arrivals and a refused arrival read in the same chunk, since the read stands ahead of the
   batch and of the judge of an arrival too large.
@@ -247,6 +267,8 @@ puts a lost payload again, and those three sentences read as amended above.
   `a_failed_or_miscounted_batch_of_a_lost_payload_fails_the_call_and_commits_no_record` (`intake_batch.rs`) holds
   it for a chunk of the repeat alone, and the landed case
   `a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record` for a batch of new payloads.
+  `a_short_mixed_batch_keeps_both_deliveries_in_the_source` checks a batch of one new and one lost payload:
+  returning only the new payload's hash leaves the cursor and acknowledgement unchanged.
 - Each plan of a chunk reads again.
 - A lost key whose read holds more than one arrival of it with other bytes pays one hash for each of those
   arrivals, of up to 1 MiB each, in each plan of a chunk.
