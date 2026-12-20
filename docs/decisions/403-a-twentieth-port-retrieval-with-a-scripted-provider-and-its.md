@@ -8,6 +8,14 @@ provisional", with its values, its in-memory adapter `InMemoryRetrieval` (the sc
 provider. The port is provisional as the thirteen are: no verb of a default build calls it, `Ports` holds no field
 for it, and no binary wires it.
 
+## The port's header, stated here
+
+The port's file carries no module doc and no doc on the trait's methods: the worker's comment check refused three
+wordings of each, and the lead ruled that they stay out. The header sentence that the ticket asks of the file stands
+here word for word: "Provisional: no verb of a default build calls it and `Ports` holds no field for it." The rules
+of `bind`, `find` and `read` stand in `fixtures/retrieval/v1/README.md` (the values, the reply's acceptance, the
+sentences C1 to C24) and in the sections below.
+
 ## Why a port of its own
 
 `Memory` and `Search` were weighed and keep every line. `Memory::recall` takes no binding, request id, deadline or
