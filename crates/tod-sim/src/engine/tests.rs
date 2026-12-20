@@ -969,9 +969,123 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
     );
     assert_eq!(report.premises["admitted"], 2, "the bind and the mark");
     let granted = run(marked(false), CASE, 0, Oracle::On);
+    passed(&granted);
     assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
-    let failed = granted.failure.map(|failure| failure.id);
-    assert_eq!(failed, None);
+}
+
+/// The role attempts a stale put inside the selected `Dispatch` or `Bind` mark.
+fn refusing(dispatch: bool, scope: bool) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Transaction};
+    use tod_core::records::Key;
+    let (mut sent, mut done) = (None, false);
+    let role = holder(move |ctx, event, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        if std::mem::replace(&mut done, true) {
+            return None;
+        }
+        let task = ctx.world().task(lease.task).expect("the leased task");
+        let key = if scope {
+            Key::Scope(task.scope)
+        } else {
+            Key::Operation(id)
+        };
+        let host = ctx.world().host().record_store();
+        let row = host.get(&key).expect("a read").expect("a stored row");
+        crate::world::testing::put_again(ctx.world(), &key);
+        let stale = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+        let store = Arc::clone(ctx.store());
+        let (verb, held) = if dispatch {
+            (Verb::Dispatch(id), Some(&lease))
+        } else {
+            (Verb::Bind(event), None)
+        };
+        let answer = ctx.call(verb, held, |_| {
+            store.commit(stale).map_err(|_| KernelError::Unavailable)
+        });
+        Some(taken(answer))
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn a_refused_commit_counts_for_its_verb_where_it_conflicts_on_a_scope_key() {
+    for (dispatch, scope) in [(true, true), (true, false), (false, true), (false, false)] {
+        let report = run(refusing(dispatch, scope), CASE, 0, Oracle::On);
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let counted = (count(witness::MARK_REFUSED), count(witness::BIND_REFUSED));
+        let expected = (u64::from(dispatch && scope), u64::from(!dispatch && scope));
+        assert_eq!(counted, expected, "dispatch {dispatch}, scope {scope}");
+    }
+}
+
+fn bound_alone() -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, Scope, ScopeId};
+    let (mut sent, mut stage) = (None, 0);
+    let role = holder(move |ctx, event, lease| {
+        let Some(id) = sent else {
+            let asked = ctx.call(Verb::RequestEffect(to(0)), Some(&lease), |kernel| {
+                kernel.request_effect(&lease, send_request())
+            });
+            sent = asked.as_ref().ok().copied();
+            return Some(taken(asked.map(|_| ())));
+        };
+        stage += 1;
+        match stage {
+            1 => {
+                let at = ctx.world().store_time();
+                let store_scope = |ctx: &SlotContext, paused_at, expect| {
+                    let mut scope = Scope::store(at);
+                    scope.paused_at = paused_at;
+                    let put = Transaction::new().put(Record::Scope(scope), expect);
+                    let host = ctx.world().host().record_store();
+                    host.commit(put).expect("the host's commit");
+                    host.get(&Key::Scope(ScopeId::STORE)).expect("a read")
+                };
+                let paused = store_scope(ctx, Some(at), Expect::Absent).expect("the row");
+                let host = ctx.world().host().record_store();
+                let row = host.get(&Key::Event(event)).expect("a read");
+                let row = row.expect("a stored row");
+                let again =
+                    Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
+                let store = Arc::clone(ctx.store());
+                let answer = ctx.call(Verb::Bind(event), None, |_| {
+                    store.commit(again).map_err(|_| KernelError::Unavailable)
+                });
+                assert_eq!(answer, Ok(()), "the event's put applies");
+                store_scope(ctx, None, Expect::Version(paused.version()));
+                Some(taken(answer))
+            }
+            2 => {
+                let answer = ctx.call(Verb::Dispatch(id), Some(&lease), |kernel| {
+                    kernel.dispatch(&lease, id)
+                });
+                Some(taken(answer.map(|_| ())))
+            }
+            _ => None,
+        }
+    });
+    let mut scenario = scenario(vec![vec![pump(), role]], one_arrival());
+    scenario.profile.drawn_crashes = false;
+    scenario
+}
+
+#[test]
+fn an_applied_bind_commit_that_puts_no_task_counts_no_premise() {
+    let report = run(bound_alone(), CASE, 0, Oracle::On);
+    passed(&report);
+    assert_eq!(
+        report.premises["admitted"], 2,
+        "the kernel's bind and the mark"
+    );
 }
 
 /// Slot 0 runs `intake` with a shared flag set while the verb is in flight; slot 1 runs `inner` with the flag.

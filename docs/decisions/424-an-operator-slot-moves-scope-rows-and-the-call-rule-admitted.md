@@ -44,6 +44,29 @@ fails no bind, as the kernel's `bind` reads it.
 lists of the three scenario files in the order `burst`, `tasks`, `waits`". It now joins the four files' lists
 in the order `burst`, `tasks`, `waits`, `authority`.
 
+**The oracle's entry.** `28-the-oracle-after-each-change.md` says: "All judging goes through one public entry,
+`engine::evaluate(report, ordinal, point)`, which the loop calls after a change and at a judged probe, the verdict
+calls at the end, and which a case of the edited values calls with values of its own." After a change whose hook
+`after` set the rule, `Run::judge` now folds the tally of `admitted` beside the one of `evaluate`. `evaluate`
+stays the one public entry, and a `Point` carries no verb mark, so the case of the edited values holds no value of
+the third rule; the tests of `slot::tests::rules` and `engine/tests.rs` judge it. A `Point` that carries the mark
+would change `replay_cases.rs`, a file outside this ticket.
+
+**The fixture's grant and the world's writes.** `27-the-world-holds-one-family-of-adapters-the-fixture-and-the-s.md`
+says: "Every scope reads every compartment of the fixture and publishes to every destination, so a task's
+effective authority grants each read and each publish." and "No other method of the world writes a record, so
+from the first snapshot on the rig writes none." Both hold for the world itself. In a case whose shape sets
+`operator`, the operator's commits through the slot's wrapped store also write scope rows after the first
+snapshot: a pause sets a row's pause time, and a narrowing takes one fixture destination from one row's publish
+set, until the operator's next step restores the row.
+
+**The operator's targets.** `27-the-role-steps-share-one-set-of-rules-and-the-pump-is-the-fi.md` says: "No choice
+reads a minted id or the order of a `scan`.", and C3 of the specification orders choices by the plan's
+ordinals. The operator's pick orders its targets as Scope item 2 of ticket 424 gives them: the store's scope
+first, then the other stored scope rows in key order, which is the order of their minted ids. The world mints
+those ids from its seeded entropy, so the order is a function of the seed, and the trace holds the target's rank
+and no id.
+
 **Two rows** that the table of `28-the-engine-s-witness-counters.md` gains:
 
 | Counter | Counted where |
@@ -56,7 +79,8 @@ read after the commit finds stored. The tasks role counts `authority.bind_held` 
 `Ok(None)` and `authority.send_denied` where `dispatch` answers `Denied(Publish)`.
 
 **The test of the graded lines.** `each_listed_case_outside_the_burst_scenario_is_a_test_of_this_file` in
-`crates/tod-sim/tests/tasks.rs` runs its own test binary with `--list --format terse` and asserts that every case
+`crates/tod-sim/tests/tasks.rs` runs its own test binary with `--list --format terse`, drops each name that the
+same listing with `--ignored` holds, and asserts that every case
 of `tod_sim::cases::all()` is a case of `scenarios::burst::cases()`, whose graded tests stand in
 `tests/intake.rs`, or a listed test of that binary. Its stated limit: the replay command
 `TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact` still ends 0 for a case name typed wrong by hand, since

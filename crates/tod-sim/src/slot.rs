@@ -436,21 +436,30 @@ fn chain(snapshot: &Snapshot, scope: ScopeId) -> Option<Vec<&Scope>> {
         if id == ScopeId::STORE || chain.iter().any(|held| held.id == id) {
             return None;
         }
-        let held = snapshot.records().get(&Key::Scope(id))?;
-        let Record::Scope(held) = held.record() else {
-            return None;
-        };
-        next = held.is_well_formed().then_some(held.parent)?;
+        let held = scope_row(snapshot, id).filter(|held| held.is_well_formed())?;
+        next = held.parent;
         chain.push(held);
     }
     Some(chain)
 }
 
+pub(crate) fn scope_row(snapshot: &Snapshot, id: ScopeId) -> Option<&Scope> {
+    match snapshot.records().get(&Key::Scope(id))?.record() {
+        Record::Scope(scope) => Some(scope),
+        _ => None,
+    }
+}
+
+pub(crate) fn scope_rows(snapshot: &Snapshot) -> impl Iterator<Item = &Scope> {
+    let rows = snapshot.records().values();
+    rows.filter_map(|row| match row.record() {
+        Record::Scope(scope) => Some(scope),
+        _ => None,
+    })
+}
+
 fn store_paused(snapshot: &Snapshot) -> bool {
-    let store = snapshot.records().get(&Key::Scope(ScopeId::STORE));
-    store.is_some_and(
-        |held| matches!(held.record(), Record::Scope(scope) if scope.paused_at.is_some()),
-    )
+    scope_row(snapshot, ScopeId::STORE).is_some_and(|scope| scope.paused_at.is_some())
 }
 
 /// `admitted` checks `Dispatch` and `Bind` marks against the post-commit snapshot `after`.
@@ -1306,7 +1315,7 @@ mod tests {
         }
 
         fn granting(id: ScopeId) -> Scope {
-            let authority = Authority::empty().with_publish(to(0));
+            let authority = Authority::empty().with_publish(to(0)).with_publish(to(1));
             let budget = Budget::capped_at(Cost::from_billionths(0));
             let mut held = Scope::new(id, authority, budget, CompartmentId::of(id), START);
             held.parent = (id == scope()).then(root);
@@ -1330,6 +1339,12 @@ mod tests {
             snapshot(rows.into_iter().chain(scopes).collect())
         }
 
+        fn lacking(key: &Key) -> Snapshot {
+            let held = admitting(|_| ());
+            let rows = held.records().values().map(Versioned::record);
+            snapshot(rows.filter(|row| row.key() != *key).cloned().collect())
+        }
+
         fn marks() -> [Mark; 2] {
             let lease = Lease::new(task(), FencingToken::INITIAL, START);
             let mark = |verb, lease| Mark {
@@ -1345,12 +1360,23 @@ mod tests {
 
         #[test]
         fn admitted_passes_a_mark_and_a_bind_under_the_fixture_s_grant() {
-            let held = admitting(|_| ());
-            for mark in marks() {
-                let tally = admitted(&mark, &held);
-                assert_eq!(concerns(&tally), [], "{:?}", mark.verb);
-                assert_eq!(tally.premises["admitted"], 1);
+            let mailing = |scope: &mut Scope| {
+                scope.authority = Authority::empty().with_publish(to(0));
+            };
+            let edits: [Edit; 3] = [
+                Box::new(|_| ()),
+                Box::new(move |scopes| mailing(&mut scopes[0])),
+                Box::new(move |scopes| mailing(&mut scopes[1])),
+            ];
+            for edit in edits {
+                let held = admitting(edit);
+                for mark in marks() {
+                    let tally = admitted(&mark, &held);
+                    assert_eq!(concerns(&tally), [], "{:?}", mark.verb);
+                    assert_eq!(tally.premises["admitted"], 1);
+                }
             }
+            let held = admitting(|_| ());
             let other = admitted(&step_mark(&[]), &held);
             assert_eq!((concerns(&other), other.premises["admitted"]), (vec![], 0));
         }
@@ -1382,11 +1408,28 @@ mod tests {
         #[test]
         fn admitted_fails_a_mark_alone_by_a_missing_grant_and_a_broken_chain() {
             let narrowed = |scope: &mut Scope| scope.authority = Authority::empty();
-            let edits: [Edit; 4] = [
+            let tracking = |scope: &mut Scope| {
+                scope.authority = Authority::empty().with_publish(to(1));
+            };
+            let paused = |scope: &mut Scope| scope.paused_at = Some(START);
+            let edits: [Edit; 10] = [
                 Box::new(move |scopes| narrowed(&mut scopes[0])),
                 Box::new(move |scopes| narrowed(&mut scopes[1])),
+                Box::new(move |scopes| tracking(&mut scopes[0])),
+                Box::new(move |scopes| tracking(&mut scopes[1])),
                 Box::new(|scopes| scopes.truncate(1)),
+                Box::new(move |scopes| {
+                    scopes.truncate(1);
+                    paused(&mut scopes[0]);
+                }),
                 Box::new(|scopes| scopes[1].parent = Some(scope())),
+                Box::new(|scopes| scopes[0].parent = Some(ScopeId::STORE)),
+                Box::new(move |scopes| {
+                    paused(&mut scopes[0]);
+                    scopes[1].parent = Some(ScopeId::STORE);
+                    scopes.push(Scope::store(START));
+                }),
+                Box::new(|scopes| scopes[1].scope = scope()),
             ];
             let [mark, bind] = marks();
             let sent = Key::Operation(operation().id);
@@ -1396,6 +1439,23 @@ mod tests {
                 assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
                 assert_eq!(concerns(&admitted(&bind, &held)), []);
             }
+        }
+
+        #[test]
+        fn admitted_fails_a_mark_or_a_bind_by_its_absent_row() {
+            let [mark, bind] = marks();
+            let sent = Key::Operation(operation().id);
+            let bound = Key::Event(event(4, "k1").id);
+            for key in [sent.clone(), Key::Task(task())] {
+                let held = lacking(&key);
+                let failed = concerns(&admitted(&mark, &held));
+                assert_eq!(failed, [("admitted.mark", Concern::Key(sent.clone()))]);
+                assert_eq!(concerns(&admitted(&bind, &held)), []);
+            }
+            let held = lacking(&bound);
+            let failed = concerns(&admitted(&bind, &held));
+            assert_eq!(failed, [("admitted.bind", Concern::Key(bound.clone()))]);
+            assert_eq!(concerns(&admitted(&mark, &held)), []);
         }
 
         #[test]

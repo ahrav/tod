@@ -1714,6 +1714,7 @@ impl Engine for Run {
             };
             flight.has_applied |= applied;
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            let mut sent = false;
             if applied
                 && let Verb::Dispatch(id) = &flight.mark.verb
                 && call
@@ -1722,6 +1723,7 @@ impl Engine for Run {
                     .any(|put| put.id == *id && dispatched(put))
             {
                 flight.marked = Some(*id);
+                sent = true;
             }
             let stale = flight.stale;
             let mark = flight.mark.clone();
@@ -1779,12 +1781,7 @@ impl Engine for Run {
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
-                Verb::Dispatch(id) if applied => {
-                    let sends = |put: &OperationPut| {
-                        put.id == *id && put.state == OperationState::Dispatched
-                    };
-                    rules.admitted = call.operations.iter().any(sends).then(|| mark.clone());
-                }
+                Verb::Dispatch(_) if sent => rules.admitted = Some(mark.clone()),
                 Verb::Bind(_) if applied && !call.tasks.is_empty() => {
                     rules.admitted = Some(mark.clone());
                 }
