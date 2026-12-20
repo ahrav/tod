@@ -8636,7 +8636,7 @@ mod cq_17_a_root_has_one_owning_process {
         let (locks, opens) = (at("stores::lock(root)"), at("stores::open(root)"));
         matches!(
             (&marks[..], &locks[..], &opens[..]),
-            ([1, second], [lock], [open]) if lock < second && second < open
+            ([2, second], [lock], [open]) if lock < second && second < open
         )
     }
 
@@ -8647,11 +8647,11 @@ mod cq_17_a_root_has_one_owning_process {
             .join("main.rs");
         let main = std::fs::read_to_string(path).expect("src/main.rs");
         assert!(twice(&main), "the order of the lines of leased");
-        let read = "    if tod::serve::setup::restoring(root).is_some() {\n        return Err(Exit::Failed);\n    }\n";
+        let read = "    if tod::serve::setup::restoring(root).is_some() {\n        return Err(Unopened::Failed(None));\n    }\n";
         let second = main.rfind(read).expect("the second read");
         let removed = format!("{}{}", &main[..second], &main[second + read.len()..]);
         assert!(!twice(&removed), "the second read removed");
-        let open = "    let stores = stores::open(root).map_err(|_| Exit::Failed)?;\n";
+        let open = "    let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;\n";
         let behind = removed.replacen(open, &format!("{open}{read}"), 1);
         assert!(!twice(&behind), "the second read behind the open");
         let lock = "    let lease = stores::lock(root)";
@@ -8697,7 +8697,7 @@ mod cq_17_a_root_has_one_owning_process {
             "a discarded lease check"
         );
         let start = [
-            "stores::lock(data)",
+            "stores::lock_within(data, LEASE_TRIES, pause)",
             "lease.holds(data)",
             "open(layout, store_clock, lease, fns)",
         ];
