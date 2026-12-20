@@ -11,7 +11,11 @@ layer = "tool"
 [dependencies]
 tod-core = { path = "../tod-core" }
 tod-kernel = { path = "../tod-kernel" }
+tod-store-sqlite = { path = "../tod-store-sqlite", optional = true }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
+
+[features]
+twin = ["dep:tod-store-sqlite"]
 
 [[bin]]
 name = "tod-sim"
