@@ -209,7 +209,9 @@ impl FsBlobStore {
         }
         step?;
         if let Some(close) = entry.close {
-            let restored = entry.connection.set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
+            let restored = entry
+                .connection
+                .set_db_config(NO_CHECKPOINT_ON_CLOSE, close);
             restored.map_err(|error| write_failure(EMPTY, &error, false))?;
         }
         entry.used = true;
@@ -424,7 +426,8 @@ fn compare(
 ) -> Result<(), Failure> {
     let refused = || Fault::other(COMPARE).quarantine(PortErrorKind::Unavailable);
     let index = index.ok_or_else(refused)?;
-    let word = |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let word =
+        |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
     if index[..48] != index[48..96] {
         return Err(refused());
     }

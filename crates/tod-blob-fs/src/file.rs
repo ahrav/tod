@@ -808,7 +808,10 @@ impl Share {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
         let named = fs::symlink_metadata(index).ok()?;
-        let held = entry.descriptor.as_ref().and_then(|held| held.metadata().ok());
+        let held = entry
+            .descriptor
+            .as_ref()
+            .and_then(|held| held.metadata().ok());
         if held.is_none_or(|held| (held.dev(), held.ino()) != (named.dev(), named.ino())) {
             entry.descriptor = Some(File::open(index).ok()?);
         }
