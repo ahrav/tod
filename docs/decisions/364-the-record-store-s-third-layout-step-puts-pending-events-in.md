@@ -318,3 +318,11 @@ for 32 new subjects, 124 against 105 for 32 new pending tasks and 139 against 15
 1.3 percent longer and 49, 113 and 159 frames. Under Ln a put writes a page of the table and a page of its key
 index, `sqlite_autoindex_record_1`, where the keyed table's put wrote one page. Why an arrival writes fewer
 frames under Ln: cause not found.
+
+Behind ticket 388's kept update a commit that handles a chunk of 30 pending events writes 3 or 4 frames under
+layout 3, and four frames more where the chunk's entries start a new leaf of `record_pending_source`: layout 2
+holds the same edge, and layout 3 moves it to other stored counts, since an entry of that index holds four
+columns and the rowid (by the builder's runs on its host on 20 December 2026, at 2,160 and 19,200 stored events
+of one source under layout 3 and at 1,950 and 2,040 under layout 2), so the case of `tests/handling_pages.rs`
+compares the least sum of eight such commits over three stored counts a chunk apart, 31 frames behind 1,920 and
+behind 19,200 stored events.
