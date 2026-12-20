@@ -5683,6 +5683,17 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let ran = observed(&case, 0);
         assert_eq!(ran, (1, expected), "no progress behind the failed read");
         assert_eq!(support::status(&case.layout()), unhealthy);
+        let first = i64::try_from(acked(&case).get() + 1).expect("the first position to read");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [first]);
+        assert_eq!(removed.expect("the delete"), 1, "a row of the first read");
+        let expected = vec![
+            unhealthy.clone(),
+            starting(serde_json::Value::Null),
+            starting("spool-check-0-of-10".into()),
+        ];
+        assert_eq!(observed(&case, 0), (1, expected), "a failed first read");
+        assert_eq!(support::status(&case.layout()), unhealthy);
         case.finish();
 
         let case = Case::new("serve-held-tenths-dropped");

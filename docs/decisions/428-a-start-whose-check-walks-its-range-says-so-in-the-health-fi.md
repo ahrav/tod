@@ -92,18 +92,19 @@ first read and one behind each of 16,667 reads), each with a remove and a create
 
 ## When the range is not empty
 
-The worker acknowledges behind each commit in the same call, so a restart of a stopped or killed service finds
-the acknowledged position at the cursor, and the check reads nothing. The range holds deliveries where an
-acknowledgement did not land, at most 30 for each such commit, or where a spool was put back from an earlier copy
-under stores that kept their cursor: the long check, which the first deployment's runbook rules out and this entry
-makes readable where it happens. An independent measurement of an earlier head, of a start behind a spool put
+The worker commits the cursor, then acknowledges the batch in the spool. If both finish, the positions agree
+and the next start reads nothing. If the worker dies between them or the acknowledgement fails, the next start
+checks the committed but unacknowledged deliveries, at most 30 per commit. Restoring an older spool while keeping
+the stored cursor can leave a longer range. The first deployment's runbook rules out that restore.
+An independent measurement of an earlier head, of a start behind a spool put
 back, read 0.96 s to `healthy` at 100,000 deliveries of 160 bytes, 4.6 to 4.8 s at 500,000, and 4.1 s at 10,000
 deliveries of 64 kB with the spool out of the cache; by count the check cost 9.1 to 9.2 microseconds a delivery.
 
 ## The limits
 
-- Behind the check's last read the file and the document keep `spool-check-10-of-10` while the start reads its
-  references and binds, until the settled write.
+- While the start reads its references and binds, the file and the document keep the last published reason until
+  the settled write. It is `spool-check-10-of-10` if the final progress write succeeded, an earlier tenth if only
+  an earlier write succeeded, or null if every progress write failed.
 - A read takes at most 30 deliveries and the call behind it judges them all at once, so a range of 270 or fewer
   skips tenths: a range of 30 or fewer tries 0 and 10 alone, a range of 100 tries 0, 3, 6, 9 and 10, a range of
   270 skips 9, and a range of 271 or more tries all eleven. A tenth whose write failed is skipped as well.
@@ -132,8 +133,10 @@ two values alone. The same case then starts a second root over a range of 32 who
 with no event: the list holds the earlier `healthy`, `starting` with a null reason, `spool-check-0-of-10` and
 `spool-check-9-of-10`, the floor of 30 of 32, and no value behind the refused lookup; the start answers 1 and the
 file reads `unhealthy` with `spool`. With one delivery of that root's second read removed from the spool, a
-further start reads the earlier `unhealthy`, then the same three values, and no value behind the failed read. A
-third root starts over a range of 8 with an entry planted at the temporary name at the clear of the first
+further start reads the earlier `unhealthy`, then the same three values, and no value behind the failed read.
+Removing the first delivery as well makes the first read fail: the check publishes `spool-check-0-of-10` before
+that read, then the start settles `unhealthy` with `spool`. A third root starts over a range of 8 with an entry
+planted at the temporary name at the clear of the first
 progress write: the list holds the earlier `healthy`, `starting` with a null reason twice and
 `spool-check-10-of-10`, the start answers 0 and the file reads `healthy`.
 `sv_25_replaced_by_rename_on_a_change_alone::a_progress_line_is_written_for_a_higher_tenth_alone_and_only_under_starting`
