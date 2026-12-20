@@ -8185,6 +8185,18 @@ fn play(
                     now_ms().saturating_sub(fault_at)
                 ))
             }
+            "opened" => {
+                let other = File::open(data(root).join("spool/spool.db"));
+                let (restarted, _) = ctl(&["restart", &unit.name]);
+                let hold = knob("TOD_WATCH_OPEN_S", 20);
+                wait_until(fault_at + hold * 1_000);
+                let was = other.is_ok();
+                drop(other);
+                plain(format!(
+                    "another open of spool/spool.db: {was}; a restart by the manager: {restarted}; \
+                     the open closed {hold} s on"
+                ))
+            }
             _ => plain("no fault".to_owned()),
         };
         let then_s = knob("TOD_WATCH_THEN_S", 30);
@@ -8423,12 +8435,12 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         settling.elapsed().as_millis()
     );
     let fault_at = began + at_s * 1_000;
-    if fault == "word" {
+    if matches!(fault, "word" | "opened") {
         let behind = |at: u64| at as i64 - fault_at as i64;
         let lives = side.lives();
         for life in lives.iter().filter(|life| life.began + 1_000 >= fault_at) {
             println!(
-                "{label}: fault={fault} a start {} ms behind the kill: first_wait_ms={:?} left={:?} \
+                "{label}: fault={fault} a start {} ms behind the act: first_wait_ms={:?} left={:?} \
                  last_note_ms={}",
                 behind(life.began),
                 life.waits.first().map(|wait| wait - life.began),
@@ -8439,7 +8451,7 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
         let shut = played.fed.refused.iter().map(|(at, _)| *at);
         let shut: Vec<u64> = shut.filter(|at| *at + 1_000 >= fault_at).collect();
         println!(
-            "{label}: fault={fault} refused tries behind the kill: {} from {:?} ms to {:?} ms",
+            "{label}: fault={fault} refused tries behind the act: {} from {:?} ms to {:?} ms",
             shut.len(),
             shut.first().map(|at| behind(*at)),
             shut.last().map(|at| behind(*at))
@@ -8738,12 +8750,105 @@ fn a_start_beside_a_word_that_holds_the_lease_waits_for_it_up_to_a_bound() {
 }
 
 fn stopped_status(root: &Path) -> (Option<i32>, Vec<String>) {
+    let (code, lines, _) = stopped_word(root);
+    (code, lines)
+}
+
+fn stopped_word(root: &Path) -> (Option<i32>, Vec<String>, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
     command.arg("status").arg(data(root)).stdin(Stdio::null());
     let output = command.output().expect("the built binary runs");
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
     let lines = text.lines().map(str::to_owned).collect();
-    (output.status.code(), lines)
+    let err = String::from_utf8_lossy(&output.stderr);
+    let err = err
+        .trim_end()
+        .replace(&root.display().to_string(), "<root>");
+    (output.status.code(), lines, err)
+}
+
+#[test]
+fn a_start_beside_another_open_of_a_store_file_ends_with_a_line_that_names_the_file() {
+    let label = "opened";
+    if std::env::var_os("TOD_OPENED_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("opened-root"), Case::new("opened-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    build(root, &side);
+    let shown = root.display().to_string();
+    let mut ids: Vec<String> = Vec::new();
+    let mut taken = |id: String| {
+        let process = start(root, &side);
+        let answered = side.call(&post("/v1/intake", &event(&id)));
+        let good = matches!(answered, Ok((202, _)));
+        std::thread::sleep(Duration::from_millis(300));
+        let rested = (0..400).any(|_| {
+            std::thread::sleep(POLL);
+            at_rest(&side)
+        });
+        ended_by_term(process);
+        if good {
+            ids.push(id);
+        }
+        good && rested
+    };
+    assert!(
+        taken("opened-first".to_owned()),
+        "{label}: the first arrival"
+    );
+    let mut found = Vec::new();
+    support::files_under(&data(root), &mut found);
+    found.sort();
+    for (nth, path) in found.iter().enumerate() {
+        let name = path.strip_prefix(data(root)).unwrap_or(path);
+        let name = name.display().to_string();
+        let size = fs::metadata(path).map_or(0, |meta| meta.len());
+        let other = File::open(path).expect("another open of the file");
+        let (word, out, word_err) = stopped_word(root);
+        let (lines, said) = (side.lines(), side.text("err").len());
+        let from = Instant::now();
+        let mut process = plain(root, &side);
+        let (mut up, mut end) = (None, None);
+        while up.is_none() && end.is_none() {
+            let at = from.elapsed().as_millis();
+            assert!(at < 30_000, "{label}: the start came up or ended");
+            if side.lines() > lines {
+                up = Some(at);
+            } else if support::process_state(process.id()) == 'Z' {
+                end = Some(at);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let file = health_of(root);
+        let code = if up.is_some() {
+            ended_by_term(process);
+            None
+        } else {
+            let status = process.wait().expect("the ended start is reaped");
+            status.code()
+        };
+        let err = side.text("err");
+        let err = err.get(said..).unwrap_or("").trim_end();
+        let err = err.replace(&shown, "<root>");
+        drop(other);
+        let (after, _, after_err) = stopped_word(root);
+        let good = taken(format!("opened-{nth}"));
+        println!(
+            "{label}: file={name} bytes={size} beside the open: status code={word:?} lines={} \
+             err={word_err:?}; a start up_ms={up:?} end_ms={end:?} code={code:?} health={file} \
+             err={err:?}; behind the close: status code={after:?} err={after_err:?}, a start with \
+             one arrival good={good}",
+            out.len()
+        );
+    }
+    let rows = finish(root, &side, &ids, label);
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
 }
 
 fn number_in(lines: &[String], line: &str, name: &str) -> Option<u64> {
