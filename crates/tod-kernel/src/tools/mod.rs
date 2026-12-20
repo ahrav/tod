@@ -282,7 +282,7 @@ impl Kernel {
         let stored = blobs.get_within(wait.compartment, &report.command, cap);
         let bytes = match stored.map_err(unavailable)? {
             BoundedBlob::Within(bytes) if ContentHash::of(&bytes) == report.command => bytes,
-            BoundedBlob::Absent if is_parked(&task) => return Err(KernelError::PayloadMissing),
+            BoundedBlob::Absent if is_parked(owner) => return Err(KernelError::PayloadMissing),
             BoundedBlob::Absent => return Ok(()),
             _ => return Err(KernelError::Unavailable),
         };

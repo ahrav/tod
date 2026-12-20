@@ -5919,7 +5919,7 @@ mod acceptance {
         /// When the parked call's stored command reads absent, `take_in()` reports `[Key::Wait(job)]` in `lost`
         /// and the wait stays `WaitState::Open`.
         #[test]
-        fn a_parked_call_whose_stored_command_reads_absent_does_not_stay_open_and_unmade() {
+        fn walk_reports_an_absent_command_and_leaves_the_parked_call_open_and_unmade() {
             let seed = tod_seed();
             let name =
                 "a_parked_call_whose_stored_command_reads_absent_does_not_stay_open_and_unmade";
@@ -5997,6 +5997,49 @@ mod acceptance {
             let kept = walker.worker.take_lost();
             assert_eq!(kept, [Key::Wait(named), Key::Wait(behind)]);
             assert_eq!(walker.worker.take_lost(), []);
+        }
+
+        #[test]
+        fn walk_reports_an_absent_command_when_another_wait_wakes_the_task() {
+            let world = World::new();
+            let input = tool_input(&mut Stream::new(tod_seed(), "walk racing a wake"));
+            let task = world.task("two waits");
+            let (peer, _, _) = world.second();
+            let lease = peer.claim(task).unwrap();
+            let other = world.rig.correlation();
+            peer.register_wait(&lease, wait_on(other, START + 1))
+                .unwrap();
+            world
+                .rig
+                .ports
+                .sandbox()
+                .fail_next_submit(PortErrorKind::OutcomeUnknown);
+            let job = peer.run_tool(&lease, input.clone()).unwrap();
+            park(&peer, &lease);
+            let submits = world.submitted();
+            let mut walker = world.plain(64);
+            let clock = world.rig.worker_store();
+            walker.store.before_get(Key::Wait(job), move || {
+                clock.set(Timestamp::from_millis(START + 1));
+                assert_eq!(
+                    peer.settle_wait(other, Settlement::Timeout),
+                    Ok(SettleOutcome::Settled)
+                );
+            });
+            walker.puts.miss_get.store(true, Ordering::SeqCst);
+            let took = walker.worker.take_in();
+            assert_eq!(world.rig.task(task).0.state, TaskState::Pending);
+            assert_eq!(world.rig.wait(job).state, WaitState::Open);
+            assert_eq!(world.submitted(), submits);
+            assert_eq!(
+                walker.puts.withins(),
+                [(
+                    ContentHash::of(&input.input),
+                    MAX_FRAME_BODY_LEN as u64,
+                    Bounded::Absent
+                )]
+            );
+            assert_eq!(took.lost, [Key::Wait(job)]);
         }
 
         #[test]

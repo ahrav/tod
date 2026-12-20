@@ -45,8 +45,9 @@ cancelled task `Pending` with no verb that ends it.
 
 **The walk names a parked call whose stored command is absent, and cancels nothing.** `serve_call`
 (`crates/tod-kernel/src/tools/mod.rs`) answers `PayloadMissing` where the blob store answers `BoundedBlob::Absent`
-for the stored command and the task is parked (`is_parked`), on the walk's road. The take-in puts the wait's key
-into `lost`. Nothing else changes for such a call: no submit, no cancel and no commit. The wait stays `Open` and
+for the stored command and the walk selected a parked task, even if another wait has since woken that task.
+The take-in puts the wait's key into `lost`. Nothing else changes for such a call: no submit, no cancel and no
+commit. The wait stays `Open` and
 ends as a timeout at its deadline, and each later walk names the call again. On the waking pass's road
 (`serve_gone`, under the task's lease) the task is `Running` and the answer stays `Ok`. The walk makes no cancel
 there: `serve_call` reads the command only where an instance of the wait's limit stands, and beside a standing
@@ -81,8 +82,8 @@ The take-in's other dropped results stay dropped: none is a loss of a payload.
 - A field of `WorkerPass` would miss a take-in that another pass than the seeking one makes; a variant of
   `PassKind` is matched by every caller; a key inside `PayloadMissing` changes a variant that the kernel's tests
   match by name. The error's road is the take-in's own value and one kept list.
-- A timeout of a wait beside a lost completion would tell the run a result that a restore contradicts, so such a
-  wait stays `Open` past its deadline.
+- A timeout in place of a lost completion would tell the run a result that a restore contradicts, so the worker
+  does not substitute a timeout for that completion.
 
 **Landed cases moved by the guard.** Each read red under the guard with its old expectation and moved in a
 commit of its own, every other assertion kept.
@@ -140,8 +141,8 @@ that test.
 - Nothing brings a payload back but the root restored as one unit; a repeat of a delivery puts nothing, and the
   three sentences of `226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md` on a chunk with no pending
   payload (its lines 132 to 133, 215 to 216 and 333 to 334) stand.
-- A wait beside a lost completion stays `Open` past its deadline under the worker's take-in, until a restore or a
-  cancel of its task.
+- The worker leaves a wait `Open` when its completion's payload is lost, even past the deadline. Another eligible
+  completion with an intact payload can still settle the wait. The lost event stays `Pending`.
 - `next_work` reads the due index with no cursor and offers a due wait's first pending completion with no read of
   its payload. A wait whose first completion is lost is listed with that completion at each call, and
   `settle_wait` answers that offer `PayloadMissing`; where each of the first `limit` due waits stands so, the waits
