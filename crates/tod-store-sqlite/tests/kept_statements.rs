@@ -253,9 +253,12 @@ fn each_data_statement_of_a_serving_path_runs_compiled_from_its_first_use() {
         let counted = runs.get(sql).map(Vec::as_slice);
         assert_eq!(counted, Some(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10][..]), "{sql}");
     }
-    let first = runs.values().next().map(|counted| counted[0]);
+    let first = runs
+        .iter()
+        .find(|(sql, _)| is_data(sql))
+        .map(|(_, counted)| counted[0]);
     assert_eq!(first, Some(1), "the trace shows the data statements");
-    println!("the trace showed {} data texts", runs.len());
+    println!("the trace showed {} kept texts", runs.len());
     drop(store);
     case.remove();
 }
