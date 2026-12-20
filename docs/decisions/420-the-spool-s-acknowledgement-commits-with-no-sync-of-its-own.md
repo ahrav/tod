@@ -261,12 +261,12 @@ and the set-back's call of `full`, whose two statements keep their lines.
 The derived limits are those of "The burst pair's derived limit is 18 synced commits": 240,484 events/s for
 `burst_intake` and 0.008 s for `oldest_pending_age`. The measure gate measures the base and the head on the
 hardware class at the lane's stand step, behind this entry's commit. Its readings are pending: no gate has read
-this head, so this entry states no outcome word, and the stand step writes the readings of the six measures, each
-`better` with its second reading, and the pair's distances from those limits into this section, with the
-description repeating them. Runs on a host outside the hardware class are a rehearsal that grades nothing, and
-this entry takes no distance from them: six interleaved runs of each bench on the builder's host read
-`burst_intake` at a mean of 2,920.8 events/s at the base and 3,489.0 events/s at the head, and
-`oldest_pending_age` at 0.638 s and 0.536 s.
+this head, so this entry states no outcome word. A step of the lane behind the first bench reading writes the
+gate's readings of the burst pair, their distances from those limits and the pair's word into this section, and
+the description holds the readings of the six measures, each `better` with its second reading. Runs on a host
+outside the hardware class are a rehearsal that grades nothing, and this entry takes no distance from them: six
+interleaved runs of each bench on the builder's host read `burst_intake` at a mean of 2,920.8 events/s at the base
+and 3,489.0 events/s at the head, and `oldest_pending_age` at 0.638 s and 0.536 s.
 
 Behind this change the span holds 184 synced commits, the stair that entry 224 names behind the acknowledgement's
 ticket, where the derived limit counts 18. Term B4 reads removed: the trace counts no synced acknowledgement in
