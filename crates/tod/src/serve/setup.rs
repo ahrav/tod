@@ -21,7 +21,7 @@ use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::Stops;
 use super::health::{Reason, Refusal, refused, refused_at};
-use super::host::{HostFns, XFS};
+use super::host::{HostFns, UNLIMITED, XFS};
 use super::layout::{Layout, SINK, SPOOL};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocked};
@@ -78,6 +78,8 @@ pub struct Opened {
     pub lease: Lock,
 }
 
+/// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
+/// `UNLIMITED`. If either check fails, `set_up` returns `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,
@@ -101,6 +103,15 @@ pub fn set_up_named(
     if mask.is_none_or(|mask| mask & 0o700 != 0) {
         let found = mask.map_or_else(|| "unreadable".to_owned(), |mask| format!("{mask:04o}"));
         return Err(Refusal::new(Reason::Stores, "the process's mask", found));
+    }
+    let limit = (fns.file_limit)();
+    if limit != Some(UNLIMITED) {
+        let found = limit.map_or_else(|| "unreadable".to_owned(), |limit| format!("{limit} bytes"));
+        return Err(Refusal::new(
+            Reason::Stores,
+            "the process's file size limit",
+            found,
+        ));
     }
     layout.made().map_err(|(dir, error)| {
         let (entry, found) = unmade(dir, &error);
