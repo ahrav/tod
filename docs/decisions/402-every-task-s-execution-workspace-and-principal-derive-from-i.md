@@ -33,7 +33,10 @@ payload, compartment, grant, pause, parent task or event enters it.
 The three types derive `Debug`, `Clone`, `Copy`, `PartialEq`, `Eq`, `PartialOrd`, `Ord` and `Hash` and no serde
 trait, so a record field of one of them does not build: nothing can be stored by a later slip. Their fields are
 private, and the core offers no conversion into any of the three from a text, from bytes or from a `ScopeId`.
-The constructor is the one way to an id: a bare `ScopeId` would let a child scope's id pass as a workspace. Two
+The constructor is the one way to an id, so every id comes from a chain that passed its five rules. The constructor
+judges the form of the chain it is handed and reads no store: a hand-built chain of well-formed scopes gives an
+identity as a stored one does. The identity of a stored task comes from `Kernel::identity` alone, and hand-built
+chains belong to tests and fixtures. Two
 doc cases marked `compile_fail` parse a text of 32 hex digits into each id, and each stands beside a twin that
 parses the same text into a `ScopeId` and builds; a `compile_fail` case passes for any build error, so the twin
 ties the failure to the missing parse.
@@ -103,15 +106,25 @@ A limit says what this increment holds and where it stops. None is an open defec
   keys by (a source's, a destination's, a delivery's) stand outside "resource names": two organizations in one
   store that register a source of one name get one cursor, and their deliveries match as redeliveries. The two
   events of `two_organizations_with_equal_names_read_nothing_of_each_other` hold one delivery key under two source
-  names for that reason. The change half of "read and change nothing" rests on standing behavior:
-  `request_effect` and `register_wait` answer `WrongTask` for another task's rows. Shown by reading the store's
-  keys; the provider's keying by workspace is a later pull request's.
+  names for that reason. The change half of "read and change nothing" rests on standing behavior.
+  `register_wait` answers `WrongTask` where the wait stored under the requested correlation id names another task.
+  `request_effect` derives its operation id from the task's compartment, `serves` value, kind and destination, and
+  answers `WrongTask` where the operation stored under that id stands in another compartment, even when that row
+  names the caller's own task; a same-compartment operation under that id that is still `Intended`, such as one
+  that two tasks serving one finding share, is put again under the caller. Shown by the standing cases
+  `an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_any_payload_put` of
+  `crates/tod-kernel/tests/verbs.rs` and `acceptance::p3::handled_mark_names_its_continuation` of
+  `crates/tod-kernel/tests/acceptance_p3_finish.rs`, and by reading the store's keys; the provider's keying by
+  workspace is a later pull request's.
 - **L6.** An event that names a task binds to it from any workspace. A workspace has no budget of its own. The
   binary serves one root. A record's compartment is a stored field and is not tied to its workspace. Shown by the
   standing case `acceptance::p6::every_other_compartment_is_private`, by the task `t2(a1g)` of
   `every_task_names_one_execution_workspace`, which stands in the compartment of its own scope and answers the
-  workspace `a1`, and by a reading of `Kernel::model_call`, whose hold and settle stand on the spend row of the
-  task's own scope.
+  workspace `a1`, by a reading of `Kernel::model_call`, whose hold and settle stand on the spend row of the
+  task's own scope, by a reading of `bind_event` in `crates/tod-kernel/src/router/mod.rs`, which returns the task
+  an event already names before it reads any scope, and by a reading of `register` and `intake_root` in
+  `crates/tod/src/serve/setup.rs`, which put and read the one root and the one intake cursor of the binary's
+  intake.
 
 ## What stays open
 

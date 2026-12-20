@@ -13,9 +13,11 @@ use crate::records::{Scope, ScopeId};
 /// The execution workspace of a task, named by the id of the root scope that the task's scope chain ends at.
 /// [`Identity::of_chain`] constructs a `WorkspaceId` from the root of a resolved scope chain.
 ///
+/// Parsing 32 hex digits as a `WorkspaceId` fails at compile time with E0277:
+///
 /// ```compile_fail,E0277
 /// use tod_core::identity::WorkspaceId;
-/// use tod_core::records::ScopeId;
+/// # use tod_core::records::ScopeId;
 ///
 /// let id: Option<WorkspaceId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
@@ -23,7 +25,7 @@ use crate::records::{Scope, ScopeId};
 /// [`ScopeId`] parses the same text:
 ///
 /// ```
-/// use tod_core::identity::WorkspaceId;
+/// # use tod_core::identity::WorkspaceId;
 /// use tod_core::records::ScopeId;
 ///
 /// let id: Option<ScopeId> = "0123456789abcdef0123456789abcdef".parse().ok();
@@ -34,9 +36,11 @@ pub struct WorkspaceId(ScopeId);
 /// The principal of a task, the agent of the task's own scope, named by that scope's id.
 /// [`Identity::of_chain`] constructs a `PrincipalId` from the first scope of a resolved scope chain.
 ///
+/// Parsing 32 hex digits as a `PrincipalId` fails at compile time with E0277:
+///
 /// ```compile_fail,E0277
 /// use tod_core::identity::PrincipalId;
-/// use tod_core::records::ScopeId;
+/// # use tod_core::records::ScopeId;
 ///
 /// let id: Option<PrincipalId> = "0123456789abcdef0123456789abcdef".parse().ok();
 /// ```
@@ -44,7 +48,7 @@ pub struct WorkspaceId(ScopeId);
 /// [`ScopeId`] parses the same text:
 ///
 /// ```
-/// use tod_core::identity::PrincipalId;
+/// # use tod_core::identity::PrincipalId;
 /// use tod_core::records::ScopeId;
 ///
 /// let id: Option<ScopeId> = "0123456789abcdef0123456789abcdef".parse().ok();
@@ -189,10 +193,12 @@ mod tests {
         let (mut first, mut root) = (c.clone(), r.clone());
         (first.scope, root.scope) = (r.id, c.id);
         let under_store = scope(4, Some(&store));
-        let chains: [(&str, Vec<&Scope>); 7] = [
+        let lone = scope(5, None);
+        let chains: [(&str, Vec<&Scope>); 8] = [
             ("an empty chain", vec![]),
             ("a last scope with a parent", vec![&c]),
             ("a broken link", vec![&g, &r]),
+            ("a root before the last scope", vec![&lone, &r]),
             ("an ill-formed first scope", vec![&first, &r]),
             ("an ill-formed root", vec![&c, &root]),
             ("the store's scope", vec![&store]),

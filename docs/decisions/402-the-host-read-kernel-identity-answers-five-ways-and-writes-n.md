@@ -11,10 +11,11 @@ every build. It gives the execution workspace and the principal of a stored task
 The read stands inside the kernel's attempt loop in the form of the host read `publish_denial`. One pass reads the
 task row, requires it well-formed by `Task::is_well_formed`, walks the task's scope chain with the gate's
 `scope_chain` from the task's `scope` to the root, hands the chain's scopes to `Identity::of_chain` by reference,
-and ends on the comparison of the version of each row it read with the store's current one. A mismatch starts a
-fresh pass. The read names no field of the task but `scope` and the two lease fields that `Task::is_well_formed`
-reads. The gate's file keeps every line: `scope_chain` is visible in the crate, and `attempt`, `fetch` and
-`unchanged` are private functions of the crate's root, which a child module calls as the gate's module does.
+and, on a pass that reaches an identity or `Denied(Read)`, ends on the comparison of the version of each row it
+read with the store's current one. A mismatch starts a fresh pass. The read names no field of the task but `scope`
+and the two lease fields that `Task::is_well_formed` reads. The gate's file keeps every line: `scope_chain` is
+visible in the crate, and `attempt`, `fetch` and `unchanged` are private functions of the crate's root, which a
+child module calls as the gate's module does.
 
 ## Its five answers
 
@@ -29,8 +30,17 @@ reads. The gate's file keeps every line: `scope_chain` is visible in the crate, 
 - **`Contended`** where rows moved under each of the `ATTEMPTS` passes of the attempt loop.
 - **`Unavailable`** for a failed store read, or for a row of another kind under a task or scope key.
 
-An answer rests on rows that held their versions at one instant: the pass ends on the version comparison, and the
-comparison covers the task row and every scope row the walk loaded.
+An identity and `Denied(Read)` rest on rows that held their versions at one instant: their pass ends on the
+version comparison, and the comparison covers the task row and every scope row the walk loaded, a scope key the
+walk found absent among them. `NotFound` rests on the one read of the task key, which found no row, and comes
+ahead of the comparison. `Unavailable` comes from a failed store read or a row of another kind, in the loads of
+a pass or in the comparison's own reads. `Contended` follows `ATTEMPTS` passes whose comparison each found a row
+that moved.
+
+The read walks a chain of any stored depth, as `Kernel::read` does through the same `scope_chain`. A pass whose
+comparison finds every row unchanged makes two `get` calls for each row it loaded, one to load it and one to
+compare it; a mismatch or a failed read ends the comparison sooner. The attempt loop runs at most `ATTEMPTS`
+passes, eight, in all for one call.
 
 ## It writes nothing
 
@@ -52,7 +62,9 @@ The rule binds host code, and no check of the store, the core or the kernel enfo
 record store's `commit` accepts such a put. A test's commit that stages such a row to show an answer is no breach.
 At the base of ticket 402 every production writer of a scope keeps the rule: `register` in
 `crates/tod/src/serve/setup.rs` and `put_scope` in `crates/tod/src/recovery.rs` put a root under `Expect::Absent`,
-`set_paused` in `crates/tod/src/operator.rs` puts the store's own scope row as read with its pause changed, and the
+`set_paused` in `crates/tod/src/operator.rs` puts the store's own scope row as read with its pause changed, under
+the version it read, or, on the first pause of a store that holds no such row, creates it from `Scope::store` with
+the pause set under `Expect::Absent` (that row has no parent, and a resume leaves an absent row absent), and the
 simulation's fixtures put roots and delegated scopes under `Expect::Absent`, the `parent` set in the value that the
 creating commit puts. No kernel verb puts a scope row (`acceptance::p6::no_verb_puts_a_scope`). `bind`, the one
 kernel put of a new task row, copies the event's `scope`. The doc of `Scope` already asks a host to change a

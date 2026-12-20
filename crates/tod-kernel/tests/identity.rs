@@ -192,6 +192,13 @@ fn every_task_names_one_execution_workspace() {
                 .all(|scope| !scope.authority.can_read(compartment))
         );
     }
+    world.rig.kernel.claim(t_a1g).unwrap();
+    world.assert_table();
+    let (mut held, _) = world.rig.task(t_a1g);
+    assert!(held.lease_holder.is_some() && held.lease_expires_at.is_some());
+    (held.exposed, held.read_private) = (true, true);
+    world.plant(Record::Task(held));
+    world.assert_table();
     let mut renamed = world.scope(world.roots[0]);
     renamed.name = ScopeName::new("renamed").unwrap();
     renamed.aliases = AliasSet::new([Alias::new("elsewhere").unwrap()]).unwrap();
@@ -233,6 +240,10 @@ fn a_task_without_a_resolved_chain_is_denied() {
         world.plant(Record::Task(task.clone()));
         world.denied_identity(READ, task.id);
     }
+    world.assert_table();
+    let mut paused = world.scope(ScopeId::STORE);
+    paused.paused_at = Some(at);
+    world.plant(Record::Scope(paused));
     world.assert_table();
 }
 
