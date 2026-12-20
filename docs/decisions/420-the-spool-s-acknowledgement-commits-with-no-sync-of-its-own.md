@@ -112,7 +112,11 @@ is the row before the last: the call's answer stays the call's own. Behind a wri
 answer stands and the set-back's error is dropped, as the crate does for a rollback that fails
 (`67-the-spool-takes-six-file-rules.md` lines 54 to 55); this keeps every landed answer. A write that passed
 answers `OutcomeUnknown` where its set-back failed: `Ok` with the handle closed would hide the engine's code, and
-`Unavailable` says by its kind that the call took no effect.
+`Unavailable` says by its kind that the call took no effect. An acknowledgement that finds its position old under
+the write lock rolls back and answers as a write that passed: where its set-back fails, it answers
+`OutcomeUnknown` too. Where a connection that closes at `NORMAL`, behind `Fault::Lowered` or at `run`'s entry, is
+the last connection on the file, the engine's close checkpoint runs at that level, and it syncs the log and the
+main file as at `FULL`.
 
 ## Why the step is admitted
 
@@ -133,7 +137,7 @@ next `append`'s commit (`OutcomeUnknown`, and that handle closes) or at the trun
 ("truncate the log" with the engine's code, and that handle closes). A threshold checkpoint that meets it fails,
 and `run` drops its answer, as entry 161 has it: "At the threshold the call answers what its commit earned". No
 acknowledgement answers `Ok` behind a commit the engine refused. A handle that never appends, as the kernel's own
-in a deployment, makes one synced acknowledgement in its life: its first.
+in a deployment, makes one synced acknowledgement in its life: its first that commits.
 
 ## The window of entry 67 and condition 7
 
@@ -148,7 +152,8 @@ ran on the same connection ahead of `admit`: one rule, at the cost of one sync i
 Its residual: two kills with no write between, the second inside a restarted log's index header write, let a
 recovery index a producer's unsynced commit until the next synced commit or checkpoint; no row of the independent
 measurement holds it. A log sync before a handle's first read, which closes that window whole and would make
-condition 7 unnecessary, stays on the Deferred list of issue 53.
+condition 7 unnecessary, stays open: issue 53 names it under its OQ4, and entry 67 (line 66) places it on that
+specification's Deferred list.
 
 ## The engine's rules
 
@@ -221,8 +226,8 @@ sync of the commit that stores the cursors, 2,561 of them commits of the spool's
 appends and one for the layout commit of `create`, and 12 at the stores' close. Each `append` ahead of the span
 reads one sync of the spool's log on both sides. In the span the spool's checkpoint sync of the log stands
 directly behind an acknowledgement's frames at the head. The one count that differs is the spool's 88
-acknowledgements, by ruling 5. The lines of `crates/tod-intake-spool/src/lib.rs` that set or read back the level
-are the lowering in `ack` and the set-back's call of `full`, whose two statements keep their lines.
+acknowledgements, by ruling 5. The lines of the diff that set or read back the level are the lowering in `ack`
+and the set-back's call of `full`, whose two statements keep their lines.
 
 ## The burst pair's readings and the terms that remain
 

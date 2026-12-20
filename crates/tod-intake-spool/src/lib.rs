@@ -222,8 +222,8 @@ enum Fault {
     Commit(rusqlite::Error),
     Open(OpenError),
     Damage,
-    /// `ack` failed to restore the `FULL` synchronous level. The first field holds the write's fault, `None` where
-    /// the write passed, and the second holds the error of `full`.
+    /// `ack` failed to restore the `FULL` synchronous level. The first field holds the fault of `ack`'s `body`,
+    /// `None` where `body` answered `Ok`, and the second holds the error of `full`.
     Lowered(Option<Box<Fault>>, OpenError),
 }
 
