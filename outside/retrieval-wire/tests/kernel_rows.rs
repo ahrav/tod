@@ -19,7 +19,7 @@ use retrieval_wire::step::{Item, Need, Verdict};
 use retrieval_wire::wire::{Key, OWN, Operation, Request, Source};
 use retrieval_wire::world::World;
 use tod_core::ports::record_store::{
-    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, Transaction,
+    CommitError, Expect, Guard, IndexEntry, PageLimit, Record, RecordKind, Transaction,
 };
 use tod_core::records::{
     EffectKind, Key as RowKey, OperationState, Scope, Statement, Task, WorkerId,
@@ -59,6 +59,10 @@ impl Drop for Rig {
             lines.push(format!("end {who} {:?}", backed.world().task_row(who)));
         }
         lines.push(format!("sum {:?}", self.gate.cost().by));
+        for kind in RecordKind::ALL {
+            let rows = backed.world().observer.scan(kind).expect("the store scans");
+            lines.extend(rows.iter().map(|row| format!("row {row:?}")));
+        }
         lines.push(String::new());
         let current = std::thread::current();
         let name = current.name().unwrap_or("unnamed").replace("::", "-");
