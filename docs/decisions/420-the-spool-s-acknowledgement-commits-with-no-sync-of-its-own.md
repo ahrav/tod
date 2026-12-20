@@ -180,7 +180,11 @@ device's log, and a power loss then loses an accepted delivery.
   this process's mark, and its joins beside a marked file run no open's step. The first deployment runs none: the
   service holds both its spool handles, the loop's and the producer's, in one process. The ticket of such a
   producer closes the residual before it lands.
-- *The service.* No file of `crates/tod` changes. Its loop reads `is_dead` of both handles through `Faults::any`
+- *The service.* No file of `crates/tod` changes. The road behind the mark has two halves, each with its cases.
+  The spool crate's cases `a_failed_threshold_checkpoint_behind_a_lowered_ack_closes_every_handle_of_the_file`
+  and `handles_that_joined_ahead_of_the_mark_close_at_their_next_call` hold that a handle which reads the mark
+  closes, answers `Unavailable` and reads `is_dead` as `true`. The service's loop reads `is_dead` of both handles
+  through `Faults::any`
   behind every step and every wait (`crates/tod/src/serve/run.rs`), so the first read behind the mark ends the
   loop: the health file reads `unhealthy` with the reason `stores`, `serve` answers status 1 and names the part
   `spool` with "the spool's handle is dead" or "the producer's handle is dead". The landed cases
@@ -192,8 +196,9 @@ device's log, and a power loss then loses an accepted delivery.
   the producer's handle behind the mark answers `Unavailable`, which the intake endpoint answers as 503 with no
   body (`each_kind_of_the_spools_errors_answers_503_with_0_bytes` of `crates/tod/src/serve/endpoints/intake.rs`).
   No line of `crates/tod` calls `replacement`, so its refusal meets no road of the service. A start of the service
-  is a new process, whose `open` finds no entry and runs the open's step. No landed case of `crates/tod` plants the
-  mark itself; request `420-log-mark-service` asks the lead for one.
+  is a new process, whose `open` finds no entry and runs the open's step. No case plants the mark under the
+  running service; the lead ruled that a run closes that limit (answer to request `420-log-mark-service`): the
+  outside store seat's rows on this pull request's built head include one over the service.
 - *The seam.* The statements at the three places are fields of the handle, as `frames`, `budget` and `threshold`
   are: `threshold_sql`, `truncate_sql` and `commit_sql`, each its production statement from `admit`. A unit test
   sets one to `SELECT spool_fail()`, a function it registers on the handle's connection that answers
@@ -336,7 +341,8 @@ read inside the section.
 
 No case of this entry observes a sync call or its absence; a power loss behind an unsynced acknowledgement; a
 failed sync of the log that the kernel reports, since the eighth condition's cases have the engine answer its I/O
-error at the statement and leave no block off the device; a lowering that fails with the engine's busy code, whose
+error at the statement and leave no block off the device; the mark under the running service, which the outside
+store seat's row over the service measures; a lowering that fails with the engine's busy code, whose
 handle is kept; the set-back
 behind a refused commit, whose handle closes; a second process on the spool; and the gain. The trace below, the
 independent measurement and the measure gate carry the first three and the last. Of the three, the trace ran this
