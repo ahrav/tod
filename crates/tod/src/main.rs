@@ -96,9 +96,14 @@ fn main() -> ExitCode {
                     None
                 };
                 let clause = beside.map(|text| format!(": {text}"));
-                let newer = error.filter(stores::Error::is_newer);
+                let newer = error.as_ref().filter(|error| error.is_newer());
                 let clause = newer.map(|newer| format!(": {newer}")).or(clause);
-                let clause = clause.unwrap_or_default();
+                let clause =
+                    clause.or_else(|| error.as_ref().map(|error| format!(": {}", cause(error))));
+                let clause = clause
+                    .unwrap_or_default()
+                    .replace('\r', "\\r")
+                    .replace('\n', "\\n");
                 let word = command.word();
                 let line = format!("tod {word}: the stores did not open{clause}\n");
                 let _ = err.write_all(line.as_bytes());
@@ -155,7 +160,7 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
     }
     let lease = stores::lock(root).map_err(|unlocked| match unlocked {
         Unlocked::Held => Unopened::Held,
-        Unlocked::Failed(_) => Unopened::Failed(None),
+        Unlocked::Failed(kind) => Unopened::Failed(Some(stores::Error::Root(kind))),
     })?;
     if tod::serve::setup::restoring(root).is_some() {
         return Err(Unopened::Failed(None));
@@ -169,7 +174,8 @@ fn leased(command: &Command) -> Result<Leased, Unopened> {
             .map_err(Unopened::Refused);
     }
     let fns = HostFns::system();
-    let mains = stores::main_files(root).map_err(|_| Unopened::Failed(None))?;
+    let mains = stores::main_files(root)
+        .map_err(|error| Unopened::Failed(Some(stores::Error::Root(error.kind()))))?;
     fns.drop_logs(&mains)
         .map_err(|error| Unopened::Failed(Some(error)))?;
     let stores = stores::open(root).map_err(|error| Unopened::Failed(Some(error)))?;
@@ -183,4 +189,14 @@ fn held(command: &Command, out: &mut dyn Write, err: &mut dyn Write) -> Exit {
         std::env::var_os("TOD_FRONT_REGION"),
     ];
     forward::held(command, values, Client::system(), out, err)
+}
+
+fn cause(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(next) = source {
+        text = format!("{text}: {next}");
+        source = next.source();
+    }
+    text
 }

@@ -1240,6 +1240,27 @@ mod sv_05_setup_acts_by_what_it_finds {
     }
 
     #[test]
+    fn the_leftovers_clause_of_a_root_with_a_line_feed_is_one_line() {
+        let case = Case::new("serve-setup-line\nfeed");
+        leftovers(&case, 8);
+        let layout = case.layout();
+        let tod = layout.tod().display().to_string().replace('\n', "\\n");
+        assert!(
+            tod.contains("line\\nfeed"),
+            "the root's name holds a line feed"
+        );
+        let named = format!("{tod}: 8 entries beside data, at the bound of 8");
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tod"));
+        command.arg("status").arg(layout.data());
+        let ran = support::ran(command, "status");
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        assert!(ran.stdout.is_empty(), "{ran:?}");
+        let line = format!("tod status: the stores did not open: {named}\n");
+        assert_eq!(stderr(&ran), line);
+        case.finish();
+    }
+
+    #[test]
     fn a_word_counts_an_entry_of_another_name_beside_an_absent_data() {
         let case = Case::new("serve-setup-status-foreign");
         leftovers(&case, 7);
@@ -8379,6 +8400,40 @@ mod cq_17_a_root_has_one_owning_process {
         let behind = command("status", &data);
         succeeded(&behind, "behind the holder's kill");
         assert!(behind.stderr.is_empty(), "{behind:?}");
+        case.finish();
+    }
+
+    #[test]
+    fn a_word_beside_a_process_that_holds_a_stores_file_names_the_file_and_the_cause() {
+        if reran_alone(
+            "a_word_beside_a_process_that_holds_a_stores_file_names_the_file_and_the_cause",
+        ) {
+            return;
+        }
+
+        let case = Case::new("serve-own-file-cause");
+        let data = case.layout().data().to_path_buf();
+        let mut first = holder(&case, "hold");
+        first.line(OUT, "@waiting");
+        let killed = first.kill();
+        assert_eq!(killed.status.signal(), Some(9), "{killed:?}");
+        let log = format!("{}-wal", tod_store_sqlite::FILE_NAME);
+        let log = std::fs::metadata(data.join("records").join(log));
+        let length = log.expect("the record store's log").len();
+        assert!(length > 0, "the killed holder leaves bytes in the log");
+        let mut file = holder(&case, "file");
+        file.line(OUT, "@opened");
+        let beside = command("pause", &data);
+        assert_eq!(beside.status.code(), Some(1), "{beside:?}");
+        assert!(beside.stdout.is_empty(), "{beside:?}");
+        let main = data.join("records").join(tod_store_sqlite::FILE_NAME);
+        let held = format!("no sole lease stood on {} or its log", main.display());
+        assert_eq!(
+            String::from_utf8_lossy(&beside.stderr),
+            format!("tod pause: the stores did not open: {held}\n")
+        );
+        let ended = file.kill();
+        assert_eq!(ended.status.signal(), Some(9), "{ended:?}");
         case.finish();
     }
 
