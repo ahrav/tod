@@ -1882,6 +1882,135 @@ mod adapter {
     }
 
     #[test]
+    fn the_fourth_step_s_page_limit_counts_the_log_a_commit_frame_and_the_sector_s_frames() {
+        use crate::OpenError;
+
+        for (size, unix, nto) in [(512_u64, 8_u64, 123_u64), (4096, 1, 16)] {
+            let pragma = format!("PRAGMA page_size={size};");
+            let dir = layout_subjects("fourth-limit", 3, 1, &pragma);
+            let connection = connect(&dir);
+            let pages: i64 = connection
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .expect("read the store's page count");
+            let frame = size + 24;
+            let reserved = 1 + if cfg!(target_os = "nto") { nto } else { unix };
+            let held = (pages.cast_unsigned() + reserved) * frame;
+            let frames = held.div_ceil(536) + 1;
+            let log = 536 * frames - held;
+            crate::FRAMES.with(|bound| bound.set(frames));
+            let admitted = crate::admitted();
+            assert_eq!(
+                crate::migration_page_limit(&connection, log),
+                Ok(pages),
+                "{size}: a budget at the bound"
+            );
+            assert_eq!(
+                crate::migration_page_limit(&connection, log + 1),
+                Err(OpenError::LogBudget {
+                    step: crate::FOURTH_BUDGET,
+                    budget: admitted + 1,
+                    admitted,
+                }),
+                "{size}: a budget one byte past the bound"
+            );
+            crate::FRAMES.with(|bound| bound.set(frames + frame));
+            assert_eq!(
+                crate::migration_page_limit(&connection, log + 1),
+                Ok(pages + 535),
+                "{size}: one byte short of room for 536 more pages"
+            );
+            drop(connection);
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn the_fourth_step_s_budget_is_read_at_an_emptied_log_beside_a_log_that_holds_a_commit() {
+        use crate::OpenError;
+
+        let reserved = 1 + if cfg!(target_os = "nto") { 123 } else { 8 };
+        for (call, fits) in [
+            ("open", false),
+            ("from_connection", false),
+            ("open", true),
+            ("from_connection", true),
+        ] {
+            let dir = layout_subjects("fourth-beside-a-commit", 3, 1, "PRAGMA page_size=512;");
+            let pages: u32 = connect(&dir)
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .expect("read the store's page count");
+            kept(&dir, "UPDATE meta SET clock_mark = 1 WHERE id = 1");
+            assert!(log_bytes(&dir) > 32, "{call}: the log holds a commit");
+            let budget = 32 + 536 * (u64::from(pages) + reserved);
+            let frames = u64::from(pages) + reserved - u64::from(!fits);
+            crate::FRAMES.with(|bound| bound.set(frames));
+            let before = files(&dir);
+            let answer = if call == "open" {
+                SqliteStore::open(&dir, clock()).map(drop)
+            } else {
+                SqliteStore::from_connection(connect(&dir), clock()).map(drop)
+            };
+            if fits {
+                assert_eq!(answer, Ok(()), "{call}: a budget at the bound");
+                let state = super::state(&connect(&dir));
+                assert_eq!((state.1, (state.2).1), (4, 4), "{call}: layout 4");
+            } else {
+                let refused = OpenError::LogBudget {
+                    step: crate::FOURTH_BUDGET,
+                    budget,
+                    admitted: 32 + 536 * frames,
+                };
+                assert_eq!(
+                    answer,
+                    Err(refused),
+                    "{call}: a budget one frame past the bound"
+                );
+                assert!(files(&dir) == before, "{call}: both files keep their bytes");
+            }
+            remove(&dir);
+        }
+    }
+
+    #[test]
+    fn a_fourth_step_that_the_page_limit_rolls_back_leaves_the_connection_its_earlier_limit() {
+        let dir = layout_subjects("fourth-limit-rolled-back", 3, 1, "PRAGMA page_size=4096;");
+        let connection = connect(&dir);
+        connection
+            .execute_batch("VACUUM")
+            .expect("remove free pages");
+        let pages: u32 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("read the compact store's page count");
+        drop(connection);
+        let reserved = 1 + if cfg!(target_os = "nto") { 16 } else { 1 };
+        let frames = ((u64::from(pages) + reserved) * 4120).div_ceil(536);
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let connection = connect(&dir);
+        connection
+            .execute_batch("PRAGMA max_page_count=54321")
+            .expect("set the earlier limit");
+        let main = dir.join(FILE_NAME);
+        let answer = crate::migrate(&connection, crate::layout::STEPS, &main).map(drop);
+        assert!(
+            matches!(
+                answer,
+                Err(crate::OpenError::Failed {
+                    class: ErrorClass::Full,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        let limit: u32 = connection
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .expect("read the limit behind the rollback");
+        assert_eq!(limit, 54321);
+        assert_eq!(super::state(&connection).1, 3);
+        drop(connection);
+        remove(&dir);
+    }
+
+    #[test]
     fn the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens() {
         let dir = layout_2_subjects("budget-fits", 2_000);
         let budget = step_budget(&dir);
