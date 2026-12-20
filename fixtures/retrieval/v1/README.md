@@ -122,13 +122,15 @@ digest of content.
    breaks the request. This is the default until the two teams' joint test rules on it.
 2. Where a denied source and an outage, or an outage and a missing or changed key, hold at one Read, the contract
    fixes no order between them, and no row of `cases/outcomes.json` lays such a pair at one Read. The orders the rows
-   fix: `Unavailable` of a provider that is not available ahead of every other answer, `Ended` ahead of every other
-   answer of a Find and a Read that a provider gives while it is available, `Denied` for every key of a taken source,
-   and `Missing` ahead of `Changed`.
+   fix: `Unavailable` of a provider that is not available ahead of `Ended`, of a refusal for the version, of `Found`
+   and of `Content`; `Ended` ahead of `Found` and of `Content`; `Denied` for every key of a taken source; and
+   `Missing` ahead of `Changed`.
 
 ## The provider's states and faults
 
-A factory lays each control through `Factory::stage` and gives one provider for the whole set. The scripted
+A factory lays each control through `Factory::stage` and gives one provider for the whole set, which holds no entry,
+binding or request id of an earlier play when the play starts: the suite sends the same ids on every play. The
+scripted
 provider, `InMemoryRetrieval`, keys every entry by workspace first, judges its own access rule by principal, makes
 its own revisions as a count for each key, and names a view under the stated lag alone, from a count of the writes
 that the binding's principal sees in the source. A fault acts on every call until `clear`; the set follows each fault
@@ -144,8 +146,8 @@ too.
 | `available` | state | `false`: every call answers `Unavailable`, never an empty result; `true` lifts it |
 | `restart` | state | every binding ends: a request under an earlier binding answers `Ended` |
 | `source_down` | fault | the source's cover is `Unavailable` beside the other sources' hits, and a Read of it is `Unavailable` |
-| `source_part` | fault | the source's cover is `Part` and its hits are hits of the plain Find |
-| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that the principal sees, with the freshness `Behind(view)`; a write hidden from the principal moves neither the state nor the view |
+| `source_part` | fault | the source's cover is `Part`, and it searches the first half of its plain matches in key order, rounded down, so its hits are hits of the plain Find |
+| `lag_stated` | fault | the source answers from its state before the last `record` or `delete` that changes what the principal reads, with the freshness `Behind(view)`; a write that changes nothing the principal reads, and a `hide`, move neither the state nor the view |
 | `hold_reply` | the factory's hook | the factory moves its reading of the clock past the call's deadline inside the next call, so `accept` gives `Late` |
 | `clear` | the end of faults | lifts every fault and the held reply; lifts no state |
 
@@ -160,7 +162,7 @@ passed.
 | File | Holds |
 |---|---|
 | `records.json` | three workspaces of two organizations, `a1` and `a2` of `org-a` and `b1` of `org-b`; the principals `a-user-1` and `a-harness-2` of `a1`, `a-user-2` of `a2` and `b-user-1` of `b1`; the sources `notes`, `decisions` and `handoffs`; the seeded entries; the named candidates |
-| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; the scene of two principals bound at once under one session name; and a Bind that follows an earlier Bind of the same principal |
+| `cases/outcomes.json` | one case for each answer of a Bind, a Find and a Read that a state, a fault or an input makes; `clear` lifting faults and keeping states; `Unavailable` ahead of `Ended` and of a refusal for the version; a stated lag beside a hidden write and beside a `hide`; the scene of two principals bound at once under one session name; and a Bind that follows an earlier Bind of the same principal |
 | `cases/hidden-match.json` | the provider's side of shared case 1, the row of a second principal over an entry hidden from it, and the row of a revision beside a hidden write |
 | `cases/changed-revision.json` | the provider's side of shared case 2, with and without a project path in the provenance; the row of a Read after its Find; the row of one key in two organizations |
 | `cases/replay-and-fresh.json` | the provider's side of shared case 3 |
@@ -173,11 +175,12 @@ The form of every file:
   whose numbers differ refuse the whole set, and a refused set is a failure. The directory name `v1` names the
   contract version, and `format` counts the form of the files inside that version.
 - Every object refuses a key it does not name. While `format` stays 1 one kind of change is read: a further element
-  of a list (an entry, a case, a step). A further case stands after the last case of the last file, so each standing
-  case keeps its place, and a further entry's token stands in no standing query. A new, dropped or renamed key, a
-  new word, a further file and a changed written form of a file's values take `format: 2`; a changed written form of
-  the two ids takes a new contract version. A reader built on derived JSON types takes an array in an object's place
-  and a `null` in an absent key's place.
+  of a list (an entry, a case, a step). A further case stands after the last case of the last file and a further step
+  after the last step of its case, so each standing case keeps its place; a further entry's token stands in no
+  standing query, and no standing row names its workspace, source and key. A new, dropped or renamed key, a new word,
+  a further file and a changed written form of a file's values take `format: 2`; a changed written form of the two
+  ids takes a new contract version. A reader built on derived JSON types takes an array in an object's place, a
+  `null` in an absent key's place, and the last of two equal keys of a map such as `covers`.
 - A name is 1 to 64 of `a` to `z`, `0` to `9` and `-`. An id is 32 lowercase hex digits. A workspace id and a
   principal id are two kinds; a user at a root scope holds the same 16 bytes in both, and `a-harness-2` is a child
   scope of `a1` with an id of its own. A key left out means absent; the files hold no `null`.

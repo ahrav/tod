@@ -166,7 +166,7 @@ impl Binding {
 }
 
 impl BindRequest {
-    #[must_use]
+    #[must_use = "a binding stands only where take gives it"]
     pub fn take(&self, offer: Offer) -> Option<Binding> {
         let Offer(binding) = offer;
         let within = binding.request == self.call.id
@@ -377,7 +377,7 @@ type Held<'a> = (&'a MemoryKey, &'a Revision, &'a Entry);
 struct State {
     entries: BTreeMap<(WorkspaceId, SourceName, MemoryKey), Kept>,
     written: u64,
-    hidden: BTreeSet<(Identity, SourceName, MemoryKey)>,
+    hidden: BTreeMap<(Identity, SourceName, MemoryKey), u64>,
     taken: BTreeSet<(Identity, SourceName)>,
     faults: BTreeMap<(WorkspaceId, SourceName), Fault>,
     bindings: BTreeMap<BindingId, Binding>,
@@ -409,7 +409,12 @@ impl InMemoryRetrieval {
     }
 
     pub fn hide(&self, identity: Identity, source: SourceName, key: MemoryKey) {
-        self.lock().hidden.insert((identity, source, key));
+        let mut state = self.lock();
+        let written = state.written;
+        state
+            .hidden
+            .entry((identity, source, key))
+            .or_insert(written);
     }
 
     pub fn take_source(&self, identity: Identity, source: SourceName) {
@@ -483,24 +488,18 @@ impl State {
             held.as_ref()
                 .is_some_and(|(_, entry)| entry.readers.contains(&who.principal()))
         };
-        let own = |(workspace, held_in, key): &(WorkspaceId, SourceName, MemoryKey)| {
-            *workspace == who.workspace()
-                && held_in == source
-                && !self.hidden.contains(&(who, source.clone(), key.clone()))
-        };
-        let seen: Vec<u64> = self
-            .entries
-            .iter()
-            .filter(|(located, _)| own(located))
-            .flat_map(|(_, kept)| {
+        let mut seen = Vec::new();
+        for ((workspace, held_in, key), kept) in &self.entries {
+            let hidden = self.hidden.get(&(who, source.clone(), key.clone()));
+            let until = hidden.copied().unwrap_or(u64::MAX);
+            if *workspace == who.workspace() && held_in == source {
                 let shown = |at: usize| {
-                    reads(&kept[at].1) || (kept[at].1.is_none() && at > 0 && reads(&kept[at - 1].1))
+                    kept[at].0 <= until
+                        && (reads(&kept[at].1) || (at > 0 && reads(&kept[at - 1].1)))
                 };
-                (0..kept.len())
-                    .filter(move |at| shown(*at))
-                    .map(|at| kept[at].0)
-            })
-            .collect();
+                seen.extend((0..kept.len()).filter(|at| shown(*at)).map(|at| kept[at].0));
+            }
+        }
         let horizon = seen.iter().max().map_or(u64::MAX, |last| last - 1);
         let view = View(format!("v{}", seen.len().saturating_sub(1)));
         (horizon, Freshness::Behind(view))
@@ -529,7 +528,9 @@ impl State {
             .filter_map(move |((workspace, held_in, key), kept)| {
                 let (_, held) = kept.iter().rev().find(|(write, _)| *write <= horizon)?;
                 let (revision, entry) = held.as_ref()?;
-                let hidden = self.hidden.contains(&(who, source.clone(), key.clone()));
+                let hidden = self
+                    .hidden
+                    .contains_key(&(who, source.clone(), key.clone()));
                 let seen = *workspace == who.workspace() && held_in == source && !hidden;
                 (seen && entry.readers.contains(&who.principal())).then_some((key, revision, entry))
             })
@@ -671,13 +672,13 @@ pub enum Staging {
     Restart,
     Fault(WorkspaceId, SourceName, Fault),
     HoldReply,
-    Clear,
+    ClearFaults,
 }
 
 impl Staging {
-    const fn is_fault(&self) -> bool {
+    const fn declinable(&self) -> bool {
         match self {
-            Self::Fault(..) | Self::HoldReply | Self::Clear => true,
+            Self::Fault(..) | Self::HoldReply | Self::ClearFaults => true,
             Self::Record(_) | Self::Delete(..) | Self::Hide(..) | Self::TakeSource(..) => false,
             Self::Available(_) | Self::Restart => false,
         }
@@ -695,16 +696,16 @@ pub trait Factory {
     fn stage(&self, staging: &Staging) -> Result<Option<Revision>, Declined>;
 }
 
-#[must_use]
+#[must_use = "not_played names the rows that the factory declined"]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Played {
     pub calls: Vec<String>,
     pub not_played: Vec<String>,
-    pub taken: Vec<Taken>,
+    pub accepted: Vec<Accepted>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Taken {
+pub struct Accepted {
     pub accepted_at: Timestamp,
     pub ends: Timestamp,
 }
@@ -918,7 +919,7 @@ impl<'a> Play<'a> {
             S::SourcePart(s) => fault(s, Fault::Part),
             S::LagStated(s) => fault(s, Fault::Lag),
             S::HoldReply => Staging::HoldReply,
-            S::Clear => Staging::Clear,
+            S::Clear => Staging::ClearFaults,
         };
         match (self.factory.stage(&staging), &staging, stage) {
             (Ok(Some(revision)), Staging::Record(made), S::Record(entry)) => {
@@ -934,7 +935,7 @@ impl<'a> Play<'a> {
                 panic!("{at}: a factory gives the revision that a record made")
             }
             (Ok(_), ..) => {}
-            (Err(Declined), ..) if staging.is_fault() => self.declined = true,
+            (Err(Declined), ..) if staging.declinable() => self.declined = true,
             (Err(Declined), ..) => panic!("{at}: the factory declines a state"),
         }
     }
@@ -942,11 +943,14 @@ impl<'a> Play<'a> {
 
 impl<'a> Play<'a> {
     fn step(&mut self, step: &'a fixture::Step, at: &str, played: &mut Played) {
-        let call = step.expect.is_some() && step.rule.is_some();
+        let (call, plain) = (
+            step.expect.is_some() && step.rule.is_some(),
+            step.expect.is_none() && step.rule.is_none(),
+        );
         let (under, alone) = (step.under.is_some(), step.earlier.is_none());
         match (&step.stage, &step.bind, &step.find, &step.read) {
             (Some(stage), None, None, None)
-                if !call && !under && alone && step.deadline.is_none() =>
+                if plain && !under && alone && step.deadline.is_none() =>
             {
                 return self.stage(stage, at);
             }
@@ -1057,7 +1061,7 @@ impl<'a> Play<'a> {
                 self.clean(taken.id().as_str(), at);
                 let own = self.bindings.insert(taken.id().clone());
                 assert!(own, "{}: {at}", Rule::ScopeOfItsOwn.sentence());
-                played.taken.push(Taken {
+                played.accepted.push(Accepted {
                     accepted_at: now,
                     ends: taken.ends(),
                 });
@@ -1153,16 +1157,16 @@ impl<'a> Play<'a> {
                 }
                 (expect, FindAnswer::Found(found)) => {
                     self.general(&request, found, at);
-                    self.same_find(expect, answer, at)
+                    self.find_fits(expect, answer, at)
                 }
-                (expect, answer) => self.same_find(expect, answer, at),
+                (expect, answer) => self.find_fits(expect, answer, at),
             };
             assert!(fits, "{}: {at}", rule(step, at));
         }
         self.done.insert(step.id.as_str(), Done::Find(body));
     }
 
-    fn same_find(&self, expect: Option<&fixture::Expect>, answer: &FindAnswer, at: &str) -> bool {
+    fn find_fits(&self, expect: Option<&fixture::Expect>, answer: &FindAnswer, at: &str) -> bool {
         use fixture::Expect as E;
         match expect {
             Some(E::Found(_)) => false,

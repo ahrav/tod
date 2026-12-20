@@ -115,7 +115,7 @@ pub fn lay(
         Staging::Fault(workspace, source, fault) => {
             provider.fault(*workspace, source.clone(), *fault)
         }
-        Staging::HoldReply | Staging::Clear => {}
+        Staging::HoldReply | Staging::ClearFaults => {}
     }
     None
 }
@@ -151,7 +151,7 @@ impl Factory for Scripted {
                     }
                 }));
             }
-            Staging::Clear => {
+            Staging::ClearFaults => {
                 self.provider.clear_faults();
                 self.provider.on_call(Box::new(|| {}));
             }

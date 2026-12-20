@@ -362,7 +362,10 @@ mod conformance {
                 | Staging::Hide(..)
                 | Staging::TakeSource(..)
                 | Staging::Available(_) => None,
-                Staging::Restart | Staging::Fault(..) | Staging::HoldReply | Staging::Clear => None,
+                Staging::Restart
+                | Staging::Fault(..)
+                | Staging::HoldReply
+                | Staging::ClearFaults => None,
             }
         }
 
@@ -432,6 +435,10 @@ mod conformance {
 
         fn reads(_: &Inner, _: &Binding, _: &ReadRequest, answer: ReadAnswer) -> ReadAnswer {
             answer
+        }
+
+        fn row(rule: Rule, row: &str) -> String {
+            format!("{}: {row}", rule.sentence())
         }
 
         fn only(file: &str, case: Option<&str>) -> Set {
@@ -695,45 +702,65 @@ mod conformance {
         fn suite_refuses_a_part_handed_on_as_the_whole() {
             let set = only(FILES[1], None);
             let factory = wrong(part_as_whole, reads);
-            refuses(Rule::PartIsNotWhole.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::PartIsNotWhole,
+                    "cases/outcomes.json find-source-in-part f2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
         fn suite_refuses_a_hidden_entry_that_displaces_a_visible_one() {
             let set = only(FILES[2], None);
             let factory = wrong(hidden_displaces, reads);
-            refuses(Rule::HiddenChangesNothing.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::HiddenChangesNothing,
+                    "cases/hidden-match.json a-hidden-match-keeps-the-ranking f3",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
         fn suite_refuses_a_hidden_key_answered_denied() {
             let set = only(FILES[2], None);
             let factory = wrong(finds, hidden_denied);
-            refuses(Rule::HiddenReadsAsAbsent.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::HiddenReadsAsAbsent,
+                    "cases/hidden-match.json a-second-principal-learns-nothing r1",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
         fn suite_refuses_the_expected_revision_served_in_place_of_changed() {
             let set = only(FILES[3], None);
             let factory = wrong(finds, expected_served);
-            refuses(Rule::ChangedCarriesTheRevision.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::ChangedCarriesTheRevision,
+                    "cases/changed-revision.json with-path r2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
         fn suite_refuses_an_outage_answered_as_an_empty_result() {
             let set = only(FILES[1], None);
             let factory = wrong(outage_empty, reads);
-            refuses(Rule::OutageIsNotEmpty.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::OutageIsNotEmpty,
+                    "cases/outcomes.json find-unavailable f2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
@@ -741,9 +768,13 @@ mod conformance {
             let set = only(FILES[3], None);
             let mut factory = Scripted::new();
             factory.lay = every_workspace;
-            refuses(Rule::WorkspacesApart.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::WorkspacesApart,
+                    "cases/changed-revision.json two-workspaces-one-key r1",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
@@ -756,18 +787,26 @@ mod conformance {
                     scopes,
                 })
             });
-            refuses(Rule::ScopeOfItsOwn.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::ScopeOfItsOwn,
+                    "cases/outcomes.json two-principals-under-one-session f2",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
         fn suite_refuses_a_read_served_behind_its_find() {
             let set = only(FILES[3], Some("read-behind-its-find"));
             let factory = wrong(finds, behind_its_find);
-            refuses(Rule::ReadNotBehindItsFind.sentence(), || {
-                drop(conformance(&factory, &set))
-            });
+            refuses(
+                &row(
+                    Rule::ReadNotBehindItsFind,
+                    "cases/changed-revision.json read-behind-its-find r1",
+                ),
+                || drop(conformance(&factory, &set)),
+            );
         }
 
         #[test]
@@ -806,7 +845,7 @@ mod conformance {
             let twice =
                 committed[0]
                     .1
-                    .replacen("\"format\": 1,", "\"format\": 2, \"format\": 1,", 1);
+                    .replacen("\"format\": 1,", "\"format\": 1, \"format\": 1,", 1);
             let mut copy = committed.clone();
             copy[0].1 = twice;
             assert!(
@@ -814,6 +853,16 @@ mod conformance {
                 "a file that states its format twice is refused"
             );
             assert!(parse(&committed).is_ok(), "the committed set loads");
+            let mut set = load();
+            set.files[0].1.format = 2;
+            refuses("the fixture's format is 1", || {
+                drop(conformance(&Scripted::new(), &set))
+            });
+            let mut set = load();
+            set.records.contract = 2;
+            refuses("the fixture's contract version is 1", || {
+                drop(conformance(&Scripted::new(), &set))
+            });
         }
     }
 

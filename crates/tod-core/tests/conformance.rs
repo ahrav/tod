@@ -2370,15 +2370,15 @@ mod conformance {
                 calls,
                 "SP-4 rows 1 and 2: the log holds each call, refused ones among them"
             );
-            for taken in &played.taken {
+            for accepted in &played.accepted {
                 assert!(
-                    taken.ends > taken.accepted_at,
+                    accepted.ends > accepted.accepted_at,
                     "RC-3 row 4: a binding ends after the reading that took it"
                 );
             }
             assert!(
                 played
-                    .taken
+                    .accepted
                     .windows(2)
                     .all(|pair| pair[0].ends <= pair[1].ends),
                 "RC-3 row 4"
@@ -2505,6 +2505,9 @@ mod conformance {
                         if !found.behind.is_empty() {
                             words.insert("cover behind".to_owned());
                         }
+                        if !found.holds.is_empty() {
+                            words.insert("found holds".to_owned());
+                        }
                     }
                     Some(Expect::Content(content)) if content.behind => {
                         words.insert("content behind".to_owned());
@@ -2519,8 +2522,7 @@ mod conformance {
             let binds = "bound refused_version refused_scope unavailable rejected same_as";
             let finds = "found unavailable ended rejected same_as dropped";
             let reads = "content changed missing denied unavailable ended rejected same_as dropped";
-            let covers =
-                "cover Whole,cover Part,cover Denied,cover Unavailable,cover behind,content behind";
+            let covers = "cover Whole,cover Part,cover Denied,cover Unavailable,cover behind,content behind,found holds";
             let expected = stages
                 .split(' ')
                 .map(str::to_owned)
