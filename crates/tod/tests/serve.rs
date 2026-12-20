@@ -7959,6 +7959,12 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_word_beside_a_process_that_holds_the_record_stores_file_does_not_open_the_stores() {
+        if reran_alone(
+            "a_word_beside_a_process_that_holds_the_record_stores_file_does_not_open_the_stores",
+        ) {
+            return;
+        }
+
         let case = Case::new("serve-own-file");
         let data = case.layout().data().to_path_buf();
         let mut first = holder(&case, "hold");
