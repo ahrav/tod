@@ -8107,6 +8107,21 @@ fn play(
                 let made = fs::write(side.dir.join(DIES), "");
                 plain(format!("each claim ends the process: {}", made.is_ok()))
             }
+            "stood" => {
+                let lives = side.lives().len();
+                let made = fs::write(side.dir.join(DIES), "");
+                while side.lives().len() == lives && now_ms() < began + seconds * 1_000 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let next = now_ms().saturating_sub(fault_at);
+                let gone = fs::remove_file(side.dir.join(DIES));
+                plain(format!(
+                    "one claim ends the process: made={} the next life began {next} ms behind the \
+                     act, removed={}",
+                    made.is_ok(),
+                    gone.is_ok()
+                ))
+            }
             "modes" => {
                 let open = fs::Permissions::from_mode(0o750);
                 let set = fs::set_permissions(root.join("var/tod"), open);
@@ -8265,6 +8280,17 @@ fn rules_told(
             .map(|at| seconds(*at, began))
             .collect::<Vec<_>>()
     );
+    let behind = looks.iter().filter(|look| look.at >= fault_at);
+    if let Some(peak) = behind.max_by_key(|look| look.oldest().unwrap_or(0)) {
+        let ahead = looks.iter().filter(|look| look.at < fault_at);
+        println!(
+            "{label}: fault={fault} the highest oldest pending age behind the fault: {:?} ms at t={} s; \
+             ahead of it: {:?} ms",
+            peak.oldest(),
+            seconds(peak.at, fault_at),
+            ahead.filter_map(Look::oldest).max()
+        );
+    }
     for rule in RULES {
         let shown = looks.iter().zip(&on).filter(|(_, on)| on.contains(&rule));
         let shown: Vec<u64> = shown.map(|(look, _)| look.at).collect();
