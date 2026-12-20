@@ -1588,11 +1588,17 @@ mod acceptance {
             let tail = fx.forged(8, RESTART_BOUND, false);
             fx.rig.observer().advance(fx.draw(1, 1_000));
             let (bent, pages) = fx.bent(2);
+            let claimable = fx.store.due_reads(DueIndex::ClaimableFrom);
             let (status, calls) = fx.measured(|| bent.status().unwrap());
             let what = "a task at the bound behind a full page below the bound";
             let listed = vec![StandingAlert::new(fx.alert(tail), false)];
             assert_eq!(restarts_of(&status.alerts), listed, "{what}");
             assert_eq!(*locked(&pages.due_reads), 1, "{what}: one page");
+            assert_eq!(
+                fx.store.due_reads(DueIndex::ClaimableFrom),
+                claimable,
+                "{what}: no read of the claimable index"
+            );
             assert_eq!((calls.commits, calls.puts), (vec![], vec![]), "{what}");
         }
 
