@@ -9047,3 +9047,94 @@ fn the_unread_count_of_a_stopped_root_is_the_deliveries_that_the_loop_has_yet_to
     case.finish();
     held.finish();
 }
+
+fn ended_by_the_notes(side: &Side) -> u64 {
+    use std::io::{Seek, SeekFrom};
+
+    let Ok(mut notes) = File::open(side.dir.join("notes")) else {
+        return 0;
+    };
+    let length = notes.metadata().map_or(0, |meta| meta.len());
+    let _ = notes.seek(SeekFrom::Start(length.saturating_sub(16_384)));
+    let mut tail = Vec::new();
+    let _ = notes.read_to_end(&mut tail);
+    let tail = String::from_utf8_lossy(&tail);
+    let ended = |line: &str| {
+        let mut fields = line.split(' ').skip(1);
+        let named = fields.next() == Some("ended");
+        let count = fields.next().and_then(|count| count.parse::<u64>().ok());
+        count.filter(|_| named)
+    };
+    tail.lines().rev().find_map(ended).unwrap_or(0)
+}
+
+#[test]
+fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
+    let label = "grown";
+    let Some(kept) = std::env::var_os("TOD_GROWN_KEEP").map(PathBuf::from) else {
+        return;
+    };
+    let count = knob("TOD_GROWN_COUNT", 524_288);
+    let (ahead, chunk) = (
+        knob("TOD_GROWN_AHEAD", 384),
+        knob("TOD_GROWN_CHUNK", 128),
+    );
+    let (case, held) = (Case::new("grown-root"), Case::new("grown-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    let process = start(root, &side);
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let (began, mut asked, mut marked) = (Instant::now(), 0_u64, 0_u64);
+    let mut ids: Vec<String> = Vec::new();
+    while asked < count {
+        let now = chunk.min(count - asked);
+        ids.extend(burst_of(&side, &format!("g{asked}"), now, &taken));
+        asked += now;
+        let from = Instant::now();
+        while (ids.len() as u64).saturating_sub(ended_by_the_notes(&side)) > ahead {
+            assert!(
+                from.elapsed() < Duration::from_secs(600),
+                "{label}: the service ends tasks behind {asked} posts"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if asked / 8_192 > marked {
+            marked = asked / 8_192;
+            println!(
+                "{label}: asked={asked} taken={} ended={} at_s={}",
+                ids.len(),
+                ended_by_the_notes(&side),
+                began.elapsed().as_secs()
+            );
+        }
+    }
+    let all = ids.len() as u64;
+    until("each arrival ends", Duration::from_secs(900), || {
+        ended_by_the_notes(&side) >= all
+    });
+    until("the service rests", Duration::from_secs(120), || {
+        at_rest(&side)
+    });
+    let document = health_through(&side).map(|read| read.line());
+    println!(
+        "{label}: asked={asked} taken={all} in {} s; the document: {document:?}",
+        began.elapsed().as_secs()
+    );
+    ended_by_term(process);
+    let text = format!("{}\n{}\n{all}\n", root.display(), held.root().display());
+    fs::write(&kept, text).expect("the kept root is named");
+    let mut found = Vec::new();
+    support::files_under(&data(root), &mut found);
+    found.sort();
+    for path in &found {
+        let name = path.strip_prefix(data(root)).unwrap_or(path);
+        let size = fs::metadata(path).map_or(0, |meta| meta.len());
+        println!("{label}: file={} bytes={size}", name.display());
+    }
+    println!("{label}: status {}", status_of(root));
+    let rows = rows(root, &ids);
+    println!("{label}: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+}
