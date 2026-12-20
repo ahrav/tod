@@ -1094,6 +1094,9 @@ enum Opener {
     /// After the `Fed` sequence, the holder exits its loop and pauses during close before the checkpoint's first
     /// write to `store.db`. With `evict`, the test restores the logs from the synced image at that pause.
     Closed,
+    /// After the `Fed` sequence, the holder exits its loop and closes. If `evict` is set and `wal` still exists
+    /// after close, the test restores the logs from the synced image before starting the later service.
+    Left,
 }
 
 /// The service is the holder: `tod-syncfault serve` runs `tod::serve::entry` over a root. A first start takes
@@ -1172,8 +1175,10 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
             | Opener::Spool
             | Opener::Fed
             | Opener::Closed
+            | Opener::Left
     );
-    let fed = matches!(opener, Opener::Fed | Opener::Closed);
+    let fed = matches!(opener, Opener::Fed | Opener::Closed | Opener::Left);
+    let plain = matches!(opener, Opener::Closed | Opener::Left);
     let failed = if opener == Opener::Blob {
         let listed = fs::read_dir(data.join("blobs")).expect("list the blob store");
         let mut names = listed.filter_map(Result::ok).map(|entry| entry.file_name());
@@ -1299,13 +1304,13 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
     } else {
         assert_eq!(ended.code(), Some(1), "the holder's loop returns 1");
         println!("CLOSED\tlog={}", wal.exists());
-        assert!(
-            opener == Opener::Closed || !wal.exists(),
-            "the holder's close removed the log"
-        );
+        assert!(plain || !wal.exists(), "the holder's close removed the log");
+        if opener == Opener::Left && evict && wal.exists() {
+            case.restore_the_logs_from_the_synced_image();
+        }
     }
 
-    let mut start = if opener == Opener::Closed {
+    let mut start = if plain {
         serve("later").spawn().expect("start the later service")
     } else if matches!(opener, Opener::Service | Opener::Spool) {
         fs::write(shadow.join("hold.arm"), "any read").expect("arm the gate");
@@ -1341,7 +1346,7 @@ fn behind_a_service_whose_commit_failed(killed: bool, evict: bool, opener: Opene
         );
         first
     };
-    if opener != Opener::Closed {
+    if !plain {
         if evict {
             case.restore_the_logs_from_the_synced_image();
         }
@@ -1601,6 +1606,14 @@ fn the_service_alone_opens_behind_its_return_on_the_failed_commit_of_a_delivery_
 fn the_service_alone_opens_where_the_logs_pages_leave_inside_its_close_behind_the_failed_commit_of_a_delivery_behind_quiet_passes()
  {
     let root = behind_a_service_whose_commit_failed(false, true, Opener::Closed);
+    opens_whole_with_no_pause(&root);
+    assert!(root.events >= 5, "the acknowledged deliveries' events");
+}
+
+#[test]
+fn the_service_alone_opens_where_the_logs_pages_leave_behind_its_close_behind_the_failed_commit_of_a_delivery_behind_quiet_passes()
+ {
+    let root = behind_a_service_whose_commit_failed(false, true, Opener::Left);
     opens_whole_with_no_pause(&root);
     assert!(root.events >= 5, "the acknowledged deliveries' events");
 }
