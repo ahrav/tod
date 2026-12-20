@@ -13519,3 +13519,22 @@ fn a_failed_read_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the
 fn a_failed_write_of_a_piece_of_frames_refuses_the_open_at_the_logs_step_with_the_systems_code() {
     failed_piece("write", 28, 5);
 }
+
+#[test]
+fn a_first_open_makes_no_positioned_call_at_the_end_of_the_admitted_frames() {
+    let mut case = case("log-end");
+    let (dir, _) = two_commits(&mut case, false);
+    let length = log_length(&dir);
+    recorded::FAULT.set(Some(("read", length, 5)));
+    let open = stepped(&dir, false, || {}, |_| {});
+    recorded::FAULT.set(None);
+    let read = [arrival("first"), arrival("a"), arrival("b")];
+    let handle = passed_open(&dir, open, length, &read, "a read armed at the log's end");
+    assert_eq!(
+        positioned(),
+        pieces(length, 4_096),
+        "the step's positioned calls end with the write of the last piece"
+    );
+    drop(handle);
+    case.remove();
+}

@@ -219,11 +219,11 @@ ahead of it off the device. An append whose sync failed can be absent; that appe
 
 ## The evidence
 
-Eighteen unit cases of the crate open through the open's private body with an authorizer on the kept connection
+Twenty-one unit cases of the crate open through the open's private body with an authorizer on the kept connection
 that records, from the directory's sync on, each transaction statement and each checkpoint statement it
 prepares, and with the open's sync function, which records each call with the log's length from the step's
 `BEGIN IMMEDIATE` on (the first `BEGIN` behind the directory's sync). Twelve of them came with this rule, three
-with its first review and three with its probe, which moved the record's start from the step's `BEGIN` to the
+with its first review, three with its mutation runs and three with its probe, which moved the record's start from the step's `BEGIN` to the
 directory's sync, so that a checkpoint statement ahead of the lock stands in every such case's record. A case of a
 device's copy writes that copy over the live log at the step's `BEGIN` through a descriptor of its own: the bytes
 of an earlier state of that log, with zeros behind the copy's end up to the live log's length, or the live log
@@ -258,6 +258,13 @@ alone), a log that the case writes again ahead of the open with its checksum wor
 host's engine does not write, its magic number and stored checksums set for that order (passed, with every
 delivery), a leg of the made index for a header whose own checksum differs in its second word alone, and a case
 with no stop: the share count read at the check's read of the journal's entry, ahead of the check's connection.
+The mutation runs added three cases through `FAULT`, a thread-local of the test module `recorded` that names one
+positioned call of the step by its kind and offset and the system's code it answers, and that no other case
+sets. One case fails the read of the second piece of a log of four pieces and one its write: each open answers
+`Failed` at "sync the spool's log" with that code, with `BEGIN` and `ROLLBACK` alone, the directory's sync alone
+and the positioned calls made ahead of the failed one; the two files keep their bytes and the next open runs the
+step whole. The third arms a read at the log's end, which the step does not make (passed, with the positioned
+calls of the header and each piece).
 Seventeen landed cases move by the four
 sentences of this rule: the count from the index header under the lock, nothing of the log at a count of 0, a cut
 log refused at the comparison's step text, and the write by the header and then pieces of whole frames. The
@@ -368,8 +375,7 @@ answered `Ok` behind a passed sync and stands for an append that answered its er
 a clean close with the close checkpoint held, and no case of the comparison fails a sync or ends a process. No
 case holds a failed open or read of the index as apart from its
 absent name; the index header's two copies differing through an open, which the engine repairs at the step's
-`BEGIN IMMEDIATE`; a failed read of the log's length; a failed read or write of a piece of frames behind the
-header's; a log cut between the length's read and a piece's read; a share dropped outside the list's lock,
+`BEGIN IMMEDIATE`; a failed read of the log's length; a log cut between the length's read and a piece's read; a share dropped outside the list's lock,
 which needs a second thread's
 take between the removal and the close; an entry at the index's name that changes between the step's metadata
 read and its open; or a share taken behind the connection's open in `create`.
