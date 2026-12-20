@@ -15,6 +15,7 @@ use tod_core::verbs::{LEASE_TERM_MS, Lease, ModelPolicy};
 
 use crate::intake::Taking;
 use crate::{Kernel, KernelError, Plan, unpack};
+use inbox::Ahead;
 
 mod inbox;
 mod relay;
@@ -310,10 +311,10 @@ impl Worker {
         open.resize_with(self.sources.len(), || Some(Taking::new(page)));
         let mut done = TakeIn::default();
         for round in 0_usize.. {
-            if self.take_chunks(&mut open, &mut done) == 0 && round > 0 {
+            if self.take_chunks(&mut open) == 0 && round > 0 {
                 break;
             }
-            self.take(false, &mut done);
+            self.take(Ahead::Chunks, &mut done);
             if let Some(ended) = self.claim(now) {
                 return ended;
             }

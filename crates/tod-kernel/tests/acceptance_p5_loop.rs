@@ -6763,6 +6763,9 @@ mod acceptance {
             struct CountedReads {
                 inner: Arc<dyn Intake>,
                 reads: AtomicUsize,
+                from: Mutex<Vec<SourceId>>,
+                acks: AtomicUsize,
+                fail_ack: AtomicUsize,
             }
 
             impl Intake for CountedReads {
@@ -6773,16 +6776,26 @@ mod acceptance {
                     max: usize,
                 ) -> Result<Batch, PortError> {
                     self.reads.fetch_add(1, Ordering::SeqCst);
+                    locked(&self.from).push(source.clone());
                     self.inner.read(source, after, max)
                 }
 
                 fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
+                    let ack = self.acks.fetch_add(1, Ordering::SeqCst) + 1;
+                    if ack == self.fail_ack.load(Ordering::SeqCst) {
+                        let kind = PortErrorKind::Unavailable;
+                        return Err(PortError::new(kind, "an armed ack failure"));
+                    }
                     self.inner.ack(source, through)
                 }
             }
 
             fn counted() -> (Fixture, Arc<CountedReads>) {
-                let mut fx = Fixture::new(limits(200, LONG, 64), 0, &[]);
+                counted_over(&[])
+            }
+
+            fn counted_over(extra: &[&str]) -> (Fixture, Arc<CountedReads>) {
+                let mut fx = Fixture::new(limits(200, LONG, 64), 0, extra);
                 let mut ports = fx.own.ports();
                 ports.record_store = fx.clocked.clone();
                 ports.destination = fx.destination.clone();
@@ -6790,21 +6803,31 @@ mod acceptance {
                 let intake = Arc::new(CountedReads {
                     inner: ports.intake.clone(),
                     reads: AtomicUsize::new(0),
+                    from: Mutex::new(Vec::new()),
+                    acks: AtomicUsize::new(0),
+                    fail_ack: AtomicUsize::new(0),
                 });
                 ports.intake = intake.clone();
-                let sources = vec![fx.rig.source.clone()];
+                let mut sources: Vec<_> = extra.iter().map(|n| SourceId::new(n).unwrap()).collect();
+                sources.push(fx.rig.source.clone());
                 let limits = limits(200, LONG, 64);
                 fx.worker = Worker::new(ports, fx.logged.clone(), sources, limits).unwrap();
                 fx.play(tod_seed(), |_| finisher());
                 (fx, intake)
             }
 
+            /// `CountedReads::ack` returns `Unavailable` on its `nth` call after `fail_ack`.
+            fn fail_ack(intake: &CountedReads, nth: usize) {
+                let at = intake.acks.load(Ordering::SeqCst) + nth;
+                intake.fail_ack.store(at, Ordering::SeqCst);
+            }
+
             fn position(fx: &Fixture) -> u64 {
-                match fx
-                    .rig
-                    .row(&Key::SourceCursor(fx.rig.source.clone()))
-                    .into_record()
-                {
+                cursor(fx, &fx.rig.source)
+            }
+
+            fn cursor(fx: &Fixture, source: &SourceId) -> u64 {
+                match fx.rig.row(&Key::SourceCursor(source.clone())).into_record() {
                     Record::SourceCursor(cursor) => cursor.position.get(),
                     other => panic!("{other:?} under a cursor key"),
                 }
@@ -6846,12 +6869,14 @@ mod acceptance {
             fn seeking_pass(
                 fx: &mut Fixture,
                 intake: &CountedReads,
-            ) -> (usize, u64, PassKind, usize) {
+            ) -> (usize, u64, PassKind, usize, usize) {
                 let reads = intake.reads.load(Ordering::SeqCst);
                 let (at, pages) = (position(fx), rests(fx));
+                let claims = super::claimable_pages(fx);
                 let did = fx.did();
                 let reads = intake.reads.load(Ordering::SeqCst) - reads;
-                (reads, position(fx) - at, did, rests(fx) - pages)
+                let claims = super::claimable_pages(fx) - claims;
+                (reads, position(fx) - at, did, rests(fx) - pages, claims)
             }
 
             #[test]
@@ -6859,30 +6884,38 @@ mod acceptance {
                 use PassKind::{Claimed, Idle};
                 let (mut fx, intake) = counted();
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (1, 0, Idle, 1), "an empty spool, no task claimable");
+                assert_eq!(
+                    read,
+                    (1, 0, Idle, 1, 1),
+                    "an empty spool, no task claimable"
+                );
 
                 let (mut fx, intake) = counted();
                 let ready = fx.task("ready");
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (1, 0, Claimed, 1), "an empty spool, a task claimable");
+                assert_eq!(
+                    read,
+                    (1, 0, Claimed, 1, 1),
+                    "an empty spool, a task claimable"
+                );
                 assert_eq!(fx.rig.task(ready).0.state, TaskState::Running);
 
                 let (mut fx, intake) = counted();
                 push(&fx, "new", 1);
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (1, 1, Claimed, 1), "one new key");
+                assert_eq!(read, (1, 1, Claimed, 1, 1), "one new key");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
                 push(&fx, "seen", 10);
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (2, 10, Idle, 1), "10 repeats, no task claimable");
+                assert_eq!(read, (2, 10, Idle, 1, 1), "10 repeats, no task claimable");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
                 push(&fx, "seen", 100);
                 let read = seeking_pass(&mut fx, &intake);
-                assert_eq!(read, (3, 64, Idle, 3), "100 repeats, no task claimable");
+                assert_eq!(read, (3, 64, Idle, 3, 3), "100 repeats, no task claimable");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
@@ -6891,7 +6924,7 @@ mod acceptance {
                 push(&fx, "seen", 60);
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "40 repeats, one new key, 60 repeats";
-                assert_eq!(read, (2, 60, Claimed, 2), "{what}");
+                assert_eq!(read, (2, 60, Claimed, 2, 2), "{what}");
 
                 let (mut fx, intake) = counted();
                 handled(&mut fx, "seen");
@@ -6899,7 +6932,7 @@ mod acceptance {
                 push(&fx, "seen", 100);
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "100 repeats while a task is claimable";
-                assert_eq!(read, (1, 30, Claimed, 1), "{what}");
+                assert_eq!(read, (1, 30, Claimed, 1, 1), "{what}");
                 assert_eq!(fx.rig.task(ready).0.state, TaskState::Running, "{what}");
 
                 let (mut fx, intake) = counted();
@@ -6908,7 +6941,94 @@ mod acceptance {
                 fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
                 let read = seeking_pass(&mut fx, &intake);
                 let what = "a read of the intake that fails, no task claimable";
-                assert_eq!(read, (1, 0, Idle, 1), "{what}");
+                assert_eq!(read, (1, 0, Idle, 1, 1), "{what}");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let ready = fx.task("ready");
+                push(&fx, "seen", 10);
+                fx.rig.ports.intake().fail_next_reads(&fx.rig.source, 1);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a read of the intake that fails, a task claimable";
+                assert_eq!(read, (1, 0, Claimed, 1, 1), "{what}");
+                assert_eq!(fx.rig.task(ready).0.state, TaskState::Running, "{what}");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let ready = fx.task("ready");
+                super::set_store_pause(&fx, true);
+                push(&fx, "seen", 100);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "100 repeats while a task is claimable under a pause";
+                assert_eq!(read, (1, 30, Idle, 1, 1), "{what}");
+                assert_eq!(fx.rig.task(ready).0.state, TaskState::Pending, "{what}");
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 30);
+                push(&fx, "new", 1);
+                fail_ack(&intake, 2);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "30 repeats, then one new key whose acknowledgement fails";
+                assert_eq!(read, (2, 31, Claimed, 2, 2), "{what}");
+                let acks = intake.acks.load(Ordering::SeqCst);
+                assert_eq!(
+                    acks,
+                    intake.fail_ack.load(Ordering::SeqCst),
+                    "{what}: the last ack"
+                );
+
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 70);
+                fail_ack(&intake, 2);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "70 repeats, the second chunk's acknowledgement fails";
+                assert_eq!(read, (2, 60, Idle, 2, 2), "{what}");
+                let acks = intake.acks.load(Ordering::SeqCst);
+                assert_eq!(
+                    acks,
+                    intake.fail_ack.load(Ordering::SeqCst),
+                    "{what}: the last ack"
+                );
+            }
+
+            #[test]
+            fn a_round_takes_a_chunk_of_each_open_source() {
+                let (mut fx, intake) = counted_over(&["side"]);
+                let side = SourceId::new("side").unwrap();
+                handled(&mut fx, "seen");
+                push(&fx, "seen", 100);
+                let (side_at, from) = (cursor(&fx, &side), locked(&intake.from).len());
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "an empty source ahead of 100 repeats";
+                assert_eq!(read, (4, 64, PassKind::Idle, 3, 3), "{what}");
+                let rig = fx.rig.source.clone();
+                let order = [side.clone(), rig.clone(), rig.clone(), rig];
+                assert_eq!(locked(&intake.from)[from..], order, "{what}");
+                assert_eq!(cursor(&fx, &side), side_at, "{what}");
+            }
+
+            #[test]
+            fn a_due_wait_times_out_at_the_first_rest_ahead_of_its_completion_in_the_next_chunk() {
+                let (mut fx, intake) = counted();
+                handled(&mut fx, "seen");
+                let lease = fx.rig.leased_task("parked");
+                let awaited = fx.rig.correlation();
+                let ahead = fx.now() - START + 1_000;
+                let wait = wait_on(awaited, START + ahead);
+                let park = tod_core::verbs::Step::new(vec![], vec![wait], vec![], StepEnd::Park);
+                fx.rig.kernel.commit_step(&lease, park).unwrap();
+                push(&fx, "seen", 30);
+                let done = arrival("done").with_correlation_id(awaited);
+                let last = fx.rig.ports.intake().push(&fx.rig.source, done).get();
+                fx.at(ahead);
+                let read = seeking_pass(&mut fx, &intake);
+                let what = "a due wait behind 30 repeats and its completion";
+                let state = fx.rig.wait(awaited).state;
+                let expected = ((3, 31, PassKind::Idle, 2, 2), WaitState::TimedOut);
+                assert_eq!((read, state), expected, "{what}");
+                assert_eq!(position(&fx), last, "the pass took the completion in");
             }
 
             fn feed(fx: &Fixture, keys: &mut Vec<String>, count: usize) -> u64 {
@@ -6989,6 +7109,14 @@ mod acceptance {
                 tasks.sort();
                 tasks.dedup();
                 assert_eq!(tasks.len(), 20, "each new key binds a task of its own");
+                assert_eq!(
+                    seeks.len(),
+                    21,
+                    "20 seeking passes that claim and one at rest"
+                );
+                let all_tasks = fx.rig.observer().scan(RecordKind::Task).unwrap().len();
+                let totals = (events.len(), all_tasks);
+                assert_eq!(totals, (21, 21), "the handled key and the 20 new keys");
             }
         }
     }

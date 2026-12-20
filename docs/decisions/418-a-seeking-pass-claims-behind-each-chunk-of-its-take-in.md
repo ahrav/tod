@@ -22,9 +22,10 @@ its first act, `stop`, and its one reading of the store's clock, and then runs r
    delivery ends the pass as `Idle` with no rest and no claim; so does a round behind which no source is open,
    since its chunks are those of no source.
 
-So a pass that finds a task claimable takes at most one chunk of each source ahead of its claim, where before it
-took every chunk that had arrived, up to 64 deliveries a source, ahead of one claim. Beside a steady feed each
-chunk finds what arrived during the one before it, so one claim waited for up to three chunks, and a task's time
+So a pass takes at most one chunk of each source ahead of each claim it tries, where before it took every chunk
+that had arrived, up to 64 deliveries a source, ahead of one claim. Before, a claim waited until a chunk found
+nothing or 64 deliveries of a source were taken: three chunks (30, 30 and 4) from a backlog of 64 or more, and
+more short chunks beside a feed whose every chunk found what arrived during the one before it, so a task's time
 was mostly take-in.
 
 ## What stays
@@ -78,7 +79,8 @@ a step as before.
 
 ## The sentences this entry changes
 
-Each landed entry keeps its bytes, and each sentence below holds for one round of a seeking pass:
+Each landed entry keeps its bytes. Each sentence below holds for one round of a seeking pass, but for the figures
+of entry 220, which the moved case below changes:
 
 - Of `272-a-worker-claims-a-task-it-parked-in-the-pass-that-settles-it.md`: "A seeking pass runs the take-in as
   before, takes its claim cursor out of the worker, walks the kept list in its order, and then reads the work
@@ -88,13 +90,33 @@ Each landed entry keeps its bytes, and each sentence below holds for one round o
   of several rounds reads one page of kept rows and makes one point read of a kept task's row for each entry its
   walk reaches in each round.
 - Of `273-a-seeking-pass-ends-at-the-first-claim-that-the-store-s-paus.md`: "A seeking pass under a pause makes
-  the reading of the store's clock at the top of the pass and the take-in, both unchanged." A pass that meets a
-  pause at its claim has taken one chunk of each source and one rest.
+  the reading of the store's clock at the top of the pass and the take-in, both unchanged."; "Where the walk
+  finishes without a claim, the pass goes on to one page read"; and "reads one page if the kept walk finishes
+  without ending the pass, and makes at most one claim". A pass that meets a pause at its claim has taken one
+  chunk of each source still open and one rest in each round up to that claim, so a pause met in the first round
+  follows one chunk of each source and one rest. A paused pass whose pages list no task reads one page in each
+  round that reaches its claim, and it still makes at most one claim, since a refused claim ends the pass.
 - Of `337-a-seeking-pass-reads-on-past-pages-of-resting-tasks.md`: "up to `SEEK_PAGES`, four, pages in one
-  pass", which reads as four pages a round.
+  pass", which reads as four pages a round; and "The walk of the index follows the take-in, which ends no seeking
+  pass whatever it answers": a later round whose chunks consume nothing ends the pass ahead of its rest and its
+  claim. Its count of idle passes behind k full pages of resting tasks holds for a pass of one round; each further
+  round's claim reads on from the kept cursor by up to four more pages.
 - Of `384-what-the-mutation-runs-of-ticket-384-added.md`, which reads the test of `contains` in `lose` as
   equivalent "since one take-in meets no key twice": one take-in still meets no key twice, but a pass of several
   rests meets a pending event whose payload is lost at each of them, and `lose` keeps its key once.
+- Of `384-an-event-s-payload-is-read-in-full-before-the-event-moves-to.md`: "The worker keeps the `lost` of its
+  last take-in" and "Each take-in replaces the list." `Worker::take_in` still replaces the list; behind a seeking
+  pass the worker keeps the list of the pass's rounds, each key once, as "The lost list" above states.
+- Of `337-the-limits-of-a-stand-that-ends-by-time.md`: "The take-in binds a new event one page of a source's
+  pending events a pass", "one take-in a pass" and "each claim behind four or more full pages waits one idle pass
+  for each four full pages", which read as one page and one rest a round and hold for a pass of one round.
+- Of `306-a-dead-spool-handle-ends-the-host-as-a-store-s-fault-does.md`: "whose `seek` runs `take_in` and then
+  `claim`" and "That step's `seek` runs `take_in` and then `claim`", which read as one or more rounds of chunks,
+  the rest and the claim; a grant still ends the seek of the step.
+- Of `220-what-each-load-s-figures-claim.md`: "The take-in of step 13 is the last that moves the cursor" and
+  "holds 77 of them, with 26 runs started and 26 tasks `Running`; a bound of 63 or of 65 gives 76 or 78". Under
+  this order the take-in of step 28 is the last that moves the cursor, and the case holds 92 steps, with 31 runs
+  started and 30 tasks `Running` (the table below); a bound of 63 or of 65 gives 91 or 93.
 
 The entries `216-the-limits-of-the-service-and-its-loop.md` and
 `219-the-loop-takes-no-idle-wait-behind-a-page-of-repeats.md` say that a seeking pass takes in at most one page
@@ -103,10 +125,23 @@ of 64 deliveries a source, which stays true.
 ## The cost
 
 With a peer that takes seconds a run, a backlog stands unread in the spool. An independent measurement read it
-through the service's listener with a peer that takes 2 s a run: 2,093 deliveries stood unread in the spool where
-the default branch's order left none, and neither the pending count nor the oldest pending age counts a delivery
-there. The health document's `unread`, which
-`417-the-health-document-counts-the-spool-s-unread-deliveries.md` adds, shows that count.
+through the service's listener with a peer that takes 2 s a run, 24 posts a second and one new key in 24, for
+240 s, on one host with one run for each order, and read at the feed's end: 2,093 deliveries stood unread in the
+spool where the default branch's order left none (the table of
+`417-the-health-document-counts-the-spool-s-unread-deliveries.md`). Neither the pending count nor the oldest
+pending age counts a delivery there, so a monitor that reads the oldest pending age can see such a backlog late or
+not at all. The health document's `unread`, which entry 417 adds, shows that count. Derived from the code and not
+measured: while each pass finds a task claimable behind its first chunk, a pass takes at most 30 deliveries of a
+source, so a source that receives more than 30 deliveries during each run grows its unread backlog.
+
+Each round's due page judges a wait against what the pass has stored by that round's rest. A wait at or past its
+deadline whose completion stands in a later chunk of the pass, or in the backlog that a claiming pass leaves
+unread, times out at the earlier rest, where one take-in of every chunk stored the completion ahead of the due
+page and the wait ended `Completed`. A completion stored ahead of the due page still settles its wait. The case
+`a_due_wait_times_out_at_the_first_rest_ahead_of_its_completion_in_the_next_chunk` of
+`crates/tod-kernel/tests/acceptance_p5_loop.rs` holds the outcome: a wait due behind 30 repeats of a handled key
+and its completion reads `TimedOut` behind a pass of three reads and two rests that takes the completion in its
+second round. Laid over the base, the same case reads the wait `Completed` behind one rest.
 
 ## The landed case that moves
 
@@ -158,6 +193,9 @@ A large body and a slow sync are two causes of one effect: the take-in of everyt
 that finishes nothing. The slow sync's seam slows the volume's syncs inside the service's process and stands in
 no commit.
 
+No row reads this ticket's base, which holds #364, so no row gives a gain of this change over its base. The
+waits at the 99th hundredth are the independent measurement's figures as the ticket gives them.
+
 The builder read the first row again on this ticket's branch, with the measurement's file
 `crates/tod/tests/operator_pace.rs` laid over the branch in a scratch tree and committed nowhere, in a release
 build, alone on its host, with no `TOD_FORM_*` switch set and without the ticket that keeps the record store's
@@ -170,3 +208,7 @@ twice; 4,499 to 4,501 tasks ended in each of minutes 2 to 29; a pending count of
 pending age of 841 ms at most, both in minute 1; an unread count of 4 at most; level 25 ms behind the feed's
 end. A first run of the same row, in whose minute 9 the builder's editor started a lint build on the host,
 also read level, with a pending count of 1,607 and an oldest pending age of 18,755 ms at most in minute 10.
+The measurement's file reads `behind` where the pending count at the feed's end stands more than 64 above its
+count at the feed's midpoint, where its estimate of unread deliveries at the end stands more than 256 above the
+midpoint's, or where a health document of the feed reads an oldest pending age of 35 s or more, and `level`
+otherwise.

@@ -12,17 +12,26 @@ use crate::tasks::{Reach, completes};
 use crate::{Kernel, KernelError, Plan, unpack};
 use KernelError::{Contended, NotCorrelated, NotFound, PayloadMissing, Unavailable, WrongTask};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ahead {
+    Intake,
+    Chunks,
+}
+
 impl Worker {
     /// If the due walk fails, `take_in` preserves the observed completion. After the due walk, `take_in` attempts to
     /// read one page of open tool calls for parked tasks during an active walk, and starts a walk once
     /// `WALK_PERIOD_MS` of store time has passed since the short page that ended the last one.
     pub fn take_in(&mut self) -> TakeIn {
         let mut done = TakeIn::default();
-        self.take(true, &mut done);
+        self.take(Ahead::Intake, &mut done);
         done
     }
 
-    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>], done: &mut TakeIn) -> usize {
+    /// `take_chunks` attempts one chunk per source paired with a `Some` slot. `Ok(true)` keeps the slot open for
+    /// another chunk; every other result clears it. `take_chunks` returns the total count of stored events and
+    /// duplicates across attempted chunks.
+    pub(super) fn take_chunks(&self, open: &mut [Option<Taking>]) -> usize {
         let mut consumed = 0;
         for ((source, _), slot) in self.sources.iter().zip(open) {
             let Some(taking) = slot else { continue };
@@ -31,16 +40,15 @@ impl Worker {
                 *slot = None;
             }
             consumed += intake.stored.len() + intake.duplicates;
-            done.stored += intake.stored.len();
         }
         consumed
     }
 
-    pub(super) fn take(&mut self, whole: bool, done: &mut TakeIn) {
+    pub(super) fn take(&mut self, ahead: Ahead, done: &mut TakeIn) {
         let page = self.limits.page;
         let mut deferred = Vec::new();
         for (source, scan) in &mut self.sources {
-            if whole {
+            if ahead == Ahead::Intake {
                 let mut intake = IntakeOutcome::new(Vec::new(), 0, Position::START);
                 let _ = self.kernel.intake_into(source, page.get(), &mut intake);
                 done.stored += intake.stored.len();
