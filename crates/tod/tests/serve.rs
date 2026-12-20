@@ -1091,7 +1091,8 @@ mod sv_05_setup_acts_by_what_it_finds {
         let case = Case::new("serve-setup-staged");
         let layout = case.layout();
         support::private_dirs(layout.tod());
-        std::fs::write(layout.health_next(), "a stale staged line\n").expect("a stale staged file");
+        let next = layout.tod().join("health.json.next");
+        std::fs::write(next, "a stale staged line\n").expect("a stale staged file");
         assert_eq!(start(&case), 0, "the staged name and no data");
         let listing = support::listing(layout.tod());
         assert_eq!(names(&listing), [CLIENT, DATA, HEALTH]);

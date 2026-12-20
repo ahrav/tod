@@ -126,8 +126,8 @@ and of the board. The writes ahead of the call go by the road with nothing stage
 of a refusal inside the wiring. The call stands in the entry because a landed case of `crates/tod/tests/shadow.rs`
 holds a wired value's health file alive and expects `var/tod` to hold `client`, `data` and `health.json` alone;
 and it stands ahead of the board because the board's first read of the store's clock is where the failed run's
-role fills the table. The drop of a `HealthFile` that holds a staged file removes the name `health.json.next`
-where that name still names the held file, by its device and inode, so
+role fills the table. The drop of a `HealthFile` that holds a staged file checks the device and inode at
+`health.json.next`. If they match the held file, it unlinks the name. With no concurrent replacement,
 a service that ends on its own leaves `var/tod` as decision 368 leaves it. A reader of `var/tod` beside a running
 service sees one name more than before where the last staging passed and the staged name still stands:
 `health.json.next`, an empty file of mode 0600. Between `starting` and the wiring's return, and in the states that
@@ -166,9 +166,12 @@ and a kill behind that removal and ahead of the removal of `health.json.new` on 
   whose change of mode fails leaves `health.json.new`; the next start's `stage` removes it.
 - A staged write and the drop tell a replaced staged name by its device and inode: behind a link that passes, a
   write whose temporary name names another file than its staged file fails and stages nothing, so each write
-  behind it goes by the road with nothing staged, and the drop leaves a staged name that names another file. The
-  comparison narrows the window and does not close it: another process can still replace `health.json.new`
-  between the comparison and the rename, as before. A write whose temporary name names another file removes both
+  behind it goes by the road with nothing staged. The drop leaves a replacement it sees at the comparison.
+  While the service holds the lock on `var/tod`, it is the sole writer of the health file and its staged and
+  temporary names. The comparison checks identity; it does not protect a file another process puts at either name.
+  The comparison and unlink are separate: a replacement at `health.json.next` between them is unlinked.
+  Another process can also replace `health.json.new` between the write's comparison and rename.
+  A write whose temporary name names another file removes both
   of that file's names, `health.json.next` at step 2 and `health.json.new` at step 4, since step 2 removes the
   staged name whatever the link answered. One value stages for a root. A health file written through a kept
   descriptor of the directory with `openat`, and a start that reserves descriptors for its stores, are rows of
