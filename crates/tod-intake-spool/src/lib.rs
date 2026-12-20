@@ -999,7 +999,7 @@ impl IntakeSpool {
                 let answer = fault.settle(&mut slot);
                 if slot.as_ref().is_some_and(|kept| !kept.is_autocommit()) {
                     // Dropping the kept connection releases the open transaction's lock.
-                    *slot = None;
+                    shut(&mut slot);
                 }
                 Err(answer)
             }

@@ -1109,3 +1109,57 @@ fn a_writer_that_finds_the_gate_held_past_its_busy_timeout_answers_busy_and_keep
     drop((share, handle));
     case.remove();
 }
+
+#[test]
+fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoint_held() {
+    let mut case = case("marked-rollback");
+    let (dir, created) = spool(&mut case);
+    let full = source("full");
+    created.append(&full, &arrival("a")).expect("append");
+    created.ack(&full, at(BASE + 1)).expect("drain");
+    drop(created);
+    let ceiling = i64::try_from(BASE + (1 << 20)).expect("fits");
+    other(&dir, Duration::from_secs(5))
+        .execute(
+            "UPDATE source SET last = ?1, acked = ?1 WHERE name = ?2",
+            rusqlite::params![ceiling, b"full".as_slice()],
+        )
+        .expect("raise the source to its ceiling");
+    let mut peer = IntakeSpool::open(&dir).expect("a peer opens");
+    let name = source("producer");
+    for key in ["a", "b"] {
+        peer.append(&name, &arrival(key)).expect("append");
+    }
+    peer.threshold = 1;
+    peer.threshold_sql = failing(&peer);
+    let (handle, levels) = levels(&dir, Some((ROLLBACK, Authorization::Deny)));
+    let marked = Arc::new(Mutex::new(None));
+    let (seen, at_mark) = (Arc::clone(&marked), dir.clone());
+    *levels.before_begin.lock().expect("the hook's lock") = Some(Box::new(move || {
+        let answer = (peer.ack(&name, at(BASE + 1)), peer.is_dead());
+        *seen.lock().expect("the image's lock") = Some(image(&at_mark));
+        format!("the peer marked the file: {answer:?}")
+    }));
+    assert_eq!(
+        (
+            handle.append(&full, &arrival("b")).map_err(|error| error.kind()),
+            levels.take()
+        ),
+        (
+            Err(PortErrorKind::Refused),
+            texts(["the peer marked the file: (Ok(()), true)", BEGIN, ROLLBACK])
+        ),
+        "the write at the source's ceiling is refused behind the peer's mark, and its rollback is denied"
+    );
+    let slot = handle.connection.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(slot.is_none(), "the connection left in its transaction closes");
+    drop(slot);
+    let marked = marked.lock().expect("the image's lock").take();
+    assert_eq!(
+        Some(image(&dir)),
+        marked,
+        "the file's last connection closed with its checkpoint held: the spool file and its log keep their bytes"
+    );
+    drop(handle);
+    case.remove();
+}
