@@ -150,10 +150,19 @@ enum Unopened {
 
 fn leased(command: &Command) -> Result<Leased, Unopened> {
     let root = command.root();
+    if tod::serve::setup::restoring(root).is_some() {
+        return Err(Unopened::Failed(None));
+    }
     let lease = stores::lock(root).map_err(|unlocked| match unlocked {
         Unlocked::Held => Unopened::Held,
         Unlocked::Failed(_) => Unopened::Failed(None),
     })?;
+    if tod::serve::setup::restoring(root).is_some() {
+        return Err(Unopened::Failed(None));
+    }
+    if !lease.stands(root) {
+        return Err(Unopened::Failed(None));
+    }
     if matches!(command, Command::Status { .. }) && layout::serves(root) {
         return wire::judged(root, lease)
             .map(Leased::Served)

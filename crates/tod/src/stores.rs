@@ -346,7 +346,33 @@ pub(crate) fn stands(path: &Path) -> io::Result<bool> {
 #[derive(Debug)]
 #[must_use = "dropping the value closes the lock's descriptor"]
 pub struct Lock {
-    _dir: File,
+    dir: File,
+}
+
+impl Lock {
+    /// `holds` resolves `dir` as `lock` does and returns `true` exactly when the resolved directory and the held
+    /// descriptor have the same device and inode.
+    ///
+    /// # Errors
+    ///
+    /// `holds` returns the error of reading the descriptor's metadata, of resolving `dir` or of reading the
+    /// metadata of the directory it names.
+    pub fn holds(&self, dir: &Path) -> io::Result<bool> {
+        let held = self.dir.metadata()?;
+        let named = fs::metadata(resolve(dir)?.join("."))?;
+        Ok(Self::matches_identity(&held, (named.dev(), named.ino())))
+    }
+
+    fn matches_identity(held: &Metadata, named: (u64, u64)) -> bool {
+        (held.dev(), held.ino()) == named
+    }
+
+    /// `stands` returns `true` when `dir` resolves to the leased directory (same device and inode). A mismatch or
+    /// lookup error yields `false`.
+    #[must_use]
+    pub fn stands(&self, dir: &Path) -> bool {
+        self.holds(dir).unwrap_or(false)
+    }
 }
 
 /// `Unlocked` distinguishes lock contention from I/O errors.
@@ -386,7 +412,7 @@ pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lo
     let mut left = tries;
     loop {
         match dir.try_lock() {
-            Ok(()) if left == tries => return Ok(Lock { _dir: dir }),
+            Ok(()) if left == tries => return Ok(Lock { dir }),
             Ok(()) => return named(dir, &path).map_err(failed),
             Err(TryLockError::WouldBlock) if left > 0 => left -= 1,
             Err(TryLockError::WouldBlock) => return Err(Unlocked::Held),
@@ -398,8 +424,8 @@ pub fn lock_within(dir: &Path, tries: u32, mut pause: impl FnMut()) -> Result<Lo
 
 fn named(dir: File, path: &Path) -> io::Result<Lock> {
     let (held, named) = (dir.metadata()?, fs::metadata(path)?);
-    if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
-        return Ok(Lock { _dir: dir });
+    if Lock::matches_identity(&held, (named.dev(), named.ino())) {
+        return Ok(Lock { dir });
     }
     Err(ErrorKind::NotFound.into())
 }
@@ -1255,6 +1281,84 @@ mod tests {
         }
         case.remove(&[], &[plain, anchor, parent, case.path().to_path_buf()])
             .expect("the case's directories are removed");
+    }
+
+    #[test]
+    fn holds_answers_whether_the_path_still_names_the_locked_directory() {
+        let case = scratch("holds");
+        let (dir, aside) = (case.path().join("data"), case.path().join("data.old"));
+        fs::create_dir(&dir).expect("a directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let held = |path| lease.holds(path).map_err(|error| error.kind());
+        assert_eq!(held(&dir), Ok(true), "the locked directory");
+        fs::rename(&dir, &aside).expect("the directory moves aside");
+        fs::create_dir(&dir).expect("a new directory at its name");
+        assert_eq!(held(&dir), Ok(false), "a new directory at the name");
+        assert_eq!(held(&aside), Ok(true), "the directory at its new name");
+        fs::remove_dir(&dir).expect("the new directory is removed");
+        fs::rename(&aside, &dir).expect("the first directory is put back");
+        assert_eq!(held(&dir), Ok(true), "the first directory put back");
+        let absent = case.path().join("absent");
+        assert_eq!(held(&absent), Err(ErrorKind::NotFound), "a name of nothing");
+        let file = case.path().join("file");
+        fs::write(&file, "x").expect("a regular file");
+        let other = Err(ErrorKind::NotADirectory);
+        assert_eq!(held(&file), other, "a name of a regular file");
+        drop(lease);
+        case.remove(&[file], &[dir, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn stands_is_true_for_the_locked_directory_and_false_for_another_and_for_a_failed_read() {
+        let case = scratch("stands");
+        let (dir, other) = (case.path().join("data"), case.path().join("other"));
+        fs::create_dir(&dir).expect("a directory");
+        fs::create_dir(&other).expect("another directory");
+        let lease = super::lock(&dir).expect("the lock");
+        let absent = case.path().join("absent");
+        let read = lease.holds(&absent).map_err(|error| error.kind());
+        assert_eq!(read, Err(ErrorKind::NotFound), "a read that fails");
+        let answers = [&dir, &other, &absent].map(|path| lease.stands(path));
+        assert_eq!(answers, [true, false, false]);
+        drop(lease);
+        case.remove(&[], &[dir, other, case.path().to_path_buf()])
+            .expect("the case's names are removed");
+    }
+
+    #[test]
+    fn holds_tells_two_devices_apart_where_their_inode_numbers_are_equal() {
+        let roots = ["/proc", "/sys", "/dev/shm", "/dev", "/run"];
+        let read = |root: &&'static str| {
+            let found = fs::metadata(root).ok()?;
+            Some((*root, found.dev(), found.ino()))
+        };
+        let found: Vec<(&str, u64, u64)> = roots.iter().filter_map(read).collect();
+        let pair = found.iter().find_map(|(held, dev, ino)| {
+            let other = |(_, other, number): &&(&str, u64, u64)| number == ino && other != dev;
+            Some((*held, found.iter().find(other)?.0))
+        });
+        let Some((held, named)) = pair else {
+            eprintln!("passed over: no two mounted roots with one inode number on two devices");
+            return;
+        };
+        let dir = File::open(held).expect("a mounted root opens");
+        let lease = super::Lock { dir };
+        let holds = |path: &str| lease.holds(Path::new(path)).map_err(|error| error.kind());
+        assert_eq!(holds(named), Ok(false), "{named} against {held}");
+        assert_eq!(holds(held), Ok(true), "{held} against itself");
+        assert!(
+            !lease.stands(Path::new(named)),
+            "stands: {named} against {held}"
+        );
+    }
+
+    #[test]
+    fn matches_identity_takes_the_device_with_the_inode() {
+        let held = fs::metadata(".").expect("the working directory");
+        let matches = |dev| super::Lock::matches_identity(&held, (dev, held.ino()));
+        assert!(matches(held.dev()));
+        assert!(!matches(held.dev() ^ 1));
     }
 
     #[test]

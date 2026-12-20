@@ -296,7 +296,7 @@ fn make_tod(case: &Case) -> PathBuf {
 fn leftovers(case: &Case, dirs: usize, files: usize) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let tod = make_tod(case);
     let made: Vec<PathBuf> = (0..dirs)
-        .map(|at| tod.join(format!("setup-cut-{at}")))
+        .map(|at| tod.join(format!("setup-{at:032x}")))
         .collect();
     for dir in &made {
         fs::create_dir(dir).expect("a leftover directory");
@@ -965,12 +965,12 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn leftovers_stay_and_a_build_beside_seven_of_them_and_both_health_names_opens() {
-        for (count, strays, health) in [(1, 0, false), (4, 3, true)] {
+        for (count, strays, health) in [(1, 0, false), (7, 0, true)] {
             let case = Case::new("setup-seven");
             let (files, dirs) = leftovers(&case, count, strays);
             let cut = |listing: Vec<(String, u64)>| -> Vec<(String, u64)> {
                 let cut = listing.into_iter();
-                cut.filter(|(name, _)| name.starts_with("setup-cut-"))
+                cut.filter(|(name, _)| name.starts_with("setup-") && name.len() == 38)
                     .collect()
             };
             let left = cut(listing(&case.tod()));
@@ -1007,7 +1007,7 @@ mod sv_05_setup_acts_by_what_it_finds {
 
     #[test]
     fn eight_or_nine_leftovers_build_nothing_and_answer_stores() {
-        for (dirs, files) in [(7, 1), (5, 4)] {
+        for (dirs, files) in [(8, 0), (9, 0)] {
             let case = Case::new("setup-eight");
             let (planted, made) = leftovers(&case, dirs, files);
             fs::write(case.tod().join("health.json"), "{}\n").expect("a health file");
@@ -1021,6 +1021,122 @@ mod sv_05_setup_acts_by_what_it_finds {
             assert_eq!(contents(&case.tod()), stood, "each entry keeps its bytes");
             case.finish(&planted, &made);
         }
+    }
+
+    #[test]
+    fn a_root_under_restore_is_refused_ahead_of_the_lease_and_of_the_build() {
+        let case = Case::new("setup-restoring-built");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let (mark, data, built) = (
+            case.tod().join("restoring"),
+            case.data(),
+            listing(&case.tod()),
+        );
+        symlink(case.dir().join("absent"), &mark).expect("the mark as a link to no target");
+        let text = format!(
+            "stores: {}: the mark of a root under restore",
+            mark.display()
+        );
+        let parts = ["records", "blobs", "spool"].map(|part| data.join(part));
+        let watched = [&[data.clone()][..], &parts[..]].concat();
+        let before = listing(&case.tod());
+        let (refused, used) = uses(&case, &watched, || named(&case, fns()));
+        assert_eq!(refused, Some(text), "a built root");
+        assert_eq!(
+            used,
+            Vec::new(),
+            "no open of data or of a store, the lease's look among them"
+        );
+        assert_eq!(listing(&case.tod()), before, "a built root");
+        fs::remove_file(&mark).expect("the mark is removed");
+        drop(set_up(&case, &no_stops()).expect("the built root opens in place"));
+        assert_eq!(listing(&case.tod()), built, "data keeps its inode");
+        case.finish(&[], &[]);
+
+        let case = Case::new("setup-restoring-none");
+        let mark = make_tod(&case).join("restoring");
+        fs::create_dir(&mark).expect("the mark as a directory");
+        let text = format!(
+            "stores: {}: the mark of a root under restore",
+            mark.display()
+        );
+        let before = listing(&case.tod());
+        assert_eq!(named(&case, fns()), Some(text), "a root with no data");
+        assert_eq!(listing(&case.tod()), before, "no staging directory is made");
+        fs::remove_dir(&mark).expect("the mark is removed");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        assert_eq!(names(&listing(&case.tod())), ["client", "data"]);
+        case.finish(&[], &[]);
+    }
+
+    #[test]
+    fn a_start_beside_an_entry_that_no_start_makes_builds_nothing_and_names_it() {
+        let rows: [(&[&str], &[&str], usize, &str); 6] = [
+            (&["data.old"], &[], 0, "data.old"),
+            (&["data.new"], &[], 0, "data.new"),
+            (&["data.old", "data.new"], &[], 0, "data.new"),
+            (&["data.new", "data.old"], &[], 0, "data.new"),
+            (&[], &["copy"], 0, "copy"),
+            (&["setup-cut-0"], &[], 7, "setup-cut-0"),
+        ];
+        for (dirs, files, staged, first) in rows {
+            let case = Case::new("setup-foreign");
+            let (_, mut made) = leftovers(&case, staged, 0);
+            let tod = case.tod();
+            for dir in dirs {
+                fs::create_dir(tod.join(dir)).expect("a directory that no start makes");
+                made.push(tod.join(dir));
+            }
+            let planted: Vec<PathBuf> = files.iter().map(|file| tod.join(file)).collect();
+            for file in &planted {
+                fs::write(file, "a copy\n").expect("a file that no start makes");
+            }
+            let at = tod.join(first);
+            let text = format!(
+                "stores: {}: an entry that no start makes, beside an absent data",
+                at.display()
+            );
+            let (before, stood) = (listing(&tod), contents(&tod));
+            let left = [&planted[..], &made[..]].concat();
+            let (refused, used) = uses(&case, &left, || named(&case, fns()));
+            assert_eq!(refused, Some(text), "{dirs:?} {files:?} {staged}");
+            assert_eq!(used, Vec::new(), "the refusal opens no planted entry");
+            assert_eq!(listing(&tod), before, "no data and no staging directory");
+            assert_eq!(contents(&tod), stood, "each entry keeps its bytes");
+            case.finish(&planted, &made);
+        }
+    }
+
+    #[test]
+    fn entries_that_no_start_makes_beside_a_standing_data_leave_its_open_in_place() {
+        let case = Case::new("setup-foreign-standing");
+        drop(set_up(&case, &no_stops()).expect("the set-up builds"));
+        let tod = case.tod();
+        let (old, copy) = (tod.join("data.old"), tod.join("copy"));
+        fs::create_dir(&old).expect("a directory that no start makes");
+        fs::write(&copy, "a copy\n").expect("a file that no start makes");
+        let before = listing(&tod);
+        assert_eq!(named(&case, fns()), None, "a standing data opens");
+        assert_eq!(listing(&tod), before, "data keeps its inode");
+        case.finish(&[copy], &[old]);
+    }
+
+    #[test]
+    fn an_entry_that_no_start_makes_is_named_behind_the_file_system_s_check() {
+        let case = Case::new("setup-foreign-off-xfs");
+        let copy = make_tod(&case).join("copy");
+        fs::write(&copy, "a copy\n").expect("a file that no start makes");
+        let off = HostFns {
+            file_system: |_| Some("tmpfs".to_owned()),
+            ..fns()
+        };
+        let tod = case.tod();
+        let line = format!("stores: {}: file system tmpfs", tod.display());
+        assert_eq!(named(&case, off), Some(line), "var/tod off XFS");
+        let found = "an entry that no start makes, beside an absent data";
+        let line = format!("stores: {}: {found}", copy.display());
+        assert_eq!(named(&case, fns()), Some(line), "var/tod on XFS");
+        case.finish(&[copy], &[]);
     }
 
     #[test]
@@ -2124,12 +2240,13 @@ mod sv_05_setup_acts_by_what_it_finds {
         }
         fn swapped(_: Duration) {
             let (_word, tod) = LEASE.take().expect("the word's lease");
-            for (from, to) in [("data", "moved"), ("other", "data")] {
+            for (from, to) in [("data", "moved"), (ASIDE, "data")] {
                 fs::rename(tod.join(from), tod.join(to)).expect("a move");
             }
         }
+        const ASIDE: &str = "setup-00000000000000000000000000000001";
         let case = Case::new("setup-lease-moved");
-        let [data, other, moved] = ["data", "other", "moved"].map(|name| case.tod().join(name));
+        let [data, other, moved] = ["data", ASIDE, "moved"].map(|name| case.tod().join(name));
         drop(set_up(&case, &no_stops()).expect("the set-up builds"));
         fs::rename(&data, &other).expect("data moves aside");
         drop(set_up(&case, &no_stops()).expect("a second build"));
