@@ -7636,6 +7636,12 @@ impl Look {
         (direct, self.number(&["gate", "refused_verified"]))
     }
 
+    fn unread(&self) -> Option<u64> {
+        let words = self.spool.split_whitespace();
+        let mut counts = words.filter_map(|word| word.strip_prefix("unread="));
+        counts.next().and_then(|count| count.parse().ok())
+    }
+
     fn file_gone(&self) -> bool {
         self.file.ends_with("alive=false") || self.file == "absent" || self.file == "unread"
     }
@@ -7722,7 +7728,7 @@ struct Terms {
     over: u64,
 }
 
-const RULES: [&str; 30] = [
+const RULES: [&str; 32] = [
     "document-no-answer-twice",
     "document-status",
     "document-state",
@@ -7753,6 +7759,8 @@ const RULES: [&str; 30] = [
     "one-look:file-word",
     "one-look:unit-state",
     "a-minute-apart:gate-refused-rose",
+    "observe:unread-above-0-at-two-status-reads",
+    "one-look:unread-above-0",
 ];
 
 fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
@@ -7914,6 +7922,13 @@ fn shows(looks: &[Look], at: usize, terms: Terms) -> Vec<&'static str> {
     }
     if look.unit_off() {
         on.push("one-look:unit-state");
+    }
+    let unread = |look: &Look| look.unread().is_some_and(|count| count > 0);
+    if unread(look) {
+        on.push("one-look:unread-above-0");
+        if back(10_000).is_some_and(unread) {
+            on.push("observe:unread-above-0-at-two-status-reads");
+        }
     }
     debug_assert!(on.iter().all(|rule| RULES.contains(rule)));
     on
@@ -8188,13 +8203,13 @@ fn play(
             "opened" => {
                 let other = File::open(data(root).join("spool/spool.db"));
                 let (restarted, _) = ctl(&["restart", &unit.name]);
-                let hold = knob("TOD_WATCH_OPEN_S", 20);
-                wait_until(fault_at + hold * 1_000);
+                let hold = knob("TOD_WATCH_OPEN_MS", knob("TOD_WATCH_OPEN_S", 20) * 1_000);
+                wait_until(fault_at + hold);
                 let was = other.is_ok();
                 drop(other);
                 plain(format!(
                     "another open of spool/spool.db: {was}; a restart by the manager: {restarted}; \
-                     the open closed {hold} s on"
+                     the open closed {hold} ms on"
                 ))
             }
             _ => plain("no fault".to_owned()),
@@ -9075,10 +9090,7 @@ fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
         return;
     };
     let count = knob("TOD_GROWN_COUNT", 524_288);
-    let (ahead, chunk) = (
-        knob("TOD_GROWN_AHEAD", 384),
-        knob("TOD_GROWN_CHUNK", 128),
-    );
+    let (ahead, chunk) = (knob("TOD_GROWN_AHEAD", 384), knob("TOD_GROWN_CHUNK", 128));
     let (case, held) = (Case::new("grown-root"), Case::new("grown-side"));
     let root = case.root();
     let mut side = Side::new(held.root(), root);
@@ -9137,4 +9149,656 @@ fn a_root_grows_to_a_count_of_arrivals_through_the_listener_and_is_kept() {
     let rows = rows(root, &ids);
     println!("{label}: rows {}", rows.line());
     assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+}
+
+struct Tried {
+    up: Option<u128>,
+    end: Option<u128>,
+    code: Option<i32>,
+    err: String,
+    health: String,
+    process: Option<std::process::Child>,
+}
+
+impl Tried {
+    fn line(&self) -> String {
+        format!(
+            "up_ms={:?} end_ms={:?} code={:?} health={} err={:?}",
+            self.up, self.end, self.code, self.health, self.err
+        )
+    }
+
+    fn stop(self) {
+        if let Some(process) = self.process {
+            ended_by_term(process);
+        }
+    }
+}
+
+fn tried(root: &Path, side: &Side) -> Tried {
+    let shown = root.display().to_string();
+    let (lines, said) = (side.lines(), side.text("err").len());
+    let from = Instant::now();
+    let mut process = plain(root, side);
+    let (mut up, mut end) = (None, None);
+    while up.is_none() && end.is_none() {
+        let at = from.elapsed().as_millis();
+        assert!(at < 60_000, "the start came up or ended");
+        if side.lines() > lines {
+            up = Some(at);
+        } else if support::process_state(process.id()) == 'Z' {
+            end = Some(at);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if up.is_some() {
+        std::thread::sleep(Duration::from_millis(300));
+        if support::process_state(process.id()) == 'Z' {
+            end = Some(from.elapsed().as_millis());
+        }
+    }
+    let health = health_of(root);
+    let (code, process) = if end.is_some() {
+        let status = process.wait().expect("the ended start is reaped");
+        (status.code(), None)
+    } else {
+        (None, Some(process))
+    };
+    let err = side.text("err");
+    let err = err.get(said..).unwrap_or("").trim_end();
+    Tried {
+        up,
+        end,
+        code,
+        err: err.replace(&shown, "<root>"),
+        health,
+        process,
+    }
+}
+
+fn word_on(root: &Path, word: &str, task: Option<&str>) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tod"));
+    command.arg(word).arg(data(root)).stdin(Stdio::null());
+    if let Some(task) = task {
+        command.arg(task);
+    }
+    for name in ["TOD_FRONT_FOR", "TOD_FRONT", "TOD_FRONT_REGION"] {
+        command.env_remove(name);
+    }
+    let output = command.output().expect("the built binary runs");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    let err = err
+        .trim_end()
+        .replace(&root.display().to_string(), "<root>");
+    format!(
+        "{word}: code={:?} lines={} err={err:?}",
+        output.status.code(),
+        out.lines().count()
+    )
+}
+
+const NO_TASK: &str = "00000000000000000000000000000001";
+
+fn four_words(root: &Path) -> String {
+    let words = [
+        word_on(root, "status", None),
+        word_on(root, "pause", None),
+        word_on(root, "resume", None),
+        word_on(root, "cancel", Some(NO_TASK)),
+    ];
+    words.join("; ")
+}
+
+fn prints(dir: &Path) -> Vec<(String, u64, u64)> {
+    use std::hash::{Hash, Hasher};
+
+    let mut found = Vec::new();
+    if dir.is_dir() {
+        support::files_under(dir, &mut found);
+    }
+    found.sort();
+    let print = |path: &PathBuf| {
+        let bytes = fs::read(path).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let name = path.strip_prefix(dir).unwrap_or(path);
+        (
+            name.display().to_string(),
+            bytes.len() as u64,
+            hasher.finish(),
+        )
+    };
+    found.iter().map(print).collect()
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let listed = support::listing(dir).into_iter();
+    listed.map(|(name, _)| name).collect()
+}
+
+fn events_in(root: &Path) -> Option<usize> {
+    let read = || {
+        let opened = stores::open_on(&data(root), tod::load::host_clock()).ok()?;
+        Some(support::events(&opened.records).len())
+    };
+    std::panic::catch_unwind(read).ok().flatten()
+}
+
+fn shell(line: &str) -> bool {
+    let mut command = Command::new("/bin/sh");
+    command.arg("-c").arg(line).stdin(Stdio::null());
+    command.status().is_ok_and(|status| status.success())
+}
+
+fn one_arrival(root: &Path, side: &Side, id: &str, ids: &mut Vec<String>) -> bool {
+    let process = start(root, side);
+    let answered = side.call(&post("/v1/intake", &event(id)));
+    let good = matches!(answered, Ok((202, _)));
+    std::thread::sleep(Duration::from_millis(300));
+    let rested = (0..400).any(|_| {
+        std::thread::sleep(POLL);
+        at_rest(side)
+    });
+    ended_by_term(process);
+    if good {
+        ids.push(id.to_owned());
+    }
+    good && rested
+}
+
+fn laid(entry: &Path, kind: &str) {
+    match kind {
+        "file" => fs::write(entry, "").expect("the entry is laid"),
+        "text" => fs::write(entry, "a put-back by hand\n").expect("the entry is laid"),
+        "directory" => fs::create_dir(entry).expect("the entry is laid"),
+        "link-to-nowhere" => {
+            std::os::unix::fs::symlink("nowhere", entry).expect("the entry is laid");
+        }
+        _ => std::os::unix::fs::symlink("data", entry).expect("the entry is laid"),
+    }
+}
+
+fn lifted(entry: &Path) {
+    let kind = fs::symlink_metadata(entry).expect("the entry stands");
+    if kind.is_dir() {
+        fs::remove_dir(entry).expect("the entry is taken away");
+    } else {
+        fs::remove_file(entry).expect("the entry is taken away");
+    }
+}
+
+#[test]
+fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_stands() {
+    let label = "restore";
+    if std::env::var_os("TOD_RESTORE_WALK").is_none() {
+        return;
+    }
+    let (case, held) = (Case::new("restore-root"), Case::new("restore-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    build(root, &side);
+    let (tod, entry) = (root.join("var/tod"), root.join("var/tod/restoring"));
+    let shown = |path: &Path| path.display().to_string();
+    let mut ids: Vec<String> = Vec::new();
+    let before = knob("TOD_RESTORE_BEFORE", 400);
+    {
+        let process = start(root, &side);
+        let taken = std::sync::atomic::AtomicU64::new(0);
+        ids.extend(burst_of(&side, "copied", before, &taken));
+        let all = ids.len() as u64;
+        until(
+            "the arrivals of the copy end",
+            Duration::from_secs(120),
+            || ended_by_the_notes(&side) >= all && at_rest(&side),
+        );
+        ended_by_term(process);
+    }
+    println!("{label}: a: the root holds {} arrivals, stopped", ids.len());
+
+    for kind in [
+        "file",
+        "text",
+        "directory",
+        "link-to-nowhere",
+        "link-to-data",
+    ] {
+        let (files, names) = (prints(&data(root)), names_in(&tod));
+        laid(&entry, kind);
+        let start = tried(root, &side);
+        let words = four_words(root);
+        let same = prints(&data(root)) == files;
+        let mut listed = names_in(&tod);
+        listed.retain(|name| name != "restoring");
+        println!(
+            "{label}: a: entry={kind}: a start {}; the words: {words}; files_under_data_unchanged={same} \
+             names_unchanged={}",
+            start.line(),
+            listed == names
+        );
+        start.stop();
+        lifted(&entry);
+        let word = word_on(root, "status", None);
+        let good = one_arrival(root, &side, &format!("behind-{kind}"), &mut ids);
+        println!(
+            "{label}: a: entry={kind} taken away: {word}; a start with one arrival good={good}"
+        );
+    }
+
+    {
+        let process = start(root, &side);
+        let free = word_on(root, "status", None);
+        laid(&entry, "file");
+        let answered = side.call(&post("/v1/intake", &event("beside-live")));
+        let taken = matches!(answered, Ok((202, _)));
+        if taken {
+            ids.push("beside-live".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let rested = (0..400).any(|_| {
+            std::thread::sleep(POLL);
+            at_rest(&side)
+        });
+        let through = word_through(&side, "status", None).map(|said| said.exit);
+        let words = four_words(root);
+        println!(
+            "{label}: b: beside a running service: with no entry {free}; the entry laid: an arrival \
+             202={taken} handled={rested}; status through the endpoint exit={through:?}; the binary: \
+             {words}; health={}",
+            health_of(root)
+        );
+        ended_by_term(process);
+        let start = tried(root, &side);
+        println!(
+            "{label}: b: behind the stop, the entry standing: a start {}",
+            start.line()
+        );
+        start.stop();
+        lifted(&entry);
+        let good = one_arrival(root, &side, "behind-live", &mut ids);
+        println!("{label}: b: the entry taken away: a start with one arrival good={good}");
+    }
+
+    let copy = held.root().join("copy-data");
+    let retired = held.root().join("retired-data");
+    let copied = shell(&format!("cp -a {} {}", shown(&data(root)), shown(&copy)));
+    assert!(copied, "{label}: the copy of the stopped root");
+    let in_copy = ids.clone();
+    let mut lost: Vec<String> = Vec::new();
+    for nth in 0..3 {
+        let id = format!("behind-the-copy-{nth}");
+        let good = one_arrival(root, &side, &id, &mut lost);
+        assert!(good, "{label}: an arrival behind the copy");
+    }
+    let step = |name: &str| {
+        let start = tried(root, &side);
+        let line = start.line();
+        start.stop();
+        println!(
+            "{label}: c: {name}: a start {line}; {}; names={:?}",
+            word_on(root, "status", None),
+            names_in(&tod)
+        );
+    };
+    laid(&entry, "file");
+    step("1 the entry laid");
+    fs::rename(data(root), &retired).expect("data is moved away");
+    step("2 data moved away");
+    let again = shell(&format!("cp -a {} {}", shown(&copy), shown(&data(root))));
+    assert!(again, "{label}: the copy is laid");
+    step("3 the copy laid");
+    lifted(&entry);
+    println!(
+        "{label}: c: 4 the entry taken away: {}",
+        word_on(root, "status", None)
+    );
+    ids = in_copy.clone();
+    let good = one_arrival(root, &side, "behind-the-put-back", &mut ids);
+    let held_rows = rows(root, &ids);
+    let gone = rows(root, &lost);
+    println!(
+        "{label}: c: a start with one arrival good={good}; rows {}; of {} arrivals behind the copy \
+         missing={}",
+        held_rows.line(),
+        lost.len(),
+        gone.faults[4]
+    );
+    assert!(held_rows.whole(ids.len()), "{label}: c: the rows");
+
+    let kills = knob("TOD_RESTORE_KILLS", 40);
+    let whole = prints(&copy);
+    let bytes: u64 = whole.iter().map(|(_, size, _)| size).sum();
+    let from = Instant::now();
+    let timed = shell(&format!(
+        "cp -a {} {}",
+        shown(&copy),
+        shown(&held.root().join("timed"))
+    ));
+    let copy_micros = u64::try_from(from.elapsed().as_micros()).unwrap_or(u64::MAX);
+    assert!(timed, "{label}: the timed copy");
+    println!(
+        "{label}: d: the copy: files={} bytes={bytes} a whole cp -a took {copy_micros} us",
+        whole.len()
+    );
+    laid(&entry, "file");
+    let aside = held.root().join("aside-data");
+    fs::rename(data(root), &aside).expect("data is moved away");
+    let mut classes: BTreeMap<String, u64> = BTreeMap::new();
+    for round in 0..kills {
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the cut copy is removed");
+        }
+        let mut cp = Command::new("cp");
+        cp.arg("-a").arg(&copy).arg(data(root)).stdin(Stdio::null());
+        let mut cp = cp.spawn().expect("cp runs");
+        let wait = copy_micros * (round % 20 + 1) / 16;
+        std::thread::sleep(Duration::from_micros(wait));
+        let _ = cp.kill();
+        let ended = cp.wait().expect("cp is reaped");
+        let cut = prints(&data(root));
+        let full = cut.iter().filter(|file| whole.contains(file)).count();
+        let laid_bytes: u64 = cut.iter().map(|(_, size, _)| size).sum();
+        let with = tried(root, &side);
+        let with_word = word_on(root, "status", None);
+        let with_line = with.line();
+        let refused_by_entry = with.err.contains("the mark of a root under restore");
+        with.stop();
+        lifted(&entry);
+        let without_word = word_on(root, "status", None);
+        let without = tried(root, &side);
+        let came = without.up.is_some() && without.end.is_none();
+        let without_line = without.line();
+        without.stop();
+        let events = events_in(root);
+        laid(&entry, "file");
+        let state = if ended.success() { "whole" } else { "cut" };
+        let over = if came {
+            format!("came up with events={events:?} of {}", in_copy.len())
+        } else {
+            let reason = without_line.split("health=").nth(1).unwrap_or("-");
+            format!("ended: {}", reason.split(' ').next().unwrap_or("-"))
+        };
+        let class = format!(
+            "cp={state}; the entry standing: refused_by_the_entry={refused_by_entry}; the entry \
+             taken away: {over}"
+        );
+        *classes.entry(class).or_default() += 1;
+        println!(
+            "{label}: d: round={round} killed {wait} us in: cp {ended}; files whole={full} of {} \
+             bytes={laid_bytes}; the entry standing: a start {with_line}; {with_word}; the entry \
+             taken away: {without_word}; a start {without_line}; events={events:?}",
+            whole.len()
+        );
+    }
+    for (class, count) in &classes {
+        println!("{label}: d: {count} of {kills}: {class}");
+    }
+    if data(root).exists() {
+        fs::remove_dir_all(data(root)).expect("the cut copy is removed");
+    }
+
+    lifted(&entry);
+    let free = tried(root, &side);
+    let free_line = free.line();
+    let built = free
+        .up
+        .is_some()
+        .then(|| health_through(&side).map(|read| read.line()));
+    free.stop();
+    println!(
+        "{label}: e: data absent and no entry: a start {free_line}; the document: {built:?}; \
+         names={:?}; events={:?}",
+        names_in(&tod),
+        events_in(root)
+    );
+    if data(root).exists() {
+        fs::remove_dir_all(data(root)).expect("the built root is removed");
+    }
+    let hex = "0123456789abcdef0123456789abcdef";
+    let foreign = [
+        ("data.old", true),
+        ("data-2026-12-20", true),
+        ("lost+found", true),
+        ("notes.txt", false),
+        ("health.json.bak", false),
+        ("restoring.done", false),
+        (".restoring.swp", false),
+        ("setup-0123456789abcdef0123456789abcde", true),
+        ("setup-0123456789ABCDEF0123456789ABCDEF", true),
+    ];
+    for (name, is_dir) in foreign {
+        let path = tod.join(name);
+        if is_dir {
+            fs::create_dir(&path).expect("the name is made");
+        } else {
+            fs::write(&path, "").expect("the name is made");
+        }
+        let names = names_in(&tod);
+        let start = tried(root, &side);
+        let line = start.line();
+        start.stop();
+        let mut listed = names_in(&tod);
+        listed.retain(|name| name != "health.json.new");
+        println!(
+            "{label}: e: data absent beside {name}: a start {line}; {}; nothing_built={}",
+            word_on(root, "status", None),
+            listed == names
+        );
+        if is_dir {
+            fs::remove_dir(&path).expect("the name is removed");
+        } else {
+            fs::remove_file(&path).expect("the name is removed");
+        }
+        if data(root).exists() {
+            fs::remove_dir_all(data(root)).expect("the built root is removed");
+        }
+    }
+    let staged = tod.join(format!("setup-{hex}"));
+    fs::create_dir(&staged).expect("a staging name is made");
+    let start = tried(root, &side);
+    println!(
+        "{label}: e: data absent beside a staging name: a start {}; names={:?}",
+        start.line(),
+        names_in(&tod)
+    );
+    start.stop();
+    if data(root).exists() {
+        fs::remove_dir_all(data(root)).expect("the built root is removed");
+    }
+    fs::remove_dir(&staged).expect("the staging name is removed");
+    for nth in 0..8 {
+        fs::write(tod.join(format!("kept-{nth}")), "").expect("a name is made");
+    }
+    let start = tried(root, &side);
+    println!(
+        "{label}: e: data absent beside eight names: a start {}; {}",
+        start.line(),
+        word_on(root, "status", None)
+    );
+    start.stop();
+    laid(&entry, "file");
+    let start = tried(root, &side);
+    println!(
+        "{label}: e: data absent beside eight names and the entry: a start {}; {}",
+        start.line(),
+        word_on(root, "status", None)
+    );
+    start.stop();
+    lifted(&entry);
+    for nth in 0..8 {
+        fs::remove_file(tod.join(format!("kept-{nth}"))).expect("a name is removed");
+    }
+    fs::rename(&aside, data(root)).expect("data is moved back");
+    let good = one_arrival(root, &side, "behind-the-names", &mut ids);
+    println!("{label}: e: data moved back: a start with one arrival good={good}");
+    let rows = finish(root, &side, &ids, label);
+    assert!(rows.whole(ids.len()), "{label}: the rows: {}", rows.line());
+    case.finish();
+    held.finish();
+}
+
+fn timed_status(root: &Path) -> (u128, String) {
+    let from = Instant::now();
+    let said = word_on(root, "status", None);
+    (from.elapsed().as_millis(), said)
+}
+
+#[test]
+fn a_status_over_a_deep_backlog_works_by_itself_and_a_start_beside_it_waits_or_ends() {
+    let label = "works";
+    if std::env::var_os("TOD_WORKS_WALK").is_none() {
+        return;
+    }
+    let depths = std::env::var("TOD_WORKS_DEPTHS").unwrap_or_else(|_| "20000,60000".to_owned());
+    let depths: Vec<u64> = depths
+        .split(',')
+        .filter_map(|depth| depth.parse().ok())
+        .collect();
+    let rounds = knob("TOD_WORKS_ROUNDS", 3);
+    let (case, held) = (Case::new("works-root"), Case::new("works-side"));
+    let root = case.root();
+    let mut side = Side::new(held.root(), root);
+    side.port = free_port();
+    let side = side;
+    build(root, &side);
+    let shown = root.display().to_string();
+    let taken = std::sync::atomic::AtomicU64::new(0);
+    let mut ids: Vec<String> = Vec::new();
+    for depth in depths {
+        let process = start(root, &side);
+        let paused = word_through(&side, "pause", None).map(|said| said.exit);
+        let grown = Instant::now();
+        let more = depth.saturating_sub(ids.len() as u64);
+        ids.extend(burst_of(&side, &format!("deep{depth}"), more, &taken));
+        let all = ids.len() as u64;
+        until(
+            "the take-in under the pause",
+            Duration::from_secs(1_800),
+            || health_through(&side).is_ok_and(|read| read.pending == Some(all)),
+        );
+        let document = health_through(&side).map(|read| read.line());
+        ended_by_term(process);
+        println!(
+            "{label}: depth={depth} pause={paused:?} pending={all} made in {} s; the document: \
+             {document:?}",
+            grown.elapsed().as_secs()
+        );
+        for nth in 0..3 {
+            let (took, said) = timed_status(root);
+            println!("{label}: depth={depth} alone nth={nth} took_ms={took} {said}");
+        }
+        for (word, task) in [("pause", None), ("cancel", Some(NO_TASK))] {
+            let from = Instant::now();
+            let said = word_on(root, word, task);
+            println!(
+                "{label}: depth={depth} alone took_ms={} {said}",
+                from.elapsed().as_millis()
+            );
+        }
+        let halt = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..32)
+                .map(|nth| {
+                    let path = side.dir.join(format!("noise-{nth}"));
+                    let halt = &halt;
+                    scope.spawn(move || synced(&path, halt))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(500));
+            for nth in 0..3 {
+                let (took, said) = timed_status(root);
+                println!(
+                    "{label}: depth={depth} beside 32 syncing writers nth={nth} took_ms={took} {said}"
+                );
+            }
+            halt.store(true, Ordering::SeqCst);
+            let synced: u64 = writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap_or(0))
+                .sum();
+            println!("{label}: depth={depth} the writers synced {synced} blocks");
+        });
+        for round in 0..rounds {
+            let mut word = Command::new(env!("CARGO_BIN_EXE_tod"));
+            word.arg("status").arg(data(root));
+            word.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let spoken = Instant::now();
+            let mut word = word.spawn().expect("the word runs");
+            let mut leased = None;
+            while leased.is_none() && word.try_wait().expect("the word's state").is_none() {
+                if lease_named(&data(root), word.id()) {
+                    leased = Some(spoken.elapsed().as_millis());
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let (lines, said) = (side.lines(), side.text("err").len());
+            let from = Instant::now();
+            let mut process = plain(root, &side);
+            let mut files: Vec<(u128, String)> = Vec::new();
+            let (mut up, mut end, mut word_end) = (None, None, None);
+            while up.is_none() && end.is_none() {
+                let at = from.elapsed().as_millis();
+                assert!(at < 120_000, "{label}: the start came up or ended");
+                if word_end.is_none() && word.try_wait().expect("the word's state").is_some() {
+                    word_end = Some(at);
+                }
+                let file = health_of(root);
+                if files.last().is_none_or(|(_, last)| *last != file) {
+                    files.push((at, file));
+                }
+                if side.lines() > lines {
+                    up = Some(at);
+                } else if support::process_state(process.id()) == 'Z' {
+                    end = Some(at);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let word_code = word.wait().expect("the word is reaped").code();
+            let word_ms = spoken.elapsed().as_millis();
+            let err = side.text("err");
+            let err = err.get(said..).unwrap_or("").trim_end();
+            let err = err.replace(&shown, "<root>");
+            let (code, next_ms) = if up.is_some() {
+                ended_by_term(process);
+                (None, None)
+            } else {
+                let status = process.wait().expect("the ended start is reaped");
+                let again = Instant::now();
+                let next = start(root, &side);
+                let took = again.elapsed().as_millis();
+                ended_by_term(next);
+                (status.code(), Some(took))
+            };
+            println!(
+                "{label}: depth={depth} round={round} the word: leased_ms={leased:?} \
+                 ended_ms_behind_the_start's_spawn={word_end:?} whole_ms<={word_ms} \
+                 code={word_code:?}; the start: up_ms={up:?} end_ms={end:?} code={code:?} \
+                 err={err:?} files={files:?} next_start_ms={next_ms:?}"
+            );
+        }
+    }
+    let opened = stores::open_on(&data(root), tod::load::host_clock()).expect("the stores open");
+    let events = support::events(&opened.records);
+    let keys: HashSet<&str> = events
+        .iter()
+        .map(|event| event.delivery_id.key().as_str())
+        .collect();
+    let held_all = ids.iter().all(|id| keys.contains(id.as_str()));
+    println!(
+        "{label}: answered_202={} events={} keys={} each_id_an_event={held_all}",
+        ids.len(),
+        events.len(),
+        keys.len()
+    );
+    assert!(
+        held_all && events.len() == ids.len() && keys.len() == ids.len(),
+        "{label}: each arrival is one event"
+    );
+    drop(opened);
+    case.finish();
+    held.finish();
 }
