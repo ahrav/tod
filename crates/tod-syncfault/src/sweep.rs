@@ -217,7 +217,8 @@ fn place(shadow: &Path, fid: &str, into: &Path, placed: &mut BTreeMap<String, Pa
         } else if let Some(first) = placed.get(*entry) {
             fs::hard_link(first, &at).expect("link an image file");
         } else {
-            if fs::copy(shadow.join(format!("data/{entry}")), &at).is_err() {
+            let bytes = fs::read(shadow.join(format!("data/{entry}")));
+            if bytes.and_then(|bytes| fs::write(&at, bytes)).is_err() {
                 fs::write(&at, b"").expect("make an empty image file");
             }
             fs::set_permissions(&at, Permissions::from_mode(0o600))
@@ -249,9 +250,16 @@ fn overlay(live: &Path, image: &Path, logs: bool) {
         }
         let main = !log(&name) && live.join(format!("{name}-wal")).exists();
         if (logs && log(&name)) || (!logs && main) {
-            fs::copy(&from, &to).expect("copy a live file into an image");
+            plain_copy(&from, &to).expect("copy a live file into an image");
         }
     }
+}
+
+/// `plain_copy` reads all of `from` into memory before opening `to` and applies the source mode after the
+/// write succeeds.
+pub fn plain_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::write(to, fs::read(from)?)?;
+    fs::set_permissions(to, fs::metadata(from)?.permissions())
 }
 
 /// One write, truncation or sync of a store file, as `events.log` holds it.

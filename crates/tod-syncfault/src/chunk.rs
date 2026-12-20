@@ -146,7 +146,7 @@ fn overlay(live: &Path, image: &Path, mask: &[u8], store: Option<usize>) {
         let log = name.ends_with("-wal");
         let main = !log && live.join(format!("{name}-wal")).exists();
         if taken(log, main) && image.is_dir() {
-            fs::copy(&from, &to).expect("copy a written file into the image");
+            crate::sweep::plain_copy(&from, &to).expect("copy a written file into the image");
         }
     }
 }
