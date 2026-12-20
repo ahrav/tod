@@ -982,7 +982,10 @@ impl IntakeSpool {
                 },
                 Ok(Checkpoint::Held) => Err(Fault::LogFull),
                 Ok(Checkpoint::Failed(error)) => Err(Fault::Engine("truncate the log", error)),
-                Err(error) => Err(Fault::Engine(TIMEOUT, error)),
+                Err(error) => {
+                    connection.file(|entry| entry.meets(&error));
+                    Err(Fault::Engine(TIMEOUT, error))
+                }
             };
         }
         if let Err(Fault::Commit(error) | Fault::Engine("truncate the log", error)) = &answer {
@@ -1019,7 +1022,8 @@ impl IntakeSpool {
         };
         if u64::try_from(log).is_ok_and(|log| log >= self.threshold)
             && log > copied
-            && let Checkpoint::Failed(error) = checkpoint(connection, self.threshold_sql, false)?
+            && let Checkpoint::Failed(error) = checkpoint(connection, self.threshold_sql, false)
+                .inspect_err(|error| _ = connection.file(|entry| entry.meets(error)))?
             && connection.file(|entry| entry.meets(&error)) == Some(true)
         {
             return Err(error);
@@ -1324,9 +1328,13 @@ fn checkpoint(
             Err(error) => Checkpoint::Failed(error),
         },
     };
-    connection.busy_timeout(wait)?;
-    timeout(connection)?;
-    Ok(answer)
+    let restored = connection
+        .busy_timeout(wait)
+        .and_then(|()| timeout(connection));
+    match (answer, restored) {
+        (Checkpoint::Failed(error), Err(_)) => Err(error),
+        (answer, restored) => restored.map(|_| answer),
+    }
 }
 
 fn timeout(connection: &Connection) -> rusqlite::Result<Duration> {

@@ -1142,7 +1142,9 @@ fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoi
     }));
     assert_eq!(
         (
-            handle.append(&full, &arrival("b")).map_err(|error| error.kind()),
+            handle
+                .append(&full, &arrival("b"))
+                .map_err(|error| error.kind()),
             levels.take()
         ),
         (
@@ -1151,8 +1153,14 @@ fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoi
         ),
         "the write at the source's ceiling is refused behind the peer's mark, and its rollback is denied"
     );
-    let slot = handle.connection.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(slot.is_none(), "the connection left in its transaction closes");
+    let slot = handle
+        .connection
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        slot.is_none(),
+        "the connection left in its transaction closes"
+    );
     drop(slot);
     let marked = marked.lock().expect("the image's lock").take();
     assert_eq!(
@@ -1161,5 +1169,57 @@ fn a_refused_write_whose_rollback_fails_beside_the_mark_closes_with_its_checkpoi
         "the file's last connection closed with its checkpoint held: the spool file and its log keep their bytes"
     );
     drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_failed_threshold_checkpoint_whose_busy_timeout_restore_fails_still_marks_the_file() {
+    let mut case = case("marked-behind-restore");
+    let (dir, mut first, second) = pair(&mut case);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        first.append(&name, &arrival(key)).expect("append");
+    }
+    first.threshold = 1;
+    first.threshold_sql = failing(&first);
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = Arc::clone(&reads);
+    first
+        .lock()
+        .as_mut()
+        .expect("a live connection")
+        .authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Pragma { pragma_name, .. }
+                    if pragma_name.eq_ignore_ascii_case("busy_timeout")
+                        && seen.fetch_add(1, Ordering::Relaxed) + 1 == 3 =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            },
+        ))
+        .expect("install the authorizer");
+    assert_eq!(
+        (first.ack(&name, at(BASE + 1)), first.is_dead()),
+        (Ok(()), true),
+        "the lowered acknowledgement answers its committed value, and its handle closes"
+    );
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        3,
+        "the reads of the busy timeout up to the denied one, behind the failed checkpoint statement"
+    );
+    assert_eq!(
+        second.append(&name, &arrival("c")),
+        closed(),
+        "the second handle's next append"
+    );
+    assert_eq!(
+        stored(&dir),
+        positions(BASE + 2, BASE + 1),
+        "the refused append committed nothing"
+    );
+    drop((first, second));
     case.remove();
 }
