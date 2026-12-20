@@ -3586,10 +3586,10 @@ mod directory_sync {
     }
 
     /// How `moved` opens `target` ahead of the move.
-    #[derive(Clone, Copy)]
     enum Ahead {
         Nothing,
         Get,
+        #[cfg(target_os = "linux")]
         Adopt,
     }
 
@@ -3618,6 +3618,7 @@ mod directory_sync {
                 store.get(target, &ContentHash::of(b"t")),
                 Ok(Some(b"t".to_vec()))
             ),
+            #[cfg(target_os = "linux")]
             Ahead::Adopt => {
                 let connection = crate::file::open_file(&root.join(crate::hex(target) + ".db"))
                     .expect("open the target's connection");
@@ -5653,6 +5654,24 @@ mod first_use {
     }
 
     #[test]
+    fn a_refused_comparison_leaves_a_changed_stored_checksum_of_the_log_header() {
+        let watched = watched("a_refused_comparison_leaves_a_changed_stored", 472, |_| {});
+        let mut copy = watched.device_copy();
+        copy[24] ^= 1;
+        copy[31] ^= 1;
+        let file = snapshot(&watched.path)[0].clone().expect("the file stands");
+        let (path, written) = (watched.path.clone(), copy.clone());
+        watched.arm(move || overwrite(&path, &written));
+        watched.taken();
+        let error = watched
+            .store
+            .put(watched.at, b"the handle's payload C")
+            .expect_err("the comparison refuses");
+        let (dir, ..) = refused(watched, &error, &file, &copy);
+        dir.finish();
+    }
+
+    #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
         let mut store = adopted(&peer, |connection| {
@@ -6243,6 +6262,17 @@ mod first_use {
             let mut summed = live;
             summed[40] ^= 1;
             summed[88] ^= 1;
+            let mut counted = live;
+            counted[16..20].fill(0);
+            counted[64..68].fill(0);
+            assert!(
+                counted[..48] == counted[48..96]
+                    && counted[12] == 1
+                    && crate::write::checksum(cfg!(target_endian = "big"), (0, 0), &counted[..40])
+                        != (word(40), word(44)),
+                "the counted header's copies are equal, it is initialized, it admits 0 frames, and its stored \
+                 checksum is not its own"
+            );
             let calls = std::cell::Cell::new(0);
             let sync = |_: &File| {
                 calls.set(calls.get() + 1);
@@ -6251,7 +6281,11 @@ mod first_use {
             let failed = |error: std::io::Error| -> crate::error::Failure {
                 panic!("the log's I/O fails: {error}")
             };
-            for (leg, header) in [("zeroed", [0; 100]), ("summed", summed)] {
+            for (leg, header) in [
+                ("zeroed", [0; 100]),
+                ("summed", summed),
+                ("counted", counted),
+            ] {
                 let Err(failure) = crate::write::compare(&log, Some(header), page, &sync, failed)
                 else {
                     panic!("{leg}: the header is refused");
@@ -7417,7 +7451,11 @@ mod first_use {
                         .name("tod-adopter".to_owned())
                         .spawn_scoped(scope, || third.adopt(at, connection))
                         .expect("start the adopting thread");
-                    while !parked("tod-adopter") {
+                    while !parked("tod-adopter", &third.state) {
+                        assert!(
+                            !adopter.is_finished(),
+                            "the adopting thread waits for the handle's lock"
+                        );
                         thread::yield_now();
                     }
                     assert_eq!(
@@ -7450,20 +7488,93 @@ mod first_use {
                 dir.finish();
             }
 
-            /// The case treats state `S` of the thread named `name` as its wait for the lock that the case holds.
+            /// The test treats a `futex` syscall by thread `name` with its first argument inside `lock` as evidence
+            /// that the thread is waiting for that lock, and state `S` as that evidence on an architecture outside
+            /// `FUTEX`.
             #[cfg(target_os = "linux")]
-            fn parked(name: &str) -> bool {
+            fn parked<T>(name: &str, lock: &Mutex<T>) -> bool {
+                const FUTEX: [(&str, &str); 5] = [
+                    ("aarch64", "98"),
+                    ("riscv64", "98"),
+                    ("x86_64", "202"),
+                    ("x86", "240"),
+                    ("arm", "240"),
+                ];
+                let start = std::ptr::from_ref(lock).addr() as u64;
+                let span = start..start + std::mem::size_of_val(lock) as u64;
+                let futex = FUTEX
+                    .iter()
+                    .find(|(arch, _)| *arch == std::env::consts::ARCH);
                 fs::read_dir("/proc/self/task")
                     .expect("list the process's threads")
                     .filter_map(Result::ok)
                     .any(|task| {
                         let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
                         let stat = fs::read_to_string(task.path().join("stat")).unwrap_or_default();
-                        let state = stat
-                            .rsplit_once(") ")
-                            .map(|(_, rest)| rest.starts_with('S'));
-                        comm.trim_end() == name && state == Some(true)
+                        let call =
+                            fs::read_to_string(task.path().join("syscall")).unwrap_or_default();
+                        let mut words = call.split_whitespace();
+                        let waits = match futex {
+                            Some((_, number)) => {
+                                words.next() == Some(*number)
+                                    && words
+                                        .next()
+                                        .and_then(|word| {
+                                            u64::from_str_radix(word.trim_start_matches("0x"), 16)
+                                                .ok()
+                                        })
+                                        .is_some_and(|at| span.contains(&at))
+                            }
+                            None => stat
+                                .rsplit_once(") ")
+                                .is_some_and(|(_, rest)| rest.starts_with('S')),
+                        };
+                        comm.trim_end() == name && waits
                     })
+            }
+
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn a_stray_on_another_files_index_closes_once_no_share_stands() {
+                let (a, b) = (compartment(427), compartment(428));
+                let dir = fresh("a_stray_on_another_files_index_closes");
+                let root = dir.join("root");
+                made_store(&dir, &root, &[a, b]);
+                let first = created(&dir, &root, Durability::Full);
+                assert_eq!(first.put(a, STORED), Ok(ContentHash::of(STORED)));
+                let second = open(&root);
+                assert_eq!(second.put(b, STORED), Ok(ContentHash::of(STORED)));
+                let other = sidecar(&second.path(b), "-shm");
+                let index = key(&other);
+                let named = fs::canonicalize(&other).expect("resolve the index's path");
+                let shared = ["READ 128 128"];
+                assert_eq!(
+                    posix_locks(&other),
+                    shared,
+                    "the second handle holds the shared byte"
+                );
+                assert_eq!(
+                    links(index, &named),
+                    1,
+                    "the engine's descriptor alone names it"
+                );
+                let stray = File::open(&other).expect("open the other file's index");
+                crate::file::strays(&mut crate::file::indexes()).push(stray);
+                drop(first);
+                assert_eq!(
+                    (links(index, &named), posix_locks(&other)),
+                    (2, shared.map(str::to_owned).to_vec()),
+                    "the first file's last share leaves the stray open and the other file's lock in place"
+                );
+                drop(second);
+                let list = crate::file::indexes();
+                assert_eq!(
+                    links(index, &named),
+                    usize::from(!list.is_empty()),
+                    "the drop that leaves the list with no entry closes the stray"
+                );
+                drop(list);
+                dir.finish();
             }
 
             #[test]

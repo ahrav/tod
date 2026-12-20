@@ -69,7 +69,8 @@ impl FsBlobStore {
     /// the next call on the compartment opens the file through the lazy open.
     ///
     /// A busy handler the caller set lasts until the handle's first `pass`, which installs its own and then restores the busy timeout.
-    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` holds the handle's lock.
+    /// rusqlite drops the caller's closure inside `pass`'s `busy_handler` call, while `put_bytes` or the read that runs
+    /// `first_use` holds the handle's lock.
     /// A closure whose `Drop` waits on the same handle therefore deadlocks that handle.
     /// While installed, the connection keeps its busy timeout, remaining hooks, limits, cache size and checkpoint
     /// settings; `adopt` sets `synchronous` from the marker and `read_uncommitted` to 0 and reads both back,
@@ -776,6 +777,15 @@ pub(crate) fn scalar<T: FromSql>(
 
 /// `INDEXES` groups live shares by device and inode.
 static INDEXES: Mutex<Vec<Index>> = Mutex::new(Vec::new());
+/// `STRAYS` keeps descriptors that `header` cannot verify against `named` open until `INDEXES` becomes empty.
+/// Closing one earlier could release the process's POSIX locks on that inode.
+static STRAYS: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+pub(crate) fn strays(
+    _list: &mut MutexGuard<'static, Vec<Index>>,
+) -> MutexGuard<'static, Vec<File>> {
+    STRAYS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub(crate) struct Index {
     pub(crate) file: (u64, u64),
@@ -810,7 +820,7 @@ impl Share {
     /// `header` reads the header of a regular file with exactly one hard link at `index`. It reuses the cached
     /// descriptor when its device and inode match the `symlink_metadata` for `index`; otherwise it opens `index`.
     /// If `opened.metadata()` fails or its device and inode differ from `named`'s, `header` retains `opened` in
-    /// `entry.retired` and returns `None`.
+    /// `STRAYS` and returns `None`.
     pub(crate) fn header(&self, index: &Path) -> Option<[u8; 100]> {
         let mut list = indexes();
         let entry = list.iter_mut().find(|entry| entry.file == self.0)?;
@@ -824,7 +834,7 @@ impl Share {
             let opened = File::open(index).ok()?;
             let found = opened.metadata().ok();
             if found.is_none_or(|found| (found.dev(), found.ino()) != (named.dev(), named.ino())) {
-                entry.retired.push(opened);
+                strays(&mut list).push(opened);
                 return None;
             }
             entry.retired.extend(entry.descriptor.replace(opened));
@@ -843,6 +853,9 @@ impl Drop for Share {
             list[at].shares -= 1;
             if list[at].shares == 0 {
                 drop(list.swap_remove(at));
+                if list.is_empty() {
+                    strays(&mut list).clear();
+                }
             }
         }
     }

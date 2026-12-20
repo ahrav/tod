@@ -477,7 +477,7 @@ pub(crate) fn compare(
 }
 
 /// `checksum` implements SQLite's `walChecksumBytes`.
-fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
+pub(crate) fn checksum(big: bool, (mut first, mut second): (u32, u32), bytes: &[u8]) -> (u32, u32) {
     let word = |at: &[u8]| {
         let at = [at[0], at[1], at[2], at[3]];
         if big {

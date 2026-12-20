@@ -152,9 +152,14 @@ of one process on one file, where handle 1's first use ran the step, handle 2 to
 connection's first read, handle 1 was dropped and the engine removed the log and the index, and handle 2's
 connection made a new index. Handle 2's step then opens the index at its name into the entry, and the old
 descriptor, on a file that no connection uses, stays open in the entry beside it until the file's last share drops,
-so no descriptor of the crate on an index closes while a share of its file stands. The step opens the index only
-where its name holds a regular file, no link followed, and reads through the opened descriptor only where its
-device and inode are the name's.
+so no descriptor of the crate on that file's index closes while a share of the file stands. The step opens the
+index only where its name holds a regular file of one link, no link followed, since a second name can stand on
+another file's index, and reads through the opened descriptor only where its device and inode are the name's. A
+descriptor whose device and inode differ from the name's, or whose metadata the step cannot read, can stand on
+another file's index, which a change of the name between the step's read of the name and its open puts there: the
+step keeps it in the process's list `STRAYS` and closes it under the lock of `INDEXES` at the drop of the
+process's last share, so its close releases no lock of a connection that a share covers. A name that holds another
+file's index of one link at the step's read of it passes both checks (limit 13).
 
 The guard in `copy` reads both of the engine's counters as 32-bit counts through the private function `due`
 (commit `8e50832c` of pull request 324), and a -1 in the mark alone runs no pass; the case
@@ -181,7 +186,9 @@ step's reading, which was its other caller, leaves.
 
 A log can hold frames that check against its own header and that the engine never admitted. A transaction larger
 than the pager's cache writes frames into the log ahead of its commit (`pagerStress`, `sqlite3.c:63662`), each with
-the header's salts and the running checksum (`67873` to `67890`); a rollback leaves them in the file (`70742`), and
+the header's salts and the running checksum (`67873` to `67890`), where the transaction has written no page of its
+own twice; behind such a write the engine writes bytes 8 to 23 of each later frame as zeros and sets them at its
+commit (`67895`, `71111`, `70964` to `70986`). A rollback leaves them in the file (`70742`), and
 the next transaction writes its frames at the same offsets (`71045`, `71094`). So where the kernel wrote a
 turned-back transaction's frames out and the next put, of no more frames, failed its sync with its pages left clean,
 the device holds the turned-back frames where the engine admitted the put's. Their salts are the header's and their
@@ -220,6 +227,14 @@ the binary `dropped_log_pages` are read at `8a267ea2` of `tod/tod-1/outside/expl
 - Beside a log that holds bytes and no admitted frame, the step writes and syncs nothing ahead of its pass. From a
   step's read of an index to the close of the last handle on its file, the process holds one open descriptor on
   that index.
+- Under `Full`, a first use beside a log that holds bytes, where the index's name holds a regular file of more than
+  one link, answers the comparison's refusal (`Unavailable`, the step `compare the log with the engine's index`,
+  class other, code 0), quarantines the handle and holds its close checkpoint; a second name of the log's own entry
+  answers a usable `Unsupported`, as the 312 entry states.
+- Under `Full`, a first `get` or `get_within` whose root comparison holds, beside a log that holds bytes, runs the
+  handle's first `pass` where its comparison and sync pass, and that `pass` drops a busy handler that the caller set
+  on an adopted connection, under the handle's lock, as a first put's does; `adopt`'s text names `put_bytes` alone.
+  A closure whose `Drop` waits on the same handle deadlocks that handle at that `get` too.
 
 ## Limits
 
@@ -246,7 +261,13 @@ every state of the table that can arise is closed once the handle's first call o
    page that leaves the engine's sum equal, as the moved cases of the cached pages make one. The log header's stored
    checksum, its bytes 24 to 31, stands outside the comparison's refusals: behind a verified chain the step writes it
    anew, as the checksum of the header's first 24 bytes in two big-endian words, ahead of the log's sync, so a stop
-   inside the pass leaves a header the engine's recovery admits.
+   inside the pass leaves a header the engine's recovery admits. The step writes each frame's bytes 8 to 23 back as
+   it read them, so a frame whose salts or stored checksum are not the ones the engine's recovery computes for it,
+   a frame of an earlier generation among them, passes the comparison. Behind a stop inside the pass that leaves
+   the log to a recovery that rebuilds the index from it, that recovery admits the frames ahead of such a frame
+   alone (`67919` to `67921`, `67944` to `67948`), and a later frame's page stands only where the pass copied it
+   into the file ahead of the stop; a pass that ends with the log truncated leaves no log to recover. Read in the
+   engine's source, not run.
 3. A read ahead of the step. The admission's checks read the file through the index ahead of the first use; where
    the pages left ahead of those reads, a check can answer its own error first.
 4. What is read and not measured: the section below.
@@ -280,7 +301,16 @@ every state of the table that can arise is closed once the handle's first call o
     the admitted log again and waits for its connection's busy timeout again, as the second write's limit 3 states
     for a retried first put. A first `get` beside N admitted frames reads and writes back 32 + N x (page size + 24)
     bytes under the write lock, syncs the log, runs the truncating pass and syncs it again; the service's start
-    pays it at its first read of a compartment. These costs are untimed beyond the one log of the description.
+    pays it at its first read of a compartment. The description times a first put beside an empty log and beside
+    one log of about 1,000 frames, as medians with no spread, and reports no timing of a first `get`, whose one
+    comparison it withdrew, of a call retried behind a held pass, or of the service's start to readiness.
+13. A name that holds another file's index. Where a writer outside the crate moves another file's index, of one
+    link, onto a compartment's index name ahead of the step's read of that name, the step reads that header as the
+    compartment's and keeps that descriptor in the file's entry, which closes it at the drop of the file's last
+    share; that close releases the process's locks on the other index while that index's connections stand. The
+    step's checks read the name ahead of the open and refuse a second name that stands at that read. The root's
+    namespace duty, which the crate text places on the caller, keeps the store out of this state. No case changes an
+    index's name under a live connection.
 
 ## Read in the engine's source and not measured
 
@@ -292,14 +322,19 @@ sync through its function argument; the case `a_first_get_syncs_the_log_through_
 reaches it through a first `get` and the handle's sync, and the case
 `a_changed_stored_checksum_of_the_log_header_is_written_anew_ahead_of_the_sync` reads the log header at that sync
 behind a change of its stored checksum; no case stops the process inside the pass and runs the engine's recovery
-over the header it leaves. The cases' reads of the kernel's lock table and of
+over the header it leaves. The case `a_stray_on_another_files_index_closes_once_no_share_stands` places a
+descriptor on another file's index in `STRAYS` through the list's own function and drops the requesting file's
+last share ahead of the other file's; no case changes an index's name between the step's read of it and its open,
+so no case reaches `header`'s retention in `STRAYS`. The cases' reads of the kernel's lock table and of
 `/proc/self/fd` ran on one kernel and one file system, Linux on aarch64 over XFS. A rebuild of the index behind the
 `ROLLBACK` needs a writer that changed the header in between, whose frames stand behind its own sync; that is read
 in the engine's source and not run. A log at its bound, all admitted and none copied behind a peer that reads for
 long, is unmeasured for this store. No bench target of the six measures runs the step beside a log that holds bytes:
-`recovery_throughput` runs over the in-memory ports, the footprint pair's file store syncs nothing, and the burst
-pair's first use meets an empty log; so the measure gate's readings observe neither the comparison's cost nor a
-first `get`'s step.
+`recovery_throughput` puts its blobs into the in-memory blob store beside its SQLite record store on disk; the
+footprint pair (`bytes_per_event`, `hot_bytes`) puts through a file store under `NoSync`, which runs no first-use
+block; the burst pair's first use meets an empty log, where the block runs no comparison; and
+`cost_per_accepted_report` prints a budget and runs no store. So the measure gate's readings observe neither the
+comparison's cost nor a first `get`'s step.
 
 ## The sentences this entry narrows
 
@@ -322,6 +357,11 @@ The second write's entry is quoted from its landed words in
 | `312-a-compartment-s-file-is-admitted-by-its-type-its-owner-and-i.md` 107 to 108: "A handle's first put in a compartment syncs the root and, under `Durability::Full`, opens the log's entry by its name to sync it." | A handle's first put syncs the root. Under `Full` the first of a handle's put, `get` or `get_within` on the compartment whose root comparison holds opens the log's entry by its name to sync it; a put behind a `get` whose block passed syncs the root alone. |
 | `38-a-restore-places-the-marker-last-behind-the-syncs.md` 24 to 25 and `38-the-root-s-namespace-and-the-engine-files-that-travel-togeth.md` 22 to 24, as the row of `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` reads them: "The first put of a handle syncs the root and the log, and its checkpoint syncs the file where the index has frames not marked as copied" | Under `Full` the first use of a handle, a first put or a first `get`, syncs the log, and its pass syncs the file where the index has frames not marked as copied; the first put syncs the root. The restore's syncs stay the caller's duty. |
 | `38-the-quarantine-and-its-results.md` 14 to 15: "and a later `get` on the compartment opens the file again through the checks; that connection serves reads alone, since the handle puts nothing more" | Where the fault's step stands outside the first-use block, a later `get` opens the file again through the checks and, under `Full` with the block owed and the root in place, runs the block. Where the fault's step is one of the block's three, a `get` of a compartment whose block has not passed on the handle answers the quarantine and opens nothing. |
+| `38-two-durability-modes.md` 28 to 29: "Before a handle's first put into a compartment returns, the handle syncs the root and then, under `Full` alone, the compartment's log through a descriptor of its own"; `38-after-a-failed-sync-inside-commit.md` 7: "the first put of each handle into the compartment syncs the log before it acknowledges anything"; and `225-the-compiled-in-engine-is-built-to-call-fdatasync.md` 34 to 35: "on a compartment's log before the first put of each open of it" | Under `Full` the first use of a handle, a first put or a first `get` whose root comparison holds, syncs the log ahead of any acknowledgment. A put behind a `get` whose block passed syncs the root alone, and the log's sync stands behind that `get`. |
+| `38-two-durability-modes.md` 31 to 32: "The log is the one engine file the adapter opens beside the engine" | Beside a log that holds bytes the adapter also opens the index to read its header, as the row of the crate text above reads. |
+| `294-the-first-use-writes-the-log-again-before-it-copies-a-frame.md` 42 to 44: "a caller's rollback hook on an adopted connection runs at each attempt of a first put under `Full` whose `BEGIN IMMEDIATE` takes the write lock beside a log that holds bytes" | It runs at each attempt of a first use under `Full` whose `BEGIN IMMEDIATE` takes the write lock beside a log that holds bytes, a first `get` whose root comparison holds among them. |
+| `292-a-handle-runs-every-checkpoint-itself-and-each-copies-every.md` 216 to 218: "Beside a reader behind the log's end each retried first put under `Full` releases the unpinned cached pages of the handle's connection, and of its shared cache, since the first use stays owed." | Beside such a reader each retried first use under `Full`, a retried first `get` among them, releases those pages while the first use stays owed. |
+| `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md` 161 to 166: "A handle's first put into a compartment under `Full`, beside a log that holds bytes, takes the engine's checkpoint lock and write lock once and waits for readers" and "the next put into the compartment runs the root's sync and its comparison again, and then the step" | A first `get` under `Full` whose root comparison holds, beside a log that holds bytes, takes those locks as a first put does, and behind a busy step the next put or `get` into the compartment runs the block again. |
 
 The lines 29 to 30 of `263-a-handle-s-first-use-empties-a-log-that-holds-bytes.md`, on a quarantined handle's close,
 stand whole. Its line 4, the first put as the step's place, and line 7 of `38-the-quarantine-and-its-results.md`,
