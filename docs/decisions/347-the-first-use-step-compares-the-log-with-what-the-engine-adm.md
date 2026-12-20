@@ -151,9 +151,11 @@ where the name stands for a regular file and the entry holds no descriptor, and 
 descriptor with a positioned read. Where it finds no entry, where the index's name is gone or stands for no regular
 file, or where the name stands for another file than the entry's descriptor, it refuses. The last share's drop removes the entry and closes its descriptor under the list's lock,
 since a close outside that lock can fall behind a new call's open of a second descriptor. A file-backed store needs
-its own share before admission. If the first metadata lookup fails during adoption, admission retries before reading
-the schema. A second failure returns the metadata error. The index's name is the store file's path with `-shm`
-appended to its bytes; for an adopted connection the path is the file that the engine names. The
+its own share before admission. If the first metadata lookup fails and admission reaches the main-file check, it
+retries before reading the schema. A second failure refuses admission; a connection handed over in a transaction
+keeps its transaction refusal. As required by `from_connection`, the caller keeps the store's name and directory
+entries in place. The crate's function that names the log also names the index by appending `-shm` to the store
+file's path; for an adopted connection this is the path that the engine names. The
 cost is one open descriptor for each store file on which a step ran, while a handle on it is open.
 
 The checks of `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md` stand ahead of the take in `open`,
@@ -391,6 +393,8 @@ The landed entries keep their bytes. Each row quotes a sentence and says how it 
 
 | Sentence | How it reads now |
 |---|---|
+| `36-a-refused-store-keeps-its-files-as-they-were.md`: "The adapter leaves the judgment of a log's frames to the engine" and "`open`'s rustdoc states the rule and its reason." | The whole-page length rule still applies even when SQLite could recover the partial page. The adapter also compares the WAL with the index before the first checkpoint. The length rule is documented under `from_connection`. |
+| The `291` entry: "its close keeps the log, which the next `open` empties." | A later `open` can refuse the retained log. After a comparison refusal, it leaves the WAL and index in place. |
 | The `293` entry, its step 2: "`rewrite` reads the log's frame count with the reading `PRAGMA main.wal_checkpoint(NOOP)`, through the helper `row` of `store.rs`" | The count is the engine's index header's, read under the write lock, and no frame is appended between that read and the write-back. The reading leaves the step, with the entry's sentence that the count is taken ahead of the lock and with its limit 9, "A busy reading": an index header under a writer's update now meets the step's `BEGIN IMMEDIATE` and the engine's own retries. The helper and its statement are private to their module again. |
 | The same entry: "The bound by the file's length covers a peer whose truncating checkpoint emptied the log between the reading and the lock: the write then puts back what the file holds and no byte past it." | Behind such a checkpoint the count under the lock is 0, and the step reads and writes nothing. The bound by the file's length leaves: a log that ends ahead of its admitted frames is refused, with no byte written. |
 | The same entry: "The code judges no frame and holds no checksum." | The step runs the engine's checksum over the log header and the frames it reads, and compares it and the header's salts with what the engine admitted. |

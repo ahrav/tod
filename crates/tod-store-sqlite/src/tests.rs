@@ -8607,8 +8607,23 @@ mod directory_sync {
         #[cfg(target_os = "linux")]
         fn shared_byte(dir: &Path) -> usize {
             let index = fs::metadata(shm(dir)).expect("read the index");
-            let table = fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
-            shared_byte_count(&table, index.dev(), index.ino())
+            let mut count = 0;
+            for entry in fs::read_dir("/proc/self/fd").expect("list the live descriptors") {
+                let entry = entry.expect("read the descriptor entry");
+                let found = match fs::metadata(entry.path()) {
+                    Ok(found) => found,
+                    // Another thread can close an unrelated descriptor during enumeration.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => panic!("read descriptor metadata: {error}"),
+                };
+                if (found.dev(), found.ino()) == (index.dev(), index.ino()) {
+                    let info = Path::new("/proc/self/fdinfo").join(entry.file_name());
+                    let table =
+                        fs::read_to_string(info).expect("read the index descriptor's locks");
+                    count += shared_byte_count(&table, index.dev(), index.ino());
+                }
+            }
+            count
         }
 
         #[cfg(target_os = "linux")]
@@ -8622,7 +8637,7 @@ mod directory_sync {
                 let fields: Vec<&str> = line.split_whitespace().collect();
                 matches!(
                     fields.as_slice(),
-                    [_, "POSIX", _, "READ", pid, file, "128", "128"]
+                    ["lock:", _, "POSIX", _, "READ", pid, file, "128", "128"]
                         if *pid == owner && *file == index
                 )
             };
@@ -8634,7 +8649,7 @@ mod directory_sync {
         fn shared_byte_distinguishes_devices_with_the_same_inode() {
             let owner = std::process::id();
             for (device, expected) in [("abc:10042", 1), ("abd:10042", 0), ("abc:42", 0)] {
-                let row = format!("1: POSIX ADVISORY READ {owner} {device}:37 128 128");
+                let row = format!("lock:\t1: POSIX ADVISORY READ {owner} {device}:37 128 128");
                 assert_eq!(shared_byte_count(&row, 0x100a_bc42, 37), expected, "{row}");
             }
         }

@@ -486,8 +486,8 @@ impl SqliteStore {
     /// For layouts below 2, `SELECT EXISTS` checks the record table. A populated table yields `PopulatedOlderLayout` before any migration step runs.
     ///
     /// A refused connection keeps its close checkpoint disabled for every database, including attachments.
-    /// After `synchronous=FULL` reads back, refusal uses the same empty-log cleanup as `open` if the caller's
-    /// settings permit a close checkpoint and deletion of the log. Earlier refusals leave the sidecars in place.
+    /// A WAL comparison or sync failure leaves the sidecars in place. Other refusals use the same empty-log
+    /// cleanup as `open` after `synchronous=FULL` reads back and the caller's settings permit cleanup.
     ///
     /// `from_connection` takes the store directory as the parent of the connection's path, as the engine names
     /// it, opens that directory's handle before its first read of the file and syncs it at the same point as
@@ -1283,10 +1283,6 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
 }
 
 /// A log reads as absent on `NotFound` alone, and any other error on its metadata is refused at the check's step.
-/// The engine alone judges a log's frames, so a length inside a page is refused as damage, with or without a log
-/// beside it, also where the engine's recovery could rebuild the page from the log. Where the log is absent or
-/// empty, the main file holds every page of the store, so a length short of the page count shows a file that lost
-/// its tail; the engine counts a part page at the end as a page.
 fn check_length(connection: &Connection, main: &Path) -> Result<(), OpenError> {
     const STEP: &str = "check the store file's length";
     if main.as_os_str().is_empty() {
