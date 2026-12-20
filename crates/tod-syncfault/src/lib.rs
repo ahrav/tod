@@ -445,8 +445,11 @@ impl Config {
                 at += got as u64;
             }
         }
-        copy.set_len(length)
-            .unwrap_or_else(fatal("set the durable length"));
+        let stood = copy.metadata().map(|found| found.len()).ok();
+        if stood != Some(length) {
+            copy.set_len(length)
+                .unwrap_or_else(fatal("set the durable length"));
+        }
         let _ = fs::remove_file(marks);
     }
 }
