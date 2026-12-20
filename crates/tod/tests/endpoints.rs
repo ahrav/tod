@@ -3007,13 +3007,17 @@ mod figures_of_a_pass {
                 .append(&support::source(), &support::arrival(id));
             appended.expect("one append");
         }
-        support::pause(&wired.layout, &clock);
-        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 3));
         let at = last(&wired.layout).get();
         let stored = i64::try_from(at).expect("a stored position");
         let connection = support::spool_file(&wired.layout);
         let name = support::source();
         let name = name.as_str().as_bytes();
+        connection.execute(
+            "CREATE TEMP TABLE kept AS SELECT * FROM delivery WHERE source = ?1 AND position > ?2",
+            rusqlite::params![name, stored - 2],
+        ).expect("keep the last two deliveries");
+        support::pause(&wired.layout, &clock);
+        assert!(matches!(stepper.step(), Stepped::Paused(took) if took.stored == 3));
         let lowered = "UPDATE source SET acked = ?2 WHERE name = ?1";
         let lowered = connection.execute(lowered, rusqlite::params![name, stored - 2]);
         assert_eq!(
@@ -3021,20 +3025,19 @@ mod figures_of_a_pass {
             1,
             "the acknowledged position under the cursor"
         );
-        for position in [stored - 1, stored] {
-            let kept = connection.execute(
-                "INSERT INTO delivery (source, position, key, kind, subjects, payload)
-                 VALUES (?1, ?2, x'6b', x'6b', x'', x'')",
-                rusqlite::params![name, position],
-            );
-            assert_eq!(
-                kept.expect("the insert"),
-                1,
-                "a delivery the acknowledgement left"
-            );
-        }
+        let restored = connection.execute("INSERT INTO delivery SELECT * FROM kept", []);
+        assert_eq!(restored.expect("restore the retained deliveries"), 2);
         let acked = wired.opened.spool.acked(&support::source()).expect("acked");
         assert_eq!(acked.get(), at - 2, "the spool reads the planted position");
+        let kept = wired
+            .opened
+            .spool
+            .read(&support::source(), acked, 2)
+            .expect("read the retained deliveries");
+        assert_eq!(
+            kept.arrivals(),
+            [support::arrival("b"), support::arrival("c")]
+        );
         let read = stepper.figures(&wired.opened.spool, tod::serve::run::GateCounts::default());
         let figures_read = (read.unread, read.pending, read.accepted);
         assert_eq!(

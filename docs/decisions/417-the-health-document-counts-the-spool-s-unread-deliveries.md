@@ -25,7 +25,7 @@ appends on its own handle.
 
 The statement is taken because a monitor cannot compute the count from the document: `accepted` is the last
 position less the spool's base, neither the cursor's position nor the acknowledged position stands in the
-document, and `accepted` less `pending` leaves out handled events and dropped repeats. Under a seeking pass that
+document, and `accepted` less `pending` still counts handled events and dropped repeats. Under a seeking pass that
 claims behind each chunk of its take-in, a pass with a task claimable takes at most 30 deliveries ahead of its
 claim, so with a peer that takes seconds a run most of a backlog stands unread in the spool, where neither
 `pending` nor the age counts it. An independent measurement read it through the listener with a peer of 2 s, 24
@@ -56,7 +56,7 @@ behind that pass finds the dead handle and ends the loop with status 1.
 
 The three values come from three reads. The loop's thread alone takes in and acknowledges, so between the reads
 of one pass only the last position can rise: `unread` can fall short by the appends that arrive inside the
-pass's reads, and the next pass counts them.
+pass's reads. The next pass counts those deliveries only if they remain unread when it samples the spool.
 
 ## The two uses of the name
 
@@ -77,9 +77,9 @@ and a deployment's runbook takes its figures from its own feed.
 
 `serve::status::read` reads what is left of the source's range ahead of its last position, as
 `wire::spool_extent` does by the entry `369-a-start-compares-the-stored-cursor-with-the-spool-whole-and.md`:
-once `left` reaches zero, appends cannot advance the last position. An append that lands between the two reads
-then counts in `unread` beside a `left` above 0, and the line never reads `left=0 unread=0 range=ended` over
-the delivery that the append adds. The acknowledged position is read behind both. The order is a ruling of the
+once `left` reaches zero, appends cannot advance the last position. An append between the two reads therefore
+appears in `last` beside a positive `left`. It contributes to `unread` only if neither the sampled cursor nor
+the sampled acknowledgement covers it. The acknowledged position is read behind both extent reads. The order is a ruling of the
 campaign's lead for this ticket.
 
 ## The sentences this entry ends or narrows
