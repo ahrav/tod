@@ -1186,9 +1186,16 @@ fn the_finish_counters_count_an_applied_finishing_commit_alone() {
     }
 }
 
-fn finishing_over(checks: usize, puts_task: bool) -> Scenario {
-    use tod_core::ports::record_store::{Expect, TRANSACTION_BOUND, Transaction};
-    use tod_core::records::Key;
+#[derive(Clone, Copy, Debug)]
+enum FinishPut {
+    None,
+    Leased,
+    Other,
+}
+
+fn finishing_over(checks: usize, put: FinishPut) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, TRANSACTION_BOUND, Transaction};
+    use tod_core::records::{Key, Task, TaskId};
     let mut done = false;
     let role = holder(move |ctx, _, lease| {
         if std::mem::replace(&mut done, true) {
@@ -1202,17 +1209,34 @@ fn finishing_over(checks: usize, puts_task: bool) -> Scenario {
         let mut commit = checked.fold(Transaction::new(), |commit, (key, held)| {
             commit.check(key.clone(), Expect::Version(held.version()))
         });
-        if puts_task {
-            let host = ctx.world().host().record_store();
-            let key = Key::Task(lease.task);
-            let row = host.get(&key).expect("a read").expect("a stored row");
-            commit = commit.put(row.record().clone(), Expect::Version(row.version()));
+        let row = &rows[&Key::Task(lease.task)];
+        match put {
+            FinishPut::None => (),
+            FinishPut::Leased => {
+                commit = commit.put(row.record().clone(), Expect::Version(row.version()));
+            }
+            FinishPut::Other => {
+                let task = snapshot.task(lease.task).expect("the leased task");
+                let id = TaskId::mint(super::STORE_START, 1).expect("a valid time");
+                assert_ne!(id, lease.task);
+                let other = Task::new(
+                    id,
+                    task.serves,
+                    task.scope,
+                    task.compartment,
+                    super::STORE_START,
+                );
+                commit = commit.put(Record::Task(other), Expect::Absent);
+            }
         }
         let store = Arc::clone(ctx.store());
         let answer = ctx.call(finishing(), Some(&lease), |_| {
             let committed = store.commit(commit).map(|_| ());
             committed.map_err(|_| KernelError::Unavailable)
         });
+        if answer.is_ok() {
+            ctx.count("test.finish_applied");
+        }
         Some(taken(answer))
     });
     let mut linked = scenario(vec![vec![pump(), role]], finding_arrival());
@@ -1226,15 +1250,17 @@ fn the_finish_counters_count_a_put_of_the_lease_s_task_and_a_full_commit_from_th
     use tod_core::ports::record_store::TRANSACTION_BOUND;
     let full = TRANSACTION_BOUND - 1;
     let rows = [
-        (1, false, (0, 0)),
-        (full - 1, true, (1, 0)),
-        (full, true, (1, 1)),
+        (1, FinishPut::None, (0, 0)),
+        (full - 1, FinishPut::Leased, (1, 0)),
+        (full, FinishPut::Leased, (1, 1)),
+        (full, FinishPut::Other, (0, 0)),
     ];
-    for (checks, puts_task, expected) in rows {
-        let report = run(finishing_over(checks, puts_task), CASE, 0, Oracle::On);
+    for (checks, put, expected) in rows {
+        let report = run(finishing_over(checks, put), CASE, 0, Oracle::On);
         let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
         let counted = (count(witness::FINISH_COUNTED), count(witness::FINISH_FULL));
-        let label = format!("{checks} checks, a put of the task {puts_task}");
+        let label = format!("{checks} checks, put {put:?}");
+        assert_eq!(count("test.finish_applied"), 1, "{label}");
         assert_eq!(counted, expected, "{label}");
     }
 }
