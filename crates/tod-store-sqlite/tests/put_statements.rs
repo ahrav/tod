@@ -32,7 +32,7 @@ const COMPARED: [&str; 5] = [
     SCHEMA_VERSION,
     SCHEMA,
 ];
-const PASSED: [&str; 4] = ["BEGIN IMMEDIATE", META, DATA_VERSION, SCHEMA_VERSION];
+const REUSED: [&str; 4] = ["BEGIN IMMEDIATE", META, DATA_VERSION, SCHEMA_VERSION];
 const INDEX_COLUMNS: [&str; 15] = [
     "delivery",
     "pending_source",
@@ -281,7 +281,7 @@ fn a_put_under_a_version_runs_the_statements_of_the_row_it_meets() {
     let mut ahead: &[&str] = &COMPARED;
     for (name, record, held, answer, steps) in rows {
         assert_eq!(put(&handle, record, held, ahead), (answer, steps), "{name}");
-        ahead = &PASSED;
+        ahead = &REUSED;
         assert_eq!(fault_of(&handle.0), None, "{name}");
         if name == "an event at the held version" {
             kept_cells = Some(cells(&dir, &taken_key));
