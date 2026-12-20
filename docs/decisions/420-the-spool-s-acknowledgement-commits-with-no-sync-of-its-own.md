@@ -98,10 +98,20 @@ call on a marked handle answers the closed handle's text and leaves `last` and `
 Each row of B reads the handle's `connection` slot behind the answer of `ack` and ahead of `is_dead`; the
 mutation step added that reading. `is_dead` calls `lock`, and `lock` drops the connection of a handle whose
 `lowered` stands, so the slot's reading is the one that holds that `settle` closed the connection inside the call.
+J and K are two cases of that file that the step of round 1's fixes added:
+`a_call_that_unwinds_inside_its_lowered_section_closes_its_handle_at_the_next_call` and
+`an_ack_found_old_under_the_write_lock_on_a_synced_handle_sets_full_back_or_closes_its_handle`. J plants a panic at
+the log's metadata read inside the lowered section of a handle that has appended: behind the unwind `lowered`
+stands, the lock is poisoned and the connection reads `NORMAL`, and the handle's next call answers the closed
+handle's text. K has a peer acknowledge through the same position at the caller's `BEGIN`, so the caller's
+acknowledgement is found old under the write lock behind its lowering: where the set-back passes, the answer is
+`Ok` with `FULL` read back and the handle kept; where an authorizer denies it, the answer is `OutcomeUnknown`,
+"set synchronous to FULL failed with code 23", and the handle closes. Each row of K reads the peer's position by
+a new handle.
 
 | Condition | Where the form meets it | Held by |
 |---|---|---|
-| 1. The level is lowered and set back inside the handle's one lock, and the lock is released only with `FULL` read back or the connection closed | the set-back on every return, `Fault::Lowered`, and the mark `lowered` that `lock` reads for `run` and `is_dead`: a call that unwinds inside its lowered section releases the lock with the mark standing, and the handle's next call closes it | B; C; D; G; I; the landed case of a full log whose rollback fails |
+| 1. The level is lowered and set back inside the handle's one lock, and the lock is released only with `FULL` read back or the connection closed | the set-back on every return, `Fault::Lowered`, and the mark `lowered` that `lock` reads for `run` and `is_dead`: a call that unwinds inside its lowered section releases the lock with the mark standing, and the handle's next call closes it | B; C; D; G; I; J; K; the landed case of a full log whose rollback fails |
 | 2. `append` commits at `FULL` on every path, with a unit test that reads `FULL` after an acknowledgement that passed, one that was refused, one that met a busy lock and one that failed | `append` gains no statement; a lowered acknowledgement returns at `FULL` or with its handle closed; a section that did not reach its set-back closes the handle at its next call | A; C, its third list; D |
 | 3. `FULL` stands before any checkpoint statement behind the commit | `run`'s order | C, at a lowered threshold; F, at the truncating checkpoint |
 | 4. `acked` and the delete stay one transaction | the transaction's statements keep their lines | landed: `ack_is_old_or_new_and_releases_nothing_early`, `append_and_ack_each_commit_once` |
@@ -194,7 +204,7 @@ compiles it in, each read from the engine's source and from its page on the sett
 - The two statements on the level take effect as the engine prepares them, run no transaction and expire no
   compiled statement.
 
-A change of the engine's version lands only with the nine cases passing and the trace below repeated.
+A change of the engine's version lands only with the eleven cases passing and the trace below repeated.
 
 ## A call that did not reach its set-back
 
@@ -202,14 +212,14 @@ A call that unwinds inside its lowered section leaves `lowered` standing and the
 The handle's next call, or `is_dead`, reads the mark in `lock`, drops the connection inside the lock, and the call
 answers `Unavailable`, "the spool handle closed after an engine error"; so does every later call. The mark and no
 catch holds this: an argument that no call of the section can panic would leave condition 2 unchecked, and a
-set-back in a drop guard cannot report its own failure.
+set-back in a drop guard cannot report its own failure. J holds this for a panic planted at the log's metadata
+read inside the section.
 
 ## What no case observes
 
 No case of this entry observes a sync call or its absence; a power loss behind an unsynced acknowledgement; a
 failed sync of the log; a lowering that fails with the engine's busy code, whose handle is kept; the set-back
-behind a refused commit, whose handle closes; an acknowledgement found old under the write lock; a panic inside a
-lowered section, of which D sets the mark alone; a second process on the spool; and the gain. The trace below, the
+behind a refused commit, whose handle closes; a second process on the spool; and the gain. The trace below, the
 independent measurement and the measure gate carry the first three and the last. Of the three, the trace ran this
 change's code; the independent measurement's rows ran on the scratch form that its section names, and its rows
 over this branch, like the gate's readings, are pending. No measure times a producer's `append` beside a running
@@ -221,6 +231,8 @@ statement on the level and that a repeat or a refusal leaves a handle unsynced, 
 of the truncating checkpoint, G the answer of a lowering that an authorizer denies, with the set-back behind it
 and the handle closed, and H that a reading of the acknowledged position, a read, an append refused for its
 payload's length, an append that finds no room and an acknowledgement that finds no room leave a handle unsynced.
+J holds the unwind inside a lowered section, and K the set-back behind an acknowledgement found old under the
+write lock, with the handle closed where that set-back is denied.
 
 ## The span's syncs at the base and at the head
 
