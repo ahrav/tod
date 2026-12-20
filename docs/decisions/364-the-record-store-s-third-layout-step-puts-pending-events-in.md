@@ -174,13 +174,11 @@ binary's step will meet stores that stand, and this step is the first that chang
   and the pages that hold the expanded schema. For that layout alone the budget reserves 64 additional frames.
   At 512-byte pages and UTF-8, a ten-page layout-1 store produced 25 frames against 21 without that reserve.
   The reopen case checks the combined migration at all eight SQLite page sizes and all three database encodings.
-  Where the budget passes
-  the bytes the guard admits it refuses the step with `OpenError::LogBudget`, which names the step, the budget
-  and the guard's bytes; the store stays at layout 2 with every byte of its file as it was, and a second `open`
-  is refused the same way. Below the budget the step runs as stated above, and the log it leaves passes the guard
-  at the next `open`; the log that a killed step left counts at nothing there, since that `open` checks the budget
-  without the log, in the read transaction of the checks that found the step pending, empties the log, and checks
-  the budget again under the write lock ahead of the step. The factor rests on two runs on one host: a store of
+  If the budget exceeds the guard's limit, `OpenError::LogBudget` gives the step, the estimated bytes and the
+  limit. The store keeps its starting layout. At layout 1 the estimate includes the existing log. At layout 2,
+  `open` first checks the estimate without the log in the read transaction that found the step pending. If it
+  fits, `open` empties the log and checks the budget again under the write lock. This lets a layout-2 store
+  reopen after an interrupted migration left uncommitted frames. The factor rests on two runs on one host: a store of
   layout 2 of 2,000 subjects, 73 pages of
   4,096 bytes, whose step left a log of 84 frames, 1.15 frames a page, where the budget counts 147; and a store of
   500 subjects and 200 pending events with bodies longer than a page, on overflow pages, 464 pages, whose step, with
