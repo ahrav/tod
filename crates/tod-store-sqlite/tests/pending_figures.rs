@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
-use rusqlite::ffi::{self, SQLITE_IOERR};
-use rusqlite::hooks::Wal;
+use rusqlite::ffi::{self, SQLITE_AUTH, SQLITE_IOERR};
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization, Wal};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction,
@@ -317,5 +317,53 @@ fn behind_a_commit_of_unknown_outcome_the_summary_counts_anew() {
         "the quarantined handle's next summary"
     );
     drop((store, second));
+    case.remove();
+}
+
+#[test]
+fn a_failed_read_of_the_version_behind_the_kept_update_is_a_fault_at_the_put() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "pending-version");
+    let dir = case.store("store");
+    let held = event(1, &source("source-a"), AT);
+    let store = SqliteStore::create(&dir, fixed()).expect("create");
+    assert_eq!(put(&store, &held, Expect::Absent), Ok(()), "the event lands");
+    drop(store);
+    let (seen, armed) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicBool::new(false)));
+    let (sink, gate, mut selecting) = (Arc::clone(&seen), Arc::clone(&armed), false);
+    let deny = move |context: AuthContext<'_>| {
+        match context.action {
+            AuthAction::Select => selecting = true,
+            AuthAction::Read {
+                table_name: "record",
+                column_name: "version",
+            } if gate.load(Ordering::SeqCst) => {
+                sink.lock().expect("the reads").push(selecting);
+                if selecting {
+                    return Authorization::Deny;
+                }
+            }
+            AuthAction::Read { .. } => {}
+            _ => selecting = false,
+        }
+        Authorization::Allow
+    };
+    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+    connection
+        .authorizer(Some(deny))
+        .expect("install the authorizer");
+    let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
+    let mut handled = held.clone();
+    handled.status = EventStatus::Handled;
+    armed.store(true, Ordering::SeqCst);
+    let answer = put(&store, &handled, Expect::Version(5));
+    armed.store(false, Ordering::SeqCst);
+    assert_eq!(answer, Err(CommitError::Unavailable), "the put's answer");
+    let fault = store.fault().map(|fault| (fault.phase(), fault.code()));
+    assert_eq!(fault, Some((Phase::Put, SQLITE_AUTH)), "the put's fault");
+    let seen = std::mem::take(&mut *seen.lock().expect("the reads"));
+    let denied = seen.iter().filter(|denied| **denied).count();
+    let reads = (seen.first().copied(), seen.last().copied(), denied);
+    assert_eq!(reads, (Some(false), Some(true), 1), "the kept update's read, then the denied one");
+    drop(store);
     case.remove();
 }
