@@ -8597,6 +8597,10 @@ mod cq_17_a_root_has_one_owning_process {
 
     #[test]
     fn a_word_beside_the_entry_restoring_ends_at_status_1_and_opens_nothing() {
+        if reran_alone("a_word_beside_the_entry_restoring_ends_at_status_1_and_opens_nothing") {
+            return;
+        }
+
         let case = Case::new("serve-own-restoring");
         let layout = case.layout();
         assert_eq!(start(&case), 0);
