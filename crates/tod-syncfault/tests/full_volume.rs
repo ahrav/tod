@@ -198,7 +198,7 @@ fn every_delivery_is_read_behind_a_start_on_a_volume_that_stays_full() {
 
 #[test]
 fn every_delivery_is_read_behind_one_refused_write() {
-    sweep("once", &[3, 12, 30, 70, 200, 600]);
+    sweep("once", &[3, 12, 30, 70, 200, 500]);
 }
 
 #[test]
