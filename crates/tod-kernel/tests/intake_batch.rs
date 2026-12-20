@@ -255,10 +255,11 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
         .intake(&rig.source, 8)
         .expect("the repeats are taken");
     assert_eq!((outcome.stored.len(), outcome.duplicates), (0, 2));
+    let read = |key: &str| Call::GetWithin(compartment, ContentHash::of(key.as_bytes()), 0);
     assert_eq!(
-        locked(&batches.calls).len(),
-        1,
-        "a chunk of repeats alone makes no blob call"
+        locked(&batches.calls)[1..],
+        [read("a"), read("c")],
+        "a chunk of repeats alone makes one bounded read for each repeat and no write"
     );
     push(&rig, &["d"]);
     let outcome = kernel
@@ -283,7 +284,10 @@ fn a_chunk_stores_its_pending_payloads_by_one_batch_ahead_of_its_commit() {
     assert_eq!(
         locked(&batches.calls)[1..],
         [
+            read("a"),
+            read("c"),
             Call::Batch(compartment, vec![b"d".to_vec()], 3),
+            read("a"),
             Call::Batch(compartment, vec![b"e".to_vec(), b"f".to_vec()], 4),
         ],
         "a chunk with one new payload is one batch of that payload, a chunk with a repeat ahead of two new \
