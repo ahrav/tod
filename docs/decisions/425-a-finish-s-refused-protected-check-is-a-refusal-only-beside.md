@@ -89,7 +89,9 @@ which reads a link's kind or a result's state, and against the kernel's `protect
 judgment, so the rig states the check itself. The module `roles/reviewer.rs` against more moves of the `Operator`
 of `424-an-operator-slot-moves-scope-rows-and-the-call-rule-admitted.md`: the operator moves one row and restores
 it at its next step, while each trip of the reviewer moves two rows and the results in an order that `next` leads
-back; the reviewer shares the operator's question of open work through `operator::open_work`.
+back; the reviewer shares the operator's question of open work through `operator::open_work`. The operator and
+the reviewer run in separate worlds: each writes a scope row's whole authority from its own model, and the first
+case that runs both in one world makes each derive the new authority from the row as read.
 
 **What this entry judges, and what waits.** It judges a refused finish alone. A finish that commits beside a
 state that fails the check is judged by a call rule on a committed finish, which waits with a later unit, with
