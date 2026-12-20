@@ -107,6 +107,10 @@ impl World {
         world
     }
 
+    pub fn kernel_worker(&self) -> WorkerId {
+        WorkerId::mint(at(), 0x300).expect("the start lies inside the id range")
+    }
+
     pub fn home(&self, principal: &str) -> CompartmentId {
         CompartmentId::of(self.scopes[principal])
     }

@@ -760,3 +760,66 @@ fn a_second_scope_in_the_chain_adds_two_gets_to_each_gate_read() {
     assert_eq!((walk.gate_reads, walk.gets), (3, 2 * 9 + 8));
     assert_eq!((reread.gate_reads, reread.gets), (2, 2 * 9));
 }
+
+#[test]
+fn under_a_lease_taken_ahead_of_the_walk_the_gate_still_commits_its_fact_and_the_put_is_fenced() {
+    let mut rig = rig(|_| {});
+    let gate = rig.gate.clone();
+    let backed = gate.backed().expect("a gate over the kernel");
+    let (before, version) = rig.task(ANA);
+    let peer_id = WorkerId::mint(at(), 0x301).expect("the start lies inside the id range");
+    {
+        let world = backed.world();
+        world.memory.record_store().advance(LEASE_TERM_MS + 1);
+        let peer = Kernel::new(world.memory.ports(), peer_id);
+        peer.claim(before.id)
+            .expect("the peer takes the expired lease");
+    }
+    let seen = rig.step(ANA, &need(&ALL, 9));
+    assert_eq!(seen.error, Some(KernelError::LeaseLost));
+    assert!(seen.cancelled && seen.items.is_empty());
+    let (after, moved) = rig.task(ANA);
+    assert_eq!(
+        facts(&after),
+        (false, true),
+        "the gate's unfenced commit stands"
+    );
+    assert_eq!(after.lease_holder, Some(peer_id));
+    assert_eq!(moved, version + 2, "the peer's grant and the gate's fact");
+    let walk = seen.spent[Phase::Walk as usize];
+    assert_eq!((walk.gate_reads, walk.commits), (3, 1));
+    assert_eq!(
+        reads(&rig.world),
+        RANKED[..1],
+        "one Read left ahead of the fenced put"
+    );
+}
+
+#[test]
+fn a_renewal_between_the_read_of_the_task_row_and_the_put_is_met_by_one_more_pass() {
+    let mut rig = rig(|_| {});
+    let gate = rig.gate.clone();
+    let backed = gate.backed().expect("a gate over the kernel");
+    let (_, version) = rig.task(ANA);
+    {
+        let world = backed.world();
+        let renewing = Kernel::new(world.memory.ports(), world.kernel_worker());
+        let lease = world.leases[ANA].clone();
+        let mut renewed = false;
+        let hook = move |put: &Transaction| {
+            if fenced(put) && !renewed {
+                renewed = true;
+                renewing.renew(&lease).expect("the holder renews its lease");
+            }
+        };
+        world.store.hooks().before_commit = Some(Box::new(hook));
+    }
+    let seen = rig.step(ANA, &need(&[NOTES], 9));
+    assert_eq!(seen.error, None);
+    assert_eq!(seen.items.len(), 3);
+    let (after, moved) = rig.task(ANA);
+    assert_eq!(facts(&after), (true, false));
+    assert_eq!(moved, version + 2, "the renewal and the put");
+    let put = seen.spent[Phase::Expose as usize];
+    assert_eq!((put.gets, put.commits, put.refused), (4, 1, 1));
+}
