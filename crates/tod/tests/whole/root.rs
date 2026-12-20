@@ -76,6 +76,7 @@ pub const KILL_NAME: &str = "TOD_WHOLE_KILL_NAME";
 pub const CAP: &str = "TOD_WHOLE_CAP";
 pub const REFUSE_SPEND: &str = "TOD_WHOLE_REFUSE_SPEND";
 pub const RETOOL: &str = "TOD_WHOLE_RETOOL";
+pub const RECALL: &str = "TOD_WHOLE_RECALL";
 pub const ADAPTERS: &str = "TOD_WHOLE_ADAPTERS";
 pub const FAULT: &str = "TOD_WHOLE_FAULT";
 pub const LOSE_SUBMIT: &str = "TOD_WHOLE_LOSE_SUBMIT";

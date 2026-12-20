@@ -260,6 +260,7 @@ pub fn run(root: &Path) -> i32 {
         .env(PLAN, plan);
     let pass = |launch: Launch, name: &str| launch.env(name, std::env::var(name).unwrap_or_default());
     let launch = pass(launch, crate::agent::WORK);
+    let launch = pass(launch, crate::RECALL);
     let launch = pass(launch, crate::agent::THINK);
     let launch = pass(launch, crate::agent::STEP_EVERY);
     let launch = pass(launch, crate::agent::HANDLE_FIRST);

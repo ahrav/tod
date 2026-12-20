@@ -212,16 +212,40 @@ pub fn play(root: &Path) -> ! {
                 park("park-again", vec![]);
             }
             Some(call) => {
-                let read = RunRequest::JobRead {
-                    job: call.correlation_id,
-                    from: 0,
-                    max: 64,
+                let recall = std::env::var(crate::RECALL).is_ok_and(|set| !set.is_empty());
+                let settled = |call: &&tod_core::records::Wait| call.state == WaitState::Completed;
+                let newest_first: Vec<CorrelationId> = if recall {
+                    let ids = context.waits.iter().filter(settled).map(|call| call.correlation_id);
+                    ids.rev().collect()
+                } else {
+                    vec![call.correlation_id]
                 };
-                match ask(root, &read) {
-                    RunReply::JobLog { bytes, next } => {
-                        note(root, &format!("job log {} bytes, next {next}", bytes.len()));
+                let mut read_one = false;
+                for job in newest_first {
+                    let read = RunRequest::JobRead {
+                        job,
+                        from: 0,
+                        max: 64,
+                    };
+                    match ask(root, &read) {
+                        RunReply::JobLog { bytes, next } => {
+                            note(root, &format!("job log {} bytes, next {next}", bytes.len()));
+                            read_one = true;
+                            break;
+                        }
+                        RunReply::Refused(RunRefusal::Invalid) if recall => {
+                            note(root, &format!("job log refused, job {job}"));
+                        }
+                        other => refused(root, "log", &other),
                     }
-                    other => refused(root, "log", &other),
+                }
+                if !read_one {
+                    if state(WaitState::Open).is_some() {
+                        park("park-again", vec![]);
+                    }
+                    note(root, "calling again behind a refused read");
+                    call_tool();
+                    park("park-recall", std::mem::take(&mut pending));
                 }
                 if agent {
                     model_turn(2);
