@@ -55,6 +55,7 @@ fn sums(form: Form) -> Sums {
             sum.gate_differs += extra.gate_differs;
             sum.restricted += extra.restricted;
             sum.behind_check += extra.behind_check;
+            sum.behind_move += extra.behind_move;
             for (at, met) in extra.met.iter().enumerate() {
                 sum.met[at] += met;
             }
@@ -76,8 +77,9 @@ fn the_seeded_walk_hands_on_nothing_that_the_gate_the_classes_or_a_failed_check_
         extra.gate_differs,
         extra.restricted,
         extra.behind_check,
+        extra.behind_move,
     ];
-    assert_eq!(forbidden, [0; 5]);
+    assert_eq!(forbidden, [0; 6]);
     assert!(
         extra.met[..15].iter().all(|met| *met > 0),
         "{:?}",
@@ -92,6 +94,9 @@ fn each_other_reading_shows_in_the_walk_where_the_built_form_shows_none() {
     assert!(skips.gate_denies > 0 && skips.gate_differs > 0);
     let keeps = sums(Form::RecordsKeepAtMoved).extra;
     assert!(keeps.behind_check > 0);
+    let unchecked = sums(Form::RecordsNoLastCheck).extra;
+    assert!(unchecked.behind_move > 0);
+    assert!(built.extra.met[16] > 0);
     let fills = sums(Form::RecordsFillToLimit).extra;
     assert!(built.extra.met[5] > 0);
     assert_eq!(fills.met[5], 0);

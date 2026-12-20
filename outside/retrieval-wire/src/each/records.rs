@@ -15,7 +15,7 @@ use crate::world::{Event, Link};
 pub const CALL: Tick = 4;
 
 /// `MET[i]` names the event whose counter is `Records::met[i]`.
-pub const MET: [&str; 16] = [
+pub const MET: [&str; 17] = [
     "a candidate walk",
     "a claim that the gate denies in the walk",
     "candidates that the class of the own source keeps in the host",
@@ -32,6 +32,7 @@ pub const MET: [&str; 16] = [
     "a refresh that answers changed again",
     "a denied Read behind content of its source",
     "the switch off in a call that also met a denied Read",
+    "a check ahead of the result that fails",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -42,8 +43,9 @@ pub struct Records {
     pub(super) fills_to_limit: bool,
     pub(super) reads_when_late: bool,
     pub(super) keeps_at_off: bool,
+    pub(super) skips_last_check: bool,
     /// `met[i]` counts the times the event `MET[i]` occurred.
-    pub met: [u64; 16],
+    pub met: [u64; 17],
     pub fell_back: Vec<Key>,
     pub refreshed: Vec<(Source, Key)>,
     pub slack: Tick,
@@ -71,6 +73,9 @@ struct Call<'a> {
     items: Vec<Item>,
     more: bool,
     covered: bool,
+    memory: Vec<Source>,
+    read: bool,
+    failed: bool,
 }
 
 enum Used {
@@ -113,6 +118,11 @@ impl Each {
         self.by.records.keeps_at_off = true;
         self
     }
+
+    pub fn with_no_last_check(mut self) -> Self {
+        self.by.records.skips_last_check = true;
+        self
+    }
 }
 
 impl Each {
@@ -139,6 +149,9 @@ impl Each {
             items: Vec::new(),
             more: false,
             covered: false,
+            memory: Vec::new(),
+            read: false,
+            failed: false,
         };
         if need.sources.contains(&OWN) {
             self.walked(&mut call);
@@ -146,6 +159,7 @@ impl Each {
         call.deadline = link.now() + CALL * need.wait + self.by.records.slack;
         self.provided(link, session, &mut call);
         self.held = None;
+        self.last_check(&mut call);
         self.fallback(&mut call);
         let met = &mut self.by.records.met;
         met[5] += u64::from(call.items.len() > need.limit);
@@ -155,6 +169,20 @@ impl Each {
             more: call.more,
         };
         self.conclude(need, evidence, call.lacks.0)
+    }
+
+    fn last_check(&mut self, call: &mut Call) {
+        let records = &mut self.by.records;
+        let same = call.gate.identity(call.principal) == call.principal;
+        let skips = records.skips_last_check || records.keeps_at_moved;
+        if !call.read || call.failed || skips || (same && call.gate.reads_home()) {
+            return;
+        }
+        records.met[16] += 1;
+        call.items.retain(|item| item.source == OWN);
+        for source in std::mem::take(&mut call.memory) {
+            call.lacks.put(source, Lacking::Denied);
+        }
     }
 
     fn walked(&mut self, call: &mut Call) {
@@ -407,6 +435,7 @@ impl Each {
 impl Each {
     fn consumed(&mut self, link: &mut dyn Link, call: &mut Call, hits: &[Hit], granted: &[Source]) {
         let memory: Vec<Source> = granted.iter().copied().filter(|at| *at != OWN).collect();
+        call.memory = memory.clone();
         let (mut denied, mut stopped) = (BTreeSet::new(), None);
         let (mut off, mut moved, mut left_late) = (false, false, false);
         for hit in hits {
@@ -427,7 +456,10 @@ impl Each {
                 memory.iter().for_each(|at| call.lacks.put(*at, why));
             };
             match self.one(link, call, hit) {
-                Used::Item(item) => call.items.push(item),
+                Used::Item(item) => {
+                    call.read = true;
+                    call.items.push(item);
+                }
                 Used::Gap(why) => call.lacks.put(source, why),
                 Used::Denied => {
                     let held = call.items.iter().any(|item| item.source == source);
@@ -452,6 +484,7 @@ impl Each {
                 Used::Moved => {
                     self.by.records.met[10] += 1;
                     (moved, stopped) = (true, Some(Lacking::Denied));
+                    call.failed = true;
                     every(call, Lacking::Denied);
                 }
                 Used::Late => {

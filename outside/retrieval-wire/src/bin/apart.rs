@@ -66,7 +66,7 @@ fn main() -> std::io::Result<()> {
 
 fn tie_rows(rounds: u64, seed: u64, tick: u64, form: u64) -> std::io::Result<()> {
     use retrieval_wire::seeded::apart::{Form, tie};
-    let form = Form::ALL[(form as usize).clamp(4, 9)];
+    let form = Form::ALL[(form as usize).clamp(4, 10)];
     let served = retrieval_wire::apart::served::Served::spawn(&served()?, tick)?;
     let tally = tie::rounds(&served, &ports()?, form, (rounds, seed))?;
     println!("tie\tform\ttick ms\tseed\trounds\torder\trounds of that order\thanded");

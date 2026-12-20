@@ -36,10 +36,11 @@ pub enum Form {
     RecordsFillToLimit,
     RecordsReadWhenLate,
     RecordsKeepAtOff,
+    RecordsNoLastCheck,
 }
 
 impl Form {
-    pub const ALL: [Form; 10] = [
+    pub const ALL: [Form; 11] = [
         Form::TwoReads,
         Form::OneRead,
         Form::Companion,
@@ -50,6 +51,7 @@ impl Form {
         Form::RecordsFillToLimit,
         Form::RecordsReadWhenLate,
         Form::RecordsKeepAtOff,
+        Form::RecordsNoLastCheck,
     ];
 
     pub fn name(self) -> &'static str {
@@ -66,6 +68,7 @@ impl Form {
             Form::RecordsFillToLimit => "by the records, the fallback fills the limit's rest",
             Form::RecordsReadWhenLate => "by the records, Reads sent behind a late reply",
             Form::RecordsKeepAtOff => "by the records, memories kept behind the switch",
+            Form::RecordsNoLastCheck => "by the records, with no check ahead of the result",
         }
     }
 
@@ -89,6 +92,7 @@ impl Form {
             Form::RecordsFillToLimit => records(each).filling_to_the_limit(),
             Form::RecordsReadWhenLate => records(each).reading_when_late(),
             Form::RecordsKeepAtOff => records(each).keeping_memories_at_off(),
+            Form::RecordsNoLastCheck => records(each).with_no_last_check(),
         }
     }
 }

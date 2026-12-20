@@ -45,7 +45,7 @@ impl Asked {
             third: number(5, 2) == 3,
             lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
-            form: Form::ALL[(number(8, 0) as usize).min(9)],
+            form: Form::ALL[(number(8, 0) as usize).min(10)],
         }
     }
 }
@@ -81,7 +81,7 @@ struct Tally {
     wrong_refreshed: u64,
     unlike_form: [u64; 2],
     more: [u64; 8],
-    met: [u64; 16],
+    met: [u64; 17],
     ties: [u64; 7],
     traces: Vec<String>,
 }

@@ -363,6 +363,25 @@ fn a_check_ahead_of_a_read_that_fails_ends_the_reads_and_drops_the_memories_read
 }
 
 #[test]
+fn a_move_inside_the_last_read_is_met_by_one_more_check_ahead_of_the_result() {
+    for change in [Change::Move(BEN), Change::Narrow] {
+        let lay = move |_: &mut World, gate: &Gate| gate.lay(Kind::Read(5), change);
+        let seen = play(&need("orion", &ALL, 9), lay);
+        assert_eq!(reads(&seen.world), RANKED[..5], "{change:?}");
+        assert_eq!(seen.items, RANKED[5..], "{change:?}");
+        let denied = [NOTES, MAIL].map(|source| (source, Lacking::Denied));
+        assert_eq!(seen.gaps, denied, "{change:?}");
+        assert!(seen.gate.held().exposed);
+    }
+    let skips: Form = |each| each.with_no_last_check();
+    let seen = play_as(ANA, &need("orion", &ALL, 9), skips, |_, gate| {
+        gate.lay(Kind::Read(5), Change::Move(BEN));
+    });
+    assert_eq!(seen.items, RANKED);
+    assert_eq!(seen.gaps, []);
+}
+
+#[test]
 fn behind_a_late_reply_no_read_is_sent_and_each_source_with_a_key_left_holds_the_gap() {
     let slow = |world: &mut World, _: &Gate| world.provider.controls.delay = 6;
     let seen = play(&need("orion", &ALL, 9), slow);

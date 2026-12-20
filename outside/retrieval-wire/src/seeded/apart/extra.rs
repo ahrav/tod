@@ -9,7 +9,7 @@ use crate::wire::{Key, OWN};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Extra {
-    pub met: [u64; 16],
+    pub met: [u64; 17],
     pub by_change: u64,
     pub by_fallback: u64,
     pub otherwise: u64,
@@ -54,7 +54,7 @@ pub fn weigh(
     provider: &Provider,
     need: &Need,
     verdict: &Verdict,
-    (records, before): (&Records, [u64; 16]),
+    (records, before): (&Records, [u64; 17]),
 ) -> Extra {
     let mut extra = Extra {
         met: std::array::from_fn(|at| records.met[at] - before[at]),
