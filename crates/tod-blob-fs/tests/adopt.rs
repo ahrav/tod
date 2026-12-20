@@ -714,4 +714,79 @@ mod adopt {
         drop(store);
         dir.finish();
     }
+
+    #[test]
+    fn adopt_refuses_a_second_name_and_sweeps_a_builders_private_name() {
+        use std::os::unix::fs::MetadataExt;
+        let at = compartment(312);
+        let payload: &[u8] = b"the payload of the adopted file";
+        let linked = OpenError::Unsupported {
+            check: "refuse a linked compartment's file",
+        };
+        for (row, names, inside, admits) in [
+            ("alias inside", &["alias.db"][..], true, false),
+            ("alias outside", &["alias.db"], false, false),
+            ("malformed", &[".new-x.db"], true, false),
+            ("one leftover", &[".new-12-34.db"], true, true),
+            (
+                "two leftovers",
+                &[".new-12-34.db", ".new-12-35.db"],
+                true,
+                true,
+            ),
+            ("mixed names", &[".new-12-34.db", "alias.db"], true, false),
+        ] {
+            let (dir, root) = stored(&format!("adopt_beside_{row}"), at, payload);
+            let outside = dir.owner_dir(dir.join("outside"));
+            let file = file_of(&root, at);
+            let aliases: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let alias = dir.made_file(if inside { &root } else { &outside }.join(name));
+                    fs::hard_link(&file, &alias).expect("link another name to the file");
+                    alias
+                })
+                .collect();
+            let before = (
+                crate::scratch::listing(&root),
+                crate::scratch::listing(&outside),
+            );
+            let store = open(&root);
+            let answered = store.adopt(at, engine_open(&file));
+            let links = fs::symlink_metadata(&file).expect("read the file").nlink();
+            if admits {
+                assert_eq!(answered, Ok(()), "{row}");
+                assert!(
+                    aliases.iter().all(|path| fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)),
+                    "{row}: every private name is gone"
+                );
+                assert_eq!(links, 1, "{row}: the file keeps one name");
+            } else {
+                assert_eq!(answered, Err(linked.clone()), "{row}");
+                assert!(
+                    (
+                        crate::scratch::listing(&root),
+                        crate::scratch::listing(&outside)
+                    ) == before,
+                    "{row}: every name and byte as found"
+                );
+                for alias in aliases {
+                    fs::remove_file(alias).expect("remove the planted name");
+                }
+                assert_eq!(
+                    store.adopt(at, engine_open(&file)),
+                    Ok(()),
+                    "{row}: one name"
+                );
+            }
+            assert_eq!(
+                store.get(at, &ContentHash::of(payload)),
+                Ok(Some(payload.to_vec())),
+                "{row}: the payload reads"
+            );
+            drop(store);
+            dir.finish();
+        }
+    }
 }
