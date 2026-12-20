@@ -544,6 +544,9 @@ pub enum IndexEntry {
     ClaimableFrom(Timestamp),
     /// An `Open` wait holds the entry of its deadline.
     OpenWaitDeadline(Timestamp),
+    /// A task with an [`IndexEntry::ClaimableFrom`] time and `grants_since_step` at or above
+    /// [`crate::verbs::RESTART_BOUND`] holds the entry at that time.
+    AtRestartBound(Timestamp),
     /// Every source cursor holds the `Source` index entry.
     Source,
 }
@@ -563,7 +566,7 @@ impl IndexEntry {
             Self::OperationTask(_) => RecordKind::Operation,
             Self::OwnerLinkTo(_) => RecordKind::Link,
             Self::ResultOf(_) => RecordKind::Claim,
-            Self::ChildOf(_) | Self::ClaimableFrom(_) => RecordKind::Task,
+            Self::ChildOf(_) | Self::ClaimableFrom(_) | Self::AtRestartBound(_) => RecordKind::Task,
             Self::Source => RecordKind::SourceCursor,
         }
     }
@@ -594,6 +597,8 @@ pub enum DueIndex {
     ClaimableFrom,
     /// The waits by [`IndexEntry::OpenWaitDeadline`].
     OpenWaitDeadline,
+    /// The index orders tasks with `grants_since_step >= RESTART_BOUND` by their [`IndexEntry::ClaimableFrom`] time.
+    AtRestartBound,
 }
 
 impl DueIndex {
@@ -601,7 +606,7 @@ impl DueIndex {
     #[must_use]
     pub const fn kind(self) -> RecordKind {
         match self {
-            Self::ClaimableFrom => RecordKind::Task,
+            Self::ClaimableFrom | Self::AtRestartBound => RecordKind::Task,
             Self::OpenWaitDeadline => RecordKind::Wait,
         }
     }
@@ -614,7 +619,8 @@ impl DueIndex {
             .into_iter()
             .find_map(|entry| match (self, entry) {
                 (Self::ClaimableFrom, IndexEntry::ClaimableFrom(at))
-                | (Self::OpenWaitDeadline, IndexEntry::OpenWaitDeadline(at)) => Some(at),
+                | (Self::OpenWaitDeadline, IndexEntry::OpenWaitDeadline(at))
+                | (Self::AtRestartBound, IndexEntry::AtRestartBound(at)) => Some(at),
                 _ => None,
             })
     }
@@ -653,7 +659,11 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
                 .map(IndexEntry::ChildOf)
                 .into_iter()
                 .collect();
-            entries.extend(claimable_from(task).map(IndexEntry::ClaimableFrom));
+            let claimable = claimable_from(task);
+            entries.extend(claimable.map(IndexEntry::ClaimableFrom));
+            if task.grants_since_step >= crate::verbs::RESTART_BOUND {
+                entries.extend(claimable.map(IndexEntry::AtRestartBound));
+            }
             entries
         }
         Record::Operation(operation) => vec![IndexEntry::OperationTask(operation.task)],
@@ -677,7 +687,9 @@ pub fn index_entries(record: &Record) -> Vec<IndexEntry> {
     }
 }
 
-/// The timestamp of `task`'s [`IndexEntry::ClaimableFrom`] entry, if it holds one.
+/// The timestamp of `task`'s [`IndexEntry::ClaimableFrom`] entry, if it holds one. A task at or above the restart
+/// bound with a [`IndexEntry::ClaimableFrom`] entry also holds an [`IndexEntry::AtRestartBound`] entry at that
+/// timestamp.
 fn claimable_from(task: &Task) -> Option<Timestamp> {
     match task.state {
         TaskState::Pending | TaskState::Running => match task.lease_expires_at {
@@ -3510,7 +3522,9 @@ fn land_paged(
     times.swap(0, 1);
     let timed = matches!(
         read.entry(),
-        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+        IndexEntry::ClaimableFrom(_)
+            | IndexEntry::OpenWaitDeadline(_)
+            | IndexEntry::AtRestartBound(_)
     );
     for (record, millis) in matching.iter_mut().zip(times).filter(|_| !timed) {
         let at = Timestamp::from_millis(millis);
@@ -4614,7 +4628,11 @@ fn stopped_handle_refuses_commits(
         scan(store, RecordKind::Subject),
         "{rule}"
     );
-    for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
+    for index in [
+        DueIndex::ClaimableFrom,
+        DueIndex::OpenWaitDeadline,
+        DueIndex::AtRestartBound,
+    ] {
         let walk = |handle| walk_due(handle, index, open.deadline, None, PageLimit::MAX);
         let rule = "the stopped handle's whole due walk equals the live handle's";
         assert_eq!(walk(stopped), walk(store), "{rule}: {index:?}");
@@ -4761,6 +4779,10 @@ fn left(entry: &IndexEntry, record: &Record) -> Record {
         }),
         (IndexEntry::ClaimableFrom(_), Record::Task(task)) => Record::Task(Task {
             state: TaskState::Waiting,
+            ..task
+        }),
+        (IndexEntry::AtRestartBound(_), Record::Task(task)) => Record::Task(Task {
+            grants_since_step: 0,
             ..task
         }),
         (IndexEntry::PendingEventTask(_), event @ Record::Event(_)) => PagedRead::settled(&event),
@@ -5141,7 +5163,11 @@ fn entries_hold_their_records(
     for read in equal_reads(mint) {
         equal_read_holds_its_rules(store, other, read, mint.task().id);
     }
-    for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
+    for index in [
+        DueIndex::ClaimableFrom,
+        DueIndex::OpenWaitDeadline,
+        DueIndex::AtRestartBound,
+    ] {
         due_read_holds_its_rules(store, other, mint, index);
     }
     for read in exact_time_reads(store, mint) {
@@ -5163,46 +5189,68 @@ fn exact_time_reads(store: &dyn RecordStore, mint: &mut Mint) -> Vec<EqualRead> 
             .expect("an unused exact-time selector")
     };
     vec![
-        tasks_claimable_from_a_time(mint, unused(DueIndex::ClaimableFrom, 1 << 41)),
+        tasks_claimable_from_a_time(
+            mint,
+            DueIndex::ClaimableFrom,
+            unused(DueIndex::ClaimableFrom, 1 << 41),
+        ),
         open_waits_due_at_a_time(mint, unused(DueIndex::OpenWaitDeadline, (1 << 41) + 4)),
+        tasks_claimable_from_a_time(
+            mint,
+            DueIndex::AtRestartBound,
+            unused(DueIndex::AtRestartBound, (1 << 41) + 2),
+        ),
     ]
 }
 
-fn tasks_claimable_from_a_time(mint: &mut Mint, t: u64) -> EqualRead {
+fn tasks_claimable_from_a_time(mint: &mut Mint, index: DueIndex, t: u64) -> EqualRead {
     let (pending, running) = (TaskState::Pending, TaskState::Running);
-    let cycle: [Miss<'_>; 7] = [
+    let bound = index == DueIndex::AtRestartBound;
+    let count = if bound {
+        crate::verbs::RESTART_BOUND
+    } else {
+        0
+    };
+    let task =
+        |mint: &mut Mint, state, created, expiry| counted_task(mint, state, created, expiry, count);
+    let cycle: [Miss<'_>; 8] = [
         ("a pending task created one millisecond earlier", &|mint| {
-            due_task(mint, pending, t - 1, None)
+            task(mint, pending, t - 1, None)
         }),
         ("a pending task created one millisecond later", &|mint| {
-            due_task(mint, pending, t + 1, None)
+            task(mint, pending, t + 1, None)
         }),
         ("a running task whose lease expires at the time", &|mint| {
-            due_task(mint, running, t, Some(t))
+            task(mint, running, t, Some(t))
         }),
         (
             "a task created at the time whose lease expired earlier",
-            &|mint| due_task(mint, pending, t, Some(t - 2)),
+            &|mint| task(mint, pending, t, Some(t - 2)),
         ),
         ("a waiting task created at the time", &|mint| {
-            due_task(mint, TaskState::Waiting, t, None)
+            task(mint, TaskState::Waiting, t, None)
         }),
         ("a finished task created at the time", &|mint| {
-            due_task(mint, TaskState::Done, t, None)
+            task(mint, TaskState::Done, t, None)
         }),
         ("an open wait whose deadline is the time", &|mint| {
             due_wait(mint, WaitState::Open, t)
         }),
+        (
+            "a task claimable at the time one grant below the bound",
+            &|mint| counted_task(mint, pending, t, None, count.saturating_sub(1)),
+        ),
     ];
+    let cycle = &cycle[..cycle.len() - usize::from(!bound)];
     let candidate = |mint: &mut Mint, place: usize| match place % 3 {
-        0 => due_task(mint, pending, t, None),
-        1 => due_task(mint, running, 0, Some(t - 1)),
-        _ => due_task(mint, pending, t + 1, Some(t - 1)),
+        0 => task(mint, pending, t, None),
+        1 => task(mint, running, 0, Some(t - 1)),
+        _ => task(mint, pending, t + 1, Some(t - 1)),
     };
-    let (candidates, misses) = interleaved(mint, candidate, &cycle);
+    let (candidates, misses) = interleaved(mint, candidate, cycle);
     let claimable = |(record, _): &(Record, &str)| {
         let leased = matches!(record, Record::Task(task) if task.lease_expires_at.is_some());
-        Some((DueIndex::ClaimableFrom.time_of(record)?.as_millis(), leased))
+        Some((index.time_of(record)?.as_millis(), leased))
     };
     let near: BTreeSet<(u64, bool)> = misses.iter().filter_map(claimable).collect();
     let both = [(t - 1, false), (t - 1, true), (t + 1, false), (t + 1, true)];
@@ -5234,8 +5282,12 @@ fn tasks_claimable_from_a_time(mint: &mut Mint, t: u64) -> EqualRead {
     let rule = "past the first full page stand a match without a lease, a running match and a leased match created later";
     assert_eq!((past.len(), each), (classes.len(), true), "{rule}");
     EqualRead {
-        name: "tasks claimable from a time",
-        entry: IndexEntry::ClaimableFrom(Timestamp::from_millis(t)),
+        name: if bound {
+            "tasks at the restart bound from a time"
+        } else {
+            "tasks claimable from a time"
+        },
+        entry: due_entry(index, Timestamp::from_millis(t)),
         candidates,
         misses,
     }
@@ -5943,6 +5995,7 @@ fn refused_commit_changes_no_read(
     let index = match paged.read.entry() {
         IndexEntry::ClaimableFrom(_) => Some(DueIndex::ClaimableFrom),
         IndexEntry::OpenWaitDeadline(_) => Some(DueIndex::OpenWaitDeadline),
+        IndexEntry::AtRestartBound(_) => Some(DueIndex::AtRestartBound),
         _ => None,
     };
     let mut changes = vec![paged.read.leave(fixture)];
@@ -6101,8 +6154,19 @@ struct Due {
 }
 
 fn due_task(mint: &mut Mint, state: TaskState, created: u64, expiry: Option<u64>) -> Record {
+    counted_task(mint, state, created, expiry, 0)
+}
+
+fn counted_task(
+    mint: &mut Mint,
+    state: TaskState,
+    created: u64,
+    expiry: Option<u64>,
+    count: u32,
+) -> Record {
     let mut task = mint.task();
     task.state = state;
+    task.grants_since_step = count;
     task.created_at = Timestamp::from_millis(created);
     if let Some(expiry) = expiry {
         task.lease_holder =
@@ -6175,6 +6239,60 @@ fn due_fixture(mint: &mut Mint, index: DueIndex) -> Due {
             ];
             Due {
                 name: "open waits by deadline",
+                index,
+                matches,
+                misses,
+            }
+        }
+        DueIndex::AtRestartBound => {
+            let (pending, running) = (TaskState::Pending, TaskState::Running);
+            let bound = crate::verbs::RESTART_BOUND;
+            let matches = vec![
+                counted_task(mint, pending, t + 1, None, bound),
+                counted_task(mint, running, 0, Some(t - 1), bound + 1),
+                counted_task(mint, pending, t, None, u32::MAX),
+                counted_task(mint, running, t + 5, Some(t), bound),
+                counted_task(mint, pending, 0, Some(t - 1), bound + 1),
+                counted_task(mint, pending, t - 1, None, u32::MAX),
+                counted_task(mint, pending, 0, None, bound),
+                counted_task(mint, running, 0, Some(u64::MAX - 1), bound + 1),
+            ];
+            let misses = vec![
+                (
+                    counted_task(mint, TaskState::Waiting, t, None, bound),
+                    "a waiting task at the bound",
+                ),
+                (
+                    counted_task(mint, TaskState::Done, t, None, bound),
+                    "a finished task at the bound",
+                ),
+                (
+                    counted_task(mint, TaskState::Cancelled, t, None, bound),
+                    "a cancelled task at the bound",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(u64::MAX), bound),
+                    "a task at the bound whose expiry is the largest time",
+                ),
+                (
+                    counted_task(mint, pending, t, None, bound - 1),
+                    "a claimable task one grant below the bound",
+                ),
+                (
+                    counted_task(mint, pending, t, None, 0),
+                    "a claimable task with no grant",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(t - 1), bound - 1),
+                    "a leased claimable task one grant below the bound",
+                ),
+                (
+                    counted_task(mint, running, 0, Some(t - 1), 0),
+                    "a leased claimable task with no grant",
+                ),
+            ];
+            Due {
+                name: "tasks at the restart bound",
                 index,
                 matches,
                 misses,
@@ -6330,13 +6448,14 @@ fn due_entry(index: DueIndex, at: Timestamp) -> IndexEntry {
     match index {
         DueIndex::ClaimableFrom => IndexEntry::ClaimableFrom(at),
         DueIndex::OpenWaitDeadline => IndexEntry::OpenWaitDeadline(at),
+        DueIndex::AtRestartBound => IndexEntry::AtRestartBound(at),
     }
 }
 
 /// A key of the index's kind that the suite mints and never stores.
 fn unstored_key(mint: &mut Mint, index: DueIndex) -> Key {
     match index {
-        DueIndex::ClaimableFrom => Key::Task(mint.task().id),
+        DueIndex::ClaimableFrom | DueIndex::AtRestartBound => Key::Task(mint.task().id),
         DueIndex::OpenWaitDeadline => Key::Wait(correlation_id(mint)),
     }
 }
@@ -6492,13 +6611,17 @@ fn time_entry_reads_exactly_its_time(
 /// `record` with its time under `index` moved to one past `at`.
 fn moved_to(index: DueIndex, record: &Record, at: Timestamp) -> Record {
     match record.clone() {
-        Record::Task(task) if index == DueIndex::ClaimableFrom => Record::Task(Task {
-            lease_holder: task.lease_holder.or(Some(
-                WorkerId::mint(Timestamp::from_millis(0), 1).expect("the least id time"),
-            )),
-            lease_expires_at: Some(at),
-            ..task
-        }),
+        Record::Task(task)
+            if matches!(index, DueIndex::ClaimableFrom | DueIndex::AtRestartBound) =>
+        {
+            Record::Task(Task {
+                lease_holder: task.lease_holder.or(Some(
+                    WorkerId::mint(Timestamp::from_millis(0), 1).expect("the least id time"),
+                )),
+                lease_expires_at: Some(at),
+                ..task
+            })
+        }
         Record::Wait(wait) if index == DueIndex::OpenWaitDeadline => Record::Wait(Wait {
             deadline: Timestamp::from_millis(at.as_millis() + 1),
             ..wait
@@ -9031,7 +9154,9 @@ mod tests {
                 (Fault::WithCapsATimeEntryAtOnePage, _)
                     if matches!(
                         entry,
-                        IndexEntry::ClaimableFrom(_) | IndexEntry::OpenWaitDeadline(_)
+                        IndexEntry::ClaimableFrom(_)
+                            | IndexEntry::OpenWaitDeadline(_)
+                            | IndexEntry::AtRestartBound(_)
                     ) =>
                 {
                     let rows = self.inner.records_with(entry, None, PageLimit::MAX)?;
@@ -9082,6 +9207,11 @@ mod tests {
                     }
                     (Fault::WithReadsThroughATime, IndexEntry::OpenWaitDeadline(at), _) => {
                         DueIndex::OpenWaitDeadline
+                            .time_of(record)
+                            .is_some_and(|time| time <= *at)
+                    }
+                    (Fault::WithReadsThroughATime, IndexEntry::AtRestartBound(at), _) => {
+                        DueIndex::AtRestartBound
                             .time_of(record)
                             .is_some_and(|time| time <= *at)
                     }

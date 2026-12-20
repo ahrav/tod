@@ -23,8 +23,9 @@ use tod_core::records::{
     DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FORM_LEVEL,
     Key, Link, LinkId, LinkKind, NoteId, Operation, OperationId, OperationState, Origin, RunId,
     ScopeId, Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState,
-    Timestamp, Trigger, Wait, WaitState, encode,
+    Timestamp, Trigger, Wait, WaitState, WorkerId, encode,
 };
+use tod_core::verbs::RESTART_BOUND;
 use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
 use crate::scratch::Scratch;
@@ -1122,6 +1123,45 @@ CREATE INDEX record_wait_task ON record (wait_task) WHERE wait_task IS NOT NULL;
 CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimable_from IS NOT NULL;
 CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
 ";
+/// `STEP_3` reproduces the third step's SQL from `src/layout.rs` verbatim so `open` sees the expected layout 3
+/// schema rows.
+const STEP_3: &str = "\
+CREATE TABLE record_rows (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1),
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  operation_task BLOB, owner_link_to BLOB, result_of BLOB, child_of BLOB, pending_event_task BLOB, wait_task BLOB,
+  claimable_from BLOB, open_wait_deadline BLOB, pending_compartment BLOB, body BLOB NOT NULL,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT;
+INSERT INTO record_rows (kind, key, version, delivery, pending_source, pending_since, pending_correlation,
+  open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task, wait_task, claimable_from,
+  open_wait_deadline, body)
+SELECT CASE WHEN typeof(kind) = 'integer' THEN kind ELSE CAST(kind AS BLOB) END, key,
+  CASE WHEN typeof(version) = 'integer' THEN version ELSE CAST(version AS BLOB) END, delivery, pending_source,
+  CASE WHEN typeof(pending_since) IN ('integer', 'null') THEN pending_since ELSE CAST(pending_since AS BLOB) END,
+  pending_correlation, open_wait_task, operation_task, owner_link_to, result_of, child_of, pending_event_task,
+  wait_task, claimable_from, open_wait_deadline, body FROM record ORDER BY kind, key;
+DROP TABLE record;
+ALTER TABLE record_rows RENAME TO record;
+CREATE INDEX record_delivery ON record (delivery, kind, key) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, kind, key, pending_since)
+  WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation, kind, key)
+  WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task, kind, key) WHERE open_wait_task IS NOT NULL;
+CREATE INDEX record_operation_task ON record (operation_task, kind, key) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to, kind, key) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of, kind, key) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of, kind, key) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task, kind, key)
+  WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task, kind, key) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key, kind) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key, kind)
+  WHERE open_wait_deadline IS NOT NULL;
+";
 
 /// `layout_2_cells` returns the non-null index cells that a layout 2 put writes for `record`.
 fn layout_2_cells(record: &Record) -> Vec<(&'static str, Value)> {
@@ -1151,7 +1191,7 @@ fn layout_2_cells(record: &Record) -> Vec<(&'static str, Value)> {
             IndexEntry::OpenWaitDeadline(time) => {
                 ("open_wait_deadline", time_cell(time.as_millis()))
             }
-            IndexEntry::Source => continue,
+            IndexEntry::AtRestartBound(_) | IndexEntry::Source => continue,
         };
         cells.push(cell);
     }
@@ -1161,6 +1201,11 @@ fn layout_2_cells(record: &Record) -> Vec<(&'static str, Value)> {
 
 /// `layout_2` creates a layout 2 store at `dir` using SQL and preserves the supplied record versions.
 fn layout_2(dir: &Path, rows: &[(Record, u64)]) {
+    older_layout(dir, 2, rows);
+}
+
+/// `older_layout` creates a store of `layout` 2 or 3 at `dir` using SQL and preserves the supplied record versions.
+fn older_layout(dir: &Path, layout: u8, rows: &[(Record, u64)]) {
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
@@ -1169,16 +1214,24 @@ fn layout_2(dir: &Path, rows: &[(Record, u64)]) {
     let connection = Connection::open(&file).expect("create the store file");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
     let level = FORM_LEVEL.get();
+    let third = if layout == 3 { STEP_3 } else { "" };
     connection
         .execute_batch(&format!(
-            "PRAGMA journal_mode = WAL; BEGIN; PRAGMA application_id = 1416586322; {STEP_1}{STEP_2}
-             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES (1, 2, {level}, 0);
-             PRAGMA user_version = 2;"
+            "PRAGMA journal_mode = WAL; BEGIN; PRAGMA application_id = 1416586322; {STEP_1}{STEP_2}{third}
+             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES (1, {layout}, {level}, 0);
+             PRAGMA user_version = {layout};"
         ))
-        .expect("write layout 2");
+        .expect("write the older layout");
     for (record, version) in rows {
         let key = record.key();
-        let cells = layout_2_cells(record);
+        let mut cells = layout_2_cells(record);
+        if let Record::Event(event) = record
+            && event.status == EventStatus::Pending
+            && layout == 3
+        {
+            let compartment = id(event.compartment.scope().to_bytes());
+            cells.push(("pending_compartment", compartment));
+        }
         let mut columns = vec!["kind", "key", "version", "body"];
         columns.extend(cells.iter().map(|(name, _)| *name));
         let marks = vec!["?"; columns.len()].join(", ");
@@ -1588,6 +1641,129 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
         assert_eq!(answer, (Err(damaged.clone()), fault), "pending_of {leg}");
         drop(store);
     }
+    case.remove();
+}
+
+fn bound_cell(connection: &Connection, task: TaskId) -> Value {
+    let key = Key::Task(task);
+    let sql = "SELECT at_restart_bound FROM record WHERE kind = ?1 AND key = ?2";
+    let bound = params![key.kind().code(), key.to_bytes()];
+    let cell = connection.query_row(sql, bound, |row| row.get(0));
+    cell.expect("read the bound's cell")
+}
+
+fn counted(mint: &mut Mint, state: TaskState, created: u64, count: u32) -> Task {
+    let mut task = mint.task(None, state, at(created));
+    task.grants_since_step = count;
+    task
+}
+
+#[test]
+fn a_store_of_layout_3_lists_its_tasks_at_the_bound_behind_the_fourth_step() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-layout-3");
+    let (index, through, limit) = (DueIndex::AtRestartBound, at(u64::MAX), PageLimit::MAX);
+    let mut mint = Mint::new();
+    let (pending, bound) = (TaskState::Pending, RESTART_BOUND);
+    let mut nine = counted(&mut mint, TaskState::Running, AT, bound + 1);
+    nine.lease_holder = Some(WorkerId::mint(at(AT), 1).expect("a worker id"));
+    nine.lease_expires_at = Some(at(AT + 10));
+    let tasks = [
+        counted(&mut mint, pending, AT + 30, bound),
+        nine,
+        counted(&mut mint, pending, AT + 20, u32::MAX),
+        counted(&mut mint, pending, AT + 40, bound - 1),
+        counted(&mut mint, TaskState::Waiting, AT + 50, bound),
+    ];
+    let rows: Vec<(Record, u64)> = tasks
+        .iter()
+        .map(|task| (Record::Task(task.clone()), 1))
+        .collect();
+    let memory = memory_at(&rows);
+    let dir = case.store("whole");
+    older_layout(&dir, 3, &rows);
+    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    let store = SqliteStore::open(&dir, fixed(AT)).expect("open takes the fourth step");
+    assert_eq!(layout_number(&dir), (4, 4), "the store stands at layout 4");
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    let cells: Vec<Value> = tasks
+        .iter()
+        .map(|task| bound_cell(&reader, task.id))
+        .collect();
+    drop(reader);
+    let [eight, nine, most] = [AT + 30, AT + 11, AT + 20].map(time_cell);
+    let null = Value::Null;
+    let filled = [eight, nine, most, null.clone(), null.clone()];
+    assert_eq!(cells, filled, "the bound's cells");
+    let due = store.records_due(index, through, None, limit);
+    assert_eq!(
+        due,
+        memory.records_due(index, through, None, limit),
+        "the tasks at the bound"
+    );
+    let keys: Vec<Key> = due
+        .expect("the due read answers")
+        .iter()
+        .map(|row| row.record().key())
+        .collect();
+    let order = [1, 2, 0].map(|place| Key::Task(tasks[place].id));
+    assert_eq!(keys, order, "the three tasks at the bound in time order");
+    let mut claimed = tasks[3].clone();
+    claimed.state = TaskState::Running;
+    claimed.grants_since_step = bound;
+    claimed.lease_holder = Some(WorkerId::mint(at(AT), 2).expect("a worker id"));
+    claimed.lease_expires_at = Some(at(AT + 60));
+    for target in [&store as &dyn RecordStore, &memory] {
+        let put = Transaction::new().put(Record::Task(claimed.clone()), Expect::Version(1));
+        target.commit(put).expect("the claim's put lands");
+    }
+    let due = store.records_due(index, through, None, limit);
+    assert_eq!(
+        due,
+        memory.records_due(index, through, None, limit),
+        "after the claim"
+    );
+    assert_eq!(
+        due.map(|rows| rows.len()),
+        Ok(4),
+        "four tasks at the bound after the claim"
+    );
+    drop(store);
+    let dir = case.store("cut");
+    let cut = counted(&mut mint, pending, AT + 25, bound);
+    let mut with_cut = rows.clone();
+    with_cut.push((Record::Task(cut.clone()), 1));
+    older_layout(&dir, 3, &with_cut);
+    let edit =
+        "UPDATE record SET body = substr(body, 1, length(body) / 2) WHERE kind = ?1 AND key = ?2";
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    let key = Key::Task(cut.id);
+    let changed = writer.execute(edit, params![key.kind().code(), key.to_bytes()]);
+    assert_eq!(changed.expect("cut the body"), 1, "the body is cut");
+    drop(writer);
+    let store = SqliteStore::open(&dir, fixed(AT)).expect("open takes the fourth step");
+    assert_eq!(layout_number(&dir), (4, 4), "the store stands at layout 4");
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    assert_eq!(bound_cell(&reader, cut.id), null, "the cut task's cell");
+    drop(reader);
+    let memory = memory_at(&rows);
+    let due = store.records_due(index, through, None, limit);
+    assert_eq!(
+        due,
+        memory.records_due(index, through, None, limit),
+        "the three tasks beside the cut"
+    );
+    assert_eq!(
+        due.map(|rows| rows.len()),
+        Ok(3),
+        "three tasks at the bound beside the cut"
+    );
+    let damaged = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "a stored record is damaged",
+    ));
+    let claimable = store.records_due(DueIndex::ClaimableFrom, through, None, limit);
+    assert_eq!(claimable, damaged, "the claimable read meets the cut body");
+    drop(store);
     case.remove();
 }
 

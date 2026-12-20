@@ -118,9 +118,9 @@ impl Kernel {
     /// its own later clock reading, and a writer can commit between the reads. `paused_at` comes from the scope
     /// read after `at`, so it can be later than `at`.
     /// `alerts` holds the store's pause first, then for each source stale intake before old work, then the
-    /// restart alerts of a walk of the claimable index at `at`: one for each task whose row the walk reads at a
+    /// restart alerts of a walk of `DueIndex::AtRestartBound` at `at`: one for each task whose row the walk reads at a
     /// `grants_since_step` of at least `RESTART_BOUND`, in the order each task first qualifies.
-    /// The walk pages through the claimable index. A commit that moves a row across the page boundary can cause
+    /// The walk pages through that index. A commit that moves a row across the page boundary can cause
     /// the walk to skip or reread the row.
     /// `recorded` says that the later lookup found a note at the alert's id; an id out of range reads as not
     /// recorded.
@@ -195,13 +195,13 @@ impl Kernel {
         self.load_store_scope()
     }
 
-    /// The restart alert of each task that the claimable index lists at or before `at` with `grants_since_step`
+    /// The restart alert of each task that `DueIndex::AtRestartBound` lists at or before `at` with `grants_since_step`
     /// at or above `RESTART_BOUND`, in index order, once per `task.id` at its first qualifying row.
     /// `restart_alerts` returns `KernelError::Unavailable` for a page longer than its limit, a row whose index
     /// time is missing or past `at`, and a row whose pair of time and key is less than or equal to the preceding
     /// row's pair.
     fn restart_alerts(&self, at: Timestamp) -> Result<Vec<Alert>, KernelError> {
-        let index = DueIndex::ClaimableFrom;
+        let index = DueIndex::AtRestartBound;
         let (mut alerts, mut listed, mut after) = (Vec::new(), BTreeSet::new(), None);
         loop {
             let page = self
