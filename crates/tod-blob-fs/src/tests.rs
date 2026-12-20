@@ -324,6 +324,22 @@ fn open(root: &Path) -> FsBlobStore {
 }
 
 #[test]
+fn a_handle_counts_each_put_and_batch_it_took() {
+    let at = compartment(41);
+    let (dir, root) = stored("a_handle_counts_each_put_and_batch_it_took", at, b"a");
+    let store = open(&root);
+    assert_eq!(store.puts(), 0, "a new handle took no put");
+    assert_eq!(store.put(at, b"b"), Ok(ContentHash::of(b"b")));
+    assert_eq!(store.puts(), 1);
+    assert_eq!(store.put_batch(at, &[b"a", b"c"]).map(|b| b.len()), Ok(2));
+    assert_eq!(store.puts(), 2, "a batch of two payloads is one call");
+    assert_eq!(store.put_batch(at, &[]), Ok(Vec::new()));
+    assert_eq!(store.puts(), 3, "an empty batch counts as a call");
+    drop(store);
+    dir.finish();
+}
+
+#[test]
 fn adopt_refuses_the_same_compartment_under_another_root() {
     let at = compartment(7);
     let (dir, first) = stored("adopt_refuses_another_root", at, b"a");

@@ -253,6 +253,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
@@ -290,6 +291,7 @@ pub struct FsBlobStore {
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
     root_handle: Result<File, Fault>,
+    puts: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -339,6 +341,7 @@ impl FsBlobStore {
             sync: File::sync_all,
             remove: |path| fs::remove_file(path),
             root_handle,
+            puts: AtomicU64::new(0),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
@@ -365,6 +368,13 @@ impl FsBlobStore {
     #[must_use]
     pub fn root_fault(&self) -> Option<Fault> {
         self.root_handle.as_ref().err().copied()
+    }
+
+    /// This handle counts each `put_bytes` and `put_batch_bytes` call once at entry, so an empty batch and a
+    /// quarantined call count too.
+    #[must_use]
+    pub fn puts(&self) -> u64 {
+        self.puts.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {

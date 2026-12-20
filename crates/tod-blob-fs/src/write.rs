@@ -1,5 +1,6 @@
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         bytes: &[u8],
     ) -> Result<ContentHash, PortError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         let hash = ContentHash::of(bytes);
         self.put_rows(compartment, &[(hash, bytes)]).map(|()| hash)
     }
@@ -59,6 +61,7 @@ impl FsBlobStore {
         compartment: CompartmentId,
         payloads: &[&[u8]],
     ) -> Result<Vec<ContentHash>, PortError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
         if payloads.is_empty() {
             return Ok(Vec::new());
         }
