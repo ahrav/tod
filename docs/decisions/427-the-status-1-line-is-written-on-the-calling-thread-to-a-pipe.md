@@ -42,7 +42,10 @@ metadata, and takes one of four roads.
    copy once with `write_all` through the kept clone, behind the release of the slot, and an error, such as a
    full disk or a quota, ends the try. That write holds no bound: no thread can start, so nothing can wait in its
    place. It goes through the open file description whose kind `said` read, at its shared offset, takes no lock
-   of the standard library's handle of standard error and needs no further descriptor.
+   of the standard library's handle of standard error and needs no further descriptor. Descriptor 2 itself,
+   through `std::io::stderr()`, holds neither property: a thread other than the caller can hold that handle's
+   lock with no bound, and descriptor 2 named again by number can stand for another file than the one whose kind
+   `said` read.
 4. A terminal, a character device, any other kind, a duplicate whose metadata does not read, and a missing
    duplicate keep the writer thread and its slot, byte for byte: where the duplicate cannot be had, the writer
    writes through the standard library's handle of standard error, and where the spawn of the thread fails, the
