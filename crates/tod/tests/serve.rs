@@ -8695,18 +8695,21 @@ mod the_status_judges_a_root_as_a_start_does {
             (
                 "UPDATE meta SET form_level = 3",
                 "form level",
+                (3, 2),
                 "UPDATE meta SET form_level = 2",
             ),
             (
-                "PRAGMA user_version = 3",
+                "PRAGMA user_version = 4",
                 "layout",
-                "PRAGMA user_version = 2",
+                (4, 3),
+                "PRAGMA user_version = 3",
             ),
         ];
-        for (plant, number, undo) in rows {
+        for (plant, number, (new, own), undo) in rows {
             set(plant);
-            let clause =
-                format!("the record store's {number} 3 is newer than this binary's {number} 2");
+            let clause = format!(
+                "the record store's {number} {new} is newer than this binary's {number} {own}"
+            );
             let text = format!("stores: {}: {clause}", data.display());
             let word = status(&case);
             assert_eq!(
@@ -8786,7 +8789,7 @@ mod the_status_judges_a_root_as_a_start_does {
                  append_failure_kind=- append_failure_age_ms=-"
             )
         };
-        let store = "store form_level=2 layout=2".to_owned();
+        let store = "store form_level=2 layout=3".to_owned();
         assert_eq!(lines(&case), (line(1_048_573, 3, "open"), store.clone()));
         assert_eq!(start(&case), 0);
         let drained = (line(1_048_573, 0, "open"), store.clone());
