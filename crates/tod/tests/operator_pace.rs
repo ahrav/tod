@@ -5824,6 +5824,50 @@ fn the_binarys_word_prints_the_line_of_what_it_met_where_the_front_or_the_client
                 "the word ends by the deadline and the reap: {took} ms"
             );
         }
+        let full = File::options().write(true).open("/dev/full");
+        let full = full.expect("the full device opens");
+        let words = ["pause", CELL_DATA];
+        let mut command = cell.command((root, &side), client, "/", &names, &words);
+        let output = command.stdout(full).output().expect("the cell runs");
+        std::thread::sleep(Duration::from_millis(100));
+        let state = health_through(&side).ok().and_then(|read| read.paused);
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        println!(
+            "down: standard output is a full device: tod pause: code={:?} err={said:?}; the document \
+             reads paused={state:?}",
+            output.status.code()
+        );
+        let failed = "tod pause: standard output failed\n";
+        assert_eq!(
+            (output.status.code(), said.as_str(), state),
+            (Some(1), failed, Some(true)),
+            "a word whose print fails"
+        );
+        let back = cell.word((root, &side), client, "/", &names, &["resume", CELL_DATA]);
+        assert_eq!(back.code, Some(0), "the resume: {}", back.line());
+        let abreast: Vec<Heard> = std::thread::scope(|inner| {
+            let said = |_| cell.word((root, &side), client, "/", &names, &["status", CELL_DATA]);
+            let words: Vec<_> = (0..8)
+                .map(|nth: usize| inner.spawn(move || said(nth)))
+                .collect();
+            let ended = words
+                .into_iter()
+                .map(|word| word.join().expect("a word ends"));
+            ended.collect()
+        });
+        let mut took: Vec<u64> = abreast.iter().map(|said| said.ms as u64).collect();
+        let whole = abreast
+            .iter()
+            .filter(|said| said.code == Some(0) && said.out.len() >= 2);
+        println!(
+            "down: eight statuses at once: {} of 8 at status 0 with their lines; ms {}",
+            whole.count(),
+            spread(&mut took)
+        );
+        assert!(
+            abreast.iter().all(|said| said.code == Some(0)),
+            "eight words at once"
+        );
         let last = cell.word((root, &side), client, "/", &names, &["status", CELL_DATA]);
         println!(
             "down: a status through the front at the end: {}",
