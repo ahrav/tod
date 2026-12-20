@@ -4199,6 +4199,11 @@ mod first_use {
         )
     }
 
+    fn marks(store: &FsBlobStore, at: CompartmentId) -> (bool, bool) {
+        let state = store.lock();
+        (state.open[&at].synced, state.open[&at].used)
+    }
+
     fn threshold(connection: &mut Connection) {
         connection
             .pragma_update(None, "wal_autocheckpoint", 77)
@@ -4558,8 +4563,9 @@ mod first_use {
             (PortErrorKind::Unavailable, BUSY)
         );
         assert_eq!(store.fault(), None, "a busy first use quarantines nothing");
-        assert!(
-            !store.lock().open[&peer.at].synced,
+        assert_eq!(
+            marks(&store, peer.at),
+            (false, false),
             "the first use stays owed"
         );
         assert!(
@@ -5021,8 +5027,9 @@ mod first_use {
             ["Begin", "Rollback", "TRUNCATE"],
             "the pass returns no row behind the write under the write lock"
         );
-        assert!(
-            !store.lock().open[&peer.at].synced,
+        assert_eq!(
+            marks(&store, peer.at),
+            (false, false),
             "the mark of the first use stays unset"
         );
         assert_eq!(error.kind(), PortErrorKind::Unavailable, "{error}");
@@ -5972,8 +5979,9 @@ mod first_use {
                 log_len(&peer.path) > 0,
                 "{leg}: the timeout's read copies nothing"
             );
-            assert!(
-                !store.lock().open[&peer.at].synced,
+            assert_eq!(
+                marks(&store, peer.at),
+                (false, false),
                 "{leg}: the mark of the first use stays unset"
             );
             let refused = store
@@ -6095,8 +6103,9 @@ mod first_use {
             0,
             "the checkpoint's row stands behind the truncation"
         );
-        assert!(
-            !store.lock().open[&peer.at].synced,
+        assert_eq!(
+            marks(&store, peer.at),
+            (false, false),
             "the mark of the first use stays unset"
         );
         assert_eq!(
@@ -6109,8 +6118,9 @@ mod first_use {
             Ok(ContentHash::of(B)),
             "the handle stays usable"
         );
-        assert!(
-            store.lock().open[&peer.at].synced,
+        assert_eq!(
+            marks(&store, peer.at),
+            (true, true),
             "the next put ends the first use"
         );
         assert_eq!(store.fault(), None);
@@ -7905,8 +7915,8 @@ mod first_use {
         use super::super::{busy_timeout, numbered, owner_only_files, plain_file, repaged, stored};
         use super::{
             A, B, BUSY, STORED, Stepped, adopted, bounded, capped, compartment, created, fresh,
-            insert, log_len, made_store, no_wait, open, peer, peer_between, pragma, settings,
-            snapshot, summed, truncating_statement, warm,
+            insert, log_len, made_store, marks, no_wait, open, peer, peer_between, pragma,
+            settings, snapshot, summed, truncating_statement, warm,
         };
         use crate::file::{open_file, sidecar};
         use crate::{Durability, ErrorClass, FsBlobStore};
@@ -10680,8 +10690,9 @@ mod first_use {
                     ("empty the compartment's log", ErrorClass::Other, code),
                     "{leg}: {fault}"
                 );
-                assert!(
-                    !store.lock().open[&peer.at].synced,
+                assert_eq!(
+                    marks(&store, peer.at),
+                    (false, false),
                     "{leg}: the mark of the first use stays unset"
                 );
                 assert!(
@@ -10842,7 +10853,11 @@ mod first_use {
             {
                 let state = store.lock();
                 let entry = &state.open[&peer.at];
-                assert!(!entry.synced, "the first use stays owed");
+                assert_eq!(
+                    (entry.synced, entry.used),
+                    (false, false),
+                    "the first use stays owed"
+                );
                 assert!(
                     entry.connection.is_autocommit(),
                     "the cleanup behind the failed put ends the transaction"
@@ -10994,7 +11009,11 @@ mod first_use {
             {
                 let state = store.lock();
                 let entry = &state.open[&peer.at];
-                assert!(!entry.synced, "the mark of the first use stays unset");
+                assert_eq!(
+                    (entry.synced, entry.used),
+                    (false, false),
+                    "the mark of the first use stays unset"
+                );
                 assert!(
                     entry.connection.is_autocommit(),
                     "the cleanup behind the failed put ends the transaction"
