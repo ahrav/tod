@@ -1768,6 +1768,115 @@ fn a_store_of_layout_3_lists_its_tasks_at_the_bound_behind_the_fourth_step() {
     case.remove();
 }
 
+#[test]
+fn the_fourth_step_fills_a_cell_only_where_the_body_is_the_row_s_task_at_the_row_s_claimable_time()
+{
+    const CUT: usize = 70;
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-fill-bound");
+    let (index, through, limit) = (DueIndex::AtRestartBound, at(u64::MAX), PageLimit::MAX);
+    let mut mint = Mint::new();
+    let (by_key, by_count, by_time) = (CUT + 10, CUT + 20, CUT + 30);
+    let tasks: Vec<Task> = (0..2 * CUT)
+        .map(|_| counted(&mut mint, TaskState::Pending, AT, RESTART_BOUND))
+        .collect();
+    assert!(
+        tasks.is_sorted_by_key(|task| task.id),
+        "the tasks stand in key order"
+    );
+    let rows: Vec<(Record, u64)> = tasks
+        .iter()
+        .map(|task| (Record::Task(task.clone()), 1))
+        .collect();
+    let mut below = tasks[by_count].clone();
+    below.grants_since_step = RESTART_BOUND - 1;
+    let filled = |place: usize| place >= CUT && ![by_key, by_count, by_time].contains(&place);
+    let expected: Vec<Value> = (0..tasks.len())
+        .map(|place| {
+            if filled(place) {
+                time_cell(AT)
+            } else {
+                Value::Null
+            }
+        })
+        .collect();
+    let listed: Vec<Key> = (0..tasks.len())
+        .filter(|place| filled(*place))
+        .map(|place| Key::Task(tasks[place].id))
+        .collect();
+    let first = Key::Task(tasks[CUT].id);
+    let cut =
+        "UPDATE record SET body = substr(body, 1, length(body) / 2) WHERE kind = ?1 AND key < ?2";
+    for (name, layout) in [("three", 3), ("two", 2)] {
+        let dir = case.store(name);
+        older_layout(&dir, layout, &rows);
+        let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+        let changed = writer.execute(cut, params![first.kind().code(), first.to_bytes()]);
+        assert_eq!(
+            changed.expect("cut the bodies"),
+            CUT,
+            "the first {CUT} bodies are cut"
+        );
+        let edits = [
+            (
+                by_key,
+                "body",
+                encode(&Record::Task(tasks[0].clone())).expect("the task encodes"),
+            ),
+            (
+                by_count,
+                "body",
+                encode(&Record::Task(below.clone())).expect("the task encodes"),
+            ),
+            (by_time, "claimable_from", (AT + 1).to_be_bytes().to_vec()),
+        ];
+        for (place, column, cell) in edits {
+            let key = Key::Task(tasks[place].id);
+            let sql = format!("UPDATE record SET {column} = ?1 WHERE kind = ?2 AND key = ?3");
+            let changed = writer.execute(&sql, params![cell, key.kind().code(), key.to_bytes()]);
+            assert_eq!(changed.expect("edit a row"), 1, "{column} of row {place}");
+        }
+        drop(writer);
+        let from = i64::from(layout);
+        assert_eq!(layout_number(&dir), (from, from), "the store's layout");
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open takes the fourth step");
+        assert_eq!(
+            layout_number(&dir),
+            (4, 4),
+            "a store of layout {layout} stands at layout 4"
+        );
+        let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+        let cells: Vec<Value> = tasks
+            .iter()
+            .map(|task| bound_cell(&reader, task.id))
+            .collect();
+        drop(reader);
+        assert_eq!(
+            cells, expected,
+            "the bound's cells of a store of layout {layout}"
+        );
+        let page = store
+            .records_due(index, through, None, limit)
+            .expect("the first page answers");
+        let last = page.last().expect("the first page holds a row");
+        let cursor = (at(AT), last.record().key());
+        let rest = store
+            .records_due(index, through, Some(&cursor), limit)
+            .expect("the second page answers");
+        let keys: Vec<Key> = page
+            .iter()
+            .chain(&rest)
+            .map(|row| row.record().key())
+            .collect();
+        assert_eq!(
+            (page.len(), &keys),
+            (limit.get(), &listed),
+            "the tasks whose cells the fill wrote in a store of layout {layout}, over two pages"
+        );
+        drop(store);
+    }
+    case.remove();
+}
+
 const PENDING: usize = 70;
 
 #[test]

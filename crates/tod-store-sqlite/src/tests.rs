@@ -1978,6 +1978,37 @@ mod adapter {
     }
 
     #[test]
+    fn the_fourth_fill_s_pages_read_the_claimable_index_in_its_order_with_no_sort() {
+        let scratch = Connection::open_in_memory().expect("a scratch store");
+        for step in crate::layout::STEPS {
+            scratch.execute_batch(step).expect("a layout step");
+        }
+        let plan = |text: &str, values: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let text = format!("EXPLAIN QUERY PLAN {text}");
+            let mut statement = scratch.prepare(&text).expect("prepare the plan");
+            let rows = statement.query_map(values, |row| row.get(3));
+            let rows = rows.expect("read the plan");
+            rows.collect::<Result<_, _>>()
+                .expect("read the plan's rows")
+        };
+        let (kind, limit) = (RecordKind::Task.code(), 64_i64);
+        let (time, key) = (1_u64.to_be_bytes().to_vec(), vec![0_u8; 16]);
+        let [first, next] = crate::layout::FILL_BOUND;
+        assert_eq!(
+            plan(first, &[&kind, &limit]),
+            ["SEARCH main.record USING INDEX record_claimable_from (claimable_from>?)"],
+            "the first page"
+        );
+        assert_eq!(
+            plan(next, &[&kind, &limit, &time, &key]),
+            [
+                "SEARCH main.record USING INDEX record_claimable_from ((claimable_from,key,kind)>(?,?,?))"
+            ],
+            "a page behind its cursor"
+        );
+    }
+
+    #[test]
     fn the_fill_writes_each_page_ahead_of_its_next_read_inside_the_step_s_one_transaction() {
         use rusqlite::params;
         use tod_core::records::encode;
