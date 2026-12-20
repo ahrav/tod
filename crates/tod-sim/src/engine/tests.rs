@@ -973,10 +973,23 @@ fn a_mark_committed_beside_a_paused_scope_fails_the_call_rule() {
     assert_eq!(granted.premises["admitted"], 2, "the bind and the mark");
 }
 
-/// The role attempts a stale put inside the selected `Dispatch` or `Bind` mark.
-fn refusing(dispatch: bool, scope: bool) -> Scenario {
-    use tod_core::ports::record_store::{Expect, Transaction};
-    use tod_core::records::Key;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marked {
+    Dispatch,
+    Bind,
+    Request,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    Chain,
+    Store,
+    Operation,
+}
+
+fn refusing(marked: Marked, on: Refused) -> Scenario {
+    use tod_core::ports::record_store::{Expect, Record, Transaction};
+    use tod_core::records::{Key, Scope, ScopeId};
     let (mut sent, mut done) = (None, false);
     let role = holder(move |ctx, event, lease| {
         let Some(id) = sent else {
@@ -990,20 +1003,25 @@ fn refusing(dispatch: bool, scope: bool) -> Scenario {
             return None;
         }
         let task = ctx.world().task(lease.task).expect("the leased task");
-        let key = if scope {
-            Key::Scope(task.scope)
-        } else {
-            Key::Operation(id)
-        };
         let host = ctx.world().host().record_store();
+        let key = match on {
+            Refused::Chain => Key::Scope(task.scope),
+            Refused::Store => {
+                let row = Record::Scope(Scope::store(ctx.world().store_time()));
+                let first = Transaction::new().put(row, Expect::Absent);
+                host.commit(first).expect("the store's scope row");
+                Key::Scope(ScopeId::STORE)
+            }
+            Refused::Operation => Key::Operation(id),
+        };
         let row = host.get(&key).expect("a read").expect("a stored row");
         crate::world::testing::put_again(ctx.world(), &key);
         let stale = Transaction::new().put(row.record().clone(), Expect::Version(row.version()));
         let store = Arc::clone(ctx.store());
-        let (verb, held) = if dispatch {
-            (Verb::Dispatch(id), Some(&lease))
-        } else {
-            (Verb::Bind(event), None)
+        let (verb, held) = match marked {
+            Marked::Dispatch => (Verb::Dispatch(id), Some(&lease)),
+            Marked::Bind => (Verb::Bind(event), None),
+            Marked::Request => (Verb::RequestEffect(to(0)), Some(&lease)),
         };
         let answer = ctx.call(verb, held, |_| {
             store.commit(stale).map_err(|_| KernelError::Unavailable)
@@ -1017,12 +1035,23 @@ fn refusing(dispatch: bool, scope: bool) -> Scenario {
 
 #[test]
 fn a_refused_commit_counts_for_its_verb_where_it_conflicts_on_a_scope_key() {
-    for (dispatch, scope) in [(true, true), (true, false), (false, true), (false, false)] {
-        let report = run(refusing(dispatch, scope), CASE, 0, Oracle::On);
-        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
-        let counted = (count(witness::MARK_REFUSED), count(witness::BIND_REFUSED));
-        let expected = (u64::from(dispatch && scope), u64::from(!dispatch && scope));
-        assert_eq!(counted, expected, "dispatch {dispatch}, scope {scope}");
+    for marked in [Marked::Dispatch, Marked::Bind, Marked::Request] {
+        for on in [Refused::Chain, Refused::Store, Refused::Operation] {
+            let report = run(refusing(marked, on), CASE, 0, Oracle::On);
+            let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+            let counted = [
+                count(witness::MARK_REFUSED),
+                count(witness::BIND_REFUSED),
+                count(witness::STORE_REFUSED),
+            ];
+            let scope = on != Refused::Operation;
+            let expected = [
+                u64::from(marked == Marked::Dispatch && scope),
+                u64::from(marked == Marked::Bind && scope),
+                u64::from(marked != Marked::Request && on == Refused::Store),
+            ];
+            assert_eq!(counted, expected, "{marked:?}, {on:?}");
+        }
     }
 }
 

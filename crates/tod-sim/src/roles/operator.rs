@@ -219,7 +219,8 @@ mod tests {
 
     use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
     use tod_core::records::{
-        CompartmentId, Event, EventId, Key, OperationId, OperationState, Scope, ScopeId,
+        CompartmentId, CorrelationId, Event, EventId, EventStatus, Key, OperationId,
+        OperationState, Scope, ScopeId, TaskId,
     };
 
     use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, targets, witness};
@@ -357,6 +358,13 @@ mod tests {
             (count(witness::PAUSED), count(witness::NARROWED))
         };
         let destinations = [to(0), to(1)];
+        let forms = destinations.len() + 2;
+        let picked = || {
+            let picks = rig.decisions();
+            let (_, kind, value) = picks.last().copied().expect("a pick");
+            assert_eq!(kind, KIND_OPERATE);
+            usize::try_from(value & u64::from(u32::MAX)).expect("an ordinal")
+        };
         for n in 0..MOVES {
             let (paused, narrowed) = moves(&slot);
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "move {n}");
@@ -368,8 +376,16 @@ mod tests {
             let rose = (moves(&slot).0 - paused, moves(&slot).1 - narrowed);
             let pause = row.paused_at.is_some();
             assert_eq!(rose, (u64::from(pause), u64::from(!pause)), "move {n}");
+            let listed = targets(&world.snapshot(), world.fixture());
+            let target = listed.iter().position(|id| *id == row.id);
+            let target = target.expect("a listed target");
+            let lacking = |to| !row.authority.can_publish(to);
+            let narrowing = destinations.iter().position(lacking).map_or(0, |to| 1 + to);
+            let form = if pause { 0 } else { narrowing };
+            assert_eq!(picked(), target * forms + form, "move {n}");
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
             assert_eq!(standing(&world), 0, "restore {n}");
+            assert_eq!(picked(), target * forms + forms - 1, "restore {n}");
         }
         assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "past the bound");
         let counts = slot.counters();
@@ -401,6 +417,90 @@ mod tests {
         }
         put_state(&world, id, OperationState::Confirmed);
         assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        rig.engine.release();
+    }
+
+    fn put_event(world: &World, id: EventId, edit: impl FnOnce(&mut Event)) {
+        let host = world.host().record_store();
+        let key = Key::Event(id);
+        let held = host.get(&key).expect("a read").expect("a stored row");
+        let Record::Event(mut event) = held.record().clone() else {
+            panic!("an event row");
+        };
+        edit(&mut event);
+        let expect = Expect::Version(held.version());
+        let put = Transaction::new().put(Record::Event(event), expect);
+        host.commit(put).expect("the host's commit");
+    }
+
+    #[test]
+    fn an_event_opens_work_while_it_is_pending_with_no_task_and_no_correlation_id() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        let id = open_bind(&world, &mut slot);
+        let Some(Record::Event(stored)) = world.read(&Key::Event(id)) else {
+            panic!("the stored event");
+        };
+        let task = TaskId::mint(START, 1).expect("a time inside the id range");
+        let correlation = CorrelationId::mint(START, 2).expect("a time inside the id range");
+        type Edit = Box<dyn FnOnce(&mut Event)>;
+        let edits: [(&str, Edit); 3] = [
+            (
+                "handled",
+                Box::new(|event| event.status = EventStatus::Handled),
+            ),
+            ("bound", Box::new(move |event| event.task = Some(task))),
+            (
+                "correlated",
+                Box::new(move |event| event.correlation_id = Some(correlation)),
+            ),
+        ];
+        for (name, edit) in edits {
+            put_event(&world, id, edit);
+            assert_eq!(operator.step(&mut slot), Ok(Did::Idle), "{name}");
+            let back = stored.clone();
+            put_event(&world, id, move |event| *event = back);
+        }
+        assert_eq!(rig.decisions(), []);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Acted));
+        assert_eq!(standing(&world), 1);
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_move_whose_commit_failed_is_no_candidate_while_the_store_stands_unchanged() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        open_bind(&world, &mut slot);
+        let first = before_calls(&rig, A);
+        for nth in 0..10 {
+            rig.engine.grant(A, first + 2 * nth + 1, Grant::FailBefore);
+        }
+        for left in (1..=10).rev() {
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "{left} left");
+        }
+        assert_eq!(
+            operator.step(&mut slot),
+            Ok(Did::Idle),
+            "each move is tried"
+        );
+        let picks = rig.decisions();
+        let counts: Vec<u64> = picks.iter().map(|(_, _, value)| value >> 32).collect();
+        assert_eq!(counts, [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        let ordinal = |(_, _, value): &(_, _, u64)| value & u64::from(u32::MAX);
+        let mut ordinals: Vec<u64> = picks.iter().map(ordinal).collect();
+        ordinals.sort_unstable();
+        assert_eq!(
+            ordinals,
+            [0, 4, 5, 6, 8, 9, 10, 12, 13, 14],
+            "a pause of each of four targets and two narrowings of each scope but the store's"
+        );
+        assert_eq!(standing(&world), 0);
+        assert_eq!(operator.left, MOVES);
         rig.engine.release();
     }
 
