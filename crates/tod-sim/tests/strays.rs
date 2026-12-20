@@ -6,7 +6,7 @@ use tod_sim::roles::strays::Form;
 use tod_sim::roles::tasks::witness::SEND_DENIED;
 use tod_sim::roles::{FOUND_STALE, FOUND_UNREPEATED, PLAN_REFUSED, PLAN_STALE, PLAN_UNREPEATED};
 use tod_sim::scenarios::refusals::I2_FAILED;
-use tod_sim::scenarios::strays::{I3_CROSSED, I4_KNOT};
+use tod_sim::scenarios::strays::{I3_CROSSED, I3_PAGED, I3_TWIN, I4_KNOT};
 
 fn run(name: &str, seed: u64, oracle: Oracle) -> Report {
     let cases = tod_sim::cases::all();
@@ -56,6 +56,20 @@ fn every_dev_seed_passes_beside_a_completion_that_names_another_task() {
     let counted = swept(I3_CROSSED, &forms);
     assert!(counted[forms[0]] >= 16, "{counted:?}");
     assert!(counted[forms[1]] >= 8, "{counted:?}");
+}
+
+#[test]
+fn every_dev_seed_judges_a_registration_beside_a_page_of_others_and_beside_a_twin() {
+    for name in [I3_PAGED, I3_TWIN] {
+        let mut judged = 0;
+        for seed in SWEEP_SEEDS {
+            let report = run(name, seed, Oracle::On);
+            let text = report.failure_text().unwrap_or_default();
+            assert_eq!(report.failure, None, "{name} seed {seed}: {text}");
+            judged += report.premises.get("registration").copied().unwrap_or(0);
+        }
+        assert!(judged >= 64, "{name}: {judged} registrations judged");
+    }
 }
 
 #[test]

@@ -6,9 +6,41 @@ use crate::roles::strays::Stray;
 use crate::scenarios::Scenario;
 use crate::scenarios::authority::LINKS;
 use crate::scenarios::tasks::{captured, scenario};
-use crate::scenarios::waits::{I6_CRASH_SHAPE, I11_SHAPE};
+use crate::scenarios::waits::{I3_SHAPE, I6_CRASH_SHAPE, I11_SHAPE};
 
 pub const I3_CROSSED: &str = "sim::i3::a_completion_that_names_another_task_settles_no_wait";
+
+pub const I3_PAGED: &str = "sim::i3::a_wait_finds_its_completion_behind_a_page_of_others";
+
+pub const I3_PAGED_SHAPE: Shape = Shape {
+    slots: (2, 2),
+    tasks: (1, 1),
+    ..I3_SHAPE
+};
+
+pub const CROWD: usize = tod_core::ports::record_store::PAGE_BOUND;
+
+fn paged(seed: u64, oracle: Oracle) -> Report {
+    captured(I3_PAGED, seed, || {
+        let mut plan = TaskPlan::new(&I3_PAGED_SHAPE, I3_PAGED, seed);
+        let crowd = plan.crowded().map(|id| (id, CROWD));
+        let mut scenario = scenario(&plan, &I3_PAGED_SHAPE);
+        scenario.fixture.crowd = crowd;
+        run(scenario, I3_PAGED, seed, oracle)
+    })
+}
+
+pub const I3_TWIN: &str = "sim::i3::a_wait_takes_the_first_of_two_completions";
+
+fn twinned(seed: u64, oracle: Oracle) -> Report {
+    captured(I3_TWIN, seed, || {
+        let mut plan = TaskPlan::new(&I3_PAGED_SHAPE, I3_TWIN, seed);
+        let twin = plan.crowded().map(TaskPlan::twin);
+        let mut scenario = scenario(&plan, &I3_PAGED_SHAPE);
+        scenario.arrivals.extend(twin);
+        run(scenario, I3_TWIN, seed, oracle)
+    })
+}
 
 pub const I4_KNOT: &str = "sim::i4::a_chain_tied_under_itself_blocks_a_send_and_a_finish";
 
@@ -63,6 +95,16 @@ pub fn cases() -> Vec<Case> {
             name: I3_CROSSED,
             invariant: 3,
             run: crossed,
+        },
+        Case {
+            name: I3_PAGED,
+            invariant: 3,
+            run: paged,
+        },
+        Case {
+            name: I3_TWIN,
+            invariant: 3,
+            run: twinned,
         },
         Case {
             name: I4_KNOT,

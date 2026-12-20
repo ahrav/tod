@@ -6,12 +6,12 @@ use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::ports::intake::Arrival;
 use tod_core::predicates::{ExpectedWork, PlannedTask, Row, RowKind};
 use tod_core::records::{
-    DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
+    CorrelationId, DeliveryId, DeliveryKey, DestinationId, EffectKind, EventKind, SourceId, TaskId,
 };
 use tod_core::verbs::EffectRequest;
 
 use crate::faults::Profile;
-use crate::plan_waits::{self, Rows, WaitRow, Waits};
+use crate::plan_waits::{self, Class, Rows, WaitRow, Waits};
 use crate::report::Word;
 use crate::scenarios::{Push, View};
 use crate::seed::{Stream, below, cohort, stream};
@@ -230,6 +230,32 @@ impl TaskPlan {
             pushes.extend(plan_waits::completions(task, &planned.rows));
         }
         pushes
+    }
+
+    pub fn crowded(&mut self) -> Option<CorrelationId> {
+        let rows = &mut self.tasks.first_mut()?.rows;
+        rows.iter_mut().find_map(|kind| {
+            let RowPlan::Wait(wait) = kind else {
+                return None;
+            };
+            (wait.class, wait.ahead) = (Class::Early, true);
+            Some(wait.correlation)
+        })
+    }
+
+    #[must_use]
+    pub fn twin(correlation: CorrelationId) -> Push {
+        Push {
+            source: 0,
+            ready: Box::new(|view| stored_task(view, 0).is_some()),
+            content: Box::new(move |view| {
+                let id = stored_task(view, 0).expect("the task is stored");
+                let kind = EventKind::new("completion").expect("a valid label");
+                Arrival::new(key("t0r0d"), kind, Vec::new(), b"done".to_vec())
+                    .with_correlation_id(correlation)
+                    .with_task(id)
+            }),
+        }
     }
 
     #[must_use]

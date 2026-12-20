@@ -107,6 +107,14 @@ mod sim {
             a_completion_that_names_another_task_settles_no_wait,
             tod_sim::cases::all()
         );
+        graded!(
+            a_wait_finds_its_completion_behind_a_page_of_others,
+            tod_sim::cases::all()
+        );
+        graded!(
+            a_wait_takes_the_first_of_two_completions,
+            tod_sim::cases::all()
+        );
     }
     mod i4 {
         graded!(

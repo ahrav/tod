@@ -124,6 +124,7 @@ pub fn fixture() -> Fixture {
         ladders: Vec::new(),
         links: 0,
         filler: 0,
+        crowd: None,
     }
 }
 

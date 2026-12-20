@@ -1497,13 +1497,14 @@ fn settles(
     let Some(wait) = after.wait(correlation) else {
         return rule(NAME, false);
     };
-    let completion = start.events().any(|event| {
+    let completes = |event: &&Event| {
         event.correlation_id == Some(correlation)
             && home.is_none_or(|home| event.compartment == home)
             && event.status == EventStatus::Pending
             && event.task.is_none_or(|task| task == lease.task)
-    });
-    if start.wait(correlation).is_some() || !completion {
+    };
+    let first = start.events().filter(completes).map(|event| event.id).min();
+    if start.wait(correlation).is_some() || first.is_none() {
         return rule(NAME, false);
     }
     let mut tally = rule(NAME, true);
@@ -1512,6 +1513,18 @@ fn settles(
         || home.is_some_and(|home| wait.compartment != home)
     {
         fail(&mut tally, NAME, "I3.b", Key::Wait(correlation));
+    }
+    let taken = after.events().filter(|event| {
+        let pending = |held: &Event| held.status == EventStatus::Pending;
+        event.correlation_id == Some(correlation)
+            && event.status == EventStatus::Handled
+            && start.event(event.id).is_none_or(pending)
+    });
+    for event in taken {
+        let behind = first.is_some_and(|first| event.id > first);
+        if behind || home.is_some_and(|home| event.compartment != home) {
+            fail(&mut tally, NAME, "registration.first", Key::Event(event.id));
+        }
     }
     tally
 }
@@ -3780,6 +3793,57 @@ mod tests {
                     assert_eq!(tally.premise_count("registration"), 0);
                 }
             }
+        }
+
+        #[test]
+        fn registration_fails_a_completion_taken_behind_the_first_or_from_another_compartment() {
+            let mark = wait_mark();
+            let pending = |draw, key: &str| {
+                let mut completion = event(draw, key);
+                completion.task = None;
+                completion.correlation_id = Some(correlation());
+                completion
+            };
+            let (first, second) = (pending(5, "c1"), pending(6, "c2"));
+            let mut foreign = pending(4, "c0");
+            foreign.compartment = CompartmentId::of(ScopeId::mint(START, 8).expect("an id"));
+            let rows = [&foreign, &first, &second].map(|event| Record::Event(event.clone()));
+            let start = snapshot([vec![registering()], rows.to_vec()].concat());
+            let after = |taken: &Event| {
+                let mut handled = taken.clone();
+                handled.status = EventStatus::Handled;
+                handled.task = Some(task());
+                let held = [&foreign, &first, &second].map(|event| {
+                    let row = if event.id == taken.id {
+                        &handled
+                    } else {
+                        event
+                    };
+                    Record::Event(row.clone())
+                });
+                let settled = Record::Wait(wait(WaitState::Completed));
+                snapshot([vec![settled], held.to_vec()].concat())
+            };
+            let passing = registration(&mark, &start, &after(&first));
+            assert!(passing.is_clean(), "{passing:?}");
+            assert_eq!(passing.premise_count("registration"), 1);
+            for wrong in [&second, &foreign] {
+                let judged = registration(&mark, &start, &after(wrong));
+                let named = ("registration.first", Concern::Key(Key::Event(wrong.id)));
+                assert_eq!(concerns(&judged), [named]);
+            }
+            let late = pending(3, "c3");
+            let mut arrived = late.clone();
+            arrived.status = EventStatus::Handled;
+            arrived.task = Some(task());
+            let settled = Record::Wait(wait(WaitState::Completed));
+            let rows = [Record::Event(arrived), Record::Event(first.clone())];
+            let inside = snapshot([vec![settled], rows.to_vec()].concat());
+            let judged = registration(&mark, &start, &inside);
+            assert!(
+                judged.is_clean(),
+                "an earlier completion that arrived inside the call"
+            );
         }
 
         #[test]

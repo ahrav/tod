@@ -12,10 +12,10 @@ use tod_core::ports::record_store::{
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::predicates::{DestinationLog, HeldWrite, Snapshot, SourceLog};
 use tod_core::records::{
-    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, Cost, DeliveryId,
-    DeliveryKey, DestinationId, Event, EvidenceRef, Key, Link, LinkId, LinkKind, OperationId,
-    Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId, Statement, Subject, SubjectId,
-    SubjectKind, Task, TaskId, Timestamp, WorkerId,
+    Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, Cost,
+    DeliveryId, DeliveryKey, DestinationId, Event, EventId, EventKind, EvidenceRef, Key, Link,
+    LinkId, LinkKind, OperationId, Origin, Position, RunId, Scope, ScopeId, SourceCursor, SourceId,
+    Statement, Subject, SubjectId, SubjectKind, Task, TaskId, Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::Kernel;
@@ -46,6 +46,9 @@ pub struct Fixture {
     /// citing a blob of its own. In key order the `judges` links hold the first `links - 1` places and the
     /// last place among the finding's links. With `links` at 0 every link of the finding is a `cites` link.
     pub filler: usize,
+    /// When `crowd` is `Some((correlation, count))`, the fixture seeds `count` unbound `Pending` events with
+    /// correlation ID `correlation` in the root's compartment.
+    pub crowd: Option<(CorrelationId, usize)>,
 }
 
 /// `Judged` groups the compartment of the fixture's links, the two grants and one claim id for each finding.
@@ -298,6 +301,21 @@ impl World {
                 last,
             }
         });
+        if let Some((correlation, count)) = fixture.crowd {
+            let kind = EventKind::new("completion").expect("a valid label");
+            let source = SourceId::new("crowd").expect("a valid source");
+            for n in 1..=count {
+                let draw = u128::try_from(n).expect("a small count");
+                let id = checked(EventId::mint(Timestamp::from_millis(0), draw));
+                let key = DeliveryKey::new(&format!("crowd{n}")).expect("a valid delivery key");
+                let delivery = DeliveryId::new(source.clone(), key);
+                let payload = ContentHash::of(b"crowd");
+                let home = CompartmentId::of(root);
+                let mut event = Event::new(id, delivery, kind.clone(), payload, root, home, start);
+                event.correlation_id = Some(correlation);
+                records.push(Record::Event(event));
+            }
+        }
         for chunk in records.chunks(TRANSACTION_BOUND) {
             let puts = chunk.iter().cloned();
             let setup = puts.fold(Transaction::new(), |t, r| t.put(r, Expect::Absent));
@@ -670,6 +688,7 @@ pub(crate) mod testing {
             ladders: Vec::new(),
             links: 0,
             filler: 0,
+            crowd: None,
         }
     }
 
@@ -1098,6 +1117,7 @@ mod tests {
             ladders: Vec::new(),
             links: 0,
             filler: 0,
+            crowd: None,
         };
         assert!(matches!(
             World::try_new(5, Timestamp::from_millis(1 << 48), fixture.clone()),
@@ -1116,6 +1136,30 @@ mod tests {
                 "destination length {len}"
             );
         }
+    }
+
+    #[test]
+    fn a_crowded_fixture_holds_its_pending_events_ahead_of_every_event_of_the_run() {
+        use tod_core::records::EventStatus;
+        let id = CorrelationId::mint(START, 7).expect("an id");
+        let mut crowded = fixture();
+        crowded.crowd = Some((id, TRANSACTION_BOUND));
+        let world = World::new(5, START, crowded);
+        let snapshot = world.snapshot();
+        let held: Vec<&Event> = snapshot
+            .events()
+            .filter(|event| event.correlation_id == Some(id))
+            .collect();
+        assert_eq!(held.len(), TRANSACTION_BOUND);
+        let first = EventId::mint(Timestamp::from_millis(1), 0).expect("an id");
+        for event in held {
+            assert_eq!((event.status, event.task), (EventStatus::Pending, None));
+            assert!(event.id < first, "{:?}", event.id);
+        }
+        assert_eq!(
+            World::new(5, START, fixture()).snapshot().events().count(),
+            0
+        );
     }
 
     #[test]
