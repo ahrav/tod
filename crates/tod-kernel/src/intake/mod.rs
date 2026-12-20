@@ -1,15 +1,16 @@
 use std::collections::BTreeSet;
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::intake::COMMIT_BOUND;
+use tod_core::ports::blob_store::BoundedBlob;
+use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{Expect, IndexEntry, Record, Transaction};
 use tod_core::records::{
-    ConnectionId, DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind, IntakeFailure,
-    Key, MAX_BODY_LEN, Position, SourceCursor, SourceId, TaskId, Timestamp, encode,
+    ConnectionId, ContentHash, DeliveredBy, DeliveryId, DeliveryKey, Event, EventId, EventKind,
+    IntakeFailure, Key, MAX_BODY_LEN, Position, SourceCursor, SourceId, TaskId, Timestamp, encode,
 };
 use tod_core::verbs::{HealthState, IntakeHealth, IntakeOutcome};
 
-use crate::{Kernel, KernelError, Plan, unavailable};
+use crate::{Kernel, KernelError, Plan, unavailable, unpack};
 
 /// The detail of the `Refused` failure that a refused arrival leaves on its source's cursor.
 const REFUSAL: &str = "the arrival is too large to store or to bind";
@@ -163,12 +164,17 @@ impl Kernel {
         let mut seen = BTreeSet::new();
         let mut witnesses = Vec::new();
         let mut pending = Vec::new();
+        let mut lost = Vec::new();
         for (nth, arrival) in batch.arrivals().iter().enumerate() {
             if !seen.insert(arrival.key()) {
                 continue;
             }
             match self.witness(source, arrival.key())? {
-                Some(witness) => witnesses.push(witness),
+                Some((event, version)) => {
+                    let bytes = self.payload_lost_here(&cursor, &event, arrival.key(), arrivals)?;
+                    lost.extend(bytes);
+                    witnesses.push((Key::Event(event.id), version));
+                }
                 None => pending.push((nth, arrival)),
             }
         }
@@ -177,17 +183,21 @@ impl Kernel {
         // answer with another count of hashes fails the chunk; see
         // `docs/decisions/226-a-chunk-s-new-payloads-are-stored-by-one-batch-put.md`.
         let mut new = Vec::with_capacity(pending.len());
-        if !pending.is_empty() {
-            let payloads: Vec<&[u8]> = pending
-                .iter()
-                .map(|(_, arrival)| arrival.payload())
-                .collect();
+        let mut payloads: Vec<&[u8]> = pending
+            .iter()
+            .map(|(_, arrival)| arrival.payload())
+            .collect();
+        // `lost` holds at most one payload for each found key. Appending the lost payloads keeps the first
+        // `pending.len()` hashes aligned with pending arrivals; see
+        // `docs/decisions/407-a-repeat-of-a-delivery-puts-its-event-s-lost-payload-again.md`.
+        payloads.extend(lost);
+        if !payloads.is_empty() {
             let hashes = self
                 .ports
                 .blob_store
                 .put_batch(cursor.compartment, &payloads)
                 .map_err(unavailable)?;
-            if hashes.len() != pending.len() {
+            if hashes.len() != payloads.len() {
                 return Err(KernelError::Unavailable);
             }
             for ((nth, arrival), payload) in pending.into_iter().zip(hashes) {
@@ -243,16 +253,37 @@ impl Kernel {
         Ok(Plan::Commit(transaction, Ok(taken)))
     }
 
-    /// When several events match `source` and `key`, `witness` returns the least record key and its store version.
+    /// When several events match `source` and `key`, `witness` returns the event of the least record key and its
+    /// store version.
     fn witness(
         &self,
         source: &SourceId,
         key: &DeliveryKey,
-    ) -> Result<Option<(Key, u64)>, KernelError> {
+    ) -> Result<Option<(Event, u64)>, KernelError> {
         let delivery = DeliveryId::new(source.clone(), key.clone());
         let stored = self.ports.record_store.event_by_delivery(&delivery);
-        let row = stored.map_err(unavailable)?;
-        Ok(row.map(|row| (row.record().key(), row.version())))
+        stored.map_err(unavailable)?.map(unpack).transpose()
+    }
+
+    /// A repeated delivery restores a missing payload when the cursor and the event share a compartment and an
+    /// arrival for `key` supplies bytes that hash to `event.payload_hash`. The function returns the first matching
+    /// arrival's bytes.
+    fn payload_lost_here<'a>(
+        &self,
+        cursor: &SourceCursor,
+        event: &Event,
+        key: &DeliveryKey,
+        arrivals: &'a [Arrival],
+    ) -> Result<Option<&'a [u8]>, KernelError> {
+        let blobs = &self.ports.blob_store;
+        let read = blobs.get_within(event.compartment, &event.payload_hash, 0);
+        let absent = matches!(read.map_err(unavailable)?, BoundedBlob::Absent);
+        if !absent || cursor.compartment != event.compartment {
+            return Ok(None);
+        }
+        let mut own = arrivals.iter().filter(|arrival| arrival.key() == key);
+        let same = own.find(|arrival| ContentHash::of(arrival.payload()) == event.payload_hash);
+        Ok(same.map(Arrival::payload))
     }
 
     /// Stores `failure` on the cursor, which keeps its position, so a retry after a conflict reads the source
@@ -375,7 +406,7 @@ fn is_refusal(failure: &IntakeFailure) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tod_core::records::{CompartmentId, ContentHash, CorrelationId, ScopeId, SubjectId};
+    use tod_core::records::{CompartmentId, CorrelationId, ScopeId, SubjectId};
 
     fn widest_event(subjects: usize) -> Record {
         let at = Timestamp::from_millis(0);
