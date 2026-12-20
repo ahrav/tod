@@ -98,20 +98,25 @@ A limit says what this increment holds and where it stops. None is an open defec
   scope row and no assignment to a scope's `parent` outside test code, and by the standing cases
   `acceptance::p6::no_verb_puts_a_scope` and `acceptance::p6::a_funded_model_turn_puts_no_scope`.
 - **L4.** No value names a person, and a membership and an organization have no record. One party in two
-  workspaces is two principal values. Two persons whose events arrive at one source are one principal, since the
-  deliverer is not read. A background task in the scope of a person's task shares that task's principal:
+  workspaces is two principal values. Two people's tasks share a principal when the tasks have the same scope.
+  Events from one source can bind to existing tasks in different scopes, each with its own principal.
+  A background task in the scope of a person's task shares that task's principal:
   "independently authorized" holds where the host gives background work a scope of its own. Shown by reading: the
   constructor reads the `id`, `scope` and `parent` fields of scope rows alone.
 - **L5.** Requirement 7 is read over two stores that meet at one provider. Within one store the names the store
   keys by (a source's, a destination's, a delivery's) stand outside "resource names": two organizations in one
-  store that register a source of one name get one cursor, and their deliveries match as redeliveries. The two
-  events of `two_organizations_with_equal_names_read_nothing_of_each_other` hold one delivery key under two source
-  names for that reason. The change half of "read and change nothing" rests on standing behavior.
+  store that register the same source name share one cursor. Their deliveries match as redeliveries only when the
+  delivery keys also match. The two events of `two_organizations_with_equal_names_read_nothing_of_each_other`
+  hold one delivery key under two source names for that reason. The change half of "read and change nothing"
+  rests on standing behavior.
   `register_wait` answers `WrongTask` where the wait stored under the requested correlation id names another task.
-  `request_effect` derives its operation id from the task's compartment, `serves` value, kind and destination, and
-  answers `WrongTask` where the operation stored under that id stands in another compartment, even when that row
-  names the caller's own task; a same-compartment operation under that id that is still `Intended`, such as one
-  that two tasks serving one finding share, is put again under the caller. Shown by the standing cases
+  `request_effect` derives its operation id from the compartment, effect kind, destination and what the task
+  serves: a goal uses the goal tag and task id; a finding uses the finding tag and subject id. It answers
+  `WrongTask` when the operation stored under that id belongs to another compartment, even if it names the
+  caller's task. A running task can replace a same-compartment `Intended` operation when the store has room for
+  the replacement and send. The replacement keeps the operation id and names the caller as its task. With fewer
+  versions left, a matching repeat returns the stored id
+  without a write; a different request returns `OutOfRange`. Shown by the standing cases
   `an_intent_over_a_stored_operation_of_another_compartment_is_refused_before_any_payload_put` of
   `crates/tod-kernel/tests/verbs.rs` and `acceptance::p3::handled_mark_names_its_continuation` of
   `crates/tod-kernel/tests/acceptance_p3_finish.rs`, and by reading the store's keys; the provider's keying by

@@ -33,8 +33,9 @@ child module calls as the gate's module does.
 An identity and `Denied(Read)` rest on rows that held their versions at one instant: their pass ends on the
 version comparison, and the comparison covers the task row and every scope row the walk loaded, a scope key the
 walk found absent among them. `NotFound` rests on the one read of the task key, which found no row, and comes
-ahead of the comparison. `Unavailable` comes from a failed store read or a row of another kind, in the loads of
-a pass or in the comparison's own reads. `Contended` follows `ATTEMPTS` passes whose comparison each found a row
+ahead of the comparison. A failed store read returns `Unavailable` during either the load or the comparison.
+Only the typed load checks the record kind and returns `Unavailable` for a mismatch. The comparison checks the
+version or absence at each key. `Contended` follows `ATTEMPTS` passes whose comparison each found a row
 that moved.
 
 The read walks a chain of any stored depth, as `Kernel::read` does through the same `scope_chain`. A pass whose
@@ -56,7 +57,9 @@ of a chain row and the comparison's read of a chain row, and each call answers `
 For an answer and for each refusal, the read commits nothing, puts no blob, sets neither fact of the task, scans no
 kind and calls no port but the record store's `get`. The case target `crates/tod-kernel/tests/identity.rs` runs the
 read on a kernel whose ports fail every call but the record store's `get` (the support's `uncalled::ports` over
-`GetOnly`), and compares the store's snapshot and the commit count of that kernel's handle across each call.
+`GetOnly`). The table and refusal helpers also compare the snapshot and the reader's commit count across their
+calls. The two hooked tests enforce the reader's get-only restriction directly; the moved-row test permits the
+peer's scheduled commits and checks that all three ran.
 The identity admits nothing: no verb of the kernel takes an identity as an input of an admission.
 
 ## A scope's parent and a task's scope are written once (L3)
