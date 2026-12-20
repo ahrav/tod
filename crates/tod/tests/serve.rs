@@ -6252,32 +6252,42 @@ mod sv_27_the_listeners_rows {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     fn a_held_root_is_reported_in_a_regular_file_without_a_spare_thread() {
-        let case = Case::new("serve-held-file");
+        held_in_a_file("serve-held-file", 2, "fit 0");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn a_held_root_is_reported_in_a_regular_file_with_a_spare_thread() {
+        held_in_a_file("serve-held-file-thread", 10, "fit 8");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn held_in_a_file(name: &str, stacks: usize, fit: &str) {
+        let case = Case::new(name);
         let layout = case.layout();
         layout.make().unwrap();
         let lock = tod::stores::lock(layout.tod()).unwrap();
         let stand_in = support::StandIn::serving(&support::keys());
-        let line = "tod serve: another process holds the root\n";
-        for (stacks, fit) in [(2, "fit 0"), (10, "fit 8")] {
-            let mut command = stack_command(&case, stacks, &stand_in, &support::references());
-            let path = case.root().join(format!("stderr-{stacks}"));
-            let file = std::fs::File::create_new(&path).unwrap();
-            let kept = file.try_clone().unwrap();
-            let read = std::fs::File::open(&path).unwrap();
-            command.stderr(file).stdout(std::process::Stdio::piped());
-            let ran = support::Child::start(command, "stacks").ended();
-            assert_eq!(ran.status.code(), Some(1), "{stacks}: {ran:?}");
-            let out = String::from_utf8_lossy(&ran.stdout);
-            let first = marks(&out).into_iter().next();
-            assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
-            let mut written = String::new();
-            let bound = u64::try_from(line.len() + 1).unwrap();
-            std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written)
-                .unwrap();
-            assert_eq!(written, line, "{stacks}");
-            let at = std::io::Seek::stream_position(&mut &kept).unwrap();
-            assert_eq!(at, bound - 1, "{stacks}");
-        }
+        let mut command = stack_command(&case, stacks, &stand_in, &support::references());
+        let path = case.root().join("stderr");
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        let ahead = "an earlier line\n";
+        std::io::Write::write_all(&mut file, ahead.as_bytes()).unwrap();
+        let kept = file.try_clone().unwrap();
+        let read = std::fs::File::open(&path).unwrap();
+        command.stderr(file).stdout(std::process::Stdio::piped());
+        let ran = support::Child::start(command, "stacks").ended();
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let first = marks(&out).into_iter().next();
+        assert_eq!(first.as_deref(), Some(fit), "{ran:?}");
+        let expected = format!("{ahead}tod serve: another process holds the root\n");
+        let mut written = String::new();
+        let bound = u64::try_from(expected.len() + 1).unwrap();
+        std::io::Read::read_to_string(&mut std::io::Read::take(read, bound), &mut written).unwrap();
+        assert_eq!(written, expected);
+        let at = std::io::Seek::stream_position(&mut &kept).unwrap();
+        assert_eq!(at, bound - 1);
         drop(lock);
         case.finish();
     }
