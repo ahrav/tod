@@ -43,8 +43,9 @@ Inside the block, `rewrite` does these things in this order:
 - it reads the frames in pieces of whole frames, of at most 1 MiB and of at least one frame; each frame of a piece
   enters the running checksum, and then the piece is written back at its own offset from the buffer that was
   summed;
-- behind the last piece it compares the running checksum with the index header's, and where they are equal it
-  syncs the log;
+- behind the last piece it compares the running checksum with the index header's; where they are equal and the log
+  header's stored checksum, its bytes 24 to 31, differs from the checksum of its first 24 bytes as two big-endian
+  words, it writes the header again with those words, and then it syncs the log;
 - it runs `ROLLBACK` on every path behind its read of autocommit.
 
 Where every comparison held, the block runs the pass and the sync of the log, as on the base. Where one failed, the
@@ -88,6 +89,11 @@ Each fact is read in the engine's source, SQLite 3.54.1 as the workspace's bindi
   `s2 += w1 + s1`, wrapping, with the words big-endian where the log header's magic number has its low bit set and
   little-endian otherwise (`68358`, `67941`). It starts over the log header's first 24 bytes (`68364`) and goes on,
   for each frame, over the frame header's first 8 bytes and the page (`67942`, `67943`).
+- The log header's stored checksum. Recovery compares the checksum of the log header's first 24 bytes with the two
+  words at bytes 24 and 28, read big-endian, and admits no frame of the log where they differ (`68364` to `68370`);
+  a writer that starts the log stores those words big-endian (`71057`, `71058`). Where the chain over the header's
+  first 24 bytes and the admitted frames equals `aFrameCksum`, those 24 bytes are the ones the engine admitted, so
+  their checksum is the value it stored, and the step writes that value where the header holds another.
 - Where the admitted count is 0. The engine restarts the index header first, with new salts and a count of 0, and
   touches the log's file second: in a truncating checkpoint (`69337`, `69338`) and ahead of a writer's first frame
   (`70854`, `71046`). A process that ends between the two, or a truncation that fails, leaves a log with its old
@@ -238,10 +244,9 @@ every state of the table that can arise is closed once the handle's first call o
    header's first 8 bytes and its page, and no frame's salts or stored checksum. A frame of an earlier generation
    with the admitted frame's page number, commit mark and page passes the comparison, and so does a change of a
    page that leaves the engine's sum equal, as the moved cases of the cached pages make one. The log header's stored
-   checksum, its bytes 24 to 31, stands outside the comparison too: the step seeds the running checksum from the
-   header's first 24 bytes, as the engine's frames do, and the engine's recovery alone reads the stored one. A pass
-   that completes truncates the log and removes that header; a stop inside the pass beside a stored checksum that
-   differs leaves a log whose header the next recovery rejects, so that recovery admits none of its frames.
+   checksum, its bytes 24 to 31, stands outside the comparison's refusals: behind a verified chain the step writes it
+   anew, as the checksum of the header's first 24 bytes in two big-endian words, ahead of the log's sync, so a stop
+   inside the pass leaves a header the engine's recovery admits.
 3. A read ahead of the step. The admission's checks read the file through the index ahead of the first use; where
    the pages left ahead of those reads, a check can answer its own error first.
 4. What is read and not measured: the section below.
@@ -284,7 +289,10 @@ in its source. The cases write the device's copy over the log through the test's
 `BEGIN IMMEDIATE`; no case drops a page from a page cache, cuts power or fails a device. The cases of a failed sync
 of the written log and of a refusal by the checksum, and the moved case of a failed final sync, reach the block's
 sync through its function argument; the case `a_first_get_syncs_the_log_through_the_handles_sync_ahead_of_the_pass`
-reaches it through a first `get` and the handle's sync. The cases' reads of the kernel's lock table and of
+reaches it through a first `get` and the handle's sync, and the case
+`a_changed_stored_checksum_of_the_log_header_is_written_anew_ahead_of_the_sync` reads the log header at that sync
+behind a change of its stored checksum; no case stops the process inside the pass and runs the engine's recovery
+over the header it leaves. The cases' reads of the kernel's lock table and of
 `/proc/self/fd` ran on one kernel and one file system, Linux on aarch64 over XFS. A rebuild of the index behind the
 `ROLLBACK` needs a writer that changed the header in between, whose frames stand behind its own sync; that is read
 in the engine's source and not run. A log at its bound, all admitted and none copied behind a peer that reads for

@@ -429,28 +429,31 @@ pub(crate) fn compare(
     let index = index.ok_or_else(refused)?;
     let word =
         |at: usize| u32::from_ne_bytes([index[at], index[at + 1], index[at + 2], index[at + 3]]);
+    let (admitted, copied, salts) = (word(16), word(96), &index[32..40]);
+    let (frame_cksum, header_cksum) = ((word(24), word(28)), (word(40), word(44)));
     if index[..48] != index[48..96]
         || index[12] == 0
-        || checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]) != (word(40), word(44))
+        || checksum(cfg!(target_endian = "big"), (0, 0), &index[..40]) != header_cksum
     {
         return Err(refused());
     }
-    if word(16) == 0 {
+    if admitted == 0 {
         return Ok(());
     }
     let frame = page as usize + 24;
-    let end = u64::from(word(16)) * frame as u64 + 32;
-    if word(96) > word(16) || log.metadata().map_err(&failed)?.len() < end {
+    let end = u64::from(admitted) * frame as u64 + 32;
+    if copied > admitted || log.metadata().map_err(&failed)?.len() < end {
         return Err(refused());
     }
     let mut head = [0; 32];
     log.read_exact_at(&mut head, 0).map_err(&failed)?;
-    if head[16..24] != index[32..40] {
+    if head[16..24] != *salts {
         return Err(refused());
     }
     log.write_all_at(&head, 0).map_err(&failed)?;
     let big = head[3] & 1 == 1;
-    let mut sum = checksum(big, (0, 0), &head[..24]);
+    let seed = checksum(big, (0, 0), &head[..24]);
+    let mut sum = seed;
     let piece = PIECE / frame * frame;
     let mut buffer = vec![0; piece];
     for at in (32..end).step_by(piece) {
@@ -462,8 +465,13 @@ pub(crate) fn compare(
         }
         log.write_all_at(read, at).map_err(&failed)?;
     }
-    if sum != (word(24), word(28)) {
+    if sum != frame_cksum {
         return Err(refused());
+    }
+    let stored = [seed.0, seed.1].map(u32::to_be_bytes);
+    if head[24..] != *stored.as_flattened() {
+        head[24..].copy_from_slice(stored.as_flattened());
+        log.write_all_at(&head, 0).map_err(&failed)?;
     }
     sync(log).map_err(failed)
 }

@@ -5590,6 +5590,47 @@ mod first_use {
     }
 
     #[test]
+    fn a_changed_stored_checksum_of_the_log_header_is_written_anew_ahead_of_the_sync() {
+        thread_local! {
+            static HEADS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        fn heading(file: &File) -> std::io::Result<()> {
+            let mut head = vec![0; 32];
+            let read = file.read_at(&mut head, 0)?;
+            head.truncate(read);
+            HEADS.with_borrow_mut(|heads| heads.push(head));
+            file.sync_all()
+        }
+        let peer = peer("a_changed_stored_checksum", 470, Durability::Full);
+        let mut store = adopted(&peer, |_| {});
+        store.sync = heading;
+        let log = sidecar(&peer.path, "-wal");
+        let admitted = fs::read(&log).expect("read the log")[..32].to_vec();
+        let mut changed = admitted.clone();
+        changed[24] ^= 1;
+        changed[31] ^= 1;
+        File::options()
+            .write(true)
+            .open(&log)
+            .and_then(|file| file.write_all_at(&changed, 0))
+            .expect("change the stored checksum behind the admission");
+        assert_eq!(
+            store.get(peer.at, &ContentHash::of(B)),
+            Ok(Some(B.to_vec())),
+            "the first use passes"
+        );
+        assert_eq!(store.fault(), None, "the first use quarantines nothing");
+        assert_eq!(
+            HEADS.take(),
+            [admitted, Vec::new()],
+            "the sync behind the comparison meets the header with the checksum of its first 24 bytes, and the \
+             sync behind the pass an empty log"
+        );
+        drop((store, peer.connection));
+        peer.dir.finish();
+    }
+
+    #[test]
     fn a_failed_sync_behind_the_checkpoint_quarantines_the_handle() {
         let peer = peer("a_failed_sync_behind_the_checkpoint", 87, Durability::Full);
         let mut store = adopted(&peer, |connection| {
