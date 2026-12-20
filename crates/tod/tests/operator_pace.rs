@@ -8102,3 +8102,72 @@ fn the_watch_of_the_conditions_shows_one_fault_of_the_unit_inside_its_rules_seco
     case.finish();
     held.finish();
 }
+
+#[test]
+fn a_pause_through_the_endpoint_over_a_store_compartment_with_a_second_name_names_no_cause() {
+    let label = "linked";
+    if !unit_walks() {
+        return;
+    }
+    let (case, held) = (Case::new("linked-root"), Case::new("linked-side"));
+    let root = case.root();
+    let side = Side::new(held.root(), root);
+    build(root, &side);
+    println!(
+        "{label}: a first pause on the stopped root: {}",
+        binary(root, &["pause"])
+    );
+    println!("{label}: its resume: {}", binary(root, &["resume"]));
+    let file = data(root).join("blobs/ffffffffffffffffffffffffffffffff.db");
+    let names =
+        || fs::metadata(&file).map_or(0, |read| std::os::unix::fs::MetadataExt::nlink(&read));
+    let said = |word: &str| match word_through(&side, word, None) {
+        Ok(said) => format!(
+            "exit={} out={:?} err={:?}",
+            said.exit,
+            said.out.first(),
+            said.err
+        ),
+        Err(cause) => format!("no answer: {cause}"),
+    };
+    let document = || health_through(&side).map_or_else(|cause| cause, |read| read.line());
+    for order in ["the link ahead of the start", "the link behind the start"] {
+        let second = held.root().join("copy.db");
+        let ahead = order.ends_with("ahead of the start");
+        if ahead {
+            fs::hard_link(&file, &second).expect("a second name");
+        }
+        let lines = side.lines();
+        let process = Lives(Some(plain(root, &side)));
+        until("the start line", Duration::from_secs(60), || {
+            side.lines() > lines
+        });
+        if !ahead {
+            fs::hard_link(&file, &second).expect("a second name");
+        }
+        println!(
+            "{label}: {order}: names={} status: {}",
+            names(),
+            said("status")
+        );
+        println!(
+            "{label}: {order}: names={} pause: {}",
+            names(),
+            said("pause")
+        );
+        println!("{label}: {order}: the document: {}", document());
+        println!("{label}: {order}: the health file: {}", health_of(root));
+        println!("{label}: {order}: a second pause: {}", said("pause"));
+        fs::remove_file(&second).expect("the second name is removed");
+        println!(
+            "{label}: {order}: names={} pause again: {}",
+            names(),
+            said("pause")
+        );
+        println!("{label}: {order}: resume: {}", said("resume"));
+        println!("{label}: {order}: the document: {}", document());
+        process.end();
+    }
+    case.finish();
+    held.finish();
+}
