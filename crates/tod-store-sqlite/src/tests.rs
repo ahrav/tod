@@ -6218,7 +6218,8 @@ mod directory_sync {
             CommitError, Expect, Record, RecordStore, Transaction, Versioned,
         };
         use tod_core::records::{
-            CompartmentId, ContentHash, Note, NoteId, ScopeId, SubjectId, Timestamp,
+            CompartmentId, ContentHash, DeliveryId, DeliveryKey, Event, EventId, EventKind, Note,
+            NoteId, ScopeId, SourceId, SubjectId, Timestamp,
         };
 
         use super::super::{clock, connect, fresh, layout, live, remove, subject};
@@ -8772,6 +8773,259 @@ mod directory_sync {
             assert_eq!(entry(&dir), None, "no entry behind the drop");
             #[cfg(target_os = "linux")]
             assert_eq!(links(&dir), 0, "no descriptor names the index");
+            remove(&dir);
+        }
+
+        #[test]
+        fn the_engine_keeps_its_copied_count_at_byte_96_of_the_index_and_the_step_passes_it() {
+            let dir = closed_store("copied-count-of-the-engine");
+            let writer = writer(&dir);
+            writer.commit(put(2)).expect("commit record 2");
+            let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
+            let kept = crate::Share::take(&found);
+            let reader = behind_the_end(&dir);
+            reader
+                .set_db_config(SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .expect("hold the reader's close checkpoint");
+            let sql = "PRAGMA main.wal_checkpoint(PASSIVE)";
+            let pass = live(&writer.raw()).query_row(sql, [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            });
+            assert_eq!(pass, Ok((0, 1)), "a whole pass behind the first commit");
+            writer.commit(put(3)).expect("commit record 3");
+            let counts = reading(live(&writer.raw()));
+            assert_eq!(counts, (0, 2, 1), "one frame copied of two admitted");
+            let index = read_live(&shm(&dir));
+            let word = |at: usize| i64::from(u32::from_ne_bytes(index.as_chunks::<4>().0[at / 4]));
+            assert_eq!(
+                (0, word(16), word(96)),
+                counts,
+                "bytes 16 and 96 of the index hold the reading's two counts"
+            );
+            reader.execute_batch("COMMIT").expect("end the reader");
+            let call = stopped(&dir, || {});
+            let syncs = [
+                "the log at 8272, moved: true",
+                "the log at 0, moved: true",
+                "the directory",
+            ];
+            assert_eq!(call.syncs, syncs, "the syncs beside a copied count of 1");
+            assert_eq!(call.checkpoints, 1, "the one checkpoint statement");
+            let store = call.answer.expect("the call");
+            for draw in 1..=3 {
+                whole(&store, subject(draw));
+            }
+            drop((store, reader, kept, writer));
+            remove(&dir);
+        }
+
+        fn report(draw: u128) -> Record {
+            let at = Timestamp::from_millis(1_700_000_000_000);
+            let id = EventId::mint(at, draw).expect("an id time inside the id range");
+            let source = SourceId::new("round-one").expect("a valid source");
+            let key = DeliveryKey::new(&format!("report-{draw}")).expect("a valid key");
+            let delivery = DeliveryId::new(source, key);
+            let kind = EventKind::new("report").expect("a valid label");
+            let scope = ScopeId::mint(at, 1).expect("an id time inside the id range");
+            let (hash, compartment) = (ContentHash::of(b"report"), CompartmentId::of(scope));
+            Record::Event(Event::new(id, delivery, kind, hash, scope, compartment, at))
+        }
+
+        #[test]
+        fn a_committed_batch_that_outgrew_the_cache_passes_beside_its_writer_and_behind_recovery() {
+            for recovered in [false, true] {
+                let dir = closed_store("spilled-commit");
+                let writer = writer(&dir);
+                let before = Arc::new(Mutex::new(None));
+                let (kept, at) = (Arc::clone(&before), dir.clone());
+                let hook = move || {
+                    kept.lock()
+                        .expect("the log")
+                        .get_or_insert_with(|| read_log(&at, u64::MAX));
+                    false
+                };
+                {
+                    let mut inner = writer.raw();
+                    let connection = inner.connection.as_mut().expect("a live connection");
+                    connection
+                        .pragma_update(None, "cache_size", 16)
+                        .expect("a small cache");
+                    connection
+                        .commit_hook(Some(hook))
+                        .expect("install the commit hook");
+                }
+                let batch = (4..=7).fold(Transaction::new(), |batch, draw| {
+                    let batch = batch.put(large(draw), Expect::Absent);
+                    batch.put(report(draw), Expect::Absent)
+                });
+                writer.commit(batch).expect("the batch commits");
+                let spilled = before.lock().expect("the log").take();
+                let spilled = spilled.expect("the commit hook ran");
+                let logged = read_log(&dir, u64::MAX);
+                let count = spilled.len().saturating_sub(32) / 4_120;
+                let rewritten = (0..count)
+                    .filter(|at| {
+                        let place = 32 + at * 4_120..32 + (at + 1) * 4_120;
+                        let (old, new) = (&spilled[place.clone()], &logged[place]);
+                        old[..4] == new[..4] && old[24..] != new[24..]
+                    })
+                    .count();
+                assert!(
+                    rewritten > 0 && spilled.len() < logged.len(),
+                    "the commit rewrote a spilled frame at its own offset; recovered: {recovered}"
+                );
+                let writer = (!recovered).then_some(writer);
+                let kept = read_log(&dir, u64::MAX);
+                assert_eq!(kept, logged, "the log stands; recovered: {recovered}");
+                let call = stopped(&dir, || {});
+                let syncs = [
+                    format!("the log at {}, moved: true", logged.len()),
+                    "the log at 0, moved: true".to_owned(),
+                    "the directory".to_owned(),
+                ];
+                assert_eq!(call.syncs, syncs, "the syncs; recovered: {recovered}");
+                assert_eq!(
+                    call.checkpoints, 1,
+                    "the one checkpoint statement; recovered: {recovered}"
+                );
+                let store = call.answer.expect("the call");
+                whole(&store, subject(1));
+                for draw in 4..=7 {
+                    whole(&store, large(draw));
+                    whole(&store, report(draw));
+                }
+                drop((store, writer));
+                remove(&dir);
+            }
+        }
+
+        const FAILED_CLOSE: &str = "TOD_STORE_SQLITE_FAILED_CLOSE";
+        const FAILED_CLOSE_STARTER: &str = "TOD_STORE_SQLITE_FAILED_CLOSE_STARTER";
+
+        fn failed_close(dir: &Path) {
+            let store = SqliteStore::open(dir, clock()).expect("the open runs the step");
+            assert_eq!(entry(dir), Some((1, true)), "one share and one descriptor");
+            let hook = |context: AuthContext<'_>| match context.action {
+                AuthAction::Transaction {
+                    operation: TransactionOperation::Rollback,
+                } => Authorization::Ignore,
+                _ => Authorization::Allow,
+            };
+            {
+                let mut inner = store.raw();
+                let connection = inner.connection.as_mut().expect("a live connection");
+                let statement = connection.prepare("SELECT 1").expect("prepare a statement");
+                std::mem::forget(statement);
+                let begun = connection.execute_batch("BEGIN IMMEDIATE");
+                begun.expect("leave a transaction open");
+                connection
+                    .authorizer(Some(hook))
+                    .expect("install the authorizer");
+            }
+            let answer = store.commit(put(3));
+            assert_eq!(answer, Err(CommitError::Unavailable), "the commit");
+            let closed = store.raw().connection.is_none();
+            assert!(closed, "the handle gave its connection to the close");
+            assert_eq!(
+                entry(dir),
+                Some((1, true)),
+                "the share and its descriptor behind the failed close"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(
+                (links(dir), shared_byte(dir)),
+                (2, 1),
+                "the engine's descriptor and its lock on the index stand: the close failed"
+            );
+            drop(store);
+            assert_eq!(entry(dir), None, "no entry behind the handle's drop");
+        }
+
+        #[test]
+        fn a_handle_whose_close_fails_behind_an_ignored_rollback_keeps_its_share() {
+            const CASE: &str = "tests::directory_sync::a_handle_runs_every_checkpoint_itself::\
+                a_handle_whose_close_fails_behind_an_ignored_rollback_keeps_its_share";
+            if let Some(dir) = std::env::var_os(FAILED_CLOSE) {
+                let starter = std::env::var(FAILED_CLOSE_STARTER).ok();
+                let parent = std::os::unix::process::parent_id().to_string();
+                assert_eq!(
+                    starter,
+                    Some(parent),
+                    "{FAILED_CLOSE} is set and this case's parent did not start the run: {FAILED_CLOSE_STARTER} names the process that starts the child"
+                );
+                return failed_close(Path::new(&dir));
+            }
+            let dir = logged_store("failed-close");
+            let child =
+                std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                    .args(["--exact", CASE, "--test-threads", "1", "--nocapture"])
+                    .env(FAILED_CLOSE, &dir)
+                    .env(FAILED_CLOSE_STARTER, std::process::id().to_string())
+                    .output()
+                    .expect("run the case in a process of its own");
+            assert!(
+                child.status.success(),
+                "the case in its own process: {}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let ran = String::from_utf8_lossy(&child.stdout).contains("1 passed");
+            assert!(ran, "the child ran the case");
+            let store = SqliteStore::open(&dir, clock()).expect("an open behind the child");
+            sound(&store);
+            whole(&store, subject(1));
+            whole(&store, subject(2));
+            absent(&store, &subject(3));
+            drop(store);
+            remove(&dir);
+        }
+
+        #[test]
+        fn a_share_across_a_close_that_unlinks_the_index_refuses_each_later_step_until_it_drops() {
+            let dir = logged_store("share-across-unlink");
+            let store = SqliteStore::open(&dir, clock()).expect("the open runs the step");
+            let found = fs::symlink_metadata(dir.join(FILE_NAME)).expect("read the store file");
+            let kept = crate::Share::take(&found);
+            let first = fs::metadata(shm(&dir)).expect("read the index").ino();
+            drop(store);
+            let gone = fs::symlink_metadata(shm(&dir)).map(drop);
+            let gone = gone.map_err(|error| error.kind());
+            assert_eq!(
+                gone,
+                Err(std::io::ErrorKind::NotFound),
+                "the close unlinked the index"
+            );
+            assert_eq!(
+                entry(&dir),
+                Some((1, true)),
+                "the share keeps the descriptor"
+            );
+            #[cfg(target_os = "linux")]
+            assert_eq!(links(&dir), 1, "the descriptor of the unlinked index");
+            let second = writer(&dir);
+            second.commit(put(3)).expect("the second handle commits");
+            let second_index = fs::metadata(shm(&dir)).expect("read the index").ino();
+            assert_ne!(second_index, first, "the index is another file");
+            let before = bytes(&dir);
+            let refusal = Err(OpenError::Failed {
+                step: COMPARE,
+                class: ErrorClass::Other,
+                code: 0,
+            });
+            for call in ["the next open", "an open behind it"] {
+                let answer = SqliteStore::open(&dir, clock()).map(drop);
+                assert_eq!(answer, refusal, "{call}");
+                assert_eq!(bytes(&dir), before, "{call} copies nothing");
+            }
+            whole(&second, subject(3));
+            drop((second, kept));
+            assert_eq!(entry(&dir), None, "no entry behind the last drop");
+            let store = SqliteStore::open(&dir, clock()).expect("an open behind the last drop");
+            sound(&store);
+            for draw in 1..=3 {
+                whole(&store, subject(draw));
+            }
+            drop(store);
             remove(&dir);
         }
     }
