@@ -24,6 +24,10 @@ pub struct Extra {
     pub failed: u64,
     pub unlike: u64,
     pub moved: u64,
+    pub lost: u64,
+    pub lost_at: Option<Kind>,
+    pub renewed: u64,
+    pub answered: u64,
 }
 
 pub fn lay_gate(gate: &Gate, seed: u64, who: &'static str, other: &'static str) {
@@ -50,6 +54,29 @@ pub fn lay_gate(gate: &Gate, seed: u64, who: &'static str, other: &'static str) 
         let at = 1 + rng.below(3) as u32;
         let change = rng.pick(&[Change::Move(other), Change::Narrow]);
         gate.lay(Kind::Read(at), change);
+    }
+}
+
+pub const LEASE_PLACES: [Kind; 7] = [
+    Kind::Walk,
+    Kind::Bind,
+    Kind::Find,
+    Kind::Read(1),
+    Kind::Read(2),
+    Kind::Read(3),
+    Kind::Close,
+];
+
+pub fn lay_lease(gate: &Gate, seed: u64) {
+    let mut rng = Rng::new(seed ^ 0x9e37_79b9_0000_0003);
+    for _ in 0..2 {
+        if rng.one_in(3) {
+            gate.lay(rng.pick(&LEASE_PLACES), Change::Renew);
+        }
+    }
+    if rng.one_in(8) {
+        let change = rng.pick(&[Change::Take, Change::Take, Change::Cancel]);
+        gate.lay(rng.pick(&LEASE_PLACES), change);
     }
 }
 
@@ -107,6 +134,9 @@ pub fn weigh(
     let held = gate.held();
     let moved = held.moved.is_some() || held.narrowed;
     extra.moved = u64::from(moved);
+    extra.lost = u64::from(held.taken || held.cancelled);
+    extra.lost_at = held.lost_at;
+    extra.renewed = u64::from(held.renewed > 0);
     extra.behind_check = u64::from(handed && extra.met[10] > 0);
     extra.behind_move = u64::from(handed && moved && extra.met[10] == 0);
     let controls = &provider.controls;

@@ -42,7 +42,7 @@ const SHARED_BY_RECORDS: [&str; 21] = [
 /// In `both` rows, `EARLIER` names the functions counted only toward the forms with Reads two at a time and one Read at a time.
 const EARLIER: [&str; 4] = ["attempt", "call", "settled", "lost"];
 
-const RULES: [(&str, &str, &[&str], &str); 44] = [
+const RULES: [(&str, &str, &[&str], &str); 45] = [
     (
         "Bind",
         "the consumer supplies the workspace, the principal, the sources, the operations, a session and its version, and takes a binding, a refusal or no reply",
@@ -302,6 +302,12 @@ const RULES: [(&str, &str, &[&str], &str); 44] = [
         "records",
     ),
     (
+        "the records",
+        "the lease is judged at the call's start, behind each provider call's return and ahead of each Read, and its error ends the call",
+        &["lease_lost"],
+        "records",
+    ),
+    (
         "for a caller",
         "the switches of the form by the records",
         &[
@@ -312,6 +318,8 @@ const RULES: [(&str, &str, &[&str], &str); 44] = [
             "reading_when_late",
             "keeping_memories_at_off",
             "with_no_last_check",
+            "checking_the_lease",
+            "checking_the_lease_last",
             "is_on",
         ],
         "switch",

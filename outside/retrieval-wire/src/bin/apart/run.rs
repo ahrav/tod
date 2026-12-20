@@ -45,7 +45,7 @@ impl Asked {
             third: number(5, 2) == 3,
             lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
-            form: Form::ALL[(number(8, 0) as usize).min(12)],
+            form: Form::ALL[(number(8, 0) as usize).min(15)],
         }
     }
 }
@@ -259,10 +259,10 @@ fn sequence(
         }
         weigh(&mut tally, out, &again.outs[at], &twin[at]);
         let over_made = made_gate.as_ref().map(|outs| &outs[at]);
-        tally.kernel.weigh(out, &twin[at], over_made);
+        tally.kernel.weigh(at, out, &twin[at], over_made);
         if let Some(made) = over_made.filter(|made| !same(&twin[at], made)) {
             let line = format!(
-                "gates\tseed {} sequence {} step {at} for {}: over the kernel {:?} with {:?}; over the made gate {:?} with {:?}; met {:?}",
+                "gates\tseed {} sequence {} step {at} for {}: over the kernel {:?} with {:?}; over the made gate {:?} with {:?}; met {:?}; lost at {:?}, renewals {}",
                 played.seed,
                 played.sequence,
                 out.who,
@@ -270,9 +270,14 @@ fn sequence(
                 twin[at].record,
                 made.verdict,
                 made.record,
-                twin[at].extra.met
+                twin[at].extra.met,
+                twin[at].extra.lost_at,
+                twin[at].extra.renewed
             );
-            if tally.differs_made.len() < 6 {
+            let extra = &twin[at].extra;
+            let clean = extra.lost == 0 && !tally.kernel.behind_earlier_loss();
+            let renewal = clean && extra.renewed > 0 && extra.moved == 0;
+            if tally.differs_made.len() < 6 || renewal {
                 tally.differs_made.push(line);
             }
         }
@@ -468,7 +473,7 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
         }
     }
     if asked.form.over_kernel() {
-        tally.kernel.print();
+        tally.kernel.print(asked.form.lays_lease());
         for line in &tally.differs_made {
             println!("{line}");
         }

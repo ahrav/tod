@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::super::pair::CAL;
 use super::super::{Rng, lay};
-use super::extra::{Extra, lay_gate, weigh};
+use super::extra::{Extra, lay_gate, lay_lease, weigh};
 use super::{STEPS, Stage, WAIT, under_earlier};
 use crate::cases::{ALL, ANA, BEN};
 use crate::consumer::{Config, Entry};
@@ -11,6 +11,7 @@ use crate::gate::Gate;
 use crate::handed::{Asker, Tag, judge_parts};
 use crate::host::Ports;
 use crate::step::{Need, Verdict};
+use tod_kernel::KernelError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Out {
@@ -39,10 +40,13 @@ pub enum Form {
     RecordsNoLastCheck,
     RecordsOverKernel,
     RecordsOverKernelSkipReread,
+    RecordsOverKernelLeased,
+    RecordsOverKernelUnleased,
+    RecordsOverKernelLeasedLast,
 }
 
 impl Form {
-    pub const ALL: [Form; 13] = [
+    pub const ALL: [Form; 16] = [
         Form::TwoReads,
         Form::OneRead,
         Form::Companion,
@@ -56,6 +60,9 @@ impl Form {
         Form::RecordsNoLastCheck,
         Form::RecordsOverKernel,
         Form::RecordsOverKernelSkipReread,
+        Form::RecordsOverKernelLeased,
+        Form::RecordsOverKernelUnleased,
+        Form::RecordsOverKernelLeasedLast,
     ];
 
     pub fn name(self) -> &'static str {
@@ -77,13 +84,35 @@ impl Form {
             Form::RecordsOverKernelSkipReread => {
                 "by the records, over the gate of the kernel, with the reread skipped"
             }
+            Form::RecordsOverKernelLeased => {
+                "by the records, over the gate of the kernel, the lease judged at each return, with laid renewals and losses"
+            }
+            Form::RecordsOverKernelUnleased => {
+                "by the records, over the gate of the kernel, no lease check, with laid renewals and losses"
+            }
+            Form::RecordsOverKernelLeasedLast => {
+                "by the records, over the gate of the kernel, the lease judged at each return and ahead of the result, with laid renewals and losses"
+            }
         }
     }
 
     pub fn over_kernel(self) -> bool {
         matches!(
             self,
-            Form::RecordsOverKernel | Form::RecordsOverKernelSkipReread
+            Form::RecordsOverKernel
+                | Form::RecordsOverKernelSkipReread
+                | Form::RecordsOverKernelLeased
+                | Form::RecordsOverKernelUnleased
+                | Form::RecordsOverKernelLeasedLast
+        )
+    }
+
+    pub fn lays_lease(self) -> bool {
+        matches!(
+            self,
+            Form::RecordsOverKernelLeased
+                | Form::RecordsOverKernelUnleased
+                | Form::RecordsOverKernelLeasedLast
         )
     }
 
@@ -96,9 +125,7 @@ impl Form {
 
     pub fn gate(self, config: &Config, principals: &[&'static str]) -> Gate {
         match self {
-            Form::RecordsOverKernel | Form::RecordsOverKernelSkipReread => {
-                Gate::over_kernel(config, &ALL, principals)
-            }
+            _ if self.over_kernel() => Gate::over_kernel(config, &ALL, principals),
             _ => Gate::of(config, &ALL),
         }
     }
@@ -119,6 +146,11 @@ impl Form {
             Form::RecordsNoLastCheck => records(each).with_no_last_check(),
             Form::RecordsOverKernel => records(each),
             Form::RecordsOverKernelSkipReread => records(each).skipping_the_reread(),
+            Form::RecordsOverKernelLeased => records(each).checking_the_lease(),
+            Form::RecordsOverKernelUnleased => records(each),
+            Form::RecordsOverKernelLeasedLast => {
+                records(each).checking_the_lease().checking_the_lease_last()
+            }
         }
     }
 }
@@ -214,6 +246,9 @@ pub fn walk<S: Stage>(
             gate.restore(&base);
             let other = principals.iter().find(|one| **one != who);
             lay_gate(&gate, step_seed(played, step), who, other.unwrap_or(&who));
+            if played.form.lays_lease() {
+                lay_lease(&gate, step_seed(played, step));
+            }
             stage.lay_more(step_seed(played, step));
         }
         let from = consumer.record.len();
@@ -250,6 +285,11 @@ pub fn walk<S: Stage>(
         );
         extra.spent = spent;
         extra.failed = u64::from(consumer.by.records.error.is_some());
+        let ended = matches!(
+            consumer.by.records.error,
+            Some(KernelError::LeaseLost | KernelError::TaskCancelled)
+        );
+        extra.answered = u64::from(ended);
         let under_earlier = under_earlier(provider, sent, made);
         at_step(stage, step);
         stage.clear();

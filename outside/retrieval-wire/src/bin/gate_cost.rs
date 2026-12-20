@@ -1,8 +1,11 @@
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use retrieval_wire::cases::{ALL, ANA, BEN};
 use retrieval_wire::each::Each;
-use retrieval_wire::gate::counted::{Phase, Tally};
+use retrieval_wire::gate::counted::{Phase, Span, Tally};
+use retrieval_wire::gate::shelf::Store;
 use retrieval_wire::gate::{Change, Gate};
 use retrieval_wire::host::{BASE, Ports};
 use retrieval_wire::seeded::apart::world_of;
@@ -17,26 +20,46 @@ fn key(number: usize) -> Key {
     Key(Box::leak(format!("c{number:02}").into_boxed_str()))
 }
 
-fn play(kept: usize, home: bool, (down, deep): (bool, bool), ports: &Ports) -> (usize, [Tally; 6]) {
+#[derive(Clone, Copy)]
+struct Lay {
+    kept: usize,
+    home: bool,
+    down: bool,
+    deep: bool,
+    leased: bool,
+}
+
+struct Played {
+    items: usize,
+    spent: [Tally; 6],
+    spans: [Span; 6],
+    nanos: u64,
+}
+
+fn play(lay: Lay, on: &Store, ports: &Ports) -> Played {
     let (mut world, config) = world_of(Sides::FIRST, None, false);
-    let gate = Gate::over_kernel(&config, &ALL, &[ANA, BEN]);
+    let gate = Gate::over_kernel_on(&config, &ALL, &[ANA, BEN], on);
     let mut base = gate.held().clone();
-    base.deep = deep;
-    if kept == 1 {
+    base.deep = lay.deep;
+    if lay.kept == 1 {
         base.claims.remove(&Key("o2"));
     }
-    for number in 0..kept.saturating_sub(2) {
+    for number in 0..lay.kept.saturating_sub(2) {
         base.apply(Change::Add(key(number), ANA));
     }
     let own: Vec<Key> = base.claims.keys().copied().collect();
-    for key in own.into_iter().filter(|key| home && *key != Key("o3")) {
+    for key in own.into_iter().filter(|key| lay.home && *key != Key("o3")) {
         base.homes.insert(key, ANA);
     }
     gate.restore(&base);
-    if down {
+    if lay.down {
         world.provider.controls.down.insert(OWN);
     }
-    let mut consumer = Each::with_ids_on_bind(config, ports.clone()).by_the_records(gate.clone());
+    let consumer = Each::with_ids_on_bind(config, ports.clone()).by_the_records(gate.clone());
+    let mut consumer = match lay.leased {
+        true => consumer.checking_the_lease(),
+        false => consumer,
+    };
     let need = Need {
         query: "orion",
         sources: ALL.to_vec(),
@@ -46,19 +69,37 @@ fn play(kept: usize, home: bool, (down, deep): (bool, bool), ports: &Ports) -> (
         tries: 1,
     };
     let cost = gate.cost();
+    let started = Instant::now();
     let verdict = consumer.step(&mut world, ANA, &ALL, Some("s1"), &need);
+    let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     let items = match verdict {
         Verdict::Go(evidence) => evidence.items.len(),
         _ => 0,
     };
-    (items, gate.cost().since(&cost))
+    let after = gate.cost();
+    Played {
+        items,
+        spent: after.since(&cost),
+        spans: after.spans_since(&cost),
+        nanos,
+    }
 }
 
-fn main() {
-    let ports = Ports {
-        clock: Arc::new(InMemoryClock::ticking(Timestamp::from_millis(BASE))),
-        entropy: Arc::new(InMemoryEntropy::new(7)),
-    };
+fn stand(home: bool) -> &'static str {
+    match home {
+        true => "in the task's home compartment",
+        false => "each in a compartment of its own",
+    }
+}
+
+fn cover(down: bool) -> &'static str {
+    match down {
+        true => "down, so the fallback runs",
+        false => "whole",
+    }
+}
+
+fn counts(ports: &Ports) {
     println!(
         "cost\tkept claims\tthe claims stand\tthe provider's cover of the own source\tscopes in the chain\titems\tphase\tgate reads\tgets\tpages\tcommits"
     );
@@ -72,19 +113,19 @@ fn main() {
     ];
     for kept in [1, 8, 64] {
         for (home, down, deep) in lays {
-            let (items, spent) = play(kept, home, (down, deep), &ports);
-            let scopes = 1 + usize::from(deep);
-            let stand = match home {
-                true => "in the task's home compartment",
-                false => "each in a compartment of its own",
+            let lay = Lay {
+                kept,
+                home,
+                down,
+                deep,
+                leased: false,
             };
-            let cover = match down {
-                true => "down, so the fallback runs",
-                false => "whole",
-            };
+            let played = play(lay, &Store::Memory, ports);
+            let (items, scopes) = (played.items, 1 + usize::from(deep));
+            let (stand, cover) = (stand(home), cover(down));
             let mut sum = Tally::default();
             for phase in &Phase::ALL[..4] {
-                let at = spent[*phase as usize];
+                let at = played.spent[*phase as usize];
                 println!(
                     "cost\t{kept}\t{stand}\t{cover}\t{scopes}\t{items}\t{}\t{}\t{}\t{}\t{}",
                     phase.name(),
@@ -103,5 +144,96 @@ fn main() {
                 sum.gate_reads, sum.gets, sum.pages, sum.commits
             );
         }
+    }
+}
+
+const PHASES: [Phase; 5] = [
+    Phase::Walk,
+    Phase::Reread,
+    Phase::Check,
+    Phase::Expose,
+    Phase::Lease,
+];
+
+fn micros(nanos: u64) -> String {
+    format!("{}.{}", nanos / 1_000, (nanos % 1_000) / 100)
+}
+
+fn middle(mut values: Vec<u64>) -> (u64, u64, u64) {
+    values.sort_unstable();
+    let last = values.len().saturating_sub(1);
+    (values[last / 2], values[0], values[last])
+}
+
+fn timed(root: PathBuf, calls: usize, ports: &Ports) {
+    println!(
+        "time\tstore\tkept claims\tthe provider's cover of the own source\tlease checks\tcalls\titems\tgets\tpages\tcommits\tthe call, microseconds: median\tleast\tmost\tin the store's gets: median\tin its pages: median\tin its commits: median\tone get: median\tone commit: median"
+    );
+    let stores = [Store::Memory, Store::Sqlite(root)];
+    for on in &stores {
+        for kept in [1, 8, 64] {
+            for (down, leased) in [(false, false), (true, false), (false, true)] {
+                let lay = Lay {
+                    kept,
+                    home: true,
+                    down,
+                    deep: false,
+                    leased,
+                };
+                let plays: Vec<Played> = (0..calls).map(|_| play(lay, on, ports)).collect();
+                let sum = |pick: fn(&Tally) -> u64| {
+                    let of = |played: &Played| PHASES.map(|at| pick(&played.spent[at as usize]));
+                    of(&plays[0]).iter().sum::<u64>()
+                };
+                let span = |pick: fn(&Span) -> u64| {
+                    let of = |played: &Played| {
+                        let each = PHASES.map(|at| pick(&played.spans[at as usize]));
+                        each.iter().sum::<u64>()
+                    };
+                    middle(plays.iter().map(of).collect()).0
+                };
+                let (gets, pages, commits) = (
+                    sum(|tally| tally.gets),
+                    sum(|tally| tally.pages),
+                    sum(|tally| tally.commits),
+                );
+                let (call, least, most) = middle(plays.iter().map(|played| played.nanos).collect());
+                let (in_gets, in_pages, in_commits) = (
+                    span(|span| span.gets),
+                    span(|span| span.pages),
+                    span(|span| span.commits),
+                );
+                println!(
+                    "time\t{}\t{kept}\t{}\t{}\t{calls}\t{}\t{gets}\t{pages}\t{commits}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    on.name(),
+                    cover(down),
+                    if leased { "at each return" } else { "none" },
+                    plays[0].items,
+                    micros(call),
+                    micros(least),
+                    micros(most),
+                    micros(in_gets),
+                    micros(in_pages),
+                    micros(in_commits),
+                    micros(in_gets / gets.max(1)),
+                    micros(in_commits / commits.max(1)),
+                );
+            }
+        }
+    }
+}
+
+fn main() {
+    let ports = Ports {
+        clock: Arc::new(InMemoryClock::ticking(Timestamp::from_millis(BASE))),
+        entropy: Arc::new(InMemoryEntropy::new(7)),
+    };
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next(), args.next()) {
+        (Some("time"), Some(root), calls) => {
+            let calls = calls.and_then(|text| text.parse().ok()).unwrap_or(30);
+            timed(PathBuf::from(root), calls, &ports);
+        }
+        _ => counts(&ports),
     }
 }

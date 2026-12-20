@@ -90,6 +90,7 @@ pub struct Held {
     pub renewed: u32,
     pub taken: bool,
     pub cancelled: bool,
+    pub lost_at: Option<Kind>,
     sent: u32,
 }
 
@@ -326,7 +327,7 @@ impl Gate {
                 _ => true,
             };
             if applied {
-                self.held().note(change);
+                self.held().note(change, at);
             }
         }
     }
@@ -368,11 +369,11 @@ impl Held {
         }
     }
 
-    fn note(&mut self, change: Change) {
+    fn note(&mut self, change: Change, at: Kind) {
         match change {
             Change::Renew => self.renewed += 1,
-            Change::Take => self.taken = true,
-            Change::Cancel => self.cancelled = true,
+            Change::Take => (self.taken, self.lost_at) = (true, self.lost_at.or(Some(at))),
+            Change::Cancel => (self.cancelled, self.lost_at) = (true, self.lost_at.or(Some(at))),
             _ => {}
         }
     }
