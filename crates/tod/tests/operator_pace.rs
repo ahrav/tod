@@ -9357,6 +9357,14 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
         ended_by_term(process);
     }
     println!("{label}: a: the root holds {} arrivals, stopped", ids.len());
+    let busy = held.root().join("copy-busy");
+    let busy_made = shell(&format!("cp -a {} {}", shown(&data(root)), shown(&busy)));
+    assert!(busy_made, "{label}: the copy behind the feed");
+    let in_busy = ids.clone();
+    println!(
+        "{label}: a: a copy behind the feed: logs={:?}",
+        log_bytes(root)
+    );
 
     for kind in [
         "file",
@@ -9545,14 +9553,25 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
         fs::remove_dir_all(data(root)).expect("the cut copy is removed");
     }
 
-    for variant in [
+    let sources = [
+        ("behind one arrival", &copy, &in_copy),
+        ("behind the feed", &busy, &in_busy),
+    ];
+    let variants = [
+        "whole",
         "no-log-at-all",
         "no-records-log",
         "no-blobs-log",
         "no-spool-log",
-    ] {
-        let short = held.root().join(format!("copy-{variant}"));
-        let made = shell(&format!("cp -a {} {}", shown(&copy), shown(&short)));
+    ];
+    let pairs = sources
+        .iter()
+        .flat_map(|source| variants.iter().map(move |variant| (source, *variant)));
+    for ((taken, source, held_ids), variant) in pairs {
+        let short = held
+            .root()
+            .join(format!("copy-{}-{variant}", held_ids.len()));
+        let made = shell(&format!("cp -a {} {}", shown(source), shown(&short)));
         assert!(made, "{label}: the copy {variant}");
         let mut found = Vec::new();
         support::files_under(&short, &mut found);
@@ -9563,6 +9582,7 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
             let name = name.display().to_string();
             let beside = name.ends_with("-wal") || name.ends_with("-shm");
             let chosen = match variant {
+                "whole" => false,
                 "no-records-log" => name.starts_with("records/"),
                 "no-blobs-log" => name.starts_with("blobs/"),
                 "no-spool-log" => name.starts_with("spool/"),
@@ -9589,12 +9609,12 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
         let document = came.then(|| health_through(&side).map(|read| read.line()));
         start.stop();
         let events = events_in(root);
-        let held_rows = events.map(|_| rows(root, &in_copy).line());
+        let held_rows = events.map(|_| rows(root, held_ids).line());
         println!(
-            "{label}: g: a copy with {variant}: left out {left_out:?}; the entry taken away: {word}; \
-             a start {line}; rested={rested}; the document: {document:?}; events={events:?} of {}; \
-             rows {held_rows:?}",
-            in_copy.len()
+            "{label}: g: a copy taken {taken}, {variant}: left out {left_out:?}; the entry taken \
+             away: {word}; a start {line}; rested={rested}; the document: {document:?}; \
+             events={events:?} of {}; rows {held_rows:?}",
+            held_ids.len()
         );
         laid(&entry, "file");
         fs::remove_dir_all(data(root)).expect("the laid copy is removed");
