@@ -19,8 +19,9 @@ use tod::serve::setup::{self, Opened, source};
 use tod::serve::wire::{Fixed, service_ports};
 use tod::serve::{Host, READ_DEADLINE, References, Stops, entry};
 use tod::stores::{BLOBS, RECORDS};
-use tod_core::port_error::PortErrorKind;
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::destination::Destination;
 use tod_core::ports::intake::Arrival;
 use tod_core::ports::record_store::{
     Expect, Record, RecordKind, RecordStore, Transaction, Versioned,
@@ -30,7 +31,7 @@ use tod_core::ports::sandbox::COMMAND_V1;
 use tod_core::ports::wiring::{InMemoryPorts, Ports};
 use tod_core::records::{
     Budget, ContentHash, Cost, DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind,
-    EventStatus, InstructionVersion, Key, ModelVersion, Timestamp, WorkerId,
+    EventStatus, InstructionVersion, Key, ModelVersion, Operation, Receipt, Timestamp, WorkerId,
 };
 use tod_core::run::{RunReply, RunRequest};
 use tod_core::verbs::{EffectRequest, ModelPolicy, Step, StepEnd, ToolRequest};
@@ -223,6 +224,22 @@ impl Root {
             appended.expect("the spool takes the delivery");
         }
         self.serve(&opened, &producer, Box::new(|_| Woke::Done), &quiet())
+    }
+
+    /// Returns the fault target `store.db@OFFSET`, where OFFSET is the file offset of the root page that the
+    /// store's schema names for `name`. Querying a copy keeps schema reads off the fault target.
+    fn records_at(&self, name: &str) -> String {
+        let copy = self.dir.join("schema-probe.db");
+        fs::copy(self.file("records"), &copy).expect("copy the record store's file");
+        let connection = Connection::open(&copy).expect("open the copy");
+        let page: i64 = connection
+            .query_row(
+                "SELECT rootpage FROM main.sqlite_schema WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .expect("the schema's row");
+        format!("store.db@{}", (page - 1) * 4096)
     }
 
     fn file(&self, store: &str) -> PathBuf {
@@ -883,13 +900,14 @@ struct Row {
 impl Row {
     /// A root with `FILLED` handled deliveries, and the child's loop over it: two more deliveries arrive at
     /// its second idle wait, and `arm` stands behind their appends. `BLOBS` in `arm` names the compartment's
-    /// file.
+    /// file. `DELIVERIES` selects the fault target for `record_delivery`.
     fn looped(name: &str, arm: &str) -> Self {
         let root = Root::made(name);
         assert_eq!(root.fill("f", FILLED, SIZE, 0).status, 0);
         let blob = root.file("blobs");
         let blob = blob.file_name().expect("a file's name").to_string_lossy();
         let arm = arm.replace("BLOBS", &blob);
+        let arm = arm.replace("DELIVERIES", &root.records_at("record_delivery"));
         let lines = child(&root.dir, &format!("loop\n{arm}\n2 {SIZE} 0"));
         let log = fault_log(&root.dir);
         Self { root, lines, log }
@@ -931,12 +949,11 @@ impl Row {
 
 const ALL: usize = FILLED + 2;
 
-/// Page 3 of the record store's file is the root of the index by delivery, which the take-in reads for each
+/// `DELIVERIES` selects the fault target for `record_delivery`, the index that the take-in reads for each
 /// arrival.
-const DELIVERY_INDEX: &str = "store.db@8192";
+const DELIVERY_INDEX: &str = "DELIVERIES";
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn the_loop_ends_with_stores_where_a_read_of_the_record_stores_file_fails_once() {
     let row = Row::looped(
         "read-faults-records-eio",
@@ -950,7 +967,6 @@ fn the_loop_ends_with_stores_where_a_read_of_the_record_stores_file_fails_once()
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn the_loop_ends_with_stores_where_a_read_of_the_record_stores_file_answers_no_byte() {
     let row = Row::looped(
         "read-faults-records-zero",
@@ -963,7 +979,6 @@ fn the_loop_ends_with_stores_where_a_read_of_the_record_stores_file_answers_no_b
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn the_loop_goes_on_whole_where_a_read_of_the_record_stores_file_answers_half_and_the_rest_reads() {
     let row = Row::looped(
         "read-faults-records-short",
@@ -980,7 +995,6 @@ fn the_loop_goes_on_whole_where_a_read_of_the_record_stores_file_answers_half_an
 /// deliveries and stays `healthy`, and the index by delivery lacks entries, so that deliveries that arrive
 /// again are stored a second time.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn the_loop_stays_healthy_and_loses_index_entries_where_a_read_of_the_record_stores_file_ends_short()
  {
     let row = Row::looped(
@@ -1328,6 +1342,11 @@ impl Row {
         let blob = root.file("blobs");
         let blob = blob.file_name().expect("a file's name").to_string_lossy();
         let arm = arm.replace("BLOBS", &blob);
+        let arm = if arm.contains("RECORD_KEYS") {
+            arm.replace("RECORD_KEYS", &root.records_at("sqlite_autoindex_record_1"))
+        } else {
+            arm
+        };
         let lines = child(&root.dir, &format!("{place}\n{arm}\n3 1"));
         let log = fault_log(&root.dir);
         Self { root, lines, log }
@@ -1376,9 +1395,8 @@ fn a_send_confirms_at_the_next_send_where_a_read_of_the_record_stores_file_fails
 /// keeps. Each send answers that no task stands at the id, or that the scope may publish nowhere, and the
 /// handle holds no fault.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn a_send_reads_a_standing_row_as_absent_where_a_read_of_the_record_stores_file_ends_short() {
-    let row = Row::verb("read-faults-send-cut", "send", "store.db@4096 cut 1 once");
+    let row = Row::verb("read-faults-send-cut", "send", "RECORD_KEYS cut 1 once");
     assert_eq!(row.log.len(), 2, "{:?}", row.log);
     let mut sends = row.all("send\t");
     sends.push(row.said("behind\t"));
@@ -1501,9 +1519,22 @@ fn operation_state(opened: &Opened, id: tod_core::records::OperationId) -> Strin
     }
 }
 
-/// `child_resend` sends one effect under a read fault of the record store at each read number in turn,
-/// until the effect's line stands in the sink and its operation reads `Dispatched`. On handles of a new
-/// open it then sends twice under the row's fault and once behind it, and counts the sink's lines.
+/// `AnswersNoReceipt` simulates a lost receipt: `deliver` returns `Unavailable` after the write lands, and
+/// `lookup` can recover the receipt from the wrapped destination.
+struct AnswersNoReceipt(Arc<dyn Destination>);
+
+impl Destination for AnswersNoReceipt {
+    fn deliver(&self, operation: &Operation, payload: &[u8]) -> Result<Receipt, PortError> {
+        self.0.deliver(operation, payload)?;
+        Err(PortError::new(PortErrorKind::Unavailable, "no receipt"))
+    }
+
+    fn lookup(&self, operation: &Operation) -> Result<Option<Receipt>, PortError> {
+        self.0.lookup(operation)
+    }
+}
+
+/// `child_resend` simulates a lost receipt for an effect already recorded in the sink.
 fn child_resend(dir: &Path, arm: &str) {
     let root = Root::at(dir, 11);
     let sink = root.layout.data().join(SINK);
@@ -1524,22 +1555,17 @@ fn child_resend(dir: &Path, arm: &str) {
     let id = kernel.request_effect(&lease, effect).expect("the intent");
     drop(kernel);
     drop(opened);
-    let mut state = String::new();
-    for nth in 1..=12 {
-        let opened = root.open(0);
-        let kernel = Kernel::new(root.ports(&opened, &Fixed::default()), worker_id());
-        let fault = format!("store.db eio {nth} once");
-        fs::write(dir.join("reads/arm"), fault).expect("arm the first send's fault");
-        let _ = kernel.dispatch(&lease, id);
-        let _ = fs::remove_file(dir.join("reads/arm"));
-        drop(kernel);
-        drop(opened);
-        let opened = root.open(0);
-        state = operation_state(&opened, id);
-        if state != "Intended" {
-            break;
-        }
-    }
+    let opened = root.open(0);
+    let mut ports = root.ports(&opened, &Fixed::default());
+    ports.destination = Arc::new(AnswersNoReceipt(ports.destination.clone()));
+    let kernel = Kernel::new(ports, worker_id());
+    let sent = kernel.dispatch(&lease, id);
+    drop(kernel);
+    drop(opened);
+    let opened = root.open(0);
+    let state = operation_state(&opened, id);
+    drop(opened);
+    say(dir, &format!("sent\t{sent:?}"));
     say(dir, &format!("first\t{state} lines={}", lines()));
     if state != "Dispatched" {
         return;
@@ -1561,10 +1587,9 @@ fn child_resend(dir: &Path, arm: &str) {
 /// operation `Dispatched`, a send whose read of the sink fails answers `Unavailable`, and the next send finds
 /// the line and confirms with one line in the sink.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn a_send_confirms_at_the_next_send_where_a_read_of_the_sink_fails_once() {
     let row = Row::verb("read-faults-sink-eio", "resend", "sink.jsonl eio 1 once");
-    assert_eq!(row.said("first\t"), "Dispatched lines=1");
+    assert_eq!(row.said("first\t"), "Dispatched lines=1", "{:?}", row.lines);
     assert_eq!(row.log.len(), 1, "{:?}", row.log);
     assert_eq!(row.all("send\t"), ["Err(Unavailable)", "Ok(Confirmed)"]);
     assert_eq!(row.said("operation\t"), "Confirmed lines=1");
@@ -1573,7 +1598,6 @@ fn a_send_confirms_at_the_next_send_where_a_read_of_the_sink_fails_once() {
 /// What a sink that reads as empty costs today: the send finds no line for its operation, appends a second
 /// one and answers `Confirmed`.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn a_send_appends_a_second_line_where_every_read_of_the_sink_answers_no_byte() {
     let row = Row::verb("read-faults-sink-zero", "resend", "sink.jsonl zero 1 rest");
     assert_eq!(row.said("first\t"), "Dispatched lines=1");

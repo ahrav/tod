@@ -265,27 +265,16 @@ schedule!(record_store_beside_a_reading_process, "records-process");
 schedule!(record_store_beside_a_committing_process, "records-pwriter");
 schedule!(
     record_store_rewrites_beside_a_peer_that_commits,
-    "records-inplace",
-    [#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]],
-    []
+    "records-inplace"
 );
-schedule!(
-    record_store_rewrites_straight_through,
-    "records-inplain",
-    [#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]],
-    []
-);
+schedule!(record_store_rewrites_straight_through, "records-inplain");
 schedule!(
     record_store_rewrites_beside_a_stopped_reader,
-    "records-inreader",
-    [#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]],
-    []
+    "records-inreader"
 );
 schedule!(
     record_store_rewrites_beside_a_reading_process,
-    "records-inprocess",
-    [#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]],
-    []
+    "records-inprocess"
 );
 schedule!(record_store_with_no_stop, "records-plain");
 

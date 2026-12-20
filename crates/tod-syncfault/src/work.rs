@@ -156,6 +156,8 @@ enum Op {
     Fill(u32),
     /// Puts this many generated ids.
     Puts(u32),
+    /// Puts generated ids while the id counter stands below this number.
+    Records(u32),
     /// Puts this many ids of the form `u<n>` with n from 1 to 600 in turn. The record store reads such an id
     /// as a second put of record n at its stored version, which rewrites the row in place.
     Updates(u32),
@@ -206,6 +208,9 @@ trait Store: Sized + Send + Sync + 'static {
     fn script(phase: &str) -> Vec<Op>;
     const PROBE: &'static str;
 }
+
+/// The rewriting schedules use an id counter target of 700 to cover the rewritten ids 1 to 600 and 650.
+const REWRITTEN: u32 = 700;
 
 struct Records(SqliteStore);
 
@@ -346,7 +351,13 @@ impl Store for Records {
             // The first automatic checkpoint grows the store file and syncs it. Every later commit rewrites
             // a record, so the checkpoint that the second handle's commit overtakes copies pages into
             // blocks the device already holds.
-            let early = [Create, Op::Fill(1000), Op::Updates(1400), Op::Peer];
+            let early = [
+                Create,
+                Op::Fill(1000),
+                Op::Records(REWRITTEN),
+                Op::Updates(1400),
+                Op::Peer,
+            ];
             let late = [
                 Op::BusyRewrites,
                 Op::PeerPut("u650"),
@@ -356,7 +367,13 @@ impl Store for Records {
             return early.into_iter().chain(late).collect();
         }
         if variant() == "inplain" && phase == "first" {
-            let early = [Create, Op::Fill(1000), Op::Updates(1400), Op::Peer];
+            let early = [
+                Create,
+                Op::Fill(1000),
+                Op::Records(REWRITTEN),
+                Op::Updates(1400),
+                Op::Peer,
+            ];
             let late = [Op::Updates(600), Op::PeerPut("u650"), Op::Updates(6)];
             return early.into_iter().chain(late).collect();
         }
@@ -367,14 +384,24 @@ impl Store for Records {
             } else {
                 vec![Op::HoldProcess("u650")]
             };
-            let early = [Create, Op::Fill(1000), Op::Updates(1400)];
+            let early = [
+                Create,
+                Op::Fill(1000),
+                Op::Records(REWRITTEN),
+                Op::Updates(1400),
+            ];
             let late = [Op::Narrow(700), Op::Release, Op::Narrow(6)];
             return early.into_iter().chain(hold).chain(late).collect();
         }
         if variant() == "rewrite" && phase == "first" {
             // One handle. The first automatic checkpoint grows the store file and syncs it; the second
             // one, behind the rewrites, copies pages of records the first one wrote.
-            return vec![Create, Op::Fill(1000), Op::Updates(1400)];
+            return vec![
+                Create,
+                Op::Fill(1000),
+                Op::Records(REWRITTEN),
+                Op::Updates(1400),
+            ];
         }
         if variant() == "restart" {
             // The second process carries the log to its checkpoint and commits again, which starts the
@@ -1234,7 +1261,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
             Op::Open => ("open", ""),
             Op::Close => ("close", ""),
             Op::Put(id) => ("put", id),
-            Op::Fill(_) | Op::Puts(_) => ("fill", ""),
+            Op::Fill(_) | Op::Puts(_) | Op::Records(_) => ("fill", ""),
             Op::Updates(_) | Op::Narrow(_) => ("rewrite", ""),
             Op::Peer => ("peer", ""),
             Op::Hold => ("hold", ""),
@@ -1277,6 +1304,13 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         answer =
                             put(handle.as_ref(), log, fresh::<S>(&next)).map(|()| String::new());
                     }
+                }
+                answer
+            }
+            Op::Records(target) => {
+                let mut answer = Ok(String::new());
+                while answer.is_ok() && next.load(Ordering::SeqCst) < target as usize {
+                    answer = put(handle.as_ref(), log, fresh::<S>(&next)).map(|()| String::new());
                 }
                 answer
             }
@@ -1452,6 +1486,7 @@ fn drive<S: Store>(dir: &Path, log: &Arc<Log>, mode: &str) {
                         | Op::PeerPut(_)
                         | Op::Fill(_)
                         | Op::Puts(_)
+                        | Op::Records(_)
                         | Op::Updates(_)
                         | Op::Narrow(_)
                 ) => {}

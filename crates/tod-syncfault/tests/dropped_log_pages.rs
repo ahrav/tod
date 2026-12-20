@@ -746,37 +746,46 @@ fn spool_reads_every_delivery_where_a_signal_ends_the_producer_that_kept_the_log
     reads_every_put(&behind_a_producer_that_a_kill_ended("", true, true));
 }
 
-/// `large` is the count of large notes in the second process's commit, `cut` names the library setting that
-/// ends that process and its value, and `whole` indicates whether the last log frame carries a commit mark
-/// after the cut.
+/// `large` is the count of large notes in the second process's commit, `cut` names where the library ends
+/// that process, and `whole` indicates whether the last log frame carries a commit mark after the cut.
 #[derive(Clone, Copy)]
 struct Dead {
     large: &'static str,
-    cut: (&'static str, &'static str),
+    cut: Cut,
     whole: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Cut {
+    /// The library ends the process before the numbered event.
+    Event(&'static str),
+    /// The library ends the process after as many log frames as a commit of one record writes.
+    OneRecord,
+    /// The library ends the process after the commit's last frame and before its sync.
+    EveryFrame,
 }
 
 const SPILLED: Dead = Dead {
     large: "4",
-    cut: ("SYNCFAULT_CUT_EVENT", "700"),
+    cut: Cut::Event("700"),
     whole: false,
 };
 
 const FIRST_FRAME: Dead = Dead {
     large: "1",
-    cut: ("SYNCFAULT_CUT_LOG_WRITES", "2"),
+    cut: Cut::OneRecord,
     whole: false,
 };
 
 const EVERY_FRAME: Dead = Dead {
     large: "1",
-    cut: ("SYNCFAULT_CUT_LOG_WRITES", "380"),
+    cut: Cut::EveryFrame,
     whole: true,
 };
 
 const ONE_FRAME: Dead = Dead {
     large: "0",
-    cut: ("SYNCFAULT_CUT_LOG_WRITES", "2"),
+    cut: Cut::EveryFrame,
     whole: true,
 };
 
@@ -785,9 +794,11 @@ fn first_frame(log: &Path) -> Vec<u8> {
     bytes.get(32..32 + 24 + 4096).unwrap_or_default().to_vec()
 }
 
-/// The holder remains open while the second process attempts the commit specified by `dead`.
-fn behind_a_transaction_that_a_kill_ended(dead: Dead, evict: bool) -> String {
-    let case = Case::new();
+fn a_second_process_commits_beside_a_holder(
+    case: &Case,
+    large: &str,
+    cut: Option<(&str, String)>,
+) -> (Child, (u64, u64, u64)) {
     let started = case
         .puts("records", "30")
         .status()
@@ -796,7 +807,7 @@ fn behind_a_transaction_that_a_kill_ended(dead: Dead, evict: bool) -> String {
     let (step, gate) = (case.dir.join("step"), case.dir.join("holder"));
     fs::write(&step, "ahead").expect("write the holder's step");
     let mut holder = case.puts("records", "4");
-    let mut holder = holder
+    let holder = holder
         .env("SYNCFAULT_QUIET", "ahead")
         .env("SYNCFAULT_FAIL", "2")
         .env("SYNCFAULT_FAIL_FILE", "store.db-wal")
@@ -804,30 +815,60 @@ fn behind_a_transaction_that_a_kill_ended(dead: Dead, evict: bool) -> String {
         .spawn()
         .expect("start the holder");
     wait_for(&case.dir.join("holder.reached"), "the holder commits once");
-    let mut large = case.under_the_library();
-    let ended = large
+    let mut second = case.under_the_library();
+    second
         .args(["pass", "spill"])
         .arg(case.dir.join("world"))
         .arg(case.dir.join("log"))
         .args(["0", "0"])
         .env("PASS_COMMIT", "1")
-        .env("PASS_LARGE", dead.large)
+        .env("PASS_LARGE", large)
         .env("SYNCFAULT_STEP", case.dir.join("step-of-the-transaction"))
-        .env("SYNCFAULT_EVENTS", "1")
-        .env(dead.cut.0, dead.cut.1)
-        .status()
-        .expect("start the second process");
-    assert!(ended.success(), "the second process ends at its cut");
-    let (left, left_chain, last_commit) = ends(&case.log());
+        .env("SYNCFAULT_EVENTS", "1");
+    if let Some((name, value)) = cut {
+        second.env(name, value);
+    }
+    let ended = second.status().expect("start the second process");
+    assert!(ended.success(), "the second process ends");
+    (holder, ends(&case.log()))
+}
+
+fn release_the_holder(case: &Case, mut holder: Child) {
+    fs::write(case.dir.join("step"), "behind").expect("write the holder's step");
+    fs::write(case.dir.join("holder"), "").expect("release the holder");
+    let ended = holder.wait().expect("wait for the holder");
+    assert!(!ended.success(), "the holder's commit fails");
+}
+
+fn committed_frames(large: &str) -> u64 {
+    let case = Case::new();
+    let (holder, (frames, chain, commit)) =
+        a_second_process_commits_beside_a_holder(&case, large, None);
+    assert!(
+        frames >= 1 && chain == frames && commit == frames,
+        "the log holds the second process's commit: {frames}, {chain}, {commit}"
+    );
+    release_the_holder(&case, holder);
+    frames
+}
+
+/// The holder remains open while the second process attempts the commit specified by `dead`.
+fn behind_a_transaction_that_a_kill_ended(dead: Dead, evict: bool) -> String {
+    let writes = |frames: u64| ("SYNCFAULT_CUT_LOG_WRITES", (2 * frames).to_string());
+    let cut = match dead.cut {
+        Cut::Event(number) => ("SYNCFAULT_CUT_EVENT", number.to_owned()),
+        Cut::OneRecord => writes(committed_frames("0")),
+        Cut::EveryFrame => writes(committed_frames(dead.large)),
+    };
+    let case = Case::new();
+    let (holder, (left, left_chain, last_commit)) =
+        a_second_process_commits_beside_a_holder(&case, dead.large, Some(cut));
     let marked = if dead.whole { left } else { 0 };
     assert!(
         left >= 1 && left_chain == left && last_commit == marked,
         "the log holds the transaction's frames: {left}, {left_chain}, {last_commit}"
     );
-    fs::write(&step, "behind").expect("write the holder's step");
-    fs::write(&gate, "").expect("release the holder");
-    let ended = holder.wait().expect("wait for the holder");
-    assert!(!ended.success(), "the holder's commit fails");
+    release_the_holder(&case, holder);
     let device = case.dir.join("device");
     let mut command = Command::new(EXE);
     output(
@@ -881,7 +922,6 @@ fn record_store_reads_every_commit_where_the_device_holds_the_frames_of_a_transa
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_behind_its_first_frame() {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(FIRST_FRAME, false));
 }
@@ -894,7 +934,6 @@ fn record_store_reads_every_commit_where_the_device_holds_the_first_frame_of_a_t
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn record_store_reads_every_commit_behind_a_transaction_that_a_kill_ended_ahead_of_its_sync() {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(EVERY_FRAME, false));
 }
@@ -907,13 +946,11 @@ fn record_store_reads_every_commit_where_the_device_holds_every_frame_of_a_trans
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn record_store_reads_every_commit_behind_a_one_frame_commit_that_a_kill_ended_ahead_of_its_sync() {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(ONE_FRAME, false));
 }
 
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn record_store_reads_every_commit_where_the_device_holds_a_one_frame_commit_that_a_kill_ended() {
     reads_every_put(&behind_a_transaction_that_a_kill_ended(ONE_FRAME, true));
 }

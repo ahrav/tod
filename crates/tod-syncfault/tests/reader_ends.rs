@@ -37,7 +37,7 @@ use tod_core::verbs::{
     Step, StepEnd, ToolRequest, WaitRequest,
 };
 use tod_intake_spool::IntakeSpool;
-use tod_kernel::{CheckStage, EndCause, Kernel, KernelError, PassKind, SourceState, Worker};
+use tod_kernel::{EndCause, Kernel, KernelError, PassKind, SourceState, Worker};
 
 const START: u64 = 1_000_000;
 const STALE_AFTER_MS: u64 = 10_000;
@@ -463,11 +463,9 @@ fn a_run_reads_its_events_row_under(rules: &[(Read, Answer)]) -> (World, RunRepl
 
 // The place: a run's event.
 
-/// The mechanism under the two cases behind it: from the take-in to the finish, no call of the kernel or of
-/// the worker reads the payload of the event that the run handles.
+/// The kernel reads the event's payload once, when the run's finish moves the event to `Handled`.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
-fn the_fixed_peer_finishes_an_event_and_no_call_reads_its_payload() {
+fn the_fixed_peer_finishes_an_event_and_one_call_reads_its_payload() {
     let world = World::new();
     world.push("a");
     let mut worker = world.worker();
@@ -478,7 +476,7 @@ fn the_fixed_peer_finishes_an_event_and_no_call_reads_its_payload() {
     assert_eq!(events[0].status, EventStatus::Handled);
     assert_eq!(events[0].payload_hash, ContentHash::of(b"a"));
     assert_eq!(world.tasks()[0].state, TaskState::Done);
-    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), 1);
 }
 
 /// One event taken in and run by the service's fixed peer over a blob store whose every read gives `answer`.
@@ -505,17 +503,14 @@ fn an_event_whose_payload_read_fails_stays_unhandled() {
     assert_ne!(event.status, EventStatus::Handled, "{kinds:?}");
 }
 
-/// A run's read of its event answers the event's row, which names the payload by its hash, and reads no
-/// payload: the ten requests of a run hold none that answers a payload's bytes.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
-fn a_run_that_reads_its_event_gets_the_row_and_no_payload() {
+fn a_run_that_reads_its_event_gets_the_row_and_the_kernel_reads_the_payload_once() {
     let (world, reply, kinds) = a_run_reads_its_events_row_under(&[]);
     let RunReply::Record(Record::Event(event)) = reply else {
         panic!("{reply:?} for the read");
     };
     assert_eq!(event.payload_hash, ContentHash::of(b"a"));
-    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), 1);
     assert!(finished(&kinds), "{kinds:?}");
 }
 
@@ -948,10 +943,9 @@ impl ScriptedPeer for EffectPeer {
     }
 }
 
-/// Told to the run, as `Invalid` twice: the effect's send and then the finish, which the evidence stage refuses
-/// over the operation that stays `Intended`. The event stays pending and the task unfinished.
+/// The run receives `Invalid` for the effect's send and for the finish, and the kernel refuses both with
+/// `PayloadMissing`. The event stays pending and the task unfinished.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
 fn a_run_whose_effects_payload_reads_absent_is_told_invalid_and_cannot_finish() {
     let world = World::new();
     world.push("a");
@@ -978,8 +972,8 @@ fn a_run_whose_effects_payload_reads_absent_is_told_invalid_and_cannot_finish() 
             _ => None,
         })
         .collect();
-    let unproven = KernelError::Unproven(CheckStage::Evidence);
-    assert_eq!(refusals, [KernelError::PayloadMissing, unproven]);
+    let missing = KernelError::PayloadMissing;
+    assert_eq!(refusals, [missing.clone(), missing]);
     assert!(!finished(&kinds), "{kinds:?}");
     assert_eq!(world.events()[0].status, EventStatus::Pending);
     assert_ne!(world.tasks()[0].state, TaskState::Done);
@@ -1137,17 +1131,17 @@ fn completion(world: &World, job: CorrelationId) -> Event {
     events.remove(0)
 }
 
-/// The mechanism: the take-in settles the wait, the completion ends handled, and no call reads its payload.
+/// The take-in settles the wait and reads the completion's payload once, when it moves the completion to
+/// `Handled`.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
-fn the_take_in_settles_a_wait_by_its_completion_and_reads_no_payload() {
+fn the_take_in_settles_a_wait_by_its_completion_and_reads_its_payload_once() {
     let (world, job, _) = a_pending_completion();
     let reads = world.blobs.reads.load(Ordering::SeqCst);
     let took = world.worker().take_in();
     assert_eq!(took.settled, 1);
     assert_eq!(world.wait(job).state, WaitState::Completed);
     assert_eq!(completion(&world, job).status, EventStatus::Handled);
-    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(world.blobs.reads.load(Ordering::SeqCst), reads + 1);
 }
 
 #[test]

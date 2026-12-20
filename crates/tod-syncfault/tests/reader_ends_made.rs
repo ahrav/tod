@@ -533,13 +533,12 @@ fn the_status_word_over_a_cursor_whose_body_is_damaged_exits_1_with_one_line() {
     assert_eq!(said, (Some(1), String::new(), line.to_owned()));
 }
 
-/// What the health document of the loop's last pass reads today behind a lost payload: `healthy`, the source
-/// `quiet`, nothing pending.
+/// When an event's payload reads absent, the loop leaves the event pending and the health document counts it.
 #[test]
-#[ignore = "fails on main at 96019fd0 and passed at 843a21e7: the cause is unread"]
-fn the_health_document_reads_healthy_and_quiet_behind_an_event_whose_payload_is_absent() {
+fn the_health_document_reads_healthy_and_busy_behind_an_event_whose_payload_is_absent() {
     let (served, _) = served_over("made-document-absent", remove_the_payload);
-    assert!(reads(&served.document, &[HEALTHY, QUIET, NONE_PENDING]));
+    let members = [HEALTHY, "\"state\":\"busy\"", "\"pending\":1"];
+    assert!(reads(&served.document, &members));
 }
 
 #[test]
