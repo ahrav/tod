@@ -1,0 +1,241 @@
+use std::fs::File;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusqlite::hooks::{AuthAction, Authorization, TransactionOperation};
+use tod_core::port_error::{PortError, PortErrorKind};
+use tod_core::ports::intake::Intake;
+
+use super::{BASE, arrival, at, case, other, pragma, short, source, spool, watching};
+use crate::{FILE_NAME, IntakeSpool, LOG_FULL};
+
+const LOWER: &str = "synchronous NORMAL";
+const SET: &str = "synchronous FULL";
+const READ: &str = "synchronous";
+const BEGIN: &str = "BEGIN";
+const COMMIT: &str = "COMMIT";
+const PAST: &str = "the acknowledgement passes the source's last position";
+
+/// `Levels` records, in the order the engine prepared them, the statements of one connection that set or read
+/// the synchronous level, begin or end a transaction, or run a checkpoint.
+#[derive(Default)]
+struct Levels {
+    seen: Mutex<Vec<String>>,
+    armed: AtomicBool,
+}
+
+impl Levels {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.seen.lock().expect("the record's lock"))
+    }
+}
+
+fn texts<const N: usize>(list: [&str; N]) -> Vec<String> {
+    list.map(String::from).to_vec()
+}
+
+/// `level` reads the synchronous level on the handle's connection: 2 is `FULL`.
+fn level(handle: &IntakeSpool) -> u64 {
+    pragma(handle, "synchronous")
+}
+
+/// `levels` adopts a connection whose authorizer records into the returned `Levels` and denies
+/// `PRAGMA synchronous = FULL` while `armed` is true. After `adopt` returns, `levels` clears the record and sets
+/// `armed` to `deny`.
+fn levels(dir: &Path, deny: bool) -> (IntakeSpool, Arc<Levels>) {
+    let levels = Arc::new(Levels::default());
+    let seen = Arc::clone(&levels);
+    let path = dir.join(FILE_NAME);
+    let connection = watching(&path, move |action| {
+        let statement = match action {
+            AuthAction::Pragma {
+                pragma_name,
+                pragma_value,
+            } if ["synchronous", "wal_checkpoint"]
+                .iter()
+                .any(|name| pragma_name.eq_ignore_ascii_case(name)) =>
+            {
+                let words = [Some(pragma_name), pragma_value].into_iter().flatten();
+                words.collect::<Vec<_>>().join(" ")
+            }
+            AuthAction::Transaction { operation } => match operation {
+                TransactionOperation::Begin => BEGIN.to_owned(),
+                TransactionOperation::Rollback => "ROLLBACK".to_owned(),
+                // The wrapper reads the engine's `COMMIT` as `Unknown`.
+                _ => COMMIT.to_owned(),
+            },
+            _ => return Authorization::Allow,
+        };
+        let denied = statement == SET && seen.armed.load(Ordering::Relaxed);
+        seen.seen.lock().expect("the record's lock").push(statement);
+        if denied {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    })
+    .expect("connect");
+    let handle = IntakeSpool::adopt(connection, &path, None, None, &File::sync_all)
+        .expect("adopt the connection");
+    levels.take();
+    levels.armed.store(deny, Ordering::Relaxed);
+    (handle, levels)
+}
+
+#[test]
+fn an_ack_that_keeps_its_handle_leaves_the_level_at_full() {
+    let mut case = case("kept-level");
+    let (dir, created) = spool(&mut case);
+    drop(created);
+    let mut handle = short(&dir);
+    let name = source("producer");
+    for key in ["a", "b"] {
+        handle.append(&name, &arrival(key)).expect("append");
+    }
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), level(&handle)),
+        (Ok(()), 2),
+        "an acknowledgement that passed leaves the level at FULL"
+    );
+    let refused = PortError::new(PortErrorKind::Refused, PAST);
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 3)), level(&handle)),
+        (Err(refused), 2),
+        "an acknowledgement refused past the last position leaves the level at FULL"
+    );
+    let lock = other(&dir, Duration::from_secs(5));
+    lock.execute_batch("BEGIN IMMEDIATE")
+        .expect("hold the write lock");
+    let busy = PortError::new(
+        PortErrorKind::Unavailable,
+        "begin the write failed with code 5",
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 2)), level(&handle)),
+        (Err(busy), 2),
+        "an acknowledgement that met a busy lock leaves the level at FULL"
+    );
+    lock.execute_batch("COMMIT").expect("release the lock");
+    drop(lock);
+    handle.frames = 0;
+    let full = PortError::new(PortErrorKind::Unavailable, LOG_FULL);
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 2)), level(&handle)),
+        (Err(full), 2),
+        "an acknowledgement that found no room behind the truncating checkpoint leaves the level at FULL"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn an_ack_whose_level_does_not_read_back_as_full_closes_its_handle() {
+    let rows = [
+        (
+            "denied-after-a-write",
+            BASE + 1,
+            PortError::new(
+                PortErrorKind::OutcomeUnknown,
+                "set synchronous to FULL failed with code 23",
+            ),
+            BASE + 1,
+        ),
+        (
+            "denied-after-a-refusal",
+            BASE + 2,
+            PortError::new(PortErrorKind::Refused, PAST),
+            BASE,
+        ),
+    ];
+    for (row, through, denied, acked) in rows {
+        let mut case = case(row);
+        let (dir, created) = spool(&mut case);
+        drop(created);
+        let (handle, _levels) = levels(&dir, true);
+        let name = source("producer");
+        handle.append(&name, &arrival("a")).expect("append");
+        assert_eq!(
+            (handle.ack(&name, at(through)), handle.is_dead()),
+            (Err(denied), true),
+            "{row}: the answer, and the handle closed"
+        );
+        drop(handle);
+        let opened = IntakeSpool::open(&dir).expect("open again");
+        assert_eq!(
+            opened.acked(&name),
+            Ok(at(acked)),
+            "{row}: the acknowledged position a new handle reads"
+        );
+        drop(opened);
+        case.remove();
+    }
+}
+
+#[test]
+fn an_advancing_ack_lowers_the_level_around_its_write_and_sets_full_before_a_checkpoint() {
+    let mut case = case("lowered-order");
+    let (dir, created) = spool(&mut case);
+    let name = source("producer");
+    for key in ["a", "b", "c", "d"] {
+        created.append(&name, &arrival(key)).expect("append");
+    }
+    drop(created);
+    let (mut handle, levels) = levels(&dir, false);
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 1)), levels.take()),
+        (Ok(()), texts([BEGIN, COMMIT])),
+        "the first advancing acknowledgement of a handle that has synced nothing commits at FULL"
+    );
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 2)), levels.take()),
+        (Ok(()), texts([LOWER, BEGIN, COMMIT, SET, READ])),
+        "the next advancing acknowledgement lowers the level around its write"
+    );
+    assert_eq!(
+        (handle.append(&name, &arrival("e")), levels.take()),
+        (Ok(at(BASE + 5)), texts([BEGIN, COMMIT])),
+        "an append commits at FULL"
+    );
+    handle.threshold = 1;
+    let order = [
+        LOWER,
+        BEGIN,
+        COMMIT,
+        SET,
+        READ,
+        "wal_checkpoint NOOP",
+        "wal_checkpoint FULL",
+    ];
+    assert_eq!(
+        (handle.ack(&name, at(BASE + 3)), levels.take()),
+        (Ok(()), texts(order)),
+        "the level reads back as FULL ahead of the threshold reading and its checkpoint"
+    );
+    drop(handle);
+    case.remove();
+}
+
+#[test]
+fn a_handle_that_a_call_left_lowered_closes_at_its_next_call() {
+    let mut case = case("left-lowered");
+    let (_, handle) = spool(&mut case);
+    handle.lowered.store(true, Ordering::Relaxed);
+    let name = source("producer");
+    let closed = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "the spool handle closed after an engine error",
+    ));
+    assert_eq!(
+        (
+            handle.append(&name, &arrival("a")).map(drop),
+            handle.ack(&name, at(BASE + 1)),
+            handle.is_dead()
+        ),
+        (closed.clone(), closed, true),
+        "each call answers the closed handle's text, and the handle closed"
+    );
+    drop(handle);
+    case.remove();
+}

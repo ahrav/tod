@@ -2,6 +2,7 @@ mod admission;
 mod replacement;
 #[path = "../tests/support/scratch.rs"]
 mod scratch;
+mod unsynced;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

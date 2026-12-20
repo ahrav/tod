@@ -19,6 +19,7 @@ use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -106,9 +107,11 @@ const RETRY: Duration = Duration::from_millis(10);
 const HOLD: DbConfig = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
 
 /// A handle on one spool file. After an engine error other than a busy lock, after damage, after a failed read
-/// of the log's metadata or header, or after a commit failure, every call that uses the handle's connection
-/// answers `Unavailable`, and the caller opens a new handle; [`IntakeSpool::replacement`] uses the base the
-/// handle holds in memory. A busy lock or [`LOG_FULL`] leaves the handle usable if its transaction ended.
+/// of the log's metadata or header, after a commit failure, after `ack` fails to confirm that the connection's
+/// synchronous level reads back as `FULL`, or after a call that ended before it restored that level, every call
+/// that uses the handle's connection answers `Unavailable`, and the caller opens a new handle;
+/// [`IntakeSpool::replacement`] uses the base the handle holds in memory. A busy lock or [`LOG_FULL`] leaves the
+/// handle usable if its transaction ended and the synchronous level reads back as `FULL`.
 /// The handle also closes after a commit whose threshold checkpoint fails to read or restore the busy timeout,
 /// and after a busy lock, a refusal or a full answer whose rollback leaves the transaction open.
 /// After a commit, a failed `wal_checkpoint(NOOP)` query or a `wal_checkpoint(FULL)` statement that `checkpoint`
@@ -128,6 +131,12 @@ pub struct IntakeSpool {
     // `room` compares the pre-write log length with `threshold` to request a reading after commit, and `copy`
     // compares the reading's live frame count with `threshold`.
     threshold: u64,
+    // `append` and `ack` set `synced` after a successful commit. `ack` lowers the synchronous level only when
+    // `synced` is true.
+    synced: AtomicBool,
+    // `ack` sets `lowered` before it lowers the synchronous level and clears it after the level reads back as
+    // `FULL`. `run` drops the connection at its entry when `lowered` is true.
+    lowered: AtomicBool,
 }
 
 struct LiveConnection {
@@ -213,6 +222,9 @@ enum Fault {
     Commit(rusqlite::Error),
     Open(OpenError),
     Damage,
+    /// `ack` failed to restore the `FULL` synchronous level. The first field holds the write's fault, `None` where
+    /// the write passed, and the second holds the error of `full`.
+    Lowered(Option<Box<Fault>>, OpenError),
 }
 
 impl Fault {
@@ -237,6 +249,10 @@ impl Fault {
                 PortErrorKind::Unavailable,
                 "the source's stored deliveries are damaged",
             ),
+            Self::Lowered(Some(fault), _) => fault.settle(connection),
+            Self::Lowered(None, error) => {
+                PortError::new(PortErrorKind::OutcomeUnknown, &error.to_string())
+            }
         };
         *connection = None;
         answer
@@ -697,6 +713,8 @@ impl IntakeSpool {
             frames: MAX_FRAMES,
             budget: BUDGET,
             threshold: THRESHOLD,
+            synced: AtomicBool::new(false),
+            lowered: AtomicBool::new(false),
         })
     }
 
@@ -761,6 +779,7 @@ impl IntakeSpool {
                 .map_err(Fault::engine(INSERT))?;
             let at = position(last)?;
             write.commit().map_err(Fault::Commit)?;
+            self.synced.store(true, Ordering::Relaxed);
             Ok((at, long))
         })
     }
@@ -881,6 +900,9 @@ impl IntakeSpool {
         body: impl Fn(&Connection) -> Result<(T, bool), Fault>,
     ) -> Result<T, PortError> {
         let mut slot = self.lock();
+        if self.lowered.load(Ordering::Relaxed) {
+            *slot = None;
+        }
         let Some(connection) = slot.as_mut() else {
             let detail = "the spool handle closed after an engine error";
             return Err(PortError::new(PortErrorKind::Unavailable, detail));
@@ -1118,11 +1140,18 @@ impl Intake for IntakeSpool {
     fn ack(&self, source: &SourceId, through: Position) -> Result<(), PortError> {
         const SET: &str = "set the acknowledged position";
         const UNDO: &str = "roll the acknowledgement back";
-        self.run(|connection| {
+        const LOWER: &str = "lower the sync level";
+        let body = |connection: &Connection| {
             let through = signed(through)?;
             let (_, acked) = self.range(connection, source)?;
             if through <= acked {
                 return Ok(((), false));
+            }
+            if self.synced.load(Ordering::Relaxed) {
+                self.lowered.store(true, Ordering::Relaxed);
+                connection
+                    .execute_batch("PRAGMA synchronous = NORMAL")
+                    .map_err(Fault::engine(LOWER))?;
             }
             let write = begin(connection)?;
             let (last, acked) = self.range(&write, source)?;
@@ -1156,7 +1185,21 @@ impl Intake for IntakeSpool {
                 })
                 .map_err(Fault::engine(SET))?;
             write.commit().map_err(Fault::Commit)?;
+            self.synced.store(true, Ordering::Relaxed);
             Ok(((), long))
+        };
+        self.run(|connection| {
+            let answer = body(connection);
+            if !self.lowered.load(Ordering::Relaxed) {
+                return answer;
+            }
+            match full(connection) {
+                Ok(()) => {
+                    self.lowered.store(false, Ordering::Relaxed);
+                    answer
+                }
+                Err(error) => Err(Fault::Lowered(answer.err().map(Box::new), error)),
+            }
         })
     }
 }
