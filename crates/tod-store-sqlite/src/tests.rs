@@ -2011,6 +2011,42 @@ mod adapter {
     }
 
     #[test]
+    fn a_store_of_layout_2_past_the_page_limit_ends_at_full_and_opens_at_the_whole_frame_bound() {
+        let dir = layout_2_subjects("two-steps-full", 3_000);
+        let pages = |dir: &Path| -> u32 {
+            connect(dir)
+                .query_row("PRAGMA page_count", [], |row| row.get(0))
+                .expect("read the store's page count")
+        };
+        let before = pages(&dir);
+        let frames = (step_budget(&dir) - 32).div_ceil(536);
+        crate::FRAMES.with(|bound| bound.set(frames));
+        let answer = SqliteStore::open(&dir, clock()).map(drop);
+        assert!(
+            matches!(
+                answer,
+                Err(crate::OpenError::Failed {
+                    class: ErrorClass::Full,
+                    ..
+                })
+            ),
+            "{answer:?}"
+        );
+        assert!(log_bytes(&dir) <= crate::admitted());
+        let layout = super::state(&connect(&dir));
+        assert_eq!((layout.1, (layout.2).1, pages(&dir)), (2, 2, before));
+        crate::FRAMES.with(|bound| bound.set(crate::MAX_FRAMES));
+        let store =
+            SqliteStore::open(&dir, clock()).expect("the whole frame bound admits both steps");
+        let layout = super::state(&connect(&dir));
+        assert_eq!((layout.1, (layout.2).1), (4, 4));
+        let last = subject(3_000);
+        assert_eq!(store.get(&last.key()), Ok(Some(Versioned::new(last, 1))));
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
     fn the_third_step_runs_where_its_log_budget_fits_the_frame_guard_and_the_log_it_leaves_opens() {
         let dir = layout_2_subjects("budget-fits", 2_000);
         let budget = step_budget(&dir);
