@@ -105,7 +105,8 @@ impl Stepper {
     }
 
     /// `at_ms` timestamps the start of collection; the pause, health, and spool reads follow. A field reads `None`
-    /// where a read it needs fails, and `state` reads `unreadable` where any of these reads fails. `state`
+    /// when a required read fails. `state` is `unreadable` if any of `at`, `chain`, `health`, or `accepted` is
+    /// `None`, and the `acked` read feeds `unread` alone. `state`
     /// combines `health.state` with the pause status of the store and the intake cursor's scope.
     #[must_use]
     pub fn figures(&self, spool: &IntakeSpool, refused: GateCounts) -> Figures {
@@ -115,7 +116,11 @@ impl Stepper {
         let chain = paused.zip(self.source_paused());
         let chain = chain.map(|(store, source)| store || source);
         let health = self.reader.intake_health(&source()).ok();
-        let accepted = accepted(spool);
+        let extent = accepted(spool);
+        let accepted = extent.map(|(accepted, _)| accepted);
+        let acked = spool.acked(&source()).ok().map(Position::get);
+        let position = health.as_ref().map(|health| health.position.get());
+        let unread = crate::render::unread(extent.map(|(_, last)| last), acked, position);
         let state = match (&health, chain, at, accepted) {
             (Some(health), Some(paused), Some(_), Some(_)) => SourceState::of(health.state, paused),
             _ => None,
@@ -136,6 +141,7 @@ impl Stepper {
             oldest_pending_age_ms: age,
             append_failure_kind: None,
             append_failure_age_ms: None,
+            unread,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
             passes: self.passes,
@@ -150,16 +156,19 @@ impl Stepper {
 
 /// When `spool.left` returns `0`, `accepted` uses the second `spool.last` remainder, interpreting `0` as
 /// `POSITIONS`.
-fn accepted(spool: &IntakeSpool) -> Option<u64> {
-    let count = spool.last(&source()).ok()?.get() % POSITIONS;
+/// `accepted` pairs the count with the latest `spool.last` value.
+fn accepted(spool: &IntakeSpool) -> Option<(u64, u64)> {
+    let last = spool.last(&source()).ok()?.get();
+    let count = last % POSITIONS;
     if count != 0 {
-        return Some(count);
+        return Some((count, last));
     }
     if spool.left(&source()).ok()? != 0 {
-        return Some(0);
+        return Some((0, last));
     }
-    let full = spool.last(&source()).ok()?.get() % POSITIONS;
-    Some(if full == 0 { POSITIONS } else { full })
+    let last = spool.last(&source()).ok()?.get();
+    let full = last % POSITIONS;
+    Some((if full == 0 { POSITIONS } else { full }, last))
 }
 
 /// The count of positions of one source in one spool.
