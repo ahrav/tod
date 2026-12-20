@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use retrieval_wire::cases::{ALL, ANA, BEN};
 use retrieval_wire::each::Each;
@@ -15,6 +16,7 @@ use retrieval_wire::wire::{Key, OWN};
 use tod_core::ports::clock::InMemoryClock;
 use tod_core::ports::entropy::InMemoryEntropy;
 use tod_core::records::Timestamp;
+use tod_kernel::{Kernel, KernelError};
 
 fn key(number: usize) -> Key {
     Key(Box::leak(format!("c{number:02}").into_boxed_str()))
@@ -27,6 +29,8 @@ struct Lay {
     down: bool,
     deep: bool,
     leased: bool,
+    /// The period in microseconds at which a second thread renews the lease while the call runs.
+    renew_every: Option<u64>,
 }
 
 struct Played {
@@ -34,6 +38,8 @@ struct Played {
     spent: [Tally; 6],
     spans: [Span; 6],
     nanos: u64,
+    error: Option<KernelError>,
+    renewals: u64,
 }
 
 fn play(lay: Lay, on: &Store, ports: &Ports) -> Played {
@@ -68,10 +74,30 @@ fn play(lay: Lay, on: &Store, ports: &Ports) -> Played {
         wait: 5,
         tries: 1,
     };
+    let stop = Arc::new(AtomicBool::new(false));
+    let renewals = Arc::new(AtomicU64::new(0));
+    let renewer = lay.renew_every.map(|period| {
+        let backed = gate.backed().expect("a gate over the kernel");
+        let world = backed.world();
+        let holder = Kernel::new(world.shelf.ports(), world.kernel_worker());
+        let lease = world.leases[ANA].clone();
+        let (stop, renewals) = (Arc::clone(&stop), Arc::clone(&renewals));
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let renewed = holder.renew(&lease).is_ok();
+                renewals.fetch_add(u64::from(renewed), Ordering::SeqCst);
+                std::thread::sleep(Duration::from_micros(period));
+            }
+        })
+    });
     let cost = gate.cost();
     let started = Instant::now();
     let verdict = consumer.step(&mut world, ANA, &ALL, Some("s1"), &need);
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    stop.store(true, Ordering::SeqCst);
+    if let Some(renewer) = renewer {
+        renewer.join().expect("the renewing thread ends");
+    }
     let items = match verdict {
         Verdict::Go(evidence) => evidence.items.len(),
         _ => 0,
@@ -82,6 +108,8 @@ fn play(lay: Lay, on: &Store, ports: &Ports) -> Played {
         spent: after.since(&cost),
         spans: after.spans_since(&cost),
         nanos,
+        error: consumer.by.records.error.clone(),
+        renewals: renewals.load(Ordering::SeqCst),
     }
 }
 
@@ -119,6 +147,7 @@ fn counts(ports: &Ports) {
                 down,
                 deep,
                 leased: false,
+                renew_every: None,
             };
             let played = play(lay, &Store::Memory, ports);
             let (items, scopes) = (played.items, 1 + usize::from(deep));
@@ -179,6 +208,7 @@ fn timed(root: PathBuf, calls: usize, ports: &Ports) {
                     down,
                     deep: false,
                     leased,
+                    renew_every: None,
                 };
                 let plays: Vec<Played> = (0..calls).map(|_| play(lay, on, ports)).collect();
                 let sum = |pick: fn(&Tally) -> u64| {
@@ -223,6 +253,49 @@ fn timed(root: PathBuf, calls: usize, ports: &Ports) {
     }
 }
 
+fn renewed(root: PathBuf, calls: usize, ports: &Ports) {
+    println!(
+        "renew\tstore\tkept claims\tthe holder renews every, microseconds\tcalls\trenewals that landed while calls ran\tcalls that handed items on\tcalls that ended Contended\tcalls that ended with another error\tcommits refused in the walk\tcommits refused at the put of exposed\tthe call, microseconds: median\tleast\tmost"
+    );
+    let stores = [Store::Memory, Store::Sqlite(root)];
+    for on in &stores {
+        for kept in [1, 8] {
+            for renew_every in [None, Some(50_000), Some(5_000), Some(0)] {
+                let lay = Lay {
+                    kept,
+                    home: false,
+                    down: false,
+                    deep: false,
+                    leased: true,
+                    renew_every,
+                };
+                let plays: Vec<Played> = (0..calls).map(|_| play(lay, on, ports)).collect();
+                let count = |pick: fn(&Played) -> bool| plays.iter().filter(|at| pick(at)).count();
+                let sum = |pick: fn(&Played) -> u64| plays.iter().map(pick).sum::<u64>();
+                let (call, least, most) = middle(plays.iter().map(|played| played.nanos).collect());
+                let period =
+                    renew_every.map_or("no renewal".to_owned(), |period| period.to_string());
+                println!(
+                    "renew\t{}\t{kept}\t{period}\t{calls}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    on.name(),
+                    sum(|played| played.renewals),
+                    count(|played| played.items > 0),
+                    count(|played| played.error == Some(KernelError::Contended)),
+                    count(|played| played
+                        .error
+                        .as_ref()
+                        .is_some_and(|error| *error != KernelError::Contended)),
+                    sum(|played| played.spent[Phase::Walk as usize].refused),
+                    sum(|played| played.spent[Phase::Expose as usize].refused),
+                    micros(call),
+                    micros(least),
+                    micros(most),
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let ports = Ports {
         clock: Arc::new(InMemoryClock::ticking(Timestamp::from_millis(BASE))),
@@ -233,6 +306,10 @@ fn main() {
         (Some("time"), Some(root), calls) => {
             let calls = calls.and_then(|text| text.parse().ok()).unwrap_or(30);
             timed(PathBuf::from(root), calls, &ports);
+        }
+        (Some("renew"), Some(root), calls) => {
+            let calls = calls.and_then(|text| text.parse().ok()).unwrap_or(30);
+            renewed(PathBuf::from(root), calls, &ports);
         }
         _ => counts(&ports),
     }
