@@ -3585,12 +3585,18 @@ mod directory_sync {
         (compartment(44), compartment(45))
     }
 
-    /// A store whose handle has synced the root for `synced`, and, where `by_get`, opened `target` by a `get`;
-    /// its root is then moved to `away`.
+    /// How `moved` opens `target` ahead of the move.
+    #[derive(Clone, Copy)]
+    enum Ahead {
+        Nothing,
+        Get,
+        Adopt,
+    }
+
     fn moved(
         name: &str,
         durability: Durability,
-        by_get: bool,
+        ahead: Ahead,
     ) -> (super::Scratch, PathBuf, FsBlobStore) {
         let (synced, target) = pair();
         let dir = fresh(name);
@@ -3606,11 +3612,17 @@ mod directory_sync {
             Ok(ContentHash::of(b"a")),
             "the root is synced"
         );
-        if by_get {
-            assert_eq!(
+        match ahead {
+            Ahead::Nothing => {}
+            Ahead::Get => assert_eq!(
                 store.get(target, &ContentHash::of(b"t")),
                 Ok(Some(b"t".to_vec()))
-            );
+            ),
+            Ahead::Adopt => {
+                let connection = crate::file::open_file(&root.join(crate::hex(target) + ".db"))
+                    .expect("open the target's connection");
+                store.adopt(target, connection).expect("adopt the target");
+            }
         }
         let away = dir.join("away");
         made_store(&dir, &away, &[synced, target]);
@@ -3624,7 +3636,11 @@ mod directory_sync {
     /// blob put before still reads. For a compartment not yet open the refused put built its file at the path.
     fn replaced(durability: Durability, by_get: bool) {
         let (synced, target) = pair();
-        let (dir, root, store) = moved("replaced-root", durability, by_get);
+        let (dir, root, store) = moved(
+            "replaced-root",
+            durability,
+            if by_get { Ahead::Get } else { Ahead::Nothing },
+        );
         dir.owner_dir(&root);
         let detail = "sync the root failed: other error, code 0";
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
@@ -3684,7 +3700,7 @@ mod directory_sync {
     /// compartment that a `get` opened answers the system's error at "sync the root", as before.
     #[test]
     fn a_put_under_a_root_moved_away_answers_the_systems_error() {
-        let (dir, root, store) = moved("moved-root", Durability::NoSync, true);
+        let (dir, root, store) = moved("moved-root", Durability::NoSync, Ahead::Get);
         let detail = "sync the root failed: I/O error, code 2";
         refused_first_put(&store, compartment(45), b"n", detail, (ErrorClass::Io, 2));
         drop(store);
@@ -3698,7 +3714,7 @@ mod directory_sync {
     #[test]
     fn a_put_under_a_link_to_the_moved_root_is_refused() {
         let (_, target) = pair();
-        let (dir, root, store) = moved("linked-root", Durability::Full, true);
+        let (dir, root, store) = moved("linked-root", Durability::Full, Ahead::Get);
         std::os::unix::fs::symlink(dir.join("away"), &root).expect("link the root's path");
         dir.planted(&root);
         let detail = "sync the root failed: other error, code 0";
@@ -3751,7 +3767,7 @@ mod directory_sync {
     #[test]
     fn a_put_refused_under_a_replaced_root_returns_ahead_of_the_logs_sync() {
         let (_, target) = pair();
-        let (dir, root, store) = moved("replaced-root-log", Durability::Full, true);
+        let (dir, root, store) = moved("replaced-root-log", Durability::Full, Ahead::Adopt);
         dir.owner_dir(&root);
         let log = root.join(crate::hex(target) + ".db-wal");
         let planted = rusqlite::Connection::open(&log).expect("make a database at the log's name");
@@ -3770,7 +3786,13 @@ mod directory_sync {
             "a write transaction that has begun holds the engine's shared range and its reserved byte"
         );
         let detail = "sync the root failed: other error, code 0";
+        let mark = || {
+            let state = store.lock();
+            (state.open[&target].synced, state.open[&target].used)
+        };
+        assert_eq!(mark(), (false, false), "the judged put is the first use");
         refused_first_put(&store, target, b"n", detail, (ErrorClass::Other, 0));
+        assert_eq!(mark(), (false, false), "the first use stays owed");
         assert_eq!(
             posix_locks(&log),
             held,
@@ -10233,7 +10255,7 @@ mod first_use {
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn beside_a_log_just_past_two_pieces_the_second_write_takes_three_write_calls() {
+        fn beside_a_log_just_past_two_pieces_the_second_write_takes_four_write_calls() {
             const PIECE: u64 = 1 << 20;
             const FRAME: u64 = 1_024 + 24;
             let peer = peer("beside_a_log_just_past_two_pieces", 154, Durability::Full);
