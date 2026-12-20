@@ -635,9 +635,10 @@ unsafe impl Send for Raw {}
 
 /// The engine's profile event for `BEGIN IMMEDIATE` arrives with the commit's write transaction open and
 /// its first read still ahead.
-#[test]
-fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() {
-    let name = "inside";
+fn changed_inside(
+    name: &str,
+    change: &'static str,
+) -> (PathBuf, SqliteStore, Row, Arc<AtomicBool>) {
     let (records, mut connection) = connection_of(name);
     let (armed, ran) = (
         Arc::new(AtomicBool::new(false)),
@@ -657,7 +658,7 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
         if statement.sql() != "BEGIN IMMEDIATE" || !arm.swap(false, Ordering::SeqCst) {
             return;
         }
-        let sql = CString::new(TRIGGER).expect("a statement without a zero byte");
+        let sql = CString::new(change).expect("a statement without a zero byte");
         // SAFETY: The engine invokes the profile callback on the connection's thread as `BEGIN IMMEDIATE`
         // finishes. `sql` supplies a live, NUL-terminated string.
         let code = unsafe {
@@ -671,6 +672,13 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
         .expect("install the trace");
     let (store, row) = adopt(name, connection);
     armed.store(true, Ordering::SeqCst);
+    (records, store, row, ran)
+}
+
+#[test]
+fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() {
+    let name = "inside";
+    let (records, store, row, ran) = changed_inside(name, TRIGGER);
     stopped(row, &records, &store);
     assert!(
         ran.load(Ordering::SeqCst),
@@ -683,8 +691,50 @@ fn a_trigger_added_inside_the_commits_own_transaction_quarantines_that_commit() 
     );
 }
 
+const EDIT_INSIDE: &str = "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = sql || ' ' \
+                           WHERE name = 'record_delivery'; PRAGMA writable_schema = OFF";
+
+#[test]
+fn a_stored_text_edited_inside_the_commits_own_transaction_is_refused_by_the_next_comparison() {
+    let name = "own-edit-inside";
+    let (records, store, mut row, ran) = changed_inside(name, EDIT_INSIDE);
+    let before = catalog(&peer(&records));
+    if form() == Form::Every {
+        stopped(row, &records, &store);
+        assert!(ran.load(Ordering::SeqCst), "{name}: the edit ran");
+        let rows = catalog(&peer(&records));
+        return assert_eq!(rows, before, "{name}: the rollback took the edit");
+    }
+    let mut passed = 0_u32;
+    while row.commit(&store, put(10 + u128::from(passed))) == Ok(()) {
+        if passed == 0 {
+            assert!(ran.load(Ordering::SeqCst), "{name}: the edit ran");
+            let rows = catalog(&peer(&records));
+            assert_ne!(rows, before, "{name}: the commit carried the edit");
+        }
+        passed += 1;
+        assert!(passed < 3_000, "{name}: a comparison within 3,000 commits");
+    }
+    row.note = format!("passed={passed}");
+    let fault = store
+        .fault()
+        .map(|fault| (fault.phase(), fault.class(), fault.code()));
+    assert_eq!(
+        fault,
+        Some((Phase::Meta, ErrorClass::Other, 0)),
+        "{name}: the handle's fault"
+    );
+    assert_eq!(
+        row.comparing(),
+        [1, 1_025],
+        "{name}: the commits that compared"
+    );
+    assert_eq!(passed, 1_022, "{name}: the commits behind the edit's start");
+}
+
 const PEER_FILE: &str = "SCHEMA_CHECK_PEER_FILE";
 const PEER_SQL: &str = "SCHEMA_CHECK_PEER_SQL";
+const PEER_END: &str = "SCHEMA_CHECK_PEER_END";
 const PEER: &str =
     "the_statements_named_by_the_environment_run_on_the_file_named_by_the_environment";
 
@@ -696,6 +746,9 @@ fn the_statements_named_by_the_environment_run_on_the_file_named_by_the_environm
     };
     let connection = Connection::open(file).expect("open the store's file");
     connection.execute_batch(&sql).expect("run the statements");
+    if std::env::var_os(PEER_END).is_some() {
+        std::process::exit(3);
+    }
 }
 
 fn second_process(records: &Path, sql: &str) {
@@ -1149,6 +1202,111 @@ fn a_trigger_that_a_second_process_rolled_back_leaves_the_handle_usable() {
         "{name}: the catalog's rows stand"
     );
     usable(row, &records, &store, 0);
+}
+
+const BOUND: u64 = 256 << 20;
+
+fn lengthened(records: &Path) -> PathBuf {
+    let log = records.join(format!("{FILE_NAME}-wal"));
+    let file = fs::OpenOptions::new().write(true).open(&log);
+    let set = file.and_then(|file| file.set_len(BOUND));
+    set.expect("lengthen the log to the store's bound");
+    log
+}
+
+#[test]
+fn a_trigger_added_by_a_peer_ahead_of_the_handles_pass_at_the_logs_bound_quarantines_the_commit() {
+    let name = "bound-pass";
+    let (records, store, row) = store_of(name);
+    peer(&records)
+        .execute_batch(TRIGGER)
+        .expect("add the trigger");
+    let log = lengthened(&records);
+    stopped(row, &records, &store);
+    assert_eq!(
+        fs::metadata(log).expect("the log").len(),
+        0,
+        "{name}: the pass truncated the log"
+    );
+}
+
+#[test]
+fn the_handles_pass_at_the_logs_bound_leaves_the_handle_usable() {
+    let name = "bound-pass-alone";
+    let (records, store, row) = store_of(name);
+    let log = lengthened(&records);
+    usable(row, &records, &store, 0);
+    assert!(
+        fs::metadata(log).expect("the log").len() < BOUND,
+        "{name}: the pass truncated the log"
+    );
+}
+
+#[test]
+fn a_trigger_in_a_transaction_that_its_process_ended_inside_leaves_the_handle_usable() {
+    let name = "process-ended";
+    let (records, store, mut row) = store_of(name);
+    let rows = catalog(&peer(&records));
+    let log = records.join(format!("{FILE_NAME}-wal"));
+    let before = fs::metadata(&log).expect("the log").len();
+    let spill = "CREATE TABLE extra (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 \
+                 FROM n WHERE i < 2000) INSERT INTO extra SELECT randomblob(400) FROM n";
+    let sql = format!("PRAGMA cache_size = 1; BEGIN IMMEDIATE; {TRIGGER}; {spill}");
+    let exe = std::env::current_exe().expect("the test binary's path");
+    let done = Command::new(exe)
+        .args(["--exact", PEER, "--nocapture"])
+        .env(PEER_FILE, records.join(FILE_NAME))
+        .env(PEER_SQL, sql)
+        .env(PEER_END, "3")
+        .output()
+        .expect("start the second process");
+    assert_eq!(
+        done.status.code(),
+        Some(3),
+        "{name}: the second process ended"
+    );
+    let after = fs::metadata(&log).expect("the log").len();
+    row.note = format!("log-bytes-ahead={before} behind={after}");
+    assert_eq!(
+        catalog(&peer(&records)),
+        rows,
+        "{name}: the catalog's rows stand"
+    );
+    usable(row, &records, &store, 0);
+}
+
+#[test]
+fn a_stored_text_edited_by_a_peer_ahead_of_a_start_that_met_a_busy_lock_quarantines_the_next_commit()
+ {
+    let name = "busy-start-edit";
+    let (records, connection) = connection_of(name);
+    connection
+        .busy_timeout(Duration::from_millis(50))
+        .expect("set the handle's timeout");
+    let (store, mut row) = adopt(name, connection);
+    let other = peer(&records);
+    let before = cookie(&other);
+    other
+        .execute_batch(&format!(
+            "PRAGMA writable_schema = ON; {EDIT}; BEGIN IMMEDIATE"
+        ))
+        .expect("edit the stored text and take the write lock");
+    assert_eq!(cookie(&other), before, "{name}: the cookie stands");
+    assert_eq!(
+        row.commit(&store, put(5)),
+        Err(CommitError::Unavailable),
+        "{name}: the start that met the lock"
+    );
+    assert!(
+        store.fault().is_none(),
+        "{name}: a busy start leaves no fault"
+    );
+    other
+        .execute_batch("ROLLBACK")
+        .expect("release the write lock");
+    drop(other);
+    refused(&mut row, &records, &store);
+    row.expect(&[1, 1, 0, 1, 0], &[1, 0, 0, 1, 0]);
 }
 
 fn opened(name: &str) -> (PathBuf, SqliteStore, Row) {
