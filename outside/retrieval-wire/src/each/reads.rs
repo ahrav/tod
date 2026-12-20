@@ -137,7 +137,7 @@ impl Each {
         }
     }
 
-    fn outcome(&mut self, outcome: ReadOutcome, expected: Revision) -> ReadEnd {
+    pub(super) fn outcome(&mut self, outcome: ReadOutcome, expected: Revision) -> ReadEnd {
         match outcome {
             ReadOutcome::Content { revision, .. } if revision != expected => {
                 self.record.push(Entry::Rejected(Why::Revision));

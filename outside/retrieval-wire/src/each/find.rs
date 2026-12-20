@@ -52,11 +52,11 @@ impl Each {
         self.config.own.iter().filter_map(permitted).collect()
     }
 
-    fn states_end(reply: &FindReply) -> bool {
+    pub(super) fn states_end(reply: &FindReply) -> bool {
         reply.gaps.iter().any(|gap| gap.cause == Cause::Ended)
     }
 
-    fn reject(&mut self, why: Why) -> FindEnd {
+    pub(super) fn reject(&mut self, why: Why) -> FindEnd {
         self.record.push(Entry::Rejected(why));
         FindEnd::Rejected(why)
     }
@@ -78,7 +78,7 @@ impl Each {
         reply.hits.iter().any(unoffered).then_some(Why::Unoffered)
     }
 
-    fn accept(
+    pub(super) fn accept(
         &mut self,
         reply: FindReply,
         asked: &BTreeSet<Source>,

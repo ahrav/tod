@@ -52,6 +52,8 @@ pub enum Lacking {
     Ended,
     Missing,
     SwitchedOff,
+    WithheldReference,
+    WithheldTransient,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

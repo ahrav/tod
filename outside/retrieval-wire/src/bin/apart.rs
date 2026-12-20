@@ -57,10 +57,34 @@ fn main() -> std::io::Result<()> {
         Some("seeded") => run::seeded(&served()?, &ports()?, &run::Asked::of(&args)),
         Some("tagged") => run::tagged(&ports()?, &run::Asked::of(&args)),
         Some("two") => two::paired(&served()?, &ports()?, &run::Asked::of(&args)),
+        Some("tie") => tie_rows(number(1, 200), number(2, 1), number(3, 8), number(4, 4)),
         _ => Err(std::io::Error::other(
             "usage: apart scenes [tick ms] | apart seeded [sequences] [seed] [threads] [tick ms] [principals]",
         )),
     }
+}
+
+fn tie_rows(rounds: u64, seed: u64, tick: u64, form: u64) -> std::io::Result<()> {
+    use retrieval_wire::seeded::apart::{Form, tie};
+    let form = Form::ALL[(form as usize).clamp(4, 9)];
+    let served = retrieval_wire::apart::served::Served::spawn(&served()?, tick)?;
+    let tally = tie::rounds(&served, &ports()?, form, (rounds, seed))?;
+    println!("tie\tform\ttick ms\tseed\trounds\torder\trounds of that order\thanded");
+    for (order, handed) in &tally {
+        for (items, count) in handed {
+            let keys: Vec<String> = items
+                .iter()
+                .map(|(source, key)| format!("{}/{}", source.0, key.0))
+                .collect();
+            println!(
+                "tie\t{}\t{tick}\t{seed}\t{rounds}\t{}\t{count}\t{}",
+                form.name(),
+                order.name(),
+                keys.join(" ")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn narrowed_rows(tick: u64) -> std::io::Result<()> {

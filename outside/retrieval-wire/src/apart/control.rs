@@ -15,6 +15,8 @@ pub enum Control {
     State,
     ExitAt(u64),
     Revoke(&'static str, &'static str),
+    LayMore(u64),
+    DenyAt(u32, &'static str),
 }
 
 pub fn control_into(control: &Control) -> Vec<u8> {
@@ -57,6 +59,15 @@ pub fn control_into(control: &Control) -> Vec<u8> {
             out.byte(6);
             out.word(*requests);
         }
+        Control::LayMore(seed) => {
+            out.byte(8);
+            out.word(*seed);
+        }
+        Control::DenyAt(at, source) => {
+            out.byte(9);
+            out.word(u64::from(*at));
+            out.text(source);
+        }
     }
     out.0
 }
@@ -84,6 +95,8 @@ pub fn control_from(body: &[u8]) -> Option<Control> {
         5 => Control::State,
         6 => Control::ExitAt(bytes.word()?),
         7 => Control::Revoke(bytes.text()?, bytes.text()?),
+        8 => Control::LayMore(bytes.word()?),
+        9 => Control::DenyAt(bytes.word()? as u32, bytes.text()?),
         _ => return None,
     };
     bytes.is_empty().then_some(control)

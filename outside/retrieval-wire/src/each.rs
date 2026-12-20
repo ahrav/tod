@@ -10,6 +10,7 @@ pub mod companion;
 mod find;
 mod lacks;
 mod reads;
+pub mod records;
 mod step;
 
 /// `Each` binds per step and limits its binding and its hits to that step.

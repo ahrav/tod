@@ -4,6 +4,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use crate::bytes::{
     ANSWER, CONTROL, REPLY, REQUEST, read_frame, reply_from, request_into, write_frame,
 };
 use crate::provider::{Controls, Provider};
-use crate::seeded::apart::{Stage, laid, revoke_in};
+use crate::seeded::apart::{Stage, laid, laid_more, revoke_in};
 use crate::wire::{Reply, Request, Source, Tick};
 use crate::world::{Event, Link, World};
 
@@ -42,6 +43,7 @@ pub struct Wired {
     answers: Receiver<u64>,
     held: VecDeque<(Tick, Reply)>,
     armed: u64,
+    off: Arc<AtomicU64>,
     pub mirror: World,
     pub trace: Vec<(Tick, String)>,
     pub unsent: u64,
@@ -96,6 +98,7 @@ impl Wired {
             answers,
             held: VecDeque::new(),
             armed: 0,
+            off: Arc::new(AtomicU64::new(0)),
             mirror,
             trace: Vec::new(),
             unsent: 0,
@@ -133,6 +136,10 @@ impl Link for Wired {
         self.trace.push((self.now(), format!("{event:?}")));
         event
     }
+
+    fn switched_off(&mut self) -> bool {
+        self.armed > 0 && self.off.load(Ordering::SeqCst) == self.armed
+    }
 }
 
 impl Wired {
@@ -168,6 +175,13 @@ impl Stage for Wired {
         }
     }
 
+    fn lay_more(&mut self, seed: u64) {
+        self.control(&Control::LayMore(seed));
+        if let Some(after) = laid_more(&mut self.mirror, seed) {
+            self.cancel_in(after);
+        }
+    }
+
     fn delays(&mut self, delays: &[Tick]) {
         self.control(&Control::Delays(delays.to_vec()));
     }
@@ -177,8 +191,10 @@ impl Stage for Wired {
         let armed = self.armed;
         let after = Duration::from_millis((ticks * self.tick).saturating_sub(self.tick / 4));
         let feed = self.feed.clone();
+        let off = self.off.clone();
         std::thread::spawn(move || {
             std::thread::sleep(after);
+            off.store(armed, Ordering::SeqCst);
             let _ = feed.send(Heard::Cancel(armed));
         });
     }

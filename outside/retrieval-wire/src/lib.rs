@@ -9,6 +9,7 @@ pub mod each;
 pub mod ends;
 pub mod files;
 pub mod flaw;
+pub mod gate;
 pub mod handed;
 pub mod host;
 mod lacks;

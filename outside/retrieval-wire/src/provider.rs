@@ -66,6 +66,11 @@ pub struct Controls {
     pub after_find: Vec<Edit>,
     pub ends_next: u32,
     pub end_after_finds: u32,
+    pub at_read: Vec<(u32, Edit)>,
+    pub reads_seen: u32,
+    pub rewrites: u32,
+    pub rewrites_again: u32,
+    pub read_before: BTreeSet<(Source, Key)>,
 }
 
 #[derive(Debug, Clone, Default)]

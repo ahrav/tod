@@ -10,6 +10,7 @@ use retrieval_wire::apart::served::Served;
 use retrieval_wire::cases::{ANA, BEN};
 use retrieval_wire::consumer::{Entry, Lacking};
 use retrieval_wire::each::companion::FIRED;
+use retrieval_wire::each::records::MET;
 use retrieval_wire::handed::Tag;
 use retrieval_wire::host::Ports;
 use retrieval_wire::seeded::apart::{Form, Made, Out, Played, digest, walk, world_of};
@@ -44,7 +45,7 @@ impl Asked {
             third: number(5, 2) == 3,
             lacks: Lacks::ALL[(number(6, 0) as usize).min(3)],
             ids_on_bind: number(7, 0) == 1,
-            form: Form::ALL[(number(8, 0) as usize).min(3)],
+            form: Form::ALL[(number(8, 0) as usize).min(9)],
         }
     }
 }
@@ -79,7 +80,62 @@ struct Tally {
     fired: [u64; 7],
     wrong_refreshed: u64,
     unlike_form: [u64; 2],
+    more: [u64; 8],
+    met: [u64; 16],
+    ties: [u64; 7],
     traces: Vec<String>,
+}
+
+const MORE: [&str; 8] = [
+    "handed a text the query does not match: its content changed between the Find and the Read",
+    "handed a text the query does not match: an own record by the fallback",
+    "handed a text the query does not match: any other cause",
+    "handed an own record that the gate denies at the step's end",
+    "handed an own record under another version, state or statement than the gate's",
+    "handed an item of a source whose class is not durable",
+    "handed a memory item in a call whose check ahead of a Read failed",
+    "handed a memory item in a call whose identity moved with no check behind it",
+];
+
+const TIES: [&str; 7] = [
+    "a denial laid at a Read that left and the switch off in the same call",
+    "of those, the consumer read no denial",
+    "of those, the consumer read the denial and then the switch",
+    "the second play of the same world saw the other order",
+    "of those, the two plays hand on other items",
+    "the in-process world saw the other order",
+    "of those, the two worlds hand on other items",
+];
+
+fn weigh(tally: &mut Tally, out: &Out, again: &Out, twin: &Out) {
+    let extra = &out.extra;
+    let more = [
+        extra.by_change,
+        extra.by_fallback,
+        extra.otherwise,
+        extra.gate_denies,
+        extra.gate_differs,
+        extra.restricted,
+        extra.behind_check,
+        extra.behind_move,
+    ];
+    for (at, count) in more.iter().enumerate() {
+        tally.more[at] += u64::from(*count > 0);
+    }
+    for (at, count) in extra.met.iter().enumerate() {
+        tally.met[at] += u64::from(*count > 0);
+    }
+    if extra.tie == 0 {
+        return;
+    }
+    tally.ties[0] += 1;
+    tally.ties[usize::from(extra.tie)] += 1;
+    for (at, other) in [(3, again), (5, twin)] {
+        if other.extra.tie != 0 && other.extra.tie != extra.tie {
+            tally.ties[at] += 1;
+            tally.ties[at + 1] += u64::from(handed(out) != handed(other));
+        }
+    }
 }
 
 fn apart(
@@ -197,12 +253,19 @@ fn sequence(
         for (rule, fired) in out.fired.iter().enumerate() {
             tally.fired[rule] += u64::from(*fired > 0);
         }
+        weigh(&mut tally, out, &again.outs[at], &twin[at]);
         let Some((_, other, other_made)) = second.iter().find(|world| world.0 == out.who) else {
             continue;
         };
         tally.unlike += other.unlike;
         let differs = !same(out, &other.outs[at]);
-        let wrongly = out.tags.iter().any(|tag| *tag != Tag::Nothing);
+        let plain = |tag: &Tag| match played.form.records() {
+            true => !matches!(tag, Tag::Nothing | Tag::WrongRecord),
+            false => *tag != Tag::Nothing,
+        };
+        let extra = &out.extra;
+        let gated = extra.otherwise + extra.gate_denies + extra.gate_differs + extra.restricted;
+        let wrongly = out.tags.iter().any(plain) || gated + extra.behind_check > 0;
         tally.differ += u64::from(differs);
         let earlier = out.under_earlier || other.outs[at].under_earlier;
         tally.differ_earlier += u64::from(differs && earlier);
@@ -259,12 +322,14 @@ pub fn tagged(ports: &Ports, asked: &Asked) -> std::io::Result<()> {
         for (at, out) in made(ports, &played, None, asked.lacks).iter().enumerate() {
             let plain = |tag: &&Tag| !matches!(tag, Tag::Nothing | Tag::WrongRecord);
             let tags: Vec<&Tag> = out.tags.iter().filter(plain).collect();
-            if tags.is_empty() {
+            let extra = &out.extra;
+            let gated = extra.otherwise + extra.gate_denies + extra.gate_differs;
+            if tags.is_empty() && gated + extra.restricted + extra.behind_check == 0 {
                 continue;
             }
             let gaps: Vec<&Entry> = out.record.iter().collect();
             println!(
-                "tagged\t{}\t{sequence}\t{at}\t{}\t{tags:?}\t{:?}\t{gaps:?}\t{:?}",
+                "tagged\t{}\t{sequence}\t{at}\t{}\t{tags:?}\t{:?}\t{gaps:?}\t{:?}\t{extra:?}",
                 asked.seed,
                 out.who,
                 handed(out),
@@ -368,6 +433,18 @@ pub fn seeded(program: &Path, ports: &Ports, asked: &Asked) -> std::io::Result<(
     let [earlier, kept] = tally.unlike_form;
     println!("unlike\tin process, handed other than by rule with one Read at a time\t{earlier}");
     println!("unlike\tin process, handed other than with earlier items kept\t{kept}");
+    let shown = if asked.form.records() { 8 } else { 3 };
+    for (name, steps) in MORE.iter().zip(tally.more).take(shown) {
+        println!("more\t{name}\t{steps}");
+    }
+    if asked.form.records() {
+        for (name, steps) in MET.iter().zip(tally.met) {
+            println!("met\t{name}\t{steps}");
+        }
+        for (name, steps) in TIES.iter().zip(tally.ties) {
+            println!("tie\t{name}\t{steps}");
+        }
+    }
     for trace in &tally.traces {
         println!("{trace}");
     }

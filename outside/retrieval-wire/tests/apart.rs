@@ -175,11 +175,12 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
             .map(|entry| entry.1)
     };
     assert_eq!(of("lines in functions with no rule in the table"), Some(0));
-    assert_eq!(of("the form with Reads two at a time"), Some(533));
-    assert_eq!(of("the form with one Read at a time"), Some(481));
+    assert_eq!(of("the form with Reads two at a time"), Some(536));
+    assert_eq!(of("the form with one Read at a time"), Some(484));
     let companion = "the form by the companion, with one Read at a time";
-    assert_eq!(of(companion), Some(530));
-    assert_eq!(of("all lines of the seven files"), Some(934));
+    assert_eq!(of(companion), Some(533));
+    assert_eq!(of("the form by the records, over a gate"), Some(715));
+    assert_eq!(of("all lines of the eight files"), Some(1569));
 }
 
 fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {

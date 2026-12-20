@@ -2,10 +2,12 @@ use std::collections::BTreeSet;
 
 use super::super::pair::CAL;
 use super::super::{Rng, lay};
+use super::extra::{Extra, lay_gate, weigh};
 use super::{STEPS, Stage, WAIT, under_earlier};
 use crate::cases::{ALL, ANA, BEN};
 use crate::consumer::{Config, Entry};
 use crate::each::Each;
+use crate::gate::Gate;
 use crate::handed::{Asker, Tag, judge_parts};
 use crate::host::Ports;
 use crate::step::{Need, Verdict};
@@ -18,6 +20,7 @@ pub struct Out {
     pub tags: BTreeSet<Tag>,
     pub under_earlier: bool,
     pub fired: [u64; 7],
+    pub extra: Extra,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,14 +30,26 @@ pub enum Form {
     OneRead,
     Companion,
     CompanionKeeps,
+    Records,
+    RecordsSkipReread,
+    RecordsKeepAtMoved,
+    RecordsFillToLimit,
+    RecordsReadWhenLate,
+    RecordsKeepAtOff,
 }
 
 impl Form {
-    pub const ALL: [Form; 4] = [
+    pub const ALL: [Form; 10] = [
         Form::TwoReads,
         Form::OneRead,
         Form::Companion,
         Form::CompanionKeeps,
+        Form::Records,
+        Form::RecordsSkipReread,
+        Form::RecordsKeepAtMoved,
+        Form::RecordsFillToLimit,
+        Form::RecordsReadWhenLate,
+        Form::RecordsKeepAtOff,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,15 +60,35 @@ impl Form {
             Form::CompanionKeeps => {
                 "by the companion, earlier items kept behind a denied Read and a cancel"
             }
+            Form::Records => "by the records, over a gate, one deadline, the switch at each return",
+            Form::RecordsSkipReread => "by the records, with the reread skipped",
+            Form::RecordsKeepAtMoved => "by the records, items kept behind a failed check",
+            Form::RecordsFillToLimit => "by the records, the fallback fills the limit's rest",
+            Form::RecordsReadWhenLate => "by the records, Reads sent behind a late reply",
+            Form::RecordsKeepAtOff => "by the records, memories kept behind the switch",
         }
     }
 
-    fn of(self, each: Each) -> Each {
+    pub fn records(self) -> bool {
+        !matches!(
+            self,
+            Form::TwoReads | Form::OneRead | Form::Companion | Form::CompanionKeeps
+        )
+    }
+
+    pub fn of(self, each: Each, gate: &Gate) -> Each {
+        let records = |each: Each| each.by_the_records(gate.clone());
         match self {
             Form::TwoReads => each,
             Form::OneRead => each.one_read_at_a_time(),
             Form::Companion => each.by_the_companion(),
             Form::CompanionKeeps => each.by_the_companion().keeping_at_denied().keeping_at_off(),
+            Form::Records => records(each),
+            Form::RecordsSkipReread => records(each).skipping_the_reread(),
+            Form::RecordsKeepAtMoved => records(each).keeping_at_moved(),
+            Form::RecordsFillToLimit => records(each).filling_to_the_limit(),
+            Form::RecordsReadWhenLate => records(each).reading_when_late(),
+            Form::RecordsKeepAtOff => records(each).keeping_memories_at_off(),
         }
     }
 }
@@ -95,11 +130,18 @@ pub fn walk<S: Stage>(
     };
     let mut config = config.clone();
     config.bind_wait = stage.ticks(WAIT);
+    let gate = Gate::of(&config, &ALL);
+    let base = gate.held().clone();
+    let records = played.form.records();
+    let slack = stage.ticks(3) / 4;
     let start = |config: &Config| {
-        played.form.of(match played.ids_on_bind {
+        let each = match played.ids_on_bind {
             true => Each::with_ids_on_bind(config.clone(), ports.clone()),
             false => Each::new(config.clone(), ports.clone()),
-        })
+        };
+        let mut each = played.form.of(each, &gate);
+        each.by.records.slack = slack;
+        each
     };
     let mut consumer = start(&config);
     let mut outs = Vec::new();
@@ -109,12 +151,16 @@ pub fn walk<S: Stage>(
         if rng.one_in(3) {
             consumer = start(&config);
         }
+        gate.restore(&base);
         let brief = Need {
             query: "orion",
             sources: ALL.to_vec(),
             needed: Vec::new(),
             limit: 9,
-            wait: stage.ticks(WAIT),
+            wait: match records {
+                true => stage.ticks(1),
+                false => stage.ticks(WAIT),
+            },
             tries: 1,
         };
         if flight == 1 {
@@ -134,8 +180,15 @@ pub fn walk<S: Stage>(
         let mut need = lay::need(&mut rng);
         need.wait = stage.ticks(need.wait);
         stage.lay(step_seed(played, step));
+        if records {
+            gate.restore(&base);
+            let other = principals.iter().find(|one| **one != who);
+            lay_gate(&gate, step_seed(played, step), who, other.unwrap_or(&who));
+            stage.lay_more(step_seed(played, step));
+        }
         let from = consumer.record.len();
         let before = consumer.by.fired;
+        let met = consumer.by.records.met;
         let (sent, made) = (stage.provider().log.len(), stage.provider().bindings());
         let verdict = consumer.step(stage, who, &ALL, Some("s1"), &need);
         let fired = std::array::from_fn(|at| consumer.by.fired[at] - before[at]);
@@ -154,6 +207,15 @@ pub fn walk<S: Stage>(
             from,
             &[],
         );
+        let weighed = (&consumer.by.records, met);
+        let extra = weigh(
+            records.then_some(&gate),
+            &asker,
+            provider,
+            &need,
+            &verdict,
+            weighed,
+        );
         let under_earlier = under_earlier(provider, sent, made);
         at_step(stage, step);
         stage.clear();
@@ -165,6 +227,7 @@ pub fn walk<S: Stage>(
             tags: handed.tags,
             under_earlier,
             fired,
+            extra,
         });
     }
     outs

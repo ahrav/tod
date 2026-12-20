@@ -9,8 +9,8 @@ use retrieval_wire::apart::control::{Control, control_from};
 use retrieval_wire::bytes::{
     ANSWER, CONTROL, REPLY, REQUEST, read_frame, reply_into, request_from, write_frame,
 };
-use retrieval_wire::provider::Controls;
-use retrieval_wire::seeded::apart::{digest, laid, revoke_in, world_of};
+use retrieval_wire::provider::{Controls, Edit};
+use retrieval_wire::seeded::apart::{digest, laid, laid_more, revoke_in, world_of};
 use retrieval_wire::sides::Sides;
 use retrieval_wire::wire::{BindReply, BindingId, Reply, Source, Tick};
 use retrieval_wire::world::World;
@@ -116,6 +116,9 @@ impl Served {
                 self.term = None;
             }
             Control::Lay(seed) => self.term = laid(&mut self.world, seed).term,
+            Control::LayMore(seed) => {
+                laid_more(&mut self.world, seed);
+            }
             Control::Clear => {
                 self.world.provider.controls = Controls::default();
                 self.delays.clear();
@@ -127,6 +130,10 @@ impl Served {
             Control::ExitAt(requests) => self.exit_at = Some(requests),
             Control::Revoke(principal, source) => {
                 revoke_in(&mut self.world.provider, principal, Source(source));
+            }
+            Control::DenyAt(at, source) => {
+                let deny = Edit::Deny(Source(source));
+                self.world.provider.controls.at_read.push((at, deny));
             }
         }
         let state = digest(&self.world.provider).to_be_bytes().to_vec();

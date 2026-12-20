@@ -28,14 +28,15 @@ pub struct By {
     pub(super) stood: Option<Revision>,
     /// `fired[i]` counts the times the rule `FIRED[i]` acted.
     pub fired: [u64; 7],
+    pub records: super::records::Records,
 }
 
 /// `Lacks` holds gaps that are distinct by source and kind; each gap has `key: None`.
 #[derive(Default)]
-struct Lacks(Vec<Lack>);
+pub(super) struct Lacks(pub(super) Vec<Lack>);
 
 impl Lacks {
-    fn put(&mut self, source: Source, why: Lacking) {
+    pub(super) fn put(&mut self, source: Source, why: Lacking) {
         let lack = Lack {
             source,
             key: None,
@@ -123,7 +124,7 @@ impl Each {
         Some((Evidence { items, count, more }, lacks.0))
     }
 
-    fn repeats(hits: &[Hit]) -> bool {
+    pub(super) fn repeats(hits: &[Hit]) -> bool {
         let slots: BTreeSet<(Source, Key)> = hits.iter().map(|hit| (hit.source, hit.key)).collect();
         slots.len() < hits.len()
     }

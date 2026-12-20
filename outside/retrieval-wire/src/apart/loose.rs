@@ -126,11 +126,19 @@ impl<S: Link> Link for Loose<S> {
             }
         }
     }
+
+    fn switched_off(&mut self) -> bool {
+        self.inner.switched_off()
+    }
 }
 
 impl<S: Stage> Stage for Loose<S> {
     fn lay(&mut self, seed: u64) {
         self.inner.lay(seed);
+    }
+
+    fn lay_more(&mut self, seed: u64) {
+        self.inner.lay_more(seed);
     }
 
     fn delays(&mut self, delays: &[Tick]) {

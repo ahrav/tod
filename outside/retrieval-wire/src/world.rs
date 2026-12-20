@@ -17,6 +17,10 @@ pub trait Link {
 
     /// `wait` returns the earliest reply or cancellation through `until`, inclusive. Cancellation wins ties.
     fn wait(&mut self, until: Tick) -> Event;
+
+    fn switched_off(&mut self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,6 +61,10 @@ impl Link for World {
         let event = self.waited(until);
         self.host.at(self.now);
         event
+    }
+
+    fn switched_off(&mut self) -> bool {
+        self.cancel_at.is_some_and(|at| at <= self.now)
     }
 }
 

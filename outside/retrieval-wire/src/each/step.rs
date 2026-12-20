@@ -17,6 +17,9 @@ impl Each {
         session: Option<&'static str>,
         need: &Need,
     ) -> Verdict {
+        if self.by.records.is_on() {
+            return self.recorded(link, principal, session, need);
+        }
         let verdict = match self.bind(link, principal, sources, session) {
             BindEnd::Bound if self.by.companion => self.gather(link, need),
             BindEnd::Bound => self.call(link, need),

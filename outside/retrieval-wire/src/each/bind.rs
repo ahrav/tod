@@ -1,6 +1,9 @@
 use super::Each;
 use crate::consumer::{BindEnd, Entry, Why};
-use crate::wire::{Bind, BindReply, Binding, Operation, Reply, Request, RequestId, Scope, Source};
+use crate::gate::Gate;
+use crate::wire::{
+    Bind, BindReply, Binding, Operation, Reply, Request, RequestId, Scope, Source, Tick,
+};
 use crate::world::{Event, Link};
 
 impl Each {
@@ -79,5 +82,50 @@ impl Each {
         let within = granted.sources.is_subset(&asked.sources)
             && granted.operations.is_subset(&asked.operations);
         same && within
+    }
+}
+
+impl Each {
+    pub(super) fn bind_under(
+        &mut self,
+        link: &mut dyn Link,
+        gate: &Gate,
+        asked: Scope,
+        session: Option<&'static str>,
+        deadline: Tick,
+    ) -> BindEnd {
+        self.held = None;
+        let id = match self.bind_id() {
+            Ok(id) => id,
+            Err(end) => return end,
+        };
+        let bind = Request::Bind(Bind {
+            scope: asked.clone(),
+            session,
+            version: self.config.version,
+            id,
+        });
+        link.send(bind.clone());
+        gate.left(&bind);
+        loop {
+            let binding = match link.wait(deadline) {
+                Event::Deadline => return BindEnd::NoReply,
+                Event::Cancel => {
+                    gate.held().disabled = true;
+                    continue;
+                }
+                Event::Reply(Reply::Bind(BindReply::Refused(cause))) => {
+                    return BindEnd::Refused(cause);
+                }
+                Event::Reply(Reply::Bind(BindReply::Bound(binding))) => binding,
+                Event::Reply(reply) => {
+                    self.record.push(Entry::Ignored(reply.id()));
+                    continue;
+                }
+            };
+            if let Some(end) = self.take(binding, &asked, id) {
+                return end;
+            }
+        }
     }
 }

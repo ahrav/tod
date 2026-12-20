@@ -3,7 +3,7 @@ mod count;
 
 use count::count;
 
-const FILES: [(&str, &str); 7] = [
+const FILES: [(&str, &str); 8] = [
     ("each.rs", include_str!("../each.rs")),
     ("each/bind.rs", include_str!("../each/bind.rs")),
     ("each/find.rs", include_str!("../each/find.rs")),
@@ -11,12 +11,38 @@ const FILES: [(&str, &str); 7] = [
     ("each/step.rs", include_str!("../each/step.rs")),
     ("each/lacks.rs", include_str!("../each/lacks.rs")),
     ("each/companion.rs", include_str!("../each/companion.rs")),
+    ("each/records.rs", include_str!("../each/records.rs")),
+];
+
+/// `each/records.rs` calls these functions from other modules.
+const SHARED_BY_RECORDS: [&str; 21] = [
+    "bind_id",
+    "with_ids_on_bind",
+    "is_made_for",
+    "take",
+    "mint",
+    "is_reply_to",
+    "misfit",
+    "reject",
+    "accept",
+    "of_sources",
+    "outcome",
+    "step",
+    "new",
+    "lack_of_find",
+    "lack_of_read",
+    "conclude",
+    "stop",
+    "states_end",
+    "binding",
+    "put",
+    "repeats",
 ];
 
 /// In `both` rows, `EARLIER` names the functions counted only toward the forms with Reads two at a time and one Read at a time.
 const EARLIER: [&str; 4] = ["attempt", "call", "settled", "lost"];
 
-const RULES: [(&str, &str, &[&str], &str); 31] = [
+const RULES: [(&str, &str, &[&str], &str); 43] = [
     (
         "Bind",
         "the consumer supplies the workspace, the principal, the sources, the operations, a session and its version, and takes a binding, a refusal or no reply",
@@ -203,6 +229,86 @@ const RULES: [(&str, &str, &[&str], &str); 31] = [
         &["by_the_companion", "keeping_at_denied", "keeping_at_off"],
         "switch",
     ),
+    (
+        "the records",
+        "one call: the candidate walk, one deadline set behind it, the provider's part, the fallback and one result",
+        &["recorded"],
+        "records",
+    ),
+    (
+        "the records",
+        "a candidate is a claim that the gate served in this call and whose state is verified; at most 64 are kept and a sixty-fifth gives a part",
+        &["walked"],
+        "records",
+    ),
+    (
+        "the records",
+        "ahead of the Bind: the switch, the home rule, the list and the class of each source; the Bind names what is left, and a source that it does not grant holds denied",
+        &["provided", "asks"],
+        "records",
+    ),
+    (
+        "the records",
+        "the Bind waits to the call's one deadline",
+        &["bind_under"],
+        "records",
+    ),
+    (
+        "the records",
+        "the switch is read ahead of each provider call and behind each return, and a reply is awaited to the call's one deadline",
+        &["off", "heard"],
+        "records",
+    ),
+    (
+        "the records",
+        "the Find names the granted sources and the kept candidates; each cover gives its gap, and a hit of a reference-only source is withheld",
+        &["found", "find_under"],
+        "records",
+    ),
+    (
+        "the records",
+        "use in rank order: a denied Read ends the Reads of its source and drops its items; an end, the switch, a failed check and a late reply end the Reads of the call",
+        &["consumed"],
+        "records",
+    ),
+    (
+        "the records",
+        "ahead of every Read, the refresh included: the switch, the identity and the home rule; changed takes one refresh",
+        &["one"],
+        "records",
+    ),
+    (
+        "the records",
+        "a Read carries the expected revision and the call's one deadline",
+        &["read_under"],
+        "records",
+    ),
+    (
+        "the records",
+        "every own key of the result passes the gate again: a denial drops it with denied, another version or state with stale",
+        &["reread"],
+        "records",
+    ),
+    (
+        "the records",
+        "with no usable cover of the own source, the kept candidates follow in key order up to the limit, each through the reread",
+        &["fallback"],
+        "records",
+    ),
+    (
+        "for a caller",
+        "the switches of the form by the records",
+        &[
+            "by_the_records",
+            "skipping_the_reread",
+            "keeping_at_moved",
+            "filling_to_the_limit",
+            "reading_when_late",
+            "keeping_memories_at_off",
+            "is_on",
+        ],
+        "switch",
+    ),
 ];
 
 fn main() {
@@ -219,6 +325,7 @@ fn main() {
     };
     println!("lines\tgroup\trule\tfunctions\tfiles\tlines\tform");
     let (mut assigned, mut two, mut one, mut companion) = (0, 0, 0, 0);
+    let mut records = 0;
     let mut groups: Vec<(&str, usize)> = Vec::new();
     for (group, rule, functions, form) in RULES {
         let found: Vec<(&str, usize)> = functions.iter().flat_map(|name| lines_of(name)).collect();
@@ -233,6 +340,12 @@ fn main() {
         };
         let called = functions.iter().copied().filter(called);
         companion += called
+            .flat_map(&lines_of)
+            .map(|entry| entry.1)
+            .sum::<usize>();
+        let by_records = |name: &&str| form == "records" || SHARED_BY_RECORDS.contains(name);
+        let by_records = functions.iter().copied().filter(by_records);
+        records += by_records
             .flat_map(&lines_of)
             .map(|entry| entry.1)
             .sum::<usize>();
@@ -266,6 +379,7 @@ fn main() {
     println!("sum\tthe form with Reads two at a time\t{two}");
     println!("sum\tthe form with one Read at a time\t{one}");
     println!("sum\tthe form by the companion, with one Read at a time\t{companion}");
+    println!("sum\tthe form by the records, over a gate\t{records}");
     println!(
         "sum\tlines in functions with no rule in the table\t{}",
         in_functions - assigned
@@ -281,7 +395,7 @@ fn main() {
     println!("sum\timpl frames\t{}", sum(|counted| counted.frames));
     println!("sum\tblank lines\t{}", sum(|counted| counted.blank));
     println!(
-        "sum\tall lines of the seven files\t{}",
+        "sum\tall lines of the eight files\t{}",
         sum(|counted| counted.total)
     );
     for (file, counted) in &counted {

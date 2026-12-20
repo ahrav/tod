@@ -46,6 +46,25 @@ pub fn laid(world: &mut World, seed: u64) -> Laid {
     Laid { cancel, term }
 }
 
+/// When `laid_more` returns `Some(ticks)`, `ticks` gives the offset from now for switching off when the denied Read returns or one tick later.
+pub fn laid_more(world: &mut World, seed: u64) -> Option<Tick> {
+    let mut rng = Rng::new(seed ^ 0x5bd1_e995_0000_0001);
+    let controls = &mut world.provider.controls;
+    let mut off = None;
+    if rng.one_in(5) {
+        let at = 1 + rng.below(3);
+        let source = rng.pick(&[crate::cases::NOTES, crate::cases::MAIL]);
+        controls.at_read.push((at as u32, Edit::Deny(source)));
+        let returns = (2 + at) * (1 + controls.delay);
+        off = rng.one_in(2).then(|| returns + rng.below(2));
+    }
+    if rng.one_in(8) {
+        controls.rewrites = rng.pick(&[1, 2, 9]);
+        controls.rewrites_again = u32::from(rng.one_in(3));
+    }
+    off
+}
+
 pub fn world_of(sides: Sides, lacks_for: Option<&'static str>, third: bool) -> (World, Config) {
     super::pair::made(sides, lacks_for, third)
 }
@@ -65,6 +84,8 @@ pub fn digest(provider: &Provider) -> u64 {
 
 pub trait Stage: Link {
     fn lay(&mut self, seed: u64);
+
+    fn lay_more(&mut self, seed: u64);
 
     fn delays(&mut self, delays: &[Tick]);
 
@@ -110,6 +131,10 @@ impl Link for Made {
     fn wait(&mut self, until: Tick) -> Event {
         self.world.wait(until)
     }
+
+    fn switched_off(&mut self) -> bool {
+        self.world.switched_off()
+    }
 }
 
 impl Stage for Made {
@@ -117,6 +142,13 @@ impl Stage for Made {
         let laid = laid(&mut self.world, seed);
         self.world.provider.term = laid.term;
         self.world.cancel_at = laid.cancel.map(|after| self.world.now + after);
+    }
+
+    fn lay_more(&mut self, seed: u64) {
+        let off = laid_more(&mut self.world, seed);
+        self.world.cancel_at = off
+            .map(|after| self.world.now + after)
+            .or(self.world.cancel_at);
     }
 
     fn delays(&mut self, delays: &[Tick]) {
@@ -147,7 +179,9 @@ impl Stage for Made {
     }
 }
 
+pub mod extra;
 mod paired;
+pub mod tie;
 mod walk;
 
 pub use paired::{Round, Twin, walk_two};
