@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use tod_kernel::KernelError;
 
@@ -94,10 +95,27 @@ pub struct Held {
     sent: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Met {
+    /// A lease check with its answer: `true` where the lease held.
+    Check(bool),
+    /// A request left for the provider.
+    Left,
+}
+
+/// For `Met::Check`, `began` and `ended` bracket the lease check. For `Met::Left`, `left` reads `began` and `stamp` reads `ended`.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp {
+    pub met: Met,
+    pub began: Instant,
+    pub ended: Instant,
+}
+
 #[derive(Clone, Default)]
 pub struct Gate {
     held: Arc<Mutex<Held>>,
     backed: Option<Arc<Backed>>,
+    stamps: Option<Arc<Mutex<Vec<Stamp>>>>,
 }
 
 impl std::fmt::Debug for Gate {
@@ -127,6 +145,32 @@ impl Gate {
         Gate {
             held: Arc::new(Mutex::new(held)),
             backed: None,
+            stamps: None,
+        }
+    }
+
+    /// Clones made after `stamped` share one list of stamps.
+    pub fn stamped(mut self) -> Self {
+        self.stamps = Some(Arc::default());
+        self
+    }
+
+    /// `stamps` takes the list and leaves it empty.
+    pub fn stamps(&self) -> Vec<Stamp> {
+        let taken = |stamps: &Arc<Mutex<Vec<Stamp>>>| {
+            std::mem::take(&mut *stamps.lock().unwrap_or_else(PoisonError::into_inner))
+        };
+        self.stamps.as_ref().map(taken).unwrap_or_default()
+    }
+
+    fn stamp(&self, met: Met, began: Instant) {
+        if let Some(stamps) = &self.stamps {
+            let ended = Instant::now();
+            let stamp = Stamp { met, began, ended };
+            stamps
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(stamp);
         }
     }
 
@@ -162,8 +206,12 @@ impl Gate {
             reads,
             ..base.clone()
         };
-        if let Some(backed) = &self.backed {
-            backed.rebuild(&held);
+        let Some(backed) = &self.backed else {
+            return;
+        };
+        match backed.on() {
+            Store::Kept(_) => backed.world().follow(&held),
+            _ => backed.rebuild(&held),
         }
     }
 
@@ -187,10 +235,13 @@ impl Gate {
     }
 
     pub fn leased(&self, principal: &'static str) -> bool {
-        match &self.backed {
+        let began = Instant::now();
+        let held = match &self.backed {
             Some(backed) => backed.leased(principal),
             None => true,
-        }
+        };
+        self.stamp(Met::Check(held), began);
+        held
     }
 
     pub fn read(&self, principal: &'static str, key: Key) -> Option<Served> {
@@ -291,6 +342,7 @@ impl Gate {
 
     /// Each scheduled change fires once, on the next matching request departure. `Kind::Read(n)` matches the nth read departure after `begin`, counting from 1.
     pub fn left(&self, request: &Request) {
+        self.stamp(Met::Left, Instant::now());
         let at = match request {
             Request::Bind(_) => Kind::Bind,
             Request::Find(_) => Kind::Find,

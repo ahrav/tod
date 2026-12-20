@@ -13,6 +13,7 @@ pub mod gate;
 pub mod handed;
 pub mod host;
 mod lacks;
+pub mod live;
 pub mod lives;
 pub mod marks;
 pub mod onfile;

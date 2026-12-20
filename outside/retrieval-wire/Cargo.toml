@@ -69,3 +69,7 @@ required-features = ["mutants"]
 
 [[bin]]
 name = "gate_cost"
+
+[[bin]]
+name = "live"
+required-features = ["mutants"]

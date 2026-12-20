@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction};
 use tod_core::records::{
     Authority, Budget, Claim, ClaimId, ClaimState, CompartmentId, Cost as Spent, DestinationId,
-    Key as RowKey, RunId, Scope, ScopeId, Serves, Statement, SubjectId, Task, TaskId, Timestamp,
-    WorkerId,
+    FencingToken, Key as RowKey, RunId, Scope, ScopeId, Serves, Statement, SubjectId, Task, TaskId,
+    Timestamp, WorkerId,
 };
 use tod_core::verbs::Lease;
 use tod_kernel::{Kernel, KernelError};
@@ -18,6 +18,7 @@ use super::{Held, State};
 use crate::wire::Key;
 
 pub const PASSES: usize = 8;
+pub const LEASES: &str = "leases.tsv";
 pub const START: u64 = 1_000_000;
 
 pub fn at() -> Timestamp {
@@ -97,6 +98,12 @@ impl World {
                 .insert(principal, task.expect("the start lies inside the id range"));
         }
         world.follow(held);
+        let kept = world.shelf.dir().filter(|_| on.is_kept());
+        let kept = kept.map(|dir| dir.join(LEASES));
+        if let Some(file) = kept.as_ref().filter(|_| world.shelf.adopted()) {
+            world.leases = world.kept_leases(file);
+            return world;
+        }
         for (principal, task) in world.tasks.clone() {
             let (scope, home) = (world.scopes[principal], world.home(principal));
             let mut row = Task::new(task, Serves::Goal, scope, home, at());
@@ -105,7 +112,35 @@ impl World {
             let lease = world.kernel.claim(task).expect("a new task is claimable");
             world.leases.insert(principal, lease);
         }
+        if let Some(file) = kept {
+            let line = |(principal, lease): (&&str, &Lease)| {
+                let (token, expiry) = (lease.token.get(), lease.expires_at.as_millis());
+                format!("{principal}\t{token}\t{expiry}\n")
+            };
+            let lines: String = world.leases.iter().map(line).collect();
+            std::fs::write(file, lines).expect("the kept directory takes the leases' file");
+        }
         world
+    }
+
+    /// `kept_leases` reads one line for each principal: its name, the lease's token and its expiry in milliseconds.
+    fn kept_leases(&self, file: &std::path::Path) -> BTreeMap<&'static str, Lease> {
+        let text =
+            std::fs::read_to_string(file).expect("the kept directory holds the leases' file");
+        let mut leases = BTreeMap::new();
+        for line in text.lines() {
+            let mut cells = line.split('\t');
+            let name = cells.next().unwrap_or_default();
+            let mut number = || cells.next().and_then(|cell| cell.parse::<u64>().ok());
+            let (token, expiry) = (number(), number());
+            let token = token.and_then(FencingToken::new);
+            let named = self.tasks.iter().find(|(principal, _)| **principal == name);
+            if let (Some((principal, task)), Some(token), Some(expiry)) = (named, token, expiry) {
+                let lease = Lease::new(*task, token, Timestamp::from_millis(expiry));
+                leases.insert(*principal, lease);
+            }
+        }
+        leases
     }
 
     pub fn peer_worker(&self) -> WorkerId {
@@ -184,7 +219,11 @@ impl World {
         row
     }
 
+    /// `follow` preserves the contents of an adopted store.
     pub fn follow(&self, held: &Held) {
+        if self.shelf.adopted() {
+            return;
+        }
         for (n, (principal, scope)) in self.scopes.iter().enumerate() {
             let above = scope_at(0x180 + n as u128);
             let budget = Budget::capped_at(Spent::from_billionths(1));

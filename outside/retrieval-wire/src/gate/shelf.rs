@@ -15,25 +15,32 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 const ENGINE_FILES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// `Store::Sqlite` specifies the parent directory under which each `Shelf` creates its store directory.
+/// `Store::Kept(dir)` names the store directory. A `Shelf` opens the store if `dir/FILE_NAME` exists, creates it otherwise, and preserves the files on drop.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Store {
     #[default]
     Memory,
     Sqlite(PathBuf),
+    Kept(PathBuf),
 }
 
 impl Store {
     pub fn name(&self) -> &'static str {
         match self {
             Store::Memory => "in memory",
-            Store::Sqlite(_) => "SQLite",
+            Store::Sqlite(_) | Store::Kept(_) => "SQLite",
         }
+    }
+
+    pub fn is_kept(&self) -> bool {
+        matches!(self, Store::Kept(_))
     }
 }
 
 struct Disk {
     dir: PathBuf,
     clock: Arc<AtomicU64>,
+    kept: bool,
 }
 
 impl Disk {
@@ -45,6 +52,9 @@ impl Disk {
 
 impl Drop for Disk {
     fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
         let main = self.dir.join(FILE_NAME);
         for suffix in ENGINE_FILES {
             let mut name = main.clone().into_os_string();
@@ -77,30 +87,51 @@ pub struct Shelf {
     memory: InMemoryPorts,
     disk: Option<Disk>,
     first: Option<Arc<SqliteStore>>,
+    adopted: bool,
 }
 
 impl Shelf {
     pub fn of(store: &Store, start: Timestamp) -> Self {
         let memory = InMemoryPorts::new(7);
         memory.record_store().set(start);
-        let Store::Sqlite(root) = store else {
-            return Shelf {
-                memory,
-                disk: None,
-                first: None,
-            };
+        let (dir, kept) = match store {
+            Store::Memory => {
+                return Shelf {
+                    memory,
+                    disk: None,
+                    first: None,
+                    adopted: false,
+                };
+            }
+            Store::Sqlite(root) => (Self::fresh(root), false),
+            Store::Kept(dir) => (dir.clone(), true),
         };
         let disk = Disk {
-            dir: Self::fresh(root),
+            dir,
             clock: Arc::new(AtomicU64::new(start.as_millis())),
+            kept,
         };
-        let made = SqliteStore::create(&disk.dir, disk.host());
-        let first = Arc::new(made.expect("a new store directory takes a new store"));
+        let adopted = kept && disk.dir.join(FILE_NAME).exists();
+        let made = match adopted {
+            true => SqliteStore::open(&disk.dir, disk.host()),
+            false => SqliteStore::create(&disk.dir, disk.host()),
+        };
+        let first = Arc::new(made.expect("the store directory takes or holds a store"));
         Shelf {
             memory,
             disk: Some(disk),
             first: Some(first),
+            adopted,
         }
+    }
+
+    /// `adopted` is true when this shelf opened an existing store in a kept directory.
+    pub fn adopted(&self) -> bool {
+        self.adopted
+    }
+
+    pub fn dir(&self) -> Option<&Path> {
+        self.disk.as_ref().map(|disk| disk.dir.as_path())
     }
 
     fn fresh(root: &Path) -> PathBuf {
