@@ -10,6 +10,7 @@ use crate::plan_waits::EFFECTS_ONLY;
 use crate::report::{Case, Failure, FailureId, Oracle, Report};
 use crate::roles::Role;
 use crate::roles::intake::Probe;
+use crate::roles::operator::Operator;
 use crate::roles::tasks::Slot;
 use crate::scenarios::Scenario;
 use crate::world::{Fixture, FixtureSource};
@@ -24,6 +25,7 @@ pub const I2_SHAPE: Shape = Shape {
     goal_pair: true,
     cancel: true,
     probe: false,
+    operator: false,
     waits: EFFECTS_ONLY,
     profile: Profile {
         episodes: &[1, 3, 4],
@@ -35,6 +37,7 @@ pub const I2_SHAPE: Shape = Shape {
 /// The scenario of `plan`: each slot holds one role, which at each step draws the order of its pump, host and
 /// run steps over one source and two destinations. Where `shape.probe` holds, one more slot behind the plan's
 /// slots probes the source's intake health, as the `burst` scenario's probe slot does.
+/// When `shape.operator` is true, the last slot holds an `Operator`.
 pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
     let plan = Arc::new(plan.clone());
     let slot = |slot: Slot| -> Vec<Box<dyn Role>> { vec![Box::new(slot)] };
@@ -43,11 +46,13 @@ pub(crate) fn scenario(plan: &TaskPlan, shape: &Shape) -> Scenario {
         stale_after_ms: 60_000,
     };
     let probe = || -> Vec<Box<dyn Role>> { vec![Box::new(Probe::new(vec![0]))] };
+    let operator = || -> Vec<Box<dyn Role>> { vec![Box::new(Operator::default())] };
     Scenario {
         slots: Slot::all(&plan)
             .into_iter()
             .map(slot)
             .chain(shape.probe.then(probe))
+            .chain(shape.operator.then(operator))
             .collect(),
         decisions: plan.decisions(),
         fixture: Fixture {

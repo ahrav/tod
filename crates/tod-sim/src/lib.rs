@@ -8,7 +8,7 @@
 //! - `faults`: the fault plan of a run, a pure value that answers at each port call, between steps and at each
 //!   fill.
 //! - `world`: the fixture, the observer's reads, the snapshot builder and the slot fill.
-//! - `slot`: the slot context, the marks around each verb and the two call rules.
+//! - `slot`: the slot context, the marks around each verb and the three call rules.
 //! - `facts`: `fact_paths` derives receipt and error facts from snapshot operations.
 //! - `roles`: the role core and the role steps.
 //! - `engine`: the loop with its nested steps, the oracle after each change and the fault phase.
