@@ -633,6 +633,37 @@ fn an_arrival_of_the_same_bytes_behind_one_of_other_bytes_in_one_read_puts_the_l
 }
 
 #[test]
+fn the_last_arrival_of_a_full_chunk_of_one_key_brings_the_lost_payload_back() {
+    let rig = Rig::new();
+    rig.take_in(arrival("goal"));
+    let (kernel, batches) = over_empty_blobs(&rig);
+    let home = CompartmentId::of(rig.scope);
+    let hash = ContentHash::of(b"goal");
+    for _ in 1..COMMIT_BOUND {
+        rig.ports
+            .intake()
+            .push(&rig.source, carrying("goal", b"other bytes"));
+    }
+    let last = rig.ports.intake().push(&rig.source, arrival("goal"));
+    let outcome = kernel
+        .intake(&rig.source, COMMIT_BOUND)
+        .expect("the full chunk of repeats is taken");
+    assert_eq!(
+        (outcome.stored, outcome.duplicates, outcome.position),
+        (Vec::new(), COMMIT_BOUND, last)
+    );
+    assert_eq!(
+        *locked(&batches.calls),
+        [
+            Call::GetWithin(home, hash, 0),
+            Call::Batch(home, vec![b"goal".to_vec()], 1),
+        ],
+        "one bounded read for the key, and one batch of the bytes that the chunk's last arrival brings"
+    );
+    assert_eq!(batches.inner.get(home, &hash), Ok(Some(b"goal".to_vec())));
+}
+
+#[test]
 fn each_lost_payload_of_one_read_comes_back_from_an_arrival_of_its_own_key_alone() {
     let rig = Rig::new();
     let ids = [rig.take_in(arrival("goal")), rig.take_in(arrival("next"))];
@@ -809,6 +840,66 @@ fn a_plan_that_runs_again_behind_a_put_reads_the_payload_present_and_batches_the
     );
     assert_eq!(rig.event(new).payload_hash, ContentHash::of(b"next"));
     assert_eq!(batches.inner.get(home, &hash), Ok(Some(b"goal".to_vec())));
+}
+
+#[test]
+fn a_plan_narrowed_behind_a_put_reads_the_payload_present_and_batches_its_new_payload_alone() {
+    let rig = Rig::new();
+    let lost = rig.take_in(arrival("goal"));
+    let (ports, records) = rig.worker_ports();
+    let (kernel, batches) = doubled(&rig, ports, Arc::new(InMemoryBlobStore::new()));
+    let home = CompartmentId::of(rig.scope);
+    let hash = ContentHash::of(b"goal");
+    let row = rig.row(&Key::Event(lost));
+    push(&rig, &["goal"]);
+    let last = rig.ports.intake().push(&rig.source, arrival("next"));
+    rig.ports
+        .intake()
+        .push(&rig.source, oversized(&rig, "large"));
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the prefix ahead of the refused arrival commits");
+    assert_eq!(
+        (outcome.duplicates, outcome.position),
+        (1, last),
+        "the narrowed plan counts the repeat and ends at the new delivery"
+    );
+    let [new] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one new delivery", outcome.stored);
+    };
+    assert_eq!(
+        records.commit_attempts(),
+        [Ok(()), Ok(())],
+        "the plan that narrows attempts no commit; the narrowed plan and the refusal commit once each"
+    );
+    let read = || Call::GetWithin(home, hash, 0);
+    let payloads = |keys: &[&str]| -> Vec<Vec<u8>> {
+        keys.iter().map(|key| key.as_bytes().to_vec()).collect()
+    };
+    assert_eq!(
+        *locked(&batches.calls),
+        [
+            read(),
+            Call::Batch(home, payloads(&["next", "large", "goal"]), 1),
+            read(),
+            Call::Batch(home, payloads(&["next"]), 1),
+            Call::Batch(home, payloads(&["large"]), 2),
+        ],
+        "the first plan puts the lost payload behind its pending ones, the narrowed plan reads it present and \
+         batches the new payload alone, and the plan at the refused head makes no read"
+    );
+    assert_eq!(rig.event(new).payload_hash, ContentHash::of(b"next"));
+    assert_eq!(batches.inner.get(home, &hash), Ok(Some(b"goal".to_vec())));
+    assert_eq!(
+        rig.ports.intake().acked(&rig.source),
+        last,
+        "the narrowed plan is acknowledged through the new delivery"
+    );
+    assert_eq!(
+        rig.row(&Key::Event(lost)),
+        row,
+        "the event's row stands as it stood"
+    );
 }
 
 #[test]

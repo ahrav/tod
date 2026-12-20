@@ -46,7 +46,11 @@ the one batch, and the bytes of one key's payload under another found key bring 
 `each_lost_payload_of_one_read_comes_back_from_an_arrival_of_its_own_key_alone` holds both. A plan that runs again reads
 again, at most `ATTEMPTS` times in one chunk; a plan behind a commit conflict reads a payload that the first plan put
 as present and batches the new payloads alone, as the case
-`a_plan_that_runs_again_behind_a_put_reads_the_payload_present_and_batches_the_new_payload_alone` holds. The event's row, its id, its status, its binding to a task and the
+`a_plan_that_runs_again_behind_a_put_reads_the_payload_present_and_batches_the_new_payload_alone` holds. A plan
+narrowed behind a refused arrival does the same for a payload that the plan ahead of it put, as the case
+`a_plan_narrowed_behind_a_put_reads_the_payload_present_and_batches_its_new_payload_alone` holds, and the case
+`the_last_arrival_of_a_full_chunk_of_one_key_brings_the_lost_payload_back` holds the test of a key's arrivals
+through the last of `COMMIT_BOUND` in one read. The event's row, its id, its status, its binding to a task and the
 cursor's commit are as before, and `IntakeOutcome` counts the repeat in `duplicates`. `Kernel::intake`,
 `intake_into`, `intake_chunk`, `store_failure` and the refusal of an arrival too large keep their bytes. The guard
 of ticket 384, `payload_stands`, keeps its bytes: this read is a read of presence, so a payload whose row stands
