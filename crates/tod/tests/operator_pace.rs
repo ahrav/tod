@@ -8131,7 +8131,12 @@ fn a_pause_through_the_endpoint_over_a_store_compartment_with_a_second_name_name
         Err(cause) => format!("no answer: {cause}"),
     };
     let document = || health_through(&side).map_or_else(|cause| cause, |read| read.line());
-    for order in ["the link ahead of the start", "the link behind the start"] {
+    let orders = [
+        "the link ahead of the start",
+        "the link behind the start",
+        "the link behind a pause of this service",
+    ];
+    for order in orders {
         let second = held.root().join("copy.db");
         let ahead = order.ends_with("ahead of the start");
         if ahead {
@@ -8142,6 +8147,13 @@ fn a_pause_through_the_endpoint_over_a_store_compartment_with_a_second_name_name
         until("the start line", Duration::from_secs(60), || {
             side.lines() > lines
         });
+        if order.ends_with("of this service") {
+            println!(
+                "{label}: {order}: a pause ahead of the link: {}",
+                said("pause")
+            );
+            println!("{label}: {order}: its resume: {}", said("resume"));
+        }
         if !ahead {
             fs::hard_link(&file, &second).expect("a second name");
         }
