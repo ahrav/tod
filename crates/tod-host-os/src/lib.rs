@@ -1,7 +1,10 @@
 //! [`OsClock`] returns the greatest source reading seen so far. [`OsEntropy`] reads each draw as 16 bytes of a
 //! device and panics with [`SHORT_READ`] where the device cannot fill a draw.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+pub mod cache;
 
 use std::fmt;
 use std::fs::File;
