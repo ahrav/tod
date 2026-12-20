@@ -192,6 +192,9 @@ impl Stage for Wired {
         let after = Duration::from_millis((ticks * self.tick).saturating_sub(self.tick / 4));
         let feed = self.feed.clone();
         let off = self.off.clone();
+        if after.is_zero() {
+            off.store(armed, Ordering::SeqCst);
+        }
         std::thread::spawn(move || {
             std::thread::sleep(after);
             off.store(armed, Ordering::SeqCst);

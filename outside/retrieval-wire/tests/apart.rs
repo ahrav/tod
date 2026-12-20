@@ -179,8 +179,8 @@ fn every_function_of_the_consumer_of_the_increments_form_holds_a_rule_of_its_tab
     assert_eq!(of("the form with one Read at a time"), Some(484));
     let companion = "the form by the companion, with one Read at a time";
     assert_eq!(of(companion), Some(533));
-    assert_eq!(of("the form by the records, over a gate"), Some(715));
-    assert_eq!(of("all lines of the eight files"), Some(1569));
+    assert_eq!(of("the form by the records, over a gate"), Some(713));
+    assert_eq!(of("all lines of the eight files"), Some(1567));
 }
 
 fn two_at_once(served: &Served, sequence: u64, ids_on_bind: bool) -> Vec<Round> {

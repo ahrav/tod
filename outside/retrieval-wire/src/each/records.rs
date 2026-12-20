@@ -408,7 +408,7 @@ impl Each {
     fn consumed(&mut self, link: &mut dyn Link, call: &mut Call, hits: &[Hit], granted: &[Source]) {
         let memory: Vec<Source> = granted.iter().copied().filter(|at| *at != OWN).collect();
         let (mut denied, mut stopped) = (BTreeSet::new(), None);
-        let (mut off, mut moved) = (false, false);
+        let (mut off, mut moved, mut left_late) = (false, false, false);
         for hit in hits {
             let source = hit.source;
             if source == OWN {
@@ -419,6 +419,7 @@ impl Each {
                 continue;
             }
             if let Some(why) = stopped {
+                left_late |= why == Lacking::NoReply;
                 call.lacks.put(source, why);
                 continue;
             }
@@ -461,10 +462,7 @@ impl Each {
                 }
             }
         }
-        let left = hits.iter().filter(|hit| hit.source != OWN);
-        let unread = left.filter(|hit| !call.items.iter().any(|item| item.key == hit.key));
-        let late = stopped == Some(Lacking::NoReply) && unread.count() > 1;
-        self.by.records.met[11] += u64::from(late);
+        self.by.records.met[11] += u64::from(left_late);
         call.items.retain(|item| !denied.contains(&item.source));
         if moved || (off && !self.by.records.keeps_at_off) {
             call.items.retain(|item| item.source == OWN);
