@@ -1,5 +1,6 @@
 //! These tests check `pending_event_summary` against the count and oldest `created_at` from `records_with` pages
-//! for the same source.
+//! for the same source or against fixed expected values. If SQLite denies the read of a row's version behind the
+//! kept update, the commit answers `Unavailable` with a fault at `Phase::Put`.
 
 mod scratch;
 
@@ -11,6 +12,7 @@ use rusqlite::Connection;
 use rusqlite::ffi::{self, SQLITE_AUTH, SQLITE_IOERR};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, Wal};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use tod_core::port_error::PortErrorKind;
 use tod_core::ports::record_store::{
     CommitError, Expect, IndexEntry, PageLimit, Record, RecordStore, Transaction,
 };
@@ -119,7 +121,7 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
         }
     };
     let late = 0x8000_0000_0000_0005;
-    let times = [50, 10, 20, 20, 30, 40, 60, 70, 80, 90].map(|offset| AT + offset);
+    let times = [50, 10, 20, 30, 20, 40, 60, 70, 80, 90].map(|offset| AT + offset);
     let mut olds: Vec<Event> = (1..).zip(times).map(|(d, t)| event(d, &a, t)).collect();
     olds.push(event(11, &a, late));
     let others: Vec<Event> = [(21, 15), (22, 25), (23, 35)]
@@ -138,9 +140,24 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
         check("the pending events of a source land");
     }
     for index in [2, 3, 4, 5, 7] {
-        handle(&first, old[index]);
-        check(&format!("the first handle handles event {index}"));
+        handle(&second, old[index]);
+        check(&format!(
+            "the second handle handles event {index} of its full count"
+        ));
     }
+    let third = SqliteStore::open(&dir, fixed()).expect("open a third handle");
+    summary(&third, &a);
+    let fresh = event(25, &b, AT + 1);
+    assert_eq!(put(&third, &fresh, Expect::Absent), Ok(()));
+    let found = summary(&third, &b);
+    assert_eq!(
+        found,
+        counted(&first, &b),
+        "the third handle's first summary of b"
+    );
+    handle(&third, fresh.id);
+    drop(third);
+    check("a third handle inserts for a source it asked after the insert");
     let mut done = event(18, &a, AT + 5);
     done.status = EventStatus::Handled;
     assert_eq!(put(&first, &done, Expect::Absent), Ok(()));
@@ -180,16 +197,33 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
     moved.created_at = at(AT + 45);
     assert_eq!(put(&first, &moved, Expect::Version(held)), Ok(()));
     check("a put moves a pending event's time");
-    let (again, held) = stored(&first, old[2]);
-    assert_eq!(put(&first, &again, Expect::Version(held)), Ok(()));
-    check("a handled event is put again as handled");
-    let (mut back, held) = stored(&first, old[3]);
+    let (mut back, held) = stored(&first, old[4]);
     back.status = EventStatus::Pending;
     assert_eq!(put(&first, &back, Expect::Version(held)), Ok(()));
     check("a handled event is put back to pending");
-    let left = [0, 3, 6, 8, 9, 10].map(|index| old[index]);
+    let (again, held) = stored(&first, old[2]);
+    assert_eq!(put(&first, &again, Expect::Version(held)), Ok(()));
+    check("a handled event is put again as handled at a pending event's time");
+    let (mut retimed, held) = stored(&first, old[10]);
+    retimed.status = EventStatus::Handled;
+    retimed.created_at = at(AT + 7);
+    assert_eq!(put(&first, &retimed, Expect::Version(held)), Ok(()));
+    check("a put handles a pending event at a new time");
+    let joined = event(24, &a, AT + 80);
+    let batch = [old[8], old[9]]
+        .into_iter()
+        .fold(Transaction::new(), |all, id| {
+            let (mut done, held) = stored(&first, id);
+            done.status = EventStatus::Handled;
+            all.put(Record::Event(done), Expect::Version(held))
+        });
+    let batch = batch.put(Record::Event(joined.clone()), Expect::Absent);
+    assert_eq!(first.commit(batch), Ok(()), "the mixed transaction lands");
+    check("one transaction handles two events and inserts one at a handled time");
+    let left = [0, 4, 6].map(|index| old[index]);
     let left = left
         .into_iter()
+        .chain([joined.id])
         .chain(ids(&news))
         .chain(other[1..].iter().copied());
     for (turn, id) in left.enumerate() {
@@ -218,13 +252,27 @@ fn a_commit_of_another_connection_inside_a_summary_is_counted_by_the_next() {
     });
     peer.commit(fill).expect("the pending events land");
     let armed = Arc::new(AtomicBool::new(false));
+    let listening = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::new(Mutex::new(Vec::new()));
     let (trace_armed, trace_seen) = (Arc::clone(&armed), Arc::clone(&seen));
+    let (trace_listening, trace_heard) = (Arc::clone(&listening), Arc::clone(&heard));
     let (trace_peer, trace_source) = (Arc::clone(&peer), a.clone());
     let record = move |traced: TraceEvent<'_>| {
         let TraceEvent::Stmt(statement, _) = traced else {
             return;
         };
+        if trace_listening.load(Ordering::SeqCst) {
+            let sql = statement.sql();
+            let kind = if sql == "PRAGMA main.data_version" {
+                "version"
+            } else if sql.starts_with("SELECT pending_since ") {
+                "count"
+            } else {
+                "other"
+            };
+            trace_heard.lock().expect("the heard reads").push(kind);
+        }
         if !trace_armed.load(Ordering::SeqCst) {
             return;
         }
@@ -247,6 +295,10 @@ fn a_commit_of_another_connection_inside_a_summary_is_counted_by_the_next() {
     armed.store(false, Ordering::SeqCst);
     assert_eq!(inside, Ok(()), "the summary under test answers");
     let seen = std::mem::take(&mut *seen.lock().expect("the trace's texts"));
+    let texts: Vec<&str> = seen.iter().map(|(sql, _)| sql.as_str()).collect();
+    let ordered = matches!(texts[..], ["PRAGMA main.data_version", times]
+        if times.starts_with("SELECT pending_since "));
+    assert!(ordered, "the version is read ahead of the times: {texts:?}");
     let landed: Vec<_> = seen.iter().map(|(_, landed)| landed.clone()).collect();
     assert_eq!(
         landed,
@@ -261,6 +313,87 @@ fn a_commit_of_another_connection_inside_a_summary_is_counted_by_the_next() {
         (5, Some(at(AT - 11))),
         "the peer's commits land"
     );
+    let reads = |from: &SourceId| {
+        listening.store(true, Ordering::SeqCst);
+        let found = summary(&store, from);
+        listening.store(false, Ordering::SeqCst);
+        (
+            found,
+            std::mem::take(&mut *heard.lock().expect("the heard reads")),
+        )
+    };
+    let count = counted(&peer, &a);
+    assert_eq!(
+        reads(&a),
+        (count, vec!["version"]),
+        "a summary behind no commit"
+    );
+    let late = event(30, &a, AT - 30);
+    assert_eq!(
+        put(&peer, &late, Expect::Absent),
+        Ok(()),
+        "one commit of the peer"
+    );
+    let count = counted(&peer, &a);
+    let full = vec!["version", "count"];
+    assert_eq!(
+        reads(&a),
+        (count, full.clone()),
+        "the summary behind the peer's commit"
+    );
+    assert_eq!(reads(&a), (count, vec!["version"]), "the summary after it");
+    let b = source("source-b");
+    assert_eq!(
+        reads(&b),
+        ((0, None), full.clone()),
+        "the first summary of another source"
+    );
+    assert_eq!(
+        reads(&a),
+        (count, vec!["version"]),
+        "the first source's map stands"
+    );
+    let (mut moved, held) = stored(&store, event(1, &a, AT).id);
+    moved.created_at = at(AT + 5);
+    assert_eq!(
+        put(&store, &moved, Expect::Version(held)),
+        Ok(()),
+        "a full update"
+    );
+    let count = counted(&peer, &a);
+    assert_eq!(
+        reads(&a),
+        (count, full.clone()),
+        "the summary behind the full update"
+    );
+    assert_eq!(reads(&b), ((0, None), full), "the other source's behind it");
+    drop((store, peer));
+    case.remove();
+}
+
+#[test]
+fn a_kept_update_misses_a_row_whose_pending_source_moved() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "pending-source");
+    let dir = case.store("store");
+    let (a, b) = (source("source-a"), source("source-b"));
+    let store = SqliteStore::create(&dir, fixed()).expect("create");
+    let (moved, twin) = (event(1, &a, AT), event(2, &a, AT));
+    for event in [&moved, &twin] {
+        assert_eq!(put(&store, event, Expect::Absent), Ok(()));
+    }
+    let peer = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+    let key = Key::Event(moved.id).to_bytes();
+    let named = (b.as_str().as_bytes(), key.as_slice());
+    let rows = peer.execute(
+        "UPDATE main.record SET pending_source = ?1 WHERE key = ?2",
+        named,
+    );
+    assert_eq!(rows.expect("the peer's write"), 1, "one row names source-b");
+    let held = (summary(&store, &a), summary(&store, &b));
+    assert_eq!(held, ((1, Some(at(AT))), (1, Some(at(AT)))), "both maps");
+    handle(&store, moved.id);
+    let after = (summary(&store, &a), summary(&store, &b));
+    assert_eq!(after, ((1, Some(at(AT))), (0, None)), "behind the handling");
     drop((store, peer));
     case.remove();
 }
@@ -380,5 +513,48 @@ fn a_failed_read_of_the_version_behind_the_kept_update_is_a_fault_at_the_put() {
         "the kept update's read, then the denied one"
     );
     drop(store);
+    case.remove();
+}
+
+#[test]
+fn a_denied_read_of_the_data_version_answers_unavailable_and_the_next_summary_counts() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "pending-denied");
+    let dir = case.store("store");
+    let a = source("source-a");
+    let peer = SqliteStore::create(&dir, fixed()).expect("create");
+    assert_eq!(put(&peer, &event(1, &a, AT + 10), Expect::Absent), Ok(()));
+    let armed = Arc::new(AtomicBool::new(false));
+    let gate = Arc::clone(&armed);
+    let deny = move |context: AuthContext<'_>| match context.action {
+        AuthAction::Pragma {
+            pragma_name: "data_version",
+            ..
+        } if gate.load(Ordering::SeqCst) => Authorization::Deny,
+        _ => Authorization::Allow,
+    };
+    let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+    connection
+        .authorizer(Some(deny))
+        .expect("install the authorizer");
+    let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
+    assert_eq!(
+        summary(&store, &a),
+        (1, Some(at(AT + 10))),
+        "the map stands"
+    );
+    assert_eq!(put(&peer, &event(2, &a, AT), Expect::Absent), Ok(()));
+    let count = counted(&peer, &a);
+    armed.store(true, Ordering::SeqCst);
+    let denied = store.pending_event_summary(&a).map(|found| found.count());
+    armed.store(false, Ordering::SeqCst);
+    let kind = denied.map_err(|error| error.kind());
+    assert_eq!(kind, Err(PortErrorKind::Unavailable), "the denied summary");
+    assert!(
+        store.fault().is_none(),
+        "the denial leaves the handle usable"
+    );
+    assert_eq!(summary(&store, &a), count, "the next summary");
+    assert_eq!(count, (2, Some(at(AT))), "the peer's commit lands");
+    drop((store, peer));
     case.remove();
 }

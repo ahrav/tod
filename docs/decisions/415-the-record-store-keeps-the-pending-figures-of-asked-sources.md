@@ -111,6 +111,10 @@ kernel's verb is the place to leave the put out.
   no bound on the maps is added.
 - A put by the full update, a quarantine, another connection's commit and another connection's checkpoint that
   truncates the log each cost one full count.
+- Between two summaries a handle's maps change with its own commits alone. Where another connection handles events
+  that this handle inserted, their times stay in this handle's maps until its next summary reads a new data version
+  and clears them, or a full update or a quarantine on this handle clears them first. The standing size in the rows
+  below is the size behind a full count, and the maps between two summaries also hold the handle's own inserts.
 
 ## Weighed and left
 

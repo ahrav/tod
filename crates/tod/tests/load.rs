@@ -1295,6 +1295,14 @@ mod ld_5_concurrent_ends_300_runs {
             sql.contains("INDEXED BY record_pending_source") && sql.contains("pending_since")
         });
         assert_eq!(counts.count(), 1, "the reads of the pending index's times");
+        let full = texts.iter().filter(|sql| {
+            sql.starts_with("UPDATE main.record SET") && sql.contains("delivery = :delivery")
+        });
+        assert_eq!(full.count(), 0, "the runs of the full update");
+        let kept = texts
+            .iter()
+            .filter(|sql| sql.contains("delivery IS :delivery"));
+        assert_ne!(kept.count(), 0, "the runs of the kept update");
         support::ended(
             &support::open_records(&case.layout(), &support::StoreClock::at(START)),
             300,

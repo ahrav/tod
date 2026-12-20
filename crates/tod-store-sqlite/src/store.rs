@@ -816,8 +816,10 @@ fn put_row<'a>(connection: &Connection, put: &'a Encoded) -> Result<Option<Chang
             let was_source = put.was.as_ref().map(|(source, _)| source);
             let was_since = put.was.as_ref().map(|(_, at)| at);
             let was = named_params! { ":was_source": was_source, ":was_since": was_since };
+            let named = row.len();
+            row.extend_from_slice(was);
             let kept = connection
-                .execute_kept(UPDATE_KEPT, [row.as_slice(), was].concat().as_slice())
+                .execute_kept(UPDATE_KEPT, row.as_slice())
                 .map_err(engine_stop(Phase::Put))?;
             if kept > 0 {
                 let handled = pair.filter(|_| !pending);
@@ -829,6 +831,7 @@ fn put_row<'a>(connection: &Connection, put: &'a Encoded) -> Result<Option<Chang
             {
                 return Err(conflict());
             }
+            row.truncate(named);
             let full = connection.execute_kept(UPDATE, row.as_slice());
             (full, Some(Change::Unknown))
         }
