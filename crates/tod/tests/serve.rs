@@ -2383,8 +2383,8 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     use tod_core::port_error::{PortError, PortErrorKind};
     use tod_core::ports::blob_store::BlobStore;
     use tod_core::ports::intake::{Batch, Intake};
-    use tod_core::ports::record_store::{RecordStore, Transaction};
-    use tod_core::records::{Position, SourceId};
+    use tod_core::ports::record_store::{Record, RecordKind, RecordStore, Transaction};
+    use tod_core::records::{EventStatus, Position, SourceId};
     use tod_store_sqlite::SqliteStore;
 
     struct Down(Arc<AtomicUsize>);
@@ -2417,6 +2417,7 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
     }
 
     enum Plant {
+        Nothing,
         Records,
         RecordsAtBusy,
         RecordsAtWait,
@@ -3218,6 +3219,63 @@ mod sv_23_the_loop_exits_on_a_stores_fault {
             "{err}"
         );
         case.finish();
+    }
+
+    fn with_a_pending_event(case: &Case) -> std::path::PathBuf {
+        let clock = StoreClock::at(START);
+        let Wired {
+            lock: _lock,
+            layout,
+            opened,
+            fixed,
+            clock: host_clock,
+            entropy,
+            ..
+        } = support::wired(case, &clock);
+        support::append(&layout, &["a"]);
+        let scope = support::registered(&*opened.records);
+        let ports = wire::service_ports(&opened, &fixed, host_clock, entropy);
+        let at = tod_core::records::Timestamp::from_millis(START);
+        let worker = tod_core::records::WorkerId::mint(at, 2).expect("a worker id");
+        let took = tod_kernel::Kernel::new(ports, worker).intake(&support::source(), 8);
+        assert_eq!(took.map(|took| took.stored.len()), Ok(1));
+        layout.data().join("blobs").join(format!("{scope}.db"))
+    }
+
+    fn change(file: &Path, sql: &str) {
+        let connection = Connection::open(file).expect("open the compartment's file");
+        let changed = connection.execute(sql, []).expect("the statement runs");
+        assert_eq!(changed, 1, "{sql}");
+    }
+
+    fn served_behind(name: &str, sql: &str) -> ((u8, usize, usize), EventStatus) {
+        let case = Case::new(name);
+        let file = with_a_pending_event(&case);
+        change(&file, sql);
+        let looped = looped(&case, Plant::Nothing);
+        let records = support::open_records(&case.layout(), &StoreClock::at(START));
+        let events = support::rows(&records, RecordKind::Event);
+        let [Record::Event(event)] = &events[..] else {
+            panic!("one event: {events:?}");
+        };
+        let status = event.status;
+        drop(records);
+        case.finish();
+        (looped, status)
+    }
+
+    #[test]
+    fn the_loop_leaves_unhandled_an_event_whose_payload_is_absent() {
+        let sql = "DELETE FROM blob WHERE length(data) > 0";
+        let served = served_behind("serve-payload-absent", sql);
+        assert_eq!(served, ((0, 4, 9), EventStatus::Pending));
+    }
+
+    #[test]
+    fn the_loop_leaves_unhandled_an_event_whose_payload_holds_other_bytes() {
+        let sql = "UPDATE blob SET data = zeroblob(length(data)) WHERE length(data) > 0";
+        let served = served_behind("serve-payload-changed", sql);
+        assert_eq!(served, ((0, 4, 8), EventStatus::Pending));
     }
 }
 
@@ -4655,11 +4713,22 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             .expect("the planted cursor");
     }
 
+    fn stored(case: &Case, clock: &StoreClock) -> Position {
+        let records = support::open_records(&case.layout(), clock);
+        let key = Key::SourceCursor(support::source());
+        let row = records.get(&key).expect("a read").expect("the cursor");
+        let Record::SourceCursor(cursor) = row.into_record() else {
+            panic!("a cursor")
+        };
+        cursor.position
+    }
+
     #[test]
     fn a_cursor_above_the_spools_last_position_ends_the_start_unhealthy_with_spool() {
         let case = Case::new("serve-cursor-above");
         let clock = StoreClock::at(START);
         assert_eq!(start(&case), 0);
+        let held = stored(&case, &clock);
         support::append(&case.layout(), &["a"]);
         let spool = case.layout().data().join(tod::serve::layout::SPOOL);
         let spool = tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle");
@@ -4668,6 +4737,11 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
         let above = Position::new(last.get() + 1).expect("a position");
         recursored(&case, &clock, |cursor| cursor.position = above);
         refused_with(&case, "spool");
+        let (stood, at) = (above.get(), last.get());
+        refused_line(
+            &case,
+            &format!("the stored cursor {stood} stands past the last position {at}"),
+        );
         #[cfg(target_os = "linux")]
         assert_eq!(
             sv_27_the_listeners_rows::watched(
@@ -4679,8 +4753,374 @@ mod sv_10_the_start_reads_the_registration_it_set_up {
             "the refused start reads no reference and holds no listening socket"
         );
         recursored(&case, &clock, |cursor| cursor.position = last);
+        refused_with(&case, "spool");
+        recursored(&case, &clock, |cursor| cursor.position = held);
+        assert_eq!(start(&case), 0, "the start takes the delivery in");
+        assert_eq!(stored(&case, &clock), last);
         assert_eq!(start(&case), 0, "at the last position the start goes on");
         assert_eq!(support::status(&case.layout()), support::healthy());
+        case.finish();
+    }
+
+    type Kept = Vec<(std::path::PathBuf, std::path::PathBuf)>;
+
+    fn kept(case: &Case, part: &str) -> Kept {
+        let dir = case.layout().data().join(part);
+        let copy = case.root().join(format!("kept-{part}"));
+        std::fs::create_dir(&copy).expect("a directory of the case");
+        let entries = std::fs::read_dir(&dir).expect("a listing of the part");
+        let copied = entries.map(|entry| {
+            let at = entry.expect("an entry").path();
+            let kept = copy.join(at.file_name().expect("a file's name"));
+            std::fs::copy(&at, &kept).expect("a copy of the file");
+            (at, kept)
+        });
+        copied.collect()
+    }
+
+    fn put_back(kept: &Kept) {
+        for (at, copy) in kept {
+            std::fs::copy(copy, at).expect("the kept file is written back");
+        }
+    }
+
+    fn spool_handle(case: &Case) -> tod_intake_spool::IntakeSpool {
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        tod_intake_spool::IntakeSpool::open(&spool).expect("the case's spool handle")
+    }
+
+    fn acked(case: &Case) -> Position {
+        let acked = spool_handle(case).acked(&support::source());
+        acked.expect("the acknowledged position")
+    }
+
+    fn refused_line(case: &Case, found: &str) {
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let spool = case.layout().data().join(tod::serve::layout::SPOOL);
+        let line = format!("tod serve: spool: {}: {found}\n", spool.display());
+        assert_eq!(stderr(&ran), line);
+    }
+
+    #[test]
+    fn an_older_record_store_beside_a_spool_that_acknowledged_past_it_ends_the_start_unhealthy_with_spool()
+     {
+        let case = Case::new("serve-older-records");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let cursor = stored(&case, &clock);
+        let copies = kept(&case, tod::stores::RECORDS);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
+        put_back(&copies);
+        assert_eq!(stored(&case, &clock), cursor, "the older cursor");
+        let acked = acked(&case);
+        assert_eq!(
+            acked.get(),
+            cursor.get() + 3,
+            "the spool acknowledged three"
+        );
+        refused_with(&case, "spool");
+        let (acked, cursor) = (acked.get(), cursor.get());
+        let found =
+            format!("the acknowledged position {acked} stands above the stored cursor {cursor}");
+        refused_line(&case, &found);
+        case.finish();
+    }
+
+    #[test]
+    fn an_older_record_store_beside_a_full_drained_spool_ends_the_start_unhealthy_with_spool() {
+        let case = Case::new("serve-older-records-full");
+        let clock = StoreClock::at(START);
+        assert_eq!(start(&case), 0);
+        let cursor = stored(&case, &clock);
+        let full = cursor.get() + (1 << 20);
+        let ceiling = i64::try_from(full).expect("a position");
+        let filled = support::spool_file(&case.layout()).execute(
+            "INSERT INTO source (name, last, acked) VALUES (?1, ?2, ?2)",
+            rusqlite::params![support::source().as_str().as_bytes(), ceiling],
+        );
+        assert_eq!(filled.expect("the source's row"), 1, "a full source");
+        let (spool, source) = (spool_handle(&case), support::source());
+        let acked = spool.acked(&source).expect("the acknowledged position");
+        assert_eq!(acked.get(), full, "each position is acknowledged");
+        assert_eq!(spool.left(&source).ok(), Some(0), "no position is left");
+        drop(spool);
+        refused_with(&case, "spool");
+        let stood = cursor.get();
+        let found =
+            format!("the acknowledged position {full} stands above the stored cursor {stood}");
+        refused_line(&case, &found);
+        recursored(&case, &clock, |cursor| cursor.position = acked);
+        assert_eq!(start(&case), 0, "a cursor at the acknowledged position");
+        case.finish();
+    }
+
+    #[test]
+    fn an_older_spool_put_back_and_appended_past_the_cursor_ends_the_start_unhealthy_with_spool() {
+        use tod_core::ports::intake::Intake;
+        use tod_core::records::{DeliveryId, DeliveryKey};
+        let (clock, source) = (StoreClock::at(START), support::source());
+        let case = Case::new("serve-older-spool-admitted");
+        drop(support::wired(&case, &clock));
+        support::append(&case.layout(), &["a", "b"]);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b"]);
+        put_back(&copies);
+        let cursor = stored(&case, &clock);
+        assert_eq!(
+            acked(&case).get() + 2,
+            cursor.get(),
+            "an acknowledgement that did not land"
+        );
+        assert_eq!(start(&case), 0, "both deliveries have their events");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
+        case.finish();
+
+        let case = Case::new("serve-older-spool");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &["a", "b", "c"]);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &["a", "b", "c"]);
+        put_back(&copies);
+        refused_with(&case, "spool");
+        let stood = stored(&case, &clock).get();
+        let at = spool_handle(&case)
+            .last(&source)
+            .expect("the last position");
+        let at = at.get();
+        refused_line(
+            &case,
+            &format!("the stored cursor {stood} stands past the last position {at}"),
+        );
+        let later = ["d", "e", "f", "g"];
+        support::append(&case.layout(), &later);
+        let (cursor, before) = (stored(&case, &clock), acked(&case));
+        let last = spool_handle(&case)
+            .last(&source)
+            .expect("the last position");
+        assert_eq!(
+            last.get(),
+            cursor.get() + 1,
+            "the last position stands one above the cursor"
+        );
+        assert_eq!(
+            cursor.get(),
+            before.get() + 3,
+            "the cursor stands three above"
+        );
+        refused_with(&case, "spool");
+        let (first, stood) = (before.get() + 1, cursor.get());
+        let found = format!(
+            "the delivery at position {first}, under the stored cursor {stood}, has no event"
+        );
+        refused_line(&case, &found);
+        assert_eq!(
+            acked(&case),
+            before,
+            "the acknowledged position stands where it stood"
+        );
+        let read = spool_handle(&case).read(&source, Position::START, 30);
+        let read = read.expect("a read of the spool");
+        let keys: Vec<&str> = read
+            .arrivals()
+            .iter()
+            .map(|arrival| arrival.key().as_str())
+            .collect();
+        assert_eq!(keys, later, "the four deliveries read back from the spool");
+        let records = support::open_records(&case.layout(), &clock);
+        for key in later {
+            let key = DeliveryKey::new(key).expect("a delivery key");
+            let found = records.event_by_delivery(&DeliveryId::new(source.clone(), key));
+            assert_eq!(
+                found.expect("a lookup"),
+                None,
+                "no event holds the delivery"
+            );
+        }
+        drop(records);
+        case.finish();
+    }
+
+    fn admitted(case: &Case, clock: &StoreClock, appended: &[&str], taken: &[&str]) -> Position {
+        drop(support::wired(case, clock));
+        support::append(&case.layout(), appended);
+        let copies = kept(case, tod::serve::layout::SPOOL);
+        assert_eq!(start(case), 0);
+        support::delivered(&case.layout(), clock, taken);
+        put_back(&copies);
+        let cursor = stored(case, clock);
+        let gap = u64::try_from(appended.len()).expect("a count of keys");
+        assert_eq!(
+            acked(case).get() + gap,
+            cursor.get(),
+            "the gap under the cursor"
+        );
+        cursor
+    }
+
+    const KEYS: [&str; 8] = ["k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7"];
+
+    fn cycled(count: usize) -> Vec<&'static str> {
+        KEYS.into_iter().cycle().take(count).collect()
+    }
+
+    #[test]
+    fn a_check_of_more_deliveries_than_one_read_holds_reads_on_from_the_first_reads_position() {
+        use tod_core::ports::intake::{COMMIT_BOUND, Intake};
+        use tod_core::records::{DeliveryId, DeliveryKey};
+        let (clock, source) = (StoreClock::at(START), support::source());
+        let bound = u64::try_from(COMMIT_BOUND).expect("the bound");
+        let names = cycled(COMMIT_BOUND + 2);
+
+        let case = Case::new("serve-held-two-reads-admitted");
+        let cursor = admitted(&case, &clock, &names[..=COMMIT_BOUND], &KEYS);
+        assert_eq!(acked(&case).get() + bound + 1, cursor.get(), "two reads");
+        assert_eq!(start(&case), 0, "each delivery of both reads has its event");
+        assert_eq!(support::status(&case.layout()), support::healthy());
+        assert_eq!(
+            acked(&case),
+            cursor,
+            "the acknowledged position reaches the cursor"
+        );
+        case.finish();
+
+        let case = Case::new("serve-held-two-reads");
+        assert_eq!(start(&case), 0);
+        let copies = kept(&case, tod::serve::layout::SPOOL);
+        support::append(&case.layout(), &names);
+        assert_eq!(start(&case), 0);
+        support::delivered(&case.layout(), &clock, &KEYS);
+        put_back(&copies);
+        support::append(&case.layout(), &names[..=COMMIT_BOUND]);
+        support::append(&case.layout(), &["new"]);
+        let (cursor, before) = (stored(&case, &clock), acked(&case));
+        assert_eq!(before.get() + bound + 2, cursor.get(), "two reads");
+        let last = spool_handle(&case).last(&source);
+        assert_eq!(last.expect("the last position"), cursor);
+        refused_with(&case, "spool");
+        let stood = cursor.get();
+        let found = format!(
+            "the delivery at position {stood}, under the stored cursor {stood}, has no event"
+        );
+        refused_line(&case, &found);
+        assert_eq!(
+            acked(&case),
+            before,
+            "the acknowledged position stands where it stood"
+        );
+        let spool = spool_handle(&case);
+        let first = spool.read(&source, Position::START, COMMIT_BOUND);
+        let first = first.expect("the first read of the spool");
+        let second = spool.read(&source, first.position(), COMMIT_BOUND);
+        let second = second.expect("the second read of the spool");
+        let read: Vec<&str> = second
+            .arrivals()
+            .iter()
+            .map(|arrival| arrival.key().as_str())
+            .collect();
+        assert_eq!(
+            read,
+            [names[COMMIT_BOUND], "new"],
+            "a delivery with its event ahead"
+        );
+        let records = support::open_records(&case.layout(), &clock);
+        let new = DeliveryKey::new("new").expect("a delivery key");
+        let found = records.event_by_delivery(&DeliveryId::new(source, new));
+        assert_eq!(
+            found.expect("a lookup"),
+            None,
+            "no event holds the delivery"
+        );
+        drop(records);
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_deliveries_under_the_cursor_ends_the_start_unhealthy_with_spool() {
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-unread");
+        let cursor = admitted(&case, &clock, &["a", "b"], &["a", "b"]);
+        let below = i64::try_from(cursor.get() - 1).expect("a position");
+        let removed = support::spool_file(&case.layout())
+            .execute("DELETE FROM delivery WHERE position = ?1", [below]);
+        assert_eq!(removed.expect("the delete"), 1, "the first delivery's row");
+        let (spool, source) = (spool_handle(&case), support::source());
+        assert_eq!(spool.last(&source).expect("the last position"), cursor);
+        assert_eq!(
+            spool
+                .acked(&source)
+                .expect("the acknowledged position")
+                .get()
+                + 2,
+            cursor.get()
+        );
+        assert!(
+            spool.left(&source).is_ok(),
+            "the count of positions left reads"
+        );
+        drop(spool);
+        refused_with(&case, "spool");
+        refused_line(
+            &case,
+            "unavailable: the source's stored deliveries are damaged",
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_read_of_the_spools_positions_ends_the_start_unhealthy_with_spool() {
+        let case = Case::new("serve-positions-unread");
+        assert_eq!(start(&case), 0);
+        drop(support::orphan(&case.layout()));
+        let read = spool_handle(&case).last(&support::source());
+        assert!(read.is_err(), "the last position does not read");
+        refused_with(&case, "spool");
+        refused_line(
+            &case,
+            "unavailable: the source's stored deliveries are damaged",
+        );
+        case.finish();
+    }
+
+    #[test]
+    fn a_failed_lookup_of_an_event_under_the_cursor_ends_the_start_unhealthy_with_stores() {
+        use tod_core::ports::record_store::RecordKind;
+        let clock = StoreClock::at(START);
+        let case = Case::new("serve-held-lookup");
+        admitted(&case, &clock, &["a", "b"], &["a", "b"]);
+        let records = case.layout().data().join(tod::stores::RECORDS);
+        let file = records.join(tod_store_sqlite::FILE_NAME);
+        let connection = rusqlite::Connection::open(file).expect("a connection of the case");
+        let damaged = connection.execute(
+            "UPDATE record SET body = x'00' WHERE kind = ?1",
+            [RecordKind::Event.code()],
+        );
+        assert_eq!(damaged.expect("the update"), 2, "the two events' bodies");
+        drop(connection);
+        let (stops, written) = support::written();
+        let host = support::host(&clock, support::done_at_first_wait(), stops);
+        assert_eq!(support::entry(support::line(), case.root(), host), 1);
+        assert_eq!(support::words_of(&written), ["starting", "unhealthy"]);
+        assert_eq!(
+            support::status(&case.layout()),
+            support::unhealthy("stores")
+        );
+        let ran = support::spawn("child", CHILD, case.root(), &LINE);
+        assert_eq!(ran.status.code(), Some(1), "{ran:?}");
+        let line = format!(
+            "tod serve: stores: {}: unavailable: a stored record is damaged\n",
+            records.display()
+        );
+        assert_eq!(stderr(&ran), line);
         case.finish();
     }
 

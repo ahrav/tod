@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::ErrorKind;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -14,12 +15,15 @@ use crate::root::OWNER_FILE;
 use crate::{FsBlobStore, hex};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+const HEAD: &str = ".new-";
+const TAIL: &str = ".db";
 
 impl FsBlobStore {
     pub(crate) fn build(&self, compartment: CompartmentId) -> Result<(), Failure> {
         let (private, file) = loop {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".new-{}-{counter}.db", std::process::id());
+            let name = format!("{HEAD}{}-{counter}{TAIL}", std::process::id());
+            debug_assert!(private(OsStr::new(&name)), "{name} has the private form");
             let private = self.root.join(name);
             let mut options = OpenOptions::new();
             match options
@@ -49,7 +53,7 @@ impl FsBlobStore {
                 _ => Ok(()),
             }
         });
-        let removed = fs::remove_file(&private);
+        let removed = self.unlink(&private);
         if built.is_err() {
             for suffix in ENGINE_FILES {
                 let _ = fs::remove_file(sidecar(&private, suffix));
@@ -58,6 +62,13 @@ impl FsBlobStore {
         built?;
         removed.map_err(|error| Fault::io("remove the private name", &error).usable())
     }
+}
+
+pub(crate) fn private(name: &OsStr) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    name.to_str()
+        .and_then(|name| name.strip_prefix(HEAD)?.strip_suffix(TAIL)?.split_once('-'))
+        .is_some_and(|(pid, counter)| digits(pid) && digits(counter))
 }
 
 const CHECKPOINT: &str = "checkpoint the private file";
