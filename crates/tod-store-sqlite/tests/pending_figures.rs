@@ -220,6 +220,15 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
     let batch = batch.put(Record::Event(joined.clone()), Expect::Absent);
     assert_eq!(first.commit(batch), Ok(()), "the mixed transaction lands");
     check("one transaction handles two events and inserts one at a handled time");
+    let twins = [26, 27].map(|draw| event(draw, &a, AT + 2));
+    for twin in &twins {
+        assert_eq!(put(&first, twin, Expect::Absent), Ok(()));
+        check("the first handle inserts one of two events at a new oldest time");
+    }
+    for twin in &twins {
+        handle(&first, twin.id);
+        check("the first handle handles one of its two inserts at one time");
+    }
     let left = [0, 4, 6].map(|index| old[index]);
     let left = left
         .into_iter()
@@ -236,6 +245,10 @@ fn the_pending_summary_equals_a_count_of_the_pending_events_behind_each_commit()
             assert_eq!(summary(store, from), (0, None), "{from:?}");
         }
     }
+    let last = event(28, &a, AT + 3);
+    assert_eq!(put(&second, &last, Expect::Absent), Ok(()));
+    handle(&first, last.id);
+    check("the first handle handles the second handle's insert at a count of 0");
     drop((first, second));
     case.remove();
 }
@@ -353,6 +366,30 @@ fn a_commit_of_another_connection_inside_a_summary_is_counted_by_the_next() {
         (count, vec!["version"]),
         "the first source's map stands"
     );
+    assert_eq!(
+        reads(&b),
+        ((0, None), vec!["version"]),
+        "the map of a source with no pending event stands"
+    );
+    let own = event(31, &a, AT - 40);
+    assert_eq!(
+        put(&store, &own, Expect::Absent),
+        Ok(()),
+        "an insert by the judged handle"
+    );
+    let count = counted(&peer, &a);
+    assert_eq!(
+        reads(&a),
+        (count, vec!["version"]),
+        "the summary behind the handle's own insert"
+    );
+    handle(&store, own.id);
+    let count = counted(&peer, &a);
+    assert_eq!(
+        reads(&a),
+        (count, vec!["version"]),
+        "the summary behind the handle's own handling"
+    );
     let (mut moved, held) = stored(&store, event(1, &a, AT).id);
     moved.created_at = at(AT + 5);
     assert_eq!(
@@ -424,6 +461,17 @@ fn behind_a_commit_of_unknown_outcome_the_summary_counts_anew() {
     connection
         .wal_hook(Some(log_hook))
         .expect("install the log hook");
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&heard);
+    let record = move |traced: TraceEvent<'_>| {
+        if let TraceEvent::Stmt(statement, _) = traced {
+            let mut texts = sink.lock().expect("the heard texts");
+            texts.push(statement.sql().into_owned());
+        }
+    };
+    connection
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(record))
+        .expect("install the trace");
     let store = SqliteStore::from_connection(connection, fixed()).expect("adopt the connection");
     assert_eq!(
         summary(&store, &a),
@@ -448,10 +496,26 @@ fn behind_a_commit_of_unknown_outcome_the_summary_counts_anew() {
     );
     let read = counted(&second, &a);
     assert_eq!(read, (5, Some(at(AT + 20))), "the commit's rows are in");
+    heard.lock().expect("the heard texts").clear();
     assert_eq!(
         summary(&store, &a),
         read,
         "the quarantined handle's next summary"
+    );
+    assert_eq!(summary(&store, &a), read, "the summary after it");
+    let texts = std::mem::take(&mut *heard.lock().expect("the heard texts"));
+    let kinds: Vec<&str> = texts
+        .iter()
+        .map(|sql| match sql.as_str() {
+            "PRAGMA main.data_version" => "version",
+            times if times.starts_with("SELECT pending_since ") => "count",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        ["version", "count", "version"],
+        "the quarantined handle counts once and keeps what it counted"
     );
     drop((store, second));
     case.remove();
