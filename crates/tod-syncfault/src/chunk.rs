@@ -6,8 +6,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tod::serve::layout::{Layout, SPOOL};
 use tod::serve::run::{Stepped, Stepper};
@@ -166,39 +166,149 @@ fn checked(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn count(name: &str) -> Option<usize> {
+    let given = std::env::var(name).ok();
+    given.and_then(|text| text.parse().ok())
+}
+
+fn own(root: &Path) -> Result<Arc<IntakeSpool>, String> {
+    let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
+    let own = IntakeSpool::open(&layout.data().join(SPOOL));
+    own.map(Arc::new)
+        .map_err(|error| format!("producer: {error:?}"))
+}
+
+fn feed(
+    producer: &mut Option<Arc<IntakeSpool>>,
+    (from, count): (usize, usize),
+    retry: usize,
+    line: &dyn Fn(String),
+    again: &mut dyn FnMut() -> Result<Arc<IntakeSpool>, String>,
+) -> Result<(), String> {
+    let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
+    for n in from..from + count {
+        let mut tries = 0;
+        loop {
+            let handle = producer.as_ref().ok_or("the producer holds no handle")?;
+            match append(handle, &kind, n) {
+                Ok(text) => {
+                    line(text);
+                    break;
+                }
+                Err(error) if tries < retry => {
+                    tries += 1;
+                    line(format!("E\t{n}\t{error}"));
+                    *producer = None;
+                    *producer = Some(again()?);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+struct Loop<'a> {
+    root: &'a Path,
+    started: Option<Started>,
+    finished: usize,
+    stood: Option<(u64, u64)>,
+}
+
+impl Loop<'_> {
+    fn restart(&mut self, tries: usize) -> Result<(), String> {
+        self.started = None;
+        let mut answer = Err("no start was tried".to_owned());
+        for _ in 0..tries {
+            answer = start(self.root);
+            if answer.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.started = Some(answer?);
+        Ok(())
+    }
+
+    fn spool(&self) -> Result<Arc<IntakeSpool>, String> {
+        let started = self.started.as_ref().ok_or("the service is not started")?;
+        Ok(started.opened.spool.clone())
+    }
+
+    fn pass(&mut self, line: &dyn Fn(String)) -> Result<bool, String> {
+        let started = self.started.as_mut().ok_or("the service is not started")?;
+        let stepped = started.stepper.step();
+        if matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Ended(EndCause::Finished))
+        {
+            self.finished += 1;
+            line(format!("F\t{}", self.finished));
+        }
+        let now = positions(&started.opened);
+        if now != self.stood {
+            self.stood = now;
+            let (acked, cursor) = now.unwrap_or((0, 0));
+            line(format!("K\t{acked}\t{cursor}"));
+        }
+        Ok(stepped.idle())
+    }
+
+    fn dead(&self) -> bool {
+        let started = self.started.as_ref();
+        started.is_none_or(|started| started.opened.spool.is_dead())
+    }
+}
+
+/// Environment variables of `serve`:
+///
+/// - `CHUNK_PRODUCER`: the feed appends through a second spool handle.
+/// - `CHUNK_REOPEN`: the index of the batch before which the service restarts beside the live producer, and the
+///   producer then reopens beside the live service.
+/// - `CHUNK_RESTART`: the index of the batch before which the producer's handle closes, the service restarts,
+///   and the producer takes a new handle.
+/// - `CHUNK_READER`: the index of the batch across which a third connection holds a read transaction on the spool.
+/// - `CHUNK_RETRY`: `feed` retries each failed append at most this many times. Each retry uses a new handle.
+///   A second handle reopens beside the live service. If that open fails, or the feed shares the service's
+///   handle, the service restarts first. The service also restarts once its spool handle has closed.
+/// - `CHUNK_THREADS`: a second thread feeds each batch through a second handle while the first thread steps the
+///   service.
 fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
-    let mut record = OpenOptions::new().create(true).append(true).open(record);
-    let mut line = |text: String| {
+    let record = Mutex::new(OpenOptions::new().create(true).append(true).open(record));
+    let line = |text: String| {
+        let mut record = record.lock().unwrap_or_else(PoisonError::into_inner);
         let file = record.as_mut().expect("open the record");
         file.write_all(format!("{text}\n").as_bytes())
             .expect("write the record");
     };
-    let own = || {
-        let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
-        let own = IntakeSpool::open(&layout.data().join(SPOOL));
-        own.map(Arc::new)
-            .map_err(|error| format!("producer: {error:?}"))
+    let threads = std::env::var_os("CHUNK_THREADS").is_some();
+    let two = threads || std::env::var_os("CHUNK_PRODUCER").is_some();
+    let (reopen, restart) = (count("CHUNK_REOPEN"), count("CHUNK_RESTART"));
+    let (held, retry) = (count("CHUNK_READER"), count("CHUNK_RETRY").unwrap_or(0));
+    let mut service = Loop {
+        root,
+        started: Some(start(root)?),
+        finished: 0,
+        stood: None,
     };
-    let mut started = start(root)?;
-    let mut producer = match std::env::var_os("CHUNK_PRODUCER") {
-        Some(_) => own()?,
-        None => started.opened.spool.clone(),
-    };
-    let reopen = std::env::var("CHUNK_REOPEN").ok();
-    let reopen = reopen.and_then(|text| text.parse::<usize>().ok());
-    let held = std::env::var("CHUNK_READER").ok();
-    let held = held.and_then(|text| text.parse::<usize>().ok());
+    let handle = |service: &Loop| if two { own(root) } else { service.spool() };
+    let mut producer = Some(handle(&service)?);
     let mut reader = None;
     line(format!("B\t{}", numbered()));
-    let kind = EventKind::new("chunk.row").map_err(|error| format!("{error:?}"))?;
-    let (mut next, mut finished, mut stood) = (first(), 0, positions(&started.opened));
+    let started = service.started.as_ref();
+    service.stood = started.and_then(|started| positions(&started.opened));
+    let mut next = first();
     for (index, &batch) in batches.iter().enumerate() {
+        line(format!("N\t{index}\t{}", numbered()));
         if reopen == Some(index) {
-            drop(started);
-            started = start(root)?;
-            drop(producer);
-            producer = own()?;
+            service.restart(1)?;
+            drop(producer.take());
+            producer = Some(own(root)?);
             line(format!("R\t{index}"));
+        }
+        if restart == Some(index) {
+            drop(producer.take());
+            service.restart(1)?;
+            producer = Some(handle(&service)?);
+            line(format!("S\t{index}"));
         }
         if held == Some(index) {
             let layout = Layout::new(root).map_err(|error| format!("layout: {error}"))?;
@@ -214,24 +324,73 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         } else if held.is_some_and(|held| index > held) {
             reader = None;
         }
-        for _ in 0..batch {
-            line(append(&producer, &kind, next)?);
-            next += 1;
-        }
-        let mut idle = 0;
-        while idle < IDLE {
-            let stepped = started.stepper.step();
-            idle = if stepped.idle() { idle + 1 } else { 0 };
-            if matches!(&stepped, Stepped::Passed(pass) if pass.did == PassKind::Ended(EndCause::Finished))
-            {
-                finished += 1;
-                line(format!("F\t{finished}"));
+        let from = next;
+        next += batch;
+        if threads {
+            if producer.is_none() {
+                producer = own(root).ok();
             }
-            let now = positions(&started.opened);
-            if now != stood {
-                stood = now;
-                let (acked, cursor) = now.unwrap_or((0, 0));
-                line(format!("K\t{acked}\t{cursor}"));
+            let fed = std::thread::scope(|scope| {
+                let feeder = scope.spawn(|| {
+                    let mut again = || {
+                        let mut answer = own(root);
+                        for _ in 0..100 {
+                            if answer.is_ok() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            answer = own(root);
+                        }
+                        answer
+                    };
+                    feed(&mut producer, (from, batch), retry, &line, &mut again)
+                });
+                let (mut idle, mut steps) = (0, 0);
+                while (idle < IDLE || !feeder.is_finished()) && steps < STEPS {
+                    idle = if service.pass(&line)? { idle + 1 } else { 0 };
+                    steps += 1;
+                    if retry > 0 && service.dead() {
+                        line(format!("D\t{index}"));
+                        service.restart(8)?;
+                    }
+                }
+                let fed = feeder.join();
+                fed.map_err(|_| "the producer's thread panicked".to_owned())
+            });
+            if let Err(error) = fed? {
+                line(format!("X\t{error}"));
+            }
+            continue;
+        }
+        let mut again = || {
+            if two {
+                match own(root) {
+                    Ok(opened) => return Ok(opened),
+                    Err(refused) => line(format!("O\t{refused}")),
+                }
+            }
+            line(format!("D\t{}", service.dead()));
+            service.restart(1)?;
+            handle(&service)
+        };
+        feed(&mut producer, (from, batch), retry, &line, &mut again)?;
+        let (mut idle, mut steps) = (0, 0);
+        while idle < IDLE && (retry == 0 || steps < STEPS) {
+            idle = if service.pass(&line)? { idle + 1 } else { 0 };
+            steps += 1;
+            if retry > 0 && service.dead() {
+                line(format!("D\t{index}"));
+                if !two {
+                    producer = None;
+                }
+                if let Err(refused) = service.restart(1) {
+                    line(format!("O\t{refused}"));
+                    producer = None;
+                    service.restart(1)?;
+                }
+                if producer.is_none() {
+                    producer = Some(handle(&service)?);
+                }
             }
         }
     }

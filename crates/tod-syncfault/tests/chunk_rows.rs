@@ -176,38 +176,34 @@ fn fields(line: &str) -> Vec<&str> {
     line.split('\t').collect()
 }
 
-/// Returns the sync call number and the event number of the spool log's sync that starts the handle's first
-/// threshold checkpoint in an uncut run.
-fn threshold_checkpoint_sync(case: &Path, record: &Path) -> (usize, usize) {
+fn synced(event: &&Vec<&str>) -> bool {
+    matches!(
+        event.as_slice(),
+        [_, _, "fsync" | "fdatasync", "spool.db-wal", ..]
+    )
+}
+
+fn uncut(case: &Path, record: &Path, serve: fn(&Path, &Path) -> Command) -> String {
     let made = chunk("case", &[case], &[]).status();
     assert!(made.is_ok_and(|status| status.success()), "make the case");
     fs::write(record, "").expect("empty the record");
-    let served = at_the_threshold(case, record).output();
+    let served = serve(case, record).output();
     let served = served.expect("run the service's loop");
     assert!(served.status.success(), "the uncut run: {served:?}");
-    let text = |name: &str| fs::read_to_string(case.join("shadow").join(name)).expect("a log");
-    let start: usize = fs::read_to_string(record)
+    fs::read_to_string(case.join("shadow").join("events.log")).expect("a log")
+}
+
+fn recorded_events(record: &Path, prefix: &str) -> usize {
+    fs::read_to_string(record)
         .expect("the record")
         .lines()
-        .find_map(|line| line.strip_prefix("B\t")?.parse().ok())
-        .expect("the start's line");
-    let events = text("events.log");
-    let events: Vec<Vec<&str>> = events.lines().map(fields).collect();
-    let synced = |event: &&Vec<&str>| {
-        matches!(
-            event.as_slice(),
-            [_, _, "fsync" | "fdatasync", "spool.db-wal", ..]
-        )
-    };
-    let copy = events.iter().position(|event| {
-        let number = event[1].parse::<usize>().unwrap_or(0);
-        number > start && event[2] == "pwrite" && event[3] == "spool.db"
-    });
-    let copy = copy.expect("the checkpoint's first copy");
-    let sync = events[..copy].iter().rposition(|event| synced(&event));
-    let sync = sync.expect("the checkpoint's sync of the log");
+        .find_map(|line| line.strip_prefix(prefix)?.parse().ok())
+        .expect("the record's line")
+}
+
+fn call_and_event(case: &Path, events: &[Vec<&str>], sync: usize) -> (usize, usize) {
     let nth = events[..=sync].iter().filter(synced).count();
-    let syncs = text("sync.log");
+    let syncs = fs::read_to_string(case.join("shadow").join("sync.log")).expect("a log");
     let call = syncs
         .lines()
         .map(fields)
@@ -218,18 +214,64 @@ fn threshold_checkpoint_sync(case: &Path, record: &Path) -> (usize, usize) {
     (call.expect("the sync call's number"), event)
 }
 
-#[test]
-fn the_service_keeps_each_accepted_arrival_behind_a_refused_sync_of_the_spools_threshold_checkpoint()
- {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-threshold");
-    fs::create_dir_all(&dir).expect("make the test's directory");
+/// Returns the sync call number and the event number of the spool log's sync that starts the handle's first
+/// threshold checkpoint in an uncut run.
+fn threshold_checkpoint_sync(case: &Path, record: &Path) -> (usize, usize) {
+    let events = uncut(case, record, at_the_threshold);
+    let start = recorded_events(record, "B\t");
+    let events: Vec<Vec<&str>> = events.lines().map(fields).collect();
+    let copy = events.iter().position(|event| {
+        let number = event[1].parse::<usize>().unwrap_or(0);
+        number > start && event[2] == "pwrite" && event[3] == "spool.db"
+    });
+    let copy = copy.expect("the checkpoint's first copy");
+    let sync = events[..copy].iter().rposition(|event| synced(&event));
+    call_and_event(
+        case,
+        &events,
+        sync.expect("the checkpoint's sync of the log"),
+    )
+}
+
+const TO_THE_THIRD_BATCH: [&str; 3] = ["30", "30", "30"];
+
+fn beside_a_producer_that_opens_again(case: &Path, record: &Path) -> Command {
+    let world = case.join("world");
+    let mut command = tracked(chunk("serve", &[&world, record], &TO_THE_THIRD_BATCH), case);
+    command
+        .env("CHUNK_PRODUCER", "1")
+        .env("CHUNK_KEYS", "6")
+        .env("CHUNK_FRESH_FROM", "60")
+        .env("CHUNK_RETRY", "2");
+    command
+}
+
+/// Returns the sync call number and the event number of the commit's sync of the third batch's first append in
+/// an uncut run.
+fn third_batch_commit_sync(case: &Path, record: &Path) -> (usize, usize) {
+    let events = uncut(case, record, beside_a_producer_that_opens_again);
+    let start = recorded_events(record, "N\t2\t");
+    let events: Vec<Vec<&str>> = events.lines().map(fields).collect();
+    let sync = events.iter().position(|event| {
+        let number = event[1].parse::<usize>().unwrap_or(0);
+        number > start && synced(&event)
+    });
+    call_and_event(case, &events, sync.expect("the append's sync of the log"))
+}
+
+/// With sync call `call` of the spool's log refused and its pages dropped, `each_image_reads_ok` cuts the run 40 to
+/// 240 events behind `event` and asserts that the judge answers `OK` for every image.
+fn each_image_reads_ok(
+    dir: &Path,
+    serve: fn(&Path, &Path) -> Command,
+    (call, event): (usize, usize),
+) {
     let (case, record) = (dir.join("case"), dir.join("record"));
-    let (call, event) = threshold_checkpoint_sync(&case, &record);
     for cut in (event + 40..=event + 240).step_by(40) {
         let made = chunk("case", &[&case], &[]).status();
         assert!(made.is_ok_and(|status| status.success()), "make the case");
         fs::write(&record, "").expect("empty the record");
-        let served = at_the_threshold(&case, &record)
+        let served = serve(&case, &record)
             .env("SYNCFAULT_FAIL", call.to_string())
             .env("SYNCFAULT_FAIL_FILE", "spool.db-wal")
             .env("SYNCFAULT_DATA", "drop")
@@ -254,6 +296,24 @@ fn the_service_keeps_each_accepted_arrival_behind_a_refused_sync_of_the_spools_t
             );
         }
     }
+}
+
+#[test]
+fn the_service_keeps_each_accepted_arrival_behind_a_refused_sync_of_the_spools_threshold_checkpoint()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-threshold");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    let found = threshold_checkpoint_sync(&dir.join("case"), &dir.join("record"));
+    each_image_reads_ok(&dir, at_the_threshold, found);
+}
+
+#[test]
+fn the_service_keeps_each_accepted_arrival_behind_a_refused_commit_sync_and_a_producer_that_opens_again()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("chunk-rows-commit");
+    fs::create_dir_all(&dir).expect("make the test's directory");
+    let found = third_batch_commit_sync(&dir.join("case"), &dir.join("record"));
+    each_image_reads_ok(&dir, beside_a_producer_that_opens_again, found);
 }
 
 #[test]
