@@ -3183,8 +3183,9 @@ fn a_rest_at_the_restart_bound_ends_by_time_and_a_worker_that_lives_ends_the_tas
 }
 
 mod counted {
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     use tod_core::port_error::PortError;
@@ -3214,9 +3215,25 @@ mod counted {
         calls: [AtomicU64; 10],
         nanos: [AtomicU64; 10],
         rows: [AtomicU64; 10],
+        gets: [AtomicU64; 13],
+        lists: Mutex<BTreeMap<String, (u64, u64)>>,
     }
 
+    /// The array counts `get` calls in `RecordKind::ALL` order. The map stores `(calls, rows)` totals by listing
+    /// method and index variant.
+    pub type Parts = ([u64; 13], BTreeMap<String, (u64, u64)>);
+
     impl Tally {
+        pub fn parts(&self) -> Parts {
+            let gets = std::array::from_fn(|nth| self.gets[nth].load(Ordering::Relaxed));
+            (gets, self.lists.lock().expect("the listings").clone())
+        }
+
+        fn listed(&self, index: String, rows: usize) {
+            let mut lists = self.lists.lock().expect("the listings");
+            let entry = lists.entry(index).or_default();
+            *entry = (entry.0 + 1, entry.1 + rows as u64);
+        }
         pub fn read(&self) -> [(u64, u64, u64); 10] {
             std::array::from_fn(|nth| {
                 (
@@ -3264,6 +3281,10 @@ mod counted {
         }
 
         fn get(&self, key: &Key) -> Result<Option<Versioned>, PortError> {
+            let kind = key.kind();
+            if let Some(nth) = RecordKind::ALL.iter().position(|each| *each == kind) {
+                self.tally.gets[nth].fetch_add(1, Ordering::Relaxed);
+            }
             self.timed(1, one, || self.inner.get(key))
         }
 
@@ -3306,7 +3327,12 @@ mod counted {
         }
 
         fn records_with(&self, entry: &IndexEntry, after: Option<&Key>, limit: PageLimit) -> Page {
-            self.timed(7, page, || self.inner.records_with(entry, after, limit))
+            let read = self.timed(7, page, || self.inner.records_with(entry, after, limit));
+            let name = format!("{entry:?}");
+            let name = name.split(['(', ' ', '{']).next().unwrap_or_default();
+            self.tally
+                .listed(format!("records_with {name}"), page(&read));
+            read
         }
 
         fn records_due(
@@ -3316,9 +3342,12 @@ mod counted {
             after: Option<&(Timestamp, Key)>,
             limit: PageLimit,
         ) -> Page {
-            self.timed(8, page, || {
+            let read = self.timed(8, page, || {
                 self.inner.records_due(index, through, after, limit)
-            })
+            });
+            self.tally
+                .listed(format!("records_due {index:?}"), page(&read));
+            read
         }
 
         fn commit(&self, transaction: Transaction) -> Result<(), CommitError> {
@@ -5079,6 +5108,22 @@ fn calls_told(calls: &[(u64, u64); 10]) -> String {
     parts.join("; ")
 }
 
+fn parts_told(before: &counted::Parts, after: &counted::Parts) -> String {
+    let kinds = RecordKind::ALL.iter().zip(after.0.iter().zip(before.0));
+    let mut parts: Vec<String> = kinds
+        .filter(|(_, (after, before))| **after > *before)
+        .map(|(kind, (after, before))| format!("get {kind:?}={}", after - before))
+        .collect();
+    for (index, (calls, rows)) in &after.1 {
+        let (calls_before, rows_before) = before.1.get(index).copied().unwrap_or_default();
+        if *calls > calls_before {
+            let (calls, rows) = (calls - calls_before, rows - rows_before);
+            parts.push(format!("{index}: calls={calls} rows={rows}"));
+        }
+    }
+    parts.join("; ")
+}
+
 #[test]
 fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page() {
     let depths = std::env::var("TOD_PASS_DEPTHS").unwrap_or_else(|_| "0,64,400".to_owned());
@@ -5126,8 +5171,10 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
         let (mut seen, mut passes, mut others) = (0_usize, 0_usize, [(0_u64, 0_u64); 10]);
         while seen < seeks && passes < 8 * seeks {
             let before = tally.read();
+            let parts_before = tally.parts();
             let kind = kind_of(&stepper.step());
             let made = calls_between(&before, &tally.read());
+            let parts = parts_told(&parts_before, &tally.parts());
             passes += 1;
             if kind > 1 {
                 for (sum, (calls, rows)) in others.iter_mut().zip(made) {
@@ -5141,6 +5188,7 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
                 if kind == 1 { "claimed" } else { "idle" },
                 calls_told(&made)
             );
+            println!("{label}: seeking pass {seen} by kind and index: {parts}");
             let (gets, listed) = (made[1].0, made[7].1);
             if seen == 1 {
                 let listed = usize::try_from(listed).expect("a count of rows");
@@ -5168,4 +5216,1275 @@ fn the_port_calls_of_a_seeking_pass_follow_the_bound_pending_events_of_its_page(
         drop(opened);
         scratch.finish();
     }
+}
+
+const NAMES: [&str; 3] = ["TOD_FRONT_FOR", "TOD_FRONT", "TOD_FRONT_REGION"];
+
+const CELL_DATA: &str = "/srv/root/var/tod/data";
+
+const CELL_SCRIPT: &str = "#!/bin/sh\nset -eu\ncell=$1; root=$2; side=$3; binary=$4; client=$5; at=$6\n\
+    shift 6\nmount --rbind /usr \"$cell/usr\"\nmount --rbind /dev \"$cell/dev\"\nmount --rbind /proc \"$cell/proc\"\n\
+    mount --bind \"$root\" \"$cell/srv/root\"\nmount --bind \"$side\" \"$cell/srv/side\"\n\
+    mount --bind \"$binary\" \"$cell/srv/tod\"\nmount --bind \"$client\" \"$cell/usr/bin/aws\"\n\
+    grep -q made-client \"$cell/usr/bin/aws\" || exit 97\n\
+    exec chroot \"$cell\" /bin/sh -c 'cd \"$1\" && shift && exec \"$@\"' sh \"$at\" /srv/tod \"$@\"\n";
+
+const MADE_CLIENT: &str = "#!/bin/sh\n# made-client\ndir=/srv/side\nfor arg; do last=$arg; done\nn=$$\n\
+    printf '%s\\n' \"$*\" >> \"$dir/front-calls\"\nprintf '%s\\n' \"$HOME\" >> \"$dir/front-homes\"\n\
+    if [ -f \"$dir/client-exit\" ]; then read code < \"$dir/client-exit\"; exit \"$code\"; fi\n\
+    if [ -f \"$dir/client-gate\" ]; then\n  : > \"$dir/client-at-gate\"\n\
+    while [ ! -f \"$dir/client-go\" ]; do /bin/sleep 0.01; done\nfi\n\
+    if [ -f \"$dir/client-hangs\" ]; then exec /bin/sleep 120; fi\n\
+    if [ -f \"$dir/front-refuses-connection\" ]; then exit 255; fi\n\
+    if [ -f \"$dir/front-drops\" ]; then /bin/sleep 2; exit 255; fi\n\
+    printf '%s' \"$last\" > \"$dir/front-request-$n.new\"\n\
+    /bin/mv \"$dir/front-request-$n.new\" \"$dir/front-request-$n\"\ni=0\n\
+    while [ ! -f \"$dir/front-answer-$n\" ] && [ $i -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done\n\
+    [ -f \"$dir/front-answer-$n\" ] || exit 255\nread code < \"$dir/front-code-$n\"\n\
+    /bin/cat \"$dir/front-answer-$n\"\nexit \"$code\"\n";
+
+/// Inside `Cell`'s private mount namespace, the built binary finds the test client at `/usr/bin/aws`.
+struct Cell {
+    dir: PathBuf,
+    script: PathBuf,
+    client: PathBuf,
+    absent: PathBuf,
+}
+
+struct Heard {
+    code: Option<i32>,
+    ms: u128,
+    out: Vec<String>,
+    err: Vec<String>,
+}
+
+impl Heard {
+    fn line(&self) -> String {
+        let Self { code, ms, out, err } = self;
+        format!("code={code:?} ms={ms} out={out:?} err={err:?}")
+    }
+
+    fn ends(&self, code: i32, word: &str, line: &str) -> bool {
+        let said = format!("tod {word}: {line}");
+        self.code == Some(code) && self.out.is_empty() && self.err == [said]
+    }
+}
+
+impl Cell {
+    fn new(dir: &Path, side: &Side) -> Option<Self> {
+        let mut probe = Command::new("unshare");
+        probe.args(["--user", "--map-root-user", "--mount", "/bin/true"]);
+        let quiet = probe.stdin(Stdio::null()).stdout(Stdio::null());
+        if !quiet
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return None;
+        }
+        for name in ["usr", "dev", "proc", "var/tmp", "srv/root", "srv/side"] {
+            fs::create_dir_all(dir.join(name)).expect("a directory of the cell");
+        }
+        fs::write(dir.join("srv/tod"), "").expect("the binary's place");
+        let links = [
+            ("bin", "usr/bin"),
+            ("lib", "usr/lib"),
+            ("lib64", "usr/lib64"),
+            ("sbin", "usr/sbin"),
+        ];
+        for (link, to) in links {
+            std::os::unix::fs::symlink(to, dir.join(link)).expect("a link of the cell");
+        }
+        let mode = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode))
+                .expect("a mode of the cell");
+        };
+        for (name, bits) in [("var", 0o755), ("srv", 0o755), ("var/tmp", 0o1777)] {
+            mode(&dir.join(name), bits);
+        }
+        mode(dir, 0o755);
+        let put = |name: &str, text: &str, bits: u32| {
+            let path = side.dir.join(name);
+            fs::write(&path, text).expect("a file of the cell");
+            mode(&path, bits);
+            path
+        };
+        Some(Self {
+            dir: dir.to_path_buf(),
+            script: put("cell.sh", CELL_SCRIPT, 0o700),
+            client: put("front-client", MADE_CLIENT, 0o700),
+            absent: put("front-absent", "made-client\n", 0o600),
+        })
+    }
+
+    fn command(
+        &self,
+        (root, side): (&Path, &Side),
+        client: &Path,
+        at: &str,
+        names: &[(&str, String)],
+        words: &[&str],
+    ) -> Command {
+        let mut command = Command::new("unshare");
+        command.args(["--user", "--map-root-user", "--mount", "/bin/sh"]);
+        command
+            .arg(&self.script)
+            .arg(&self.dir)
+            .arg(root)
+            .arg(&side.dir);
+        command
+            .arg(env!("CARGO_BIN_EXE_tod"))
+            .arg(client)
+            .arg(at)
+            .args(words);
+        for name in NAMES {
+            command.env_remove(name);
+        }
+        for (name, value) in names {
+            command.env(name, value);
+        }
+        command.stdin(Stdio::null());
+        command
+    }
+
+    fn word(
+        &self,
+        place: (&Path, &Side),
+        client: &Path,
+        at: &str,
+        names: &[(&str, String)],
+        words: &[&str],
+    ) -> Heard {
+        let mut command = self.command(place, client, at, names, words);
+        let from = Instant::now();
+        let output = command.output().expect("the cell runs");
+        let lines = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let heard = Heard {
+            code: output.status.code(),
+            ms: from.elapsed().as_millis(),
+            out: lines(&output.stdout),
+            err: lines(&output.stderr),
+        };
+        let stands = !matches!(heard.code, Some(32 | 97 | 125..=127) | None);
+        assert!(stands, "the cell stands: {}", heard.line());
+        heard
+    }
+
+    fn left(&self) -> usize {
+        fs::read_dir(self.dir.join("var/tmp")).map_or(0, Iterator::count)
+    }
+}
+
+fn front_names(served: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (NAMES[0], served.to_owned()),
+        (NAMES[1], "https://front.made/stage".to_owned()),
+        (NAMES[2], "made-region-1".to_owned()),
+    ]
+}
+
+fn mark(side: &Side, name: &str, text: Option<&str>) {
+    match text {
+        Some(text) => side.put(name, text),
+        None => _ = fs::remove_file(side.dir.join(name)),
+    }
+}
+
+fn made_front(side: &Side, halt: &AtomicBool) -> u64 {
+    let stands = |name: &str| side.dir.join(name).exists();
+    let mut served = 0_u64;
+    while !halt.load(Ordering::SeqCst) {
+        let entries = fs::read_dir(&side.dir).expect("the side lists");
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(call) = name.strip_prefix("front-request-") else {
+                continue;
+            };
+            if call.ends_with(".new") || stands(&format!("front-seen-{call}")) {
+                continue;
+            }
+            side.put(&format!("front-seen-{call}"), "");
+            served += 1;
+            let request = fs::read(entry.path()).unwrap_or_default();
+            let carries = !stands("front-refuses") && !stands("front-mute");
+            let limit = Duration::from_secs(29);
+            let carried = carries.then(|| side.call_within(&post("/v1/operator", &request), limit));
+            let told = match &carried {
+                None => "not carried".to_owned(),
+                Some(Ok((code, _))) => format!("carried and answered {code}"),
+                Some(Err(cause)) => format!("carried and failed: {cause}"),
+            };
+            note(
+                &mut file(side, "front-log"),
+                &format!("front {call} {told}"),
+            );
+            if stands("front-waits") {
+                side.put("front-at-wait", "");
+                while !stands("front-release") && !halt.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            if stands("front-mute") || stands("front-silent") {
+                continue;
+            }
+            let (code, body) = match carried {
+                Some(Ok((200, _))) if stands("front-garbles") => ("0", b"no answer".to_vec()),
+                Some(Ok((200, body))) if !stands("front-loses-answer") => ("0", body),
+                _ => ("254", Vec::new()),
+            };
+            side.put(&format!("front-code-{call}"), code);
+            side.put(
+                &format!("front-answer-{call}"),
+                &String::from_utf8_lossy(&body),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    served
+}
+
+fn long_walk() -> bool {
+    std::env::var_os("TOD_FWD_LONG").is_some()
+}
+
+fn heard_told(heard: &[(String, Heard)]) {
+    let mut labels: Vec<&String> = heard.iter().map(|(label, _)| label).collect();
+    labels.dedup();
+    labels.sort();
+    labels.dedup();
+    for label in labels {
+        let of = heard.iter().filter(|(each, _)| each == label);
+        let of: Vec<&Heard> = of.map(|(_, said)| said).collect();
+        let codes: std::collections::BTreeSet<Option<i32>> =
+            of.iter().map(|said| said.code).collect();
+        let mut took: Vec<u64> = of.iter().map(|said| said.ms as u64).collect();
+        println!(
+            "forward: tod {label}: said={} codes={codes:?} ms {}",
+            of.len(),
+            spread(&mut took)
+        );
+    }
+}
+
+#[test]
+fn the_binarys_word_on_a_held_root_goes_through_the_named_front_beside_a_feed() {
+    let (case, held, celled) = (
+        Case::new("fwd-root"),
+        Case::new("fwd-side"),
+        Case::new("fwd-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("forward: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let (rate, seconds) = (knob("TOD_FWD_RATE", 40), knob("TOD_FWD_SECONDS", 12));
+    let process = plain(root, &side);
+    until("the start line", Duration::from_secs(60), || {
+        side.lines() > 0
+    });
+    let names = front_names(CELL_DATA);
+    let say = |words: &[&str]| cell.word((root, &side), &cell.client, "/", &names, words);
+    let (halt, fed_halt) = (AtomicBool::new(false), AtomicBool::new(false));
+    let unknown = "0123456789abcdef0123456789abcdef";
+    let (fed, served, heard) = std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        let feed = scope.spawn(|| feed_by_the_clock(&side, rate, seconds, &fed_halt));
+        let (mut heard, mut round, began) = (Vec::new(), 0_u64, Instant::now());
+        while began.elapsed() + Duration::from_secs(7) < Duration::from_secs(seconds) {
+            round += 1;
+            let rounds = [
+                ("status", vec!["status", CELL_DATA], 0),
+                ("pause", vec!["pause", CELL_DATA], 0),
+                ("status under the pause", vec!["status", CELL_DATA], 2_000),
+                ("resume", vec!["resume", CELL_DATA], 0),
+                ("status behind the resume", vec!["status", CELL_DATA], 1_000),
+                (
+                    "cancel of an id that names no task",
+                    vec!["cancel", CELL_DATA, unknown],
+                    0,
+                ),
+            ];
+            for (label, words, ahead) in rounds {
+                std::thread::sleep(Duration::from_millis(ahead));
+                let said = say(&words);
+                if round == 1 {
+                    println!("forward: round 1: tod {label}: {}", said.line());
+                }
+                heard.push((label.to_owned(), said));
+            }
+            if round == 1 {
+                let direct = word_through(&side, "status", None);
+                let direct = direct.map(|said| (said.exit, said.out, said.err));
+                println!("forward: a status through the endpoint beside them: {direct:?}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let fed = feed.join().expect("the feed ends");
+        let level = level_within(&side, Duration::from_secs(60));
+        println!("forward: {round} rounds; level {level:?} ms behind the feed's end");
+        halt.store(true, Ordering::SeqCst);
+        (fed, front.join().expect("the front ends"), heard)
+    });
+    heard_told(&heard);
+    let calls = side.text("front-calls");
+    println!(
+        "forward: posts taken={} refused={} gave_up={}; the front served {served} calls; the client's \
+         words: {:?}; left under the cell's scratch: {}",
+        fed.ids.len(),
+        fed.refused.len(),
+        fed.gave_up,
+        calls.lines().next(),
+        cell.left()
+    );
+    for (label, said) in &heard {
+        let fits = match label.as_str() {
+            "pause" | "status under the pause" => {
+                said.code == Some(0)
+                    && said
+                        .out
+                        .first()
+                        .is_some_and(|line| line.contains("paused=yes"))
+            }
+            "cancel of an id that names no task" => {
+                let line = format!("{unknown}: no task stands at the id");
+                said.ends(1, "cancel", &line)
+            }
+            _ => {
+                said.code == Some(0)
+                    && said
+                        .out
+                        .first()
+                        .is_some_and(|line| line.contains("paused=no"))
+            }
+        };
+        assert!(fits, "tod {label}: {}", said.line());
+    }
+    assert_eq!(
+        served as usize,
+        heard.len(),
+        "each word is one call of the front"
+    );
+    assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
+    ended_by_term(process);
+    let rows = rows(root, &fed.ids);
+    println!("forward: rows {}", rows.line());
+    assert!(
+        rows.whole(fed.ids.len()),
+        "the root's rows: {}",
+        rows.line()
+    );
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+fn sleepers() -> usize {
+    let entries = fs::read_dir("/proc").expect("the process table lists");
+    let lines = entries
+        .flatten()
+        .map(|entry| fs::read(entry.path().join("cmdline")));
+    let hangs = |line: &Vec<u8>| line.as_slice() == b"/bin/sleep\x00120\x00";
+    lines.filter(|line| line.as_ref().is_ok_and(hangs)).count()
+}
+
+#[test]
+fn the_binarys_word_prints_the_line_of_what_it_met_where_the_front_or_the_client_fails() {
+    use tod::forward::{REFUSAL, UNREAD, UNSENT};
+    let (case, held, celled) = (
+        Case::new("down-root"),
+        Case::new("down-side"),
+        Case::new("down-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("down: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let process = plain(root, &side);
+    until("the start line", Duration::from_secs(60), || {
+        side.lines() > 0
+    });
+    let ids: Vec<String> = (0..5).map(|nth| format!("down-{nth}")).collect();
+    let level = (
+        posted(&side, &ids),
+        level_within(&side, Duration::from_secs(30)),
+    );
+    println!("down: posts and level {level:?}");
+    let names = front_names(CELL_DATA);
+    let halt = AtomicBool::new(false);
+    let served = std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        let row = |label: &str,
+                   marks: &[&str],
+                   client: &Path,
+                   word: &str,
+                   ends: (i32, &str),
+                   stands: bool| {
+            for name in marks {
+                let (name, text) = name.split_once('=').unwrap_or((name, ""));
+                mark(&side, name, Some(text));
+            }
+            let said = cell.word((root, &side), client, "/", &names, &[word, CELL_DATA]);
+            for name in marks {
+                mark(&side, name.split('=').next().unwrap_or(name), None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let state = health_through(&side).ok().and_then(|read| read.paused);
+            println!(
+                "down: {label}: tod {word}: {}; the document reads paused={state:?}; left under the \
+                 scratch: {}; clients that outlived their word: {}",
+                said.line(),
+                cell.left(),
+                sleepers()
+            );
+            assert!(said.ends(ends.0, word, ends.1), "{label}: {}", said.line());
+            assert_eq!(state, Some(stands), "{label}: what stands");
+            if stands {
+                let back = cell.word(
+                    (root, &side),
+                    &cell.client,
+                    "/",
+                    &names,
+                    &["resume", CELL_DATA],
+                );
+                assert_eq!(back.code, Some(0), "{label}: the resume: {}", back.line());
+            }
+            said.ms
+        };
+        let client = cell.client.as_path();
+        row(
+            "the front refuses the connection",
+            &["front-refuses-connection"],
+            client,
+            "pause",
+            (1, UNREAD),
+            false,
+        );
+        row(
+            "the front takes no connection for 2 s",
+            &["front-drops"],
+            client,
+            "pause",
+            (1, UNREAD),
+            false,
+        );
+        row(
+            "the front answers a refusal and carries nothing",
+            &["front-refuses"],
+            client,
+            "pause",
+            (1, REFUSAL),
+            false,
+        );
+        let late = "the front carries the command and answers for a host that was late";
+        row(
+            late,
+            &["front-loses-answer"],
+            client,
+            "pause",
+            (1, REFUSAL),
+            true,
+        );
+        row(
+            "the front's answer is no answer",
+            &["front-garbles"],
+            client,
+            "pause",
+            (1, UNREAD),
+            true,
+        );
+        row(
+            "the client ends at 252",
+            &["client-exit=252"],
+            client,
+            "pause",
+            (1, UNREAD),
+            false,
+        );
+        row(
+            "the client ends at 253",
+            &["client-exit=253"],
+            client,
+            "pause",
+            (1, UNREAD),
+            false,
+        );
+        row(
+            "the client is a file that does not run",
+            &[],
+            &cell.absent,
+            "pause",
+            (3, UNSENT),
+            false,
+        );
+        let (scratch, away) = (cell.dir.join("var/tmp"), cell.dir.join("var/tmp-away"));
+        fs::rename(&scratch, &away).expect("the scratch directory moves away");
+        row(
+            "the scratch directory is absent",
+            &[],
+            client,
+            "pause",
+            (3, UNSENT),
+            false,
+        );
+        fs::rename(&away, &scratch).expect("the scratch directory comes back");
+        let bits = |bits: u32| fs::set_permissions(&scratch, fs::Permissions::from_mode(bits));
+        bits(0o777).expect("the scratch directory opens to others");
+        let open = "the scratch directory is open to others with no sticky bit";
+        row(open, &[], client, "pause", (3, UNSENT), false);
+        bits(0o1777).expect("the scratch directory takes its mode back");
+        if long_walk() {
+            let mute = "the front takes the request, carries nothing and answers nothing";
+            row(mute, &["front-mute"], client, "pause", (1, UNREAD), false);
+            let silent = "the front carries the command and answers nothing";
+            row(
+                silent,
+                &["front-silent"],
+                client,
+                "pause",
+                (1, UNREAD),
+                true,
+            );
+            let took = row(
+                "the client outlives the deadline",
+                &["client-hangs"],
+                client,
+                "status",
+                (1, UNREAD),
+                false,
+            );
+            assert!(
+                took < 41_500,
+                "the word ends by the deadline and the reap: {took} ms"
+            );
+        }
+        let last = cell.word((root, &side), client, "/", &names, &["status", CELL_DATA]);
+        println!(
+            "down: a status through the front at the end: {}",
+            last.line()
+        );
+        assert_eq!(last.code, Some(0), "the last status: {}", last.line());
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends")
+    });
+    println!(
+        "down: the front saw {served} requests; the client was started {} times; the front's notes: {:?}",
+        side.text("front-calls").lines().count(),
+        side.text("front-log").lines().collect::<Vec<_>>()
+    );
+    ended_by_term(process);
+    let rows = rows(root, &ids);
+    println!("down: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
+    assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+#[test]
+fn the_three_names_send_a_word_only_where_they_name_the_words_own_root() {
+    use tod::forward::UNNAMED;
+    let (case, held, celled) = (
+        Case::new("named-root"),
+        Case::new("named-side"),
+        Case::new("named-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("named: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let process = plain(root, &side);
+    until("the start line", Duration::from_secs(60), || {
+        side.lines() > 0
+    });
+    let ids: Vec<String> = (0..5).map(|nth| format!("named-{nth}")).collect();
+    let level = (
+        posted(&side, &ids),
+        level_within(&side, Duration::from_secs(30)),
+    );
+    println!("named: posts and level {level:?}");
+    let link = "/srv/side/data-link";
+    std::os::unix::fs::symlink(CELL_DATA, side.dir.join("data-link"))
+        .expect("a link to the data directory");
+    let (front, region) = ("https://front.made/stage", "made-region-1");
+    let name = |served: &str, front: &str, region: &str| {
+        let values = [served, front, region].map(str::to_owned);
+        NAMES.into_iter().zip(values).collect::<Vec<_>>()
+    };
+    let whole = name(CELL_DATA, front, region);
+    let with_user = ["https://user", "front.made/stage"].join("@");
+    let cells = [
+        ("no name set", Vec::new(), "/", CELL_DATA, false),
+        (
+            "the root's name alone",
+            whole[..1].to_vec(),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        ("no region", whole[..2].to_vec(), "/", CELL_DATA, false),
+        ("no root named", whole[1..].to_vec(), "/", CELL_DATA, false),
+        (
+            "a front named for another directory",
+            name("/srv/side", front, region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "a front named for the service's root",
+            name("/srv/root", front, region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "the root named with a trailing slash",
+            name("/srv/root/var/tod/data/", front, region),
+            "/",
+            CELL_DATA,
+            true,
+        ),
+        (
+            "the root named through a dot",
+            name("/srv/root/var/tod/./data", front, region),
+            "/",
+            CELL_DATA,
+            true,
+        ),
+        (
+            "the root named by a relative path",
+            name("var/tod/data", front, region),
+            "/srv/root",
+            CELL_DATA,
+            true,
+        ),
+        (
+            "the word's root given by a relative path",
+            whole.clone(),
+            "/srv/root",
+            "var/tod/data",
+            true,
+        ),
+        (
+            "the root named through two dots",
+            name("/srv/root/var/tod/../tod/data", front, region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "the root named through a link",
+            name(link, front, region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "the word and the name both through the link",
+            name(link, front, region),
+            "/",
+            link,
+            true,
+        ),
+        (
+            "an address that is no https address",
+            name(CELL_DATA, "http://front.made/stage", region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "an address with a user part",
+            name(CELL_DATA, &with_user, region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "an address with a space",
+            name(CELL_DATA, "https://front.made/a b", region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "an empty address",
+            name(CELL_DATA, "", region),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "a region that opens with a dash",
+            name(CELL_DATA, front, "-made"),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "an empty region",
+            name(CELL_DATA, front, ""),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+        (
+            "a region with a space",
+            name(CELL_DATA, front, "made region"),
+            "/",
+            CELL_DATA,
+            false,
+        ),
+    ];
+    let halt = AtomicBool::new(false);
+    let sent = std::thread::scope(|scope| {
+        let served = scope.spawn(|| made_front(&side, &halt));
+        let mut sent = 0_usize;
+        for (label, names, at, path, forwarded) in &cells {
+            let say = |word: &str| cell.word((root, &side), &cell.client, at, names, &[word, path]);
+            let (status, pause) = (say("status"), say("pause"));
+            std::thread::sleep(Duration::from_millis(100));
+            let state = health_through(&side).ok().and_then(|read| read.paused);
+            println!(
+                "named: {label}: tod status: {}; tod pause: {}; the document reads paused={state:?}",
+                status.line(),
+                pause.line()
+            );
+            if *forwarded {
+                sent += 3;
+                let fits = status.code == Some(0) && pause.code == Some(0) && state == Some(true);
+                assert!(fits, "{label}: the words go through the front");
+                assert_eq!(say("resume").code, Some(0), "{label}: the resume");
+            } else {
+                let fits = status.ends(3, "status", UNNAMED) && pause.ends(3, "pause", UNNAMED);
+                assert!(
+                    fits && state == Some(false),
+                    "{label}: the words send nothing"
+                );
+            }
+        }
+        let other = cell.word(
+            (root, &side),
+            &cell.client,
+            "/",
+            &whole,
+            &["status", "/srv/root"],
+        );
+        println!(
+            "named: tod status on the service's root, the names set for its data: {}",
+            other.line()
+        );
+        let mut plain = Command::new(env!("CARGO_BIN_EXE_tod"));
+        plain.arg("status").arg(root).stdin(Stdio::null());
+        for name in NAMES {
+            plain.env_remove(name);
+        }
+        let plain = plain.output().expect("the built binary runs");
+        println!(
+            "named: the same word outside the cell, no name set: code={:?} err={:?}",
+            plain.status.code(),
+            String::from_utf8_lossy(&plain.stderr).replace(&root.display().to_string(), "<root>")
+        );
+        halt.store(true, Ordering::SeqCst);
+        assert_eq!(
+            served.join().expect("the front ends") as usize,
+            sent,
+            "the front's requests"
+        );
+        sent
+    });
+    let started = side.text("front-calls").lines().count();
+    println!("named: {sent} words went through the front; the client was started {started} times");
+    assert_eq!(started, sent, "the client starts for a named front alone");
+    ended_by_term(process);
+    let rows = rows(root, &ids);
+    println!("named: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
+    assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+#[test]
+fn a_service_that_ends_between_the_words_refused_lock_and_its_send_leaves_a_line_that_reads_true() {
+    use tod::forward::REFUSAL;
+    let (case, held, celled) = (
+        Case::new("ends-root"),
+        Case::new("ends-side"),
+        Case::new("ends-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("ends: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let names = front_names(CELL_DATA);
+    let say = |word: &str| cell.word((root, &side), &cell.client, "/", &names, &[word, CELL_DATA]);
+    let ids = |from: u64, to: u64| {
+        (from..to)
+            .map(|nth| format!("ends-{nth}"))
+            .collect::<Vec<_>>()
+    };
+    let stands = |name: &str| side.dir.join(name).exists();
+    let gate = |on: bool| {
+        mark(&side, "client-at-gate", None);
+        mark(&side, "client-go", None);
+        mark(&side, "client-gate", on.then_some(""));
+    };
+    let up = |nth: usize| {
+        let process = plain(root, &side);
+        until("the start line", Duration::from_secs(60), || {
+            side.lines() >= nth
+        });
+        process
+    };
+    let reads = |label: &str| {
+        let read = health_through(&side).map(|read| read.line());
+        println!("ends: {label}: the document {read:?}");
+    };
+    let paused = |said: &Heard, word: &str| {
+        said.code == Some(0) && said.out.first().is_some_and(|line| line.contains(word))
+    };
+    let halt = AtomicBool::new(false);
+    let first = up(1);
+    std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        println!(
+            "ends: posts {:?} level {:?}",
+            posted(&side, &ids(0, 10)),
+            level_within(&side, CALL * 6)
+        );
+
+        gate(true);
+        let word = scope.spawn(|| say("pause"));
+        until("the client stands at its gate", CALL * 6, || {
+            stands("client-at-gate")
+        });
+        ended_by_term(first);
+        mark(&side, "client-go", Some(""));
+        let said = word.join().expect("the word ends");
+        gate(false);
+        println!(
+            "ends: A, the service ended ahead of the send and stayed down: tod pause: {}",
+            said.line()
+        );
+        assert!(said.ends(1, "pause", REFUSAL), "A: {}", said.line());
+        let (status, again) = (say("status"), say("pause"));
+        println!(
+            "ends: A, the next words on the root, now free: tod status: {}",
+            status.line()
+        );
+        println!("ends: A, tod pause again: {}", again.line());
+        assert!(
+            paused(&status, "paused=no") && paused(&again, "paused=yes"),
+            "A: the next words"
+        );
+        let second = up(2);
+        let shown = shown_within(&side, CALL * 2, |read| read.paused == Some(true));
+        println!("ends: A, the next service read paused {shown:?} ms behind its start line");
+        println!(
+            "ends: A, posts under the pause {:?}",
+            posted(&side, &ids(10, 15))
+        );
+        let resumed = say("resume");
+        println!(
+            "ends: A, tod resume through the front: {}; level {:?}",
+            resumed.line(),
+            level_within(&side, CALL * 6)
+        );
+        assert!(paused(&resumed, "paused=no"), "A: the resume");
+
+        gate(true);
+        let word = scope.spawn(|| say("pause"));
+        until("the client stands at its gate", CALL * 6, || {
+            stands("client-at-gate")
+        });
+        ended_by_term(second);
+        let third = up(3);
+        mark(&side, "client-go", Some(""));
+        let said = word.join().expect("the word ends");
+        gate(false);
+        println!(
+            "ends: B, a new service stood ahead of the send: tod pause: {}",
+            said.line()
+        );
+        reads("B");
+        assert!(paused(&said, "paused=yes"), "B: {}", said.line());
+        assert!(paused(&say("resume"), "paused=no"), "B: the resume");
+        println!(
+            "ends: B, posts {:?} level {:?}",
+            posted(&side, &ids(15, 20)),
+            level_within(&side, CALL * 6)
+        );
+
+        mark(&side, "front-waits", Some(""));
+        mark(&side, "front-loses-answer", Some(""));
+        let word = scope.spawn(|| say("pause"));
+        until("the front holds the answer", CALL * 6, || {
+            stands("front-at-wait")
+        });
+        ended_by_term(third);
+        mark(&side, "front-release", Some(""));
+        let said = word.join().expect("the word ends");
+        for name in [
+            "front-waits",
+            "front-loses-answer",
+            "front-at-wait",
+            "front-release",
+        ] {
+            mark(&side, name, None);
+        }
+        println!(
+            "ends: C, the service ended behind the command and ahead of the answer: tod pause: {}",
+            said.line()
+        );
+        assert!(said.ends(1, "pause", REFUSAL), "C: {}", said.line());
+        let status = say("status");
+        println!(
+            "ends: C, the next word on the root, now free: tod status: {}",
+            status.line()
+        );
+        assert!(paused(&status, "paused=yes"), "C: the pause stands");
+
+        let other = File::open(data(root)).expect("the data directory opens");
+        other
+            .try_lock()
+            .expect("the case holds the root as a second command would");
+        let said = say("status");
+        drop(other);
+        println!(
+            "ends: D, another command holds the stopped root: tod status: {}",
+            said.line()
+        );
+        assert!(said.ends(1, "status", REFUSAL), "D: {}", said.line());
+        let resumed = say("resume");
+        println!("ends: D, tod resume on the free root: {}", resumed.line());
+        assert!(paused(&resumed, "paused=no"), "D: the resume");
+        let fourth = up(4);
+        println!(
+            "ends: posts {:?} level {:?}",
+            posted(&side, &ids(20, 25)),
+            level_within(&side, CALL * 6)
+        );
+        reads("at the end");
+        halt.store(true, Ordering::SeqCst);
+        let served = front.join().expect("the front ends");
+        println!(
+            "ends: the front saw {served} requests: {:?}",
+            side.text("front-log").lines().collect::<Vec<_>>()
+        );
+        ended_by_term(fourth);
+    });
+    let keys = ids(0, 25);
+    let rows = rows(root, &keys);
+    println!(
+        "ends: rows {}; left under the cell's scratch: {}",
+        rows.line(),
+        cell.left()
+    );
+    assert!(rows.whole(keys.len()), "the root's rows: {}", rows.line());
+    assert_eq!(cell.left(), 0, "a call leaves nothing under its scratch");
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+#[test]
+fn a_front_named_for_the_root_of_one_service_that_reaches_another_answers_as_that_root() {
+    let (case, held, celled) = (
+        Case::new("mix-root"),
+        Case::new("mix-side"),
+        Case::new("mix-cell"),
+    );
+    let (other_case, other_held) = (Case::new("mix-other-root"), Case::new("mix-other-side"));
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let (other_root, other) = (
+        other_case.root(),
+        Side::new(other_held.root(), other_case.root()),
+    );
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("mix: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let (first, second) = (plain(root, &side), plain(other_root, &other));
+    until("the start lines", Duration::from_secs(60), || {
+        side.lines() > 0 && other.lines() > 0
+    });
+    let ids = |name: &str| {
+        (0..3)
+            .map(|nth| format!("mix-{name}-{nth}"))
+            .collect::<Vec<_>>()
+    };
+    let (here, there) = (ids("here"), ids("there"));
+    println!(
+        "mix: posts {:?} and {:?}",
+        posted(&side, &here),
+        posted(&other, &there)
+    );
+    let level = (
+        level_within(&side, CALL * 6),
+        level_within(&other, CALL * 6),
+    );
+    println!("mix: level {level:?}");
+    let names = front_names(CELL_DATA);
+    let halt = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&other, &halt));
+        let say = |word: &str| {
+            cell.word(
+                (root, &other),
+                &cell.client,
+                "/",
+                &names,
+                &[word, CELL_DATA],
+            )
+        };
+        let paused = |side: &Side| health_through(side).ok().and_then(|read| read.paused);
+        let (status, pause) = (say("status"), say("pause"));
+        std::thread::sleep(Duration::from_millis(100));
+        let stands = (paused(&side), paused(&other));
+        let direct = word_through(&side, "status", None).map(|said| said.out);
+        println!("mix: tod status on the first root: {}", status.line());
+        println!("mix: tod pause on the first root: {}", pause.line());
+        println!(
+            "mix: the documents read paused: the first service {:?}, the other {:?}",
+            stands.0, stands.1
+        );
+        println!("mix: a status of the first service through its own endpoint: {direct:?}");
+        assert_eq!(pause.code, Some(0), "the pause: {}", pause.line());
+        assert_eq!(
+            stands,
+            (Some(false), Some(true)),
+            "the pause stands at the other service"
+        );
+        assert_eq!(say("resume").code, Some(0), "the resume");
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends");
+    });
+    ended_by_term(first);
+    ended_by_term(second);
+    let (rows_here, rows_there) = (rows(root, &here), rows(other_root, &there));
+    println!("mix: rows {} and {}", rows_here.line(), rows_there.line());
+    assert!(rows_here.whole(3) && rows_there.whole(3), "the roots' rows");
+    for case in [case, held, celled, other_case, other_held] {
+        case.finish();
+    }
+}
+
+fn files_under(dir: &Path, base: &Path, found: &mut Vec<String>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files_under(&path, base, found);
+        } else if let Ok(below) = path.strip_prefix(base) {
+            let name = below.display().to_string();
+            let call = name.split('/').next().unwrap_or_default().len();
+            found.push(format!("<call>{}", &name[call..]));
+        }
+    }
+}
+
+#[test]
+fn a_word_that_a_signal_ends_while_its_client_runs_can_still_send_its_command() {
+    let (case, held, celled) = (
+        Case::new("cut-root"),
+        Case::new("cut-side"),
+        Case::new("cut-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("cut: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    let process = plain(root, &side);
+    until("the start line", Duration::from_secs(60), || {
+        side.lines() > 0
+    });
+    let ids: Vec<String> = (0..5).map(|nth| format!("cut-{nth}")).collect();
+    let level = (posted(&side, &ids), level_within(&side, CALL * 6));
+    println!("cut: posts and level {level:?}");
+    let names = front_names(CELL_DATA);
+    let halt = AtomicBool::new(false);
+    let paused = || health_through(&side).ok().and_then(|read| read.paused);
+    let gate = |on: bool| {
+        mark(&side, "client-at-gate", None);
+        mark(&side, "client-go", None);
+        mark(&side, "client-gate", on.then_some(""));
+    };
+    std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        for (name, signal) in [("SIGTERM", support::SIGTERM), ("SIGINT", 2), ("SIGKILL", 9)] {
+            gate(true);
+            let words = ["pause", CELL_DATA];
+            let mut command = cell.command((root, &side), &cell.client, "/", &names, &words);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let word = command.spawn().expect("the word starts");
+            until("the client stands at its gate", CALL * 6, || {
+                side.dir.join("client-at-gate").exists()
+            });
+            assert!(support::signal(word.id(), signal), "the signal is sent");
+            let output = word.wait_with_output().expect("the word is reaped");
+            let (at_once, left) = (paused(), cell.left());
+            std::thread::sleep(Duration::from_millis(500));
+            let later = paused();
+            mark(&side, "client-go", Some(""));
+            let shown = shown_within(&side, CALL * 2, |read| read.paused == Some(true));
+            println!(
+                "cut: {name} to the word while its client stood at the gate: the word ended by signal \
+                 {:?} and printed {} bytes; the document read paused={at_once:?} at once and {later:?} \
+                 500 ms on; entries under the scratch: {left}; behind the client's go the document read \
+                 paused {shown:?} ms on",
+                output.status.signal(),
+                output.stdout.len() + output.stderr.len()
+            );
+            assert_eq!(
+                output.status.signal(),
+                Some(signal),
+                "the word ends by its signal"
+            );
+            assert_eq!(
+                (at_once, later),
+                (Some(false), Some(false)),
+                "nothing is sent yet"
+            );
+            assert!(shown.is_some(), "the ended word's client sends the command");
+            gate(false);
+            let back = cell.word(
+                (root, &side),
+                &cell.client,
+                "/",
+                &names,
+                &["resume", CELL_DATA],
+            );
+            assert_eq!(back.code, Some(0), "the resume: {}", back.line());
+        }
+        let (scratch, mut found) = (cell.dir.join("var/tmp"), Vec::new());
+        files_under(&scratch, &scratch, &mut found);
+        println!("cut: what the three ended words left under the scratch: {found:?}");
+        assert_eq!(
+            cell.left(),
+            3,
+            "each ended word leaves its call's directory"
+        );
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends");
+    });
+    ended_by_term(process);
+    let rows = rows(root, &ids);
+    println!("cut: rows {}", rows.line());
+    assert!(rows.whole(ids.len()), "the root's rows: {}", rows.line());
+    case.finish();
+    held.finish();
+    celled.finish();
+}
+
+#[test]
+fn a_task_at_the_restart_bound_is_cancelled_by_the_binarys_word_through_the_front() {
+    if !long_walk() {
+        return;
+    }
+    let (case, held, celled) = (
+        Case::new("stand-root"),
+        Case::new("stand-side"),
+        Case::new("stand-cell"),
+    );
+    let (root, side) = (case.root(), Side::new(held.root(), case.root()));
+    let Some(cell) = Cell::new(celled.root(), &side) else {
+        println!("stand: this host makes no private mount namespace; the case ran nothing");
+        return;
+    };
+    build(root, &side);
+    let began = now_ms();
+    side.put(DIES, "");
+    for grant in 1..=tod_core::verbs::RESTART_BOUND {
+        let mut process = start(root, &side);
+        if grant == 1 {
+            let posted = side.call(&post("/v1/intake", &event("stand-one")));
+            println!(
+                "stand: the one post read {:?}",
+                posted.map(|(code, _)| code)
+            );
+        }
+        let status = process.wait().expect("the child that dies at its claim");
+        println!(
+            "stand: grant={grant} at_ms={} the service left with {status}",
+            now_ms() - began
+        );
+        assert_eq!(status.code(), Some(DIED), "the child died at a claim");
+    }
+    fs::remove_file(side.dir.join(DIES)).expect("the mark goes");
+    let process = start(root, &side);
+    let names = front_names(CELL_DATA);
+    let say = |words: &[&str]| cell.word((root, &side), &cell.client, "/", &names, words);
+    let halt = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let front = scope.spawn(|| made_front(&side, &halt));
+        let hex =
+            |word: &str| word.len() == 32 && word.bytes().all(|byte| byte.is_ascii_hexdigit());
+        let mut id = None;
+        for read in 0..knob("TOD_BOUND_READS", 14) {
+            let said = say(&["status", CELL_DATA]);
+            let alert = said.out.iter().find(|line| line.contains("kind=restarts"));
+            let words = alert.map(|line| line.split(['=', ' ']).filter(|word| hex(word)));
+            id = words.and_then(|mut words| words.next().map(str::to_owned));
+            println!(
+                "stand: read {read} at_ms={}: tod status: {}",
+                now_ms() - began,
+                said.line()
+            );
+            if id.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let id = id.expect("the restart alert names the task");
+        let cancelled = say(&["cancel", CELL_DATA, &id]);
+        println!("stand: tod cancel by the alert's id: {}", cancelled.line());
+        assert_eq!(cancelled.code, Some(0), "the cancel through the front");
+        println!(
+            "stand: tod cancel again: {}",
+            say(&["cancel", CELL_DATA, &id]).line()
+        );
+        println!(
+            "stand: tod status behind the cancel: {}",
+            say(&["status", CELL_DATA]).line()
+        );
+        let posted = side.call(&post("/v1/intake", &event("stand-two")));
+        let level = level_within(&side, CALL * 6);
+        println!(
+            "stand: a post behind the cancel read {:?}; level {level:?}",
+            posted.map(|(code, _)| code)
+        );
+        println!(
+            "stand: tod status at rest: {}",
+            say(&["status", CELL_DATA]).line()
+        );
+        halt.store(true, Ordering::SeqCst);
+        front.join().expect("the front ends");
+    });
+    ended_by_term(process);
+    let rows = rows(root, &["stand-one".to_owned(), "stand-two".to_owned()]);
+    println!(
+        "stand: rows {}; left under the cell's scratch: {}",
+        rows.line(),
+        cell.left()
+    );
+    assert_eq!(
+        (rows.events, rows.tasks, rows.done),
+        (2, 2, 1),
+        "{}",
+        rows.line()
+    );
+    assert_eq!(rows.faults, [0, 1, 0, 0, 0], "{}", rows.line());
+    case.finish();
+    held.finish();
+    celled.finish();
 }
