@@ -72,10 +72,7 @@
 //! place, so they observe neither condition.
 //! The promise holds for an adopted connection on a private cache and the engine's default file system,
 //! and, beyond those conditions, with four limits. Where an earlier sync of a compartment's log failed,
-//! the kernel can have marked the log's pages clean. On the first put beside a nonempty log,
-//! `rewrite` writes the bytes it reads and syncs the log before `empty` copies a frame. If the kernel evicts
-//! a clean page after SQLite indexes its frames but before `rewrite` reads it, `empty` can copy older bytes
-//! from the device into the database and lose previously acknowledged payloads without a power loss.
+//! the kernel can have marked the log's pages clean.
 //! A checkpoint pass that ends before the log's live end, because it stopped at a reader's mark
 //! or because another connection committed while it ran, advances the log's backfill mark with no sync of
 //! the compartment's file. Where writeback of that pass's pages then failed, as a later failed sync of the
@@ -115,9 +112,10 @@
 //! compartment through the write path of `put`. Of a batch's payloads that are new at the write lock, all are
 //! stored or none, and no earlier blob changes; the sentence is scoped as a put's "whole or absent", to a failed
 //! step and a killed process. An empty batch answers `Ok` with no hash and makes no engine or filesystem call, on a
-//! quarantined handle too. A quarantined handle answers a batch that holds a payload with the same `Unavailable`
-//! without hashing a payload. A batch that holds a payload opens or builds the compartment's file and runs the
-//! handle's first-use syncs through the path `put` uses, then probes each payload outside a transaction. The probe
+//! quarantined handle too. A quarantined handle returns `Unavailable` for a nonempty batch before hashing its
+//! payloads. A nonempty batch opens or builds the compartment's file. The first put or nonempty batch syncs the
+//! root. Under `Full`, the first successful `first_use` syncs the log, including when a `get` or `get_within`
+//! runs it before the batch. The batch then probes each payload outside a transaction. The probe
 //! is advice: where the file holds every payload, the batch takes no write lock, commits nothing and answers the
 //! hashes. Otherwise the payloads the probe found unstored, in input order, take one `BEGIN IMMEDIATE` transaction
 //! at the handle's `synchronous` level, each its upsert and a second probe of the written row, and one `COMMIT`;
@@ -196,7 +194,8 @@
 //! frames until a checkpoint completes, except the frames of a pass that ended before the log's live end,
 //! the second limit above. From the quarantine on, each put of the handle, in
 //! every compartment, returns `Unavailable` before any engine or filesystem call, while `get` still
-//! answers and [`FsBlobStore::fault`] names the first error. A failed sync of the root or its parent leaves the
+//! answers and [`FsBlobStore::fault`] names the first error. Where the fault's step is one of `FIRST_USE`, a `get`
+//! of a compartment whose entry is not `used` returns that quarantine ahead of any open. A failed sync of the root or its parent leaves the
 //! caller the duty stated under "Order for callers".
 //! At the first-use checkpoint, `Pass::Held` and engine errors of class `ErrorClass::Busy` leave the handle usable; all other engine errors from the checkpoint quarantine the handle.
 //! Before the first-use checkpoint, `rewrite` quarantines the handle if a log read, write, or sync fails.
@@ -223,7 +222,9 @@
 //! The engine creates a log or index under the umask and the access list, and right after sets 0600 through
 //! its handle; before the engine opens a compartment's file, the lazy open gives 0600 by path to an empty
 //! log or index of one link at another mode without a group or other bit, which a process killed between
-//! those two steps leaves, 0000 included. The adapter opens the log alone beside the engine: the repair
+//! those two steps leaves, 0000 included. The adapter opens the log, and `Share::header` opens the index into
+//! its file's `INDEXES` entry. Dropping the file's last `Share` closes the index descriptor. A `Compartment`
+//! drops its `connection` ahead of its `share`. The repair
 //! compares a second metadata read with the first and changes the mode by path, since closing any
 //! descriptor of the index would release the locks this process's connections hold on it. Two effects
 //! remain. Between the engine's create and its mode change, another connection's open of the compartment
@@ -234,8 +235,8 @@
 //! `run_user()`. The lazy open returns `Unsupported` at `WRITES` if a `-wal` file checked for `protected`
 //! lacks owner-read permission.
 //!
-//! Where `!entry.synced` and `self.durability == Durability::Full`, `write` opens the `-wal` entry through
-//! `log_entry`.
+//! Where `!entry.synced`, `!entry.used` and `self.durability == Durability::Full`, `write` calls `first_use`,
+//! which opens the `-wal` entry through `log_entry`.
 
 #![forbid(unsafe_code)]
 
@@ -253,6 +254,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::Connection;
@@ -290,6 +292,7 @@ pub struct FsBlobStore {
     /// The root's handle, which `create` synced and `open` opened before it read the marker, or the fault of
     /// its failed open.
     root_handle: Result<File, Fault>,
+    puts: AtomicU64,
     state: Mutex<State>,
 }
 
@@ -310,13 +313,16 @@ struct Compartment {
     /// `synced` records whether this handle has synced the root, and under `Full` the compartment's log,
     /// since it opened the compartment.
     synced: bool,
+    used: bool,
     /// The file's page size, which admission reads ahead of the page cap, at least the engine's smallest page
     /// of 512 bytes.
     page: u64,
     /// Under `Durability::Full`, `close` holds the deferred checkpoint-on-close setting when admission finds a
-    /// nonempty WAL. The first put restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
+    /// nonempty WAL. `first_use` restores `NO_CHECKPOINT_ON_CLOSE` from `close`; `true` disables the close
     /// checkpoint.
     close: Option<bool>,
+    /// Fields drop in declaration order, so `connection` closes before `share` drops.
+    share: Option<file::Share>,
 }
 
 impl std::fmt::Debug for FsBlobStore {
@@ -336,6 +342,7 @@ impl FsBlobStore {
             sync: File::sync_all,
             remove: |path| fs::remove_file(path),
             root_handle,
+            puts: AtomicU64::new(0),
             state: Mutex::new(State {
                 open: BTreeMap::new(),
                 fault: None,
@@ -362,6 +369,13 @@ impl FsBlobStore {
     #[must_use]
     pub fn root_fault(&self) -> Option<Fault> {
         self.root_handle.as_ref().err().copied()
+    }
+
+    /// This handle counts each `put_bytes` and `put_batch_bytes` call once at entry, so an empty batch and a
+    /// quarantined call count too.
+    #[must_use]
+    pub fn puts(&self) -> u64 {
+        self.puts.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
