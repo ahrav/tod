@@ -168,3 +168,53 @@ pub fn next(dir: PathBuf, lay: Lay, same: bool) {
     cells.push(row_of(&made).grants_since_step.to_string());
     println!("{}", cells.join("\t"));
 }
+
+fn wall_millis() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
+
+/// `next_by_the_wall` moves the store's clock with the system's clock from the time in the directory's epoch file, calls `claim` every 5 ms and prints one line `found`: the row, the count of `LeaseHeld` answers, the lease's expiry, the store's time at the grant, the real milliseconds since the epoch file and the row behind the grant.
+pub fn next_by_the_wall(dir: PathBuf, lay: Lay) {
+    let epoch = std::fs::read_to_string(dir.join(crate::play::EPOCH)).unwrap_or_default();
+    let epoch: u64 = epoch.trim().parse().unwrap_or_else(|_| wall_millis());
+    let made = set(lay, &Store::Kept(dir), &ports());
+    let Hands {
+        peer,
+        task,
+        clock,
+        store,
+        ..
+    } = hands(&made.gate);
+    let (caller, second) = {
+        let backed = made.gate.backed().expect("a gate over the kernel");
+        let world = backed.world();
+        (world.kernel_worker(), world.peer_worker())
+    };
+    let mut moved = 0;
+    let mut follow = || {
+        let since = wall_millis().saturating_sub(epoch);
+        clock.advance(since.saturating_sub(moved));
+        moved = moved.max(since);
+        since
+    };
+    let found = row_of(&made);
+    let expiry = found.lease_expires_at.map_or(0, |at| at.as_millis());
+    let mut held = 0_u64;
+    let (answer, since) = loop {
+        let since = follow();
+        match peer.claim(task) {
+            Err(KernelError::LeaseHeld) => held += 1,
+            other => break (answer(&other), since),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let now = store.now().map_or(0, |now| now.as_millis());
+    println!(
+        "found\t{}\t{held}\t{expiry}\t{answer}\t{now}\t{since}\t{}",
+        facts(&found, caller, second),
+        facts(&row_of(&made), caller, second)
+    );
+}

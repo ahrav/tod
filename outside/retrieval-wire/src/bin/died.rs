@@ -303,12 +303,17 @@ fn main() {
         let lay = child::lay(kept, home, pause);
         return match mode.as_str() {
             "caller" => child::caller(dir, lay, Some(last).filter(|halt| halt != "-")),
+            _ if last == "wall" => child::next_by_the_wall(dir, lay),
             _ => child::next(dir, lay, last == "same"),
         };
     }
+    if mode == "wall" && Path::new(&dir).is_dir() {
+        let plays = args.next().and_then(|text| text.parse().ok()).unwrap_or(4);
+        return wall(&dir, plays);
+    }
     if mode != "plays" || !Path::new(&dir).is_dir() {
         eprintln!(
-            "died plays <directory> <plays a cell> <seed> <provider micros> <plays a place> [kept]"
+            "died plays <directory> <plays a cell> <seed> <provider micros> <plays a place> [kept] | died wall <directory> <plays>"
         );
         return;
     }
@@ -326,4 +331,28 @@ fn main() {
             cell(&mut run, lay, plays, each, &mut rng);
         }
     }
+}
+
+fn wall(root: &Path, plays: u64) {
+    println!(
+        "wall\tplay\tthe caller's trail ends at\tthe row as found: exposed\tread_private\tstate\tholder\ttoken\tthe lease's expiry\tgrants since a step\tclaims answered LeaseHeld\tthe lease's expiry\tthe claim that ended the wait\tthe store's clock at that claim\treal milliseconds since the store was built\tthe row behind it: exposed\tread_private\tstate\tholder\ttoken\tthe lease's expiry\tgrants since a step"
+    );
+    let lay = child::lay(1, false, 0);
+    let death = Death::At("kept".to_owned());
+    std::thread::scope(|scope| {
+        let each = |n: u64| {
+            let dir = root.join(format!("died-wall-{}-{n}", std::process::id()));
+            let death = &death;
+            scope.spawn(move || (n, play::play_as(&dir, lay, death, "wall", &[])))
+        };
+        let threads: Vec<_> = (0..plays).map(each).collect();
+        for thread in threads {
+            let Ok((n, made)) = thread.join() else {
+                continue;
+            };
+            let last = made.marks.last().cloned().unwrap_or_default();
+            let found = made.found.get(1..).unwrap_or_default().join("\t");
+            println!("wall\t{n}\t{last}\t{found}\t{}", made.next_error);
+        }
+    });
 }

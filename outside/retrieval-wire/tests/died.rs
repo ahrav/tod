@@ -81,3 +81,34 @@ fn a_caller_killed_at_each_place_hands_nothing_on_that_the_task_row_lacks() {
         assert_eq!((column(same, 8), column(same, 16)), ("1", "1"), "{same}");
     }
 }
+
+#[test]
+fn the_judge_is_red_for_a_caller_that_puts_exposed_behind_its_hand_on() {
+    let out = Command::new(env!("CARGO_BIN_EXE_died"))
+        .args([
+            "plays",
+            env!("CARGO_TARGET_TMPDIR"),
+            "0",
+            "1",
+            "0",
+            "1",
+            "1",
+        ])
+        .env("DIED_LATE", "1")
+        .output()
+        .expect("the program starts");
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).expect("the output is text");
+    let rows = rows(&text);
+    let fault = "evidence left the caller and the row holds no exposed 1";
+    for stand in ["apart", "at home"] {
+        for death in ["killed at handed", "killed at put"] {
+            let late = row(&rows, stand, death, "a second worker");
+            assert_eq!((column(late, 8), column(late, 11)), ("0", "1"), "{late}");
+            assert_eq!(column(late, 21), fault, "{late}");
+        }
+        let ahead = row(&rows, stand, "killed at result", "a second worker");
+        assert_eq!((column(ahead, 8), column(ahead, 10)), ("0", "1"), "{ahead}");
+        assert_eq!(column(ahead, 21), "none", "{ahead}");
+    }
+}

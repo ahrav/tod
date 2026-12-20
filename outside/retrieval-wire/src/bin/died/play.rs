@@ -3,7 +3,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use retrieval_wire::gate::kernel::LEASES;
 use retrieval_wire::gate::shelf::Store;
@@ -11,6 +11,8 @@ use retrieval_wire::live::{Lay, set};
 use tod_store_sqlite::FILE_NAME;
 
 use crate::child;
+
+pub const EPOCH: &str = "epoch.txt";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Death {
@@ -69,11 +71,23 @@ fn clear(dir: &Path) {
         let _ = std::fs::remove_file(dir.join(format!("{FILE_NAME}{suffix}")));
     }
     let _ = std::fs::remove_file(dir.join(LEASES));
+    let _ = std::fs::remove_file(dir.join(EPOCH));
     let _ = std::fs::remove_dir(dir);
 }
 
 pub fn play(dir: &Path, lay: Lay, death: &Death, same: bool, contents: &[String]) -> Play {
+    let who = if same { "same" } else { "peer" };
+    play_as(dir, lay, death, who, contents)
+}
+
+fn wall_millis() -> u128 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis())
+}
+
+pub fn play_as(dir: &Path, lay: Lay, death: &Death, who: &str, contents: &[String]) -> Play {
     drop(set(lay, &Store::Kept(dir.to_path_buf()), &child::ports()));
+    let _ = std::fs::write(dir.join(EPOCH), wall_millis().to_string());
     let exe = std::env::current_exe().expect("the program's own path");
     let halt = match death {
         Death::At(place) => place.clone(),
@@ -130,7 +144,6 @@ pub fn play(dir: &Path, lay: Lay, death: &Death, same: bool, contents: &[String]
     (made.signal, made.code) = (status.signal(), status.code());
     let _ = reader.join();
     made.out = taker.join().unwrap_or_default();
-    let who = if same { "same" } else { "peer" };
     let next = Command::new(&exe)
         .arg("next")
         .args(args(dir, lay))
