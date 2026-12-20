@@ -9434,6 +9434,24 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
     let copied = shell(&format!("cp -a {} {}", shown(&data(root)), shown(&copy)));
     assert!(copied, "{label}: the copy of the stopped root");
     let in_copy = ids.clone();
+    let last = knob("TOD_RESTORE_LAST", 40);
+    {
+        let process = start(root, &side);
+        let taken = std::sync::atomic::AtomicU64::new(0);
+        ids.extend(burst_of(&side, "last", last, &taken));
+        until("the last arrivals end", Duration::from_secs(120), || {
+            ended_by_the_notes(&side) >= last && at_rest(&side)
+        });
+        ended_by_term(process);
+    }
+    let late = held.root().join("copy-late");
+    let late_made = shell(&format!("cp -a {} {}", shown(&data(root)), shown(&late)));
+    assert!(late_made, "{label}: the copy behind the last start");
+    let in_late = ids.clone();
+    println!(
+        "{label}: c: a copy behind a start that took {last} arrivals: logs={:?}",
+        log_bytes(root)
+    );
     let mut lost: Vec<String> = Vec::new();
     for nth in 0..3 {
         let id = format!("behind-the-copy-{nth}");
@@ -9556,6 +9574,7 @@ fn a_put_back_by_hand_keeps_each_start_and_word_off_the_root_while_its_entry_sta
     let sources = [
         ("behind one arrival", &copy, &in_copy),
         ("behind the feed", &busy, &in_busy),
+        ("behind a start that took the last arrivals", &late, &in_late),
     ];
     let variants = [
         "whole",
