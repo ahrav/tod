@@ -14,17 +14,18 @@ mod p5_model;
 use std::sync::{Arc, Mutex};
 
 use tod_core::port_error::{PortError, PortErrorKind};
-use tod_core::ports::blob_store::BlobStore;
+use tod_core::ports::blob_store::{BlobStore, BoundedBlob, InMemoryBlobStore};
 use tod_core::ports::intake::{Arrival, COMMIT_BOUND};
 use tod_core::ports::record_store::{InMemoryRecordStore, Record, RecordStore};
 use tod_core::records::{
-    CompartmentId, ContentHash, DeliveryKey, EventId, EventKind, Key, MAX_BODY_LEN, ScopeId,
-    SourceCursor, SourceId, SubjectId, Timestamp, WorkerId,
+    CompartmentId, ContentHash, DeliveryKey, EventId, EventKind, EventStatus, Key, MAX_BODY_LEN,
+    ScopeId, SourceCursor, SourceId, SubjectId, Timestamp, WorkerId,
 };
+use tod_core::verbs::{Step, StepEnd};
 use tod_kernel::{Kernel, KernelError};
 
 use p5_model::Draws;
-use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked};
+use support::{Hooked, Rig, STALE_AFTER_MS, START, arrival, locked, wait_on};
 
 const LOOKUP: Timestamp = Timestamp::from_millis(START + 500);
 
@@ -48,6 +49,7 @@ enum Call {
     Batch(CompartmentId, Vec<Vec<u8>>, usize),
     Put(CompartmentId, Vec<u8>),
     Get(CompartmentId, ContentHash),
+    GetWithin(CompartmentId, ContentHash, u64),
 }
 
 struct Batches {
@@ -55,6 +57,7 @@ struct Batches {
     records: InMemoryRecordStore,
     source: SourceId,
     answer: Mutex<Answer>,
+    presence: Mutex<Option<PortErrorKind>>,
     calls: Mutex<Vec<Call>>,
 }
 
@@ -71,6 +74,19 @@ impl BlobStore for Batches {
     ) -> Result<Option<Vec<u8>>, PortError> {
         locked(&self.calls).push(Call::Get(compartment, *hash));
         self.inner.get(compartment, hash)
+    }
+
+    fn get_within(
+        &self,
+        compartment: CompartmentId,
+        hash: &ContentHash,
+        bound: u64,
+    ) -> Result<BoundedBlob, PortError> {
+        locked(&self.calls).push(Call::GetWithin(compartment, *hash, bound));
+        if let Some(kind) = *locked(&self.presence) {
+            return Err(PortError::new(kind, "a scripted read failure"));
+        }
+        self.inner.get_within(compartment, hash, bound)
     }
 
     fn put_batch(
@@ -129,6 +145,7 @@ fn fixture() -> Fixture {
         records: rig.worker_store(),
         source: rig.source.clone(),
         answer: Mutex::new(Answer::Sound),
+        presence: Mutex::default(),
         calls: Mutex::default(),
     });
     ports.blob_store = batches.clone();
@@ -435,6 +452,176 @@ fn a_failed_or_miscounted_first_batch_fails_the_call_and_commits_no_record() {
         assert_eq!(
             kernel.pending_events(&rig.source).map(|ids| ids.len()),
             Ok(pending)
+        );
+    }
+}
+
+#[test]
+fn a_lost_payload_comes_back_with_a_repeat_of_the_same_bytes_and_other_bytes_bring_nothing() {
+    let rig = Rig::new();
+    let lost = rig.take_in(arrival("goal"));
+    let task = rig.kernel.bind(lost).unwrap().expect("a new task");
+    let lease = rig.kernel.claim(task).unwrap();
+    let empty = Arc::new(InMemoryBlobStore::new());
+    let (mut ports, _) = rig.worker_ports();
+    let batches = Arc::new(Batches {
+        inner: empty.clone(),
+        records: rig.worker_store(),
+        source: rig.source.clone(),
+        answer: Mutex::new(Answer::Sound),
+        presence: Mutex::default(),
+        calls: Mutex::default(),
+    });
+    ports.blob_store = batches.clone();
+    let kernel = Kernel::new(ports, WorkerId::mint(rig.at(), rig.draw()).unwrap());
+    let home = CompartmentId::of(rig.scope);
+    let hash = ContentHash::of(b"goal");
+    let event = rig.event(lost);
+    assert_eq!((event.compartment, event.payload_hash), (home, hash));
+    let read = || Call::GetWithin(home, hash, 0);
+    let shared = rig.correlation();
+    let step = || {
+        let wait = wait_on(shared, START + 2_000);
+        Step::new(vec![lost], vec![wait], vec![], StepEnd::Continue)
+    };
+    let kind = EventKind::new("build").unwrap();
+    let key = DeliveryKey::new("goal").unwrap();
+    let other = Arrival::new(key, kind, vec![], b"other bytes".to_vec());
+    rig.ports.intake().push(&rig.source, other);
+    let outcome = kernel.intake(&rig.source, 8).expect("the repeat is taken");
+    assert_eq!((outcome.stored, outcome.duplicates), (Vec::new(), 1));
+    assert_eq!(
+        *locked(&batches.calls),
+        [read()],
+        "a repeat with other bytes is one bounded read of the event's payload and no batch"
+    );
+    assert_eq!(empty.get(home, &hash), Ok(None), "the payload stays lost");
+    assert_eq!(rig.event_status(lost), EventStatus::Pending);
+    assert_eq!(
+        kernel.commit_step(&lease, step()),
+        Err(KernelError::PayloadMissing)
+    );
+    assert_eq!(rig.event_status(lost), EventStatus::Pending);
+
+    push(&rig, &["goal", "next"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the repeat and the new delivery are taken");
+    assert_eq!(outcome.duplicates, 1);
+    let [new] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one new delivery", outcome.stored);
+    };
+    assert_eq!(
+        *locked(&batches.calls),
+        [
+            read(),
+            Call::Get(home, hash),
+            read(),
+            Call::Batch(home, vec![b"next".to_vec(), b"goal".to_vec()], 1),
+        ],
+        "behind the guard's read, one bounded read and one batch of the new payload and then the lost one"
+    );
+    assert_eq!(rig.event(new).payload_hash, ContentHash::of(b"next"));
+    assert_eq!(empty.get(home, &hash), Ok(Some(b"goal".to_vec())));
+    assert_eq!(kernel.commit_step(&lease, step()), Ok(()));
+    assert_eq!(rig.event_status(lost), EventStatus::Handled);
+}
+
+#[test]
+fn a_repeat_of_an_event_in_another_compartment_than_the_cursor_s_puts_nothing() {
+    let Fixture {
+        rig,
+        kernel,
+        batches,
+        compartment,
+        ..
+    } = fixture();
+    push(&rig, &["a"]);
+    let outcome = kernel
+        .intake(&rig.source, 8)
+        .expect("the delivery is taken in");
+    let [id] = outcome.stored[..] else {
+        panic!("intake stored {:?} for one delivery", outcome.stored);
+    };
+    let home = CompartmentId::of(rig.scope);
+    assert_ne!(home, compartment);
+    let mut event = rig.event(id);
+    event.compartment = home;
+    rig.put(Record::Event(event));
+    push(&rig, &["a"]);
+    let outcome = kernel.intake(&rig.source, 8).expect("the repeat is taken");
+    assert_eq!((outcome.stored, outcome.duplicates), (Vec::new(), 1));
+    let hash = ContentHash::of(b"a");
+    assert_eq!(
+        *locked(&batches.calls),
+        [
+            Call::Batch(compartment, vec![b"a".to_vec()], 0),
+            Call::GetWithin(home, hash, 0),
+        ],
+        "one bounded read in the event's compartment and no batch"
+    );
+    assert_eq!(batches.inner.get(home, &hash), Ok(None));
+}
+
+#[test]
+fn a_failed_read_of_presence_fails_the_call_and_commits_no_record() {
+    let failed = [
+        PortErrorKind::Unavailable,
+        PortErrorKind::Refused,
+        PortErrorKind::OutcomeUnknown,
+    ];
+    for kind in failed {
+        let Fixture {
+            rig,
+            kernel,
+            store,
+            batches,
+            compartment,
+            ..
+        } = fixture();
+        push(&rig, &["a"]);
+        let outcome = kernel
+            .intake(&rig.source, 8)
+            .expect("the delivery is taken in");
+        assert_eq!(outcome.stored.len(), 1, "{kind:?}");
+        let cursor = Key::SourceCursor(rig.source.clone());
+        let before = rig.row(&cursor);
+        let acked = rig.ports.intake().acked(&rig.source);
+        let attempts = store.commit_attempts();
+        *locked(&batches.presence) = Some(kind);
+        push(&rig, &["a"]);
+        assert_eq!(
+            kernel.intake(&rig.source, 8),
+            Err(KernelError::Unavailable),
+            "{kind:?}: the call fails"
+        );
+        assert_eq!(
+            store.commit_attempts(),
+            attempts,
+            "{kind:?}: the call attempts no commit"
+        );
+        assert_eq!(
+            rig.ports.intake().acked(&rig.source),
+            acked,
+            "{kind:?}: nothing is acknowledged"
+        );
+        assert_eq!(
+            rig.row(&cursor),
+            before,
+            "{kind:?}: the cursor's row is unchanged"
+        );
+        let read = Call::GetWithin(compartment, ContentHash::of(b"a"), 0);
+        assert_eq!(
+            *locked(&batches.calls),
+            [Call::Batch(compartment, vec![b"a".to_vec()], 0), read],
+            "{kind:?}: one bounded read behind the first batch"
+        );
+        *locked(&batches.presence) = None;
+        let outcome = kernel.intake(&rig.source, 8).expect("a sound read passes");
+        assert_eq!(
+            (outcome.stored, outcome.duplicates),
+            (Vec::new(), 1),
+            "{kind:?}: the repeat stays in the source and the next call takes it"
         );
     }
 }
