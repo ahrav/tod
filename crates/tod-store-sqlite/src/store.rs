@@ -46,7 +46,8 @@ const UPDATE_KEPT: &str = "UPDATE main.record SET version = :version, body = :bo
     pending_source = :pending_source, pending_since = :pending_since, pending_correlation = :pending_correlation, \
     open_wait_task = :open_wait_task, operation_task = :operation_task, owner_link_to = :owner_link_to, \
     result_of = :result_of, child_of = :child_of, pending_event_task = :pending_event_task, \
-    wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline \
+    wait_task = :wait_task, claimable_from = :claimable_from, open_wait_deadline = :open_wait_deadline, \
+    pending_compartment = :pending_compartment \
     WHERE kind = :kind AND key = :key AND version = :held AND typeof(version) = 'integer' \
     AND delivery IS :delivery";
 const VERSION: &str = "SELECT version FROM main.record WHERE kind = ?1 AND key = ?2";
