@@ -7315,6 +7315,94 @@ mod first_use {
                 dir.finish();
             }
 
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn adopt_takes_its_share_ahead_of_its_wait_for_the_handles_lock() {
+                let at = compartment(419);
+                let dir = fresh("adopt_takes_its_share_ahead_of_its_wait");
+                let root = dir.join("root");
+                made_store(&dir, &root, &[at]);
+                let first = created(&dir, &root, Durability::Full);
+                assert_eq!(first.put(at, STORED), Ok(ContentHash::of(STORED)));
+                let path = first.path(at);
+                let index = sidecar(&path, "-shm");
+                let second = open(&root);
+                let hash = ContentHash::of(STORED);
+                assert_eq!(second.get(at, &hash), Ok(Some(STORED.to_vec())));
+                drop(first);
+                let keys = (key(&path), key(&index));
+                assert_eq!(
+                    listed(keys.0),
+                    [(1, Some(keys.1))],
+                    "the second handle holds the file's only share and the descriptor"
+                );
+                let connection = open_file(&path).expect("open the caller's connection");
+                let tables: i64 = connection
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))
+                    .expect("read through the caller's connection");
+                assert!(tables > 0, "the caller's read loads the schema");
+                let shared = ["READ 128 128"];
+                assert_eq!(
+                    posix_locks(&index),
+                    shared,
+                    "the caller's read holds the shared byte"
+                );
+                let third = open(&root);
+                let adopted = thread::scope(|scope| {
+                    let guard = third.lock();
+                    let adopter = thread::Builder::new()
+                        .name("tod-adopter".to_owned())
+                        .spawn_scoped(scope, || third.adopt(at, connection))
+                        .expect("start the adopting thread");
+                    while !parked("tod-adopter") {
+                        thread::yield_now();
+                    }
+                    assert_eq!(
+                        listed(keys.0),
+                        [(2, Some(keys.1))],
+                        "adopt holds its share while it waits for the handle's lock"
+                    );
+                    drop(second);
+                    assert_eq!(
+                        listed(keys.0),
+                        [(1, Some(keys.1))],
+                        "the adopting share keeps the descriptor behind the other handle's drop"
+                    );
+                    assert_eq!(
+                        posix_locks(&index),
+                        shared,
+                        "the caller's connection keeps its shared byte on the index"
+                    );
+                    drop(guard);
+                    adopter.join().expect("the adopting thread ends")
+                });
+                assert_eq!(adopted, Ok(()), "adopt admits the connection");
+                assert_eq!(third.get(at, &hash), Ok(Some(STORED.to_vec())));
+                drop(third);
+                assert_eq!(
+                    listed(keys.0),
+                    Vec::<Listed>::new(),
+                    "the last drop removes the entry"
+                );
+                dir.finish();
+            }
+
+            /// The case treats state `S` of the thread named `name` as its wait for the lock that the case holds.
+            #[cfg(target_os = "linux")]
+            fn parked(name: &str) -> bool {
+                fs::read_dir("/proc/self/task")
+                    .expect("list the process's threads")
+                    .filter_map(Result::ok)
+                    .any(|task| {
+                        let comm = fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+                        let stat = fs::read_to_string(task.path().join("stat")).unwrap_or_default();
+                        let state = stat
+                            .rsplit_once(") ")
+                            .map(|(_, rest)| rest.starts_with('S'));
+                        comm.trim_end() == name && state == Some(true)
+                    })
+            }
+
             #[test]
             fn a_refused_first_use_and_a_refused_adopt_leave_no_entry() {
                 let (watched, file, copy) = refusing("a_refused_first_use_leaves_no_entry", 418);
