@@ -10866,7 +10866,8 @@ mod admission {
         assert!(held > 0, "the index holds bytes");
         let index_bytes = fs::read(&index).expect("read the index before the refusal");
         mode(&index, 0o200);
-        if File::open(&index).is_ok() {
+        let opens = File::open(&index).is_ok();
+        if opens {
             macro_rules! arm {
                 () => {
                     "tests::admission::a_log_that_holds_frames_without_its_read_bit_is_refused: an index without its read bit at the engine's open: the process reads a file without its read bit"
@@ -10898,6 +10899,18 @@ mod admission {
         }
         mode(&index, 0o600);
         assert_eq!(fs::read(&index).unwrap(), index_bytes);
+        if opens {
+            mode(&index, 0o200);
+            let unreadable = listing(&root);
+            assert_eq!(
+                store.get(at, &ContentHash::of(PAYLOAD)),
+                Ok(Some(PAYLOAD.to_vec())),
+                "an index without its read bit reaches the engine, which opens it for this process"
+            );
+            assert_eq!(store.fault(), None);
+            assert!(listing(&root) == unreadable, "the files stay as found");
+            mode(&index, 0o600);
+        }
         reads(&store, at, LATER);
         reads(&store, at, PAYLOAD);
         drop(store);
