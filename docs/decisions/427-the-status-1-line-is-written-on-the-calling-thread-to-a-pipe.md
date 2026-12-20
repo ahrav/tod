@@ -181,6 +181,11 @@ a terminal as standard error with no thread to spare still loses the line; the w
 thread and its slot; a line for any end other than status 1; the start line's thread (`announce`); every other
 writer of the service; the copy of the flag's table in the test support; and standard error closed at the
 process's start, which has no road of its own.
+On Linux, where the writer cannot start for a regular file and the soft file-size limit reads finite or cannot
+be read, the calling thread writes nothing, so the line is lost there and the status stays 1. No case observes
+the arm in which the limit cannot be read:
+`a_held_root_returns_status_1_with_no_thread_and_stderr_at_the_file_limit` observes the finite limit, and
+`a_held_root_is_reported_in_a_regular_file_without_a_spare_thread` the limit that reads `unlimited`.
 
 The places of landed entries that this entry amends, each quoted as the base holds it:
 
