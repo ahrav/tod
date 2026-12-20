@@ -1,0 +1,43 @@
+{
+  "version": "2.0",
+  "metadata": {
+    "apiVersion": "2026-12-19",
+    "endpointPrefix": "execute-api",
+    "protocol": "rest-json",
+    "serviceFullName": "Tod front",
+    "serviceId": "tod front",
+    "signatureVersion": "v4",
+    "signingName": "execute-api"
+  },
+  "operations": {
+    "Operator": {
+      "name": "Operator",
+      "http": {"method": "POST", "requestUri": "/v1/operator"},
+      "input": {"shape": "OperatorRequest"},
+      "output": {"shape": "OperatorAnswer"}
+    }
+  },
+  "shapes": {
+    "OperatorRequest": {
+      "type": "structure",
+      "required": ["v", "command"],
+      "members": {
+        "v": {"shape": "Integer"},
+        "command": {"shape": "String"},
+        "task": {"shape": "String"}
+      }
+    },
+    "OperatorAnswer": {
+      "type": "structure",
+      "members": {
+        "v": {"shape": "Integer"},
+        "exit": {"shape": "Integer"},
+        "out": {"shape": "Lines"},
+        "err": {"shape": "Lines"}
+      }
+    },
+    "Lines": {"type": "list", "member": {"shape": "String"}},
+    "Integer": {"type": "integer"},
+    "String": {"type": "string"}
+  }
+}
