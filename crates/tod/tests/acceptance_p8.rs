@@ -2203,18 +2203,21 @@ mod acceptance {
                 (
                     "UPDATE meta SET form_level = 3",
                     "form level",
+                    (3, 2),
                     "UPDATE meta SET form_level = 2",
                 ),
                 (
-                    "PRAGMA user_version = 3",
+                    "PRAGMA user_version = 4",
                     "layout",
-                    "PRAGMA user_version = 2",
+                    (4, 3),
+                    "PRAGMA user_version = 3",
                 ),
             ];
-            for (plant, number, undo) in rows {
+            for (plant, number, (new, own), undo) in rows {
                 set(plant);
-                let clause =
-                    format!("the record store's {number} 3 is newer than this binary's {number} 2");
+                let clause = format!(
+                    "the record store's {number} {new} is newer than this binary's {number} {own}"
+                );
                 for (word, id) in [
                     ("status", None),
                     ("pause", None),
@@ -2236,7 +2239,7 @@ mod acceptance {
 
         #[test]
         fn tod_version_prints_the_build_and_the_levels() {
-            let line = "version build=0.1.0 form_level=2 records_layout=2 spool_layout=1\n";
+            let line = "version build=0.1.0 form_level=2 records_layout=3 spool_layout=1\n";
             assert_eq!(
                 tod(words(&["version"])),
                 (0, line.to_owned(), String::new())

@@ -1,27 +1,31 @@
 //! Tests of the SQLite store's `records_with` and `records_due`: a comparison with the in-memory store over
 //! seeded fixtures, the index columns each put writes, each read's engine work after N and 10 N commits of
 //! history under other tasks and findings, and a page's engine work with N and 10 N records under its own entry.
+//! The comparison with the in-memory store also covers `pending_of`.
 
 mod scratch;
 
+use std::collections::BTreeSet;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rusqlite::Connection;
 use rusqlite::types::Value;
+use rusqlite::{Connection, params, params_from_iter};
+use tod_core::port_error::{PortError, PortErrorKind};
 use tod_core::ports::record_store::{
-    DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, Record, RecordKind, RecordStore,
-    Transaction, Versioned, index_entries,
+    DueIndex, Expect, InMemoryRecordStore, IndexEntry, PageLimit, PendingEvent, Record, RecordKind,
+    RecordStore, Transaction, Versioned, index_entries,
 };
 use tod_core::records::{
     CancelRule, Claim, ClaimId, ClaimState, CompartmentId, ContentHash, CorrelationId, DeliveryId,
-    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, Key, Link,
-    LinkId, LinkKind, NoteId, Operation, OperationId, OperationState, Origin, RunId, ScopeId,
-    Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState, Timestamp,
-    Trigger, Wait, WaitState,
+    DeliveryKey, DestinationId, EffectKind, Event, EventId, EventKind, EventStatus, FORM_LEVEL,
+    Key, Link, LinkId, LinkKind, NoteId, Operation, OperationId, OperationState, Origin, RunId,
+    ScopeId, Serves, SourceCursor, SourceId, Statement, SubjectId, Task, TaskId, TaskState,
+    Timestamp, Trigger, Wait, WaitState, encode,
 };
-use tod_store_sqlite::{FILE_NAME, HostClock, SqliteStore};
+use tod_store_sqlite::{ErrorClass, FILE_NAME, HostClock, Phase, SqliteStore};
 
 use crate::scratch::Scratch;
 
@@ -215,6 +219,8 @@ fn fixture(draws: &mut Draws, mint: &mut Mint) -> Vec<Record> {
     let subjects: Vec<SubjectId> = (0..3).map(|_| mint.subject_id()).collect();
     let correlations: Vec<CorrelationId> = (0..2).map(|_| mint.correlation_id()).collect();
     let sources = ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let second = ScopeId::mint(at(AT), 2).expect("an id time inside the id range");
+    let mut events = 0;
     (0..48)
         .map(|_| match draws.below(6) {
             0 => {
@@ -234,6 +240,10 @@ fn fixture(draws: &mut Draws, mint: &mut Mint) -> Vec<Record> {
                 let task = (draws.below(3) > 0).then(|| draws.pick(&tasks));
                 let mut event = mint.event(&source, task, status);
                 event.correlation_id = (draws.below(3) > 0).then(|| draws.pick(&correlations));
+                if events % 2 == 1 {
+                    event.compartment = CompartmentId::of(second);
+                }
+                events += 1;
                 Record::Event(event)
             }
             3 => Record::Operation(mint.operation(draws.pick(&tasks), OperationState::Intended)),
@@ -290,14 +300,25 @@ fn limits() -> [PageLimit; 3] {
 
 /// Compares every answer of `records_with` and `records_due` on the two stores over the entries `records` hold
 /// and `misses`, with every cursor of `cursors` and of the stored keys, at limits 1, 3 and the bound.
+/// The stores must also agree on `pending_of` for each source of the events of `records` and for `source-none`.
+/// `same_answers` returns `true` if and only if any tested `pending_of` answer contains events from at least two
+/// compartments.
 fn same_answers(
     sqlite: &dyn RecordStore,
     memory: &dyn RecordStore,
     records: &[Record],
     misses: &[IndexEntry],
     cursors: &[Key],
-) {
+) -> bool {
     let mut entries: Vec<IndexEntry> = misses.to_vec();
+    let mut sources = vec![SourceId::new("source-none").expect("a source")];
+    for record in records {
+        if let Record::Event(event) = record
+            && !sources.contains(event.delivery_id.source())
+        {
+            sources.push(event.delivery_id.source().clone());
+        }
+    }
     for entry in records.iter().flat_map(index_entries) {
         if !entries.contains(&entry) {
             entries.push(entry);
@@ -323,6 +344,37 @@ fn same_answers(
             }
         }
     }
+    let event_afters: Vec<Option<EventId>> = std::iter::once(None)
+        .chain(
+            afters(RecordKind::Event)
+                .into_iter()
+                .filter_map(|key| match key {
+                    Key::Event(id) => Some(Some(id)),
+                    _ => None,
+                }),
+        )
+        .collect();
+    let mut mixed = false;
+    for source in &sources {
+        for after in &event_afters {
+            for limit in limits() {
+                let answer = memory
+                    .pending_of(source, *after, limit)
+                    .expect("in-memory pending page");
+                assert_eq!(
+                    sqlite
+                        .pending_of(source, *after, limit)
+                        .expect("SQLite pending page"),
+                    answer,
+                    "pending events of {source:?} after {after:?} at limit {}",
+                    limit.get()
+                );
+                mixed |= answer
+                    .windows(2)
+                    .any(|pair| pair[0].compartment != pair[1].compartment);
+            }
+        }
+    }
     let mut throughs = times();
     throughs.extend([at(1), at(AT + 1)]);
     for index in [DueIndex::ClaimableFrom, DueIndex::OpenWaitDeadline] {
@@ -344,6 +396,7 @@ fn same_answers(
             }
         }
     }
+    mixed
 }
 
 /// Commits `records` to both stores, the puts that store each key for the first time under `Absent` and the
@@ -361,7 +414,8 @@ fn commit_both(stores: [&dyn RecordStore; 2], records: &[Record]) {
 }
 
 /// Over seeded fixtures, before and after a commit that moves or removes the entries of half the records, the
-/// SQLite store answers both reads as the in-memory store does, on a live handle and on a reopened one.
+/// SQLite store answers `records_with`, `records_due` and `pending_of` as the in-memory store does, on a live handle
+/// and on a reopened one.
 #[test]
 fn both_reads_answer_as_the_in_memory_store() {
     for seed in 0..4 {
@@ -374,6 +428,15 @@ fn both_reads_answer_as_the_in_memory_store() {
         let memory = InMemoryRecordStore::new();
         let (mut draws, mut mint) = (Draws(seed), Mint::new());
         let mut records = fixture(&mut draws, &mut mint);
+        let compartments: BTreeSet<CompartmentId> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Event(event) => Some(event.compartment),
+                _ => None,
+            })
+            .collect();
+        let rule = "the fixture's events stand in two compartments";
+        assert_eq!(compartments.len(), 2, "{rule}");
         let cursors = mint.cursors();
         let misses = [
             IndexEntry::ClaimableFrom(at(7)),
@@ -382,7 +445,7 @@ fn both_reads_answer_as_the_in_memory_store() {
             IndexEntry::ResultOf(mint.subject_id()),
         ];
         commit_both([&sqlite, &memory], &records);
-        same_answers(&sqlite, &memory, &records, &misses, &cursors);
+        let mut mixed = same_answers(&sqlite, &memory, &records, &misses, &cursors);
         let changed: Vec<Record> = records
             .iter()
             .step_by(2)
@@ -392,17 +455,19 @@ fn both_reads_answer_as_the_in_memory_store() {
         for (record, change) in records.iter_mut().step_by(2).zip(changed) {
             *record = change;
         }
-        same_answers(&sqlite, &memory, &records, &misses, &cursors);
+        mixed |= same_answers(&sqlite, &memory, &records, &misses, &cursors);
         drop(sqlite);
         let reopened = SqliteStore::open(&dir, fixed(AT)).expect("reopen");
-        same_answers(&reopened, &memory, &records, &misses, &cursors);
+        mixed |= same_answers(&reopened, &memory, &records, &misses, &cursors);
+        let rule = "an answer of pending_of holds events of two compartments";
+        assert!(mixed, "{rule}");
         drop(reopened);
         case.remove();
     }
 }
 
-/// The thirteen index columns, in the record table's order.
-const INDEX_COLUMNS: [&str; 13] = [
+/// Index columns follow the record table's column order.
+const INDEX_COLUMNS: [&str; 14] = [
     "delivery",
     "pending_source",
     "pending_since",
@@ -416,6 +481,7 @@ const INDEX_COLUMNS: [&str; 13] = [
     "wait_task",
     "claimable_from",
     "open_wait_deadline",
+    "pending_compartment",
 ];
 
 /// The index cells of `key`'s row that hold a value, by column name.
@@ -472,6 +538,7 @@ fn cases(mint: &mut Mint) -> Vec<Case> {
     adopted.parent_task = Some(task);
     let source = SourceId::new("source-a").expect("a source");
     let event = mint.event(&source, Some(task), EventStatus::Pending);
+    let compartment = id(event.compartment.scope().to_bytes());
     let delivery = Value::Blob(event.delivery_id.to_bytes());
     let mut handled = event.clone();
     handled.status = EventStatus::Handled;
@@ -534,6 +601,7 @@ fn cases(mint: &mut Mint) -> Vec<Case> {
                         ("pending_source", Value::Blob(b"source-a".to_vec())),
                         ("pending_since", since),
                         ("pending_event_task", t.clone()),
+                        ("pending_compartment", compartment),
                     ],
                 ),
                 (Record::Event(handled), vec![("delivery", delivery)]),
@@ -1016,5 +1084,678 @@ fn a_page_costs_alike_after_ten_times_the_matching_rows() {
             "read {read} costs alike after ten times the matching rows: {a}, {b}"
         );
     }
+    case.remove();
+}
+
+/// `STEP_1` and `STEP_2` reproduce the SQL from `src/layout.rs` verbatim so `open` sees the expected layout 2
+/// schema rows.
+const STEP_1: &str = "\
+CREATE TABLE record (
+  kind INTEGER NOT NULL, key BLOB NOT NULL, version INTEGER NOT NULL CHECK (version >= 1), body BLOB NOT NULL,
+  delivery BLOB, pending_source BLOB, pending_since INTEGER, pending_correlation BLOB, open_wait_task BLOB,
+  PRIMARY KEY (kind, key),
+  CHECK ((pending_source IS NULL) = (pending_since IS NULL)),
+  CHECK (pending_correlation IS NULL OR pending_source IS NOT NULL)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_delivery ON record (delivery) WHERE delivery IS NOT NULL;
+CREATE INDEX record_pending_source ON record (pending_source, pending_since) WHERE pending_source IS NOT NULL;
+CREATE INDEX record_pending_correlation ON record (pending_correlation) WHERE pending_correlation IS NOT NULL;
+CREATE INDEX record_open_wait_task ON record (open_wait_task) WHERE open_wait_task IS NOT NULL;
+CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id = 1), layout INTEGER NOT NULL CHECK (layout >= 1),
+  form_level INTEGER NOT NULL CHECK (form_level >= 1), clock_mark INTEGER NOT NULL CHECK (clock_mark >= 0)) STRICT;
+";
+const STEP_2: &str = "\
+ALTER TABLE record ADD COLUMN operation_task BLOB;
+ALTER TABLE record ADD COLUMN owner_link_to BLOB;
+ALTER TABLE record ADD COLUMN result_of BLOB;
+ALTER TABLE record ADD COLUMN child_of BLOB;
+ALTER TABLE record ADD COLUMN pending_event_task BLOB;
+ALTER TABLE record ADD COLUMN wait_task BLOB;
+ALTER TABLE record ADD COLUMN claimable_from BLOB;
+ALTER TABLE record ADD COLUMN open_wait_deadline BLOB;
+CREATE INDEX record_operation_task ON record (operation_task) WHERE operation_task IS NOT NULL;
+CREATE INDEX record_owner_link_to ON record (owner_link_to) WHERE owner_link_to IS NOT NULL;
+CREATE INDEX record_result_of ON record (result_of) WHERE result_of IS NOT NULL;
+CREATE INDEX record_child_of ON record (child_of) WHERE child_of IS NOT NULL;
+CREATE INDEX record_pending_event_task ON record (pending_event_task) WHERE pending_event_task IS NOT NULL;
+CREATE INDEX record_wait_task ON record (wait_task) WHERE wait_task IS NOT NULL;
+CREATE INDEX record_claimable_from ON record (claimable_from, key) WHERE claimable_from IS NOT NULL;
+CREATE INDEX record_open_wait_deadline ON record (open_wait_deadline, key) WHERE open_wait_deadline IS NOT NULL;
+";
+
+/// `layout_2_cells` returns the non-null index cells that a layout 2 put writes for `record`.
+fn layout_2_cells(record: &Record) -> Vec<(&'static str, Value)> {
+    let mut cells = Vec::new();
+    for entry in index_entries(record) {
+        let cell = match entry {
+            IndexEntry::Delivery(delivery) => ("delivery", Value::Blob(delivery.to_bytes())),
+            IndexEntry::PendingSource(source) => {
+                if let Record::Event(event) = record {
+                    let since = event.created_at.as_millis().cast_signed();
+                    cells.push(("pending_since", Value::Integer(since)));
+                }
+                (
+                    "pending_source",
+                    Value::Blob(source.as_str().as_bytes().to_vec()),
+                )
+            }
+            IndexEntry::PendingCorrelation(found) => ("pending_correlation", id(found.to_bytes())),
+            IndexEntry::OpenWaitTask(task) => ("open_wait_task", id(task.to_bytes())),
+            IndexEntry::OperationTask(task) => ("operation_task", id(task.to_bytes())),
+            IndexEntry::OwnerLinkTo(subject) => ("owner_link_to", id(subject.to_bytes())),
+            IndexEntry::ResultOf(subject) => ("result_of", id(subject.to_bytes())),
+            IndexEntry::ChildOf(task) => ("child_of", id(task.to_bytes())),
+            IndexEntry::PendingEventTask(task) => ("pending_event_task", id(task.to_bytes())),
+            IndexEntry::WaitTask(task) => ("wait_task", id(task.to_bytes())),
+            IndexEntry::ClaimableFrom(time) => ("claimable_from", time_cell(time.as_millis())),
+            IndexEntry::OpenWaitDeadline(time) => {
+                ("open_wait_deadline", time_cell(time.as_millis()))
+            }
+            IndexEntry::Source => continue,
+        };
+        cells.push(cell);
+    }
+    cells.sort_by_key(|(name, _)| INDEX_COLUMNS.iter().position(|column| column == name));
+    cells
+}
+
+/// `layout_2` creates a layout 2 store at `dir` using SQL and preserves the supplied record versions.
+fn layout_2(dir: &Path, rows: &[(Record, u64)]) {
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(dir)
+        .expect("make the store directory");
+    let file = dir.join(FILE_NAME);
+    let connection = Connection::open(&file).expect("create the store file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("set 0600");
+    let level = FORM_LEVEL.get();
+    connection
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; BEGIN; PRAGMA application_id = 1416586322; {STEP_1}{STEP_2}
+             INSERT INTO meta (id, layout, form_level, clock_mark) VALUES (1, 2, {level}, 0);
+             PRAGMA user_version = 2;"
+        ))
+        .expect("write layout 2");
+    for (record, version) in rows {
+        let key = record.key();
+        let cells = layout_2_cells(record);
+        let mut columns = vec!["kind", "key", "version", "body"];
+        columns.extend(cells.iter().map(|(name, _)| *name));
+        let marks = vec!["?"; columns.len()].join(", ");
+        let sql = format!(
+            "INSERT INTO record ({}) VALUES ({marks})",
+            columns.join(", ")
+        );
+        let mut values = vec![
+            Value::Integer(key.kind().code().into()),
+            Value::Blob(key.to_bytes()),
+            Value::Integer(i64::try_from(*version).expect("a small version")),
+            Value::Blob(encode(record).expect("the record encodes")),
+        ];
+        values.extend(cells.into_iter().map(|(_, cell)| cell));
+        connection
+            .execute(&sql, params_from_iter(values))
+            .expect("insert a row of layout 2");
+    }
+    connection.execute_batch("COMMIT").expect("commit layout 2");
+}
+
+fn layout_number(dir: &Path) -> (i64, i64) {
+    let connection = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    let version = connection.query_row("PRAGMA user_version", [], |row| row.get(0));
+    let layout = connection.query_row("SELECT layout FROM meta", [], |row| row.get(0));
+    (
+        version.expect("read user_version"),
+        layout.expect("read the meta row"),
+    )
+}
+
+fn fault_of(store: &SqliteStore) -> Option<(Phase, ErrorClass, i32)> {
+    store
+        .fault()
+        .map(|fault| (fault.phase(), fault.class(), fault.code()))
+}
+
+fn layout_2_records(mint: &mut Mint) -> (Vec<Record>, [SourceId; 2]) {
+    let sources = ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let parent = mint.task(None, TaskState::Pending, at(AT));
+    let child = mint.task(Some(parent.id), TaskState::Waiting, at(AT));
+    let mut leased = mint.task(None, TaskState::Running, at(AT));
+    leased.lease_expires_at = Some(at(AT + 500));
+    let subject = mint.subject_id();
+    let mut first = mint.event(&sources[0], Some(parent.id), EventStatus::Pending);
+    first.correlation_id = Some(mint.correlation_id());
+    let mut second = mint.event(&sources[0], None, EventStatus::Pending);
+    let scope = ScopeId::mint(at(AT), 2).expect("an id time inside the id range");
+    second.compartment = CompartmentId::of(scope);
+    let third = mint.event(&sources[1], Some(child.id), EventStatus::Pending);
+    let handled = mint.event(&sources[1], None, EventStatus::Handled);
+    let records = vec![
+        Record::Operation(mint.operation(parent.id, OperationState::Intended)),
+        Record::Link(mint.link(subject, Origin::Owner)),
+        Record::Claim(mint.claim(subject, ClaimState::Verified)),
+        Record::Wait(mint.wait(parent.id, at(AT + 10), WaitState::Open)),
+        Record::Wait(mint.wait(parent.id, at(AT + 10), WaitState::Completed)),
+        Record::SourceCursor(source_cursor(mint, sources[0].clone())),
+        Record::Task(parent),
+        Record::Task(child),
+        Record::Task(leased),
+        Record::Event(first),
+        Record::Event(second),
+        Record::Event(third),
+        Record::Event(handled),
+    ];
+    (records, sources)
+}
+
+/// `memory_at` builds the reference store for comparing reads at the supplied record versions.
+fn memory_at(rows: &[(Record, u64)]) -> InMemoryRecordStore {
+    let memory = InMemoryRecordStore::new();
+    for (record, version) in rows {
+        for held in 0..*version {
+            let expect = if held == 0 {
+                Expect::Absent
+            } else {
+                Expect::Version(held)
+            };
+            let transaction = Transaction::new().put(record.clone(), expect);
+            memory.commit(transaction).expect("the record lands");
+        }
+    }
+    memory
+}
+
+#[test]
+fn a_store_of_layout_2_reads_equal_behind_the_third_step() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-layout-2");
+    let dir = case.store("store");
+    let mut mint = Mint::new();
+    let (records, sources) = layout_2_records(&mut mint);
+    let rows: Vec<(Record, u64)> = records
+        .iter()
+        .cloned()
+        .zip([1, 2, 3].into_iter().cycle())
+        .collect();
+    let held: BTreeSet<&str> = records
+        .iter()
+        .flat_map(layout_2_cells)
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        held,
+        INDEX_COLUMNS[..13].iter().copied().collect(),
+        "a value in each column of layout 2"
+    );
+    assert_eq!(
+        rows.iter().filter(|(_, version)| *version > 1).count(),
+        8,
+        "eight versions above 1"
+    );
+    layout_2(&dir, &rows);
+    assert_eq!(layout_number(&dir), (2, 2), "the store stands at layout 2");
+    let store = SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step");
+    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    let memory = memory_at(&rows);
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    for (record, version) in &rows {
+        let key = record.key();
+        let read = store.get(&key).expect("get answers");
+        assert_eq!(
+            read,
+            Some(Versioned::new(record.clone(), *version)),
+            "{key:?}"
+        );
+        let mut cells = layout_2_cells(record);
+        if let Record::Event(event) = record
+            && event.status == EventStatus::Pending
+        {
+            cells.push((
+                "pending_compartment",
+                id(event.compartment.scope().to_bytes()),
+            ));
+        }
+        assert_eq!(
+            index_cells(&reader, &key),
+            cells,
+            "the index cells of {key:?}"
+        );
+    }
+    for kind in RecordKind::ALL {
+        assert_eq!(store.scan(kind), memory.scan(kind), "scan of {kind:?}");
+    }
+    assert!(
+        same_answers(&store, &memory, &records, &[], &mint.cursors()),
+        "two compartments"
+    );
+    let mut correlations = Vec::new();
+    for record in &records {
+        match record {
+            Record::Event(event) => {
+                let delivery = &event.delivery_id;
+                assert_eq!(
+                    store.event_by_delivery(delivery),
+                    memory.event_by_delivery(delivery)
+                );
+                correlations.extend(event.correlation_id);
+            }
+            Record::Wait(wait) => {
+                let (task, limit) = (wait.task, PageLimit::MAX);
+                let open = store.open_waits_of_task(task, None, limit);
+                assert_eq!(
+                    open,
+                    memory.open_waits_of_task(task, None, limit),
+                    "open waits"
+                );
+            }
+            _ => {}
+        }
+    }
+    for correlation in correlations {
+        let limit = PageLimit::MAX;
+        let found = store.pending_events_by_correlation(correlation, None, limit);
+        let expected = memory.pending_events_by_correlation(correlation, None, limit);
+        assert_eq!(found, expected, "pending events of {correlation:?}");
+    }
+    for source in &sources {
+        let summary = store.pending_event_summary(source);
+        assert_eq!(summary, memory.pending_event_summary(source), "{source:?}");
+    }
+    let late = mint.event(&sources[1], None, EventStatus::Pending);
+    for target in [&store as &dyn RecordStore, &memory] {
+        let put = Transaction::new().put(Record::Event(late.clone()), Expect::Absent);
+        target.commit(put).expect("a later pending event lands");
+    }
+    let listed = store.pending_of(&sources[1], None, PageLimit::MAX);
+    assert_eq!(listed, memory.pending_of(&sources[1], None, PageLimit::MAX));
+    let listed = listed.expect("the listing answers");
+    assert_eq!(
+        listed.last(),
+        Some(&PendingEvent::of(&late)),
+        "the later event is listed"
+    );
+    drop(reader);
+    drop(store);
+    case.remove();
+}
+
+fn compartment_cell(connection: &Connection, event: EventId) -> Value {
+    let key = Key::Event(event);
+    let sql = "SELECT pending_compartment FROM record WHERE kind = ?1 AND key = ?2";
+    let bound = params![key.kind().code(), key.to_bytes()];
+    let cell = connection.query_row(sql, bound, |row| row.get(0));
+    cell.expect("read the compartment's cell")
+}
+
+#[test]
+fn a_body_that_does_not_decode_at_the_third_step_reads_as_damage_by_both_reads() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-cut-body");
+    let dir = case.store("store");
+    let mut mint = Mint::new();
+    let source = SourceId::new("source-a").expect("a source");
+    let events: Vec<Event> = (0..3)
+        .map(|_| mint.event(&source, None, EventStatus::Pending))
+        .collect();
+    assert!(
+        events.is_sorted_by_key(|event| event.id),
+        "the events stand in key order"
+    );
+    let rows: Vec<(Record, u64)> = events
+        .iter()
+        .map(|event| (Record::Event(event.clone()), 1))
+        .collect();
+    layout_2(&dir, &rows);
+    let middle = Key::Event(events[1].id);
+    let cut =
+        "UPDATE record SET body = substr(body, 1, length(body) / 2) WHERE kind = ?1 AND key = ?2";
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    let changed = writer.execute(cut, params![middle.kind().code(), middle.to_bytes()]);
+    assert_eq!(
+        changed.expect("cut the middle body"),
+        1,
+        "the middle body is cut"
+    );
+    drop(writer);
+    drop(SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step"));
+    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    let cells: Vec<Value> = events
+        .iter()
+        .map(|event| compartment_cell(&reader, event.id))
+        .collect();
+    drop(reader);
+    let held = id(mint.compartment().scope().to_bytes());
+    assert_eq!(
+        cells,
+        [held.clone(), Value::Null, held],
+        "the compartment cells"
+    );
+    let damaged = Err(PortError::new(
+        PortErrorKind::Unavailable,
+        "a stored record is damaged",
+    ));
+    let fault = Some((Phase::Read, ErrorClass::Corrupt, 0));
+    let legs = [
+        (None, 1, Ok(vec![PendingEvent::of(&events[0])]), None),
+        (None, 3, damaged.clone(), fault),
+        (Some(events[0].id), 3, damaged, fault),
+        (
+            Some(events[1].id),
+            3,
+            Ok(vec![PendingEvent::of(&events[2])]),
+            None,
+        ),
+    ];
+    let entry = IndexEntry::PendingSource(source.clone());
+    for (after, limit, expected, faulted) in legs {
+        let limit = PageLimit::new(limit).expect("a limit in range");
+        let leg = format!("after {after:?} at limit {}", limit.get());
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let cursor = after.map(Key::Event);
+        let rows = store.records_with(&entry, cursor.as_ref(), limit);
+        let by_entry = rows.map(|rows| {
+            let events = rows.iter().map(|row| match row.record() {
+                Record::Event(event) => PendingEvent::of(event),
+                other => panic!("an event read answers an event: {other:?}"),
+            });
+            events.collect::<Vec<_>>()
+        });
+        let answer = (by_entry, fault_of(&store));
+        assert_eq!(answer, (expected.clone(), faulted), "records_with {leg}");
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let answer = (store.pending_of(&source, after, limit), fault_of(&store));
+        assert_eq!(answer, (expected, faulted), "pending_of {leg}");
+        drop(store);
+    }
+    case.remove();
+}
+
+#[test]
+fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_event() {
+    const CUT: usize = 70;
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-fill");
+    let dir = case.store("store");
+    let mut mint = Mint::new();
+    let [source, other] =
+        ["source-a", "source-b"].map(|name| SourceId::new(name).expect("a source"));
+    let (by_key, by_status, by_source) = (CUT + 10, CUT + 20, CUT + 30);
+    let events: Vec<Event> = (0..2 * CUT)
+        .map(|at| {
+            let held = if at == by_source + 1 { &other } else { &source };
+            mint.event(held, None, EventStatus::Pending)
+        })
+        .collect();
+    assert!(
+        events.is_sorted_by_key(|event| event.id),
+        "the events stand in key order"
+    );
+    let mut rows: Vec<(Record, u64)> = events
+        .iter()
+        .map(|event| (Record::Event(event.clone()), 1))
+        .collect();
+    let mut twin = mint.task(None, TaskState::Pending, at(AT));
+    let Ok(Key::Task(id_of_an_event)) =
+        Key::from_bytes(RecordKind::Task, &events[CUT + 1].id.to_bytes())
+    else {
+        panic!("an event's 16 bytes are a task's id");
+    };
+    twin.id = id_of_an_event;
+    let twin = Record::Task(twin);
+    rows.push((twin.clone(), 1));
+    layout_2(&dir, &rows);
+    let mut handled = events[by_status].clone();
+    handled.status = EventStatus::Handled;
+    let writer = Connection::open(dir.join(FILE_NAME)).expect("open a writer");
+    let first = Key::Event(events[CUT].id);
+    let cut =
+        "UPDATE record SET body = substr(body, 1, length(body) / 2) WHERE kind = ?1 AND key < ?2";
+    let changed = writer.execute(cut, params![first.kind().code(), first.to_bytes()]);
+    assert_eq!(
+        changed.expect("cut the bodies"),
+        CUT,
+        "the first {CUT} bodies are cut"
+    );
+    let edits = [
+        (
+            by_key,
+            "body",
+            encode(&Record::Event(events[0].clone())).expect("the event encodes"),
+        ),
+        (
+            by_status,
+            "body",
+            encode(&Record::Event(handled)).expect("the event encodes"),
+        ),
+        (
+            by_source,
+            "pending_source",
+            other.as_str().as_bytes().to_vec(),
+        ),
+    ];
+    for (at, column, cell) in edits {
+        let key = Key::Event(events[at].id);
+        let sql = format!("UPDATE record SET {column} = ?1 WHERE kind = ?2 AND key = ?3");
+        let changed = writer.execute(&sql, params![cell, key.kind().code(), key.to_bytes()]);
+        assert_eq!(changed.expect("edit a row"), 1, "{column} of row {at}");
+    }
+    drop(writer);
+    drop(SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step"));
+    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
+    let cells: Vec<Value> = events
+        .iter()
+        .map(|event| compartment_cell(&reader, event.id))
+        .collect();
+    assert_eq!(
+        index_cells(&reader, &twin.key()),
+        layout_2_cells(&twin),
+        "a task whose key holds a filled event's bytes keeps its cells"
+    );
+    drop(reader);
+    let expected: Vec<Value> = events
+        .iter()
+        .enumerate()
+        .map(|(at, event)| {
+            if at < CUT || [by_key, by_status, by_source].contains(&at) {
+                Value::Null
+            } else {
+                id(event.compartment.scope().to_bytes())
+            }
+        })
+        .collect();
+    assert_eq!(cells, expected, "the compartment cells");
+    let damaged = PortError::new(PortErrorKind::Unavailable, "a stored record is damaged");
+    let fault = Some((Phase::Read, ErrorClass::Corrupt, 0));
+    let one = PageLimit::new(1).expect("a limit in range");
+    let legs = [
+        (&source, Some(events[by_key - 1].id)),
+        (&source, Some(events[by_status - 1].id)),
+        (&other, None),
+    ];
+    for (listed, after) in legs {
+        let leg = format!("{listed:?} after {after:?}");
+        let entry = IndexEntry::PendingSource(listed.clone());
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let cursor = after.map(Key::Event);
+        let rows = store
+            .records_with(&entry, cursor.as_ref(), one)
+            .map(|rows| rows.len());
+        let answer = (rows, fault_of(&store));
+        assert_eq!(answer, (Err(damaged.clone()), fault), "records_with {leg}");
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let answer = (store.pending_of(listed, after, one), fault_of(&store));
+        assert_eq!(answer, (Err(damaged.clone()), fault), "pending_of {leg}");
+        drop(store);
+    }
+    case.remove();
+}
+
+const PENDING: usize = 70;
+
+#[test]
+fn a_page_of_pending_events_costs_alike_after_ten_times_the_pending_events() {
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-pending");
+    let mut mint = Mint::new();
+    let source = SourceId::new("source-a").expect("a source");
+    let entry = IndexEntry::PendingSource(source.clone());
+    let short = PageLimit::new(TAIL).expect("a limit in range");
+    let mut measured = Vec::new();
+    for (name, count) in [("a", PENDING), ("b", 10 * PENDING)] {
+        let dir = case.store(name);
+        let events: Vec<Record> = (0..count)
+            .map(|_| {
+                let task = mint.task_id();
+                Record::Event(mint.event(&source, Some(task), EventStatus::Pending))
+            })
+            .collect();
+        let memory = InMemoryRecordStore::new();
+        let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
+        for chunk in events.chunks(PageLimit::MAX.get()) {
+            for target in [&memory as &dyn RecordStore, &store] {
+                let transaction = chunk
+                    .iter()
+                    .fold(Transaction::new(), |transaction, record| {
+                        transaction.put(record.clone(), Expect::Absent)
+                    });
+                target.commit(transaction).expect("the events land");
+            }
+        }
+        drop(store);
+        let keys = keys_under(&memory, &entry);
+        assert_eq!(keys.len(), count, "store {name} holds its pending events");
+        let Key::Event(deep) = keys[count - TAIL - 1] else {
+            panic!("a pending event's key is an event's");
+        };
+        let mut connection = Connection::open(dir.join(FILE_NAME)).expect("open the store file");
+        let operations = count_operations(&mut connection);
+        let store = SqliteStore::from_connection(connection, fixed(AT)).expect("open the store");
+        let mut costs = Vec::new();
+        for (after, limit) in [(None, short), (Some(deep), PageLimit::MAX)] {
+            let cursor = after.map(Key::Event);
+            operations.store(0, Ordering::Relaxed);
+            let rows = store.records_with(&entry, cursor.as_ref(), limit);
+            costs.push(operations.swap(0, Ordering::Relaxed));
+            let listed = store.pending_of(&source, after, limit);
+            costs.push(operations.swap(0, Ordering::Relaxed));
+            let expected = memory.records_with(&entry, cursor.as_ref(), limit);
+            assert_eq!(rows, expected, "store {name}: records_with after {after:?}");
+            let expected = memory.pending_of(&source, after, limit);
+            assert_eq!(listed, expected, "store {name}: pending_of after {after:?}");
+            let rows = listed.expect("the listing answers").len();
+            assert_eq!(rows, TAIL, "store {name}: the page holds {TAIL} events");
+        }
+        measured.push(costs);
+    }
+    eprintln!(
+        "engine operations at {PENDING} and {} pending events: {measured:?}",
+        10 * PENDING
+    );
+    for (read, (a, b)) in measured[0].iter().zip(&measured[1]).enumerate() {
+        assert!(
+            *a > 0 && *b > 0,
+            "read {read} costs engine operations: {a}, {b}"
+        );
+        assert!(
+            a.abs_diff(*b) <= SLACK,
+            "read {read} costs alike after ten times the pending events: {a}, {b}"
+        );
+    }
+    case.remove();
+}
+
+/// `rchar` counts the bytes the calling thread reads.
+#[cfg(target_os = "linux")]
+fn read_bytes() -> u64 {
+    let path = "/proc/thread-self/io";
+    let io = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("the host counts a thread's read bytes in {path}: {error}"));
+    let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    let count = count.and_then(|count| count.parse().ok());
+    count.unwrap_or_else(|| panic!("{path} holds an rchar line"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_of_pending_events_reads_no_body() {
+    const SUBJECTS: usize = 65_280;
+    let mut case = Scratch::new(Path::new(env!("CARGO_TARGET_TMPDIR")), "indexed-large");
+    let mut mint = Mint::new();
+    let source = SourceId::new("source-a").expect("a source");
+    let entry = IndexEntry::PendingSource(source.clone());
+    let page = PageLimit::new(TAIL).expect("a limit in range");
+    let mut counts = Vec::new();
+    for (name, subjects) in [("small", 0), ("large", SUBJECTS)] {
+        let dir = case.store(name);
+        let events: Vec<Event> = (0..TAIL)
+            .map(|_| {
+                let mut event = mint.event(&source, None, EventStatus::Pending);
+                event.subjects = (0..subjects).map(|_| mint.subject_id()).collect();
+                event
+            })
+            .collect();
+        let body = encode(&Record::Event(events[0].clone())).expect("the event encodes");
+        let store = SqliteStore::create(&dir, fixed(AT)).expect("create");
+        let transaction = events
+            .iter()
+            .fold(Transaction::new(), |transaction, event| {
+                transaction.put(Record::Event(event.clone()), Expect::Absent)
+            });
+        store.commit(transaction).expect("the events land");
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let before = read_bytes();
+        let listed = store.pending_of(&source, None, page);
+        let listing = read_bytes() - before;
+        let expected: Vec<PendingEvent> = events.iter().map(PendingEvent::of).collect();
+        assert_eq!(
+            listed,
+            Ok(expected.clone()),
+            "the {name} store lists its events"
+        );
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let before = read_bytes();
+        let listed = store.pending_of(&source, Some(events[0].id), page);
+        let continued = read_bytes() - before;
+        let suffix = Ok(expected[1..].to_vec());
+        assert_eq!(
+            listed, suffix,
+            "the {name} store lists the events behind the first"
+        );
+        drop(store);
+        let store = SqliteStore::open(&dir, fixed(AT)).expect("open");
+        let before = read_bytes();
+        let rows = store.records_with(&entry, None, page);
+        let by_entry = read_bytes() - before;
+        assert_eq!(
+            rows.map(|rows| rows.len()),
+            Ok(TAIL),
+            "the {name} store answers its page"
+        );
+        drop(store);
+        counts.push((body.len(), listing, continued, by_entry));
+    }
+    eprintln!("bodies, bytes read by the two pending_of pages and by records_with: {counts:?}");
+    let [
+        (_, small, small_continued, small_rows),
+        (large_body, large, large_continued, large_rows),
+    ] = counts[..]
+    else {
+        panic!("two stores");
+    };
+    let five = u64::try_from(TAIL * large_body).expect("a small count");
+    assert!(
+        large_rows >= small_rows + five,
+        "records_with reads five large bodies more: {large_rows} against {small_rows}"
+    );
+    assert!(
+        large <= small + 64 * 1024,
+        "pending_of reads no large body: {large} against {small}"
+    );
+    assert!(
+        large_continued <= small_continued + 64 * 1024,
+        "pending_of behind a cursor reads no large body: {large_continued} against {small_continued}"
+    );
     case.remove();
 }
