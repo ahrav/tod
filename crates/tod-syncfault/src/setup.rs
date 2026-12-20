@@ -34,6 +34,7 @@ pub fn run(args: &[&str]) -> ExitCode {
     let fns = HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
+        file_limit: HostFns::system().file_limit,
         sync: std::fs::File::sync_all,
     };
     match set_up(

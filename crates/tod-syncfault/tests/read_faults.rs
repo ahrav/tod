@@ -76,6 +76,7 @@ fn fns() -> HostFns {
     HostFns {
         file_system: |_| Some(XFS.to_owned()),
         umask: || Some(0o022),
+        file_limit: HostFns::system().file_limit,
         sync: fs::File::sync_all,
     }
 }
