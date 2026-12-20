@@ -12,6 +12,7 @@ pub enum Line {
     Load(Load),
     Drill(Drill),
     Hold(Hold),
+    Version,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +67,8 @@ impl std::error::Error for Usage {}
 
 pub const LOAD_USAGE: &str = "usage: tod load burst|concurrent|growth|recovery --json";
 
+pub const VERSION_USAGE: &str = "usage: tod version";
+
 pub const DRILL_USAGE: &str =
     "usage: tod drill stop-intake|cancel-wait|kill-after-accept --destination test --json";
 
@@ -93,12 +96,18 @@ fn hold(words: &[OsString]) -> Option<Hold> {
 ///
 /// # Errors
 ///
-/// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands and
-/// `USAGE` when `parse` returns `Usage`.
+/// `line` returns `DRILL_USAGE` for malformed `drill` commands, `LOAD_USAGE` for malformed `load` commands,
+/// `VERSION_USAGE` for `version` with trailing arguments, and `USAGE` when `parse` returns `Usage`.
 pub fn line(args: impl IntoIterator<Item = OsString>) -> Result<Line, &'static str> {
     let args: Vec<OsString> = args.into_iter().collect();
     if args.first().is_some_and(|word| word == HOLDER) {
         return hold(&args[1..]).map(Line::Hold).ok_or(USAGE);
+    }
+    if args.first().is_some_and(|word| word == "version") {
+        return args[1..]
+            .is_empty()
+            .then_some(Line::Version)
+            .ok_or(VERSION_USAGE);
     }
     if args.first().is_some_and(|word| word == "drill") {
         return match &args[1..] {
@@ -198,6 +207,18 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_word_version_takes_no_further_word() {
+        use super::{Line, USAGE, VERSION_USAGE, line};
+
+        assert_eq!(line(args(&["version"])), Ok(Line::Version));
+        for words in [args(&["version", "x"]), args(&["version", "--json", "x"])] {
+            assert_eq!(line(words.clone()), Err(VERSION_USAGE), "{words:?}");
+        }
+        assert_eq!(VERSION_USAGE, "usage: tod version");
+        assert_eq!(line(args(&["Version"])), Err(USAGE));
     }
 
     #[test]

@@ -57,6 +57,7 @@ pub struct Stepper {
     reader: Kernel,
     store: Arc<dyn RecordStore>,
     seeking: bool,
+    passes: u64,
 }
 
 impl Stepper {
@@ -72,10 +73,12 @@ impl Stepper {
             reader: operator::kernel(&ports),
             store: ports.record_store,
             seeking: true,
+            passes: 0,
         })
     }
 
     pub fn step(&mut self) -> Stepped {
+        self.passes = self.passes.saturating_add(1);
         if self.seeking {
             match self.reader.store_scope_row() {
                 Err(_) => return Stepped::Unread,
@@ -131,8 +134,11 @@ impl Stepper {
             accepted,
             pending,
             oldest_pending_age_ms: age,
+            append_failure_kind: None,
+            append_failure_age_ms: None,
             refused_direct: refused.direct,
             refused_verified: refused.verified,
+            passes: self.passes,
         }
     }
 
@@ -157,7 +163,7 @@ fn accepted(spool: &IntakeSpool) -> Option<u64> {
 }
 
 /// The count of positions of one source in one spool.
-const POSITIONS: u64 = 1 << 20;
+pub(super) const POSITIONS: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GateCounts {
@@ -194,12 +200,12 @@ impl Board {
     /// `post` samples the figures at publication time and uses the board's status for the health document.
     pub fn post(&self, stepper: &Stepper, health: &HealthFile) {
         let mut figures = stepper.figures(&self.spool, (self.refused)());
-        if self
-            .shown
-            .append_failed
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        let (failed, since) = self.shown.sample(figures.at_ms);
+        if let Some(kind) = failed {
             figures.state = SourceState::Unreadable.as_str();
+            figures.append_failure_kind = Some(crate::render::kind(kind));
+            let age = figures.at_ms.zip(since);
+            figures.append_failure_age_ms = age.map(|(at, since)| at.saturating_sub(since));
         }
         self.shown.show(health.document(&figures));
     }

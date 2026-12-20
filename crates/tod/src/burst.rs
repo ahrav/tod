@@ -589,7 +589,7 @@ mod disk {
         let ports = Ports {
             record_store: Arc::new(made.records),
             blob_store: Arc::new(made.blobs),
-            clock: Arc::new(InMemoryClock::new(now)),
+            clock: Arc::new(InMemoryClock::ticking(now)),
             entropy: Arc::new(InMemoryEntropy::new(SEED)),
             intake: Arc::clone(&spool) as _,
             destination: Arc::new(InMemoryDestination::new()),

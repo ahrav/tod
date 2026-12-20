@@ -7,6 +7,7 @@ pub mod layout;
 pub mod peer;
 pub mod run;
 pub mod setup;
+pub mod status;
 pub mod stop;
 #[cfg(feature = "host-os")]
 pub mod wire;
@@ -124,30 +125,84 @@ impl Announcer {
 fn listener_down(health: &mut HealthFile, address: SocketAddr, found: impl Display) -> u8 {
     let refusal = Refusal::new(Reason::Listener, address, found);
     let _ = health.write(Status::Unhealthy(refusal.reason()));
-    let _ = std::io::stderr().write_all(worded(refusal).as_bytes());
-    1
+    said(refusal)
 }
 
-#[cfg(all(feature = "host-os", feature = "listener-https"))]
-fn worded(line: impl Display) -> String {
-    format!("tod serve: {line}\n")
-}
-
-/// `said` limits the caller's wait for stderr to `run::IDLE` even if the write remains blocked.
-/// Only a successfully spawned `writer` can emit the line; `said` returns 1 on either path.
 #[cfg(all(feature = "host-os", feature = "listener-https"))]
 fn said(line: impl Display) -> u8 {
-    let line = worded(line);
+    let line = format!("tod serve: {line}\n");
+    let descriptor = std::io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(std::fs::File::from);
+    let until = std::time::Instant::now() + run::IDLE;
+    let retry = || {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+        }
+        std::time::Instant::now() < until
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{
+            fd::AsRawFd,
+            unix::fs::{FileTypeExt, OpenOptionsExt},
+        };
+        const NONBLOCK: i32 = match std::env::consts::ARCH.as_bytes() {
+            [b'm', b'i', b'p', b's', ..] => 0x0080,
+            b"sparc" | b"sparc64" => 0x4000,
+            _ => 0o4000,
+        };
+        if let Ok(mut file) = descriptor.as_ref()
+            && file.metadata().is_ok_and(|meta| meta.file_type().is_fifo())
+            && file.write(&[]).is_ok()
+            && let Ok(mut pipe) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(NONBLOCK)
+                .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        {
+            let mut bytes = line.as_bytes();
+            while !bytes.is_empty() {
+                match pipe.write(bytes) {
+                    Ok(0) => break,
+                    Ok(n) => bytes = &bytes[n..],
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::Interrupted
+                            && std::time::Instant::now() < until =>
+                    {
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && retry() => continue,
+                    Err(_) => break,
+                }
+            }
+            return 1;
+        }
+    }
+    static WRITING: AtomicBool = AtomicBool::new(false);
+    while WRITING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if !retry() {
+            return 1;
+        }
+    }
     let (written, acknowledged) = mpsc::channel();
     let writer = move || {
-        let _ = match std::io::stderr().as_fd().try_clone_to_owned() {
-            Ok(descriptor) => std::fs::File::from(descriptor).write_all(line.as_bytes()),
+        let _ = match descriptor {
+            Ok(mut file) => file.write_all(line.as_bytes()),
             Err(_) => std::io::stderr().write_all(line.as_bytes()),
         };
+        WRITING.store(false, Ordering::Release);
         let _ = written.send(());
     };
     if std::thread::Builder::new().spawn(writer).is_ok() {
-        let _ = acknowledged.recv_timeout(run::IDLE);
+        let _ =
+            acknowledged.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+    } else {
+        WRITING.store(false, Ordering::Release);
     }
     1
 }
@@ -220,6 +275,7 @@ pub fn entry(
     let settled_flag = Arc::new(AtomicBool::new(false));
     let handler = endpoints::handler(Endpoints {
         producer: wired.producer,
+        spool: wired.opened.spool.clone(),
         wake: host.wake,
         stops: host.stops.clone(),
         shown: board.shown.clone(),

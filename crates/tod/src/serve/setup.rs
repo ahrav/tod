@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tod_blob_fs::FsBlobStore;
 use tod_core::ports::blob_store::BlobStore;
@@ -21,7 +22,7 @@ use tod_store_sqlite::{HostClock, SqliteStore};
 
 use super::Stops;
 use super::health::{Reason, Refusal, refused, refused_at};
-use super::host::{HostFns, XFS};
+use super::host::{HostFns, UNLIMITED, XFS};
 use super::layout::{Layout, RESTORING, SINK, SPOOL, STAGING};
 use super::stop::Stop;
 use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocked};
@@ -29,6 +30,11 @@ use crate::stores::{self, BLOBS, ENGINE_SUFFIXES, Lock, RECORDS, Stores, Unlocke
 pub const SOURCE: &str = "intake";
 pub const STALE_AFTER_MS: u64 = 60_000;
 pub const BUDGET: Cost = Cost::from_billionths(0);
+/// When `try_lock` on the data directory returns `WouldBlock`, `set_up` calls `HostFns::pause` with `LEASE_PAUSE`
+/// and retries `try_lock`, at most `LEASE_TRIES` times.
+pub const LEASE_TRIES: u32 = 2_000;
+/// `set_up` passes `LEASE_PAUSE` to `HostFns::pause` before each retry of `try_lock`.
+pub const LEASE_PAUSE: Duration = Duration::from_millis(1);
 
 pub(super) const SINK_FLAGS: Option<i32> = if !cfg!(target_os = "linux") {
     None
@@ -78,6 +84,11 @@ pub struct Opened {
     pub lease: Lock,
 }
 
+/// `set_up` requires a readable mask with `mask & 0o700 == 0` and a readable file size limit equal to
+/// `UNLIMITED`. If either check fails, `set_up` returns `Err(Reason::Stores)`.
+/// When `try_lock` returns `WouldBlock` on an existing data directory, `set_up` calls `HostFns::pause` with
+/// `LEASE_PAUSE` before each of at most `LEASE_TRIES` retries. If `lock_within` returns an error, `set_up` returns
+/// `Err(Reason::Stores)`.
 pub fn set_up(
     layout: &Layout,
     store_clock: &HostClock,
@@ -102,6 +113,15 @@ pub fn set_up_named(
         let found = mask.map_or_else(|| "unreadable".to_owned(), |mask| format!("{mask:04o}"));
         return Err(Refusal::new(Reason::Stores, "the process's mask", found));
     }
+    let limit = (fns.file_limit)();
+    if limit != Some(UNLIMITED) {
+        let found = limit.map_or_else(|| "unreadable".to_owned(), |limit| format!("{limit} bytes"));
+        return Err(Refusal::new(
+            Reason::Stores,
+            "the process's file size limit",
+            found,
+        ));
+    }
     layout.made().map_err(|(dir, error)| {
         let (entry, found) = unmade(dir, &error);
         Refusal::new(Reason::Stores, entry, found)
@@ -110,7 +130,8 @@ pub fn set_up_named(
     let (tod, data) = (layout.tod(), layout.data());
     let lease = match fs::symlink_metadata(data) {
         Ok(found) if found.is_dir() => {
-            let lease = stores::lock(data)
+            let pause = || (fns.pause)(LEASE_PAUSE);
+            let lease = stores::lock_within(data, LEASE_TRIES, pause)
                 .map_err(|unlocked| locked(unlocked, data, "another process holds the lease"))?;
             match lease.holds(data) {
                 Ok(true) => lease,
@@ -183,10 +204,7 @@ fn state(found: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn unmade(dir: Option<&Path>, error: &io::Error) -> (String, String) {
-    let Some(dir) = dir else {
-        return ("the run's user".to_owned(), error.to_string());
-    };
+pub(super) fn unmade(dir: &Path, error: &io::Error) -> (String, String) {
     let found = fs::symlink_metadata(dir);
     let text = error.to_string();
     let found = if found.as_ref().is_err_and(|read| read.to_string() == text) {
@@ -206,7 +224,12 @@ fn locked(unlocked: Unlocked, dir: &Path, held: &str) -> Refusal {
 
 fn on_xfs(fns: HostFns, dir: &Path, reason: Reason) -> Result<(), Refusal> {
     let kind = (fns.file_system)(dir);
-    let found = || format!("file system {}", kind.as_deref().unwrap_or("unreadable"));
+    let found = || {
+        if kind.is_none() && fs::symlink_metadata(dir).is_ok_and(|entry| entry.is_symlink()) {
+            return "a link".to_owned();
+        }
+        format!("file system {}", kind.as_deref().unwrap_or("unreadable"))
+    };
     let refusal = || Refusal::new(reason, dir.display(), found());
     (kind.as_deref() == Some(XFS))
         .then_some(())
@@ -366,10 +389,20 @@ fn open(
     lease: Lock,
     fns: HostFns,
 ) -> Result<Opened, Refusal> {
-    let (tod, data) = (layout.tod(), layout.data());
+    let tod = layout.tod();
     File::open(tod)
         .and_then(|dir| (fns.sync)(&dir))
         .map_err(refused(Reason::Stores, tod.display()))?;
+    judge(layout.data(), layout.user(), store_clock, lease, fns)
+}
+
+pub fn judge(
+    data: &Path,
+    uid: u32,
+    store_clock: &HostClock,
+    lease: Lock,
+    fns: HostFns,
+) -> Result<Opened, Refusal> {
     let (spool, sink) = (data.join(SPOOL), data.join(SINK));
     let records_main = data.join(RECORDS).join(tod_store_sqlite::FILE_NAME);
     let spool_main = spool.join(tod_intake_spool::FILE_NAME);
@@ -379,13 +412,12 @@ fn open(
         (records_main, false, Reason::Stores),
         (data.join(BLOBS), true, Reason::Stores),
         (spool.clone(), true, Reason::Spool),
-        (spool_main, false, Reason::Spool),
+        (spool_main.clone(), false, Reason::Spool),
         (sink.clone(), false, Reason::Sink),
     ];
     for (path, _, reason) in parts.iter().filter(|(_, dir, _)| *dir) {
         on_xfs(fns, path, *reason)?;
     }
-    let uid = stores::run_user().map_err(refused(Reason::Stores, "the run's user"))?;
     for (path, dir, reason) in &parts {
         let found = fs::symlink_metadata(path);
         if !found.as_ref().is_ok_and(|found| kept(found, *dir, uid)) {
@@ -406,6 +438,19 @@ fn open(
         return Err(Refusal::new(Reason::Spool, index.display(), stated(found)));
     }
     listed(&data.join(BLOBS), uid)?;
+    let mut mains = stores::main_files(data).map_err(refused(Reason::Stores, data.display()))?;
+    mains.push(spool_main.clone());
+    fns.drop_logs(&mains).map_err(|error| match &error {
+        stores::Error::Held(main) | stores::Error::Log(main, _) => {
+            let reason = if *main == spool_main {
+                Reason::Spool
+            } else {
+                Reason::Stores
+            };
+            Refusal::new(reason, main.display(), &error)
+        }
+        _ => Refusal::new(Reason::Stores, data.display(), &error),
+    })?;
     let opened = stores::open_on(data, store_clock.clone())
         .map_err(refused(Reason::Stores, data.display()))?;
     if let Some(fault) = opened.blobs.root_fault() {
@@ -462,24 +507,16 @@ mod tests {
         let making = fs::create_dir(&var).expect_err("no parent of var");
         assert_eq!(read.to_string(), making.to_string());
         let named = var.display().to_string();
-        assert_eq!(
-            unmade(Some(&var), &making),
-            (named.clone(), read.to_string())
-        );
+        assert_eq!(unmade(&var, &making), (named.clone(), read.to_string()));
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            unmade(Some(&var), &denied),
-            (named, format!("{read}: {denied}"))
-        );
+        assert_eq!(unmade(&var, &denied), (named, format!("{read}: {denied}")));
         let absent = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(absent.kind(), read.kind());
         assert_ne!(absent.to_string(), read.to_string());
         assert_eq!(
-            unmade(Some(&var), &absent),
+            unmade(&var, &absent),
             (var.display().to_string(), format!("{read}: {absent}"))
         );
-        let user = ("the run's user".to_owned(), denied.to_string());
-        assert_eq!(unmade(None, &denied), user);
         case.remove(&[], &[case.path().to_path_buf()])
             .expect("the case's names are removed");
     }
