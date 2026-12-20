@@ -51,13 +51,11 @@ impl BlobStore for Blobs {
     }
 }
 
-/// A page of `DueIndex::ClaimableFrom` that `Bent` answers in the place of its store's: the closure takes the
-/// store, the read's cutoff and its cursor.
+/// `Bent` calls the closure with the store, cutoff, and cursor to supply a queued `DueIndex::AtRestartBound` page.
 type Page = Box<dyn FnOnce(&Hooked, Timestamp, Option<&(Timestamp, Key)>) -> Vec<Versioned> + Send>;
 
-/// The claimant's hooked store, whose `ClaimableFrom` reads each answer the next queued page, in the order
-/// queued, and then the store's own page. A read past `cap` such reads panics, so a walk that repeats a page
-/// ends its case.
+/// `Bent` serves one queued page per `AtRestartBound` read in FIFO order, then delegates further reads to the store.
+/// The first `AtRestartBound` read beyond `cap` panics.
 ///
 /// When `clock_fails` is set, the next `Bent::now` reads the hooked store's clock, clears the flag, and returns
 /// `Unavailable`.
@@ -147,7 +145,7 @@ impl RecordStore for Bent {
         after: Option<&(Timestamp, Key)>,
         limit: PageLimit,
     ) -> Result<Vec<Versioned>, PortError> {
-        if index == DueIndex::ClaimableFrom {
+        if index == DueIndex::AtRestartBound {
             let mut reads = locked(&self.due_reads);
             *reads += 1;
             assert!(*reads <= self.cap, "a walk of {} pages at most", self.cap);
@@ -292,8 +290,8 @@ impl Fx {
         self.paused_scope(ScopeId::STORE, paused_at)
     }
 
-    /// A kernel over the claimant's store, its blob store and its worker id, whose `ClaimableFrom` reads go
-    /// through the returned `Bent`, which allows `cap` of them.
+    /// The kernel uses the claimant's store, blob store, and worker ID. The returned `Bent` caps the kernel's
+    /// `AtRestartBound` reads at `cap`.
     fn bent(&self, cap: usize) -> (Kernel, Arc<Bent>) {
         let bent = Arc::new(Bent {
             inner: self.store.clone(),
@@ -408,8 +406,8 @@ impl Fx {
         restarts_of(&self.kernel.status().unwrap().alerts)
     }
 
-    /// Asserts that `status` through `kernel`, whose `ClaimableFrom` reads go through `pages`, answers
-    /// `Unavailable`, writes nothing and reads every queued page.
+    /// Checks that `kernel.status` consumes every queued `AtRestartBound` page, performs zero writes, and returns
+    /// `Unavailable`.
     #[track_caller]
     fn walk_refused(&self, kernel: &Kernel, pages: &Bent, what: &str) {
         let before = snapshot(self.rig.observer());
@@ -461,9 +459,8 @@ fn restarts_of(alerts: &[StandingAlert]) -> Vec<StandingAlert> {
     behind.to_vec()
 }
 
-/// The pair of index time and key at which `row` stands in `DueIndex::ClaimableFrom`.
 fn due_pair(row: &Versioned) -> (Timestamp, Key) {
-    let at = DueIndex::ClaimableFrom.time_of(row.record()).unwrap();
+    let at = DueIndex::AtRestartBound.time_of(row.record()).unwrap();
     (at, row.record().key())
 }
 
@@ -1491,7 +1488,7 @@ mod acceptance {
             let (bent, pages) = fx.bent(2);
             pages.queue(move |store, through, after| {
                 let page =
-                    store.records_due(DueIndex::ClaimableFrom, through, after, PageLimit::MAX);
+                    store.records_due(DueIndex::AtRestartBound, through, after, PageLimit::MAX);
                 renewal();
                 page.unwrap()
             });
@@ -1518,7 +1515,7 @@ mod acceptance {
             let (bent, pages) = fx.bent(2);
             pages.queue(move |store, through, after| {
                 let page =
-                    store.records_due(DueIndex::ClaimableFrom, through, after, PageLimit::MAX);
+                    store.records_due(DueIndex::AtRestartBound, through, after, PageLimit::MAX);
                 clock.advance(1);
                 page.unwrap()
             });
@@ -1538,7 +1535,7 @@ mod acceptance {
             assert_eq!(fx.kernel.cancel_task(edge), Ok(()));
 
             let held = fx.task();
-            fx.rig.kernel.claim(held).expect("a live lease");
+            fx.grants(held, RESTART_BOUND);
             let done = fx.task();
             let mut finished = fx.row(done).0;
             finished.state = TaskState::Done;
@@ -1546,7 +1543,7 @@ mod acceptance {
             let (bent, pages) = fx.bent(1);
             pages.queue(|store, through, _| {
                 let page = |after: Option<&(Timestamp, Key)>| {
-                    let index = DueIndex::ClaimableFrom;
+                    let index = DueIndex::AtRestartBound;
                     store
                         .records_due(index, through, after, PageLimit::MAX)
                         .unwrap()
@@ -1567,13 +1564,13 @@ mod acceptance {
             }
             let (bent, pages) = fx.bent(2);
             pages.queue(|store, through, after| {
-                let index = DueIndex::ClaimableFrom;
+                let index = DueIndex::AtRestartBound;
                 store
                     .records_due(index, through, after, PageLimit::MAX)
                     .unwrap()
             });
             pages.queue(|store, through, _| {
-                let index = DueIndex::ClaimableFrom;
+                let index = DueIndex::AtRestartBound;
                 store
                     .records_due(index, through, None, PageLimit::MAX)
                     .unwrap()
@@ -1593,7 +1590,7 @@ mod acceptance {
             let what = "a task at the bound behind a full page below the bound";
             let listed = vec![StandingAlert::new(fx.alert(tail), false)];
             assert_eq!(restarts_of(&status.alerts), listed, "{what}");
-            assert_eq!(*locked(&pages.due_reads), 2, "{what}: two pages");
+            assert_eq!(*locked(&pages.due_reads), 1, "{what}: one page");
             assert_eq!((calls.commits, calls.puts), (vec![], vec![]), "{what}");
         }
 
