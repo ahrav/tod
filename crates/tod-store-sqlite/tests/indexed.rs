@@ -468,7 +468,7 @@ fn both_reads_answer_as_the_in_memory_store() {
 }
 
 /// Index columns follow the record table's column order.
-const INDEX_COLUMNS: [&str; 14] = [
+const INDEX_COLUMNS: [&str; 15] = [
     "delivery",
     "pending_source",
     "pending_since",
@@ -483,6 +483,7 @@ const INDEX_COLUMNS: [&str; 14] = [
     "claimable_from",
     "open_wait_deadline",
     "pending_compartment",
+    "at_restart_bound",
 ];
 
 /// The index cells of `key`'s row that hold a value, by column name.
@@ -1347,7 +1348,7 @@ fn a_store_of_layout_2_reads_equal_behind_the_third_step() {
     layout_2(&dir, &rows);
     assert_eq!(layout_number(&dir), (2, 2), "the store stands at layout 2");
     let store = SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step");
-    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    assert_eq!(layout_number(&dir), (4, 4), "the store stands at layout 4");
     let memory = memory_at(&rows);
     let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
     for (record, version) in &rows {
@@ -1469,7 +1470,7 @@ fn a_body_that_does_not_decode_at_the_third_step_reads_as_damage_by_both_reads()
     );
     drop(writer);
     drop(SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step"));
-    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    assert_eq!(layout_number(&dir), (4, 4), "the store stands at layout 4");
     let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
     let cells: Vec<Value> = events
         .iter()
@@ -1593,7 +1594,7 @@ fn the_third_step_fills_a_compartment_only_where_the_body_is_the_row_s_pending_e
     }
     drop(writer);
     drop(SqliteStore::open(&dir, fixed(AT)).expect("open takes the third step"));
-    assert_eq!(layout_number(&dir), (3, 3), "the store stands at layout 3");
+    assert_eq!(layout_number(&dir), (4, 4), "the store stands at layout 4");
     let reader = Connection::open(dir.join(FILE_NAME)).expect("open a reader");
     let cells: Vec<Value> = events
         .iter()

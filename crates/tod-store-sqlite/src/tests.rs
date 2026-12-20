@@ -205,7 +205,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     let inner = store.inner.lock().expect("lock");
     assert_eq!(rows(live(&inner)), held, "bodies and versions stay");
     let (schema, user_version, meta) = state(live(&inner));
-    assert_eq!((user_version, meta), (4, (1, 4, 2, MARK)));
+    assert_eq!((user_version, meta), (5, (1, 5, 2, MARK)));
     assert_eq!(schema, layout::scratch_rows(&steps).expect("scratch"));
     drop(inner);
     drop(store);
@@ -214,7 +214,7 @@ fn a_second_step_moves_a_store_that_holds_rows() {
     drop(again);
     assert_eq!(
         SqliteStore::open(&dir, clock()).expect_err("the shorter step list"),
-        OpenError::NewerLayout { found: 4, known: 3 }
+        OpenError::NewerLayout { found: 5, known: 4 }
     );
     remove(&dir);
 }
@@ -261,7 +261,7 @@ fn a_populated_store_of_layout_1_is_refused_below_a_longer_step_list() {
     };
     let files = (bytes(FILE_NAME), bytes(&format!("{FILE_NAME}-wal")));
     let steps = after_steps(&[SECOND_STEP]);
-    assert_eq!(steps.len(), 4);
+    assert_eq!(steps.len(), 5);
     assert_eq!(
         SqliteStore::with_steps(connect(&dir), clock(), &steps).expect_err("a populated store"),
         OpenError::PopulatedOlderLayout { found: 1, least: 2 }
@@ -299,7 +299,7 @@ fn a_failing_last_step_leaves_the_store_as_it_was() {
     );
     let connection = connect(&dir);
     assert_eq!(state(&connection), before);
-    assert_eq!(before.2, (1, 3, 2, MARK));
+    assert_eq!(before.2, (1, 4, 2, MARK));
     assert_eq!(rows(&connection), held);
     drop(connection);
     SqliteStore::open(&dir, clock()).expect("the store still opens at layout 3");
@@ -618,11 +618,11 @@ fn migrate_judges_the_store_under_the_write_lock() {
     writer.execute_batch("ROLLBACK").expect("free the lock");
     assert_eq!(
         migrate(&stale, &two, &dir.join(FILE_NAME)),
-        Err(OpenError::NewerLayout { found: 5, known: 4 })
+        Err(OpenError::NewerLayout { found: 6, known: 5 })
     );
     assert!(stale.is_autocommit());
     let moved = state(&connect(&dir));
-    assert_eq!((moved.1, moved.2), (5, (1, 5, 2, MARK)));
+    assert_eq!((moved.1, moved.2), (6, (1, 6, 2, MARK)));
     let data_version = || -> i64 {
         writer
             .query_row("PRAGMA data_version", [], |row| row.get(0))
@@ -633,7 +633,7 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         found,
-        Ok((5, 2)),
+        Ok((6, 2)),
         "the store already at layout 5 needs no step"
     );
     assert_eq!(
@@ -658,10 +658,10 @@ fn migrate_judges_the_store_under_the_write_lock() {
         migrate(&stale, &three, &dir.join(FILE_NAME)).map(|(meta, _)| (meta.layout, meta.level));
     assert_eq!(
         raised,
-        Ok((5, 2)),
+        Ok((6, 2)),
         "a store lowered to level 1 with no pending step is raised"
     );
-    assert_eq!(state(&connect(&dir)).2, (1, 5, 2, MARK + 1));
+    assert_eq!(state(&connect(&dir)).2, (1, 6, 2, MARK + 1));
     assert_ne!(data_version(), lowered, "the raise commits");
     drop((stale, writer));
     remove(&dir);
@@ -772,7 +772,7 @@ fn a_raise_that_leaves_the_level_below_this_binary_s_is_refused() {
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
     let before = state(&connect(&dir));
-    assert_eq!(before.2, (1, 4, 1, MARK));
+    assert_eq!(before.2, (1, 5, 1, MARK));
     let ignored = connect(&dir)
         .execute(layout::RAISE, [layout::FORM_LEVEL])
         .expect("an ignored raise");
@@ -806,7 +806,7 @@ fn a_raise_that_the_engine_refuses_fails_at_the_pending_steps() {
         .execute_batch("UPDATE meta SET form_level = 1")
         .expect("lower the form level");
     let before = state(&connect(&dir));
-    assert_eq!(before.2, (1, 4, 1, MARK));
+    assert_eq!(before.2, (1, 5, 1, MARK));
     let refused = OpenError::Failed {
         step: PENDING_STEPS,
         class: ErrorClass::Other,
@@ -1060,7 +1060,7 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
     assert_eq!(level, 2);
     assert_eq!(
         state(&connect(&dir)).2,
-        (1, 3, 2, 0),
+        (1, 4, 2, 0),
         "the staged write is gone"
     );
     drop(connection);
@@ -1339,7 +1339,7 @@ fn a_moved_meta_row_quarantines_an_open_handle() {
     use tod_core::ports::record_store::{CommitError, Expect, RecordStore, Transaction};
     let edits = [
         "DELETE FROM meta",
-        "UPDATE meta SET layout = 4",
+        "UPDATE meta SET layout = 5",
         "UPDATE meta SET form_level = 3",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET layout = 0",
         "PRAGMA ignore_check_constraints = ON; UPDATE meta SET form_level = 0",
@@ -1791,8 +1791,8 @@ mod adapter {
         let layout = super::state(&connect(&dir));
         assert_eq!(
             (layout.1, (layout.2).1),
-            (3, 3),
-            "the store stands at layout 3"
+            (4, 4),
+            "the store stands at layout 4"
         );
         let last = subject(2_000);
         assert_eq!(again.get(&last.key()), Ok(Some(Versioned::new(last, 1))));
@@ -1939,7 +1939,7 @@ mod adapter {
         crate::FRAMES.with(|bound| bound.set(frames));
         let store = SqliteStore::open(&dir, clock()).expect("the next open takes the log");
         let layout = super::state(&connect(&dir));
-        assert_eq!((layout.1, (layout.2).1), (3, 3), "the step ran again");
+        assert_eq!((layout.1, (layout.2).1), (4, 4), "the step ran again");
         let last = subject(2_000);
         assert_eq!(store.get(&last.key()), Ok(Some(Versioned::new(last, 1))));
         drop(store);
@@ -2049,8 +2049,8 @@ mod adapter {
         let layout = super::state(&reader);
         assert_eq!(
             (layout.1, (layout.2).1),
-            (3, 3),
-            "the store stands at layout 3"
+            (4, 4),
+            "the store stands at layout 4"
         );
         drop((reader, store));
         remove(&dir);
@@ -2140,7 +2140,7 @@ mod adapter {
             let layout = super::state(&connect(&dir));
             if moves {
                 assert_eq!(answer, Ok(()), "{leg}");
-                assert_eq!((layout.1, (layout.2).1), (3, 3), "{leg}: layout 3");
+                assert_eq!((layout.1, (layout.2).1), (4, 4), "{leg}: layout 4");
             } else {
                 assert_eq!(answer, refused, "{leg}");
                 let read = std::fs::read(&file).expect("read the store file");
@@ -2381,7 +2381,7 @@ mod adapter {
                 assert_eq!(answer.map(drop), Err(refused), "{leg}");
                 assert_eq!((layout.1, (layout.2).1), (2, 2), "{leg}: layout 2");
             } else {
-                assert_eq!((layout.1, (layout.2).1), (3, 3), "{leg}: layout 3");
+                assert_eq!((layout.1, (layout.2).1), (4, 4), "{leg}: layout 4");
                 let cell = "SELECT pending_compartment FROM record WHERE key = ?1";
                 let found: Vec<u8> = reader
                     .query_row(cell, [&key], |row| row.get(0))
@@ -2442,8 +2442,8 @@ mod adapter {
         eprintln!("the step's budget {budget} bytes; the log it left {log} bytes");
         assert_eq!(
             log,
-            32 + 443 * 4_120,
-            "the step's log, 443 frames over 464 pages"
+            32 + 444 * 4_120,
+            "the step's log, 444 frames over 464 pages"
         );
         assert!(
             log <= 32 + 536 * frames,
@@ -7037,7 +7037,7 @@ mod directory_sync {
             let user_version: i64 = live(&store.raw())
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read the layout");
-            assert_eq!(user_version, 4, "the call ran the pending step");
+            assert_eq!(user_version, 5, "the call ran the pending step");
             let calls = syncs.calls();
             let grown = Some(32 + 5 * (24 + 4_096));
             assert_eq!(
