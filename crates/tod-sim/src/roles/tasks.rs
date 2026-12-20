@@ -1285,31 +1285,21 @@ mod tests {
         assert_eq!(verbs, BTreeSet::from([false, true]), "the verbs drawn");
     }
 
+    /// Each plan task spans `MAX_ROWS` ordinals, so ordinal 8 starts plan task 1.
     #[test]
     fn a_receipt_due_for_plan_task_1_row_0_is_picked_at_ordinal_8() {
         let rig = rig();
         let mut slot = rig.slot(A, 0);
         let (idle, _) = another(&rig, &mut slot, "t0r0", 0);
-        let (late, task) = another(&rig, &mut slot, "t1r0", 0);
-        let lease = slot.call(Verb::Claim(task), None, |kernel| kernel.claim(task));
-        slot.keep_lease(lease.expect("a claim"));
-        grant_delivery(&rig, Grant::ApplyAndFail);
-        let state = step_and_dispatch(&rig, &mut slot, task, &late.rows[0]);
-        assert_eq!(
-            state,
-            OperationState::Unknown,
-            "the second task's answer is lost"
-        );
-        let goal = || PlanTask {
-            finding: None,
-            rows: vec![RowPlan::Effect(0)],
-            cancelled: false,
+        let (late, _, _) = lost_answer(&rig, &mut slot);
+        let mut tasks = vec![idle];
+        tasks.extend(late.tasks);
+        let one = plan(ExpectedWork::new(tasks), None);
+        let two = TaskPlan {
+            tasks: vec![one.tasks[0].clone(); 2],
+            ..(*one).clone()
         };
-        let plan = Arc::new(TaskPlan {
-            tasks: vec![goal(), goal()],
-            ..(*plan(ExpectedWork::new(vec![idle, late]), None)).clone()
-        });
-        let mut host = Host::new(plan);
+        let mut host = Host::new(Arc::new(two));
         assert_eq!(host.receipt(&mut slot), Ok(Did::Acted));
         let picks: Vec<u64> = rig
             .decisions()

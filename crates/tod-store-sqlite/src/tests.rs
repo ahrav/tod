@@ -950,6 +950,8 @@ fn a_log_whose_metadata_cannot_be_read_fails_the_length_check() {
     remove(&dir);
 }
 
+/// With no log, `check_length` reads `PRAGMA main.page_count`, which the engine refuses with code 11 on a store
+/// file one page short. `check_length` propagates that error before comparing file lengths.
 #[test]
 fn a_store_file_one_page_short_beside_no_log_fails_the_length_check() {
     const PAGE: u64 = 4_096;
@@ -965,6 +967,12 @@ fn a_store_file_one_page_short_beside_no_log_fails_the_length_check() {
         .len();
     assert!(length >= 2 * PAGE, "the store file holds two pages or more");
     assert_eq!(length % PAGE, 0, "the store file holds whole pages");
+    let header = fs::read(&main).expect("read the store file's header");
+    assert_eq!(
+        u64::from(u16::from_be_bytes([header[16], header[17]])),
+        PAGE,
+        "the store file's header gives pages of 4,096 bytes"
+    );
     let file = fs::OpenOptions::new()
         .write(true)
         .open(&main)
@@ -8159,6 +8167,9 @@ mod directory_sync {
             }
         }
 
+        /// When `owner_only` sets the mode to `OWNER_FILE`, the permission write clears the sticky bit planted beside
+        /// 0600. The test detects the permission write by checking the sticky bit independently of `ctime`. Linux
+        /// lets a file's owner set that bit, and the case needs a file system under the tests' directory that keeps it.
         #[cfg(target_os = "linux")]
         #[test]
         fn an_empty_log_at_0600_is_left_as_found_ahead_of_the_directory_handle() {
