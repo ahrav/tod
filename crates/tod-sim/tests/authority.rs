@@ -1,18 +1,32 @@
-use tod_sim::engine::witness::{BIND_REFUSED, MARK_REFUSED};
+use tod_sim::engine::witness::{
+    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED,
+};
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
+use tod_sim::roles::FINISH_UNPROVEN;
 use tod_sim::roles::operator::witness::{NARROWED, PAUSED, RESTORED};
+use tod_sim::roles::reviewer::witness as review;
 use tod_sim::roles::tasks::witness::{BIND_HELD, SEND_DENIED};
-use tod_sim::scenarios::authority::{I4, cases};
+use tod_sim::scenarios::authority::{I4, I4_ROOM, cases};
 
 #[path = "support/search.rs"]
 mod search;
 
-const WITNESSES: [(&str, Option<&str>); 5] = [
+const WITNESSES: [(&str, Option<&str>); 15] = [
     (PAUSED, Some(I4)),
     (NARROWED, Some(I4)),
     (RESTORED, Some(I4)),
     (BIND_HELD, Some(I4)),
     (SEND_DENIED, Some(I4)),
+    (review::DISPUTED, Some(I4_ROOM)),
+    (review::VERIFIED, Some(I4_ROOM)),
+    (review::NARROWED[0], Some(I4_ROOM)),
+    (review::NARROWED[1], Some(I4_ROOM)),
+    (review::WIDENED[0], Some(I4_ROOM)),
+    (review::WIDENED[1], Some(I4_ROOM)),
+    (review::TURNED, Some(I4_ROOM)),
+    (FINISH_COUNTED, Some(I4_ROOM)),
+    (FINISH_FULL, Some(I4_ROOM)),
+    (FINISH_UNPROVEN, Some(I4_ROOM)),
 ];
 
 const ORACLE_SEED: u64 = SWEEP_SEEDS.start;
@@ -85,4 +99,36 @@ fn the_first_run_with_a_refused_mark_and_with_a_refused_bind_passes() {
         assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
         assert!(report.premises["admitted"] > 0, "{witness}, seed {seed}");
     }
+}
+
+#[test]
+fn every_dev_seed_of_the_room_case_passes_and_puts_each_moved_row_back() {
+    let cases = cases();
+    let case = cases.iter().find(|case| case.name == I4_ROOM);
+    let case = case.expect("a listed case");
+    for seed in SWEEP_SEEDS {
+        let report = run_case(I4_ROOM, seed);
+        let text = report.failure_text().unwrap_or_default();
+        assert_eq!(report.failure, None, "seed {seed}: {text}");
+        let count = |name: &str| report.witnesses.get(name).copied().unwrap_or(0);
+        let turned = count(review::TURNED);
+        let disputed = count(review::DISPUTED) + turned;
+        assert_eq!(disputed, count(review::VERIFIED), "seed {seed}");
+        let narrowed = count(review::NARROWED[0]) + turned;
+        assert_eq!(narrowed, count(review::WIDENED[0]), "seed {seed}");
+        let narrowed = count(review::NARROWED[1]);
+        assert_eq!(narrowed, count(review::WIDENED[1]), "seed {seed}");
+        assert_eq!(count(FINISH_FULL), count(FINISH_COUNTED), "seed {seed}");
+        let off = (case.run)(seed, Oracle::Off);
+        let text = off.failure_text().unwrap_or_default();
+        assert_eq!(off.failure, None, "seed {seed}, the oracle off: {text}");
+        assert_eq!(off.digest(), report.digest(), "seed {seed}");
+    }
+}
+
+#[test]
+fn the_first_step_that_the_store_refuses_on_a_scope_key_passes() {
+    let (seed, report) = first_run_counting_in(I4_ROOM, STEP_REFUSED);
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "seed {seed}: {text}");
 }
