@@ -270,7 +270,8 @@ impl Loop<'_> {
 ///   A second handle reopens beside the live service. If that open fails, or the feed shares the service's
 ///   handle, the service restarts first. The service also restarts once its spool handle has closed.
 /// - `CHUNK_THREADS`: a second thread feeds each batch through a second handle while the first thread steps the
-///   service.
+///   service. When `CHUNK_THREADS` is unset, `CHUNK_THREADS_FROM` selects the first batch the second thread feeds.
+/// - `CHUNK_HOLD`: when the batch index matches, the loop skips the service step after feeding that batch.
 fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
     let record = Mutex::new(OpenOptions::new().create(true).append(true).open(record));
     let line = |text: String| {
@@ -279,8 +280,12 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         file.write_all(format!("{text}\n").as_bytes())
             .expect("write the record");
     };
-    let threads = std::env::var_os("CHUNK_THREADS").is_some();
-    let two = threads || std::env::var_os("CHUNK_PRODUCER").is_some();
+    let threads_from = match std::env::var_os("CHUNK_THREADS") {
+        Some(_) => Some(0),
+        None => count("CHUNK_THREADS_FROM"),
+    };
+    let two = threads_from.is_some() || std::env::var_os("CHUNK_PRODUCER").is_some();
+    let hold = count("CHUNK_HOLD");
     let (reopen, restart) = (count("CHUNK_REOPEN"), count("CHUNK_RESTART"));
     let (held, retry) = (count("CHUNK_READER"), count("CHUNK_RETRY").unwrap_or(0));
     let mut service = Loop {
@@ -326,7 +331,7 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
         }
         let from = next;
         next += batch;
-        if threads {
+        if threads_from.is_some_and(|from| index >= from) {
             if producer.is_none() {
                 producer = own(root).ok();
             }
@@ -374,6 +379,9 @@ fn serve(root: &Path, record: &Path, batches: &[usize]) -> Result<(), String> {
             handle(&service)
         };
         feed(&mut producer, (from, batch), retry, &line, &mut again)?;
+        if hold == Some(index) {
+            continue;
+        }
         let (mut idle, mut steps) = (0, 0);
         while idle < IDLE && (retry == 0 || steps < STEPS) {
             idle = if service.pass(&line)? { idle + 1 } else { 0 };
