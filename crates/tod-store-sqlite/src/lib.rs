@@ -73,6 +73,7 @@ const SET_SYNCHRONOUS: &str = "set synchronous to FULL";
 const AUTOCHECKPOINT: &str = "turn the automatic checkpoint off";
 const ROLLBACK_JOURNAL: &str = "refuse a rollback journal beside the store file";
 const OPEN_FILE: &str = "open the store file";
+const FILE_METADATA: &str = "read the store file's metadata";
 const OWNER: &str = "check a store file's owner";
 const LOG_LENGTH: &str = "check the log's length";
 const LOG_MODE: &str = "set the log's mode";
@@ -246,7 +247,8 @@ impl SqliteStore {
             .mode(OWNER_FILE)
             .open(&path)
             .map_err(OpenError::io("create the store file"))?;
-        let share = file.metadata().ok().map(|found| Share::take(&found));
+        let found = file.metadata().map_err(OpenError::io(FILE_METADATA))?;
+        let share = Some(Share::take(&found));
         file.set_permissions(Permissions::from_mode(OWNER_FILE))
             .map_err(OpenError::io("set the store file's mode"))?;
         file.sync_all()
@@ -335,12 +337,6 @@ impl SqliteStore {
     /// for such a cause, `open` returns the first error from the file checks. If those checks pass, `open`
     /// returns `Failed` at "resolve the store directory".
     ///
-    /// `open` refuses as `Damaged` a main file whose length is no whole number of pages, with or without a log
-    /// beside it, also where the engine's own recovery could rebuild the cut page from the log: the adapter
-    /// leaves the judgment of a log's frames to the engine. A killed process can leave part of a page, under a
-    /// file-size limit or with a page larger than the kernel's write unit; such a store is repaired with the
-    /// engine's tools and then opens.
-    ///
     /// `open` sets `wal_autocheckpoint=0` to disable automatic WAL checkpoints.
     ///
     /// When `gate` returns `Ok(true)`, `validate` calls `empty_log` after any required migration and before `open` returns.
@@ -358,8 +354,6 @@ impl SqliteStore {
     /// `open` disables the close checkpoint before validation and restores the checkpoint on admission.
     /// A refused handle keeps the close checkpoint disabled. A separate connection removes the log and index only under an exclusive
     /// lock on the main file and only when the log is empty. Cleanup uses the bytes of the canonical path.
-    /// A handle quarantined at `Phase::Checkpoint` requests `NO_CHECKPOINT` if it has a connection. On close, the log
-    /// retains every frame; the next `open` empties it.
     /// A refused pending step can leave uncommitted frames in the log that the engine's cache spilled before
     /// the step failed; recovery reads past them.
     ///
@@ -590,7 +584,7 @@ impl SqliteStore {
         sync: SyncDir<'_>,
     ) -> Result<Self, OpenError> {
         let named = connection.path().map(fs::symlink_metadata);
-        let share = named.and_then(Result::ok).map(|found| Share::take(&found));
+        let mut share = named.and_then(Result::ok).map(|found| Share::take(&found));
         // Locals drop in reverse order of declaration, so this `connection` closes ahead of `share`'s drop.
         let mut connection = connection;
         let keep = hold(&connection)?;
@@ -600,7 +594,7 @@ impl SqliteStore {
             _ => Err(ErrorKind::NotFound.into()),
         };
         let mut full = false;
-        let checked = admit(&connection, &mut full).and_then(|main| {
+        let checked = admit(&connection, &mut full, &mut share).and_then(|main| {
             let filled = gate(&main, sync)?;
             if !main.as_os_str().is_empty() {
                 connection
@@ -628,6 +622,7 @@ impl SqliteStore {
                 let mut persist = -1;
                 if full
                     && !keep
+                    && error != OpenError::setting(COMPARE)
                     && !matches!(error, OpenError::Failed { step: SYNC_LOG, .. })
                     && connection
                         .file_control(
@@ -917,7 +912,11 @@ fn check_attachment(name: rusqlite::Result<String>) -> Result<(), OpenError> {
 /// `admit` returns the main file's path, which is empty for a database with no file. A readback of
 /// `synchronous=FULL` sets `full`, also where `admit` then refuses, `InTransaction` after a rollback that left
 /// the connection idle among them.
-fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError> {
+fn admit(
+    connection: &Connection,
+    full: &mut bool,
+    share: &mut Option<Share>,
+) -> Result<PathBuf, OpenError> {
     const WRITES: &str = "check that the connection writes";
     const LOCKING: &str = "check the main locking mode";
     const NAME: &str = "read the store file's name";
@@ -947,6 +946,10 @@ fn admit(connection: &Connection, full: &mut bool) -> Result<PathBuf, OpenError>
     let sync = ready.and_then(|()| {
         check_attachment(connection.db_name(2))?;
         let main = PathBuf::from(connection.path().ok_or(OpenError::setting(NAME))?);
+        if share.is_none() && !main.as_os_str().is_empty() {
+            let found = fs::symlink_metadata(&main).map_err(OpenError::io(FILE_METADATA))?;
+            *share = Some(Share::take(&found));
+        }
         preflight(&main)?;
         // The engine reads the file through the descriptor the caller opened, and `preflight` reads the entry
         // that stands at the name; the unix VFS compares the two by inode.
@@ -1256,8 +1259,7 @@ fn preflight(main: &Path) -> Result<(), OpenError> {
         return Ok(());
     }
     let user = run_user().map_err(OpenError::io(OWNER))?;
-    let found =
-        fs::symlink_metadata(main).map_err(OpenError::io("read the store file's metadata"))?;
+    let found = fs::symlink_metadata(main).map_err(OpenError::io(FILE_METADATA))?;
     // The `unix` VFS follows a symbolic link at the name, so a link to the connection's own 0-byte file passes
     // the moved-file check.
     if !found.is_file() {

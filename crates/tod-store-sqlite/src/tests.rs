@@ -998,7 +998,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
             .expect("turn the close checkpoint on");
         assert!(!hold(&connection).expect("hold the log"), "{sql}");
         let mut full = false;
-        let refusal = admit(&connection, &mut full).expect_err("an active statement");
+        let refusal = admit(&connection, &mut full, &mut None).expect_err("an active statement");
         assert_eq!(refusal, OpenError::InTransaction, "{sql}");
         assert!(
             !full,
@@ -1015,7 +1015,7 @@ fn admit_refuses_a_connection_with_an_active_statement() {
         );
     }
     let mut full = false;
-    assert!(admit(&connection, &mut full).is_ok());
+    assert!(admit(&connection, &mut full, &mut None).is_ok());
     assert!(full, "an admitted connection reads back FULL");
     drop(connection);
     remove(&dir);
@@ -1051,7 +1051,10 @@ fn admit_rolls_back_a_refused_transaction_at_synchronous_full() {
         )
         .expect("stage a write at synchronous OFF");
     let mut full = false;
-    assert_eq!(admit(&connection, &mut full), Err(OpenError::InTransaction));
+    assert_eq!(
+        admit(&connection, &mut full, &mut None),
+        Err(OpenError::InTransaction)
+    );
     assert!(full, "FULL reads back after a rollback that took effect");
     assert!(connection.is_autocommit());
     let level: i64 = connection
@@ -3779,6 +3782,39 @@ mod directory_sync {
         let put = Transaction::new().put(subject(2), Expect::Absent);
         assert_eq!(again.commit(put), Ok(()), "a new open commits");
         drop(again);
+        remove(&dir);
+    }
+
+    #[test]
+    fn adoption_counts_the_store_after_a_transient_metadata_failure() {
+        let dir = closed_store("adopt-share-metadata");
+        let main = dir.join(FILE_NAME);
+        let away = dir.join("away");
+        let connection = connect(&dir);
+        fs::rename(&main, &away).expect("move the store file aside");
+        let open = |path: &Path| {
+            fs::rename(&away, &main)?;
+            File::open(path)
+        };
+        let store = SqliteStore::adopt(connection, clock(), layout::STEPS, &open, &File::sync_all)
+            .expect("adopt the restored store");
+        let key = super::identity(&main);
+        assert_eq!(crate::shares().get(&key).map(|entry| entry.count), Some(1));
+        drop(store);
+        remove(&dir);
+    }
+
+    #[test]
+    fn an_open_transaction_takes_precedence_over_missing_file_metadata() {
+        let dir = closed_store("adopt-transaction-metadata");
+        let main = dir.join(FILE_NAME);
+        let away = dir.join("away");
+        let connection = connect(&dir);
+        connection.execute_batch("BEGIN").expect("begin");
+        fs::rename(&main, &away).expect("move the store file aside");
+        let answer = SqliteStore::from_connection(connection, clock());
+        fs::rename(&away, &main).expect("restore the store file");
+        assert_eq!(answer.map(drop), Err(OpenError::InTransaction));
         remove(&dir);
     }
 
@@ -8485,21 +8521,23 @@ mod directory_sync {
 
         #[test]
         fn a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written() {
-            let dir = logged_store("cut-log");
-            assert_eq!(len(&dir), Some(4_152), "the log holds one frame");
-            let main = read_live(&dir.join(FILE_NAME));
-            let at = dir.clone();
-            let call = stopped(&dir, move || {
-                let file = File::options().write(true).open(log(&at));
-                let file = file.expect("open the log");
-                file.set_len(4_052).expect("cut 100 bytes off the log");
-                file.set_modified(fixed()).expect("set the log's time");
-            });
-            let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
-            refused(&dir, call, &main);
-            assert_eq!(time.ok(), Some(fixed()), "the log's time has not moved");
-            assert_eq!(len(&dir), Some(4_052), "the log holds what the cut left");
-            remove(&dir);
+            for cut in [4_052, 0] {
+                let dir = logged_store("cut-log");
+                assert_eq!(len(&dir), Some(4_152), "the log holds one frame");
+                let main = read_live(&dir.join(FILE_NAME));
+                let at = dir.clone();
+                let call = stopped(&dir, move || {
+                    let file = File::options().write(true).open(log(&at));
+                    let file = file.expect("open the log");
+                    file.set_len(cut).expect("cut the admitted log");
+                    file.set_modified(fixed()).expect("set the log's time");
+                });
+                let time = fs::metadata(log(&dir)).and_then(|found| found.modified());
+                refused(&dir, call, &main);
+                assert_eq!(time.ok(), Some(fixed()), "the log's time has not moved");
+                assert_eq!(len(&dir), Some(cut), "the log holds what the cut left");
+                remove(&dir);
+            }
         }
 
         #[test]
@@ -8568,21 +8606,37 @@ mod directory_sync {
 
         #[cfg(target_os = "linux")]
         fn shared_byte(dir: &Path) -> usize {
-            let index = fs::metadata(shm(dir))
-                .expect("read the index")
-                .ino()
-                .to_string();
-            let owner = std::process::id().to_string();
+            let index = fs::metadata(shm(dir)).expect("read the index");
             let table = fs::read_to_string("/proc/locks").expect("read the kernel's lock table");
+            shared_byte_count(&table, index.dev(), index.ino())
+        }
+
+        #[cfg(target_os = "linux")]
+        fn shared_byte_count(table: &str, device: u64, inode: u64) -> usize {
+            // Linux st_dev packs the low 12 major bits above the low 8 minor bits.
+            let major = ((device >> 32) & 0xffff_f000) | ((device >> 8) & 0xfff);
+            let minor = ((device >> 12) & 0xffff_ff00) | (device & 0xff);
+            let index = format!("{major:02x}:{minor:02x}:{inode}");
+            let owner = std::process::id().to_string();
             let held = |line: &&str| {
                 let fields: Vec<&str> = line.split_whitespace().collect();
                 matches!(
                     fields.as_slice(),
                     [_, "POSIX", _, "READ", pid, file, "128", "128"]
-                        if *pid == owner && file.rsplit(':').next() == Some(index.as_str())
+                        if *pid == owner && *file == index
                 )
             };
             table.lines().filter(held).count()
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn shared_byte_distinguishes_devices_with_the_same_inode() {
+            let owner = std::process::id();
+            for (device, expected) in [("abc:10042", 1), ("abd:10042", 0), ("abc:42", 0)] {
+                let row = format!("1: POSIX ADVISORY READ {owner} {device}:37 128 128");
+                assert_eq!(shared_byte_count(&row, 0x100a_bc42, 37), expected, "{row}");
+            }
         }
 
         #[test]

@@ -150,9 +150,10 @@ The step finds the entry by the store file's device and inode, opens the index r
 where the name stands for a regular file and the entry holds no descriptor, and reads the 100 bytes through that
 descriptor with a positioned read. Where it finds no entry, where the index's name is gone or stands for no regular
 file, or where the name stands for another file than the entry's descriptor, it refuses. The last share's drop removes the entry and closes its descriptor under the list's lock,
-since a close outside that lock can fall behind a new call's open of a second descriptor. A call that can take no
-share goes on, and its step refuses. The index's name is the store file's path with `-shm` appended to its bytes, by
-the crate's function that names the log; for an adopted connection the path is the file that the engine names. The
+since a close outside that lock can fall behind a new call's open of a second descriptor. A file-backed store needs
+its own share before admission. If the first metadata lookup fails during adoption, admission retries before reading
+the schema. A second failure returns the metadata error. The index's name is the store file's path with `-shm`
+appended to its bytes; for an adopted connection the path is the file that the engine names. The
 cost is one open descriptor for each store file on which a step ran, while a handle on it is open.
 
 The checks of `310-open-admits-a-standing-file-by-its-type-its-owner-and-its-on.md` stand ahead of the take in `open`,
@@ -323,11 +324,10 @@ the same stop with no drop.
    killed a writer between the engine's two stores.
 8. **A connection of the same process on the store file that no handle of this crate owns,** a caller's connection
    ahead of its hand-over among them. Where the crate's last handle on the file closes beside it, the close of the
-   shared descriptor releases that connection's locks on the index. So does a later handle's close beside a handle
-   whose admission could take no share. The unit cases make the first state with raw connections of their own process
-   beside a handle's drop; the cases of a peer and of a holder that keeps the index take a share of their own for the
+   shared descriptor releases that connection's locks on the index. The unit cases make this state with raw connections
+   of their own process beside a handle's drop; the cases of a peer and of a holder that keeps the index take a share of their own for the
    peer's life, so its lock on the index stands through the refusal, which the case of a peer reads in the kernel's
-   lock table. No run puts a second process on the index in either state. A second thread's take inside the span
+   lock table. No run puts a second process on the index in this state. A second thread's take inside the span
    between a last handle's close, which can unlink the index, and that handle's share drop keeps the descriptor of the
    unlinked index, so every later step of the process on that store file refuses until its last handle drops; the
    refusal copies nothing, and no case makes that span. A handle whose `ROLLBACK` left its transaction open closes
@@ -459,8 +459,8 @@ later `open` that a case names passes the engine's integrity check before it rea
 - `a_copied_count_above_the_admitted_count_is_refused`: at the stop the case writes the admitted count plus 1 at bytes
   96 to 99 of the index, through a descriptor of its own that it closes once no connection of the process stands.
   The call is refused, and a later `open` reads records 1 and 2.
-- `a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written`: the case cuts 100 bytes off the log at
-  the stop; the call is refused, and the log holds the 4,052 bytes that the cut left.
+- `a_log_cut_inside_its_last_admitted_frame_is_refused_with_no_byte_written`: the case cuts the log to 4,052 bytes
+  or zero at the stop. Both lengths produce a comparison refusal. Neither refusal syncs or removes the WAL.
 - `an_index_that_admits_no_frame_under_other_salts_beside_its_holder_passes`: a holder runs a truncating checkpoint and
   stays open, and the case writes the log's old bytes back, which leaves an admitted count of 0, index salts unlike
   the log header's and a log longer than its header. The call answers `Ok`, its syncs are the emptied log's and the
