@@ -1526,7 +1526,7 @@ fn shared_operation_at(oracle: Oracle, seed: u64) -> (Report, Schedule) {
 }
 
 /// The seed at which the fault plan nests slot 1's step at slot 0's blob put in `shared_operation_at`.
-const SHARED_OPERATION_SEED: u64 = 25;
+const SHARED_OPERATION_SEED: u64 = 601;
 
 fn shared_operation(oracle: Oracle) -> Shown {
     let seed = seed_of(1, 3, SHARED_OPERATION_SEED);
