@@ -1,5 +1,5 @@
 use tod_sim::engine::witness::{
-    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED,
+    BIND_REFUSED, FINISH_COUNTED, FINISH_FULL, MARK_REFUSED, STEP_REFUSED, STORE_REFUSED,
 };
 use tod_sim::report::{Oracle, Report, SWEEP_SEEDS, sweep};
 use tod_sim::roles::FINISH_UNPROVEN;
@@ -99,6 +99,13 @@ fn the_first_run_with_a_refused_mark_and_with_a_refused_bind_passes() {
         assert_eq!(report.failure, None, "{witness}, seed {seed}: {text}");
         assert!(report.premises["admitted"] > 0, "{witness}, seed {seed}");
     }
+}
+
+#[test]
+fn the_first_run_with_a_refusal_on_the_store_s_scope_key_passes() {
+    let (seed, report) = first_run_counting(STORE_REFUSED);
+    let text = report.failure_text().unwrap_or_default();
+    assert_eq!(report.failure, None, "seed {seed}: {text}");
 }
 
 #[test]

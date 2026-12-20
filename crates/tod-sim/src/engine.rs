@@ -23,8 +23,8 @@ use tod_core::predicates::{
     Concern, ExpectedWork, Snapshot, Tally, check_end, check_state, check_step, i5_e, i6_c,
 };
 use tod_core::records::{
-    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, SourceId, TaskId,
-    TaskState, Timestamp, WaitState, WorkerId,
+    CorrelationId, EventStatus, FencingToken, Key, OperationId, OperationState, ScopeId, SourceId,
+    TaskId, TaskState, Timestamp, WaitState, WorkerId,
 };
 use tod_core::verbs::{IntakeHealth, Lease, RESTART_BOUND, StepEnd, rest_ms};
 
@@ -1731,6 +1731,7 @@ impl Engine for Run {
             };
             flight.has_applied |= applied;
             let dispatched = |put: &OperationPut| put.state == OperationState::Dispatched;
+            let mut sent = false;
             if applied
                 && let Verb::Dispatch(id) = &flight.mark.verb
                 && call
@@ -1739,6 +1740,7 @@ impl Engine for Run {
                     .any(|put| put.id == *id && dispatched(put))
             {
                 flight.marked = Some(*id);
+                sent = true;
             }
             let stale = flight.stale;
             let mark = flight.mark.clone();
@@ -1793,9 +1795,17 @@ impl Engine for Run {
                 outcome,
                 Outcome::Refused(CommitError::Conflict(Key::Scope(_)))
             );
+            let on_store = matches!(
+                outcome,
+                Outcome::Refused(CommitError::Conflict(Key::Scope(ScopeId::STORE)))
+            );
+            if on_store && matches!(mark.verb, Verb::Dispatch(_) | Verb::Bind(_)) {
+                core.count(witness::STORE_REFUSED);
+            }
             match &mark.verb {
                 Verb::Dispatch(_) if on_scope => core.count(witness::MARK_REFUSED),
                 Verb::Bind(_) if on_scope => core.count(witness::BIND_REFUSED),
+                Verb::Dispatch(_) if sent => rules.admitted = Some(mark.clone()),
                 Verb::CommitStep { .. } if on_scope => core.count(witness::STEP_REFUSED),
                 Verb::CommitStep {
                     then: StepEnd::Finish,
@@ -1813,12 +1823,6 @@ impl Engine for Run {
                             core.count(witness::FINISH_FULL);
                         }
                     }
-                }
-                Verb::Dispatch(id) if applied => {
-                    let sends = |put: &OperationPut| {
-                        put.id == *id && put.state == OperationState::Dispatched
-                    };
-                    rules.admitted = call.operations.iter().any(sends).then(|| mark.clone());
                 }
                 Verb::Bind(_) if applied && !call.tasks.is_empty() => {
                     rules.admitted = Some(mark.clone());

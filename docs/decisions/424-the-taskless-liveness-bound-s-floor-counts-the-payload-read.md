@@ -13,14 +13,16 @@ taskless bound the read and brings the seed back.
 arrivals at `PER_ARRIVAL` (6) port calls each, and the floor's arrivals, `MIN_ARRIVALS` (2) for each source and
 for one source where none receives an arrival, at the new constant `liveness::PER_FLOOR_ARRIVAL` (7) each. The
 floor is the budget of a scenario whose roles handle an event with few arrivals, and the one call beyond the
-figure of 6 is the read of the payload ahead of the commit that handles the event. A take-in's one call of the
-blob store is the `put_batch` that stores its arrivals' payloads, so `PER_ARRIVAL` keeps its figure, and the
+figure of 6 is the read of the payload ahead of the commit that handles the event. A take-in's calls of the blob
+store are the `put_batch` that stores its arrivals' payloads and, since ticket 407, one bounded read of the
+payload for each distinct delivery key of a chunk whose event stands. `PER_ARRIVAL` keeps its figure, and the
 `burst` plans of 20 to 50 arrivals over two sources keep their planned bound of 240 to 600. No arrival, one, and
 two on one source go from 24 to 28; up to four arrivals on two sources from 48 to 56. Every other bound of a
-scenario with one or two sources keeps its figure. The count of the floor is made against the default branch at
-`a6f1e127`, where the take-in reads no payload; pull request 414, open at this writing, gives the take-in one
-read of the blob store at a repeat of a delivery whose payload was lost, and whichever of the two lands second
-words this sentence again and reads the budget's tests on the joined tree.
+scenario with one or two sources keeps its figure. The count of the floor was made against the default branch at
+`a6f1e127`, ahead of ticket 407, and read again on the tree that holds ticket 407 (`a1fed951`): the fourteen tests
+of the taskless budget pass there, and the walk of the sixteen seeds 2 + 64k makes at most 24 counts in the
+liveness phase, 23 port calls and one role step that acted with no port call at seed 450, against the bound of 28
+at each of the counts 7, 8 and 10. The three cases of the `burst` scenario pass there at each seed of 0 to 1,023.
 
 Weighed against 7 for every arrival: the largest burst plan's bound would reach 700, past the recorded rule of
 600, and eight landed tests would move. Weighed against leaving the pin: the case would keep seed 450 out of its

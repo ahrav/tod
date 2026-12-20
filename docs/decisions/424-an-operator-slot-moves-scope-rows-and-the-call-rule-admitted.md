@@ -44,19 +44,55 @@ fails no bind, as the kernel's `bind` reads it.
 lists of the three scenario files in the order `burst`, `tasks`, `waits`". It now joins the four files' lists
 in the order `burst`, `tasks`, `waits`, `authority`.
 
-**Two rows** that the table of `28-the-engine-s-witness-counters.md` gains:
+**The oracle's entry.** `28-the-oracle-after-each-change.md` says: "All judging goes through one public entry,
+`engine::evaluate(report, ordinal, point)`, which the loop calls after a change and at a judged probe, the verdict
+calls at the end, and which a case of the edited values calls with values of its own." After a change whose hook
+`after` set the rule, `Run::judge` now folds the tally of `admitted` beside the one of `evaluate`. `evaluate`
+stays the one public entry, and a `Point` carries no verb mark, so the case of the edited values holds no value of
+the third rule; the tests of `slot::tests::rules` and `engine/tests.rs` judge it. A `Point` that carries the mark
+would change `replay_cases.rs`, a file outside this ticket.
+
+**The fixture's grant and the world's writes.** `27-the-world-holds-one-family-of-adapters-the-fixture-and-the-s.md`
+says: "Every scope reads every compartment of the fixture and publishes to every destination, so a task's
+effective authority grants each read and each publish." and "No other method of the world writes a record, so
+from the first snapshot on the rig writes none." Both hold for the world itself. In a case whose shape sets
+`operator`, the operator's commits through the slot's wrapped store also write scope rows after the first
+snapshot: a pause sets a row's pause time, and a narrowing takes one fixture destination from one row's publish
+set, until the operator's next step restores the row.
+
+**The operator's targets.** The operator's pick lists its targets in plan order, as
+`27-the-role-steps-share-one-set-of-rules-and-the-pump-is-the-fi.md` gives for every role: the store's scope, then
+the root, then the scope of each fixture source in fixture order. Each source's `SourceCursor` row names its
+scope, and the root is the first parent that one of those scope rows records. The trace holds the target's
+ordinal and no id. `roles::operator::tests::two_worlds_that_mint_other_ids_list_the_same_targets_by_plan_ordinal`
+holds the order: the world of seed 0 and the first world of seeds 1 to 63 whose scope rows stand in another key
+order list the same targets by their place in the fixture.
+
+**Three rows** that the table of `28-the-engine-s-witness-counters.md` gains:
 
 | Counter | Counted where |
 |---|---|
 | `authority.mark_refused` | a port call of a slot inside a `Dispatch` mark that ended refused with a conflict on a scope key |
 | `authority.bind_refused` | a port call of a slot inside a `Bind` mark that ended refused with a conflict on a scope key |
+| `authority.store_refused` | a port call of a slot inside a `Dispatch` or a `Bind` mark that ended refused with a conflict on `Key::Scope(ScopeId::STORE)`, which the row of its verb also counts |
+
+`the_first_run_with_a_refusal_on_the_store_s_scope_key_passes` in `crates/tod-sim/tests/authority.rs` finds the
+first run of the case that counts `authority.store_refused` by `search::first_seed` over seeds 0 to 1,023 and
+asserts that it passes.
 
 The role counts `authority.paused`, `authority.narrowed` and `authority.restored` for each move that the host's
 read after the commit finds stored. The tasks role counts `authority.bind_held` where the kernel's `bind` answers
 `Ok(None)` and `authority.send_denied` where `dispatch` answers `Denied(Publish)`.
 
+**The case's liveness bound.** `liveness::bound` holds no term for a scope row that the fault phase leaves moved.
+Over seeds 0 to 1,023 at `a1fed951`, 22 runs of the case end the fault phase with a scope row still moved. The
+largest count of port calls and role steps that acted with no port call in a run's liveness phase is 241, against
+its bound of 332 (seed 653), and the thinnest margin between a run's count and its bound is 23 (201 of 224, seed
+619), so no run stands within 2 of its bound.
+
 **The test of the graded lines.** `each_listed_case_outside_the_burst_scenario_is_a_test_of_this_file` in
-`crates/tod-sim/tests/tasks.rs` runs its own test binary with `--list --format terse` and asserts that every case
+`crates/tod-sim/tests/tasks.rs` runs its own test binary with `--list --format terse`, drops each name that the
+same listing with `--ignored` holds, and asserts that every case
 of `tod_sim::cases::all()` is a case of `scenarios::burst::cases()`, whose graded tests stand in
 `tests/intake.rs`, or a listed test of that binary. Its stated limit: the replay command
 `TOD_SEED=<seed> cargo test -p tod-sim -- <case> --exact` still ends 0 for a case name typed wrong by hand, since

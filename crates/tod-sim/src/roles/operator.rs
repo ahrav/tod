@@ -11,11 +11,14 @@ use tod_core::records::{
 
 use crate::report::Failure;
 use crate::roles::{Did, Role, attempt};
-use crate::slot::{Attempt, Phase, SlotContext};
+use crate::slot::{Attempt, Phase, SlotContext, scope_row};
+use crate::world::{Fixture, FixtureSource};
 
 /// The operator's pick records the candidate count and the move's ordinal: `target * forms + form`. Target 0
-/// is the store's scope, and the stored scopes follow in key order. Form 0 pauses, form `1 + d` takes the
-/// fixture's destination `d` out of the publish set, and the last form restores.
+/// is the store's scope. Fixture sources with `SourceCursor` records contribute their scopes in fixture order.
+/// If any of those scopes has a recorded parent, the first such parent precedes the source scopes at target 1.
+/// Form 0 pauses, form `1 + d` takes the fixture's destination `d` out of the publish set, and the last form
+/// restores.
 pub const KIND_OPERATE: u16 = 0x0600;
 
 /// An operator pauses or narrows at most `MOVES` times in the fault phase.
@@ -109,6 +112,24 @@ pub(super) fn open_work(snapshot: &Snapshot) -> bool {
     snapshot.events().any(unbound) || snapshot.operations().any(unsent)
 }
 
+fn targets(snapshot: &Snapshot, fixture: &Fixture) -> Vec<ScopeId> {
+    let scope_of = |plan: &FixtureSource| {
+        let cursor = snapshot
+            .records()
+            .get(&Key::SourceCursor(plan.source.clone()));
+        match cursor?.record() {
+            Record::SourceCursor(cursor) => Some(cursor.scope),
+            _ => None,
+        }
+    };
+    let sources: Vec<ScopeId> = fixture.sources.iter().filter_map(scope_of).collect();
+    let root = sources
+        .iter()
+        .find_map(|id| scope_row(snapshot, *id)?.parent);
+    let store = [ScopeId::STORE].into_iter();
+    store.chain(root).chain(sources).collect()
+}
+
 impl Operator {
     /// Returns `true` where a host read after the commit finds the row as written, which also covers an
     /// applied commit whose answer was lost.
@@ -141,18 +162,7 @@ impl Role for Operator {
     fn step(&mut self, ctx: &mut SlotContext) -> Result<Did, Failure> {
         let snapshot = ctx.world().snapshot();
         let destinations = ctx.world().fixture().destinations.clone();
-        let rows = snapshot.records().values().map(Versioned::record);
-        let scopes: Vec<&Scope> = rows
-            .filter_map(|record| match record {
-                Record::Scope(scope) => Some(scope),
-                _ => None,
-            })
-            .collect();
-        let chain = scopes.iter().filter(|scope| scope.id != ScopeId::STORE);
-        let targets: Vec<ScopeId> = [ScopeId::STORE]
-            .into_iter()
-            .chain(chain.map(|scope| scope.id))
-            .collect();
+        let targets = targets(&snapshot, ctx.world().fixture());
         let compartments: Vec<CompartmentId> = targets[1..]
             .iter()
             .copied()
@@ -168,8 +178,9 @@ impl Role for Operator {
             target * forms + form
         };
         let mut candidates = Vec::new();
-        let standing = scopes.iter().find(|scope| moved(scope, &destinations));
-        let standing = standing.and_then(|scope| targets.iter().position(|id| *id == scope.id));
+        let standing = targets.iter().position(|id| {
+            scope_row(&snapshot, *id).is_some_and(|scope| moved(scope, &destinations))
+        });
         if let Some(target) = standing {
             candidates.push((ordinal(target, Form::Restore), (target, Form::Restore)));
         } else if ctx.phase() == Phase::Fault && self.left > 0 && open_work(&snapshot) {
@@ -206,24 +217,43 @@ impl Role for Operator {
 mod tests {
     use std::sync::Arc;
 
-    use tod_core::ports::record_store::{Record, Versioned};
-    use tod_core::records::{CompartmentId, EventId, Scope, ScopeId};
+    use tod_core::ports::record_store::{Expect, Record, RecordStore, Transaction, Versioned};
+    use tod_core::records::{
+        CompartmentId, Event, EventId, Key, OperationId, OperationState, Scope, ScopeId,
+    };
 
-    use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, witness};
-    use crate::ports::Verb;
-    use crate::roles::{Did, Role};
+    use super::{Form, KIND_OPERATE, MOVES, Operator, changed, moved, targets, witness};
+    use crate::ports::{Grant, Method, Verb};
+    use crate::roles::fixture::{before_calls, methods_since, planned, step_to};
+    use crate::roles::{Did, Role, claim};
     use crate::slot::{Phase, SlotContext};
     use crate::world::World;
-    use crate::world::testing::{A, START, arrival, rig, source, to};
+    use crate::world::testing::{A, START, arrival, fixture, rig, source, to};
 
     fn scopes(world: &World) -> Vec<Scope> {
         let snapshot = world.snapshot();
-        let rows = snapshot.records().values().map(Versioned::record);
-        rows.filter_map(|record| match record {
+        let rows = snapshot.records().values();
+        let scope = |row: &Versioned| match row.record() {
             Record::Scope(scope) => Some(scope.clone()),
             _ => None,
-        })
-        .collect()
+        };
+        rows.filter_map(scope).collect()
+    }
+
+    fn place(world: &World, id: ScopeId) -> String {
+        let names = |n: &usize| match world.read(&Key::SourceCursor(source(*n))) {
+            Some(Record::SourceCursor(cursor)) => cursor.scope == id,
+            _ => false,
+        };
+        let sourced = (0..world.fixture().sources.len()).find(names);
+        let root =
+            matches!(world.read(&Key::Scope(id)), Some(Record::Scope(row)) if row.parent.is_none());
+        match (id == ScopeId::STORE, sourced, root) {
+            (true, _, _) => "the store".to_owned(),
+            (false, Some(n), _) => format!("source {n}"),
+            (false, None, true) => "the root".to_owned(),
+            (false, None, false) => format!("{id:?}"),
+        }
     }
 
     fn granted(world: &World) -> Vec<Scope> {
@@ -251,6 +281,42 @@ mod tests {
         snapshot.events().next().expect("the stored event").id
     }
 
+    fn put_state(world: &World, id: OperationId, state: OperationState) {
+        let host = world.host().record_store();
+        let key = Key::Operation(id);
+        let held = host.get(&key).expect("a read").expect("a stored row");
+        let Record::Operation(mut operation) = held.record().clone() else {
+            panic!("an operation row");
+        };
+        operation.state = state;
+        let expect = Expect::Version(held.version());
+        let put = Transaction::new().put(Record::Operation(operation), expect);
+        host.commit(put).expect("the host's commit");
+    }
+
+    #[test]
+    fn two_worlds_that_mint_other_ids_list_the_same_targets_by_plan_ordinal() {
+        let world = |seed: u64| World::new(seed, START, fixture());
+        let by_key = |world: &World| -> Vec<String> {
+            let ids = scopes(world).into_iter().map(|scope| scope.id);
+            ids.map(|id| place(world, id)).collect()
+        };
+        let listed = |world: &World| -> Vec<String> {
+            let snapshot = world.snapshot();
+            let ids = targets(&snapshot, world.fixture()).into_iter();
+            ids.map(|id| place(world, id)).collect()
+        };
+        let first = world(0);
+        let other = (1..64)
+            .map(world)
+            .find(|other| by_key(other) != by_key(&first));
+        let other =
+            other.expect("a world of seeds 1 to 63 whose scope rows stand in another key order");
+        let plan = ["the store", "the root", "source 0", "source 1"];
+        assert_eq!(listed(&other), listed(&first));
+        assert_eq!(listed(&first), plan);
+    }
+
     #[test]
     fn the_operator_idles_until_a_bind_or_a_send_is_open() {
         let rig = rig();
@@ -264,6 +330,16 @@ mod tests {
         assert_eq!(standing(&world), 1);
         let kinds: Vec<u16> = rig.decisions().iter().map(|(_, kind, _)| *kind).collect();
         assert_eq!(kinds, [KIND_OPERATE]);
+        let candidates = rig
+            .decisions()
+            .iter()
+            .map(|(_, _, value)| value >> 32)
+            .next();
+        assert_eq!(
+            candidates,
+            Some(10),
+            "four pauses and two narrowings of each of three scopes"
+        );
         rig.engine.release();
     }
 
@@ -275,9 +351,23 @@ mod tests {
         let mut operator = Operator::default();
         open_bind(&world, &mut slot);
         let before = granted(&world);
+        let moves = |slot: &SlotContext| {
+            let counts = slot.counters();
+            let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+            (count(witness::PAUSED), count(witness::NARROWED))
+        };
+        let destinations = [to(0), to(1)];
         for n in 0..MOVES {
+            let (paused, narrowed) = moves(&slot);
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "move {n}");
             assert_eq!(standing(&world), 1, "move {n}");
+            let row = scopes(&world)
+                .into_iter()
+                .find(|scope| moved(scope, &destinations));
+            let row = row.expect("the moved row");
+            let rose = (moves(&slot).0 - paused, moves(&slot).1 - narrowed);
+            let pause = row.paused_at.is_some();
+            assert_eq!(rose, (u64::from(pause), u64::from(!pause)), "move {n}");
             assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "restore {n}");
             assert_eq!(standing(&world), 0, "restore {n}");
         }
@@ -289,6 +379,52 @@ mod tests {
         assert_eq!(count(witness::RESTORED), u64::from(MOVES));
         assert_eq!(granted(&world), before);
         rig.engine.release();
+    }
+
+    #[test]
+    fn an_intended_or_a_dispatched_send_alone_opens_work() {
+        let rig = rig();
+        let world = Arc::clone(&rig.shared.world);
+        let mut slot = rig.slot(A, 0);
+        let mut operator = Operator::default();
+        let (work, task) = planned(&rig, &mut slot);
+        assert_eq!(claim(&mut slot, &work), Ok(Did::Acted));
+        let id = step_to(&rig, &mut slot, task, &work.tasks[0].rows[0]);
+        let unbound = |event: &Event| event.task.is_none() && event.correlation_id.is_none();
+        assert!(!world.snapshot().events().any(unbound));
+        for state in [OperationState::Intended, OperationState::Dispatched] {
+            put_state(&world, id, state);
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "{state:?}");
+            assert_eq!(standing(&world), 1, "{state:?}");
+            assert_eq!(operator.step(&mut slot), Ok(Did::Acted), "{state:?}");
+            assert_eq!(standing(&world), 0, "{state:?}");
+        }
+        put_state(&world, id, OperationState::Confirmed);
+        assert_eq!(operator.step(&mut slot), Ok(Did::Idle));
+        rig.engine.release();
+    }
+
+    #[test]
+    fn a_move_counts_where_the_host_reads_its_row_after_the_commit() {
+        for (grant, stood) in [(Grant::ApplyAndFail, true), (Grant::FailBefore, false)] {
+            let rig = rig();
+            let world = Arc::clone(&rig.shared.world);
+            let mut slot = rig.slot(A, 0);
+            let mut operator = Operator::default();
+            open_bind(&world, &mut slot);
+            let first = before_calls(&rig, A);
+            rig.engine.grant(A, first + 1, grant);
+            assert!(operator.step(&mut slot).is_ok(), "{grant:?}");
+            let methods: Vec<Method> = methods_since(&rig, A, first).collect();
+            assert_eq!(methods, [Method::Get, Method::Commit], "{grant:?}");
+            let counts = slot.counters();
+            let count = |name: &str| counts.get(name).copied().unwrap_or(0);
+            let moves = count(witness::PAUSED) + count(witness::NARROWED);
+            assert_eq!(standing(&world), usize::from(stood), "{grant:?}");
+            assert_eq!(moves, u64::from(stood), "{grant:?}");
+            assert_eq!(operator.left, MOVES - u32::from(stood), "{grant:?}");
+            rig.engine.release();
+        }
     }
 
     #[test]
@@ -338,22 +474,24 @@ mod tests {
             .collect();
         let destinations = [to(0), to(1)];
         for held in rows {
-            let narrow = Form::Narrow(0);
-            let row = Some(held.clone());
-            let narrowed = changed(narrow, held.id, row, START, &destinations, &compartments);
-            let narrowed = narrowed.expect("a stored row");
-            let authority = &narrowed.authority;
-            assert!(!authority.can_publish(&to(0)) && authority.can_publish(&to(1)));
-            let reads = compartments.iter().filter(|at| authority.can_read(**at));
-            let kept = compartments
-                .iter()
-                .filter(|at| held.authority.can_read(**at));
-            assert_eq!(reads.count(), kept.count());
-            assert!(moved(&narrowed, &destinations));
-            let restore = Form::Restore;
-            let row = Some(narrowed);
-            let restored = changed(restore, held.id, row, START, &destinations, &compartments);
-            assert_eq!(restored, Some(held));
+            for (at, other) in [(0, 1), (1, 0)] {
+                let narrow = Form::Narrow(at);
+                let row = Some(held.clone());
+                let narrowed = changed(narrow, held.id, row, START, &destinations, &compartments);
+                let narrowed = narrowed.expect("a stored row");
+                let authority = &narrowed.authority;
+                assert!(!authority.can_publish(&to(at)) && authority.can_publish(&to(other)));
+                let reads = compartments.iter().filter(|at| authority.can_read(**at));
+                let kept = compartments
+                    .iter()
+                    .filter(|at| held.authority.can_read(**at));
+                assert_eq!(reads.count(), kept.count());
+                assert!(moved(&narrowed, &destinations));
+                let restore = Form::Restore;
+                let row = Some(narrowed);
+                let restored = changed(restore, held.id, row, START, &destinations, &compartments);
+                assert_eq!(restored, Some(held.clone()));
+            }
         }
         rig.engine.release();
     }
